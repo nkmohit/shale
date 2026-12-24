@@ -138,3 +138,38 @@ pub(super) fn scroll_settings_until_visible(
         "element {elem_id:?} remained outside the visible viewport after scrolling settings-content-pane"
     );
 }
+
+/// Presses Tab until the element `id` has keyboard focus, failing if it is not in the tab order.
+pub(super) fn tab_to(id: &'static str, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
+    const MAX_TAB_PRESSES: usize = 200;
+    for _ in 0..MAX_TAB_PRESSES {
+        window.press("tab", cx);
+        if window.try_find(id).and_then(|node| node.focused()) == Some(true) {
+            return;
+        }
+    }
+    panic!("`{id}` was not reached after {MAX_TAB_PRESSES} Tab presses");
+}
+
+/// Focuses the control `id` through the Tab order, for a control that is focusable through
+/// `.tab_index(..)` alone. The test support layer cannot see the focus handle GPUI creates for it,
+/// so this learns the handle first: pressing the pointer focuses the control, and releasing it
+/// elsewhere does not click. One step back and one forward then only returns to a real Tab stop.
+pub(super) fn tab_to_implicit(
+    id: impl Into<gpui_kit::ElementId>,
+    window: &mut gpui_kit::Window,
+    cx: &mut gpui_kit::App,
+) {
+    let id = id.into();
+    window.render_frame(cx);
+    let center = window.find(id.clone()).bounds().center();
+    window.drag(center, point(px(1.), px(1.)), cx);
+    let control = window.focused(cx).expect("a pressed control takes focus");
+    window.press("shift-tab", cx);
+    assert!(!control.is_focused(window));
+    window.press("tab", cx);
+    assert!(
+        control.is_focused(window),
+        "`{id:?}` is not in the Tab order"
+    );
+}

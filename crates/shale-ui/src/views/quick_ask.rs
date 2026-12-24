@@ -1,6 +1,7 @@
 //! Spotlight-style Quick Ask floating card (both in-window overlay and standalone window).
 
 use gpui_kit::TestSupportExt as _;
+use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -15,8 +16,8 @@ use shale_core::MessageStatus;
 use crate::motion::render_streaming_caret;
 use crate::state::{AppMode, QuickAskPaidAction, SettingsTab};
 use crate::theme::{
-    ShalePalette, kbd_chip, platform_shortcut, provider_dot, shale_strata_mark,
-    tabular_mono_features,
+    ShaleFocusRingExt as _, ShalePalette, kbd_chip, platform_shortcut, provider_dot,
+    shale_strata_mark, tabular_mono_features,
 };
 use crate::views::ShaleRootView;
 use crate::views::thread::{
@@ -163,7 +164,7 @@ impl ShaleRootView {
                             .test_support()
                             .aria_label(format!("Quick Ask model: {model_label}"))
                             .cursor_pointer()
-                            .tab_stop(true)
+                            .tab_index(0)
                             .h(px(24.))
                             .px(px(8.))
                             .rounded(px(6.))
@@ -321,6 +322,8 @@ impl ShaleRootView {
                             .test_support()
                             .aria_label(format!("{} · {}", opt.display_name, opt.provider_label))
                             .cursor_pointer()
+                            .tab_index(0)
+                            .shale_focus_ring_shadow_only(p)
                             .h(px(34.))
                             .mx(px(8.))
                             .px(px(10.))
@@ -673,6 +676,7 @@ impl ShaleRootView {
                             .into_any_element()
                     }),
             )
+            .focus_trap("shale-quick-ask-card", &self.quick_ask_focus)
     }
 
     pub(crate) fn render_quick_ask_overlay(
@@ -698,6 +702,8 @@ impl ShaleRootView {
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {
                     this.dismiss_quick_ask(window, cx);
+                    // Otherwise whatever is behind the backdrop takes the restored focus.
+                    window.prevent_default();
                 }),
             )
             .child(self.render_quick_ask_card(window, cx))

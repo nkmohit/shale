@@ -11,18 +11,38 @@ use gpui_kit::component::slider::Slider;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    Pixels, ScrollStrategy, SharedString, Styled as _, Window, div, prelude::*, px, relative,
-    uniform_list,
+    AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, KeyDownEvent,
+    ParentElement as _, Pixels, ScrollStrategy, SharedString, Styled as _, Window, div, prelude::*,
+    px, relative, uniform_list,
 };
 use shale_core::{AppCommand, BranchMapRow, McpServerStatus, ReasoningEffort, Role};
 
 use crate::motion::{INSPECTOR_COLLAPSED_WIDTH, INSPECTOR_EXPANDED_WIDTH, panel_spring};
 use crate::state::{DeleteTarget, ShaleUiState, format_branch_preview};
-use crate::theme::{ShalePalette, format_number, format_usd, tabular_mono_features, text_tooltip};
-use crate::views::{MIN_POINTER_TARGET, REASONING_LEVEL_HINT, ShaleRootView};
+use crate::theme::{
+    ShaleFocusRingExt as _, ShalePalette, format_number, format_usd, tabular_mono_features,
+    text_tooltip,
+};
+use crate::views::{
+    MIN_POINTER_TARGET, REASONING_LEVEL_HINT, ShaleRootView, arrow_key_step, keyed_focus_handle,
+    wrapping_step,
+};
+
+/// Segments of the reasoning-effort control, in display order.
+const EFFORT_OPTIONS: [(&str, Option<ReasoningEffort>); 4] = [
+    ("Off", None),
+    ("Low", Some(ReasoningEffort::Low)),
+    ("Med", Some(ReasoningEffort::Medium)),
+    ("High", Some(ReasoningEffort::High)),
+];
 
 impl ShaleRootView {
+    fn set_reasoning_effort(&mut self, effort: Option<ReasoningEffort>, cx: &mut Context<Self>) {
+        self.state.model_params.reasoning_effort = effort;
+        self.persist_preferences();
+        cx.notify();
+    }
+
     pub(crate) fn render_inspector(
         &self,
         window: &mut Window,
@@ -113,40 +133,60 @@ impl ShaleRootView {
         };
 
         // 1. Model Parameters
-        let effort_btn =
-            |label: &'static str, target: Option<ReasoningEffort>, cx: &mut Context<Self>| {
-                let active = effort == target;
-                div()
-                    .id(gpui_kit::SharedString::from(format!("effort-{label}")))
-                    .test_support()
-                    .aria_label(format!("Reasoning effort {label}"))
-                    .cursor_pointer()
-                    .flex_1()
-                    .h(px(20.))
-                    .rounded(px(4.))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .whitespace_nowrap()
-                    .text_size(px(11.))
-                    .font_weight(FontWeight::MEDIUM)
-                    .when(active, |this| {
-                        this.bg(p.background)
-                            .border_1()
-                            .border_color(p.input_border)
-                            .text_color(p.foreground)
-                    })
-                    .when(!active, |this| {
-                        this.text_color(p.muted_foreground)
-                            .hover(|s| s.text_color(p.foreground))
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.state.model_params.reasoning_effort = target;
-                        this.persist_preferences();
-                        cx.notify();
-                    }))
-                    .child(label)
-            };
+        let effort_focus = EFFORT_OPTIONS.map(|(label, _)| {
+            keyed_focus_handle(
+                gpui_kit::SharedString::from(format!("focus-effort-{label}")),
+                window,
+                cx,
+            )
+        });
+        let effort_btn = |option_idx: usize, cx: &mut Context<Self>| {
+            let (label, target) = EFFORT_OPTIONS[option_idx];
+            let active = effort == target;
+            let sibling_focus = effort_focus.clone();
+            div()
+                .id(gpui_kit::SharedString::from(format!("effort-{label}")))
+                .test_support()
+                .aria_label(format!("Reasoning effort {label}"))
+                .track_focus(&effort_focus[option_idx])
+                .tab_index(0)
+                .tab_stop(true)
+                .cursor_pointer()
+                .flex_1()
+                .h(px(20.))
+                .rounded(px(4.))
+                .flex()
+                .items_center()
+                .justify_center()
+                .whitespace_nowrap()
+                .text_size(px(11.))
+                .font_weight(FontWeight::MEDIUM)
+                .border_1()
+                .when(active, |this| {
+                    this.bg(p.background)
+                        .border_color(p.input_border)
+                        .text_color(p.foreground)
+                })
+                .when(!active, |this| {
+                    this.border_color(gpui_kit::transparent_black())
+                        .text_color(p.muted_foreground)
+                        .hover(|s| s.text_color(p.foreground))
+                })
+                .shale_focus_ring(p)
+                .on_click(cx.listener(move |this, _, _, cx| {
+                    this.set_reasoning_effort(target, cx);
+                }))
+                .on_key_down(cx.listener(move |this, event: &KeyDownEvent, window, cx| {
+                    let Some(step) = arrow_key_step(event) else {
+                        return;
+                    };
+                    let next = wrapping_step(option_idx, step, EFFORT_OPTIONS.len());
+                    this.set_reasoning_effort(EFFORT_OPTIONS[next].1, cx);
+                    sibling_focus[next].focus(window, cx);
+                    cx.stop_propagation();
+                }))
+                .child(label)
+        };
 
         let params_section = v_flex()
             .w_full()
@@ -255,10 +295,7 @@ impl ShaleRootView {
                             .gap(px(2.))
                             .rounded(px(6.))
                             .bg(p.elevated)
-                            .child(effort_btn("Off", None, cx))
-                            .child(effort_btn("Low", Some(ReasoningEffort::Low), cx))
-                            .child(effort_btn("Med", Some(ReasoningEffort::Medium), cx))
-                            .child(effort_btn("High", Some(ReasoningEffort::High), cx)),
+                            .children((0..EFFORT_OPTIONS.len()).map(|idx| effort_btn(idx, cx))),
                     ),
             )
             .child({
@@ -277,6 +314,8 @@ impl ShaleRootView {
                             .test_support()
                             .aria_label("Toggle inline system prompt editor")
                             .cursor_pointer()
+                            .tab_index(0)
+                            .shale_focus_ring_shadow_only(p)
                             .min_h(px(26.))
                             .px(px(8.))
                             .py(px(3.))
@@ -923,7 +962,6 @@ impl ShaleRootView {
                 branch_section.child(self.render_branch_map_list(branch_rows.len(), p, mono, cx));
         }
 
-        use crate::theme::ShaleFocusRingExt as _;
         let panel = v_flex()
             .id("shale-inspector")
             .test_support()
@@ -1149,6 +1187,8 @@ impl ShaleRootView {
             .aria_label(aria_label)
             .relative()
             .cursor_pointer()
+            .tab_index(0)
+            .shale_focus_ring_shadow_only(p)
             .h(row_h)
             .pl(px(indent))
             .pr(row_pr)

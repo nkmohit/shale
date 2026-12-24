@@ -2257,6 +2257,498 @@ fn command_palette_offers_stop_while_a_tool_call_is_pending(cx: &mut TestAppCont
 }
 
 #[gpui_kit::test]
+fn command_palette_lists_every_settings_section(cx: &mut TestAppContext) {
+    let (handle, view, _) = mount_window(cx, demo_showcase_state());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let palette = view.read(cx).palette_input().clone();
+        for tab in SettingsTab::ALL {
+            window.press(&mod_shortcut("k"), cx);
+            palette.update(cx, |input, cx| {
+                input.set_value(format!("Settings: {}", tab.label()), window, cx);
+            });
+            window.render_frame(cx);
+            window.press("enter", cx);
+            assert!(!view.read(cx).state().command_palette_open);
+            assert_eq!(view.read(cx).state().mode, AppMode::Settings);
+            assert_eq!(view.read(cx).state().settings_tab, *tab);
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn tab_stays_inside_every_open_overlay(cx: &mut TestAppContext) {
+    let (handle, view, _) = mount_window(cx, demo_showcase_state());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        type Open =
+            fn(&mut ShaleRootView, &mut gpui_kit::Window, &mut gpui_kit::Context<ShaleRootView>);
+        let overlays: [(&str, Open); 5] = [
+            ("command palette", |v, window, cx| {
+                v.open_command_palette(window, cx)
+            }),
+            ("model picker", |v, window, cx| {
+                v.open_model_picker(shale_ui::state::ModelPickerTarget::ActiveChat, window, cx)
+            }),
+            ("global search", |v, window, cx| {
+                v.open_global_search(window, cx)
+            }),
+            ("cheat-sheet", |v, window, cx| {
+                v.toggle_keyboard_cheatsheet(window, cx)
+            }),
+            ("quick ask", |v, window, cx| v.open_quick_ask(window, cx)),
+        ];
+        for (name, open) in overlays {
+            view.update(cx, |v, cx| open(v, window, cx));
+            window.render_frame(cx);
+            let trap = gpui_kit::base::active_focus_trap(window, cx)
+                .unwrap_or_else(|| panic!("{name} must trap focus"));
+            for (key, presses) in [("tab", 12), ("shift-tab", 12), ("f6", 1), ("shift-f6", 1)] {
+                for _ in 0..presses {
+                    window.press(key, cx);
+                    assert!(
+                        trap.contains_focused(window, cx),
+                        "{key} moved focus out of the {name}"
+                    );
+                }
+            }
+            window.press("escape", cx);
+            assert!(gpui_kit::base::active_focus_trap(window, cx).is_none());
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn closing_an_overlay_returns_focus_to_the_control_that_opened_it(cx: &mut TestAppContext) {
+    let (handle, view, _) = mount_window(cx, demo_showcase_state());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let pill_focused = |window: &mut gpui_kit::Window| {
+            window.find("composer-model-picker").focused() == Some(true)
+        };
+
+        // Model picker: Esc, backdrop press, and selection.
+        tab_to("composer-model-picker", window, cx);
+        window.press("enter", cx);
+        assert!(view.read(cx).state().model_picker_target.is_some());
+        window.press("escape", cx);
+        assert!(view.read(cx).state().model_picker_target.is_none());
+        assert!(pill_focused(window), "Esc must return to the model pill");
+
+        window.press("enter", cx);
+        window.click_at("model-picker-backdrop", point(px(5.), px(5.)), cx);
+        assert!(view.read(cx).state().model_picker_target.is_none());
+        assert!(pill_focused(window), "backdrop must return to the pill");
+
+        window.press("enter", cx);
+        window.press("down", cx);
+        window.press("enter", cx);
+        assert!(view.read(cx).state().model_picker_target.is_none());
+        assert!(pill_focused(window), "selection must return to the pill");
+
+        // Command palette: Esc and toggling with its own shortcut.
+        for close in ["escape".to_owned(), mod_shortcut("k")] {
+            window.press(&mod_shortcut("k"), cx);
+            assert!(view.read(cx).state().command_palette_open);
+            window.press(&close, cx);
+            assert!(!view.read(cx).state().command_palette_open);
+            assert!(pill_focused(window));
+        }
+
+        // Cheat-sheet.
+        window.press(&mod_shortcut("/"), cx);
+        assert!(view.read(cx).state().keyboard_cheatsheet_open);
+        window.press("escape", cx);
+        assert!(!view.read(cx).state().keyboard_cheatsheet_open);
+        assert!(pill_focused(window));
+
+        // Global search opened from the palette still returns to the pill, not the closed palette.
+        window.press(&mod_shortcut("k"), cx);
+        let palette = view.read(cx).palette_input().clone();
+        palette.update(cx, |input, cx| {
+            input.set_value("Search conversations", window, cx);
+        });
+        window.press("enter", cx);
+        assert!(view.read(cx).state().global_search_open);
+        window.press("escape", cx);
+        assert!(!view.read(cx).state().global_search_open);
+        assert!(pill_focused(window));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn overlay_over_quick_ask_returns_focus_through_quick_ask(cx: &mut TestAppContext) {
+    let (handle, view, _) = mount_window(cx, demo_showcase_state());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        tab_to("composer-model-picker", window, cx);
+        view.update(cx, |v, cx| v.open_quick_ask(window, cx));
+        let quick_ask = view.read(cx).quick_ask_input().clone();
+
+        // The palette stacks on Quick Ask, so closing it goes back to the Quick Ask input.
+        window.press(&mod_shortcut("k"), cx);
+        window.press("escape", cx);
+        assert!(view.read(cx).state().quick_ask_open);
+        assert!(quick_ask.read(cx).focus_handle(cx).is_focused(window));
+
+        // The cheat-sheet replaces Quick Ask, so closing it goes back to what opened Quick Ask.
+        window.press(&mod_shortcut("/"), cx);
+        assert!(!view.read(cx).state().quick_ask_open);
+        window.press("escape", cx);
+        assert_eq!(window.find("composer-model-picker").focused(), Some(true));
+    })
+    .unwrap();
+}
+
+/// Sends one bare press or release of Enter in its own window update, as a platform does. A repeat
+/// has no mark, because X11 reports none and `intercept_keystrokes` never shows it.
+fn send_enter(
+    down: bool,
+    modifiers: gpui_kit::Modifiers,
+    handle: gpui_kit::AnyWindowHandle,
+    cx: &mut TestAppContext,
+) {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let keystroke = gpui_kit::Keystroke {
+            key: "enter".into(),
+            modifiers,
+            ..Default::default()
+        };
+        let event = if down {
+            gpui_kit::PlatformInput::KeyDown(gpui_kit::KeyDownEvent {
+                keystroke,
+                is_held: false,
+                prefer_character_input: false,
+            })
+        } else {
+            gpui_kit::PlatformInput::KeyUp(gpui_kit::KeyUpEvent { keystroke })
+        };
+        window.dispatch_event(event, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+/// Opens one overlay and prepares it so that Enter runs an entry and closes it.
+type OpenReadyOverlay = fn(&Entity<ShaleRootView>, &mut gpui_kit::Window, &mut gpui_kit::App);
+
+const OVERLAYS_THAT_RUN_AN_ENTRY: [(&str, OpenReadyOverlay); 3] = [
+    ("command palette", |view, window, cx| {
+        view.update(cx, |v, cx| v.open_command_palette(window, cx));
+        let input = view.read(cx).palette_input().clone();
+        input.update(cx, |input, cx| input.set_value("Shale Light", window, cx));
+    }),
+    ("model picker", |view, window, cx| {
+        view.update(cx, |v, cx| {
+            v.open_model_picker(shale_ui::state::ModelPickerTarget::ActiveChat, window, cx);
+        });
+    }),
+    ("global search", |view, window, cx| {
+        view.update(cx, |v, cx| v.open_global_search(window, cx));
+    }),
+];
+
+fn any_of_these_overlays_open(state: &shale_ui::ShaleUiState) -> bool {
+    state.command_palette_open || state.model_picker_target.is_some() || state.global_search_open
+}
+
+/// A chat that waits for an approval, with a search hit in that same chat.
+fn approval_state_with_search_hit() -> shale_ui::ShaleUiState {
+    let mut state = demo_showcase_state();
+    state.active_tree = pending_approval_state(json!({"cmd": "ls"})).active_tree;
+    let conversation_id = state.active_tree.as_ref().unwrap().conversation().id;
+    state.search_hits.truncate(1);
+    state.search_hits[0].conversation_id = conversation_id;
+    state
+}
+
+fn has_command(
+    commands: &Arc<Mutex<Vec<AppCommand>>>,
+    matches: impl Fn(&AppCommand) -> bool,
+) -> bool {
+    commands.lock().unwrap().iter().any(matches)
+}
+
+/// Holds Enter in the open overlay until it has closed and repeated twice, then releases it.
+fn hold_enter_until_repeats(handle: gpui_kit::AnyWindowHandle, cx: &mut TestAppContext) {
+    let secondary = cx.update(|cx| gpui_kit::Modifiers::secondary_key(cx));
+    send_enter(true, Default::default(), handle, cx);
+    send_enter(true, Default::default(), handle, cx);
+    // The modifier may go down while Enter is still held.
+    send_enter(true, secondary, handle, cx);
+    send_enter(false, Default::default(), handle, cx);
+}
+
+#[gpui_kit::test]
+fn held_enter_in_an_overlay_does_not_send_the_draft(cx: &mut TestAppContext) {
+    let is_send = |command: &AppCommand| matches!(command, AppCommand::SendMessage { .. });
+    for (name, open) in OVERLAYS_THAT_RUN_AN_ENTRY {
+        let (handle, view, commands) = mount_window(cx, demo_showcase_state());
+        let composer = view.read_with(cx, |view, _| view.composer_input().clone());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            composer.update(cx, |input, cx| {
+                input.set_value("Half a prompt", window, cx);
+                input.focus(window, cx);
+            });
+            window.render_frame(cx);
+            open(&view, window, cx);
+        })
+        .unwrap();
+        hold_enter_until_repeats(handle.into(), cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            assert!(
+                !any_of_these_overlays_open(view.read(cx).state()),
+                "{name} must be closed"
+            );
+            assert!(
+                composer.read(cx).focus_handle(cx).is_focused(window),
+                "{name}"
+            );
+            assert_eq!(
+                composer.read(cx).value().as_ref(),
+                "Half a prompt",
+                "{name}"
+            );
+        })
+        .unwrap();
+        assert!(!has_command(&commands, is_send), "{name}");
+
+        // The key was released, so the next press is meant for the composer.
+        send_enter(true, Default::default(), handle.into(), cx);
+        assert!(has_command(&commands, is_send), "{name}");
+        send_enter(false, Default::default(), handle.into(), cx);
+    }
+}
+
+#[gpui_kit::test]
+fn held_enter_in_an_overlay_does_not_press_the_restored_button(cx: &mut TestAppContext) {
+    let is_approval = |command: &AppCommand| matches!(command, AppCommand::ApproveToolCall { .. });
+    for (name, open) in OVERLAYS_THAT_RUN_AN_ENTRY {
+        let (handle, view, commands) = mount_window(cx, approval_state_with_search_hit());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            tab_to("mcp-approve-btn", window, cx);
+            open(&view, window, cx);
+        })
+        .unwrap();
+        hold_enter_until_repeats(handle.into(), cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                !any_of_these_overlays_open(view.read(cx).state()),
+                "{name} must be closed"
+            );
+            assert_eq!(
+                window.find("mcp-approve-btn").focused(),
+                Some(true),
+                "{name}"
+            );
+        })
+        .unwrap();
+        assert!(!has_command(&commands, is_approval), "{name}");
+
+        send_enter(true, Default::default(), handle.into(), cx);
+        send_enter(false, Default::default(), handle.into(), cx);
+        assert!(has_command(&commands, is_approval), "{name}");
+    }
+}
+
+#[gpui_kit::test]
+fn held_enter_in_the_palette_does_not_reach_the_arena_or_the_slash_menu(cx: &mut TestAppContext) {
+    let (_, open_palette) = OVERLAYS_THAT_RUN_AN_ENTRY[0];
+
+    let mut arena_state = demo_showcase_state();
+    arena_state.mode = AppMode::Arena;
+    let (handle, view, commands) = mount_window(cx, arena_state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let arena_composer = view.read(cx).arena_composer_input().clone();
+        arena_composer.update(cx, |input, cx| {
+            input.set_value("Half a prompt", window, cx);
+            input.focus(window, cx);
+        });
+        window.render_frame(cx);
+        open_palette(&view, window, cx);
+    })
+    .unwrap();
+    hold_enter_until_repeats(handle.into(), cx);
+    let is_run = |command: &AppCommand| matches!(command, AppCommand::RunArena { .. });
+    assert!(!has_command(&commands, is_run));
+
+    // The slash menu has its own interceptor, which GPUI also runs for a stopped key.
+    let (handle, view, _commands) = mount_window(cx, demo_showcase_state());
+    let composer = view.read_with(cx, |view, _| view.composer_input().clone());
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        composer.update(cx, |input, cx| {
+            input.set_value("/arena", window, cx);
+            input.focus(window, cx);
+        });
+        window.render_frame(cx);
+        open_palette(&view, window, cx);
+    })
+    .unwrap();
+    send_enter(true, Default::default(), handle.into(), cx);
+    view.update(cx, |view, cx| {
+        assert!(!view.state().command_palette_open);
+        view.state_mut().slash_menu_open = true;
+        cx.notify();
+    });
+    send_enter(true, Default::default(), handle.into(), cx);
+    view.read_with(cx, |view, _| assert_eq!(view.state().mode, AppMode::Chat));
+    send_enter(false, Default::default(), handle.into(), cx);
+    send_enter(true, Default::default(), handle.into(), cx);
+    view.read_with(cx, |view, _| assert_eq!(view.state().mode, AppMode::Arena));
+}
+
+/// The release can go to a file dialog or to another application, which no Shale window hears.
+#[gpui_kit::test]
+fn another_key_ends_a_held_enter_whose_release_was_lost(cx: &mut TestAppContext) {
+    let (_, open_palette) = OVERLAYS_THAT_RUN_AN_ENTRY[0];
+    let (handle, view, commands) = mount_window(cx, demo_showcase_state());
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let composer = view.read(cx).composer_input().clone();
+        composer.update(cx, |input, cx| input.focus(window, cx));
+        window.render_frame(cx);
+        open_palette(&view, window, cx);
+    })
+    .unwrap();
+    send_enter(true, Default::default(), handle.into(), cx);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.input("Hello", cx);
+        window.press("end", cx);
+    })
+    .unwrap();
+    send_enter(true, Default::default(), handle.into(), cx);
+    assert!(has_command(&commands, |command| matches!(
+        command,
+        AppCommand::SendMessage { .. }
+    )));
+}
+
+#[gpui_kit::test]
+fn held_mod_enter_in_quick_ask_does_not_send_the_chat_draft(cx: &mut TestAppContext) {
+    let (handle, view, commands) = mount_window(cx, demo_showcase_state());
+    let composer = view.read_with(cx, |view, _| view.composer_input().clone());
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        composer.update(cx, |input, cx| {
+            input.set_value("Half a prompt", window, cx);
+            input.focus(window, cx);
+        });
+        window.render_frame(cx);
+        view.update(cx, |view, cx| view.open_quick_ask(window, cx));
+        window.render_frame(cx);
+        let quick_ask = view.read(cx).quick_ask_input().clone();
+        quick_ask.update(cx, |input, cx| {
+            input.set_value("What is a rope?", window, cx)
+        });
+    })
+    .unwrap();
+    let secondary = cx.update(|cx| gpui_kit::Modifiers::secondary_key(cx));
+    for _ in 0..3 {
+        send_enter(true, secondary, handle.into(), cx);
+    }
+    view.read_with(cx, |view, _| assert!(!view.state().quick_ask_open));
+    composer.read_with(cx, |input, _| {
+        assert_eq!(input.value().as_ref(), "Half a prompt");
+    });
+    assert!(!has_command(&commands, |command| matches!(
+        command,
+        AppCommand::SendMessage { .. }
+    )));
+}
+
+/// A held Enter stays usable where the focus does not move.
+#[gpui_kit::test]
+fn held_enter_still_repeats_in_the_control_it_began_in(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.send_mode = shale_core::SendMode::ModEnterSends;
+    let (handle, view, _) = mount_window(cx, state);
+    let composer = view.read_with(cx, |view, _| view.composer_input().clone());
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        composer.update(cx, |input, cx| input.focus(window, cx));
+    })
+    .unwrap();
+    for _ in 0..3 {
+        send_enter(true, Default::default(), handle.into(), cx);
+    }
+    composer.read_with(cx, |input, _| assert_eq!(input.value().as_ref(), "\n\n\n"));
+}
+
+#[gpui_kit::test]
+fn global_search_filters_work_from_the_keyboard(cx: &mut TestAppContext) {
+    let (handle, view, _) = mount_window(cx, demo_showcase_state());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        view.update(cx, |v, cx| v.open_global_search(window, cx));
+        window.render_frame(cx);
+        let input_focus = window.focused(cx).expect("search input is focused");
+        assert!(!view.read(cx).state().filtered_search_hits().is_empty());
+
+        tab_to("search-filter-assistant", window, cx);
+        window.press("enter", cx);
+        let state = view.read(cx).state();
+        assert!(
+            state.global_search_open,
+            "Enter on a filter must not open the selected hit"
+        );
+        assert_eq!(state.global_search_role_filter, Some(Role::Assistant));
+
+        tab_to("search-filter-has-code", window, cx);
+        window.press("space", cx);
+        assert!(view.read(cx).state().global_search_has_code_only);
+
+        tab_to("search-filter-all", window, cx);
+        window.press("enter", cx);
+        let state = view.read(cx).state();
+        assert_eq!(state.global_search_role_filter, None);
+        assert!(!state.global_search_has_code_only);
+
+        // A pointer press on a filter leaves focus in the search input.
+        input_focus.focus(window, cx);
+        window.click("search-filter-user", cx);
+        assert_eq!(
+            view.read(cx).state().global_search_role_filter,
+            Some(Role::User)
+        );
+        assert!(input_focus.is_focused(window));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn focus_falls_back_to_the_workspace_when_its_control_disappears(cx: &mut TestAppContext) {
+    let (handle, view, _) = mount_window(cx, demo_showcase_state());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        tab_to("sidebar-cost-meter", window, cx);
+        window.press(&mod_shortcut("b"), cx);
+        assert!(view.read(cx).state().sidebar_collapsed);
+
+        // Shortcuts only work while focus is inside the workspace view.
+        window.press(&mod_shortcut("k"), cx);
+        assert!(view.read(cx).state().command_palette_open);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn global_search_says_when_results_are_incomplete_and_repeats_itself(cx: &mut TestAppContext) {
     use shale_core::SearchIndexStatus;
 

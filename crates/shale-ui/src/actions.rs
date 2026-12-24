@@ -204,7 +204,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
     Shortcut {
         section: ShortcutSection::Navigation,
         label: "Command Palette",
-        notes: "Searches actions, conversations, models, presets, and themes",
+        notes: "Searches actions, every Settings section, conversations, models, presets, and themes",
         contexts: WORKSPACE,
         needs_explicit_choice: false,
         actions: &[keys::<OpenCommandPalette>(&["cmd-k"], &["ctrl-k"])],
@@ -247,7 +247,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
     Shortcut {
         section: ShortcutSection::Navigation,
         label: "Settings",
-        notes: "Opens the Settings workspace",
+        notes: "Opens the Settings workspace on the last section used. Move between sections with `Tab` and `↑` / `↓`, or open one from the Command Palette",
         contexts: WORKSPACE,
         needs_explicit_choice: false,
         actions: &[keys::<OpenSettings>(&["cmd-,"], &["ctrl-,"])],
