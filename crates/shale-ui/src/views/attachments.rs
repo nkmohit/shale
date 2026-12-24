@@ -24,7 +24,7 @@ use shale_core::{
 };
 
 use crate::theme::{
-    ShaleFocusRingExt as _, ShalePalette, format_bytes, format_number, text_tooltip,
+    ShaleFocusRingExt as _, ShalePalette, UiFontScale, format_bytes, format_number, text_tooltip,
 };
 use crate::views::composer::{AttachmentPreviewFingerprint, cached_attachment_preview_body};
 use crate::views::{ShaleRootView, keyed_focus_handle};
@@ -473,6 +473,7 @@ pub(crate) fn render_attachment_strip(
     if let Some(job) = strip.job {
         start_decode(view, job, cx);
     }
+    let ui = UiFontScale::from_app(cx);
     let opened_index = strip.opened.as_ref().map(|opened| opened.index);
     let mut chips = h_flex()
         .w_full()
@@ -508,13 +509,13 @@ pub(crate) fn render_attachment_strip(
                 div()
                     .min_w_0()
                     .truncate()
-                    .text_size(px(12.))
+                    .text_size(ui.px(12.))
                     .text_color(p.foreground)
                     .child(chip.name),
             );
         let details = div()
             .flex_shrink_0()
-            .text_size(px(11.))
+            .text_size(ui.px(11.))
             .font_family(mono.clone())
             .text_color(p.muted_foreground)
             .whitespace_nowrap()
@@ -579,7 +580,7 @@ pub(crate) fn render_attachment_strip(
                 .child(caption)
                 .child(details),
             None => base
-                .h(px(26.))
+                .h(ui.px(26.))
                 .px(px(8.))
                 .flex()
                 .items_center()
@@ -613,7 +614,7 @@ pub(crate) fn render_attachment_strip(
                     .border_color(p.border_subtle)
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(ui.px(11.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.muted_foreground)
                             .child(opened.name.clone()),
@@ -630,7 +631,7 @@ pub(crate) fn render_attachment_strip(
                     })
                     .child(
                         div()
-                            .text_size(px(11.5))
+                            .text_size(ui.px(11.5))
                             .font_family(mono.clone())
                             .text_color(p.foreground)
                             .child(opened.text),

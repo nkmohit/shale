@@ -116,6 +116,38 @@ fn unconfigured_profile_shows_setup_notice_that_deep_links_to_the_provider(
     .unwrap();
 }
 
+/// The composer grows with the zoom and the prose size, and the toasts stand above its buttons.
+#[gpui_kit::test]
+fn missing_key_toast_leaves_the_setup_buttons_free_at_every_size(cx: &mut TestAppContext) {
+    let (handle, view, _) = mount_window(cx, state_with_keys(&[]));
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |v, _| {
+            v.state_mut()
+                .push_notification(NotificationLevel::Error, "Stream error", MISSING_KEY);
+        });
+        for zoom in [0.85, 1.0, 1.4] {
+            for prose in [12.0, 14.0, 20.0] {
+                view.update(cx, |v, cx| {
+                    v.set_ui_font_scale(zoom, cx);
+                    v.set_prose_size_px(prose, cx);
+                });
+                window.render_frame(cx);
+                window.render_frame(cx);
+                let toast = window.find("shale-toast-stack").bounds();
+                for id in ["composer-setup-provider", "composer-switch-model"] {
+                    let button = window.find(id).bounds();
+                    assert!(
+                        toast.bottom() <= button.top() || toast.left() >= button.right(),
+                        "{id} at {button:?} is under the toast at {toast:?}, zoom {zoom}, \
+                         prose {prose}"
+                    );
+                }
+            }
+        }
+    })
+    .unwrap();
+}
+
 #[gpui_kit::test]
 fn missing_key_turn_offers_setup_actions_and_drops_actions_that_need_output(
     cx: &mut TestAppContext,
