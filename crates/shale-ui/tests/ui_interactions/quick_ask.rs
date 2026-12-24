@@ -2013,6 +2013,53 @@ fn standalone_open_in_full_chat_keeps_unfinished_answers_with_their_status(
     }
 }
 
+/// The only copy of an answer must not be cleared before its chat is stored.
+#[gpui_kit::test]
+fn answer_whose_chat_cannot_be_saved_comes_back_to_quick_ask(cx: &mut TestAppContext) {
+    for saved in [true, false] {
+        let mut state = demo_showcase_state();
+        state.quick_ask.prompt = "Explain WAL".into();
+        state.quick_ask.answered_prompt = Some("Explain WAL".into());
+        state.quick_ask.response = "It is a log.".into();
+        state.quick_ask.response_status = Some(MessageStatus::Complete);
+        state.quick_ask.error = None;
+        let (handle, view, commands) = mount_window(cx, state);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("titlebar-quick-ask", cx);
+            window.render_frame(cx);
+            window.click("quick-ask-promote", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        let (conversation_id, _, _) = only_promotion(&commands);
+        assert!(cx.update(|cx| view.read(cx).state().quick_ask.response.is_empty()));
+
+        let event = if saved {
+            let mut conversation = Conversation::new("Explain WAL");
+            conversation.id = conversation_id;
+            CoreEvent::ConversationLoaded {
+                tree: Box::new(ConversationTree::new(conversation)),
+            }
+        } else {
+            CoreEvent::QuickAskPromotionFailed {
+                conversation_id,
+                error: "disk full".into(),
+            }
+        };
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |v, cx| v.apply_core_event(event, window, cx));
+            window.click("titlebar-quick-ask", cx);
+            window.render_frame(cx);
+            let quick_ask = &view.read(cx).state().quick_ask;
+            let expected = if saved { "" } else { "It is a log." };
+            assert_eq!(quick_ask.response, expected);
+            assert_eq!(quick_ask.has_promotable_answer_for("Explain WAL"), !saved);
+        })
+        .unwrap();
+    }
+}
+
 /// Reports to `view` that the only promotion in `commands` could not be stored.
 fn fail_standalone_save(
     cx: &mut TestAppContext,

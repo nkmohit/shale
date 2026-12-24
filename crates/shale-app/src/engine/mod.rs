@@ -415,6 +415,7 @@ pub fn resolve_secret_store() -> (Arc<dyn SecretStore>, bool) {
 }
 
 /// An [`AppCommand`] tagged with the window that issued it.
+#[derive(Debug, Clone)]
 struct WindowCommand {
     /// `None` for the primary window (and single-window callers such as tests).
     window_id: Option<WindowId>,
@@ -452,6 +453,9 @@ fn is_urgent(command: &AppCommand) -> bool {
             | AppCommand::CreateConversation { .. }
             // These carry text that exists nowhere else.
             | AppCommand::StartConversation { .. }
+            | AppCommand::SendMessage { .. }
+            | AppCommand::EditAndBranch { .. }
+            | AppCommand::PromoteQuickAsk { .. }
             | AppCommand::SaveComposerDraft { .. }
             | AppCommand::AddDraftAttachment { .. }
     )
@@ -464,6 +468,9 @@ pub struct RefusedCommands {
     total: u64,
     /// Request ids of refused new conversations that no window has heard about yet.
     creations: Vec<u64>,
+    /// Refused messages, edits and Quick Ask answers. Their text exists nowhere else, so it
+    /// is given back.
+    texts: Vec<WindowCommand>,
 }
 
 impl RefusedCommands {
@@ -475,16 +482,19 @@ impl RefusedCommands {
 
     fn record(&mut self, command: &WindowCommand) {
         self.total += 1;
-        if let AppCommand::CreateConversation {
-            request_id: Some(request_id),
-            ..
-        }
-        | AppCommand::StartConversation {
-            request_id: Some(request_id),
-            ..
-        } = &command.command
-        {
-            self.creations.push(*request_id);
+        match &command.command {
+            AppCommand::CreateConversation {
+                request_id: Some(request_id),
+                ..
+            }
+            | AppCommand::StartConversation {
+                request_id: Some(request_id),
+                ..
+            } => self.creations.push(*request_id),
+            AppCommand::SendMessage { .. }
+            | AppCommand::EditAndBranch { .. }
+            | AppCommand::PromoteQuickAsk { .. } => self.texts.push(command.clone()),
+            _ => {}
         }
     }
 }

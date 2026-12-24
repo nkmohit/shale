@@ -4835,6 +4835,126 @@ fn full_command_queue_keeps_room_for_urgent_commands_in_order() {
     ));
 }
 
+fn message_commands(conversation_id: ConversationId) -> [AppCommand; 3] {
+    let (provider, model_id) = (ProviderKind::OpenAiCompatible, "model".to_owned());
+    let preset_id = shale_core::ActivePreset::None;
+    [
+        AppCommand::SendMessage {
+            conversation_id,
+            parent_id: None,
+            content: "A long message".into(),
+            attachments: Vec::new(),
+            provider_id: None,
+            provider,
+            model_id: model_id.clone(),
+            params: ModelParams::default(),
+            use_knowledge: false,
+            preset_id,
+        },
+        AppCommand::EditAndBranch {
+            conversation_id,
+            target_message_id: MessageId::new(),
+            new_content: "A long edit".into(),
+            attachments: Vec::new(),
+            provider_id: None,
+            provider,
+            model_id: model_id.clone(),
+            params: ModelParams::default(),
+            use_knowledge: false,
+            preset_id,
+        },
+        AppCommand::PromoteQuickAsk {
+            window_id: WindowId::new(),
+            conversation_id: Some(conversation_id),
+            prompt: "Question".into(),
+            response: "Answer".into(),
+            response_status: Some(MessageStatus::Complete),
+            unsent_draft: None,
+            provider,
+            model_id,
+            params: ModelParams::default(),
+            usage: None,
+            latency: None,
+            preset_id,
+        },
+    ]
+}
+
+/// A refused message, edit or Quick Ask answer must not be lost, because the window has
+/// already let go of its text.
+#[tokio::test]
+async fn text_that_a_full_queue_refuses_is_given_back() {
+    let (mut state, mut events) = test_engine_state();
+    Arc::get_mut(&mut state)
+        .expect("nobody else holds the state")
+        .config
+        .auto_detect_local = false;
+    let conversation = shale_core::Conversation::new("Existing");
+    let chat = conversation.id;
+    state.store.create_conversation(&conversation).unwrap();
+
+    let (commands, cmd_rx) = CommandSender::channel();
+    fill_queue(&commands, &ordinary_command());
+    for command in message_commands(chat) {
+        commands
+            .send(command)
+            .expect("text may use the reserved slots");
+    }
+    drop(cmd_rx);
+
+    let (commands, cmd_rx) = CommandSender::channel();
+    fill_queue(&commands, &ordinary_command());
+    fill_queue(&commands, &urgent_command());
+    for command in message_commands(chat) {
+        commands.send(command).expect_err("the queue is full");
+    }
+    let engine = tokio::spawn(run_engine_loop(
+        Arc::clone(&state),
+        cmd_rx,
+        commands.refused_tx.clone(),
+        None,
+    ));
+    let (mut message, mut edit, mut answer) = (false, false, false);
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !(message && edit && answer) {
+            match events.recv().await.expect("engine runs") {
+                CoreEvent::SendRejected { conversation_id } => message |= conversation_id == chat,
+                CoreEvent::EditRejected { content, .. } => edit |= content == "A long edit",
+                CoreEvent::QuickAskPromotionFailed {
+                    conversation_id, ..
+                } => answer |= conversation_id == chat,
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("the text comes back");
+
+    commands
+        .send(AppCommand::LoadComposerDraft {
+            window_id: WindowId::new(),
+            conversation_id: Some(chat),
+            request_seq: 1,
+            take_new_chat_draft: false,
+        })
+        .expect("the queue is empty again");
+    let draft = tokio::time::timeout(Duration::from_secs(20), async {
+        loop {
+            if let CoreEvent::ComposerDraftLoaded { draft, .. } =
+                events.recv().await.expect("engine runs")
+            {
+                break draft;
+            }
+        }
+    })
+    .await
+    .expect("the draft arrives");
+    assert_eq!(draft.text, "A long message");
+
+    state.shutdown.cancel();
+    engine.await.expect("engine loop");
+}
+
 /// Issue #292: windows that stop reading, or are gone, must not slow down the engine, the
 /// other windows or the exit, and refused commands are reported once there is room again.
 #[tokio::test]
