@@ -4,7 +4,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, CoreResult};
-use crate::ids::ArenaSessionId;
+use crate::ids::{ArenaSessionId, ProviderId};
 use crate::provider::{ModelParams, ProviderKind, ResponseLatency, TokenUsage};
 use crate::tree::MessageStatus;
 
@@ -15,6 +15,9 @@ pub const MAX_ARENA_COLUMNS: usize = 4;
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ArenaColumn {
     pub model_id: String,
+    /// Provider instance the column was routed to, when the target pinned one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<ProviderId>,
     pub provider_kind: ProviderKind,
     pub params: ModelParams,
     pub content: String,
@@ -39,6 +42,7 @@ impl ArenaColumn {
     ) -> Self {
         Self {
             model_id: model_id.into(),
+            provider_id: None,
             provider_kind,
             params,
             content: String::new(),

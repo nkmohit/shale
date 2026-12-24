@@ -629,6 +629,84 @@ fn unclosed_math_card_wraps_long_text_at_900x600(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn mermaid_subgraphs_and_composite_states_render_titled_containers(cx: &mut TestAppContext) {
+    let mut state = shale_ui::demo_math_mermaid_state();
+    let conv_id = state.active_tree.as_ref().unwrap().conversation().id;
+    let parent_id = state.active_messages().last().map(|m| m.id);
+    let grouped = shale_core::Message::assistant(
+        conv_id,
+        parent_id,
+        ProviderKind::Anthropic,
+        "claude-sonnet-4-20250514",
+        "Flow:\n\n```mermaid\nflowchart LR\n subgraph api [API Layer]\n A-->B\n end\n subgraph db [DB]\n C\n end\n api --> db\n```\n\nState:\n\n```mermaid\nstateDiagram-v2\n state Running {\n [*] --> Sub\n }\n state split <<fork>>\n Running --> split\n```",
+        MessageStatus::Complete,
+    );
+    if let Some(tree) = &mut state.active_tree {
+        let _ = tree.insert_message(grouped);
+    }
+
+    let (handle, view, _) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        let scroller = view.read(cx).scroller().clone();
+        scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+        window.render_frame(cx);
+
+        let label_of = |window: &mut gpui_kit::Window, id: &'static str| {
+            window.find(id).label().map(|label| label.to_string())
+        };
+        assert_eq!(
+            label_of(window, "mermaid-card-r2-b1").as_deref(),
+            Some("Mermaid flowchart · LR (3 nodes · 2 edges · 2 groups)")
+        );
+        assert_eq!(
+            label_of(window, "mermaid-group-r2-b1-0").as_deref(),
+            Some("API Layer")
+        );
+        assert_eq!(
+            label_of(window, "mermaid-group-r2-b1-1").as_deref(),
+            Some("DB")
+        );
+        assert_eq!(
+            label_of(window, "mermaid-group-r2-b3-0").as_deref(),
+            Some("Running")
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn reply_badge_counts_unspaced_scripts_when_usage_is_missing(cx: &mut TestAppContext) {
+    let mut state = shale_ui::ShaleUiState::default();
+    state.mode = AppMode::Chat;
+    let conv = Conversation::new("Japanese reply without usage");
+    let user = Message::user(conv.id, None, "Say something in Japanese.");
+    let reply_text = "日本語のテキストを入力してください。これはテストです。";
+    let reply = Message::assistant(
+        conv.id,
+        Some(user.id),
+        ProviderKind::OpenAiCompatible,
+        "local-model",
+        reply_text,
+        MessageStatus::Complete,
+    );
+    state.active_tree =
+        Some(ConversationTree::from_messages(conv, vec![user, reply]).expect("valid tree"));
+    let (handle, _view, _) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        // 27 characters, two of them full stops.
+        let tokens = shale_core::estimate_tokens(reply_text);
+        assert_eq!(tokens, 27);
+        assert_eq!(
+            window.find("msg-word-token-badge-1").label(),
+            Some(format!("25 words · {tokens} tok").as_str())
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn stopped_message_renders_badge_partial_usage_continue_action_and_never_zero_tps(
     cx: &mut TestAppContext,
 ) {
@@ -1123,6 +1201,58 @@ fn streaming_caret_appears_during_active_streaming_and_clears_on_complete(cx: &m
 }
 
 #[gpui_kit::test]
+fn composer_followup_during_compaction_defers_parent_resolution_to_engine(cx: &mut TestAppContext) {
+    let mut state = shale_ui::ShaleUiState::default();
+    let conv = shale_core::Conversation::new("Compacting Thread");
+    let conv_id = conv.id;
+    let u1 = shale_core::Message::user(conv_id, None, "Long earlier prompt");
+    let a1 = shale_core::Message::assistant(
+        conv_id,
+        Some(u1.id),
+        shale_core::ProviderKind::Anthropic,
+        "claude-sonnet-4-20250514",
+        "Long earlier reply",
+        shale_core::MessageStatus::Complete,
+    );
+    let tree = shale_core::ConversationTree::from_messages(conv, vec![u1, a1.clone()])
+        .expect("build conversation tree");
+    state.active_tree = Some(tree);
+    state.rebuild_active_path_cache();
+    state.begin_compaction(conv_id);
+
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let composer = view.read(cx).composer_input().clone();
+        composer.update(cx, |s, cx| {
+            s.set_value("Follow-up sent while compacting", window, cx);
+        });
+        window.render_frame(cx);
+        commands.lock().unwrap().clear();
+
+        window.click("composer-send-btn", cx);
+        let emitted: Vec<AppCommand> = commands.lock().unwrap().drain(..).collect();
+        assert_eq!(emitted.len(), 1);
+        assert!(
+            matches!(
+                &emitted[0],
+                AppCommand::SendMessage {
+                    conversation_id,
+                    parent_id: None,
+                    content,
+                    ..
+                } if *conversation_id == conv_id && content == "Follow-up sent while compacting"
+            ),
+            "ordinary composer follow-ups must defer parent_id (None) to the engine instead of snapshotting pre-compaction leaf {:?}, got {:?}",
+            a1.id,
+            emitted[0]
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn active_citation_eviction_remeasures_both_evicted_and_incoming_scroller_rows(
     cx: &mut TestAppContext,
 ) {
@@ -1168,13 +1298,14 @@ fn active_citation_eviction_remeasures_both_evicted_and_incoming_scroller_rows(
             .map(|c_ix| shale_core::KnowledgeCitation {
                 citation_index: c_ix,
                 folder_id: "docs".into(),
+                folder_name: "docs".into(),
                 relative_path: format!("notes/source-{ix}-{c_ix}.md"),
                 start_line: 10 * c_ix,
                 end_line: 10 * c_ix + 12,
                 excerpt: format!(
                     "Detailed retrieved excerpt #{c_ix} for turn {ix} covering virtual list row invalidation."
                 ),
-                score: 0.94,
+                score: 0.94, url: None,
             })
             .collect();
         state.apply_core_event(CoreEvent::KnowledgeCitationsLoaded {
@@ -1251,6 +1382,7 @@ fn active_citation_eviction_remeasures_both_evicted_and_incoming_scroller_rows(
                         citations: vec![shale_core::KnowledgeCitation {
                             citation_index: 1,
                             folder_id: "docs".into(),
+                            folder_name: "docs".into(),
                             relative_path: "notes/incoming-257.md".into(),
                             start_line: 1,
                             end_line: 20,
@@ -1258,6 +1390,7 @@ fn active_citation_eviction_remeasures_both_evicted_and_incoming_scroller_rows(
                                 "Incoming 257th citation that evicts the oldest active citation."
                                     .into(),
                             score: 0.96,
+                            url: None,
                         }],
                     },
                     window,
@@ -1453,4 +1586,106 @@ fn message_header_timestamps_render_in_local_timezone_and_preserve_utc(cx: &mut 
         assert!(window.try_find("msg-timestamp-2").is_none());
     })
     .unwrap();
+}
+
+/// Builds a prompt with a finished reply (viewed) and a regenerated sibling still streaming.
+fn viewing_old_reply_while_sibling_streams() -> (
+    shale_ui::ShaleUiState,
+    shale_core::ConversationId,
+    shale_core::MessageId,
+    shale_core::MessageId,
+) {
+    let conv = Conversation::new("Compare replies");
+    let conv_id = conv.id;
+    let mut tree = ConversationTree::new(conv);
+    let prompt_id = tree
+        .insert_message(Message::user(conv_id, None, "Explain ownership"))
+        .expect("insert prompt");
+    let mut insert_reply = |text: &str, status| {
+        tree.insert_message(Message::assistant(
+            conv_id,
+            Some(prompt_id),
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-20250514",
+            text,
+            status,
+        ))
+        .expect("insert reply")
+    };
+    let old_id = insert_reply("Old answer", MessageStatus::Complete);
+    let live_id = insert_reply("New ans", MessageStatus::Streaming);
+    tree.switch_to_branch(old_id).expect("view old reply");
+    let mut state = shale_ui::ShaleUiState::default();
+    state.active_tree = Some(tree);
+    (state, conv_id, old_id, live_id)
+}
+
+#[gpui_kit::test]
+fn sibling_counter_marks_reply_generating_on_another_branch(cx: &mut TestAppContext) {
+    let (state, conv_id, _, live_id) = viewing_old_reply_while_sibling_streams();
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(window.find("branch-counter").label(), Some("1/2"));
+        assert_eq!(
+            window.find("branch-generating").label(),
+            Some("generating…")
+        );
+        assert_eq!(
+            window.find("composer-stop-btn").label(),
+            Some("Stop generation"),
+            "Stop must stay reachable while another branch generates"
+        );
+
+        // On the streaming branch the message itself shows progress, so the marker goes away.
+        window.click("branch-next", cx);
+        window.render_frame(cx);
+        assert_eq!(window.find("branch-counter").label(), Some("2/2"));
+        assert!(window.try_find("branch-generating").is_none());
+
+        window.click("branch-prev", cx);
+        window.render_frame(cx);
+        view.update(cx, |root, cx| {
+            root.apply_core_event(
+                CoreEvent::ToolApprovalRequested {
+                    conversation_id: conv_id,
+                    message_id: live_id,
+                    tool_call: ToolCallRecord::pending("fs", "read", serde_json::json!({})),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("branch-generating").label(),
+            Some("approval needed")
+        );
+
+        window.click("composer-stop-btn", cx);
+        view.update(cx, |root, cx| {
+            root.apply_core_event(
+                CoreEvent::StreamFinished {
+                    conversation_id: conv_id,
+                    message_id: live_id,
+                    usage: None,
+                    latency: None,
+                    status: MessageStatus::Cancelled,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("branch-generating").is_none());
+        assert!(window.try_find("composer-stop-btn").is_none());
+    })
+    .unwrap();
+
+    assert!(commands.lock().unwrap().iter().any(|cmd| matches!(
+        cmd,
+        AppCommand::StopGeneration { conversation_id, message_id }
+            if *conversation_id == conv_id && *message_id == Some(live_id)
+    )));
 }

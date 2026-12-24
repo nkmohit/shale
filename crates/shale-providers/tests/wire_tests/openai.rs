@@ -94,8 +94,10 @@ async fn openai_split_multibyte_utf8_empty_choices_usage_and_parallel_tools() {
                 ..
             } => calls.push((provider_call_id, name, arguments)),
             StreamPart::Usage(u) => usage = Some(u),
+            StreamPart::WebCitation(page) => panic!("unexpected citation: {page:?}"),
+            StreamPart::ReplayState { state, .. } => panic!("unexpected replay state: {state}"),
             StreamPart::Finish(f) => finish = Some(f),
-            StreamPart::Reasoning(_) => {}
+            StreamPart::OutputStarted | StreamPart::Reasoning(_) => {}
         }
     }
 
@@ -167,6 +169,7 @@ async fn openai_reasoning_model_request_shape_and_stream_options_fallback() {
             max_tokens: Some(4096),
             reasoning_effort: Some(ReasoningEffort::High),
             system_prompt: None,
+            local_only: false,
         },
     );
 

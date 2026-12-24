@@ -9,6 +9,7 @@ use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::mcp::upsert_tool_call_record;
+use super::stream_recovery::recover_panicked_stream;
 use super::tree_cache::reconcile_orphaned_streaming_messages;
 use super::*;
 
@@ -50,6 +51,28 @@ impl StreamRegistry {
         }
     }
 
+    /// Overlays the live (or just finished) stream message onto a possibly older snapshot.
+    fn overlay_onto_tree(&self, conversation_id: ConversationId, tree: &mut ConversationTree) {
+        if let Some(active) = self.active.get(&conversation_id)
+            && let Some(msg) = tree.get_mut(active.message_id)
+        {
+            msg.content.clone_from(&active.content);
+            msg.reasoning.clone_from(&active.reasoning);
+            msg.tool_calls.clone_from(&active.tool_calls);
+            msg.status = MessageStatus::Streaming;
+        } else if let Some(term) = self.last_terminal.get(&conversation_id)
+            && let Some(msg) = tree.get_mut(term.message.id)
+            && msg.status.is_in_progress()
+        {
+            msg.content.clone_from(&term.message.content);
+            msg.reasoning.clone_from(&term.message.reasoning);
+            msg.tool_calls.clone_from(&term.message.tool_calls);
+            msg.usage = term.message.usage;
+            msg.latency = term.message.latency;
+            msg.status = term.message.status.clone();
+        }
+    }
+
     fn record_terminal(&mut self, conversation_id: ConversationId, message: Message) {
         self.next_terminal_seq = self.next_terminal_seq.saturating_add(1);
         let seq = self.next_terminal_seq;
@@ -74,10 +97,48 @@ pub(super) struct ActiveStreamGuard {
     pub(super) conversation_id: ConversationId,
     pub(super) message_id: MessageId,
     pub(super) done_tx: watch::Sender<bool>,
+    /// The message as it was when streaming began, used to rebuild it after a panic.
+    pub(super) initial_message: Message,
+    pub(super) suppress_events: Arc<AtomicBool>,
+    pub(super) persist_lock: Arc<AsyncMutex<()>>,
+}
+
+impl ActiveStreamGuard {
+    /// Settles the message after a panic, unless it was already finished.
+    ///
+    /// Without this the message would stay in its streaming state until restart.
+    /// The registry entry is kept until then so that a follow-up command still
+    /// waits for this message to settle.
+    fn finish_after_panic(&self, runtime: &tokio::runtime::Handle) {
+        let state = Arc::clone(&self.state);
+        let mut message = self.initial_message.clone();
+        let was_live = state.copy_active_stream_into(&mut message);
+        let suppress_events = Arc::clone(&self.suppress_events);
+        let persist_lock = Arc::clone(&self.persist_lock);
+        let done_tx = self.done_tx.clone();
+        runtime.spawn(async move {
+            recover_panicked_stream(
+                &state,
+                &mut message,
+                was_live,
+                &suppress_events,
+                &persist_lock,
+            )
+            .await;
+            state.remove_active_stream(message.conversation_id, message.id);
+            let _ = done_tx.send(true);
+        });
+    }
 }
 
 impl Drop for ActiveStreamGuard {
     fn drop(&mut self) {
+        if std::thread::panicking()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            self.finish_after_panic(&runtime);
+            return;
+        }
         self.state
             .remove_active_stream(self.conversation_id, self.message_id);
         let _ = self.done_tx.send(true);
@@ -210,6 +271,23 @@ impl EngineState {
                 prev.cancel.cancel();
             }
         }
+    }
+
+    /// Overwrites `message` with the content streamed for it so far.
+    ///
+    /// Returns `false` and leaves `message` alone if its stream is not registered
+    /// any more, so the caller cannot mistake an outdated copy for the live text.
+    fn copy_active_stream_into(&self, message: &mut Message) -> bool {
+        if let Ok(reg) = self.streams.lock()
+            && let Some(active) = reg.active.get(&message.conversation_id)
+            && active.message_id == message.id
+        {
+            message.content.clone_from(&active.content);
+            message.reasoning.clone_from(&active.reasoning);
+            message.tool_calls.clone_from(&active.tool_calls);
+            return true;
+        }
+        false
     }
 
     pub(super) fn remove_active_stream(
@@ -426,24 +504,43 @@ impl EngineState {
         let Ok(reg) = self.streams.lock() else {
             return;
         };
-        if let Some(active) = reg.active.get(&conversation_id)
-            && let Some(msg) = tree.get_mut(active.message_id)
-        {
-            msg.content.clone_from(&active.content);
-            msg.reasoning.clone_from(&active.reasoning);
-            msg.tool_calls.clone_from(&active.tool_calls);
-            msg.status = MessageStatus::Streaming;
-        } else if let Some(term) = reg.last_terminal.get(&conversation_id)
-            && let Some(msg) = tree.get_mut(term.message.id)
-            && msg.status.is_in_progress()
-        {
-            msg.content.clone_from(&term.message.content);
-            msg.reasoning.clone_from(&term.message.reasoning);
-            msg.tool_calls.clone_from(&term.message.tool_calls);
-            msg.usage = term.message.usage;
-            msg.latency = term.message.latency;
-            msg.status = term.message.status.clone();
+        reg.overlay_onto_tree(conversation_id, tree);
+    }
+
+    /// Emits a tree whose viewed branch was just changed, with live stream content overlaid.
+    ///
+    /// The stream may still be running, so (as in
+    /// [`Self::overlay_and_emit_selected_conversation`]) the snapshot is built and emitted under
+    /// the registry lock: a delta is either contained in it or delivered after it, never both.
+    pub(super) fn overlay_and_emit_activated_branch(
+        &self,
+        conversation_id: ConversationId,
+        mut tree: ConversationTree,
+    ) {
+        let Ok(reg) = self.streams.lock() else {
+            return;
+        };
+        if reg.deleted_conversations.contains(&conversation_id) {
+            return;
         }
+        reg.overlay_onto_tree(conversation_id, &mut tree);
+        self.emit(CoreEvent::ConversationUpdated {
+            conversation: tree.conversation().clone(),
+        });
+        self.emit(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree),
+        });
+    }
+
+    /// Returns the lock serializing SQLite writes of the conversation's live stream, if any.
+    pub(super) fn active_stream_persist_lock(
+        &self,
+        conversation_id: ConversationId,
+    ) -> Option<Arc<AsyncMutex<()>>> {
+        let reg = self.streams.lock().ok()?;
+        reg.active
+            .get(&conversation_id)
+            .map(|active| Arc::clone(&active.persist_lock))
     }
 
     pub(super) fn overlay_and_emit_selected_conversation(

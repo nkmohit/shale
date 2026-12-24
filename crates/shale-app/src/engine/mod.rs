@@ -13,6 +13,7 @@ mod compaction;
 mod conversations;
 mod costs;
 mod dispatch;
+mod image_metadata;
 mod import_export;
 mod knowledge;
 mod mcp;
@@ -20,27 +21,34 @@ mod models;
 mod providers;
 mod quick_ask;
 mod scheduler;
+mod secret_upgrade;
 mod settings;
+mod stream_recovery;
 mod streaming;
 mod titles;
 mod tree_cache;
 mod turns;
+mod web_tools;
 
+#[cfg(test)]
+mod panic_tests;
 #[cfg(test)]
 mod tests;
 
 pub use mcp::{clear_pause_after_tool_persist, pause_after_tool_persist};
+pub use settings::persisted_quick_ask_shortcut;
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use shale_core::{
-    AppCommand, AppPreferences, ArenaSessionId, ConversationId, CoreEvent, CostPeriod, ModelInfo,
-    NotificationLevel, ProviderId, ProviderKind, SecretStore,
+    AppCommand, AppPreferences, ArenaSessionId, ConversationId, CoreEvent, CostPeriod,
+    DiscoveredRuntimeSummary, ModelInfo, NotificationLevel, ProviderId, ProviderKind, SecretStore,
+    WindowId,
 };
 use shale_mcp::{McpManager, ToolOutputBudget};
 use shale_providers::{DEFAULT_COALESCE_WINDOW, HttpClientPool, LocalRuntimeTarget};
@@ -49,11 +57,14 @@ use tokio::runtime::{Builder as RuntimeBuilder, Handle as RuntimeHandle, Runtime
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
+use crate::diagnostics::PanicNotice;
+use crate::hotkey::HotkeyRequestSender;
 use crate::rss::sample_process_rss_bytes;
 
 use self::arena::ArenaRun;
 use self::bootstrap::run_engine_loop;
 use self::costs::{BudgetAlertState, CostSummaryCache};
+use self::mcp::SavedAlwaysAllow;
 use self::models::initial_model_catalog_map;
 use self::providers::ProviderClientCache;
 use self::quick_ask::QuickAskRun;
@@ -106,6 +117,10 @@ const TRUNCATED_TOOL_CALL_REASON: &str = "The model output was cut off by the to
 const INVALID_TOOL_ARGUMENTS_REASON: &str =
     "Tool call arguments were incomplete or not a JSON object. The tool was not executed.";
 
+/// Shown on a response whose streaming task panicked.
+const STREAM_PANIC_ERROR: &str =
+    "An internal error interrupted this response. The text received so far was kept.";
+
 /// Shown when a content filter aborted the turn before tool calls can be trusted.
 const FILTERED_TOOL_CALL_REASON: &str =
     "The model output was stopped by a content filter. The tool was not executed.";
@@ -129,6 +144,9 @@ pub struct EngineConfig {
     /// Optional release endpoint override (used in tests against local loopback mock servers).
     /// When `None`, manual update checks target `DEFAULT_GITHUB_RELEASE_URL`.
     pub update_endpoint_override: Option<String>,
+    /// Optional base64 minisign public key replacing the compiled-in release
+    /// signing key (used in tests, which sign mock releases with throwaway keys).
+    pub update_public_key_override: Option<String>,
     /// Optional custom local runtime discovery targets (used in tests against loopback servers).
     pub local_discovery_targets: Option<Vec<LocalRuntimeTarget>>,
     /// Optional default export directory override for bare relative export filenames.
@@ -140,6 +158,16 @@ pub struct EngineConfig {
     /// When `None`, derived from the active model's context window (falling back
     /// to [`ToolOutputBudget::default`]).
     pub tool_output_budget: Option<ToolOutputBudget>,
+    /// Optional base URL replacing the selected web search backend's endpoint
+    /// (used in tests against local loopback mock servers).
+    pub web_search_endpoint_override: Option<String>,
+    /// Treats every endpoint as able to run provider-native web search (used in
+    /// tests against local loopback mock servers).
+    pub force_native_web_search_support: bool,
+    /// Channel to the app's single global hotkey daemon. The engine never owns a
+    /// daemon itself; when `None` (headless or tests), hotkey commands report an
+    /// inactive status.
+    pub hotkey_requests: Option<HotkeyRequestSender>,
 }
 
 impl Default for EngineConfig {
@@ -151,10 +179,14 @@ impl Default for EngineConfig {
             coalesce_window: DEFAULT_COALESCE_WINDOW,
             rss_poll_interval: DEFAULT_RSS_POLL_INTERVAL,
             update_endpoint_override: None,
+            update_public_key_override: None,
             local_discovery_targets: None,
             export_dir_override: None,
             quick_ask_mode: false,
             tool_output_budget: None,
+            web_search_endpoint_override: None,
+            force_native_web_search_support: false,
+            hotkey_requests: None,
         }
     }
 }
@@ -164,6 +196,13 @@ impl EngineConfig {
     #[must_use]
     pub fn with_update_endpoint(mut self, endpoint: impl Into<String>) -> Self {
         self.update_endpoint_override = Some(endpoint.into());
+        self
+    }
+
+    /// Sets the minisign public key trusted to sign the release checksum manifest.
+    #[must_use]
+    pub fn with_update_public_key(mut self, public_key: impl Into<String>) -> Self {
+        self.update_public_key_override = Some(public_key.into());
         self
     }
 
@@ -223,6 +262,8 @@ pub struct EngineHandle {
     shutdown_token: CancellationToken,
     engine_loop_handle: Option<tokio::task::JoinHandle<()>>,
     runtime: Option<Runtime>,
+    state: Weak<EngineState>,
+    runtime_handle: RuntimeHandle,
 }
 
 impl EngineHandle {
@@ -391,18 +432,24 @@ struct EngineState {
     selection_seq: AtomicU64,
     active_arenas: Mutex<HashMap<ArenaSessionId, ArenaRun>>,
     active_arena_count: Arc<AtomicUsize>,
-    active_quick_ask: Mutex<Option<QuickAskRun>>,
+    /// In-flight Quick Ask streams, at most one per window.
+    active_quick_asks: Mutex<HashMap<WindowId, QuickAskRun>>,
     model_catalog: Mutex<HashMap<ProviderKind, Vec<ModelInfo>>>,
     model_catalog_by_provider: Mutex<HashMap<ProviderId, Vec<ModelInfo>>>,
+    /// Result of the last scan for local servers, for windows that open later.
+    last_runtime_scan: Mutex<Option<Vec<DiscoveredRuntimeSummary>>>,
     provider_cache: Mutex<ProviderClientCache>,
     http_client_pool: Arc<HttpClientPool>,
-    saved_always_allow: Mutex<Vec<String>>,
+    saved_always_allow: Mutex<SavedAlwaysAllow>,
+    /// What the user withdrew `Always allow` from, either one tool key or the id of
+    /// an edited or deleted server, with the number of withdrawals whose turn on
+    /// the preferences lane has not finished. None of these can be granted.
+    pending_always_allow_revocations: Mutex<HashMap<String, usize>>,
     preferences: Mutex<AppPreferences>,
     manually_renamed_conversations: Mutex<HashSet<ConversationId>>,
     budget_alert_state: Mutex<BudgetAlertState>,
     active_cost_period: Mutex<CostPeriod>,
     cost_cache: Mutex<Option<CostSummaryCache>>,
-    hotkey_daemon: Arc<Mutex<crate::hotkey::HotkeyDaemon>>,
     rss_bytes: Arc<AtomicU64>,
 }
 
@@ -457,11 +504,12 @@ impl ShaleEngine {
             }
         };
 
-        let (hotkey_daemon, _hotkey_rx) = crate::hotkey::HotkeyDaemon::with_default_backend();
         let state = Arc::new(EngineState {
             store,
             secrets,
-            mcp: Arc::new(McpManager::new()),
+            mcp: Arc::new(McpManager::with_builtin_tools(
+                self::web_tools::builtin_web_tool_specs(),
+            )),
             event_tx,
             event_broadcast_tx: event_broadcast_tx.clone(),
             config,
@@ -477,18 +525,19 @@ impl ShaleEngine {
             selection_seq: AtomicU64::new(0),
             active_arenas: Mutex::new(HashMap::new()),
             active_arena_count: Arc::clone(&active_arena_count),
-            active_quick_ask: Mutex::new(None),
+            active_quick_asks: Mutex::new(HashMap::new()),
             model_catalog: Mutex::new(initial_model_catalog_map()),
             model_catalog_by_provider: Mutex::new(HashMap::new()),
+            last_runtime_scan: Mutex::new(None),
             provider_cache: Mutex::new(ProviderClientCache::default()),
             http_client_pool: Arc::new(HttpClientPool::new()),
-            saved_always_allow: Mutex::new(Vec::new()),
+            saved_always_allow: Mutex::new(SavedAlwaysAllow::default()),
+            pending_always_allow_revocations: Mutex::new(HashMap::new()),
             preferences: Mutex::new(AppPreferences::default()),
             manually_renamed_conversations: Mutex::new(HashSet::new()),
             budget_alert_state: Mutex::new(BudgetAlertState::default()),
             active_cost_period: Mutex::new(CostPeriod::Last30Days),
             cost_cache: Mutex::new(None),
-            hotkey_daemon: Arc::new(Mutex::new(hotkey_daemon)),
             rss_bytes: Arc::clone(&rss_bytes),
         });
 
@@ -508,6 +557,13 @@ impl ShaleEngine {
                 }
             }
         });
+
+        // Tell the user about panics in any background task. The `JoinError` branches
+        // throughout the engine log the failed operation, but many tasks are detached.
+        rt.spawn(report_panics_to_user(
+            Arc::clone(&state),
+            crate::diagnostics::subscribe_panic_notices(),
+        ));
 
         // Dedicated single-flight latest-wins search worker (caps concurrent searches to 1).
         let search_state = Arc::clone(&state);
@@ -530,8 +586,41 @@ impl ShaleEngine {
             shutdown_token: shutdown,
             engine_loop_handle: Some(engine_loop_handle),
             runtime: None,
+            state: Arc::downgrade(&state),
+            runtime_handle: rt.clone(),
         };
         (handle, event_rx)
+    }
+}
+
+async fn report_panics_to_user(
+    state: Arc<EngineState>,
+    mut notices: broadcast::Receiver<PanicNotice>,
+) {
+    loop {
+        let notice = tokio::select! {
+            biased;
+            _ = state.shutdown.cancelled() => break,
+            received = notices.recv() => match received {
+                Ok(notice) => notice,
+                // Missed notices are duplicates as far as the user is concerned.
+                Err(broadcast::error::RecvError::Lagged(_)) => continue,
+                Err(broadcast::error::RecvError::Closed) => break,
+            },
+        };
+        let details = notice.crash_report.map_or_else(String::new, |path| {
+            format!(
+                " A crash report without message text was saved to {}.",
+                path.display()
+            )
+        });
+        state.notify(
+            NotificationLevel::Error,
+            "Background Task Failed",
+            format!(
+                "An internal error stopped a background task, so its last operation may be incomplete.{details} Restart Shale if something stops responding."
+            ),
+        );
     }
 }
 
@@ -556,6 +645,17 @@ impl EngineState {
             title: title.into(),
             message: message.into(),
         });
+    }
+
+    /// Warns about images that were left out of a message. Does nothing if there are none.
+    fn notify_images_not_sent(&self, omitted: &[String]) {
+        if !omitted.is_empty() {
+            self.notify(
+                NotificationLevel::Warning,
+                "Image Not Sent",
+                omitted.join("\n"),
+            );
+        }
     }
 
     fn report_persistence_error(&self, context: &str, err: impl std::fmt::Display) {

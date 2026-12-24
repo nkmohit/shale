@@ -23,15 +23,12 @@ use shale_core::{
     estimate_attachment_tokens,
 };
 
-use crate::state::{
-    MentionEntry, ModelPickerTarget, SendMode, ShaleUiState, SlashMenuItem, short_preset_label,
-};
+use crate::state::{MentionEntry, SendMode, ShaleUiState, SlashMenuItem};
 use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, focus_ring_shadow, format_bytes, format_number,
     format_usd, kbd_chip, platform_shortcut, popover_shadow, provider_dot, tabular_mono_features,
     text_tooltip,
 };
-use crate::views::provider_setup::ProviderSetupTarget;
 use crate::views::{ShaleRootView, keyed_focus_handle};
 
 /// Center pane width below which the composer toolbar uses compact pill widths.
@@ -280,14 +277,11 @@ impl ShaleRootView {
 
         let model_label = self.state.active_model_short_name();
         let provider = self.state.active_provider;
-        let preset_name = self
-            .state
-            .active_preset()
-            .map(|pr| short_preset_label(&pr.name))
-            .unwrap_or_else(|| "General".into());
+        let preset_name = self.state.active_preset_label();
         let preset_slot = self
             .state
             .active_preset()
+            .filter(|_| self.state.is_active_preset_in_force())
             .and_then(|pr| pr.hotkey_slot)
             .map(|s| {
                 if cfg!(target_os = "macos") {
@@ -853,20 +847,6 @@ impl ShaleRootView {
             );
         }
 
-        if let Some(message) = self.state.active_provider_setup_notice() {
-            card = card.child(self.render_provider_setup_notice(
-                "composer",
-                message,
-                ProviderSetupTarget {
-                    provider_id: self.state.active_provider_id,
-                    provider: self.state.active_provider,
-                    picker: ModelPickerTarget::ActiveChat,
-                    offer_rescan: self.state.active_provider.is_local(),
-                },
-                cx,
-            ));
-        }
-
         if self.state.pending_over_budget_confirm {
             let spend = self.state.monthly_cost_summary().total_cost_usd;
             let limit = self.state.monthly_budget_usd;
@@ -1211,6 +1191,7 @@ impl ShaleRootView {
         }
 
         let attach_btn_focus = keyed_focus_handle("focus-composer-attach", window, cx);
+        let web_toggle = self.render_composer_web_toggle(window, cx);
         let model_picker_focus = keyed_focus_handle("focus-composer-model-picker", window, cx);
         let preset_pill_focus = keyed_focus_handle("focus-composer-preset-pill", window, cx);
         let mcp_toggle_focus = keyed_focus_handle("focus-composer-mcp-toggle", window, cx);
@@ -1395,6 +1376,7 @@ impl ShaleRootView {
                                             .text_color(p.muted_foreground),
                                     ),
                             )
+                            .child(web_toggle)
                             .child(
                                 div()
                                     .id("composer-model-picker")
@@ -1678,6 +1660,10 @@ impl ShaleRootView {
                             shale_core::BudgetStatus::Warning => p.warning,
                             shale_core::BudgetStatus::Critical => p.danger,
                         };
+                        let compact_chip_text = match next_budget.status {
+                            shale_core::BudgetStatus::Warning => p.warning_on_tint,
+                            _ => gauge_color,
+                        };
                         let gauge_pct_display = next_budget.utilization_pct.round() as u64;
                         let gauge_ratio =
                             (next_budget.utilization_pct / 100.0).clamp(0.0, 1.0) as f32;
@@ -1741,10 +1727,10 @@ impl ShaleRootView {
                                         .h(px(24.))
                                         .px(px(7.))
                                         .rounded_md()
-                                        .bg(gauge_color.opacity(0.14))
+                                        .bg(gauge_color.opacity(0.10))
                                         .border_1()
                                         .border_color(gauge_color.opacity(0.42))
-                                        .hover(|s| s.bg(gauge_color.opacity(0.22)))
+                                        .hover(|s| s.bg(gauge_color.opacity(0.14)))
                                         .focus_visible(|s| {
                                             s.border_color(p.primary).shadow(focus_ring_shadow(p))
                                         })
@@ -1766,7 +1752,7 @@ impl ShaleRootView {
                                             div()
                                                 .text_size(px(11.))
                                                 .font_weight(FontWeight::SEMIBOLD)
-                                                .text_color(gauge_color)
+                                                .text_color(compact_chip_text)
                                                 .whitespace_nowrap()
                                                 .child(if compacting {
                                                     "Compacting…"

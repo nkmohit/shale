@@ -3,6 +3,7 @@
 use std::ops::Range;
 
 use gpui_kit::TestSupportExt as _;
+use gpui_kit::base::ScrollableMask;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::Input;
 use gpui_kit::component::message_scroller::MessageScroller;
@@ -13,9 +14,10 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex,
 };
 use gpui_kit::{
-    App, ClipboardItem, Context, ElementId, Entity, FontWeight, HighlightStyle, Hsla,
-    InteractiveElement as _, IntoElement, Overflow, ParentElement as _, PathBuilder, SharedString,
-    StyleRefinement, Styled as _, StyledText, Window, canvas, div, point, prelude::*, px,
+    App, Axis, ClipboardItem, Context, Display, Div, ElementId, Entity, FontWeight, HighlightStyle,
+    Hsla, InteractiveElement as _, IntoElement, Overflow, ParentElement as _, PathBuilder,
+    ScrollHandle, SharedString, StyleRefinement, Styled as _, StyledText, Window, canvas, div,
+    point, prelude::*, px,
 };
 use shale_core::markdown::{MarkdownBlockKind, RichBlock, split_rich_blocks};
 use shale_core::{
@@ -27,19 +29,17 @@ use crate::motion::{
     INSPECTOR_EXPANDED_WIDTH, SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_EXPANDED_WIDTH,
     render_streaming_caret,
 };
-use crate::state::{
-    AppMode, InChatFindField, ModelPickerTarget, estimate_tokens, is_missing_key_error,
-    strip_markdown_plain, word_count,
-};
+use crate::state::{AppMode, InChatFindField, KnowledgeCitation, strip_markdown_plain};
 use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, format_number, format_usd, kbd_chip, platform_shortcut,
-    popover_shadow, provider_dot_color, provider_short_badge, tabular_mono_features,
+    popover_shadow, provider_dot_color, provider_short_badge, tabular_mono_features, text_tooltip,
 };
 use crate::views::artifact_pane::compute_artifact_pane_effective_width;
 use crate::views::rich_blocks::uuid_element_key;
-use crate::views::{
-    ChatTarget, ShaleRootView, approval_args, keyed_focus_handle, tool_output_preview,
-};
+use crate::views::{ShaleRootView, approval_args, keyed_focus_handle, tool_output_preview};
+
+/// Element id range reserved per message row for its citations.
+const CITATION_IDS_PER_ROW: usize = 1024;
 
 /// Estimates the inner width available to full-width Mermaid cards inside
 /// the active chat thread column, accounting for the sidebar, inspector, artifact pane,
@@ -388,17 +388,21 @@ fn render_message_row(
                 .aria_label("Stopped")
                 .flex_shrink_0()
                 .child(
-                    Tag::custom(p.warning.opacity(0.14), p.warning, p.warning.opacity(0.45))
-                        .outline()
-                        .small()
-                        .child(
-                            div()
-                                .text_size(px(11.))
-                                .font_weight(FontWeight::MEDIUM)
-                                .font_family(mono.clone())
-                                .whitespace_nowrap()
-                                .child("Stopped"),
-                        ),
+                    Tag::custom(
+                        p.warning_tint(0.14),
+                        p.warning_on_tint,
+                        p.warning.opacity(0.45),
+                    )
+                    .outline()
+                    .small()
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .font_family(mono.clone())
+                            .whitespace_nowrap()
+                            .child("Stopped"),
+                    ),
                 )
         });
 
@@ -530,20 +534,7 @@ fn render_message_row(
                             .tooltip("Edit & branch")
                             .on_click(move |_, window, cx| {
                                 view_edit.update(cx, |this, cx| {
-                                    if let Some(content_for_edit) = this
-                                        .state
-                                        .active_tree
-                                        .as_ref()
-                                        .and_then(|t| t.get(msg_id))
-                                        .map(|m| m.content.clone())
-                                    {
-                                        this.state.editing_message_id = Some(msg_id);
-                                        this.composer_input.update(cx, |s, cx| {
-                                            s.set_value(content_for_edit, window, cx);
-                                            s.focus(window, cx);
-                                        });
-                                        cx.notify();
-                                    }
+                                    this.start_edit_and_branch(msg_id, window, cx);
                                 });
                             }),
                     ),
@@ -759,7 +750,7 @@ fn render_message_row(
         // Error banner if message failed
         let error_banner = match &msg.status {
             MessageStatus::Error(err) => Some(
-                v_flex()
+                h_flex()
                     .w_full()
                     .px(px(12.))
                     .py(px(8.))
@@ -768,63 +759,18 @@ fn render_message_row(
                     .border_1()
                     .border_color(p.danger.opacity(0.35))
                     .gap(px(8.))
+                    .items_center()
                     .child(
-                        h_flex()
-                            .w_full()
-                            .gap(px(8.))
-                            .items_center()
-                            .child(
-                                Icon::new(IconName::CircleAlert)
-                                    .small()
-                                    .text_color(p.danger),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .text_color(p.danger)
-                                    .child(err.clone()),
-                            ),
+                        Icon::new(IconName::CircleAlert)
+                            .small()
+                            .text_color(p.danger),
                     )
-                    .when(is_missing_key_error(err), |this| {
-                        let error_provider = msg.provider_id.unwrap_or(root.state.active_provider);
-                        let view_add_key = view.clone();
-                        let view_switch = view.clone();
-                        this.child(
-                            h_flex()
-                                .gap(px(6.))
-                                .child(
-                                    Button::new(("msg-add-api-key", ix))
-                                        .outline()
-                                        .xsmall()
-                                        .label("Add API key")
-                                        .on_click(move |_, window, cx| {
-                                            view_add_key.update(cx, |this, cx| {
-                                                this.open_provider_settings(
-                                                    None,
-                                                    error_provider,
-                                                    window,
-                                                    cx,
-                                                );
-                                            });
-                                        }),
-                                )
-                                .child(
-                                    Button::new(("msg-switch-model", ix))
-                                        .ghost()
-                                        .xsmall()
-                                        .label("Switch model")
-                                        .on_click(move |_, window, cx| {
-                                            view_switch.update(cx, |this, cx| {
-                                                this.open_model_picker(
-                                                    ModelPickerTarget::ActiveChat,
-                                                    window,
-                                                    cx,
-                                                );
-                                            });
-                                        }),
-                                ),
-                        )
-                    }),
+                    .child(
+                        div()
+                            .text_size(px(12.5))
+                            .text_color(p.danger)
+                            .child(err.clone()),
+                    ),
             ),
             _ => None,
         };
@@ -832,6 +778,30 @@ fn render_message_row(
         // Action row: branch switcher `< 2/3 >` stays visible; secondary actions reveal on row hover
         // for older messages while remaining immediately visible on the latest or stopped assistant message.
         let always_show_secondary = is_assistant && (is_last || is_cancelled);
+
+        // Set when a sibling of this row leads to a reply that is still generating. The approval
+        // card lives on that branch, so say when the reply is waiting for one.
+        let generating_sibling = root
+            .state
+            .generating_branch()
+            .filter(|(row, _)| *row == ix)
+            .map(|(_, reply)| {
+                if reply
+                    .tool_calls
+                    .iter()
+                    .any(|tc| tc.approval == ToolApprovalState::Pending)
+                {
+                    (
+                        "approval needed",
+                        "A reply on another branch is waiting for tool approval",
+                    )
+                } else {
+                    (
+                        "generating…",
+                        "A reply is still generating on another branch",
+                    )
+                }
+            });
 
         let branch_switcher = (sib_total > 1).then(|| {
             let view_prev = view.clone();
@@ -901,15 +871,26 @@ fn render_message_row(
                             });
                         }),
                 )
+                .when_some(generating_sibling, |this, (label, tooltip)| {
+                    this.child(
+                        div()
+                            .id("branch-generating")
+                            .test_support()
+                            .aria_label(label)
+                            .px(px(4.))
+                            .text_size(px(11.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.primary)
+                            .whitespace_nowrap()
+                            .tooltip(text_tooltip(tooltip))
+                            .child(label),
+                    )
+                })
         });
 
         let mut secondary_left = h_flex().items_center().gap(px(4.)).flex_wrap();
-        // A turn that failed before producing anything has nothing to copy or fork from.
-        let failed_without_output = matches!(msg.status, MessageStatus::Error(_))
-            && msg.content.trim().is_empty()
-            && msg.tool_calls.is_empty();
 
-        if !is_user && !failed_without_output {
+        if !is_user {
             let view_copy = view.clone();
             secondary_left = secondary_left.child(
                 Button::new(("msg-copy", ix))
@@ -941,7 +922,7 @@ fn render_message_row(
             );
         }
 
-        if is_assistant && !failed_without_output {
+        if is_assistant {
             let view_copy_plain = view.clone();
             secondary_left = secondary_left.child(
                 Button::new(("msg-copy-plain", ix))
@@ -972,9 +953,7 @@ fn render_message_row(
                         });
                     }),
             );
-        }
 
-        if is_assistant {
             let view_regen = view.clone();
             secondary_left = secondary_left.child(
                 Button::new(("msg-regen", ix))
@@ -984,8 +963,7 @@ fn render_message_row(
                     .tooltip("Regenerate response")
                     .on_click(move |_, _, cx| {
                         view_regen.update(cx, |this, cx| {
-                            let Some(ChatTarget { provider_id }) = this.chat_request_target(cx)
-                            else {
+                            let Ok(provider_id) = this.begin_turn(cx) else {
                                 return;
                             };
                             let use_knowledge = this.state.knowledge_rag_enabled
@@ -1003,26 +981,24 @@ fn render_message_row(
                     }),
             );
 
-            if !failed_without_output {
-                let view_fork = view.clone();
-                secondary_left = secondary_left.child(
-                    Button::new(("msg-fork", ix))
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::ExternalLink)
-                        .label("Fork")
-                        .tooltip("Fork new conversation from here")
-                        .on_click(move |_, _, cx| {
-                            view_fork.update(cx, |this, _cx| {
-                                this.emit_command(AppCommand::ForkConversation {
-                                    conversation_id: conv_id,
-                                    pivot_message_id: msg_id,
-                                    new_title: None,
-                                });
+            let view_fork = view.clone();
+            secondary_left = secondary_left.child(
+                Button::new(("msg-fork", ix))
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::ExternalLink)
+                    .label("Fork")
+                    .tooltip("Fork new conversation from here")
+                    .on_click(move |_, _, cx| {
+                        view_fork.update(cx, |this, _cx| {
+                            this.emit_command(AppCommand::ForkConversation {
+                                conversation_id: conv_id,
+                                pivot_message_id: msg_id,
+                                new_title: None,
                             });
-                        }),
-                );
-            }
+                        });
+                    }),
+            );
 
             if is_cancelled {
                 let view_continue = view.clone();
@@ -1034,8 +1010,7 @@ fn render_message_row(
                         .tooltip("Continue generating from where it stopped")
                         .on_click(move |_, _, cx| {
                             view_continue.update(cx, |this, cx| {
-                                let Some(ChatTarget { provider_id }) = this.chat_request_target(cx)
-                                else {
+                                let Ok(provider_id) = this.begin_turn(cx) else {
                                     return;
                                 };
                                 let use_knowledge = this.state.knowledge_rag_enabled
@@ -1058,12 +1033,16 @@ fn render_message_row(
         }
 
         let word_tok_badge = (is_assistant && !msg.content.trim().is_empty()).then(|| {
-            let words = word_count(&msg.content);
+            let counts = root.state.message_text_counts(msg_id, &msg.content);
+            let words = counts.words;
             let toks = msg
                 .usage
-                .map(|u| u.output_tokens as usize)
-                .unwrap_or_else(|| estimate_tokens(&msg.content));
+                .map_or(counts.tokens, |u| u.output_tokens as usize);
+            let label = format!("{words} words · {toks} tok");
             div()
+                .id(SharedString::from(format!("msg-word-token-badge-{ix}")))
+                .test_support()
+                .aria_label(label.clone())
                 .px(px(6.))
                 .py(px(2.))
                 .rounded(px(4.))
@@ -1077,7 +1056,7 @@ fn render_message_row(
                 .text_color(p.tertiary)
                 .whitespace_nowrap()
                 .flex_shrink_0()
-                .child(format!("{words} words · {toks} tok"))
+                .child(label)
         });
 
         let secondary_strip = h_flex()
@@ -1342,17 +1321,24 @@ fn render_message_row(
         for cite in &citations {
             let cite_idx = cite.index;
             let view_pill = view.clone();
-            let cite_focus =
-                keyed_focus_handle(("focus-citation-pill", ix * 32 + cite_idx), window, cx);
+            let cite_focus = keyed_focus_handle(
+                ("focus-citation-pill", ix * CITATION_IDS_PER_ROW + cite_idx),
+                window,
+                cx,
+            );
             pill_row = pill_row.child(
                 div()
                     .id(if ix == 1 && cite_idx == 1 {
                         gpui_kit::ElementId::from("citation-pill-1")
                     } else {
-                        ("citation-pill", ix * 32 + cite_idx).into()
+                        ("citation-pill", ix * CITATION_IDS_PER_ROW + cite_idx).into()
                     })
                     .test_support()
-                    .aria_label(format!("Citation [{cite_idx}] {}", cite.path))
+                    .aria_label(format!(
+                        "Citation [{cite_idx}] {}, {}",
+                        cite.location(),
+                        cite.folder_name
+                    ))
                     .track_focus(&cite_focus)
                     .tab_index(0)
                     .tab_stop(true)
@@ -1389,14 +1375,12 @@ fn render_message_row(
                             .child(format!("[{cite_idx}]")),
                     )
                     .child(
-                        div()
+                        render_citation_location(cite)
                             .text_size(px(11.))
                             .font_weight(FontWeight::MEDIUM)
                             .font_family(mono.clone())
                             .text_color(p.muted_foreground)
-                            .max_w(px(180.))
-                            .truncate()
-                            .child(format!("{}:{}", cite.path, cite.line)),
+                            .max_w(px(180.)),
                     ),
             );
         }
@@ -1445,16 +1429,56 @@ fn render_message_row(
                                         .child(format!("[{}]", cite.index)),
                                 )
                                 .child(
-                                    div()
+                                    render_citation_location(cite)
                                         .text_size(px(11.5))
                                         .font_weight(FontWeight::MEDIUM)
                                         .font_family(mono.clone())
                                         .font_features(tabular_mono_features())
-                                        .text_color(p.foreground)
+                                        .text_color(p.foreground),
+                                )
+                                // Tells apart equal relative paths in different folders.
+                                .child(
+                                    div()
+                                        .text_size(px(11.))
+                                        .text_color(p.muted_foreground)
                                         .truncate()
-                                        .child(format!("{}:{}", cite.path, cite.line)),
+                                        .child(cite.folder_name.clone()),
                                 ),
                         )
+                        .when_some(cite.url.clone(), |row, url| {
+                            let link_focus = keyed_focus_handle(
+                                ("focus-citation-link", ix * CITATION_IDS_PER_ROW + c_ix),
+                                window,
+                                cx,
+                            );
+                            row.child(
+                                div()
+                                    .id(("citation-link", ix * CITATION_IDS_PER_ROW + c_ix))
+                                    .test_support()
+                                    .aria_label(format!("Open {url}"))
+                                    .track_focus(&link_focus)
+                                    .tab_index(0)
+                                    .tab_stop(true)
+                                    .cursor_pointer()
+                                    .rounded(px(4.))
+                                    .border_1()
+                                    .border_color(gpui_kit::transparent_black())
+                                    .text_size(px(11.5))
+                                    .font_family(mono.clone())
+                                    .text_color(p.primary)
+                                    .truncate()
+                                    .shale_focus_ring(p)
+                                    .child(url.clone())
+                                    .on_click(move |_, _, cx| {
+                                        // Citation URLs come from search services and
+                                        // providers, so never hand other schemes to the OS.
+                                        if url.starts_with("https://") || url.starts_with("http://")
+                                        {
+                                            cx.open_url(&url);
+                                        }
+                                    }),
+                            )
+                        })
                         .child(
                             div()
                                 .text_size(px(12.))
@@ -1541,6 +1565,35 @@ fn render_message_row(
         .into_any_element()
 }
 
+/// Path and line range of a citation. When space is short, the path loses its start, so
+/// the file name and the whole line range stay visible.
+fn render_citation_location(cite: &KnowledgeCitation) -> Div {
+    h_flex()
+        .min_w_0()
+        .whitespace_nowrap()
+        .child(
+            div()
+                .min_w_0()
+                .overflow_hidden()
+                .map(|path| {
+                    // A page title reads from its start, a file path from its end.
+                    if cite.url.is_some() {
+                        path.text_ellipsis()
+                    } else {
+                        path.text_ellipsis_start()
+                    }
+                })
+                .child(cite.path.clone()),
+        )
+        .child(
+            div()
+                .id(("citation-lines", cite.index))
+                .test_support()
+                .flex_shrink_0()
+                .child(cite.line_suffix()),
+        )
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_tool_call_card(
     view: &Entity<ShaleRootView>,
@@ -1561,18 +1614,20 @@ fn render_tool_call_card(
     let is_pending = tc.approval == ToolApprovalState::Pending;
 
     let state_tag = match &tc.approval {
-        ToolApprovalState::Pending => {
-            Tag::custom(p.warning.opacity(0.14), p.warning, p.warning.opacity(0.45))
-                .outline()
-                .small()
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .whitespace_nowrap()
-                        .child("Pending approval"),
-                )
-        }
+        ToolApprovalState::Pending => Tag::custom(
+            p.warning_tint(0.14),
+            p.warning_on_tint,
+            p.warning.opacity(0.45),
+        )
+        .outline()
+        .small()
+        .child(
+            div()
+                .text_size(px(11.))
+                .font_weight(FontWeight::MEDIUM)
+                .whitespace_nowrap()
+                .child("Pending approval"),
+        ),
         ToolApprovalState::Approved => {
             Tag::custom(p.success.opacity(0.14), p.success, p.success.opacity(0.45))
                 .outline()
@@ -1597,18 +1652,20 @@ fn render_tool_call_card(
                         .child("Denied"),
                 )
         }
-        ToolApprovalState::Cancelled { .. } => {
-            Tag::custom(p.warning.opacity(0.14), p.warning, p.warning.opacity(0.45))
-                .outline()
-                .small()
-                .child(
-                    div()
-                        .text_size(px(11.))
-                        .font_weight(FontWeight::MEDIUM)
-                        .whitespace_nowrap()
-                        .child("Cancelled"),
-                )
-        }
+        ToolApprovalState::Cancelled { .. } => Tag::custom(
+            p.warning_tint(0.14),
+            p.warning_on_tint,
+            p.warning.opacity(0.45),
+        )
+        .outline()
+        .small()
+        .child(
+            div()
+                .text_size(px(11.))
+                .font_weight(FontWeight::MEDIUM)
+                .whitespace_nowrap()
+                .child("Cancelled"),
+        ),
     };
 
     let approve_id: gpui_kit::ElementId = if is_primary_pending {
@@ -1774,6 +1831,25 @@ fn render_tool_call_card(
                         .whitespace_normal()
                         .child(size_label),
                 );
+            // Only a waiting call will still be sent. After a denial this line would be wrong.
+            if let Some(destination) = tc.destination.as_ref().filter(|_| is_pending) {
+                let text = format!(
+                    "Sends this query to {}.",
+                    approval_args::visible_label(destination)
+                );
+                block = block.child(
+                    div()
+                        .id(("mcp-destination", row_ix * 16 + tc_idx))
+                        .test_support()
+                        .aria_label(text.clone())
+                        .w_full()
+                        .min_w_0()
+                        .text_size(px(11.5))
+                        .text_color(p.foreground)
+                        .whitespace_normal()
+                        .child(text),
+                );
+            }
             if let Some(note) = hidden_label.clone() {
                 block = block.child(approval_note(hidden_id, note, p, mono.clone()));
             }
@@ -2093,10 +2169,56 @@ fn render_sparkline(samples: Vec<f32>, stroke_color: Hsla) -> impl IntoElement {
     .h(px(14.))
 }
 
+/// Keeps a sideways swipe over a code block with long lines inside that block, as tables do.
+///
+/// gpui-kit covers a code block with a wheel mask for the vertical axis only. gpui does not stop a
+/// scroll event at the element that used it, so without a horizontal mask one swipe would move the
+/// code and every scroller around it, such as the Arena column track. Blocks whose lines all fit
+/// get no mask, so a swipe over them still reaches the scroller outside.
+fn code_block_sideways_mask(
+    block: &gpui_kit::base::text::CodeBlock,
+    window: &mut Window,
+    cx: &mut App,
+) -> Option<impl IntoElement> {
+    // gpui-kit does not hand out the block's scroll handle. This is the key it stores the handle
+    // under, and the action bar is built in the same element scope, so both get the same handle.
+    let scroll_key = ("codeblock-scroll", block.span?.start);
+    let scroll_handle = window
+        .use_keyed_state(scroll_key, cx, |_, _| ScrollHandle::default())
+        .read(cx)
+        .clone();
+    // The action bar only covers a corner, so the mask is placed over the block by hand. The block
+    // is laid out before its actions, so the handle already has this frame's size.
+    let mask = canvas(
+        move |_, window, cx| {
+            if scroll_handle.max_offset().x <= px(0.5) {
+                return None;
+            }
+            let viewport = scroll_handle.bounds();
+            let mut mask = div()
+                .relative()
+                .w(viewport.size.width)
+                .h(viewport.size.height)
+                .child(ScrollableMask::new(Axis::Horizontal, &scroll_handle))
+                .into_any_element();
+            mask.prepaint_as_root(viewport.origin, viewport.size.into(), window, cx);
+            Some(mask)
+        },
+        |_, mask, window, cx| {
+            if let Some(mut mask) = mask {
+                mask.paint(window, cx);
+            }
+        },
+    )
+    .absolute()
+    .size_0();
+    Some(mask)
+}
+
 /// Shared corner action bar for Markdown fenced code blocks (`lang` pill + `Copy` button).
 pub fn code_block_copy_actions(
     block: &gpui_kit::base::text::CodeBlock,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut App,
 ) -> gpui_kit::Div {
     let code = block.code();
@@ -2107,7 +2229,9 @@ pub fn code_block_copy_actions(
         .unwrap_or_else(|| "code".into());
     let p = ShalePalette::from_app(cx);
     let mono = cx.theme().mono_font_family.clone();
+    let sideways_mask = code_block_sideways_mask(block, window, cx);
     h_flex()
+        .children(sideways_mask)
         .gap(px(6.))
         .items_center()
         .px(px(4.))
@@ -2137,7 +2261,7 @@ pub(crate) fn code_block_actions_with_pane(
     block: &gpui_kit::base::text::CodeBlock,
     workspace: gpui_kit::WeakEntity<crate::views::ShaleRootView>,
     msg_id: shale_core::MessageId,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut App,
 ) -> gpui_kit::Div {
     let code = block.code();
@@ -2150,7 +2274,9 @@ pub(crate) fn code_block_actions_with_pane(
         .unwrap_or_else(|| "code".into());
     let p = ShalePalette::from_app(cx);
     let mono = cx.theme().mono_font_family.clone();
+    let sideways_mask = code_block_sideways_mask(block, window, cx);
     h_flex()
+        .children(sideways_mask)
         .gap(px(4.))
         .items_center()
         .px(px(4.))
@@ -2209,12 +2335,12 @@ fn approval_note(
         .px(px(8.))
         .py(px(6.))
         .rounded(px(6.))
-        .bg(p.warning.opacity(0.12))
+        .bg(p.warning_tint(0.12))
         .border_1()
         .border_color(p.warning.opacity(0.45))
         .text_size(px(11.5))
         .font_family(mono)
-        .text_color(p.warning)
+        .text_color(p.warning_on_tint)
         .whitespace_normal()
         .child(text.into())
 }
@@ -2343,6 +2469,9 @@ pub fn build_markdown_style_with_typography(
         .border_1()
         .border_color(p.border)
         .bg(p.muted);
+    // As a plain block, the text is laid out at the width of the box, so gpui sees nothing to scroll
+    // sideways and cuts long lines. A grid column grows to the longest line instead.
+    code_block.display = Some(Display::Grid);
     code_block.overflow.x = Some(Overflow::Scroll);
     code_block.overflow.y = Some(Overflow::Scroll);
     code_block.text.white_space = Some(gpui_kit::WhiteSpace::Nowrap);
@@ -2354,6 +2483,13 @@ pub fn build_markdown_style_with_typography(
     table.overflow.x = Some(Overflow::Scroll);
 
     let table_head = StyleRefinement::default().bg(p.muted);
+    // Explicit pixel horizontal cell padding overrides `gpui-kit`'s default `.px_3()`
+    // (`0.75rem` per side) so `table_cell_padding_x` matches the actual rendered padding
+    // at every `rem_size` / UI font scale (85%–140% and 12px–20px prose). Without this,
+    // `gpui-kit` budgets a fixed `24px` (`CELL_PAD_PX`) while `.px_3()` expands with
+    // `rem_size` (e.g. `29.4px` at 140%), shrinking available cell text width and causing
+    // short words and numbers (`Budget`, `#9999`, `10,000`) to wrap mid-word / mid-digit.
+    let table_cell = StyleRefinement::default().px(px(12.)).py(px(7.));
 
     TextViewStyle::default()
         .paragraph_gap(gpui_kit::rems(gap_rem))
@@ -2367,6 +2503,7 @@ pub fn build_markdown_style_with_typography(
         .code_block(code_block)
         .table(table)
         .table_head(table_head)
+        .table_cell(table_cell)
 }
 
 /// Builds Shale's hanging blockquote container refinement (`border_l_2` primary accent + `14px` indent).
@@ -2473,7 +2610,9 @@ pub(crate) fn build_in_chat_highlight_styles(
             }
         } else {
             HighlightStyle {
-                background_color: Some(p.warning.opacity(0.32)),
+                background_color: Some(p.find_match_tint()),
+                // Reasoning and quotes use muted text, which is too faint on the highlight.
+                color: Some(p.foreground),
                 ..Default::default()
             }
         };
@@ -2870,6 +3009,7 @@ mod in_chat_find_highlight_tests {
             selection: primary,
             success: primary,
             warning,
+            warning_on_tint: warning,
             danger: warning,
             info: primary,
             syntax_key: primary,
@@ -2903,10 +3043,10 @@ mod in_chat_find_highlight_tests {
             "malformed, overlapping, non-char-boundary, and out-of-bounds ranges must be skipped"
         );
 
-        // Inactive match 0: translucent warning fill, no foreground override
+        // Inactive match 0: translucent warning fill with full-strength text
         assert_eq!(styles[0].0, 0..8);
-        assert_eq!(styles[0].1.background_color, Some(p.warning.opacity(0.32)));
-        assert_eq!(styles[0].1.color, None);
+        assert_eq!(styles[0].1.background_color, Some(p.find_match_tint()));
+        assert_eq!(styles[0].1.color, Some(p.foreground));
         assert_eq!(styles[0].1.font_weight, None);
 
         // Active match 1: strong primary accent fill + contrasting foreground + semibold
@@ -2962,5 +3102,40 @@ mod in_chat_find_highlight_tests {
         assert_eq!(format_tokens_per_sec(f64::INFINITY), None);
         assert_eq!(format_tokens_per_sec(42.4), Some("42 tok/s".to_string()));
         assert_eq!(format_tokens_per_sec(185.7), Some("186 tok/s".to_string()));
+    }
+
+    #[test]
+    fn build_markdown_style_uses_explicit_pixel_table_cell_padding_and_scroll() {
+        use gpui_kit::{AbsoluteLength, DefiniteLength};
+
+        let p = test_palette();
+        let expected_px = Some(DefiniteLength::Absolute(AbsoluteLength::Pixels(px(12.))));
+        let expected_py = Some(DefiniteLength::Absolute(AbsoluteLength::Pixels(px(7.))));
+
+        for style in [
+            build_markdown_style(p),
+            build_markdown_style_with_typography(p, 14.0, 1.55),
+            build_markdown_style_with_typography(p, 20.0, 1.90),
+        ] {
+            assert_eq!(
+                style.table.overflow.x,
+                Some(Overflow::Scroll),
+                "tables must scroll horizontally on genuine overflow"
+            );
+            assert_eq!(
+                style.table_cell.padding.left, expected_px,
+                "table_cell left padding must be explicit pixels so it stays in sync with gpui-kit measurement across rem scales"
+            );
+            assert_eq!(
+                style.table_cell.padding.right, expected_px,
+                "table_cell right padding must be explicit pixels so it stays in sync with gpui-kit measurement across rem scales"
+            );
+            assert_eq!(style.table_cell.padding.top, expected_py);
+            assert_eq!(style.table_cell.padding.bottom, expected_py);
+            assert_eq!(
+                style.table_cell.text.white_space, None,
+                "table cells should still allow long prose columns to wrap"
+            );
+        }
     }
 }

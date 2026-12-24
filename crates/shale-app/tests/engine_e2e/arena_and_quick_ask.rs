@@ -144,11 +144,16 @@ async fn promote_quick_ask_and_import_zed_theme_work_end_to_end() {
 
     handle
         .send(AppCommand::PromoteQuickAsk {
+            window_id: WindowId::new(),
             conversation_id: None,
             prompt: "What is the complexity of Vec::push?".into(),
             response: "Amortized O(1) time.".into(),
+            provider_id: None,
             provider: ProviderKind::OpenAi,
             model_id: "gpt-4.1".into(),
+            model_chosen: false,
+            preset_id: None,
+            params: None,
             usage: None,
             latency: None,
         })
@@ -241,11 +246,18 @@ async fn cancelling_active_4_column_arena_aborts_all_streams_and_empties_active_
     })
     .await;
 
-    // Wait for at least one ArenaDelta so we know streams are actively running.
+    // Wait for text in every column, so that each one has output to account for when stopped.
+    let mut columns_with_text = std::collections::HashSet::new();
     recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
         CoreEvent::ArenaDelta {
-            session_id: sid, ..
-        } if sid == session_id => Some(()),
+            session_id: sid,
+            column_index,
+            text_delta,
+            ..
+        } if sid == session_id && !text_delta.trim().is_empty() => {
+            columns_with_text.insert(column_index);
+            (columns_with_text.len() == 4).then_some(())
+        }
         _ => None,
     })
     .await;
@@ -283,23 +295,39 @@ async fn cancelling_active_4_column_arena_aborts_all_streams_and_empties_active_
     // 3. Issue StopArena for the active session_id -> must cancel all 4 columns promptly.
     handle.send(AppCommand::StopArena { session_id }).unwrap();
 
+    // Stopped columns were billed for their partial output, so each one must report an
+    // estimate and the cost summary must grow by all of them (#540).
     let mut cancelled_cols = 0usize;
+    let mut stopped_output_tokens = 0u64;
+    let mut latest_summary: Option<shale_core::CostSummary> = None;
     tokio::time::timeout(Duration::from_secs(3), async {
-        while cancelled_cols < 4 {
-            if let CoreEvent::ArenaColumnFinished {
-                session_id: sid,
-                status,
-                ..
-            } = rx.recv().await.expect("channel closed")
-                && sid == session_id
-            {
-                assert_eq!(status, MessageStatus::Cancelled);
-                cancelled_cols += 1;
+        while cancelled_cols < 4 || latest_summary.as_ref().is_none_or(|s| s.total_requests < 4) {
+            match rx.recv().await.expect("channel closed") {
+                CoreEvent::ArenaColumnFinished {
+                    session_id: sid,
+                    column_index,
+                    status,
+                    usage,
+                    ..
+                } if sid == session_id => {
+                    assert_eq!(status, MessageStatus::Cancelled);
+                    let usage = usage
+                        .unwrap_or_else(|| panic!("stopped column {column_index} has no usage"));
+                    assert!(usage.output_tokens > 0);
+                    stopped_output_tokens += usage.output_tokens;
+                    cancelled_cols += 1;
+                }
+                CoreEvent::CostSummaryUpdated { summary, .. } => latest_summary = Some(summary),
+                _ => {}
             }
         }
     })
     .await
-    .expect("all 4 Arena columns should cancel promptly");
+    .expect("all 4 Arena columns should cancel promptly and be counted");
+    assert_eq!(
+        latest_summary.unwrap().total_usage.output_tokens,
+        stopped_output_tokens
+    );
 
     assert_eq!(
         handle.active_arena_count(),
@@ -378,6 +406,163 @@ async fn cancelling_active_4_column_arena_aborts_all_streams_and_empties_active_
     fast_mock.shutdown().await;
 }
 
+/// Starts an Arena on the gated mock server and returns once column 0 has
+/// finished and column 1 has streamed its partial text.
+async fn start_gated_arena(
+    handle: &shale_app::EngineHandle,
+    rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
+    base_url: String,
+    second_model: &str,
+) -> shale_core::ArenaSessionId {
+    wait_bootstrap(rx).await;
+    configure_openai_compat_provider(handle, rx, base_url, ProviderKind::OpenAi).await;
+    handle
+        .send(AppCommand::SaveApiKey {
+            provider_id: None,
+            provider: ProviderKind::OpenAi,
+            account: ProviderKind::OpenAi.default_keychain_account().to_owned(),
+            api_key: SecretKey::new("sk-test-gated-arena"),
+        })
+        .unwrap();
+    recv_until(rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ProvidersUpdated {
+            configured_keys, ..
+        } if configured_keys.contains(&ProviderKind::OpenAi) => Some(()),
+        _ => None,
+    })
+    .await;
+
+    handle
+        .send(AppCommand::RunArena {
+            prompt: "One fast and one slow model".into(),
+            targets: ["gpt-4o", second_model]
+                .map(|m| ArenaTarget::new(ProviderKind::OpenAi, m, ModelParams::default()))
+                .to_vec(),
+        })
+        .unwrap();
+    let mut session_id = None;
+    let mut fast_finished = false;
+    let mut slow_text = String::new();
+    recv_until(rx, Duration::from_secs(5), |ev| {
+        match ev {
+            CoreEvent::ArenaStarted { session } => session_id = Some(session.id),
+            CoreEvent::ArenaColumnFinished {
+                column_index,
+                status,
+                ..
+            } => {
+                assert_eq!((column_index, status), (0, MessageStatus::Complete));
+                fast_finished = true;
+            }
+            CoreEvent::ArenaDelta {
+                column_index: 1,
+                text_delta,
+                ..
+            } => slow_text.push_str(&text_delta),
+            _ => {}
+        }
+        (fast_finished && slow_text == GATED_PARTIAL_TEXT).then_some(())
+    })
+    .await;
+    session_id.expect("ArenaStarted precedes column events")
+}
+
+#[tokio::test]
+async fn picking_a_winner_as_the_last_column_finishes_keeps_every_column_terminal() {
+    let (base_url, gate, server) = spawn_gated_mock_server().await;
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets,
+        test_engine_config(),
+    );
+    let session_id = start_gated_arena(&handle, &mut rx, base_url, "gpt-4.1").await;
+
+    handle
+        .send(AppCommand::PickArenaWinner {
+            session_id,
+            column_index: 0,
+        })
+        .unwrap();
+    gate.send(true).unwrap();
+
+    let mut picked = false;
+    let mut finished = false;
+    recv_until(&mut rx, Duration::from_secs(5), |ev| {
+        match ev {
+            CoreEvent::ArenaWinnerPicked { .. } => picked = true,
+            CoreEvent::ArenaColumnFinished { status, .. } => {
+                assert_eq!(status, MessageStatus::Complete);
+                finished = true;
+            }
+            _ => {}
+        }
+        (picked && finished).then_some(())
+    })
+    .await;
+
+    let saved = store.load_arena_session(session_id).unwrap();
+    assert_eq!(saved.winner, Some(0));
+    for column in &saved.columns {
+        assert_eq!(column.status, MessageStatus::Complete);
+        assert_eq!(column.content, format!("{GATED_PARTIAL_TEXT} Done."));
+        assert!(column.usage.is_some() && column.cost_usd.is_some());
+    }
+
+    handle.shutdown();
+    server.abort();
+}
+
+#[tokio::test]
+async fn arena_column_that_fails_mid_stream_is_counted_in_the_cost_summary() {
+    let (base_url, gate, server) = spawn_gated_mock_server().await;
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets,
+        test_engine_config(),
+    );
+    // Any model other than the two the server completes loses its connection.
+    let session_id = start_gated_arena(&handle, &mut rx, base_url, "gpt-4o-mini").await;
+    gate.send(true).unwrap();
+
+    let (usage, cost_usd, latency) = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::ArenaColumnFinished {
+            column_index: 1,
+            status,
+            usage,
+            cost_usd,
+            latency,
+            ..
+        } => {
+            assert!(matches!(status, MessageStatus::Error(_)), "{status:?}");
+            Some((usage, cost_usd, latency))
+        }
+        _ => None,
+    })
+    .await;
+    assert!(usage.expect("estimated usage").output_tokens > 0);
+    assert!(cost_usd.expect("estimated cost") > 0.0);
+    assert!(latency.is_some());
+
+    let summary = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::CostSummaryUpdated { summary, .. } if summary.total_requests == 2 => {
+            Some(summary)
+        }
+        _ => None,
+    })
+    .await;
+    let saved = store.load_arena_session(session_id).unwrap();
+    assert!((summary.total_cost_usd - saved.total_cost_usd()).abs() < 1e-12);
+
+    handle.shutdown();
+    server.abort();
+}
+
 #[tokio::test]
 async fn quick_ask_streams_in_place_cancels_cleanly_and_promotes_without_re_streaming() {
     let fast_mock = spawn_mock_server(MockServerConfig::ephemeral(500.0, 5, 16))
@@ -406,9 +591,12 @@ async fn quick_ask_streams_in_place_cancels_cleanly_and_promotes_without_re_stre
     .await;
     let model = MOCK_ARENA_MODELS[0].0.to_owned();
 
+    let window_id = WindowId::new();
+
     // 1. RunQuickAsk streams deltas in place without creating any persisted conversation.
     handle
         .send(AppCommand::RunQuickAsk {
+            window_id,
             request_id: 1,
             prompt: "Explain Rust Pin in one sentence.".into(),
             provider_id: None,
@@ -465,6 +653,7 @@ async fn quick_ask_streams_in_place_cancels_cleanly_and_promotes_without_re_stre
     .await;
     handle
         .send(AppCommand::RunQuickAsk {
+            window_id,
             request_id: 2,
             prompt: "Write a long treatise on B-trees.".into(),
             provider_id: None,
@@ -489,6 +678,7 @@ async fn quick_ask_streams_in_place_cancels_cleanly_and_promotes_without_re_stre
 
     handle
         .send(AppCommand::CancelQuickAsk {
+            window_id,
             request_id: Some(2),
         })
         .unwrap();
@@ -516,11 +706,16 @@ async fn quick_ask_streams_in_place_cancels_cleanly_and_promotes_without_re_stre
     let expected_latency = shale_core::ResponseLatency::from_metrics(55, 420, 42);
     handle
         .send(AppCommand::PromoteQuickAsk {
+            window_id: WindowId::new(),
             conversation_id: None,
             prompt: "Explain Rust Pin in one sentence.".into(),
             response: streamed.clone(),
+            provider_id: None,
             provider: ProviderKind::OpenAiCompatible,
             model_id: model,
+            model_chosen: false,
+            preset_id: None,
+            params: None,
             usage: Some(expected_usage),
             latency: Some(expected_latency),
         })
@@ -547,6 +742,122 @@ async fn quick_ask_streams_in_place_cancels_cleanly_and_promotes_without_re_stre
     );
 
     drop(handle);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn quick_asks_in_two_windows_run_independently() {
+    // About 1.6 s per answer, so the runs overlap for certain.
+    let mock = spawn_mock_server(MockServerConfig::ephemeral(25.0, 5, 40))
+        .await
+        .expect("spawn mock server");
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store,
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+    configure_openai_compat_provider(
+        &handle,
+        &mut rx,
+        mock.base_url_v1(),
+        ProviderKind::OpenAiCompatible,
+    )
+    .await;
+
+    let window_a = WindowId::new();
+    let window_b = WindowId::new();
+    let run = |window_id, request_id| {
+        handle
+            .send(AppCommand::RunQuickAsk {
+                window_id,
+                request_id,
+                prompt: "Explain Rust Pin.".into(),
+                provider_id: None,
+                provider: ProviderKind::OpenAiCompatible,
+                model_id: MOCK_ARENA_MODELS[0].0.to_owned(),
+                params: ModelParams::default(),
+            })
+            .unwrap();
+    };
+
+    // Both windows use request id 1, as real windows do. B starts while A is streaming.
+    run(window_a, 1);
+    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::QuickAskDelta { window_id, .. } if window_id == window_a => Some(()),
+        _ => None,
+    })
+    .await;
+    run(window_b, 1);
+
+    // Once B streams, a newer request in A supersedes only A's first one.
+    let mut a_sent_second = false;
+    let mut b_text = String::new();
+    let mut completed = Vec::new();
+    while completed.len() < 3 {
+        let ev = tokio::time::timeout(Duration::from_secs(10), rx.recv())
+            .await
+            .expect("timed out waiting for both Quick Ask streams")
+            .expect("event channel closed");
+        match ev {
+            CoreEvent::QuickAskDelta {
+                window_id,
+                text_delta,
+                ..
+            } if window_id == window_b => {
+                b_text.push_str(&text_delta);
+                if !a_sent_second {
+                    a_sent_second = true;
+                    run(window_a, 2);
+                }
+            }
+            CoreEvent::QuickAskCompleted {
+                window_id,
+                request_id,
+                status,
+                ..
+            } => {
+                completed.push((window_id, request_id, status));
+                // Neither a cancel without a request id nor a promotion in A may stop B.
+                let from_a = match completed.len() {
+                    1 => AppCommand::CancelQuickAsk {
+                        window_id: window_a,
+                        request_id: None,
+                    },
+                    2 => AppCommand::PromoteQuickAsk {
+                        window_id: window_a,
+                        conversation_id: None,
+                        prompt: "Earlier question".into(),
+                        response: "Earlier answer".into(),
+                        provider_id: None,
+                        provider: ProviderKind::OpenAiCompatible,
+                        model_id: MOCK_ARENA_MODELS[0].0.to_owned(),
+                        model_chosen: false,
+                        preset_id: None,
+                        params: None,
+                        usage: None,
+                        latency: None,
+                    },
+                    _ => continue,
+                };
+                handle.send(from_a).unwrap();
+            }
+            CoreEvent::QuickAskError { error, .. } => panic!("unexpected error: {error}"),
+            _ => {}
+        }
+    }
+
+    assert_eq!(
+        completed,
+        vec![
+            (window_a, 1, MessageStatus::Cancelled),
+            (window_a, 2, MessageStatus::Cancelled),
+            (window_b, 1, MessageStatus::Complete),
+        ]
+    );
+    assert!(!b_text.trim().is_empty(), "B must receive its own answer");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -826,12 +1137,17 @@ async fn promote_quick_ask_and_arena_continue_switch_initiating_window_and_persi
     win1.pending_conversation_id = Some(arena_conv_id);
     handle
         .send(AppCommand::PromoteQuickAsk {
+            window_id: win1.window_id,
             conversation_id: Some(arena_conv_id),
             prompt: "Compare lock-free queues and mutex queues".into(),
             response: "Lock-free queues avoid blocking but require careful memory reclamation."
                 .into(),
+            provider_id: None,
             provider: ProviderKind::OpenAi,
             model_id: "gpt-4.1".into(),
+            model_chosen: false,
+            preset_id: None,
+            params: None,
             usage: None,
             latency: None,
         })
@@ -894,11 +1210,16 @@ async fn promote_quick_ask_and_arena_continue_switch_initiating_window_and_persi
     win1.pending_conversation_id = Some(qa_conv_id);
     handle
         .send(AppCommand::PromoteQuickAsk {
+            window_id: win1.window_id,
             conversation_id: Some(qa_conv_id),
             prompt: "How does SQLite FTS5 tokenize text?".into(),
             response: "FTS5 defaults to the unicode61 tokenizer with prefix indexing.".into(),
+            provider_id: None,
             provider: ProviderKind::Anthropic,
             model_id: "claude-sonnet-4-20250514".into(),
+            model_chosen: false,
+            preset_id: None,
+            params: None,
             usage: None,
             latency: None,
         })
@@ -1014,4 +1335,252 @@ async fn promote_quick_ask_and_arena_continue_switch_initiating_window_and_persi
     );
 
     reopened_handle.shutdown_and_wait().await;
+}
+
+/// Issue #464: "Continue in chat" must keep talking to the winning model and endpoint,
+/// not to whichever model is globally active.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn promoted_arena_winner_answers_the_next_message() {
+    let mock = spawn_mock_server(MockServerConfig::ephemeral(2_000.0, 1, 8))
+        .await
+        .expect("spawn mock server");
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+
+    // Two custom endpoints: only the first one works. The second is saved last, so an
+    // unpinned request would be routed to it.
+    let mut winner = ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+    winner.display_name = "A winner".into();
+    winner.base_url = mock.base_url_v1();
+    winner.enabled = true;
+    let mut other = ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+    other.display_name = "B other".into();
+    other.base_url = "http://127.0.0.1:9/v1".into();
+    other.enabled = true;
+    let mut ui = shale_ui::ShaleUiState::default();
+    for config in [&winner, &other] {
+        handle
+            .send(AppCommand::SaveProviderConfig {
+                config: config.clone(),
+            })
+            .unwrap();
+        let updated = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+            CoreEvent::ProvidersUpdated { ref providers, .. }
+                if providers.iter().any(|p| p.id == config.id) =>
+            {
+                Some(ev)
+            }
+            _ => None,
+        })
+        .await;
+        ui.apply_core_event(updated);
+    }
+    ui.select_model(ProviderKind::Anthropic, "globally-active-model");
+
+    let model_id = MOCK_ARENA_MODELS[0].0;
+    handle
+        .send(AppCommand::RunArena {
+            prompt: "Compare".into(),
+            targets: vec![
+                ArenaTarget::new(
+                    ProviderKind::OpenAiCompatible,
+                    model_id,
+                    ModelParams::default(),
+                )
+                .with_provider_id(winner.id),
+            ],
+        })
+        .unwrap();
+    let session = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ArenaStarted { session } => Some(session),
+        _ => None,
+    })
+    .await;
+    let column = &session.columns[0];
+    assert_eq!(column.provider_id, Some(winner.id));
+
+    handle
+        .send(AppCommand::PromoteQuickAsk {
+            window_id: WindowId::new(),
+            conversation_id: None,
+            prompt: session.prompt.clone(),
+            response: "Winning answer".into(),
+            provider_id: column.provider_id,
+            provider: column.provider_kind,
+            model_id: column.model_id.clone(),
+            model_chosen: true,
+            preset_id: None,
+            params: Some(ModelParams {
+                system_prompt: Some("Prompt of the comparison".into()),
+                ..ModelParams::default()
+            }),
+            usage: None,
+            latency: None,
+        })
+        .unwrap();
+    let tree = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ConversationLoaded { tree } => Some(tree),
+        _ => None,
+    })
+    .await;
+    let conversation_id = tree.conversation().id;
+    let parent_id = tree.conversation().active_leaf;
+    ui.apply_core_event(CoreEvent::ConversationLoaded { tree });
+    assert_eq!(ui.active_provider_id, Some(winner.id));
+    assert_eq!(ui.active_model_id, model_id);
+    assert_eq!(
+        ui.model_params.system_prompt.as_deref(),
+        Some("Prompt of the comparison")
+    );
+
+    // Exactly what the composer sends for a follow-up.
+    handle
+        .send(AppCommand::SendMessage {
+            conversation_id,
+            parent_id,
+            content: "Follow-up".into(),
+            attachments: Vec::new(),
+            provider_id: ui.active_provider_id,
+            provider: ui.active_provider,
+            model_id: ui.active_model_id.clone(),
+            params: ui.model_params.clone(),
+            use_knowledge: false,
+        })
+        .unwrap();
+    let status = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::StreamFinished {
+            conversation_id: id,
+            status,
+            ..
+        } if id == conversation_id => Some(status),
+        CoreEvent::StreamError { error, .. } => panic!("follow-up was misrouted: {error}"),
+        _ => None,
+    })
+    .await;
+    assert_eq!(status, MessageStatus::Complete);
+    let recorded = store.get_conversation(conversation_id).unwrap();
+    assert_eq!(
+        recorded.model_params.as_ref(),
+        Some(&ui.model_params),
+        "a turn records the parameters it used"
+    );
+    let bound = shale_core::ModelBinding {
+        provider_id: Some(winner.id),
+        provider: ProviderKind::OpenAiCompatible,
+        model_id: model_id.into(),
+        endpoint: Some(shale_core::EndpointClass::Local),
+        scanned_url: None,
+        chosen_by_user: true,
+    };
+    assert_eq!(recorded.model_binding.as_ref(), Some(&bound));
+
+    // The card is removed: nothing is sent or stored, and the chat still names that card.
+    handle
+        .send(AppCommand::DeleteProviderConfig {
+            provider_id: winner.id,
+        })
+        .unwrap();
+    recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ProvidersUpdated { providers, .. }
+            if providers.iter().all(|p| p.id != winner.id) =>
+        {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+    handle
+        .send(AppCommand::SendMessage {
+            conversation_id,
+            parent_id: None,
+            content: "Private".into(),
+            attachments: Vec::new(),
+            provider_id: bound.provider_id,
+            provider: bound.provider,
+            model_id: bound.model_id.clone(),
+            params: ModelParams::default(),
+            use_knowledge: false,
+        })
+        .unwrap();
+    let returned = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::PromptReturned { content, .. } => Some(content),
+        _ => None,
+    })
+    .await;
+    assert_eq!(returned, "Private");
+    assert_eq!(store.get_conversation(conversation_id).unwrap(), recorded);
+
+    // Back again, now at a hosted address. A chat that ran locally is still marked as such.
+    winner.base_url = "https://api.example.invalid/v1".into();
+    store.upsert_provider_config(&winner).unwrap();
+    handle
+        .send(AppCommand::SetConversationSelection {
+            conversation_id,
+            preset_id: None,
+            model: bound.clone(),
+            params: ModelParams::default(),
+        })
+        .unwrap();
+    let updated = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ConversationUpdated { conversation } => Some(conversation),
+        _ => None,
+    })
+    .await;
+    assert_eq!(updated.model_binding, Some(bound));
+
+    // Two endpoints again, so that a missing ID is unclear.
+    let mut third = other.clone();
+    third.id = shale_core::ProviderId::new();
+    store.upsert_provider_config(&third).unwrap();
+
+    // The user then picks another model: the binding follows and survives a reload.
+    let model = shale_core::ModelBinding {
+        provider_id: None,
+        provider: ProviderKind::OpenAiCompatible,
+        model_id: "picked-later".into(),
+        endpoint: None,
+        scanned_url: None,
+        chosen_by_user: true,
+    };
+    handle
+        .send(AppCommand::SetConversationSelection {
+            conversation_id,
+            preset_id: None,
+            model,
+            params: ModelParams::default(),
+        })
+        .unwrap();
+    handle
+        .send(AppCommand::SelectConversation { conversation_id })
+        .unwrap();
+    let reloaded = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ConversationLoaded { tree } => Some(tree),
+        _ => None,
+    })
+    .await;
+    assert_eq!(
+        reloaded.conversation(),
+        &store.get_conversation(conversation_id).unwrap()
+    );
+    let binding = reloaded
+        .conversation()
+        .model_binding
+        .clone()
+        .expect("binding");
+    assert_eq!(binding.model_id, "picked-later");
+    assert_eq!(
+        binding.provider_id,
+        Some(shale_core::ProviderId::UNRESOLVED),
+        "with two endpoints, a choice without a card is saved as undecided, never guessed"
+    );
+
+    handle.shutdown();
+    mock.shutdown().await;
 }

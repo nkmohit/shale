@@ -1,9 +1,10 @@
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use chrono::{DateTime, Utc};
 use shale_core::{
-    CoreEvent, DiscoveredRuntimeSummary, ModelInfo, NotificationLevel, ProviderId, ProviderKind,
-    builtin_model_catalog,
+    CoreEvent, DiscoveredRuntimeSummary, ModelInfo, ModelPricing, NotificationLevel, ProviderId,
+    ProviderKind, builtin_model_catalog, scheduled_model_pricing_at,
 };
 use shale_providers::{discover_local_runtimes, discover_local_runtimes_at};
 
@@ -32,7 +33,7 @@ pub(super) async fn handle_refresh_models(
     let resolved = tokio::select! {
         biased;
         _ = cancel.cancelled() => return,
-        res = state.resolve_provider_client(provider_id, provider) => res,
+        res = state.resolve_provider_client(provider_id, provider, false) => res,
     };
 
     match resolved {
@@ -93,9 +94,7 @@ pub(super) async fn handle_discover_local_runtimes(state: &Arc<EngineState>) {
                         "Local Runtime Discovery Failed",
                         err.to_string(),
                     );
-                    state.emit(CoreEvent::LocalRuntimesDiscovered {
-                        runtimes: Vec::new(),
-                    });
+                    state.publish_runtime_scan(Vec::new());
                     return;
                 }
             }
@@ -130,9 +129,7 @@ pub(super) async fn handle_discover_local_runtimes(state: &Arc<EngineState>) {
     }
 
     let count = summaries.len();
-    state.emit(CoreEvent::LocalRuntimesDiscovered {
-        runtimes: summaries,
-    });
+    state.publish_runtime_scan(summaries);
     state.notify(
         NotificationLevel::Info,
         "Local Runtime Scan Complete",
@@ -147,13 +144,64 @@ pub(super) async fn handle_discover_local_runtimes(state: &Arc<EngineState>) {
     );
 }
 
+/// Brings rates from a cached listing up to date for a request made at `at`.
+///
+/// Listings keep the rates of the moment they were loaded, so an announced price change
+/// that has since taken effect replaces them. OpenRouter is exempt because its listing
+/// carries live prices of its own, and local models are always free.
+fn listed_rates_at(
+    listed: ModelPricing,
+    provider: ProviderKind,
+    model_id: &str,
+    at: DateTime<Utc>,
+) -> ModelPricing {
+    if provider.is_local() || provider == ProviderKind::OpenRouter {
+        return listed;
+    }
+    scheduled_model_pricing_at(model_id, at).unwrap_or(listed)
+}
+
 impl EngineState {
+    /// Reports a finished scan for local servers and keeps it for windows that open later.
+    pub(super) fn publish_runtime_scan(&self, runtimes: Vec<DiscoveredRuntimeSummary>) {
+        // Emitting under the lock keeps a resend from overtaking a newer result.
+        let mut last = self
+            .last_runtime_scan
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        *last = Some(runtimes.clone());
+        self.emit(CoreEvent::LocalRuntimesDiscovered { runtimes });
+    }
+
+    /// Repeats the last scan result for a new window. Without the addresses, it could not tell
+    /// the models of a local server from those of a hosted card of the same kind.
+    pub(super) fn resend_runtime_scan(&self) {
+        let last = self
+            .last_runtime_scan
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(runtimes) = last.clone() {
+            self.emit(CoreEvent::LocalRuntimesDiscovered { runtimes });
+        }
+    }
+
+    /// Rates for a request starting now, from the cached model listings.
     pub(super) fn cached_pricing(
         &self,
         provider_id: Option<ProviderId>,
         provider: ProviderKind,
         model_id: &str,
-    ) -> Option<shale_core::ModelPricing> {
+    ) -> Option<ModelPricing> {
+        let listed = self.listed_pricing(provider_id, provider, model_id)?;
+        Some(listed_rates_at(listed, provider, model_id, Utc::now()))
+    }
+
+    fn listed_pricing(
+        &self,
+        provider_id: Option<ProviderId>,
+        provider: ProviderKind,
+        model_id: &str,
+    ) -> Option<ModelPricing> {
         if let Some(pid) = provider_id
             && let Some(pricing) = self.model_catalog_by_provider.lock().ok().and_then(|map| {
                 map.get(&pid)?
@@ -244,6 +292,37 @@ impl EngineState {
             .and_then(|map| find_window(map.get(&provider)?))
     }
 
+    /// Whether the catalog says `model_id` accepts tools, or `None` when the
+    /// model is not listed.
+    pub(super) fn cached_supports_tools(
+        &self,
+        provider_id: Option<ProviderId>,
+        provider: ProviderKind,
+        model_id: &str,
+    ) -> Option<bool> {
+        let find_flag = |models: &[ModelInfo]| -> Option<bool> {
+            let bare = model_id.rsplit_once('/').map_or(model_id, |(_, tail)| tail);
+            models
+                .iter()
+                .find(|m| m.id == model_id)
+                .or_else(|| models.iter().find(|m| m.id == bare))
+                .map(|m| m.supports_tools)
+        };
+        if let Some(pid) = provider_id
+            && let Some(flag) = self
+                .model_catalog_by_provider
+                .lock()
+                .ok()
+                .and_then(|map| find_flag(map.get(&pid)?))
+        {
+            return Some(flag);
+        }
+        self.model_catalog
+            .lock()
+            .ok()
+            .and_then(|map| find_flag(map.get(&provider)?))
+    }
+
     pub(super) async fn emit_providers_updated(self: &Arc<Self>) {
         let gen_before = self
             .provider_cache
@@ -297,5 +376,32 @@ impl EngineState {
                 tracing::error!(error = %err, "blocking task panicked while loading providers");
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use chrono::{Duration, TimeZone, Utc};
+    use shale_core::{ModelPricing, ProviderKind};
+
+    use super::listed_rates_at;
+
+    #[test]
+    fn listing_loaded_before_a_price_change_does_not_keep_the_old_rates() {
+        let listed = ModelPricing::with_cached(0.75, 3.75, 0.075);
+        let regular = ModelPricing::with_cached(1.50, 7.50, 0.15);
+        let change = Utc
+            .with_ymd_and_hms(2027, 1, 1, 0, 0, 0)
+            .single()
+            .expect("valid UTC date");
+        let rates = |provider, at| listed_rates_at(listed, provider, "gemini-3.8-flash", at);
+
+        assert_eq!(
+            rates(ProviderKind::Google, change - Duration::seconds(1)),
+            listed
+        );
+        assert_eq!(rates(ProviderKind::Google, change), regular);
+        // OpenRouter publishes its own prices.
+        assert_eq!(rates(ProviderKind::OpenRouter, change), listed);
     }
 }

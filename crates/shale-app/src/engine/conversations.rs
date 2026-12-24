@@ -2,9 +2,10 @@ use std::sync::Arc;
 
 use shale_core::{
     Conversation, ConversationId, ConversationTree, CoreEvent, Folder, FolderId, MessageId,
-    MessageStatus, NotificationLevel,
+    MessageStatus, ModelBinding, ModelParams, NotificationLevel, PresetId,
 };
 
+use super::providers::complete_binding;
 use super::*;
 
 pub(super) async fn handle_select_conversation(
@@ -87,6 +88,49 @@ pub(super) async fn handle_create_conversation(state: &Arc<EngineState>, conv: C
             );
         }
         Err(err) => tracing::error!(error = %err, "create conversation panicked"),
+    }
+}
+
+/// Persists the preset, model, and parameters `conversation_id` continues with.
+pub(super) async fn handle_set_conversation_selection(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+    preset_id: Option<PresetId>,
+    model: ModelBinding,
+    params: ModelParams,
+) {
+    let not_saved = CoreEvent::ConversationSelectionNotSaved {
+        conversation_id,
+        preset_id,
+        model: Box::new(model.clone()),
+        params: Box::new(params.clone()),
+    };
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || {
+        let model = complete_binding(&store, model)?;
+        store.set_conversation_selection(conversation_id, preset_id, &model, &params)?;
+        store.get_conversation(conversation_id)
+    })
+    .await
+    {
+        Ok(Ok(conversation)) => {
+            state.update_cached_conversation(&conversation);
+            state.emit(CoreEvent::ConversationUpdated { conversation });
+        }
+        Ok(Err(shale_store::StoreError::NotFound { .. }))
+            if state.is_conversation_deleted(conversation_id) => {}
+        Ok(Err(err)) => {
+            state.emit(not_saved);
+            state.notify(
+                NotificationLevel::Error,
+                "Model Selection Not Saved",
+                format!("Could not save this chat's preset and model: {err}"),
+            );
+        }
+        Err(err) => {
+            state.emit(not_saved);
+            tracing::error!(error = %err, "set_conversation_selection panicked");
+        }
     }
 }
 
@@ -211,40 +255,13 @@ pub(super) async fn handle_switch_branch(
     message_id: MessageId,
     delta: isize,
 ) {
-    state
-        .cancel_and_drain_conversation_stream(conversation_id, None, false, "branch switched")
-        .await;
-
-    let (cached, stamp) = state.take_cached_tree(conversation_id);
-    let store = Arc::clone(&state.store);
-    match tokio::task::spawn_blocking(move || {
-        let mut tree = match cached {
-            Some(tree) => tree,
-            None => store.load_tree(conversation_id)?,
-        };
-        let leaf = tree.switch_sibling(message_id, delta)?;
-        store.set_active_leaf(conversation_id, Some(leaf))?;
-        Ok::<_, shale_store::StoreError>(tree)
-    })
-    .await
-    {
-        Ok(Ok(tree)) => {
-            state.cache_loaded_tree_if_fresh(tree.clone(), stamp);
-            let conv = tree.conversation().clone();
-            state.emit(CoreEvent::ConversationUpdated { conversation: conv });
-            state.emit(CoreEvent::ConversationLoaded {
-                tree: Box::new(tree),
-            });
-        }
-        Ok(Err(err)) => {
-            state.notify(
-                NotificationLevel::Warning,
-                "Branch Switch Failed",
-                format!("{err}"),
-            );
-        }
-        Err(err) => tracing::error!(error = %err, "switch_branch panicked"),
-    }
+    activate_branch(
+        state,
+        conversation_id,
+        "Branch Switch Failed",
+        move |tree| tree.switch_sibling(message_id, delta),
+    )
+    .await;
 }
 
 pub(super) async fn handle_select_branch_node(
@@ -252,39 +269,69 @@ pub(super) async fn handle_select_branch_node(
     conversation_id: ConversationId,
     message_id: MessageId,
 ) {
-    state
-        .cancel_and_drain_conversation_stream(conversation_id, None, false, "branch switched")
-        .await;
+    activate_branch(
+        state,
+        conversation_id,
+        "Branch Selection Failed",
+        move |tree| tree.switch_to_branch(message_id),
+    )
+    .await;
+}
 
-    let (cached, stamp) = state.take_cached_tree(conversation_id);
+/// Moves the viewed branch of a conversation to the leaf chosen by `select_leaf`.
+///
+/// Navigation only changes `active_leaf`, so a reply streaming on any branch keeps running
+/// and keeps persisting to its own message, and its pending tool approvals stay open. Tree
+/// structure cannot change underneath this function because every command that inserts
+/// messages runs on the same per-conversation lane. The live stream only rewrites the
+/// contents of its own message, which the two paths below account for:
+///
+/// - Cached tree: the entry stays in the cache, so checkpoints keep landing in it, and only
+///   its `active_leaf` is updated once SQLite has accepted the change.
+/// - Cache miss: the stream's persist lock is held from the SQLite read until the loaded tree
+///   is cached, so no checkpoint can fall between the two and be missing from the cache.
+async fn activate_branch<F>(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+    failure_title: &'static str,
+    select_leaf: F,
+) where
+    F: FnOnce(&mut ConversationTree) -> shale_core::CoreResult<MessageId> + Send + 'static,
+{
+    let cached = state.cached_tree_clone(conversation_id);
+    let loads_from_store = cached.is_none();
+    let _persist_guard = match state.active_stream_persist_lock(conversation_id) {
+        Some(persist_lock) if loads_from_store => Some(persist_lock.lock_owned().await),
+        _ => None,
+    };
+    // Captured only once the persist lock is held: a checkpoint that finishes during the wait
+    // changes the stamp, although the SQLite read below already includes it.
+    let stamp = state.tree_cache_stamp(conversation_id);
+
     let store = Arc::clone(&state.store);
     match tokio::task::spawn_blocking(move || {
         let mut tree = match cached {
             Some(tree) => tree,
             None => store.load_tree(conversation_id)?,
         };
-        let leaf = tree.switch_to_branch(message_id)?;
+        let leaf = select_leaf(&mut tree)?;
         store.set_active_leaf(conversation_id, Some(leaf))?;
-        Ok::<_, shale_store::StoreError>(tree)
+        Ok::<_, shale_store::StoreError>((tree, leaf))
     })
     .await
     {
-        Ok(Ok(tree)) => {
-            state.cache_loaded_tree_if_fresh(tree.clone(), stamp);
-            let conv = tree.conversation().clone();
-            state.emit(CoreEvent::ConversationUpdated { conversation: conv });
-            state.emit(CoreEvent::ConversationLoaded {
-                tree: Box::new(tree),
-            });
+        Ok(Ok((tree, leaf))) => {
+            if loads_from_store {
+                state.cache_loaded_tree_if_fresh(tree.clone(), stamp);
+            } else {
+                state.set_cached_active_branch(conversation_id, leaf);
+            }
+            state.overlay_and_emit_activated_branch(conversation_id, tree);
         }
         Ok(Err(err)) => {
-            state.notify(
-                NotificationLevel::Warning,
-                "Branch Selection Failed",
-                format!("{err}"),
-            );
+            state.notify(NotificationLevel::Warning, failure_title, format!("{err}"));
         }
-        Err(err) => tracing::error!(error = %err, "select_branch_node panicked"),
+        Err(err) => tracing::error!(error = %err, "activate_branch panicked"),
     }
 }
 

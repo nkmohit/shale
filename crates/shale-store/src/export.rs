@@ -2,13 +2,16 @@
 //!
 //! Exports contain conversation content only: they never include API keys or
 //! MCP secrets (those never enter the database), and Markdown omits attachment
-//! payloads, listing attachment names only.
+//! payloads, listing attachment names only. JSON includes attachment payloads
+//! but never where a file was stored locally, and only the host of a fetched
+//! URL.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use serde::{Deserialize, Serialize};
-use shale_core::{Conversation, ConversationTree, Message, MessageStatus, Role};
+use serde::{Deserialize, Serialize, Serializer};
+use shale_core::{Attachment, Conversation, ConversationTree, Message, MessageStatus, Role};
 
 use crate::error::{StoreError, StoreResult};
 use crate::importers::update_fence_state;
@@ -114,7 +117,44 @@ struct JsonExportRef<'a> {
     format: &'static str,
     version: u32,
     conversation: &'a Conversation,
-    messages: Vec<&'a Message>,
+    messages: Vec<PortableMessage<'a>>,
+}
+
+/// Returns `message` with the source of every attachment made safe to share and
+/// without the search services of its tool calls.
+///
+/// Conversations saved by older versions, and the exports they wrote, can still
+/// hold absolute file paths and secret URLs, so neither an export nor an import
+/// can rely on ingestion having removed them. A search service can name the host
+/// of the user's own SearXNG instance, and only a waiting call needs it.
+pub(crate) fn redact_private_details(message: &Message) -> Cow<'_, Message> {
+    if message
+        .attachments
+        .iter()
+        .all(Attachment::is_source_redacted)
+        && message.tool_calls.iter().all(|c| c.destination.is_none())
+    {
+        return Cow::Borrowed(message);
+    }
+    // Attachment payloads can be large, so the copy is made only when needed.
+    let mut message = message.clone();
+    for attachment in &mut message.attachments {
+        attachment.redact_source();
+    }
+    for call in &mut message.tool_calls {
+        call.destination = None;
+    }
+    Cow::Owned(message)
+}
+
+/// Serializes a message through [`redact_private_details`], so that a copy
+/// lives only while this one message is written.
+struct PortableMessage<'a>(&'a Message);
+
+impl Serialize for PortableMessage<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        redact_private_details(self.0).serialize(serializer)
+    }
 }
 
 #[derive(Deserialize)]
@@ -133,13 +173,25 @@ fn sorted_messages(tree: &ConversationTree) -> Vec<&Message> {
 
 /// Exports the full tree (every branch) as pretty-printed JSON.
 ///
-/// The output round-trips through [`parse_conversation_json`].
+/// The output round-trips through [`parse_conversation_json`], except that local
+/// attachment paths are left out and attachment URLs are reduced to their host.
+///
+/// The model and system prompt the chat continues with are left out too: provider IDs only mean
+/// something on this machine, and the prompt may be private.
 pub fn export_conversation_json(tree: &ConversationTree) -> StoreResult<String> {
+    let conversation = Conversation {
+        model_binding: None,
+        model_params: None,
+        ..tree.conversation().clone()
+    };
     let export = JsonExportRef {
         format: EXPORT_FORMAT,
         version: EXPORT_VERSION,
-        conversation: tree.conversation(),
-        messages: sorted_messages(tree),
+        conversation: &conversation,
+        messages: sorted_messages(tree)
+            .into_iter()
+            .map(PortableMessage)
+            .collect(),
     };
     Ok(serde_json::to_string_pretty(&export)?)
 }
@@ -164,8 +216,15 @@ pub fn parse_conversation_json(json: &str) -> StoreResult<ConversationTree> {
             parsed.version
         )));
     }
+    // Exports carry neither. A file that does must not bring a hidden system prompt with it, or
+    // choose where the chat is sent.
+    let conversation = Conversation {
+        model_binding: None,
+        model_params: None,
+        ..parsed.conversation
+    };
     Ok(ConversationTree::from_messages(
-        parsed.conversation,
+        conversation,
         parsed.messages,
     )?)
 }
@@ -497,7 +556,7 @@ fn write_message(
         let names: Vec<String> = msg
             .attachments
             .iter()
-            .map(|a| sanitize_markdown_heading(&a.name))
+            .map(|a| sanitize_markdown_heading(&a.redacted_name()))
             .collect();
         trailers.push(format!("_Attachments: {}_", names.join(", ")));
     }

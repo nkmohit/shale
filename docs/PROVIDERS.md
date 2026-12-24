@@ -30,6 +30,7 @@ Shale connects directly from your machine to cloud APIs and local inference runt
 ### Anthropic
 
 - **Configuration**: Open **Settings → Providers → Anthropic** and add your key, or set `ANTHROPIC_API_KEY`.
+- **Base URL**: `/v1` is appended when the path does not end in a version segment, so `https://api.anthropic.com` and gateway URLs such as `https://<host>/anthropic` work as is. If the versioned URL answers 404, Shale tries the base URL as typed and remembers it if it works, so gateways that serve `{base}/messages` directly also work.
 - **Endpoints & Headers**: Streams `POST {base}/messages` with `x-api-key` and `anthropic-version: 2023-06-01`. System prompts are sent in the top-level `system` field, and consecutive same-role messages are normalized automatically.
 - **Extended thinking**: Applies only when the Inspector **Reasoning effort** is set. The wire format depends on the model (`anthropic_capabilities`):
 
@@ -49,6 +50,7 @@ Shale connects directly from your machine to cloud APIs and local inference runt
 
 - **Configuration**: Open **Settings → Providers → Google Gemini** and add your AI Studio API key, or set `GEMINI_API_KEY`.
 - **Security**: Authentication is sent strictly via the `x-goog-api-key` HTTP header—**never** as a `?key=` URL query parameter—so credentials cannot appear in proxy logs, error messages, or stack traces.
+- **Base URL**: `/v1beta` is appended when the path does not end in a version segment, with the same fallback to the URL as typed after a 404. Vertex AI publisher URLs (`.../v1/publishers/google`, also behind a gateway prefix) are used as is.
 - **Endpoints**: Streams `POST {base}/models/{model_id}:streamGenerateContent?alt=sse`.
 - **Thinking & Tool Calling**: Enables `thinkingConfig: { "includeThoughts": true, "thinkingBudget": ... }` for Gemini 2.5+ thinking models (falling back to `thinkingLevel` on Gemini 3.x / 4.x), routes `thought: true` parts to reasoning disclosures, sanitizes MCP JSON Schemas to Gemini's OpenAPI subset, and preserves `thoughtSignature` across tool loops.
 - **Model catalog**: Paginates `GET /v1beta/models?pageSize=1000`, keeping `gemini-*` models supporting `generateContent`, with a built-in fallback catalog (`gemini-4-carbon`, `gemini-4-neon`, `gemini-4-hydrogen`).
@@ -174,13 +176,27 @@ ollama serve
 
 - **Base URL**: `http://localhost:11434` (Shale queries `/api/tags` for installed models and automatically targets `/v1/chat/completions` for OpenAI-compatible streaming).
 - **Context window note**: Ollama defaults to a smaller context window (often 2k–4k tokens) unless configured via a Modelfile (`PARAMETER num_ctx 32768`) or server setting (`OLLAMA_CONTEXT_LENGTH`). For long multi-turn conversations, raise `OLLAMA_CONTEXT_LENGTH` before launching `ollama serve`.
-- **Built-in preset**: Press `⌘5` / `Ctrl+5` (**Local Private**) to switch directly to offline Ollama mode.
+- **Built-in preset**: Press `⌘5` / `Ctrl+5` (**Local Private**) to switch directly to a local Ollama model. While the chat shows this preset, Shale refuses to send its messages to a hosted address. Picking another model by hand ends that, and the chat then shows a changed preset. Web search, `@url`, and MCP servers can still go online.
 
 ### LM Studio (`:1234`)
 
 1. Load a model in LM Studio and enable **Local Server** on port `1234` (default).
 2. Shale detects `http://127.0.0.1:1234/v1/models` automatically, filtering out embedding models.
 3. Reasoning models that emit inline `<think>...</think>` tags (such as DeepSeek-R1 distills) are parsed incrementally across chunk boundaries (`ThinkTagSplitter`) and rendered in collapsible reasoning blocks.
+4. Some models leave out the opening tag. If a reply starts with reasoning, see [Reasoning shown as part of the answer](#reasoning-shown-as-part-of-the-answer).
+
+### Reasoning shown as part of the answer
+
+Some chat templates inject the opening tag, so a server without a reasoning parser (LM Studio, vLLM, llama.cpp, a gateway) streams only `reasoning...</think>answer`. On local runtimes and OpenAI-compatible endpoints, Shale moves such text into the reasoning block, depending on the model name:
+
+| Model name | What to do |
+| --- | --- |
+| Always reasons: `*-Thinking*`, DeepSeek-R1, DeepSeek-Reasoner, DeepCoder, QwQ, MiniMax-M2 | Nothing. Shale recognizes the name. |
+| Reasoning can be switched off (GLM-4.7, Kimi-K2.5, DeepSeek-V3.1, Nemotron-3-Nano, Qwen3 hybrids), or a custom alias | Pick a **Reasoning** level (Low, Med or High) in the Inspector or in the assistant preset. Without a level, the reasoning appears as part of the answer. |
+| Does not use this format: `*-Instruct*`, other `*coder*` models, `llama*`, `mistral*`, `gemma*`, `phi*`, `qwen2*`, GPT, Claude, Gemini, Grok | Nothing. A level has no effect on how the reply is split. |
+
+- While Shale waits for `</think>`, it holds the text back until the tag, the end of the response, or 64 KiB. An answer without reasoning therefore appears all at once, and **Stop** drops text that is still held back. If replies no longer stream, set **Reasoning** to **Off**.
+- `</think>` ends the reasoning only at the very start of a line or directly after plain text, and only if a line break, or an answer that starts with a letter or digit, follows directly. In code, block quotes, quotations and other unclear places it stays in the answer as text, together with everything before it.
 
 ---
 
@@ -200,6 +216,7 @@ First check whether a [preset](#installing-a-preset) covers your server: Firewor
 - The server certificate must chain to a public root. Shale does not use the operating system's certificate store, so a certificate from an internal CA is rejected ([#536](https://github.com/nkmohit/shale/issues/536)).
 - If a server answers HTTP `400` or `422` and the error message names `stream_options`, `reasoning_effort`, `temperature`, or `top_p`, Shale drops the named parameter and retries. This repeats if the next response rejects another one. Each parameter is dropped at most once, so there are at most four such retries. When a message names both `temperature` and `top_p`, `top_p` is dropped first. Any other `400` or `422` is reported as an error. The same rule applies to OpenAI, OpenRouter, Ollama, and LM Studio.
 - Without `stream_options`, a server may not report token usage.
+- If the model's reasoning appears as part of the answer, see [Reasoning shown as part of the answer](#reasoning-shown-as-part-of-the-answer).
 
 ---
 
@@ -219,9 +236,10 @@ Shale separates provider metadata from secrets at the type-system level:
 1. **Zero plaintext persistence**: `ProviderConfig` contains only `id`, `kind`, `display_name`, `base_url`, `enabled`, and `keychain_account` (e.g., `"provider:anthropic"`, `"provider:groq"`). Raw keys are never written to SQLite, FTS5, settings files, or conversation exports.
 2. **Native OS Keychain (`KeyringSecretStore`)**: All secrets are stored via `shale_core::SecretStore` under service name `"shale"` (`keyring` v3 with `apple-native`, `windows-native`, `async-secret-service`, `async-io`, and `crypto-rust`):
    - **macOS**: macOS Keychain
-   - **Windows**: Windows Credential Manager
+   - **Windows**: Windows Credential Manager. One credential holds at most 1,280 UTF-16 units, so a longer secret is split: the account entry holds a manifest, and the parts are in `<account>#shale-split-<slot>-<index>` entries. Deleting the secret in Shale removes all of them, also if some parts were already removed by hand.
    - **Linux**: D-Bus Secret Service (GNOME Keyring or KWallet). A Secret Service daemon must be running on the session bus.
    - **Headless / no Secret Service / tests**: `MemorySecretStore` (volatile in-memory). Keys are never written to disk and are discarded when the process exits.
+   - **Slow or locked keychain**: Shale waits 3 seconds for the keychain at startup, then uses session-only memory so the app stays usable. If the keychain answers later (for example after you unlock it), Shale switches to it, saves the keys entered in the meantime (they replace what is stored there), applies the removals, and reloads provider and MCP credentials. It lists any change the keychain rejects. To retry a rejected key, press **Save** on that provider or MCP server again; a secret field can stay blank. A secret whose removal was rejected stays in the keychain under service `shale` and the listed account name, where you can delete it with your system's keychain app.
 3. **Hardened in-memory representation (`SecretKey`)**:
    - `Debug` and `Display` always output `"[REDACTED]"`.
    - `Serialize` and `Deserialize` are intentionally not implemented.
@@ -230,5 +248,5 @@ Shale separates provider metadata from secrets at the type-system level:
    - Auth headers are flagged with `HeaderValue::set_sensitive(true)`.
    - HTTP redirects are disabled (`reqwest::redirect::Policy::none()`) so credentials are never forwarded cross-origin.
    - `reqwest::Error` instances have URLs stripped before surfacing to `ProviderError` or UI notifications.
-5. **Streaming reliability**: Streaming clients use a `10 s` connect timeout (`CONNECT_TIMEOUT`), a `60 s` per-chunk idle timeout (`DEFAULT_IDLE_TIMEOUT`), and **no** total-request timeout, so long generations are never killed mid-response. The idle timeout starts only after the response headers arrive. Between connecting and the headers no timeout applies, so a server that accepts the request and never answers keeps it pending until you stop it. `StopGeneration` (`⌘.` / `Ctrl+.`) cancels the request immediately in either phase. Model listing and other metadata requests have a `30 s` total timeout (`METADATA_TIMEOUT`).
-6. **Opt-in release checks (`UpdateChecker`)**: Release update checks (`shale_providers::updater::UpdateChecker`) are strictly manual/opt-in—Shale never phones home automatically in the background—and verify downloaded release artifacts against `SHA256SUMS.txt` using pure-Rust FIPS 180-4 SHA-256 with constant-time comparison (`ct_eq`). See [Architecture → Opt-In Release Update Checker](ARCHITECTURE.md#opt-in-release-update-checker) for the full security model.
+5. **Streaming reliability**: Streaming clients use a `10 s` connect timeout (`CONNECT_TIMEOUT`), a response-header deadline (`5 min` by default), a `60 s` per-chunk idle timeout (`DEFAULT_IDLE_TIMEOUT`), and **no** total-request timeout, so long generations are never killed mid-response. The header deadline covers each request attempt until the response headers arrive, and the idle timeout starts after that. If a local server needs longer to load a model or process a long prompt, raise the deadline in **Settings → General → Wait for a model server to respond**. `StopGeneration` (`⌘.` / `Ctrl+.`) cancels the request immediately in either phase. Model listing and other metadata requests have a `30 s` total timeout (`METADATA_TIMEOUT`).
+6. **Opt-in release checks (`UpdateChecker`)**: Release update checks (`shale_providers::updater::UpdateChecker`) are strictly manual/opt-in—Shale never phones home automatically in the background—and report a newer version as an update only when its `SHA256SUMS.txt` carries a valid minisign signature for that release. Shale does not download or install the release, so it does not check the file you download. [Check it yourself](../SECURITY.md#checking-a-download-yourself) before running it. See [Architecture → Opt-In Release Update Checker](ARCHITECTURE.md#opt-in-release-update-checker) for the full security model.

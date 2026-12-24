@@ -3,16 +3,17 @@ use std::time::Instant;
 
 use futures::StreamExt as _;
 use shale_core::{
-    Conversation, ConversationId, CoreEvent, Message, MessageStatus, ModelParams,
-    NotificationLevel, PresetId, ProviderId, ProviderKind, ResponseLatency, TokenUsage,
+    Conversation, ConversationId, CoreEvent, Message, MessageStatus, ModelBinding, ModelParams,
+    NotificationLevel, PresetId, ProviderId, ProviderKind, ResponseLatency, TokenUsage, WindowId,
 };
 use shale_providers::{
-    ChatRequest, CoalesceConfig, CoalescedEvent, ProviderError, coalesce_stream,
+    ChatRequest, CoalesceConfig, CoalescedEvent, PromptReuse, ProviderError, coalesce_stream,
 };
 use shale_store::Store;
 use tokio_util::sync::CancellationToken;
 
 use super::assistant_stream::{AssistantStreamParams, spawn_assistant_stream};
+use super::providers::complete_binding;
 use super::titles::derive_conversation_title;
 use super::*;
 
@@ -21,55 +22,62 @@ pub(super) struct QuickAskRun {
     cancel: CancellationToken,
 }
 
-/// RAII cleanup guard clearing `active_quick_ask` when a Quick Ask stream exits.
+/// RAII cleanup guard clearing the window's `active_quick_asks` entry when a Quick Ask stream exits.
 pub(super) struct QuickAskGuard {
     state: Arc<EngineState>,
+    window_id: WindowId,
     request_id: u64,
 }
 
 impl Drop for QuickAskGuard {
     fn drop(&mut self) {
-        if let Ok(mut slot) = self.state.active_quick_ask.lock()
-            && slot
-                .as_ref()
+        if let Ok(mut runs) = self.state.active_quick_asks.lock()
+            && runs
+                .get(&self.window_id)
                 .is_some_and(|run| run.request_id == self.request_id)
         {
-            *slot = None;
+            runs.remove(&self.window_id);
+        }
+        if std::thread::panicking() {
+            self.state.emit(CoreEvent::QuickAskError {
+                window_id: self.window_id,
+                request_id: self.request_id,
+                error: STREAM_PANIC_ERROR.to_owned(),
+            });
         }
     }
 }
 
-pub(super) fn dispatch_cancel_quick_ask(state: &Arc<EngineState>, request_id: Option<u64>) {
-    if let Ok(mut slot) = state.active_quick_ask.lock()
-        && let Some(run) = slot.as_ref()
+pub(super) fn dispatch_cancel_quick_ask(
+    state: &Arc<EngineState>,
+    window_id: WindowId,
+    request_id: Option<u64>,
+) {
+    if let Ok(mut runs) = state.active_quick_asks.lock()
+        && let Some(run) = runs.get(&window_id)
         && (request_id.is_none() || request_id == Some(run.request_id))
     {
         run.cancel.cancel();
-        *slot = None;
+        runs.remove(&window_id);
     }
 }
 
 pub(super) struct QuickAskStreamRequest {
-    request_id: u64,
-    prompt: String,
-    provider_id: Option<ProviderId>,
-    provider: ProviderKind,
-    model_id: String,
-    params: ModelParams,
+    pub(super) window_id: WindowId,
+    pub(super) request_id: u64,
+    pub(super) prompt: String,
+    pub(super) provider_id: Option<ProviderId>,
+    pub(super) provider: ProviderKind,
+    pub(super) model_id: String,
+    pub(super) params: ModelParams,
 }
 
-pub(super) fn dispatch_run_quick_ask(
-    state: &Arc<EngineState>,
-    request_id: u64,
-    prompt: String,
-    provider_id: Option<ProviderId>,
-    provider: ProviderKind,
-    model_id: String,
-    params: ModelParams,
-) {
-    if prompt.trim().is_empty() {
+/// Starts a Quick Ask stream, superseding only an earlier run from the same window.
+pub(super) fn dispatch_run_quick_ask(state: &Arc<EngineState>, req: QuickAskStreamRequest) {
+    if req.prompt.trim().is_empty() {
         state.emit(CoreEvent::QuickAskCompleted {
-            request_id,
+            window_id: req.window_id,
+            request_id: req.request_id,
             usage: None,
             latency: None,
             status: MessageStatus::Complete,
@@ -78,24 +86,19 @@ pub(super) fn dispatch_run_quick_ask(
     }
 
     let cancel = state.shutdown.child_token();
-    if let Ok(mut slot) = state.active_quick_ask.lock() {
-        let prev = slot.replace(QuickAskRun {
-            request_id,
-            cancel: cancel.clone(),
-        });
+    if let Ok(mut runs) = state.active_quick_asks.lock() {
+        let prev = runs.insert(
+            req.window_id,
+            QuickAskRun {
+                request_id: req.request_id,
+                cancel: cancel.clone(),
+            },
+        );
         if let Some(prev) = prev {
             prev.cancel.cancel();
         }
     }
 
-    let req = QuickAskStreamRequest {
-        request_id,
-        prompt,
-        provider_id,
-        provider,
-        model_id,
-        params,
-    };
     let s = Arc::clone(state);
     tokio::spawn(async move {
         run_quick_ask_stream(s, req, cancel).await;
@@ -115,7 +118,9 @@ pub(super) fn resolve_active_preset_params(
                 .into_iter()
                 .find(|p| p.id == pid)
                 .map(|p| {
+                    let local_only = p.stays_local();
                     let mut params = p.default_params;
+                    params.local_only = local_only;
                     if params.system_prompt.is_none() && !p.system_prompt.trim().is_empty() {
                         params.system_prompt = Some(p.system_prompt);
                     }
@@ -132,11 +137,13 @@ pub(super) async fn run_quick_ask_stream(
 ) {
     let _guard = QuickAskGuard {
         state: Arc::clone(&state),
+        window_id: req.window_id,
         request_id: req.request_id,
     };
 
     if cancel.is_cancelled() {
         state.emit(CoreEvent::QuickAskCompleted {
+            window_id: req.window_id,
             request_id: req.request_id,
             usage: None,
             latency: None,
@@ -146,13 +153,14 @@ pub(super) async fn run_quick_ask_stream(
     }
 
     let (resolved_cfg, client) = match state
-        .resolve_provider_client(req.provider_id, req.provider)
+        .resolve_provider_client(req.provider_id, req.provider, req.params.local_only)
         .await
     {
         Ok(pair) => pair,
         Err(err) => {
             if cancel.is_cancelled() {
                 state.emit(CoreEvent::QuickAskCompleted {
+                    window_id: req.window_id,
                     request_id: req.request_id,
                     usage: None,
                     latency: None,
@@ -160,6 +168,7 @@ pub(super) async fn run_quick_ask_stream(
                 });
             } else {
                 state.emit(CoreEvent::QuickAskError {
+                    window_id: req.window_id,
                     request_id: req.request_id,
                     error: err,
                 });
@@ -170,6 +179,7 @@ pub(super) async fn run_quick_ask_stream(
 
     if cancel.is_cancelled() {
         state.emit(CoreEvent::QuickAskCompleted {
+            window_id: req.window_id,
             request_id: req.request_id,
             usage: None,
             latency: None,
@@ -178,23 +188,20 @@ pub(super) async fn run_quick_ask_stream(
         return;
     }
 
-    let store = Arc::clone(&state.store);
-    let resolved_params = tokio::task::spawn_blocking(move || resolve_active_preset_params(&store))
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .flatten()
-        .unwrap_or(req.params);
-
+    // The window sends the parameters it shows. The stored active preset is only the default for
+    // new chats and may differ from the open chat.
     let synthetic_conv = ConversationId::new();
     let user_msg = Message::user(synthetic_conv, None, req.prompt);
-    let chat_req = ChatRequest::new(req.model_id.clone(), vec![user_msg], resolved_params);
+    let chat_req = ChatRequest::new(req.model_id.clone(), vec![user_msg], req.params)
+        .with_prompt_reuse(PromptReuse::OneOff)
+        .with_response_header_timeout(state.response_header_timeout());
     let started = Instant::now();
 
     let part_stream = match client.stream_chat(chat_req, cancel.clone()).await {
         Ok(s) => s,
         Err(ProviderError::Cancelled) => {
             state.emit(CoreEvent::QuickAskCompleted {
+                window_id: req.window_id,
                 request_id: req.request_id,
                 usage: None,
                 latency: None,
@@ -205,6 +212,7 @@ pub(super) async fn run_quick_ask_stream(
         Err(err) => {
             if cancel.is_cancelled() {
                 state.emit(CoreEvent::QuickAskCompleted {
+                    window_id: req.window_id,
                     request_id: req.request_id,
                     usage: None,
                     latency: None,
@@ -212,6 +220,7 @@ pub(super) async fn run_quick_ask_stream(
                 });
             } else {
                 state.emit(CoreEvent::QuickAskError {
+                    window_id: req.window_id,
                     request_id: req.request_id,
                     error: err.to_string(),
                 });
@@ -241,6 +250,7 @@ pub(super) async fn run_quick_ask_stream(
         match item {
             Ok(CoalescedEvent::Delta(delta)) => {
                 state.emit(CoreEvent::QuickAskDelta {
+                    window_id: req.window_id,
                     request_id: req.request_id,
                     text_delta: delta.text,
                     reasoning_delta: delta.reasoning,
@@ -255,9 +265,16 @@ pub(super) async fn run_quick_ask_stream(
                 }
                 final_latency = Some(summary.latency);
             }
-            Ok(CoalescedEvent::ToolCall { .. }) => {}
+            Ok(
+                CoalescedEvent::ToolCall { .. }
+                | CoalescedEvent::WebCitation(_)
+                | CoalescedEvent::ReplayState { .. },
+            ) => {}
+            // The summary's latency already accounts for it.
+            Ok(CoalescedEvent::OutputStarted) => {}
             Err(ProviderError::Cancelled) => {
                 state.emit(CoreEvent::QuickAskCompleted {
+                    window_id: req.window_id,
                     request_id: req.request_id,
                     usage: final_usage,
                     latency: final_latency,
@@ -268,6 +285,7 @@ pub(super) async fn run_quick_ask_stream(
             Err(err) => {
                 if cancel.is_cancelled() {
                     state.emit(CoreEvent::QuickAskCompleted {
+                        window_id: req.window_id,
                         request_id: req.request_id,
                         usage: final_usage,
                         latency: final_latency,
@@ -275,6 +293,7 @@ pub(super) async fn run_quick_ask_stream(
                     });
                 } else {
                     state.emit(CoreEvent::QuickAskError {
+                        window_id: req.window_id,
                         request_id: req.request_id,
                         error: err.to_string(),
                     });
@@ -290,6 +309,7 @@ pub(super) async fn run_quick_ask_stream(
         MessageStatus::Complete
     };
     state.emit(CoreEvent::QuickAskCompleted {
+        window_id: req.window_id,
         request_id: req.request_id,
         usage: final_usage,
         latency: final_latency,
@@ -301,8 +321,10 @@ pub(super) struct PromoteQuickAskRequest {
     pub(super) conversation_id: ConversationId,
     pub(super) prompt: String,
     pub(super) response: String,
-    pub(super) provider: ProviderKind,
-    pub(super) model_id: String,
+    pub(super) preset_id: Option<PresetId>,
+    pub(super) model: ModelBinding,
+    /// `None` means those of the active preset.
+    pub(super) params: Option<ModelParams>,
     pub(super) usage: Option<TokenUsage>,
     pub(super) latency: Option<ResponseLatency>,
 }
@@ -315,26 +337,36 @@ pub(super) async fn handle_promote_quick_ask(
         conversation_id,
         prompt,
         response,
-        provider,
-        model_id,
+        preset_id,
+        model,
+        params,
         usage,
         latency,
     } = req;
     let store = Arc::clone(&state.store);
     let should_stream = response.trim().is_empty();
-    let model_clone = model_id.clone();
 
     let res = tokio::task::spawn_blocking(move || {
         let title = derive_conversation_title(&prompt).unwrap_or_else(|| "Quick Ask".into());
         let mut conv = Conversation::new(title);
         conv.id = conversation_id;
+        // Follow-ups must go to the model that answered, not to whichever model is
+        // globally active.
+        let model = complete_binding(&store, model)?;
+        let (provider, model_clone) = (model.provider, model.model_id.clone());
+        let params = match params {
+            Some(params) => params,
+            None => resolve_active_preset_params(&store)?.unwrap_or_default(),
+        };
+        conv.preset_id = preset_id;
+        conv.model_binding = Some(model);
+        conv.model_params = Some(params.clone());
         let conv_id = conv.id;
         let mut tree = shale_core::ConversationTree::new(conv);
         let user_msg = Message::user(conv_id, None, prompt);
         let u_id = tree.insert_message(user_msg.clone())?;
 
         let stream_payload = if should_stream {
-            let params = resolve_active_preset_params(&store)?.unwrap_or_default();
             let assistant_msg = Message::assistant(
                 conv_id,
                 Some(u_id),
@@ -368,21 +400,24 @@ pub(super) async fn handle_promote_quick_ask(
     match res {
         Ok(Ok((tree, stream_payload))) => {
             let promoted_id = tree.conversation().id;
+            let binding = tree.conversation().model_binding.clone();
             state.cache_tree(tree.clone());
             state.emit(CoreEvent::ConversationLoaded {
                 tree: Box::new(tree),
             });
             state.emit_conversation_summary_updated(promoted_id).await;
-            if let Some((conv_id, assistant_msg, history, params)) = stream_payload {
+            if let Some((conv_id, assistant_msg, history, params)) = stream_payload
+                && let Some(binding) = binding
+            {
                 spawn_assistant_stream(
                     Arc::clone(state),
                     AssistantStreamParams {
                         conversation_id: conv_id,
                         assistant_msg,
                         history,
-                        provider_id: None,
-                        provider_kind: provider,
-                        model_id,
+                        provider_id: binding.provider_id,
+                        provider_kind: binding.provider,
+                        model_id: binding.model_id,
                         params,
                         use_knowledge: false,
                     },

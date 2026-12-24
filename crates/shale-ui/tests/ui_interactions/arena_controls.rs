@@ -262,21 +262,6 @@ fn arena_empty_slots_choose_add_remove_and_run_selected_targets(cx: &mut TestApp
         window.render_frame(cx);
         assert_eq!(view.read(cx).state().arena_slots.len(), 2);
 
-        // Slot 1 now targets Google, which needs its own key before Run is allowed.
-        view.update(cx, |v, cx| {
-            let providers = v.state().providers.clone();
-            v.apply_core_event(
-                CoreEvent::ProvidersUpdated {
-                    providers,
-                    configured_keys: vec![ProviderKind::Anthropic, ProviderKind::Google],
-                    configured_provider_ids: vec![anthropic_id],
-                },
-                window,
-                cx,
-            );
-        });
-        window.render_frame(cx);
-
         // Type an Arena prompt and click Run -> emits RunArena with the exact 2 selected slots.
         let expected_slots = view.read(cx).state().arena_slots.clone();
         let arena_input = view.read(cx).arena_composer_input().clone();
@@ -419,9 +404,6 @@ fn arena_enforces_over_budget_confirmation_for_remote_models(cx: &mut TestAppCon
             params: ModelParams::default(),
         },
     ];
-
-    // Both slots need a key, or Run is disabled before the budget check is reached.
-    state.configured_keys = vec![ProviderKind::Anthropic, ProviderKind::OpenAi];
 
     let (handle, view, commands) = mount_window(cx, state);
 

@@ -4,12 +4,15 @@ use std::time::Instant;
 
 use shale_core::{
     Attachment, AutoTitleMode, Conversation, ConversationId, ConversationTree, CoreEvent,
-    FALLBACK_CONVERSATION_TITLE, Message, MessageId, MessageStatus, ModelParams, NotificationLevel,
-    ProviderId, ProviderKind, ResponseLatency, TokenUsage,
+    FALLBACK_CONVERSATION_TITLE, Message, MessageId, MessageStatus, ModelBinding, ModelParams,
+    NotificationLevel, ProviderId, ProviderKind, ResponseLatency, ReturnedPromptSource, TokenUsage,
 };
 use tokio::sync::Mutex as AsyncMutex;
 
 use super::assistant_stream::{AssistantStreamParams, spawn_assistant_stream};
+use super::conversations::handle_select_conversation;
+use super::image_metadata::clean_message_images;
+use super::providers::complete_binding;
 use super::titles::derive_conversation_title;
 use super::tree_cache::reconcile_tree_in_progress_messages;
 use super::*;
@@ -48,18 +51,86 @@ pub(super) struct RegenerateParams {
     pub(super) use_knowledge: bool,
 }
 
+/// Records the model and parameters of a turn on its conversation, so reopening the chat
+/// continues with them. Writes only when they changed.
+///
+/// `provider_id` is the card that [`EngineState::choose_provider`] accepted for this turn. For
+/// the model the chat already has, the stored endpoint class stays, even if the address of the
+/// card was edited since: only a new choice by the user may turn a local chat into a hosted one.
+fn bind_turn_selection(
+    store: &Store,
+    tree: &mut ConversationTree,
+    provider_id: Option<ProviderId>,
+    provider: ProviderKind,
+    model_id: &str,
+    params: ModelParams,
+) -> shale_store::StoreResult<()> {
+    let conversation = tree.conversation_mut();
+    let previous = conversation
+        .model_binding
+        .as_ref()
+        .filter(|bound| bound.provider == provider && bound.model_id == model_id);
+    let model = match previous {
+        Some(bound) if bound.provider_id == provider_id && bound.endpoint.is_some() => {
+            bound.clone()
+        }
+        _ => complete_binding(
+            store,
+            ModelBinding {
+                provider_id,
+                provider,
+                model_id: model_id.to_owned(),
+                endpoint: None,
+                scanned_url: None,
+                // The same choice, now linked to its card.
+                chosen_by_user: previous.is_some_and(|bound| {
+                    bound.chosen_by_user
+                        && (bound.provider_id == provider_id || !bound.names_a_card())
+                }),
+            },
+        )?,
+    };
+    if conversation.model_binding.as_ref() == Some(&model)
+        && conversation.model_params.as_ref() == Some(&params)
+    {
+        return Ok(());
+    }
+    store.set_conversation_selection(conversation.id, conversation.preset_id, &model, &params)?;
+    conversation.model_binding = Some(model);
+    conversation.model_params = Some(params);
+    Ok(())
+}
+
 pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessageParams) {
     let SendMessageParams {
         conversation_id,
         parent_id,
         content,
-        attachments,
+        mut attachments,
         provider_id,
         provider,
         model_id,
         params,
         use_knowledge,
     } = req;
+    let provider_id = match state
+        .choose_provider(provider_id, provider, params.local_only)
+        .await
+    {
+        Ok(id) => id,
+        Err(reason) => {
+            state.emit(CoreEvent::PromptReturned {
+                source: ReturnedPromptSource::Chat {
+                    conversation_id,
+                    editing_message_id: None,
+                },
+                content,
+                attachments,
+            });
+            state.ask_for_provider(format!("{model_id}: {reason}"));
+            return;
+        }
+    };
     state
         .cancel_and_drain_conversation_stream(
             conversation_id,
@@ -74,10 +145,15 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
     let task_state = Arc::clone(state);
     let content_clone = content.clone();
     let model_clone = model_id.clone();
+    let bound_model_id = model_id.clone();
+    let params_clone = params.clone();
     let auto_title_enabled = state.current_preferences().auto_title_mode != AutoTitleMode::Off
         && !state.is_manually_renamed(conversation_id);
 
     let prep = tokio::task::spawn_blocking(move || {
+        // The title is made from what the user wrote, without notes about images.
+        let mut stored_content = content_clone.clone();
+        let omitted_images = clean_message_images(&mut stored_content, &mut attachments);
         let (mut tree, created_conversation) = match cached {
             Some(tree) => (tree, false),
             None => match store.load_tree(conversation_id) {
@@ -106,7 +182,7 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
             parent_id.or(tree.conversation().active_leaf)
         };
 
-        let mut user_msg = Message::user(conversation_id, effective_parent, content_clone);
+        let mut user_msg = Message::user(conversation_id, effective_parent, stored_content);
         user_msg.attachments = attachments;
         let user_id = tree.insert_message(user_msg.clone())?;
         store.insert_message(&user_msg)?;
@@ -118,7 +194,7 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
             && (existing_title.is_empty()
                 || existing_title.eq_ignore_ascii_case("new chat")
                 || existing_title.eq_ignore_ascii_case(FALLBACK_CONVERSATION_TITLE))
-            && let Some(derived) = derive_conversation_title(&user_msg.content)
+            && let Some(derived) = derive_conversation_title(&content_clone)
         {
             tree.conversation_mut().title = derived.clone();
             store.rename_conversation(conversation_id, &derived)?;
@@ -139,6 +215,14 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
         let assistant_id = tree.insert_message(assistant_msg.clone())?;
         store.insert_message(&assistant_msg)?;
         store.set_active_leaf(conversation_id, Some(assistant_id))?;
+        bind_turn_selection(
+            &store,
+            &mut tree,
+            provider_id,
+            provider,
+            &bound_model_id,
+            params_clone,
+        )?;
 
         Ok::<_, shale_store::StoreError>((
             tree,
@@ -146,11 +230,13 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
             assistant_msg,
             history,
             conversations_changed,
+            omitted_images,
         ))
     })
     .await;
 
-    let (tree, user_msg, assistant_msg, history, conversations_changed) = match prep {
+    let (tree, user_msg, assistant_msg, history, conversations_changed, omitted_images) = match prep
+    {
         Ok(Ok(tuple)) => tuple,
         Ok(Err(err)) => {
             state.notify(
@@ -178,6 +264,7 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
         message: Box::new(assistant_msg.clone()),
     });
     state.emit(CoreEvent::ConversationUpdated { conversation: conv });
+    state.notify_images_not_sent(&omitted_images);
 
     spawn_assistant_stream(
         Arc::clone(state),
@@ -204,14 +291,35 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
     let EditAndBranchParams {
         conversation_id,
         target_message_id,
-        new_content,
-        attachments,
+        mut new_content,
+        mut attachments,
         provider_id,
         provider,
         model_id,
         params,
         use_knowledge,
     } = req;
+    let provider_id = match state
+        .choose_provider(provider_id, provider, params.local_only)
+        .await
+    {
+        Ok(id) => id,
+        Err(reason) => {
+            // The window already shows the edited branch. Show the stored chat again before
+            // the returned prompt resumes the edit in it.
+            handle_select_conversation(state, conversation_id, state.current_selection_seq()).await;
+            state.emit(CoreEvent::PromptReturned {
+                source: ReturnedPromptSource::Chat {
+                    conversation_id,
+                    editing_message_id: Some(target_message_id),
+                },
+                content: new_content,
+                attachments,
+            });
+            state.ask_for_provider(format!("{model_id}: {reason}"));
+            return;
+        }
+    };
     state
         .cancel_and_drain_conversation_stream(
             conversation_id,
@@ -225,8 +333,11 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
     let store = Arc::clone(&state.store);
     let task_state = Arc::clone(state);
     let model_clone = model_id.clone();
+    let bound_model_id = model_id.clone();
+    let params_clone = params.clone();
 
     let prep = tokio::task::spawn_blocking(move || {
+        let omitted_images = clean_message_images(&mut new_content, &mut attachments);
         let mut tree = match cached {
             Some(tree) => tree,
             None => store.load_tree(conversation_id)?,
@@ -251,12 +362,20 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
         let assistant_id = tree.insert_message(assistant_msg.clone())?;
         store.insert_message(&assistant_msg)?;
         store.set_active_leaf(conversation_id, Some(assistant_id))?;
+        bind_turn_selection(
+            &store,
+            &mut tree,
+            provider_id,
+            provider,
+            &bound_model_id,
+            params_clone,
+        )?;
 
-        Ok::<_, shale_store::StoreError>((tree, assistant_msg, history))
+        Ok::<_, shale_store::StoreError>((tree, assistant_msg, history, omitted_images))
     })
     .await;
 
-    let (tree, assistant_msg, history) = match prep {
+    let (tree, assistant_msg, history, omitted_images) = match prep {
         Ok(Ok(tuple)) => tuple,
         Ok(Err(err)) => {
             state.notify(
@@ -279,6 +398,7 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
     state.emit(CoreEvent::ConversationLoaded {
         tree: Box::new(tree),
     });
+    state.notify_images_not_sent(&omitted_images);
 
     spawn_assistant_stream(
         Arc::clone(state),
@@ -305,6 +425,16 @@ pub(super) async fn handle_regenerate(state: &Arc<EngineState>, req: RegenerateP
         params,
         use_knowledge,
     } = req;
+    let provider_id = match state
+        .choose_provider(provider_id, provider, params.local_only)
+        .await
+    {
+        Ok(id) => id,
+        Err(reason) => {
+            state.ask_for_provider(format!("{model_id}: {reason}"));
+            return;
+        }
+    };
     state
         .cancel_and_drain_conversation_stream(
             conversation_id,
@@ -318,6 +448,8 @@ pub(super) async fn handle_regenerate(state: &Arc<EngineState>, req: RegenerateP
     let store = Arc::clone(&state.store);
     let task_state = Arc::clone(state);
     let model_clone = model_id.clone();
+    let bound_model_id = model_id.clone();
+    let params_clone = params.clone();
 
     let prep = tokio::task::spawn_blocking(move || {
         let mut tree = match cached {
@@ -348,6 +480,14 @@ pub(super) async fn handle_regenerate(state: &Arc<EngineState>, req: RegenerateP
         let assistant_id = tree.insert_message(assistant_msg.clone())?;
         store.insert_message(&assistant_msg)?;
         store.set_active_leaf(conversation_id, Some(assistant_id))?;
+        bind_turn_selection(
+            &store,
+            &mut tree,
+            provider_id,
+            provider,
+            &bound_model_id,
+            params_clone,
+        )?;
 
         Ok::<_, shale_store::StoreError>((tree, assistant_msg, history))
     })
@@ -402,11 +542,22 @@ pub(super) fn resolve_cancelled_usage(
     provider_usage: Option<TokenUsage>,
     assistant_msg: &Message,
 ) -> Option<TokenUsage> {
-    let est_content = shale_core::estimate_tokens(&assistant_msg.content) as u64;
-    let est_reasoning = assistant_msg
-        .reasoning
-        .as_deref()
-        .map_or(0, |r| shale_core::estimate_tokens(r) as u64);
+    resolve_partial_usage(
+        provider_usage,
+        &assistant_msg.content,
+        assistant_msg.reasoning.as_deref(),
+    )
+}
+
+/// Text-based core of [`resolve_cancelled_usage`], shared with Arena columns,
+/// which are not [`Message`]s.
+pub(super) fn resolve_partial_usage(
+    provider_usage: Option<TokenUsage>,
+    content: &str,
+    reasoning: Option<&str>,
+) -> Option<TokenUsage> {
+    let est_content = shale_core::estimate_tokens(content) as u64;
+    let est_reasoning = reasoning.map_or(0, |r| shale_core::estimate_tokens(r) as u64);
     let est_output = est_content.saturating_add(est_reasoning);
 
     match provider_usage {

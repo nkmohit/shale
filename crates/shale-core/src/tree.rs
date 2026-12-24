@@ -5,6 +5,7 @@
 //! branch without destroying earlier branches; activating a known node is
 //! `O(depth)` and switching by sibling offset is `O(siblings + depth)`.
 
+use std::borrow::Cow;
 use std::collections::hash_map::RandomState;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -14,9 +15,10 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, CoreResult};
-use crate::ids::{AttachmentId, ConversationId, FolderId, MessageId, PresetId};
+use crate::ids::{AttachmentId, ConversationId, FolderId, MessageId, PresetId, ProviderId};
 use crate::mcp::ToolCallRecord;
-use crate::provider::{ProviderKind, ResponseLatency, TokenUsage};
+use crate::provider::{ModelParams, ProviderConfig, ProviderKind, ResponseLatency, TokenUsage};
+use crate::provider_choice::{EndpointClass, endpoint_class};
 
 /// Non-cryptographic per-map randomly-seeded hasher for 16-byte UUID keys (`MessageId`).
 ///
@@ -153,10 +155,66 @@ pub struct Attachment {
     pub mime_type: String,
     pub kind: AttachmentKind,
     pub size_bytes: u64,
+    /// Where the content came from: the scheme and host of a web page, or a path
+    /// relative to a knowledge folder. Conversations saved by older versions can
+    /// still contain an absolute local path or a full URL, so use
+    /// [`Attachment::redacted_path`] for anything that leaves the database.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub path: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub data_base64: Option<String>,
+}
+
+impl Attachment {
+    /// Returns the part of `path` that is safe to save or share.
+    ///
+    /// Only the scheme and host of a web URL are kept. Secret links often carry
+    /// their secret in the path (`/private-<token>/basic.ics`), where it cannot
+    /// be told apart from an ordinary word. Everything else is dropped, because
+    /// local paths take many forms (`/home/...`, `C:\...`, `\\server\share`,
+    /// `file://...`).
+    #[must_use]
+    pub fn redacted_path(&self) -> Option<String> {
+        web_origin(self.path.as_deref()?)
+    }
+
+    /// Returns `name` without the URL path that the name of a web page contains.
+    ///
+    /// Names of other attachments are returned unchanged.
+    #[must_use]
+    pub fn redacted_name(&self) -> Cow<'_, str> {
+        match self.name.split_once('/') {
+            Some((host, _)) if self.redacted_path().is_some() => {
+                Cow::Owned(format!("{host}/\u{2026}"))
+            }
+            _ => Cow::Borrowed(&self.name),
+        }
+    }
+
+    /// Whether [`Attachment::redact_source`] would leave this unchanged.
+    #[must_use]
+    pub fn is_source_redacted(&self) -> bool {
+        self.path == self.redacted_path() && self.name == self.redacted_name()
+    }
+
+    /// Removes local paths and URL secrets from `path` and `name`.
+    pub fn redact_source(&mut self) {
+        // The name is recognised as a URL label by the path, so it goes first.
+        self.name = self.redacted_name().into_owned();
+        self.path = self.redacted_path();
+    }
+}
+
+/// Returns `scheme://host[:port]` of an `http(s)` URL, or `None` for anything else.
+fn web_origin(url: &str) -> Option<String> {
+    let (scheme, rest) = url.trim().split_once("://")?;
+    let scheme = scheme.to_ascii_lowercase();
+    if scheme != "http" && scheme != "https" {
+        return None;
+    }
+    let authority = rest.split(['/', '\\', '?', '#']).next()?;
+    let host = authority.rsplit('@').next()?;
+    (!host.is_empty()).then(|| format!("{scheme}://{host}"))
 }
 
 impl fmt::Debug for Attachment {
@@ -223,14 +281,73 @@ impl Folder {
     }
 }
 
-/// Metadata header for a conversation.
+/// Provider card and model that a conversation continues with.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelBinding {
+    /// The exact card. [`ProviderId::UNRESOLVED`] means that nobody knows it and the user has to
+    /// choose. `None` means the default address of a built-in kind that has no card.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<ProviderId>,
+    pub provider: ProviderKind,
+    pub model_id: String,
+    /// Where the card pointed when the model was chosen for this chat. Unlike the card, it is
+    /// still known after the card was removed or its address was edited. `None` if unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<EndpointClass>,
+    /// Address of a scanned local server that has no card yet. The chat belongs to the card that
+    /// gets this address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scanned_url: Option<String>,
+    /// `true` if the user picked this model for this chat. `false` if the chat only started with
+    /// the default model, or if that is unknown.
+    #[serde(default)]
+    pub chosen_by_user: bool,
+}
+
+impl ModelBinding {
+    /// Whether the binding names a card, which may since have been removed.
+    #[must_use]
+    pub fn names_a_card(&self) -> bool {
+        self.provider_id
+            .is_some_and(|id| id != ProviderId::UNRESOLVED)
+    }
+
+    /// Returns where a request would go now, or `None` if the card is unclear or gone.
+    #[must_use]
+    pub fn current_endpoint(&self, cards: &[ProviderConfig]) -> Option<EndpointClass> {
+        if self.names_a_card() {
+            return cards
+                .iter()
+                .find(|c| Some(c.id) == self.provider_id && c.kind == self.provider)
+                .map(ProviderConfig::endpoint_class);
+        }
+        if self.provider_id.is_some() {
+            return self.scanned_url.as_deref().map(endpoint_class);
+        }
+        let has_default = !cards.iter().any(|c| c.kind == self.provider)
+            && !self.provider.default_base_url().is_empty();
+        has_default.then(|| endpoint_class(self.provider.default_base_url()))
+    }
+}
+
+/// Metadata header for a conversation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Conversation {
     pub id: ConversationId,
     pub title: String,
     pub folder_id: Option<FolderId>,
     pub pinned: bool,
     pub preset_id: Option<PresetId>,
+    /// Model this conversation is bound to; `None` until one is recorded (new,
+    /// imported, or pre-binding chats).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_binding: Option<ModelBinding>,
+    /// Sampling parameters and system prompt this conversation is bound to.
+    ///
+    /// This is a snapshot rather than a reference to the preset, so later preset
+    /// edits do not change how an existing conversation continues.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_params: Option<ModelParams>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub active_leaf: Option<MessageId>,
@@ -247,6 +364,8 @@ impl Conversation {
             folder_id: None,
             pinned: false,
             preset_id: None,
+            model_binding: None,
+            model_params: None,
             created_at: now,
             updated_at: now,
             active_leaf: None,
@@ -385,7 +504,7 @@ impl Message {
     }
 
     /// Estimates the USD cost for this message using its own recorded
-    /// `provider_id`, `model_id`, and `usage`.
+    /// `provider_id`, `model_id`, and `usage`, at the rates in effect when it was created.
     ///
     /// Returns `None` when token usage, provider/model metadata, or model
     /// pricing is unavailable.
@@ -394,7 +513,7 @@ impl Message {
         let usage = self.usage.as_ref()?;
         let provider = self.provider_id?;
         let model_id = self.model_id.as_deref()?;
-        crate::provider::estimate_cost_for_model(provider, model_id, usage)
+        crate::provider::estimate_cost_for_model_at(provider, model_id, usage, self.created_at)
     }
 }
 
@@ -812,6 +931,12 @@ impl ConversationTree {
         let mut forked_conv = Conversation::new(new_title);
         forked_conv.folder_id = self.conversation.folder_id;
         forked_conv.preset_id = self.conversation.preset_id;
+        forked_conv
+            .model_binding
+            .clone_from(&self.conversation.model_binding);
+        forked_conv
+            .model_params
+            .clone_from(&self.conversation.model_params);
 
         let path = self.active_path(pivot_id);
         let cap = path.len();

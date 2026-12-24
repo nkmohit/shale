@@ -8,8 +8,10 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 
+use crate::selection::{AnswerSource, ChatSelection};
 use chrono::{DateTime, Duration, FixedOffset, Local, TimeZone, Utc};
 use serde_json::json;
+use shale_core::late_keychain_note;
 use shale_core::mcp::parse_scoped_tool_key;
 use shale_core::{
     AppCommand, AppPreferences, ArenaColumn, ArenaSession, ArenaSessionId, ArenaTarget,
@@ -17,17 +19,18 @@ use shale_core::{
     AutoTitleMode, BudgetStatus, ContextWindowBudget, Conversation, ConversationId,
     ConversationSummary, ConversationTree, CoreEvent, CostPeriod, CostSummary,
     DEFAULT_DIFF_CONTEXT_LINES, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DEFAULT_MODEL_ID,
-    DEFAULT_OPENAI_MODEL_ID, DiscoveredRuntimeSummary, ExportFormat, Folder, FolderId,
-    GlobalHotkeyState, GlobalHotkeyStatus, ImportSummary, IndexedFileEntry, KnowledgePreviewHit,
-    MAX_ARENA_COLUMNS, McpServerConfig, McpServerStatus, McpToolSpec, McpTransport,
-    MentionCategory, MentionTrigger, Message, MessageId, MessageStatus, ModelCostBreakdown,
-    ModelInfo, ModelParams, NotificationLevel, PresetId, PromptLibrary, PromptTemplate,
-    ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, ResponseLatency, Role, SearchHit,
-    ShaleThemeTokens, SpendGuardrail, SpendScope, SpendStatus, TokenEstimator, TokenUsage,
-    ToolCallId, ToolCallRecord, UpdateCheckStatus, builtin_model_catalog, builtin_presets,
-    calculate_context_budget_from_history_tokens, estimate_attachment_tokens,
-    estimate_cost_for_model, estimate_message_tokens, estimate_turn_cost_usd,
-    extract_tree_artifacts,
+    DEFAULT_OPENAI_MODEL_ID, DiscoveredRuntimeSummary, EndpointClass, ExportFormat, Folder,
+    FolderId, GlobalHotkeyState, GlobalHotkeyStatus, ImportSummary, IndexedFileEntry,
+    KnowledgePreviewHit, LOCAL_PRIVATE_PRESET_ID, MAX_ARENA_COLUMNS, McpServerConfig,
+    McpServerStatus, McpToolSpec, McpTransport, MentionCategory, MentionTrigger, Message,
+    MessageId, MessageStatus, ModelCostBreakdown, ModelInfo, ModelParams, NotificationLevel,
+    PresetId, PromptLibrary, PromptTemplate, ProviderChoiceError, ProviderConfig, ProviderId,
+    ProviderKind, ReasoningEffort, ResponseLatency, ReturnedPromptSource, Role, SearchHit,
+    SearchIndexStatus, ShaleThemeTokens, SpendGuardrail, SpendScope, SpendStatus, TokenEstimator,
+    TokenUsage, ToolCallId, ToolCallRecord, UpdateCheckStatus, WindowId, builtin_model_catalog,
+    builtin_presets, calculate_context_budget_from_history_tokens, estimate_attachment_tokens,
+    estimate_cost_for_model, estimate_message_tokens, estimate_tokens, estimate_turn_cost_usd,
+    extract_tree_artifacts, fold_for_match, normalize_lowercase_char,
 };
 
 pub use shale_core::SendMode;
@@ -176,7 +179,7 @@ pub const BUILTIN_SLASH_ACTIONS: &[SlashCommand] = &[
     },
     SlashCommand {
         name: "/system",
-        description: "Edit the active thread's system prompt inline",
+        description: "Edit this chat's system prompt (or the default for new chats when none is open)",
         category: "COMMAND",
         is_action: true,
         template: "",
@@ -309,9 +312,37 @@ pub struct KnowledgeFolder {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KnowledgeCitation {
     pub index: usize,
+    /// Display name of the knowledge folder that `path` is relative to, or
+    /// `Web` for web citations.
+    pub folder_name: String,
     pub path: String,
-    pub line: usize,
+    /// 1-indexed inclusive line range covered by `excerpt`.
+    pub start_line: usize,
+    pub end_line: usize,
     pub excerpt: String,
+    /// Source page for web citations; `None` for local knowledge passages.
+    pub url: Option<String>,
+}
+
+impl KnowledgeCitation {
+    /// Formats the path and line range as `path:12` or `path:12-48`. A web
+    /// citation is just its page title.
+    #[must_use]
+    pub fn location(&self) -> String {
+        format!("{}{}", self.path, self.line_suffix())
+    }
+
+    /// Formats only the line range, as `:12` or `:12-48`. Empty for web pages.
+    #[must_use]
+    pub fn line_suffix(&self) -> String {
+        if self.url.is_some() {
+            String::new()
+        } else if self.start_line == self.end_line {
+            format!(":{}", self.start_line)
+        } else {
+            format!(":{}-{}", self.start_line, self.end_line)
+        }
+    }
 }
 
 /// Auto-computed semantic winner badges for a single Arena comparison column.
@@ -330,6 +361,8 @@ pub struct PendingSend {
     pub provider_id: Option<ProviderId>,
     pub provider: ProviderKind,
     pub model_id: String,
+    /// Whether the user chose the model, see [`shale_core::ModelBinding::chosen_by_user`].
+    pub model_chosen: bool,
     pub params: ModelParams,
     pub use_knowledge: bool,
 }
@@ -625,6 +658,8 @@ pub struct QuickAskState {
     pub prompt: String,
     /// Prompt text that `response` / `error` / `latency` / `usage` / `response_status` belong to.
     pub answered_prompt: Option<String>,
+    /// Card, model, preset and parameters that `response` was requested with.
+    pub answered_by: Option<Box<AnswerSource>>,
     pub response: String,
     pub provider_id: Option<ProviderId>,
     pub provider: ProviderKind,
@@ -635,6 +670,8 @@ pub struct QuickAskState {
     pub latency: Option<ResponseLatency>,
     pub usage: Option<TokenUsage>,
     pub response_status: Option<MessageStatus>,
+    /// Request this window is waiting on. Unique only together with
+    /// [`ShaleUiState::window_id`], because every window counts from 1.
     pub active_request_id: Option<u64>,
     pub next_request_id: u64,
     pub error: Option<String>,
@@ -644,6 +681,7 @@ impl QuickAskState {
     /// Clears the ephemeral in-place answer, error, latency, usage, and provenance.
     pub fn clear_answer(&mut self) {
         self.answered_prompt = None;
+        self.answered_by = None;
         self.response.clear();
         self.error = None;
         self.latency = None;
@@ -670,6 +708,7 @@ impl Default for QuickAskState {
         Self {
             prompt: String::new(),
             answered_prompt: None,
+            answered_by: None,
             response: String::new(),
             provider_id: None,
             provider: ProviderKind::Anthropic,
@@ -695,6 +734,9 @@ pub const TOAST_WARNING_DURATION_MS: u64 = 8_000;
 pub const TOAST_ERROR_DURATION_MS: u64 = 15_000;
 /// Fallback timeout for in-progress keyed toasts (e.g. model refresh) if no resolution arrives.
 pub const TOAST_PROGRESS_DURATION_MS: u64 = 15_000;
+
+/// Toast key prefix of startup notices whose dismissal is recorded.
+const ACKNOWLEDGED_NOTICE_KEY_PREFIX: &str = "acknowledged-startup-notice:";
 
 /// Returns the default auto-dismiss duration in milliseconds for a notification level.
 #[must_use]
@@ -723,6 +765,15 @@ pub struct ToastMessage {
     pub paused: bool,
 }
 
+/// Unsent composer contents set aside while Edit & Branch borrows the shared composer.
+#[derive(Debug, Clone, Default)]
+struct ComposerDraft {
+    text: String,
+    attachments: Vec<Attachment>,
+    /// `@url` pages still loading for this draft; see [`ShaleUiState::pending_url_fetches`].
+    pending_url_fetches: Vec<String>,
+}
+
 /// Side effects requested by [`ShaleUiState::apply_core_event`] for the view layer.
 #[derive(Debug, Default)]
 pub struct CoreEventEffect {
@@ -739,11 +790,37 @@ pub struct CoreEventEffect {
     pub sync_send_mode: Option<SendMode>,
     pub sync_monthly_budget: Option<f64>,
     pub sync_knowledge_embeddings: bool,
+    pub sync_web_search: bool,
     pub sync_provider_urls: bool,
+    pub sync_secret_store_placeholders: bool,
     pub sync_model_params: bool,
-    pub auto_approve_tool_call: Option<(ConversationId, MessageId, ToolCallId)>,
     pub flush_pending_send: Option<ConversationId>,
     pub open_quick_ask: bool,
+    /// Send [`ShaleUiState::repeat_global_search`], whose results can now be complete.
+    pub repeat_global_search: bool,
+    /// Text the composer must show because the event ended Edit & Branch mode. The matching
+    /// attachments are already back in [`ShaleUiState::composer_attachments`].
+    pub restore_composer_text: Option<String>,
+    /// Prompt of this window that the engine did not send and that belongs back in its composer.
+    pub returned_prompt: Option<ReturnedPrompt>,
+}
+
+/// A prompt on its way to the engine, to recognise it if it is returned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubmittedPrompt {
+    /// The chat it goes to, or `None` while that chat is being created.
+    pub conversation_id: Option<ConversationId>,
+    /// The message it replaces, if it is an edit.
+    pub editing_message_id: Option<MessageId>,
+    pub content: String,
+}
+
+/// An unsent prompt to put back into a composer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReturnedPrompt {
+    pub source: ReturnedPromptSource,
+    pub content: String,
+    pub attachments: Vec<Attachment>,
 }
 
 impl CoreEventEffect {
@@ -847,6 +924,12 @@ struct ActivePathCache {
     active_usage: TokenUsage,
     active_cost_usd: f64,
     history_tokens: usize,
+    /// Message last known to be generating anywhere in the tree, on or off the active path.
+    /// Readers must re-check its status, which changes in place without a rebuild.
+    generating_message_id: Option<MessageId>,
+    /// Row whose sibling group contains the generating branch, when that branch is not the
+    /// one being viewed.
+    generating_branch_row: Option<usize>,
     streaming_tokens: Option<StreamingTokenEstimate>,
     streaming_token_scans: u64,
     rebuild_count: u64,
@@ -887,6 +970,35 @@ impl StreamingTokenEstimate {
 }
 
 impl ActivePathCache {
+    /// Records `message_id` as generating and, if it is off the active path, finds the row
+    /// where its branch leaves the path by walking up its ancestors in `O(depth)` time.
+    fn track_generating_message(&mut self, tree: &ConversationTree, message_id: MessageId) {
+        self.generating_message_id = Some(message_id);
+        self.generating_branch_row = None;
+        if self.row_index_by_id.contains_key(&message_id) {
+            return;
+        }
+        let mut cursor = message_id;
+        for _ in 0..tree.len() {
+            let Some(msg) = tree.get(cursor) else {
+                return;
+            };
+            let sibling_row = match msg.parent_id {
+                // A different root: the branches split at the first row.
+                None => Some(0),
+                Some(parent_id) => self.row_index_by_id.get(&parent_id).map(|row| row + 1),
+            };
+            if let Some(row) = sibling_row {
+                self.generating_branch_row = (row < self.nodes.len()).then_some(row);
+                return;
+            }
+            let Some(parent_id) = msg.parent_id else {
+                return;
+            };
+            cursor = parent_id;
+        }
+    }
+
     /// Appends a stream delta to `msg`, an active-path message already counted in
     /// `history_tokens`, and applies the resulting token change.
     ///
@@ -951,6 +1063,8 @@ impl ActivePathCache {
         self.active_usage = TokenUsage::default();
         self.active_cost_usd = 0.0;
         self.history_tokens = 0;
+        self.generating_message_id = None;
+        self.generating_branch_row = None;
         self.streaming_tokens = None;
 
         match tree {
@@ -1002,6 +1116,16 @@ impl ActivePathCache {
                         next_sibling_id,
                     });
                     self.row_index_by_id.insert(msg.id, ix);
+                }
+
+                // The engine runs at most one stream per conversation, so the newest
+                // in-progress message is the live one.
+                if let Some(generating) = t
+                    .all_messages()
+                    .filter(|msg| msg.status.is_in_progress())
+                    .max_by_key(|msg| msg.created_at)
+                {
+                    self.track_generating_message(t, generating.id);
                 }
             }
         }
@@ -1096,6 +1220,15 @@ struct MessageTextEntry {
     content_len: usize,
     content_ptr: usize,
     dirty: bool,
+    /// Counts for `content`, computed when first requested and dropped when it changes.
+    counts: Option<MessageTextCounts>,
+}
+
+/// Word and estimated token counts of one message body, shown in its hover badge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MessageTextCounts {
+    pub(crate) words: usize,
+    pub(crate) tokens: usize,
 }
 
 /// Bounded per-conversation cache of immutable `Arc<str>` snapshots for thread messages.
@@ -1105,6 +1238,7 @@ struct MessageTextCache {
     entries: HashMap<MessageId, MessageTextEntry>,
     order: VecDeque<MessageId>,
     allocations: u64,
+    count_scans: u64,
 }
 
 impl MessageTextCache {
@@ -1146,6 +1280,7 @@ impl MessageTextCache {
             entry.content_len = len;
             entry.content_ptr = ptr;
             entry.dirty = false;
+            entry.counts = None;
             self.allocations = self.allocations.saturating_add(1);
             return Arc::clone(&entry.content);
         }
@@ -1165,11 +1300,35 @@ impl MessageTextCache {
                 content_len: len,
                 content_ptr: ptr,
                 dirty: false,
+                counts: None,
             },
         );
         self.order.push_back(msg_id);
         self.allocations = self.allocations.saturating_add(1);
         shared
+    }
+
+    fn counts(
+        &mut self,
+        conv_id: Option<ConversationId>,
+        msg_id: MessageId,
+        content: &str,
+    ) -> MessageTextCounts {
+        // Refreshes the entry first, which drops counts of outdated text.
+        self.get_or_insert(conv_id, msg_id, content);
+        let cached = self.entries.get(&msg_id).and_then(|entry| entry.counts);
+        if let Some(counts) = cached {
+            return counts;
+        }
+        let counts = MessageTextCounts {
+            words: word_count(content),
+            tokens: estimate_tokens(content),
+        };
+        self.count_scans = self.count_scans.saturating_add(1);
+        if let Some(entry) = self.entries.get_mut(&msg_id) {
+            entry.counts = Some(counts);
+        }
+        counts
     }
 }
 
@@ -1202,6 +1361,15 @@ pub enum SidebarDisplayRow {
     },
 }
 
+/// Why the sidebar has no conversation to list, so the view can explain the gap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidebarEmptyState {
+    /// The profile has no conversations yet.
+    NoConversations,
+    /// Conversations exist, but the sidebar filter matches none of their titles.
+    NoMatches,
+}
+
 /// Cached grouped/filtered sidebar display rows and visible conversation IDs.
 ///
 /// Keyed by [`ShaleUiState::sidebar_generation`] and cheap structural guards so
@@ -1218,6 +1386,8 @@ struct SidebarCache {
     search_query: String,
     rows: Arc<Vec<SidebarDisplayRow>>,
     visible_conversation_ids: Vec<ConversationId>,
+    /// Conversations that pass the filter, including those inside collapsed folders.
+    matched_conversation_count: usize,
     flat_to_display_row: Vec<usize>,
     rebuild_count: u64,
 }
@@ -1242,11 +1412,13 @@ impl SidebarCache {
         let mut today: Vec<usize> = Vec::new();
         let mut yesterday: Vec<usize> = Vec::new();
         let mut earlier: Vec<usize> = Vec::new();
+        let mut matched_conversation_count = 0usize;
 
         for (conv_idx, conv) in state.conversations.iter().enumerate() {
             if !query.is_empty() && !conv.title.to_lowercase().contains(&query) {
                 continue;
             }
+            matched_conversation_count += 1;
             if conv.pinned {
                 pinned.push(conv_idx);
             } else if let Some(fid) = conv.folder_id {
@@ -1384,6 +1556,7 @@ impl SidebarCache {
         self.search_query = state.sidebar_search_query.clone();
         self.rows = Arc::new(rows);
         self.visible_conversation_ids = visible_ids;
+        self.matched_conversation_count = matched_conversation_count;
         self.flat_to_display_row = flat_to_display;
         self.rebuild_count = self.rebuild_count.saturating_add(1);
     }
@@ -1621,6 +1794,13 @@ impl ArtifactPaneState {
     }
 }
 
+/// Names of one indexed file, folded with [`fold_for_match`] for `@` mention filtering.
+#[derive(Debug, Clone)]
+struct IndexedFileMatchKeys {
+    relative_path: String,
+    folder_name: String,
+}
+
 /// Complete presentation state for [`crate::ShaleRootView`].
 #[derive(Debug, Clone)]
 pub struct ShaleUiState {
@@ -1650,7 +1830,12 @@ pub struct ShaleUiState {
     pub mention_menu_open: bool,
     pub mention_trigger: Option<MentionTrigger>,
     pub mention_selected: usize,
-    pub indexed_files: Vec<IndexedFileEntry>,
+    /// Written only by the [`CoreEvent::IndexedFilesLoaded`] reducer, which keeps
+    /// `indexed_file_match_keys` in step.
+    pub(crate) indexed_files: Vec<IndexedFileEntry>,
+    /// Folded names of `indexed_files`, index for index, computed once per load because
+    /// [`Self::mention_entries`] runs on every composer render.
+    indexed_file_match_keys: Vec<IndexedFileMatchKeys>,
     pub knowledge_preview_hits: Vec<KnowledgePreviewHit>,
     pub pending_url_fetches: Vec<String>,
     pub preview_attachment_id: Option<AttachmentId>,
@@ -1668,6 +1853,17 @@ pub struct ShaleUiState {
     pub search_query: String,
     pub search_hits: Vec<SearchHit>,
     pub search_elapsed_ms: u64,
+    /// Monotonic per-window sequence number of the latest Global Search request issued by this window.
+    pub search_request_seq: u64,
+    /// Highest Global Search request sequence applied to this window's search results.
+    pub last_applied_search_seq: u64,
+    /// Whether the engine's search index covers every message.
+    pub search_index_status: SearchIndexStatus,
+    /// Whether `search_hits` can lack messages because the search index was incomplete.
+    /// Stays set after the index is ready until the repeated search has answered.
+    pub search_results_incomplete: bool,
+    /// The search in flight repeats the shown one, so its answer keeps the selected hit.
+    search_is_repeat: bool,
     pub highlighted_message_id: Option<MessageId>,
     pub pending_scroll_message_id: Option<MessageId>,
     pub is_dark: bool,
@@ -1679,6 +1875,8 @@ pub struct ShaleUiState {
     pub line_height: f32,
     pub compact_density: bool,
     pub send_mode: SendMode,
+    /// Stable per-window scope identifier used to isolate window-local commands and results.
+    pub window_id: WindowId,
     /// When true (multi-window mode), ignores broadcast `ConversationLoaded` events for
     /// conversations this window did not explicitly request.
     pub multi_window_scoped: bool,
@@ -1686,6 +1884,9 @@ pub struct ShaleUiState {
     /// `ConversationLoaded` event to populate `active_tree` once. Blank secondary
     /// windows keep this `false` so they never hijack clicks from another window.
     pub accept_initial_conversation: bool,
+    /// Set by the first `ConversationsLoaded` event. Until then an empty `conversations`
+    /// list means "still loading", not "this profile has no conversations".
+    pub conversations_loaded: bool,
     /// Tracks whether this window has already hydrated persisted preferences at least once,
     /// so subsequent `PreferencesLoaded` broadcasts do not clobber window-local pane collapse state.
     pub preferences_hydrated: bool,
@@ -1716,22 +1917,34 @@ pub struct ShaleUiState {
     pub renaming_conversation_id: Option<ConversationId>,
     pub active_tree: Option<ConversationTree>,
     pub active_provider_id: Option<ProviderId>,
+    /// Address of the scanned server behind a selection without a card, see
+    /// [`AppPreferences::active_scanned_url`].
+    pub active_scanned_url: Option<String>,
     pub active_provider: ProviderKind,
     pub active_model_id: String,
-    /// The saved chat selection an automatic fallback is standing in for, if any.
-    ///
-    /// Kept separate from the `active_*` fields so a fallback is never persisted as the user's
-    /// own choice, and so that choice returns once its provider becomes ready.
-    displaced_model_selection: Option<DisplacedSelection>,
-    /// `true` once the engine has reported which providers have keys. Until then every hosted
-    /// provider looks unconfigured, so neither fallback nor setup guidance may act on it.
-    provider_readiness_known: bool,
-    /// `true` once a local runtime probe has finished at least once.
-    local_runtimes_probed: bool,
     pub model_params: ModelParams,
+    /// Whether the user picked the active model for this chat, see
+    /// [`shale_core::ModelBinding::chosen_by_user`].
+    pub(crate) active_model_chosen: bool,
+    /// Where the active card pointed when its model was chosen for this chat.
+    pub(crate) active_endpoint: Option<EndpointClass>,
+    /// Workspace default parked while `active_*` holds the open conversation's selection.
+    pub(crate) workspace_selection: Option<ChatSelection>,
+    /// `true` while the active selection is the conversation's own, unchanged by the user.
+    pub(crate) selection_follows_conversation: bool,
+    /// The user typed in the system prompt of the open chat, and it is not saved yet.
+    pub(crate) system_prompt_edited: bool,
+    /// Selection this window saved on the open chat, until the engine confirms it.
+    pub(crate) unconfirmed_selection: Option<(ConversationId, ChatSelection)>,
     pub models: Vec<ModelInfo>,
     pub models_by_provider_id: HashMap<ProviderId, Vec<ModelInfo>>,
     pub providers: Vec<ProviderConfig>,
+    /// Whether `providers` holds the stored cards rather than the built-in defaults.
+    pub providers_loaded: bool,
+    /// Prompt this window sent to a chat that the engine has not accepted yet.
+    pub submitted_chat_prompt: Option<SubmittedPrompt>,
+    /// Prompt this window sent to Arena that the engine has not accepted yet.
+    pub submitted_arena_prompt: Option<String>,
     pub configured_keys: Vec<ProviderKind>,
     pub configured_provider_ids: Vec<ProviderId>,
     pub discovered_runtimes: Vec<DiscoveredRuntimeSummary>,
@@ -1745,6 +1958,8 @@ pub struct ShaleUiState {
     pub mcp_tools: Vec<McpToolSpec>,
     pub mcp_enabled_in_composer: bool,
     pub mcp_previously_enabled_servers: HashSet<String>,
+    /// Tools shown as always allowed. For display only: this copy can be out of
+    /// date, so the engine alone decides whether a call may run without asking.
     pub always_allow_tools: HashSet<String>,
     pub expanded_reasoning: HashSet<MessageId>,
     pub expanded_tool_outputs: HashSet<ToolCallId>,
@@ -1753,6 +1968,9 @@ pub struct ShaleUiState {
     pub expanded_sources: HashSet<MessageId>,
     pub knowledge_rag_enabled: bool,
     pub knowledge_embeddings: shale_core::KnowledgeEmbeddingConfig,
+    pub web_search: shale_core::WebSearchConfig,
+    /// Search backends with a stored API key.
+    pub web_search_keys: Vec<shale_core::WebSearchBackend>,
     pub knowledge_folders: Vec<KnowledgeFolder>,
     pub message_citations: HashMap<MessageId, Vec<KnowledgeCitation>>,
     /// Owning conversation for each cached citation entry so `ConversationDeleted` can prune
@@ -1764,6 +1982,8 @@ pub struct ShaleUiState {
     pub copied_plain_message_id: Option<MessageId>,
     pub editing_message_id: Option<MessageId>,
     pub composer_attachments: Vec<Attachment>,
+    /// Draft replaced by [`Self::begin_message_edit`], restored by [`Self::end_message_edit`].
+    stashed_composer_draft: Option<ComposerDraft>,
     pub arena_session: Option<ArenaSession>,
     pub arena_slots: Vec<ArenaTarget>,
     pub arena_slots_customized: bool,
@@ -1779,6 +1999,8 @@ pub struct ShaleUiState {
     pub cost_period: CostPeriod,
     pub monthly_budget_usd: f64,
     pub budget_warning_pct: f64,
+    /// Seconds a chat request may wait for response headers before it fails.
+    pub response_header_timeout_secs: u32,
     pub confirm_over_budget_send: bool,
     pub context_budget_popover_open: bool,
     pub pending_over_budget_confirm: bool,
@@ -1800,51 +2022,6 @@ pub struct ShaleUiState {
     message_text_cache: RefCell<MessageTextCache>,
     sidebar_cache: RefCell<SidebarCache>,
     branch_map_cache: RefCell<BranchMapCache>,
-}
-
-/// Text every provider client puts in its error when a request needs a key that is not stored.
-const MISSING_KEY_ERROR: &str = "API key is not configured";
-
-/// Returns `true` when `error` reports a missing API key rather than a rejected one.
-#[must_use]
-pub fn is_missing_key_error(error: &str) -> bool {
-    error.contains(MISSING_KEY_ERROR)
-}
-
-/// Why a request whose OpenAI-compatible endpoint is not known is held back.
-///
-/// These endpoints all share one [`ProviderKind`], so the kind alone cannot tell a server on the
-/// user's machine from a hosted service. Guessing could send a private prompt to the latter.
-const ENDPOINT_CHOICE_NEEDED: &str =
-    "This model is not linked to an endpoint. Switch model, or add its endpoint in Settings.";
-
-/// Why a request is held back while the saved provider has not been looked up yet.
-const PROVIDERS_LOADING: &str = "Providers are still loading. Try again in a moment.";
-
-/// The user's own selection, and the fallback that is standing in for it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct DisplacedSelection {
-    preferred: ModelSelection,
-    /// Once chat is on anything else, the user has chosen again and `preferred` is out of date.
-    stand_in: ModelSelection,
-}
-
-/// A chat model together with the provider instance that serves it.
-#[derive(Debug, Clone, PartialEq, Eq)]
-struct ModelSelection {
-    provider_id: Option<ProviderId>,
-    provider: ProviderKind,
-    model_id: String,
-}
-
-impl ModelSelection {
-    /// Returns `true` for the selection a fresh profile starts with. Picking the same model by
-    /// hand records its provider ID, so the two stay distinguishable.
-    fn is_factory_default(&self) -> bool {
-        self.provider_id.is_none()
-            && self.provider == ProviderKind::Anthropic
-            && self.model_id == DEFAULT_MODEL_ID
-    }
 }
 
 impl Default for ShaleUiState {
@@ -1879,6 +2056,7 @@ impl Default for ShaleUiState {
             mention_trigger: None,
             mention_selected: 0,
             indexed_files: Vec::new(),
+            indexed_file_match_keys: Vec::new(),
             knowledge_preview_hits: Vec::new(),
             pending_url_fetches: Vec::new(),
             preview_attachment_id: None,
@@ -1893,6 +2071,11 @@ impl Default for ShaleUiState {
             search_query: String::new(),
             search_hits: Vec::new(),
             search_elapsed_ms: 0,
+            search_request_seq: 0,
+            last_applied_search_seq: 0,
+            search_index_status: SearchIndexStatus::Ready,
+            search_results_incomplete: false,
+            search_is_repeat: false,
             highlighted_message_id: None,
             pending_scroll_message_id: None,
             is_dark: true,
@@ -1904,8 +2087,10 @@ impl Default for ShaleUiState {
             line_height: 1.55,
             compact_density: false,
             send_mode: SendMode::EnterSends,
+            window_id: WindowId::new(),
             multi_window_scoped: false,
             accept_initial_conversation: false,
+            conversations_loaded: false,
             preferences_hydrated: false,
             pending_conversation_id: None,
             awaiting_new_conversation: false,
@@ -1929,15 +2114,22 @@ impl Default for ShaleUiState {
             renaming_conversation_id: None,
             active_tree: None,
             active_provider_id: None,
+            active_scanned_url: None,
             active_provider: ProviderKind::Anthropic,
             active_model_id: DEFAULT_MODEL_ID.into(),
-            displaced_model_selection: None,
-            provider_readiness_known: false,
-            local_runtimes_probed: false,
             model_params: ModelParams::default(),
+            workspace_selection: None,
+            active_model_chosen: false,
+            active_endpoint: None,
+            selection_follows_conversation: false,
+            system_prompt_edited: false,
+            unconfirmed_selection: None,
             models: builtin_model_catalog(),
             models_by_provider_id: HashMap::new(),
             providers: ProviderConfig::default_configs(),
+            providers_loaded: false,
+            submitted_chat_prompt: None,
+            submitted_arena_prompt: None,
             configured_keys: Vec::new(),
             configured_provider_ids: Vec::new(),
             discovered_runtimes: Vec::new(),
@@ -1958,6 +2150,8 @@ impl Default for ShaleUiState {
             expanded_sources: HashSet::new(),
             knowledge_rag_enabled: true,
             knowledge_embeddings: shale_core::KnowledgeEmbeddingConfig::default(),
+            web_search: shale_core::WebSearchConfig::default(),
+            web_search_keys: Vec::new(),
             knowledge_folders: Vec::new(),
             message_citations: HashMap::new(),
             message_citation_conversations: HashMap::new(),
@@ -1966,6 +2160,7 @@ impl Default for ShaleUiState {
             copied_plain_message_id: None,
             editing_message_id: None,
             composer_attachments: Vec::new(),
+            stashed_composer_draft: None,
             arena_session: None,
             arena_slots: Vec::new(),
             arena_slots_customized: false,
@@ -1981,6 +2176,7 @@ impl Default for ShaleUiState {
             cost_period: CostPeriod::Last30Days,
             monthly_budget_usd: 25.0,
             budget_warning_pct: 80.0,
+            response_header_timeout_secs: shale_core::DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS,
             confirm_over_budget_send: false,
             context_budget_popover_open: false,
             pending_over_budget_confirm: false,
@@ -2026,6 +2222,20 @@ impl ShaleUiState {
         self.message_text_cache
             .borrow_mut()
             .get_or_insert(conv_id, msg_id, content)
+    }
+
+    /// Returns the word and token counts of message `msg_id` on the active conversation,
+    /// scanning `content` only when it changed since the last call.
+    #[must_use]
+    pub(crate) fn message_text_counts(
+        &self,
+        msg_id: MessageId,
+        content: &str,
+    ) -> MessageTextCounts {
+        let conv_id = self.active_tree.as_ref().map(|t| t.conversation().id);
+        self.message_text_cache
+            .borrow_mut()
+            .counts(conv_id, msg_id, content)
     }
 
     /// Number of times a thread message body `Arc<str>` snapshot was allocated (diagnostic/test metric).
@@ -2169,6 +2379,22 @@ impl ShaleUiState {
     pub fn sidebar_display_rows(&self) -> Arc<Vec<SidebarDisplayRow>> {
         self.ensure_sidebar_cache();
         Arc::clone(&self.sidebar_cache.borrow().rows)
+    }
+
+    /// Returns why the sidebar lists no conversations, or `None` when it has some to show.
+    ///
+    /// Counts matches rather than display rows: folder rows stay visible while filtering, and
+    /// a match inside a collapsed folder is reachable even though it has no row of its own.
+    #[must_use]
+    pub fn sidebar_empty_state(&self) -> Option<SidebarEmptyState> {
+        if self.conversations.is_empty() {
+            return self
+                .conversations_loaded
+                .then_some(SidebarEmptyState::NoConversations);
+        }
+        self.ensure_sidebar_cache();
+        (self.sidebar_cache.borrow().matched_conversation_count == 0)
+            .then_some(SidebarEmptyState::NoMatches)
     }
 
     /// Maps a flat keyboard-navigation conversation index to its row index in [`Self::sidebar_display_rows`].
@@ -2530,25 +2756,16 @@ impl ShaleUiState {
             .map_or("New chat", |tree| tree.conversation().title.as_str())
     }
 
-    /// Returns `true` if any message on the active path is currently pending or streaming.
+    /// Returns `true` if a reply is pending or streaming on any branch of the active conversation.
     #[must_use]
     pub fn is_streaming(&self) -> bool {
-        let Some(tree) = self.active_tree.as_ref() else {
-            return false;
-        };
-        self.ensure_active_path_cache();
-        let cache = self.active_path_cache.borrow();
-        cache.nodes.iter().rev().any(|node| {
-            tree.get(node.message_id).is_some_and(|msg| {
-                matches!(
-                    msg.status,
-                    MessageStatus::Pending | MessageStatus::Streaming
-                )
-            })
-        })
+        self.streaming_message_id().is_some()
     }
 
     /// Returns the currently streaming message ID, if any.
+    ///
+    /// Prefers a message on the active path, then falls back to a reply still generating on
+    /// another branch so Stop keeps working after the user navigates away from it.
     #[must_use]
     pub fn streaming_message_id(&self) -> Option<MessageId> {
         let tree = self.active_tree.as_ref()?;
@@ -2567,6 +2784,24 @@ impl ShaleUiState {
                 })
             })
             .map(|node| node.message_id)
+            .or_else(|| {
+                cache.generating_message_id.filter(|&message_id| {
+                    tree.get(message_id)
+                        .is_some_and(|msg| msg.status.is_in_progress())
+                })
+            })
+    }
+
+    /// Returns the reply generating on a branch other than the viewed one, with the active-path
+    /// row whose `< 2/3 >` sibling group leads to it.
+    #[must_use]
+    pub fn generating_branch(&self) -> Option<(usize, &Message)> {
+        let tree = self.active_tree.as_ref()?;
+        self.ensure_active_path_cache();
+        let cache = self.active_path_cache.borrow();
+        let row = cache.generating_branch_row?;
+        let msg = tree.get(cache.generating_message_id?)?;
+        msg.status.is_in_progress().then_some((row, msg))
     }
 
     /// Returns `(conversation_id, message_id, tool_call_id)` for the first pending
@@ -2683,9 +2918,7 @@ impl ShaleUiState {
 
     /// Selects a specific model by provider and model ID.
     pub fn select_model(&mut self, provider: ProviderKind, model_id: impl Into<String>) {
-        let model_id = model_id.into();
-        let provider_id = self.provider_id_serving(provider, &model_id);
-        self.select_model_with_provider(provider_id, provider, model_id);
+        self.select_model_with_provider(None, provider, model_id);
     }
 
     /// Selects a specific model by provider instance ID, provider kind, and model ID.
@@ -2695,10 +2928,13 @@ impl ShaleUiState {
         provider: ProviderKind,
         model_id: impl Into<String>,
     ) {
-        self.active_provider_id = provider_id;
+        let model_id: String = model_id.into();
+        self.active_provider_id = self.picked_provider_id(provider_id, provider, &model_id);
+        self.active_scanned_url =
+            self.scanned_url_of_pick(self.active_provider_id, provider, &model_id);
         self.active_provider = provider;
-        self.active_model_id = model_id.into();
-        self.displaced_model_selection = None;
+        self.active_model_id = model_id;
+        self.commit_model_choice();
         self.sync_quick_ask_model();
     }
 
@@ -2713,20 +2949,68 @@ impl ShaleUiState {
         Some(preset.id)
     }
 
-    /// Applies an [`AssistantPreset`]'s model and parameters to active UI state.
-    pub fn apply_preset(&mut self, preset: &AssistantPreset) {
-        self.active_preset_id = Some(preset.id);
-        if let Some(provider) = preset.default_provider {
-            self.active_provider = provider;
+    /// Returns `true` when a Quick Ask event answers the request this window is waiting on.
+    ///
+    /// Quick Ask events reach every window and request ids repeat across windows, so the
+    /// window id must match too.
+    fn owns_quick_ask_request(&self, window_id: WindowId, request_id: u64) -> bool {
+        window_id == self.window_id && self.quick_ask.active_request_id == Some(request_id)
+    }
+
+    /// Enters Edit & Branch mode for `target_id`, staging its attachments and setting the
+    /// unsent draft (`current_text` plus the staged attachments) aside.
+    ///
+    /// Returns the text to load into the composer, or `None` when the active conversation has
+    /// no such message. Switching targets while already editing keeps the original draft
+    /// stashed, because the composer then holds edit text rather than a draft.
+    #[must_use]
+    pub fn begin_message_edit(
+        &mut self,
+        target_id: MessageId,
+        current_text: &str,
+    ) -> Option<String> {
+        let target = self.active_tree.as_ref()?.get(target_id)?;
+        let content = target.content.clone();
+        let target_attachments = target.attachments.clone();
+        let previous_attachments =
+            std::mem::replace(&mut self.composer_attachments, target_attachments);
+        let previous_url_fetches = std::mem::take(&mut self.pending_url_fetches);
+        if self.editing_message_id.replace(target_id).is_none() {
+            self.stashed_composer_draft = Some(ComposerDraft {
+                text: current_text.to_owned(),
+                attachments: previous_attachments,
+                pending_url_fetches: previous_url_fetches,
+            });
         }
-        if let Some(model) = &preset.default_model {
-            self.active_model_id = model.clone();
-        }
-        self.model_params = preset.default_params.clone();
-        if self.model_params.system_prompt.is_none() && !preset.system_prompt.is_empty() {
-            self.model_params.system_prompt = Some(preset.system_prompt.clone());
-        }
-        self.sync_quick_ask_model();
+        self.reset_composer_transients();
+        Some(content)
+    }
+
+    /// Leaves Edit & Branch mode and puts the stashed attachments back in the composer.
+    ///
+    /// Pages still loading for the edit are forgotten, so they cannot land in the draft later.
+    ///
+    /// Returns the stashed text to load into the composer, or `None` when no edit was active.
+    #[must_use]
+    pub fn end_message_edit(&mut self) -> Option<String> {
+        self.editing_message_id.take()?;
+        let draft = self.stashed_composer_draft.take().unwrap_or_default();
+        self.composer_attachments = draft.attachments;
+        self.pending_url_fetches = draft.pending_url_fetches;
+        self.reset_composer_transients();
+        Some(draft.text)
+    }
+
+    /// Closes composer menus, previews, and confirmations that refer to replaced contents.
+    fn reset_composer_transients(&mut self) {
+        self.slash_menu_open = false;
+        self.slash_menu_selected = 0;
+        self.mention_menu_open = false;
+        self.mention_trigger = None;
+        self.mention_selected = 0;
+        self.knowledge_preview_hits.clear();
+        self.preview_attachment_id = None;
+        self.pending_over_budget_confirm = false;
     }
 
     /// Applies an incoming [`CoreEvent`] from the background engine.
@@ -2741,11 +3025,15 @@ impl ShaleUiState {
                     self.accept_initial_conversation = false;
                 }
                 self.conversations = conversations;
+                self.conversations_loaded = true;
                 self.folders = folders;
                 self.bump_sidebar_generation();
             }
-            CoreEvent::ConversationLoaded { tree } => {
+            CoreEvent::ConversationLoaded { mut tree } => {
+                self.keep_unconfirmed_selection(tree.conversation_mut());
                 let loaded_id = tree.conversation().id;
+                self.submitted_chat_prompt
+                    .take_if(|sent| holds_submitted_edit(&tree, sent));
                 let switched_conversation =
                     self.active_tree.as_ref().map(|t| t.conversation().id) != Some(loaded_id);
                 if self.multi_window_scoped {
@@ -2765,22 +3053,38 @@ impl ShaleUiState {
                     self.pending_conversation_id = None;
                 }
                 self.accept_initial_conversation = false;
-                self.awaiting_new_conversation = false;
+                let created_here = std::mem::take(&mut self.awaiting_new_conversation);
                 self.active_tree = Some(*tree);
                 self.invalidate_message_text_cache();
                 self.rebuild_active_path_cache();
                 self.touch_active_conversation_citations();
                 if switched_conversation {
+                    self.restore_conversation_selection();
+                    self.adopt_selection_of_new_chat(created_here);
+                    effect.sync_model_params = true;
                     let _ = self.enforce_message_citations_cap();
                     self.artifact_pane.reset_for_conversation_change();
                 } else {
+                    let previous_params = self.model_params.clone();
+                    self.refresh_conversation_selection();
+                    effect.sync_model_params = self.model_params != previous_params;
                     self.reconcile_artifact_pane_for_active_branch();
                 }
                 let count = self.active_message_count();
                 let target_row = self.pending_scroll_message_id.take().and_then(|target_id| {
                     self.active_row_index(target_id).map(|ix| (target_id, ix))
                 });
-                self.editing_message_id = None;
+                // Reloads of the same conversation (branch switch, finished turn) keep the edit
+                // alive. Otherwise the edit text must leave the composer together with edit
+                // mode, or the next send would post it as a new turn in the loaded chat.
+                let edit_target_exists = self.editing_message_id.is_some_and(|id| {
+                    self.active_tree
+                        .as_ref()
+                        .is_some_and(|tree| tree.get(id).is_some())
+                });
+                if switched_conversation || !edit_target_exists {
+                    effect.restore_composer_text = self.end_message_edit();
+                }
                 if let Some((target_id, row_ix)) = target_row {
                     self.highlighted_message_id = Some(target_id);
                     effect.scroll_to_row = Some(row_ix);
@@ -2798,8 +3102,10 @@ impl ShaleUiState {
                 self.sync_compaction_in_progress();
                 effect.reset_scroller = Some(count);
             }
-            CoreEvent::ConversationUpdated { conversation } => {
+            CoreEvent::ConversationUpdated { mut conversation } => {
+                self.keep_unconfirmed_selection(&mut conversation);
                 let mut leaf_changed = false;
+                let is_active = self.active_conversation_id() == Some(conversation.id);
                 if let Some(tree) = &mut self.active_tree
                     && tree.conversation().id == conversation.id
                 {
@@ -2835,6 +3141,20 @@ impl ShaleUiState {
                 if sidebar_changed {
                     self.bump_sidebar_generation();
                 }
+                if is_active {
+                    // Another window may have changed this chat's selection.
+                    let previous_params = self.model_params.clone();
+                    self.refresh_conversation_selection();
+                    effect.sync_model_params = self.model_params != previous_params;
+                }
+            }
+            CoreEvent::ConversationSelectionNotSaved {
+                conversation_id,
+                preset_id,
+                model,
+                params,
+            } => {
+                self.forget_unsaved_selection(conversation_id, preset_id, &model, &params);
             }
             CoreEvent::ConversationSummaryUpdated { summary } => {
                 if let Some(existing) = self.conversations.iter_mut().find(|c| c.id == summary.id) {
@@ -2858,10 +3178,15 @@ impl ShaleUiState {
                     .is_some_and(|t| t.conversation().id == conversation_id)
                 {
                     self.active_tree = None;
+                    effect.restore_composer_text = self.end_message_edit();
                     self.invalidate_message_text_cache();
                     self.invalidate_active_path_cache();
                     self.artifact_pane.reset_for_conversation_change();
                     effect.reset_scroller = Some(0);
+                }
+                if self.active_tree.is_none() && self.workspace_selection.is_some() {
+                    self.restore_workspace_selection();
+                    effect.sync_model_params = true;
                 }
                 self.sync_compaction_in_progress();
             }
@@ -2869,6 +3194,13 @@ impl ShaleUiState {
                 conversation_id,
                 message,
             } => {
+                if message.role == Role::User {
+                    self.submitted_chat_prompt.take_if(|sent| {
+                        sent.conversation_id == Some(conversation_id)
+                            && sent.editing_message_id.is_none()
+                            && sent.content == message.content
+                    });
+                }
                 let mut added_to_active = false;
                 if let Some(tree) = &mut self.active_tree
                     && tree.conversation().id == conversation_id
@@ -2920,10 +3252,19 @@ impl ShaleUiState {
                             append_delta_text(msg, &text_delta, reasoning_delta.as_deref());
                         }
                     }
+                    // Also for replies on another branch, whose cached text would otherwise be
+                    // stale when the user navigates back.
+                    if !text_delta.is_empty() {
+                        self.mark_message_text_dirty(message_id);
+                    }
+                    let cache = self.active_path_cache.get_mut();
+                    if cache.generating_message_id != Some(message_id)
+                        && let Some(tree) = self.active_tree.as_ref()
+                        && tree.get(message_id).is_some()
+                    {
+                        cache.track_generating_message(tree, message_id);
+                    }
                     if let Some(ix) = row_ix {
-                        if !text_delta.is_empty() {
-                            self.mark_message_text_dirty(message_id);
-                        }
                         effect.remeasure_row = Some(ix);
                     }
                 }
@@ -3009,25 +3350,60 @@ impl ShaleUiState {
                 }
                 self.push_notification(NotificationLevel::Error, "Stream error", error);
             }
+            CoreEvent::PromptReturned {
+                source,
+                content,
+                attachments,
+            } => {
+                // The event goes to every window. Only the one that submitted the text takes it.
+                let is_own = match source {
+                    ReturnedPromptSource::Chat {
+                        conversation_id,
+                        editing_message_id,
+                    } => self
+                        .submitted_chat_prompt
+                        .take_if(|sent| {
+                            sent.content == content
+                                && sent.editing_message_id == editing_message_id
+                                && sent.conversation_id.is_none_or(|id| id == conversation_id)
+                        })
+                        .is_some(),
+                    ReturnedPromptSource::Arena => self
+                        .submitted_arena_prompt
+                        .take_if(|sent| *sent == content)
+                        .is_some(),
+                };
+                if is_own {
+                    effect.returned_prompt = Some(ReturnedPrompt {
+                        source,
+                        content,
+                        attachments,
+                    });
+                }
+            }
             CoreEvent::ArenaStarted { session } => {
+                // Accepted, so the same text from another window is not this one's any more.
+                self.submitted_arena_prompt
+                    .take_if(|sent| *sent == session.prompt);
                 if self.arena_slots.len() != session.columns.len()
                     || self
                         .arena_slots
                         .iter()
                         .zip(session.columns.iter())
                         .any(|(s, c)| {
-                            s.provider_kind != c.provider_kind || s.model_id != c.model_id
+                            s.provider_kind != c.provider_kind
+                                || s.model_id != c.model_id
+                                || (c.provider_id.is_some() && s.provider_id != c.provider_id)
                         })
                 {
                     self.arena_slots = session
                         .columns
                         .iter()
                         .map(|col| ArenaTarget {
-                            provider_id: self
-                                .providers
-                                .iter()
-                                .find(|c| c.kind == col.provider_kind)
-                                .map(|c| c.id),
+                            provider_id: col.provider_id.or_else(|| {
+                                self.card_for_unnamed_model(col.provider_kind, &col.model_id)
+                                    .map(|c| c.id)
+                            }),
                             provider_kind: col.provider_kind,
                             model_id: col.model_id.clone(),
                             params: col.params.clone(),
@@ -3088,23 +3464,25 @@ impl ShaleUiState {
                 }
             }
             CoreEvent::QuickAskDelta {
+                window_id,
                 request_id,
                 text_delta,
                 reasoning_delta: _,
             } => {
-                if self.quick_ask.active_request_id == Some(request_id) {
+                if self.owns_quick_ask_request(window_id, request_id) {
                     self.quick_ask.response.push_str(&text_delta);
                     self.quick_ask.is_streaming = true;
                     self.quick_ask.error = None;
                 }
             }
             CoreEvent::QuickAskCompleted {
+                window_id,
                 request_id,
                 usage,
                 latency,
                 status,
             } => {
-                if self.quick_ask.active_request_id == Some(request_id) {
+                if self.owns_quick_ask_request(window_id, request_id) {
                     self.quick_ask.is_streaming = false;
                     self.quick_ask.active_request_id = None;
                     self.quick_ask.response_status = Some(status.clone());
@@ -3119,8 +3497,12 @@ impl ShaleUiState {
                     }
                 }
             }
-            CoreEvent::QuickAskError { request_id, error } => {
-                if self.quick_ask.active_request_id == Some(request_id) {
+            CoreEvent::QuickAskError {
+                window_id,
+                request_id,
+                error,
+            } => {
+                if self.owns_quick_ask_request(window_id, request_id) {
                     self.quick_ask.is_streaming = false;
                     self.quick_ask.active_request_id = None;
                     self.quick_ask.response_status = Some(MessageStatus::Error(error.clone()));
@@ -3133,16 +3515,8 @@ impl ShaleUiState {
             CoreEvent::ToolApprovalRequested {
                 conversation_id,
                 message_id,
-                mut tool_call,
+                tool_call,
             } => {
-                let auto_allow = self
-                    .always_allow_tools
-                    .contains(&tool_call.scoped_tool_key());
-                if auto_allow {
-                    tool_call.approval = shale_core::ToolApprovalState::Approved;
-                    effect.auto_approve_tool_call =
-                        Some((conversation_id, message_id, tool_call.id));
-                }
                 let mut matched_active = false;
                 if let Some(tree) = &mut self.active_tree
                     && tree.conversation().id == conversation_id
@@ -3183,15 +3557,50 @@ impl ShaleUiState {
             CoreEvent::McpServersUpdated { servers, tools } => {
                 self.mcp_servers = servers;
                 self.mcp_tools = tools;
+                // An open edit form may show a server that this changed or removed.
+                effect.sync_secret_store_placeholders = true;
             }
             CoreEvent::SearchResults {
+                window_id,
+                request_seq,
                 query,
                 hits,
                 elapsed_ms,
             } => {
+                if window_id != self.window_id
+                    || request_seq < self.search_request_seq
+                    || request_seq < self.last_applied_search_seq
+                {
+                    return effect;
+                }
+                let selected = std::mem::take(&mut self.search_is_repeat)
+                    .then(|| self.filtered_search_hits())
+                    .and_then(|shown| Some(shown.get(self.global_search_selected)?.message_id));
+                self.last_applied_search_seq = request_seq;
                 self.search_query = query;
                 self.search_hits = hits;
                 self.search_elapsed_ms = elapsed_ms;
+                self.search_results_incomplete =
+                    self.search_index_status != SearchIndexStatus::Ready;
+                if let Some(selected) = selected {
+                    self.global_search_selected = self
+                        .filtered_search_hits()
+                        .iter()
+                        .position(|hit| hit.message_id == selected)
+                        .unwrap_or(0);
+                }
+            }
+            CoreEvent::SearchIndexStatusChanged { status } => {
+                self.search_index_status = status;
+                if status != SearchIndexStatus::Ready {
+                    self.search_results_incomplete = true;
+                } else if self.search_results_incomplete {
+                    if self.search_query.trim().is_empty() {
+                        self.search_results_incomplete = false;
+                    } else {
+                        effect.repeat_global_search = true;
+                    }
+                }
             }
             CoreEvent::ModelsUpdated {
                 provider_id,
@@ -3218,7 +3627,8 @@ impl ShaleUiState {
                     self.models.retain(|m| m.provider_kind != provider);
                     self.models.extend(models);
                 }
-                self.sync_active_model();
+                self.refresh_conversation_selection();
+                self.sync_quick_ask_model();
                 self.resolve_refresh_models_toast_on_update(provider_id, provider, model_count);
                 self.sync_default_arena_slots();
             }
@@ -3228,18 +3638,14 @@ impl ShaleUiState {
                 configured_provider_ids,
             } => {
                 self.providers = providers;
+                self.providers_loaded = true;
                 self.configured_keys = configured_keys;
                 self.configured_provider_ids = configured_provider_ids;
-                let first_report = !std::mem::replace(&mut self.provider_readiness_known, true);
-                // Saved preferences usually load first, when an ID cannot be checked yet. Drop one
-                // that turns out to be deleted or to belong to another kind of provider.
-                self.active_provider_id = self.matching_active_provider_id();
-                self.sync_active_model();
-                if first_report {
-                    self.reset_default_arena_slots();
-                } else {
-                    self.sync_default_arena_slots();
-                }
+                self.link_scanned_selection();
+                self.adopt_local_promise_of_default();
+                self.refresh_conversation_selection();
+                self.sync_quick_ask_model();
+                self.sync_default_arena_slots();
                 effect.sync_provider_urls = true;
             }
             CoreEvent::PresetsUpdated {
@@ -3247,7 +3653,20 @@ impl ShaleUiState {
                 active_preset_id,
             } => {
                 self.presets = presets;
-                self.active_preset_id = active_preset_id;
+                if let Some(workspace) = &mut self.workspace_selection {
+                    // The event carries the workspace default, not this chat's preset.
+                    workspace.preset_id = active_preset_id;
+                    self.refresh_conversation_selection();
+                    // The ID of "Local Private" stays, see `resolve_conversation_selection`.
+                    if self.active_preset().is_none()
+                        && self.active_preset_id != Some(LOCAL_PRIVATE_PRESET_ID)
+                    {
+                        self.active_preset_id = None;
+                    }
+                } else {
+                    self.active_preset_id = active_preset_id;
+                }
+                self.adopt_local_promise_of_default();
                 effect.sync_model_params = true;
             }
             CoreEvent::PromptTemplatesUpdated { templates } => {
@@ -3273,6 +3692,7 @@ impl ShaleUiState {
                 self.always_visible_focus_rings = preferences.always_visible_focus_rings;
                 self.monthly_budget_usd = preferences.monthly_budget_usd;
                 self.budget_warning_pct = preferences.budget_warning_pct;
+                self.response_header_timeout_secs = preferences.response_header_timeout_secs;
                 self.confirm_over_budget_send = preferences.confirm_over_budget_send;
                 self.auto_title_mode = preferences.auto_title_mode;
                 self.auto_title_conversations = preferences.auto_title_mode != AutoTitleMode::Off;
@@ -3282,32 +3702,31 @@ impl ShaleUiState {
                 self.global_hotkey_status.shortcut =
                     format_global_shortcut_display(&self.global_quick_ask_shortcut);
                 self.knowledge_embeddings = preferences.knowledge_embeddings;
+                self.web_search = preferences.web_search;
                 self.always_allow_tools = preferences
                     .always_allow_tools
                     .into_iter()
                     .filter(|k| parse_scoped_tool_key(k).is_some())
                     .collect();
-                let saved = ModelSelection {
-                    provider_id: self.provider_id_matching_kind(
-                        preferences.active_provider_id,
-                        preferences.active_provider,
-                    ),
-                    provider: preferences.active_provider,
-                    model_id: preferences.active_model_id,
-                };
-                // Every preference save is echoed back here. An echo of the current selection, or
-                // of the one a fallback is covering, carries no news: re-applying it would undo the
-                // fallback, or move the user off an unready model they just picked on purpose.
-                let is_echo = saved == self.active_model_selection()
-                    || self.displaced_selection() == Some(&saved);
-                self.model_params = preferences.model_params;
-                if is_echo {
-                    self.sync_quick_ask_model();
+                if let Some(workspace) = &mut self.workspace_selection {
+                    // Preferences hold the default for new chats. The open chat keeps its own.
+                    workspace.provider_id = preferences.active_provider_id;
+                    workspace.scanned_url = preferences.active_scanned_url;
+                    workspace.provider = preferences.active_provider;
+                    workspace.model_id = preferences.active_model_id;
+                    workspace.params = preferences.model_params;
+                    self.link_scanned_selection();
+                    self.refresh_conversation_selection();
                 } else {
-                    self.set_active_model_selection(saved);
-                    self.displaced_model_selection = None;
-                    self.sync_active_model();
+                    self.active_provider_id = preferences.active_provider_id;
+                    self.active_scanned_url = preferences.active_scanned_url;
+                    self.active_provider = preferences.active_provider;
+                    self.active_model_id = preferences.active_model_id;
+                    self.link_scanned_selection();
+                    self.model_params = preferences.model_params;
                 }
+                self.adopt_local_promise_of_default();
+                self.sync_quick_ask_model();
                 self.sync_default_arena_slots();
                 effect.apply_preferences_theme = Some((
                     self.active_theme_name.clone(),
@@ -3317,7 +3736,11 @@ impl ShaleUiState {
                 effect.sync_send_mode = Some(self.send_mode);
                 effect.sync_monthly_budget = Some(self.monthly_budget_usd);
                 effect.sync_knowledge_embeddings = true;
+                effect.sync_web_search = true;
                 effect.sync_model_params = true;
+            }
+            CoreEvent::WebSearchKeysUpdated { configured } => {
+                self.web_search_keys = configured;
             }
             CoreEvent::KnowledgeFoldersUpdated { folders } => {
                 self.knowledge_folders = folders
@@ -3361,9 +3784,12 @@ impl ShaleUiState {
                     .into_iter()
                     .map(|c| KnowledgeCitation {
                         index: c.citation_index,
+                        folder_name: c.folder_name,
                         path: c.relative_path,
-                        line: c.start_line,
+                        start_line: c.start_line,
+                        end_line: c.end_line,
                         excerpt: c.excerpt,
+                        url: c.url,
                     })
                     .collect();
                 let evicted_active =
@@ -3396,20 +3822,44 @@ impl ShaleUiState {
                 }
             }
             CoreEvent::IndexedFilesLoaded { files } => {
+                self.indexed_file_match_keys = files
+                    .iter()
+                    .map(|file| IndexedFileMatchKeys {
+                        relative_path: fold_for_match(&file.relative_path),
+                        folder_name: fold_for_match(&file.folder_name),
+                    })
+                    .collect();
                 self.indexed_files = files;
             }
             CoreEvent::ContextAttachmentReady {
                 attachment,
                 source_url,
             } => {
-                if let Some(url) = source_url {
-                    self.pending_url_fetches.retain(|u| u != &url);
+                // A page belongs to the composer contents that asked for it, which Edit & Branch
+                // may have set aside or discarded while the page was loading.
+                match source_url {
+                    Some(url) => {
+                        if let Some(draft) = self
+                            .stashed_composer_draft
+                            .as_mut()
+                            .filter(|draft| draft.pending_url_fetches.contains(&url))
+                        {
+                            draft.pending_url_fetches.retain(|u| u != &url);
+                            draft.attachments.push(attachment);
+                        } else if self.pending_url_fetches.contains(&url) {
+                            self.pending_url_fetches.retain(|u| u != &url);
+                            self.composer_attachments.push(attachment);
+                        }
+                    }
+                    None => self.composer_attachments.push(attachment),
                 }
-                self.composer_attachments.push(attachment);
             }
             CoreEvent::ContextAttachmentFailed { source_url, .. } => {
                 if let Some(url) = source_url {
                     self.pending_url_fetches.retain(|u| u != &url);
+                    if let Some(draft) = self.stashed_composer_draft.as_mut() {
+                        draft.pending_url_fetches.retain(|u| u != &url);
+                    }
                 }
             }
             CoreEvent::UpdateCheckCompleted { status } => {
@@ -3442,8 +3892,7 @@ impl ShaleUiState {
                     .iter()
                     .any(|r| r.online && r.kind == ProviderKind::Ollama);
                 self.discovered_runtimes = runtimes;
-                self.local_runtimes_probed = true;
-                self.sync_active_model();
+                self.sync_quick_ask_model();
                 self.sync_default_arena_slots();
             }
             CoreEvent::ExternalConfigImported {
@@ -3484,6 +3933,9 @@ impl ShaleUiState {
                 }
             }
             CoreEvent::SecretStoreStatusChanged { volatile, .. } => {
+                if self.secret_store_volatile != volatile {
+                    effect.sync_secret_store_placeholders = true;
+                }
                 self.secret_store_volatile = volatile;
             }
             CoreEvent::BudgetThresholdCrossed {
@@ -3757,9 +4209,7 @@ impl ShaleUiState {
             self.notifications.push(existing);
             return;
         }
-        while self.notifications.len() >= 3 {
-            self.notifications.remove(0);
-        }
+        self.make_room_for_notification();
         let id = self.next_toast_id;
         self.next_toast_id = self.next_toast_id.saturating_add(1);
         self.notifications.push(ToastMessage {
@@ -3772,6 +4222,38 @@ impl ShaleUiState {
             remaining_ms: duration,
             paused: false,
         });
+    }
+
+    /// Drops the oldest toasts above the stack limit. Toasts without a timer stay,
+    /// because only the user may dismiss them.
+    fn make_room_for_notification(&mut self) {
+        while self.notifications.len() >= 3
+            && let Some(oldest) = self
+                .notifications
+                .iter()
+                .position(|toast| toast.remaining_ms.is_some())
+        {
+            self.notifications.remove(oldest);
+        }
+    }
+
+    /// Shows a startup notice that stays until the user dismisses it.
+    ///
+    /// With an `acknowledge_id`, dismissing it also yields a command that records
+    /// the notice as dealt with (see [`Self::dismiss_notification`]).
+    pub fn push_startup_notice(
+        &mut self,
+        acknowledge_id: Option<&str>,
+        level: NotificationLevel,
+        title: impl Into<String>,
+        message: impl Into<String>,
+    ) {
+        let title = title.into();
+        let key = match acknowledge_id {
+            Some(id) => format!("{ACKNOWLEDGED_NOTICE_KEY_PREFIX}{id}"),
+            None => format!("startup-notice:{title}"),
+        };
+        self.upsert_keyed_notification(key, level, title, message, None);
     }
 
     /// Inserts or replaces a keyed progress notification toast in place.
@@ -3801,9 +4283,7 @@ impl ShaleUiState {
             self.notifications.push(existing);
             return;
         }
-        while self.notifications.len() >= 3 {
-            self.notifications.remove(0);
-        }
+        self.make_room_for_notification();
         let id = self.next_toast_id;
         self.next_toast_id = self.next_toast_id.saturating_add(1);
         self.notifications.push(ToastMessage {
@@ -3945,8 +4425,17 @@ impl ShaleUiState {
     }
 
     /// Dismisses a single toast notification by its monotonic identifier.
-    pub fn dismiss_notification(&mut self, id: u64) {
-        self.notifications.retain(|t| t.id != id);
+    ///
+    /// Returns the command that records the dismissal, if the notice asks for one.
+    #[must_use]
+    pub fn dismiss_notification(&mut self, id: u64) -> Option<AppCommand> {
+        let index = self.notifications.iter().position(|t| t.id == id)?;
+        let toast = self.notifications.remove(index);
+        let id = toast
+            .key?
+            .strip_prefix(ACKNOWLEDGED_NOTICE_KEY_PREFIX)?
+            .to_owned();
+        Some(AppCommand::AcknowledgeStartupNotice { id })
     }
 
     /// Returns conversation IDs in exact sidebar display order (Pinned -> open Folders -> Today -> Yesterday -> Earlier).
@@ -3954,6 +4443,54 @@ impl ShaleUiState {
     pub fn visible_sidebar_conversation_ids(&self) -> Vec<ConversationId> {
         self.ensure_sidebar_cache();
         self.sidebar_cache.borrow().visible_conversation_ids.clone()
+    }
+
+    /// Advances this window's monotonic Global Search sequence, records the active
+    /// query locally, and returns a window-scoped [`AppCommand::SearchConversations`].
+    #[must_use]
+    pub fn begin_global_search(&mut self, query: String, limit: usize) -> AppCommand {
+        let request_seq = self.search_request_seq.saturating_add(1);
+        self.search_request_seq = request_seq;
+        self.search_query = query.clone();
+        self.global_search_selected = 0;
+        self.search_is_repeat = false;
+        AppCommand::SearchConversations {
+            window_id: self.window_id,
+            request_seq,
+            query,
+            limit,
+        }
+    }
+
+    /// Searches for the current query again, keeping the selected hit.
+    #[must_use]
+    pub fn repeat_global_search(&mut self, limit: usize) -> AppCommand {
+        let selected = self.global_search_selected;
+        // A new query still on its way has no answer yet whose selection could be kept.
+        let is_repeat =
+            self.search_is_repeat || self.last_applied_search_seq == self.search_request_seq;
+        let command = self.begin_global_search(self.search_query.clone(), limit);
+        self.global_search_selected = selected;
+        self.search_is_repeat = is_repeat;
+        command
+    }
+
+    /// Text that tells the user why Global Search can miss messages, if it can.
+    #[must_use]
+    pub fn search_incomplete_notice(&self) -> Option<String> {
+        if !self.search_results_incomplete {
+            return None;
+        }
+        Some(match self.search_index_status {
+            SearchIndexStatus::Updating { percent } => format!(
+                "Preparing older messages for search ({percent}% done). Results may be incomplete."
+            ),
+            SearchIndexStatus::Paused => "Some older messages are not prepared for search yet, \
+                 so results may be incomplete. Shale continues the next time it starts."
+                .to_owned(),
+            // The repeated search has not answered yet.
+            SearchIndexStatus::Ready => "These results may be missing older messages.".to_owned(),
+        })
     }
 
     /// Returns global search hits filtered by active role and `Has Code` chips.
@@ -4116,39 +4653,28 @@ impl ShaleUiState {
         let Some(trigger) = self.mention_trigger.as_ref() else {
             return Vec::new();
         };
-        let filter_lower = trigger.filter.trim().to_ascii_lowercase();
+        let filter_key = fold_for_match(trigger.filter.trim());
 
         match trigger.category {
             None => {
                 let mut entries: Vec<MentionEntry> = MentionCategory::ALL
                     .into_iter()
                     .filter(|cat| {
-                        filter_lower.is_empty()
-                            || cat.keyword().contains(&filter_lower)
-                            || cat
-                                .description()
-                                .to_ascii_lowercase()
-                                .contains(&filter_lower)
+                        filter_key.is_empty()
+                            || cat.keyword().contains(&filter_key)
+                            || cat.description().to_ascii_lowercase().contains(&filter_key)
                     })
                     .map(MentionEntry::SelectCategory)
                     .collect();
 
-                if !filter_lower.is_empty() {
-                    for file in self
-                        .indexed_files
-                        .iter()
-                        .filter(|f| {
-                            f.relative_path.to_ascii_lowercase().contains(&filter_lower)
-                                || f.folder_name.to_ascii_lowercase().contains(&filter_lower)
-                        })
-                        .take(6)
-                    {
+                if !filter_key.is_empty() {
+                    for file in self.indexed_files_matching(&filter_key).take(6) {
                         entries.push(MentionEntry::AttachIndexedFile(file.clone()));
                     }
                     for folder in self
                         .knowledge_folders
                         .iter()
-                        .filter(|f| f.name.to_ascii_lowercase().contains(&filter_lower))
+                        .filter(|f| fold_for_match(&f.name).contains(&filter_key))
                         .take(4)
                     {
                         entries.push(MentionEntry::AttachKnowledgeFolder {
@@ -4163,13 +4689,7 @@ impl ShaleUiState {
             }
             Some(MentionCategory::File) => {
                 let mut entries: Vec<MentionEntry> = self
-                    .indexed_files
-                    .iter()
-                    .filter(|f| {
-                        filter_lower.is_empty()
-                            || f.relative_path.to_ascii_lowercase().contains(&filter_lower)
-                            || f.folder_name.to_ascii_lowercase().contains(&filter_lower)
-                    })
+                    .indexed_files_matching(&filter_key)
                     .take(8)
                     .cloned()
                     .map(MentionEntry::AttachIndexedFile)
@@ -4182,9 +4702,9 @@ impl ShaleUiState {
                     .knowledge_folders
                     .iter()
                     .filter(|f| {
-                        filter_lower.is_empty()
-                            || f.name.to_ascii_lowercase().contains(&filter_lower)
-                            || f.path.to_ascii_lowercase().contains(&filter_lower)
+                        filter_key.is_empty()
+                            || fold_for_match(&f.name).contains(&filter_key)
+                            || fold_for_match(&f.path).contains(&filter_key)
                     })
                     .take(8)
                     .map(|f| MentionEntry::AttachKnowledgeFolder {
@@ -4218,15 +4738,30 @@ impl ShaleUiState {
         }
     }
 
+    /// Iterates indexed files whose relative path or folder name contains `filter_key`,
+    /// which must already be folded with [`fold_for_match`]. An empty key matches every file.
+    fn indexed_files_matching<'a>(
+        &'a self,
+        filter_key: &'a str,
+    ) -> impl Iterator<Item = &'a IndexedFileEntry> {
+        self.indexed_files
+            .iter()
+            .zip(&self.indexed_file_match_keys)
+            .filter(move |(_, keys)| {
+                keys.relative_path.contains(filter_key) || keys.folder_name.contains(filter_key)
+            })
+            .map(|(file, _)| file)
+    }
+
     /// Cycles the model assigned to an Arena column through the loaded model catalog.
     pub fn cycle_arena_column_model(&mut self, col_idx: usize) {
         if self.models.is_empty() {
             return;
         }
-        let Some(session) = &mut self.arena_session else {
+        let Some(session) = &self.arena_session else {
             return;
         };
-        let Some(col) = session.columns.get_mut(col_idx) else {
+        let Some(col) = session.columns.get(col_idx) else {
             return;
         };
         let current_idx = self
@@ -4235,8 +4770,18 @@ impl ShaleUiState {
             .position(|m| m.id == col.model_id && m.provider_kind == col.provider_kind)
             .unwrap_or(0);
         let next = &self.models[(current_idx + 1) % self.models.len()];
-        col.provider_kind = next.provider_kind;
-        col.model_id = next.id.clone();
+        let (provider, model_id) = (next.provider_kind, next.id.clone());
+        let provider_id = self.picked_provider_id(None, provider, &model_id);
+        let Some(col) = self
+            .arena_session
+            .as_mut()
+            .and_then(|session| session.columns.get_mut(col_idx))
+        else {
+            return;
+        };
+        col.provider_id = provider_id;
+        col.provider_kind = provider;
+        col.model_id = model_id;
         self.mark_arena_column_model_dirty(col_idx);
     }
 
@@ -4312,11 +4857,7 @@ impl ShaleUiState {
             .cloned()
             .collect();
         always_allow.sort();
-        // Persist the user's own choice, not the model an automatic fallback put in its place.
-        let selection = self
-            .displaced_selection()
-            .cloned()
-            .unwrap_or_else(|| self.active_model_selection());
+        let default_selection = self.default_selection();
 
         let mut prefs = AppPreferences {
             send_mode: self.send_mode,
@@ -4334,17 +4875,22 @@ impl ShaleUiState {
             always_visible_focus_rings: self.always_visible_focus_rings,
             monthly_budget_usd: self.monthly_budget_usd,
             budget_warning_pct: self.budget_warning_pct,
+            response_header_timeout_secs: self.response_header_timeout_secs,
             confirm_over_budget_send: self.confirm_over_budget_send,
             auto_title_mode: self.auto_title_mode,
             knowledge_rag_enabled: self.knowledge_rag_enabled,
             global_quick_ask_shortcut: self.global_quick_ask_shortcut.clone(),
             keep_in_tray: self.keep_in_tray,
             knowledge_embeddings: self.knowledge_embeddings.clone(),
+            web_search: self.web_search.clone(),
             always_allow_tools: always_allow,
-            active_provider_id: selection.provider_id,
-            active_provider: selection.provider,
-            active_model_id: selection.model_id,
-            model_params: self.model_params.clone(),
+            // Owned by the engine, which fills in its own copy when saving.
+            always_allow_schema_fingerprints: BTreeMap::new(),
+            active_provider_id: default_selection.provider_id,
+            active_scanned_url: default_selection.scanned_url,
+            active_provider: default_selection.provider,
+            active_model_id: default_selection.model_id,
+            model_params: default_selection.params,
         };
         prefs.sanitize();
         prefs
@@ -4433,7 +4979,14 @@ impl ShaleUiState {
         if self.configured_provider_ids.contains(&cfg.id) {
             return true;
         }
-        cfg.kind != ProviderKind::OpenAiCompatible && self.configured_keys.contains(&cfg.kind)
+        // `configured_keys` is per kind, so it says nothing about a provider with a key of its own.
+        Self::uses_default_key_slot(cfg) && self.configured_keys.contains(&cfg.kind)
+    }
+
+    /// Whether the key of `cfg` is the one that stands for its whole [`ProviderKind`].
+    pub(crate) fn uses_default_key_slot(cfg: &ProviderConfig) -> bool {
+        cfg.kind != ProviderKind::OpenAiCompatible
+            && cfg.keychain_account == cfg.kind.default_keychain_account()
     }
 
     /// Returns `true` when an `OpenAiCompatible` provider has a non-empty endpoint `base_url`
@@ -4455,12 +5008,16 @@ impl ShaleUiState {
         provider_id: Option<ProviderId>,
         provider: ProviderKind,
     ) -> bool {
+        let provider_id = provider_id.filter(|id| *id != ProviderId::UNRESOLVED);
+        let card = provider_id.and_then(|id| self.providers.iter().find(|c| c.id == id));
         if provider.is_local() {
-            return self.is_local_provider_online(provider);
+            return card.map_or_else(
+                || self.is_local_provider_online(provider),
+                |card| self.is_local_card_online(card),
+            );
         }
-        // An ID left over from another kind says nothing about this one: its key is not usable.
-        if let Some(pid) = self.provider_id_matching_kind(provider_id, provider) {
-            if let Some(cfg) = self.providers.iter().find(|c| c.id == pid) {
+        if let Some(pid) = provider_id {
+            if let Some(cfg) = card {
                 return self.is_provider_configured(cfg)
                     || Self::is_openai_compatible_endpoint_ready(cfg);
             }
@@ -4488,7 +5045,9 @@ impl ShaleUiState {
     /// Returns `true` when the currently selected Quick Ask cloud provider has no API key configured.
     #[must_use]
     pub fn is_quick_ask_provider_missing_key(&self) -> bool {
+        // An undecided card is reported as such when the user sends.
         !self.quick_ask.provider.is_local()
+            && self.quick_ask.provider_id != Some(ProviderId::UNRESOLVED)
             && !self.is_provider_ready(self.quick_ask.provider_id, self.quick_ask.provider)
     }
 
@@ -4500,7 +5059,7 @@ impl ShaleUiState {
                 .quick_ask
                 .error
                 .as_deref()
-                .is_some_and(is_missing_key_error)
+                .is_some_and(|e| e.contains("API key is not configured"))
         {
             self.quick_ask.error = None;
         }
@@ -4536,155 +5095,15 @@ impl ShaleUiState {
             )
     }
 
-    /// Returns the provider ID that requests for the active model may use.
-    ///
-    /// See [`Self::provider_id_matching_kind`] for IDs that do not fit `active_provider`.
+    /// Returns `active_provider_id` only when its configured [`ProviderKind`] matches `active_provider`.
     #[must_use]
     fn matching_active_provider_id(&self) -> Option<ProviderId> {
-        self.provider_id_matching_kind(self.active_provider_id, self.active_provider)
-    }
-
-    /// Replaces a `provider_id` that is known to be deleted or of another kind by the card of
-    /// `kind`.
-    ///
-    /// OpenAI-compatible endpoints get no replacement, because any other card may be a hosted
-    /// service: a mismatched ID is dropped, and a deleted one is kept so that it matches nothing.
-    /// IDs that cannot be checked yet are returned as they are.
-    fn provider_id_matching_kind(
-        &self,
-        provider_id: Option<ProviderId>,
-        kind: ProviderKind,
-    ) -> Option<ProviderId> {
-        let id = provider_id?;
-        let is_custom_endpoint = kind == ProviderKind::OpenAiCompatible;
-        match self.providers.iter().find(|c| c.id == id) {
-            Some(cfg) if cfg.kind == kind => Some(id),
-            None if is_custom_endpoint || !self.provider_readiness_known => Some(id),
-            _ if is_custom_endpoint => None,
-            _ => self.default_provider_id(kind),
+        let pid = self.active_provider_id?;
+        match self.providers.iter().find(|c| c.id == pid) {
+            Some(cfg) if cfg.kind == self.active_provider => Some(pid),
+            Some(_) => None,
+            None => Some(pid),
         }
-    }
-
-    /// Returns the card that stands for a built-in `kind`, preferring one on a private network.
-    fn default_provider_id(&self, kind: ProviderKind) -> Option<ProviderId> {
-        self.providers
-            .iter()
-            .filter(|c| c.kind == kind)
-            .min_by_key(|c| !is_private_endpoint(effective_base_url(c)))
-            .map(|c| c.id)
-    }
-
-    /// Resolves the provider for a model chosen by kind and model ID only.
-    ///
-    /// An OpenAI-compatible model is linked to a card only when exactly one card lists it.
-    fn provider_id_serving(&self, kind: ProviderKind, model_id: &str) -> Option<ProviderId> {
-        if kind != ProviderKind::OpenAiCompatible {
-            return self.default_provider_id(kind);
-        }
-        let mut serving = self.providers.iter().filter(|c| {
-            c.kind == kind
-                && self
-                    .models_by_provider_id
-                    .get(&c.id)
-                    .is_some_and(|models| models.iter().any(|m| m.id == model_id))
-        });
-        let only = serving.next()?;
-        serving.next().is_none().then_some(only.id)
-    }
-
-    /// Returns `true` when an OpenAI-compatible model is not linked to an existing card, so the
-    /// engine would have to guess which endpoint receives the prompt.
-    fn needs_endpoint_choice(&self, provider_id: Option<ProviderId>, kind: ProviderKind) -> bool {
-        kind == ProviderKind::OpenAiCompatible
-            && !self
-                .providers
-                .iter()
-                .any(|c| c.kind == kind && Some(c.id) == provider_id)
-    }
-
-    /// Returns the provider ID to send a request with, or the reason not to send it at all.
-    ///
-    /// The engine picks the endpoint by ID and ignores the kind, so every request must go through
-    /// here: an ID left over from another provider would reach that provider's endpoint.
-    pub fn request_provider_id(
-        &self,
-        provider_id: Option<ProviderId>,
-        kind: ProviderKind,
-    ) -> Result<Option<ProviderId>, &'static str> {
-        let provider_id = self.provider_id_matching_kind(provider_id, kind);
-        let is_unchecked = !self.provider_readiness_known
-            && provider_id.is_some_and(|id| self.providers.iter().all(|c| c.id != id));
-        if is_unchecked {
-            return Err(PROVIDERS_LOADING);
-        }
-        if self.needs_endpoint_choice(provider_id, kind) {
-            return Err(ENDPOINT_CHOICE_NEEDED);
-        }
-        Ok(provider_id)
-    }
-
-    /// Like [`Self::request_provider_id`], for the active chat model.
-    pub fn active_request_provider_id(&self) -> Result<Option<ProviderId>, &'static str> {
-        self.request_provider_id(self.active_provider_id, self.active_provider)
-    }
-
-    /// Returns `true` unless prompts to this provider are known to leave the user's own machine or
-    /// network. Used for the provider chat is on, so an unknown endpoint counts as local.
-    fn may_keep_prompts_local(&self, provider_id: Option<ProviderId>, kind: ProviderKind) -> bool {
-        if kind.is_local() || self.needs_endpoint_choice(provider_id, kind) {
-            return true;
-        }
-        self.providers
-            .iter()
-            .find(|c| c.kind == kind && provider_id.is_none_or(|id| c.id == id))
-            .is_some_and(|c| {
-                let url = effective_base_url(c);
-                is_private_endpoint(url)
-                    || (kind == ProviderKind::OpenAiCompatible && url.trim().is_empty())
-            })
-    }
-
-    /// Returns `true` only when prompts to this model are known to stay on the user's own machine
-    /// or network. Used for a model chat would move to, so an unknown endpoint counts as hosted.
-    fn surely_keeps_prompts_local(&self, selection: &ModelSelection) -> bool {
-        let kind = selection.provider;
-        if is_ollama_cloud_model(kind, &selection.model_id)
-            || self.needs_endpoint_choice(selection.provider_id, kind)
-        {
-            return false;
-        }
-        self.providers
-            .iter()
-            .find(|c| c.kind == kind && selection.provider_id.is_none_or(|id| c.id == id))
-            .map_or(kind.is_local(), |c| {
-                is_private_endpoint(effective_base_url(c))
-            })
-    }
-
-    /// Returns the online runtime that discovery found at this provider's own endpoint.
-    ///
-    /// Matching by kind alone would attribute this machine's runtime to a provider that points at
-    /// another one.
-    fn online_runtime_for(&self, cfg: &ProviderConfig) -> Option<&DiscoveredRuntimeSummary> {
-        let endpoint = effective_base_url(cfg);
-        self.discovered_runtimes
-            .iter()
-            .find(|r| r.online && r.kind == cfg.kind && is_same_endpoint(&r.base_url, endpoint))
-    }
-
-    /// Returns the first installed model of a runtime confirmed online on this machine: the only
-    /// kind of model that may stand in for a local selection without asking.
-    fn first_on_device_model_selection(
-        &self,
-    ) -> Option<(Option<ProviderId>, ProviderKind, String)> {
-        self.providers.iter().find_map(|cfg| {
-            self.online_runtime_for(cfg)?
-                .models
-                .iter()
-                // Ollama lists models it forwards to its hosted service next to installed ones.
-                .find(|m| !is_ollama_cloud_model(cfg.kind, &m.id))
-                .map(|m| (Some(cfg.id), cfg.kind, m.id.clone()))
-        })
     }
 
     /// Returns the first configured/reachable `(provider_id, provider, model_id)` in the workspace.
@@ -4696,20 +5115,17 @@ impl ShaleUiState {
             if !self.is_provider_ready(Some(cfg.id), cfg.kind) {
                 continue;
             }
-            // A probed runtime lists exactly what is installed. The built-in catalog does not, so
-            // a runtime with nothing installed has no usable model to offer.
-            if cfg.kind.is_local()
-                && let Some(runtime) = self.online_runtime_for(cfg)
-            {
-                match runtime.models.first() {
-                    Some(model) => return Some((Some(cfg.id), cfg.kind, model.id.clone())),
-                    None => continue,
-                }
-            }
             if let Some(model) = self
                 .models_by_provider_id
                 .get(&cfg.id)
                 .and_then(|list| list.first())
+            {
+                return Some((Some(cfg.id), cfg.kind, model.id.clone()));
+            }
+            if cfg.kind.is_local()
+                && let Some(model) = self
+                    .online_runtime_of_card(cfg)
+                    .and_then(|r| r.models.first())
             {
                 return Some((Some(cfg.id), cfg.kind, model.id.clone()));
             }
@@ -4721,230 +5137,38 @@ impl ShaleUiState {
         }
         for &kind in &self.configured_keys {
             if let Some(model) = self.models.iter().find(|m| m.provider_kind == kind) {
-                let pid = self.providers.iter().find(|c| c.kind == kind).map(|c| c.id);
+                let pid = self.card_for_model(kind, &model.id).map(|c| c.id);
                 return Some((pid, kind, model.id.clone()));
             }
         }
         None
     }
 
-    /// Returns the current chat selection as one value.
-    fn active_model_selection(&self) -> ModelSelection {
-        ModelSelection {
-            provider_id: self.matching_active_provider_id(),
-            provider: self.active_provider,
-            model_id: self.active_model_id.clone(),
-        }
-    }
-
-    /// Returns the user's own selection while the fallback that displaced it is still active.
-    fn displaced_selection(&self) -> Option<&ModelSelection> {
-        let displaced = self.displaced_model_selection.as_ref()?;
-        let stand_in = &displaced.stand_in;
-        let is_active = self.active_provider == stand_in.provider
-            && self.active_model_id == stand_in.model_id
-            && self.matching_active_provider_id()
-                == self.provider_id_matching_kind(stand_in.provider_id, stand_in.provider);
-        is_active.then_some(&displaced.preferred)
-    }
-
-    /// Replaces the current chat selection without touching the displaced one.
-    fn set_active_model_selection(&mut self, selection: ModelSelection) {
-        self.active_provider_id = selection.provider_id;
-        self.active_provider = selection.provider;
-        self.active_model_id = selection.model_id;
-    }
-
-    /// Returns `true` when the selected chat model's provider can take requests.
-    #[must_use]
-    pub fn is_active_provider_ready(&self) -> bool {
-        let provider_id = self.matching_active_provider_id();
-        !self.needs_endpoint_choice(provider_id, self.active_provider)
-            && self.is_provider_ready(provider_id, self.active_provider)
-    }
-
-    /// Moves chat off a model whose provider is not ready and onto the first configured one,
-    /// then re-resolves Quick Ask's default.
-    ///
-    /// Call this whenever provider keys, model catalogs or local runtimes change. The user's own
-    /// selection is remembered and comes back once its provider is ready.
-    ///
-    /// Chat never moves from a local model to a hosted one here, whether the user picked the local
-    /// model or a fallback did: that would send a private conversation off the machine without
-    /// asking. Only another local model may stand in; otherwise the selection stays and the setup
-    /// notice asks the user to choose.
-    pub fn sync_active_model(&mut self) {
-        if self.provider_readiness_known {
-            self.apply_active_model_fallback();
-        }
-        self.sync_quick_ask_model();
-    }
-
-    fn apply_active_model_fallback(&mut self) {
-        let displaced = self.displaced_selection().cloned();
-        if displaced.is_none() {
-            self.displaced_model_selection = None;
-        }
-        let current = self.active_model_selection();
-        let may_be_local = self.may_keep_prompts_local(current.provider_id, current.provider);
-        if let Some(preferred) = &displaced
-            // The factory default was never chosen, so gaining a key for it is no reason to pull
-            // a running session off the fallback model.
-            && !preferred.is_factory_default()
-            && self.is_provider_ready(preferred.provider_id, preferred.provider)
-            && (!may_be_local || self.surely_keeps_prompts_local(preferred))
-        {
-            self.set_active_model_selection(preferred.clone());
-            self.displaced_model_selection = None;
-            return;
-        }
-        if self.is_active_provider_ready() {
-            return;
-        }
-        let replacement = if !may_be_local {
-            self.first_configured_model_selection()
-        } else if current.provider_id.is_none()
-            && self.needs_endpoint_choice(current.provider_id, current.provider)
-        {
-            // The model may well be running; only its endpoint is unknown. Let the notice ask.
-            None
-        } else if self.is_provider_unusable(current.provider_id, current.provider) {
-            self.first_on_device_model_selection()
-        } else {
-            None
-        };
-        if let Some((provider_id, provider, model_id)) = replacement {
-            let stand_in = ModelSelection {
-                provider_id,
-                provider,
-                model_id,
-            };
-            self.displaced_model_selection = Some(DisplacedSelection {
-                preferred: displaced.unwrap_or(current),
-                stand_in: stand_in.clone(),
-            });
-            self.set_active_model_selection(stand_in);
-        } else if !may_be_local && let Some(preferred) = displaced {
-            self.set_active_model_selection(preferred);
-            self.displaced_model_selection = None;
-        }
-    }
-
-    /// Returns the provider's configured name, or its kind's name when it has no config.
-    #[must_use]
-    pub fn provider_label(
-        &self,
-        provider_id: Option<ProviderId>,
-        provider: ProviderKind,
-    ) -> String {
-        provider_id
-            .and_then(|pid| self.providers.iter().find(|c| c.id == pid))
-            .map_or_else(
-                || provider.display_name().to_owned(),
-                |c| c.display_name.clone(),
-            )
-    }
-
-    /// Returns `true` when requests to this provider are known to fail.
-    ///
-    /// This is stricter than "not ready". Runtime discovery only probes the standard local ports,
-    /// so a local provider pointed anywhere else (another machine, a custom port) is never seen
-    /// online even while it works, and must not be blocked for that.
-    #[must_use]
-    pub fn is_provider_unusable(
-        &self,
-        provider_id: Option<ProviderId>,
-        provider: ProviderKind,
-    ) -> bool {
-        if self.needs_endpoint_choice(provider_id, provider) {
-            return true;
-        }
-        if self.is_provider_ready(provider_id, provider) {
-            return false;
-        }
-        let config = self
-            .providers
-            .iter()
-            .find(|c| c.kind == provider && provider_id.is_none_or(|id| c.id == id));
-        let outside_discovery = provider.is_local()
-            && config.is_some_and(|c| {
-                !c.base_url.trim().is_empty()
-                    && !is_same_endpoint(&c.base_url, provider.default_base_url())
-            });
-        !outside_discovery
-    }
-
-    /// Explains why chat cannot send with the selected model, or `None` when it can (or when
-    /// provider readiness is not known yet, so startup never flashes a false warning).
-    #[must_use]
-    pub fn active_provider_setup_notice(&self) -> Option<String> {
-        let provider_id = self.matching_active_provider_id();
-        if !self.is_provider_unusable(provider_id, self.active_provider) {
-            return None;
-        }
-        let label = self.provider_label(provider_id, self.active_provider);
-        if self.active_provider.is_local() {
-            return (self.local_runtimes_probed && !self.local_discovery_in_progress)
-                .then(|| format!("{label} is not running. Start it and rescan, or switch model."));
-        }
-        if !self.provider_readiness_known {
-            return None;
-        }
-        if self.needs_endpoint_choice(provider_id, self.active_provider) {
-            return Some(ENDPOINT_CHOICE_NEEDED.to_owned());
-        }
-        Some(if self.first_configured_model_selection().is_some() {
-            format!("{label} has no API key. Add one, or switch model.")
-        } else {
-            "No model is ready yet. Choose a model or add an API key to start.".to_owned()
-        })
-    }
-
-    /// Returns the Arena slots whose provider cannot take requests.
-    ///
-    /// Local runtimes count as reachable until a scan has reported: additional windows never
-    /// receive the result of the startup scan.
-    #[must_use]
-    pub fn unready_arena_targets(&self) -> Vec<ArenaTarget> {
-        self.resolved_arena_targets()
-            .into_iter()
-            .filter(|t| self.local_runtimes_probed || !t.provider_kind.is_local())
-            .filter(|t| self.is_provider_unusable(t.provider_id, t.provider_kind))
-            .collect()
-    }
-
-    /// Resolves the provider a missing-key error names, for errors that carry only text.
-    #[must_use]
-    pub fn provider_named_in_missing_key_error(&self, error: &str) -> Option<ProviderKind> {
-        self.providers
-            .iter()
-            .map(|c| c.kind)
-            .find(|kind| error.contains(&format!("{}: {MISSING_KEY_ERROR}", kind.display_name())))
-    }
-
     /// Resolves the default `(provider_id, provider, model_id)` for Quick Ask:
     /// prefers the active model when ready, otherwise the first configured/reachable provider,
     /// and finally falls back to the active model (never hardcoding OpenAI `gpt-4.1-mini`).
-    ///
-    /// As in chat, only another local model may stand in for a local one.
     #[must_use]
     pub fn resolve_quick_ask_default_model(&self) -> (Option<ProviderId>, ProviderKind, String) {
         let active_pid = self.matching_active_provider_id();
-        if !self.active_model_id.trim().is_empty() && self.is_active_provider_ready() {
+        // Another provider must not take over while the card is undecided or while the "Local
+        // Private" preset is active.
+        let is_undecided = matches!(
+            self.active_request_provider_id(),
+            Err(ProviderChoiceError::NotSetUp(_)
+                | ProviderChoiceError::Unclear(_)
+                | ProviderChoiceError::NoCard(_))
+        );
+        let keeps_chat_model = is_undecided || self.model_params.local_only;
+        if !self.active_model_id.trim().is_empty()
+            && (keeps_chat_model || self.is_provider_ready(active_pid, self.active_provider))
+        {
             return (
                 active_pid,
                 self.active_provider,
                 self.active_model_id.clone(),
             );
         }
-        let replacement = if !self.may_keep_prompts_local(active_pid, self.active_provider) {
-            self.first_configured_model_selection()
-        } else if self.is_provider_unusable(active_pid, self.active_provider) {
-            self.first_on_device_model_selection()
-        } else {
-            None
-        };
-        if let Some(configured) = replacement {
+        if let Some(configured) = self.first_configured_model_selection() {
             return configured;
         }
         if !self.active_model_id.trim().is_empty() {
@@ -4978,9 +5202,10 @@ impl ShaleUiState {
         provider: ProviderKind,
         model_id: impl Into<String>,
     ) {
-        self.quick_ask.provider_id = provider_id;
+        let model_id: String = model_id.into();
+        self.quick_ask.provider_id = self.picked_provider_id(provider_id, provider, &model_id);
         self.quick_ask.provider = provider;
-        self.quick_ask.model_id = model_id.into();
+        self.quick_ask.model_id = model_id;
         self.quick_ask.custom_model_selected = true;
         self.quick_ask.model_picker_open = false;
     }
@@ -5024,32 +5249,35 @@ impl ShaleUiState {
             if seen_kind_model.contains(&(model.provider_kind, model.id.clone())) {
                 continue;
             }
-            let matched_cfg = self
-                .providers
-                .iter()
-                .find(|c| c.kind == model.provider_kind);
-            let provider_id = matched_cfg.map(|c| c.id);
-            let provider_label = matched_cfg.map_or_else(
-                || model.provider_kind.display_name().to_owned(),
-                |c| c.display_name.clone(),
-            );
-            let is_configured = self.is_provider_ready(provider_id, model.provider_kind);
-            let key = (provider_id, model.provider_kind, model.id.clone());
-            if !seen.insert(key) {
-                continue;
-            }
-            let option = QuickAskModelOption {
-                provider_id,
-                provider: model.provider_kind,
-                provider_label,
-                model_id: model.id.clone(),
-                display_name: model.display_name.clone(),
-                is_configured,
-            };
-            if is_configured {
-                ready.push(option);
+            let cards = self.cards_offering_model(model.provider_kind, &model.id);
+            let cards: Vec<Option<&ProviderConfig>> = if cards.is_empty() {
+                vec![None]
             } else {
-                unready.push(option);
+                cards.into_iter().map(Some).collect()
+            };
+            for card in cards {
+                let provider_id = card.map(|c| c.id);
+                let is_configured = self.is_provider_ready(provider_id, model.provider_kind);
+                let key = (provider_id, model.provider_kind, model.id.clone());
+                if !seen.insert(key) {
+                    continue;
+                }
+                let option = QuickAskModelOption {
+                    provider_id,
+                    provider: model.provider_kind,
+                    provider_label: card.map_or_else(
+                        || model.provider_kind.display_name().to_owned(),
+                        |c| c.display_name.clone(),
+                    ),
+                    model_id: model.id.clone(),
+                    display_name: model.display_name.clone(),
+                    is_configured,
+                };
+                if is_configured {
+                    ready.push(option);
+                } else {
+                    unready.push(option);
+                }
             }
         }
 
@@ -5065,8 +5293,19 @@ impl ShaleUiState {
         provider: ProviderKind,
     ) -> &'static str {
         let is_ready = self.is_provider_ready(provider_id, provider);
+        let provider_id = provider_id.filter(|id| *id != ProviderId::UNRESOLVED);
         if provider.is_local() {
-            if is_ready {
+            let is_hosted = self
+                .providers
+                .iter()
+                .any(|c| Some(c.id) == provider_id && c.endpoint_class() == EndpointClass::Hosted);
+            if is_hosted {
+                if is_ready {
+                    "Hosted · Models loaded"
+                } else {
+                    "Hosted · Not checked"
+                }
+            } else if is_ready {
                 "Local · Online"
             } else {
                 "Local · Offline"
@@ -5157,11 +5396,7 @@ impl ShaleUiState {
                 }
             }
             if cfg.kind.is_local() {
-                for runtime in self
-                    .discovered_runtimes
-                    .iter()
-                    .filter(|r| r.online && r.kind == cfg.kind)
-                {
+                if let Some(runtime) = self.online_runtime_of_card(cfg) {
                     for model in &runtime.models {
                         push_option(
                             Some(cfg.id),
@@ -5176,14 +5411,18 @@ impl ShaleUiState {
                 }
             }
             if cfg.kind != ProviderKind::OpenAiCompatible {
-                for model in self.models.iter().filter(|m| m.provider_kind == cfg.kind) {
+                // Another card of this kind must not hide the built-in models of this one.
+                let has_own_list = self.models_by_provider_id.contains_key(&cfg.id);
+                for model in self.models.iter().filter(|m| {
+                    m.provider_kind == cfg.kind && !self.is_model_of_another_server(cfg, &m.id)
+                }) {
                     push_option(
                         Some(cfg.id),
                         cfg.kind,
                         cfg.display_name.clone(),
                         model.id.clone(),
                         model.display_name.clone(),
-                        true,
+                        has_own_list,
                         None,
                     );
                 }
@@ -5191,19 +5430,7 @@ impl ShaleUiState {
         }
 
         for runtime in self.discovered_runtimes.iter().filter(|r| r.online) {
-            let matched_cfg = if runtime.kind == ProviderKind::OpenAiCompatible {
-                let runtime_url = normalize_endpoint_url(&runtime.base_url);
-                if runtime_url.is_empty() {
-                    None
-                } else {
-                    self.providers.iter().find(|c| {
-                        c.kind == ProviderKind::OpenAiCompatible
-                            && normalize_endpoint_url(&c.base_url) == runtime_url
-                    })
-                }
-            } else {
-                self.providers.iter().find(|c| c.kind == runtime.kind)
-            };
+            let matched_cfg = self.card_of_runtime(runtime);
             let provider_id = matched_cfg.map(|c| c.id);
             let provider_label = matched_cfg
                 .map_or_else(|| runtime.display_name.clone(), |c| c.display_name.clone());
@@ -5220,11 +5447,19 @@ impl ShaleUiState {
             }
         }
 
+        // Only models that the cards above did not offer are left. Skip the rest before looking
+        // for a card, because catalogs can hold hundreds of models.
+        let listed: HashSet<(ProviderKind, &str)> = self
+            .providers
+            .iter()
+            .filter_map(|cfg| Some((cfg.kind, self.models_by_provider_id.get(&cfg.id)?)))
+            .flat_map(|(kind, list)| list.iter().map(move |m| (kind, m.id.as_str())))
+            .collect();
         for model in &self.models {
-            let matched_cfg = self
-                .providers
-                .iter()
-                .find(|c| c.kind == model.provider_kind);
+            if listed.contains(&(model.provider_kind, model.id.as_str())) {
+                continue;
+            }
+            let matched_cfg = self.card_for_model(model.provider_kind, &model.id);
             let provider_id = matched_cfg.map(|c| c.id);
             let provider_label = matched_cfg.map_or_else(
                 || model.provider_kind.display_name().to_owned(),
@@ -5282,12 +5517,24 @@ impl ShaleUiState {
             .collect()
     }
 
+    /// Returns the models that may fill an Arena column the user did not choose.
+    ///
+    /// Models without a usable card are left out, because their column would be refused.
+    fn arena_default_options(&self) -> Vec<ModelPickerOption> {
+        let mut options = self.model_picker_options();
+        options.retain(|opt| {
+            self.request_provider_id(opt.provider_id, opt.provider, &opt.model_id)
+                .is_ok()
+        });
+        options
+    }
+
     /// Builds default Arena comparison targets from providers with configured keys
     /// or online local runtimes, falling back to `MIN_ARENA_COLUMNS` catalog models
     /// when no provider is configured yet.
     #[must_use]
     pub fn default_arena_targets(&self) -> Vec<ArenaTarget> {
-        let options = self.model_picker_options();
+        let options = self.arena_default_options();
         let ready: Vec<&ModelPickerOption> =
             options.iter().filter(|opt| opt.is_configured).collect();
 
@@ -5339,11 +5586,16 @@ impl ShaleUiState {
         // Pass 3: no configured/online providers yet -> pick MIN_ARENA_COLUMNS catalog models
         // starting with the active Chat model so the user has 2 selectable slots.
         if targets.is_empty() {
-            if !self.active_model_id.trim().is_empty() {
+            let active_is_usable = self
+                .request_provider_id(
+                    self.active_provider_id,
+                    self.active_provider,
+                    &self.active_model_id,
+                )
+                .is_ok();
+            if !self.active_model_id.trim().is_empty() && active_is_usable {
                 let active_pid = self.matching_active_provider_id().or_else(|| {
-                    self.providers
-                        .iter()
-                        .find(|c| c.kind == self.active_provider)
+                    self.card_for_model(self.active_provider, &self.active_model_id)
                         .map(|c| c.id)
                 });
                 used_models.insert((
@@ -5392,31 +5644,6 @@ impl ShaleUiState {
     /// Synchronizes default pre-session Arena slots from configured providers and online local
     /// runtimes unless the user has explicitly customized Arena slots.
     pub fn sync_default_arena_slots(&mut self) {
-        if self.arena_slots_customized || self.arena_session.is_some() {
-            return;
-        }
-        let targets = self.default_arena_targets();
-        // An all-local comparison keeps its prompt private. Do not add a hosted provider to it
-        // because a key was added or a runtime stopped; the user can add a column for one.
-        let adds_first_hosted_slot = !self.arena_slots.is_empty()
-            && self
-                .arena_slots
-                .iter()
-                .all(|t| self.may_keep_prompts_local(t.provider_id, t.provider_kind))
-            && !targets.iter().all(|t| {
-                self.surely_keeps_prompts_local(&ModelSelection {
-                    provider_id: t.provider_id,
-                    provider: t.provider_kind,
-                    model_id: t.model_id.clone(),
-                })
-            });
-        if !(self.provider_readiness_known && adds_first_hosted_slot) {
-            self.arena_slots = targets;
-        }
-    }
-
-    /// Picks the default Arena slots afresh, for the first time provider keys are known.
-    fn reset_default_arena_slots(&mut self) {
         if !self.arena_slots_customized && self.arena_session.is_none() {
             self.arena_slots = self.default_arena_targets();
         }
@@ -5431,15 +5658,21 @@ impl ShaleUiState {
                 .iter()
                 .enumerate()
                 .map(|(idx, col)| {
-                    let matched_pid = self
-                        .arena_slots
-                        .get(idx)
-                        .filter(|slot| {
-                            slot.provider_kind == col.provider_kind && slot.model_id == col.model_id
+                    let matched_pid = col
+                        .provider_id
+                        .or_else(|| {
+                            self.arena_slots
+                                .get(idx)
+                                .filter(|slot| {
+                                    slot.provider_kind == col.provider_kind
+                                        && slot.model_id == col.model_id
+                                })
+                                .and_then(|slot| slot.provider_id)
                         })
-                        .and_then(|slot| slot.provider_id)
-                        // A session records only kind and model.
-                        .or_else(|| self.provider_id_serving(col.provider_kind, &col.model_id));
+                        .or_else(|| {
+                            self.card_for_unnamed_model(col.provider_kind, &col.model_id)
+                                .map(|c| c.id)
+                        });
                     ArenaTarget {
                         provider_id: matched_pid,
                         provider_kind: col.provider_kind,
@@ -5468,7 +5701,7 @@ impl ShaleUiState {
             .map(|t| (t.provider_kind, t.model_id.as_str()))
             .collect();
 
-        let options = self.model_picker_options();
+        let options = self.arena_default_options();
         let chosen = options
             .iter()
             .find(|opt| {
@@ -5567,7 +5800,8 @@ impl ShaleUiState {
         if self.is_arena_streaming() {
             return false;
         }
-        let model_id = model_id.into();
+        let model_id: String = model_id.into();
+        let provider_id = self.picked_provider_id(provider_id, provider, &model_id);
         let current_len = self
             .arena_session
             .as_ref()
@@ -5586,6 +5820,7 @@ impl ShaleUiState {
         if let Some(sess) = &mut self.arena_session
             && let Some(col) = sess.columns.get_mut(idx)
         {
+            col.provider_id = provider_id;
             col.provider_kind = provider;
             col.model_id = model_id;
             self.mark_arena_column_model_dirty(idx);
@@ -5643,18 +5878,34 @@ impl ShaleUiState {
         kind == ProviderKind::Ollama && self.local_ollama_detected
     }
 
+    /// Returns whether a card of a local runtime is reachable.
+    ///
+    /// A scan only looks at this computer. A card with another address counts as reachable once
+    /// its own models were loaded.
+    #[must_use]
+    pub fn is_local_card_online(&self, card: &ProviderConfig) -> bool {
+        if self.online_runtime_of_card(card).is_some() {
+            return true;
+        }
+        let url = card.effective_base_url();
+        if !url.contains("//localhost") && !url.contains("//127.0.0.1") {
+            return self
+                .models_by_provider_id
+                .get(&card.id)
+                .is_some_and(|list| !list.is_empty());
+        }
+        // Without a scan result, only the flag says that Ollama runs at its usual address.
+        self.discovered_runtimes.is_empty() && self.is_local_provider_online(card.kind)
+    }
+
     /// Returns the number of live-probed models for a local provider, or `0` when offline
     /// (never counting static fallback catalog entries as detected local models).
     #[must_use]
     pub fn local_provider_model_count(&self, cfg: &ProviderConfig) -> usize {
-        if !self.is_local_provider_online(cfg.kind) {
+        if !self.is_local_card_online(cfg) {
             return 0;
         }
-        if let Some(rt) = self
-            .discovered_runtimes
-            .iter()
-            .find(|r| r.online && r.kind == cfg.kind)
-        {
+        if let Some(rt) = self.online_runtime_of_card(cfg) {
             return rt.models.len();
         }
         self.provider_model_count(cfg)
@@ -5663,8 +5914,11 @@ impl ShaleUiState {
     /// Formats the status badge text shown on a provider card in Settings → Providers.
     #[must_use]
     pub fn provider_status_badge(&self, cfg: &ProviderConfig) -> String {
-        if cfg.kind.is_local() {
-            if self.is_local_provider_online(cfg.kind) {
+        if cfg.kind.is_local() && cfg.endpoint_class() == EndpointClass::Hosted {
+            let count = self.models_by_provider_id.get(&cfg.id).map_or(0, Vec::len);
+            format!("Hosted · {}", format_model_count(count))
+        } else if cfg.kind.is_local() {
+            if self.is_local_card_online(cfg) {
                 let live_count = self.local_provider_model_count(cfg);
                 format!("Local · {}", format_model_count(live_count))
             } else {
@@ -5684,6 +5938,151 @@ impl ShaleUiState {
             "Not configured".to_owned()
         }
     }
+
+    /// Subtitle displayed under the empty chat welcome hero.
+    #[must_use]
+    pub fn empty_state_description(&self) -> &'static str {
+        if self.secret_store_volatile {
+            concat!(
+                "Local-first. Any model. OS keychain unavailable — keys you enter now stay in memory for this session only (cleared on restart). ",
+                late_keychain_note!()
+            )
+        } else {
+            "Local-first. Any model. Your keys stay in the OS keychain."
+        }
+    }
+
+    /// Subtitle displayed under the `Settings → Providers` page heading.
+    #[must_use]
+    pub fn providers_settings_subtitle(&self) -> &'static str {
+        if self.secret_store_volatile {
+            concat!(
+                "OS keychain is unavailable — API keys you enter now are held in volatile memory for this session only (cleared on restart) and are never stored in the database. A key saved in the keychain earlier cannot be read right now, so its provider may show \"Not configured\". ",
+                late_keychain_note!()
+            )
+        } else {
+            "API keys live exclusively in your OS keychain and are never stored in the database."
+        }
+    }
+
+    /// Compact storage badge shown beside the API key label on each cloud provider card.
+    #[must_use]
+    pub fn provider_key_storage_label(&self) -> &'static str {
+        if self.secret_store_volatile {
+            "Session only (volatile memory)"
+        } else {
+            "Stored in OS Keychain"
+        }
+    }
+
+    /// Placeholder text shown in empty provider API key inputs.
+    #[must_use]
+    pub fn provider_api_key_placeholder(&self) -> &'static str {
+        if self.secret_store_volatile {
+            "Enter API key (session only — cleared on restart)"
+        } else {
+            "Enter API key (stored in OS keychain)"
+        }
+    }
+
+    /// Help text shown below MCP secret key/value rows in `Settings → MCP Servers`.
+    ///
+    /// While the keychain is unavailable, a secret saved there earlier cannot be
+    /// read, but it still exists and a blank value keeps it.
+    #[must_use]
+    pub fn mcp_secrets_help(&self, form: McpSecretsForm) -> &'static str {
+        match (self.secret_store_volatile, form) {
+            (true, McpSecretsForm::Add) => {
+                concat!(
+                    "OS keychain is unavailable. Values are masked and kept in volatile memory for this session only (cleared on restart); never written to SQLite. ",
+                    late_keychain_note!()
+                )
+            }
+            (true, McpSecretsForm::Edit) => {
+                concat!(
+                    "OS keychain is unavailable. Values you enter now are masked and kept in volatile memory for this session only (cleared on restart); never written to SQLite. A blank value keeps any secret already saved for that key, including one in the OS keychain that Shale cannot read right now. Removing a row cannot delete a secret from the OS keychain while it is unavailable. ",
+                    late_keychain_note!()
+                )
+            }
+            (true, McpSecretsForm::EditOtherTransport) => {
+                concat!(
+                    "Secrets saved for the previous transport are not carried over: enter each value again. OS keychain is unavailable. Values you enter now are masked and kept in volatile memory for this session only (cleared on restart); never written to SQLite. Switching the transport cannot delete a secret from the OS keychain while it is unavailable. ",
+                    late_keychain_note!()
+                )
+            }
+            (false, McpSecretsForm::Add) => {
+                "Values are masked and stored in the OS keychain; never written to SQLite."
+            }
+            (false, McpSecretsForm::Edit) => {
+                "Values are masked and stored in the OS keychain; never written to SQLite. A blank value keeps any secret already saved for that key; remove a row to delete it."
+            }
+            (false, McpSecretsForm::EditOtherTransport) => {
+                "Secrets saved for the previous transport are not carried over and are deleted when you save: enter each value again. Values are masked and stored in the OS keychain; never written to SQLite."
+            }
+        }
+    }
+
+    /// Placeholder text shown in MCP masked secret value inputs.
+    #[must_use]
+    pub fn mcp_secret_value_placeholder(&self, blank: McpBlankValue) -> &'static str {
+        match (self.secret_store_volatile, blank) {
+            (true, McpBlankValue::New) => "Secret value (masked, session only)",
+            (false, McpBlankValue::New) => "Secret value (masked)",
+            (true, McpBlankValue::KeepsSaved) => "Leave blank to keep saved secret",
+            (false, McpBlankValue::KeepsSaved) => "Leave blank to keep existing secret",
+            (_, McpBlankValue::NotCarriedOver) => "Enter this value again",
+        }
+    }
+
+    /// Description text shown on the external MCP config import card in `Settings → MCP Servers`.
+    #[must_use]
+    pub fn mcp_import_description(&self) -> &'static str {
+        if self.secret_store_volatile {
+            concat!(
+                "Import existing MCP server definitions in one click. OS keychain is unavailable — extracted API keys and env secrets are kept in volatile memory for this session only (cleared on restart). A key for a provider that Shale already has is not imported while the keychain is unavailable. ",
+                late_keychain_note!()
+            )
+        } else {
+            "Import existing MCP server definitions in one click. Extracted API keys and env secrets are isolated in the OS keychain."
+        }
+    }
+
+    /// Description text shown on the external IDE/app config import card in `Settings → Data & Portability`.
+    #[must_use]
+    pub fn data_external_config_description(&self) -> &'static str {
+        if self.secret_store_volatile {
+            concat!(
+                "Import MCP servers and provider definitions from existing AI tools. OS keychain is unavailable — extracted secrets stay in volatile memory for this session only (cleared on restart). A key for a provider that Shale already has is not imported while the keychain is unavailable. ",
+                late_keychain_note!()
+            )
+        } else {
+            "Import MCP servers and provider definitions from existing AI tools. Extracted secrets are stored in the OS keychain."
+        }
+    }
+}
+
+/// What the MCP add/edit form does with the secrets it shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpSecretsForm {
+    /// Adds a new server.
+    Add,
+    /// Edits a server without changing between Stdio and HTTP.
+    Edit,
+    /// Edits a server and changes between Stdio and HTTP. Environment variables
+    /// and headers are stored separately, so no saved value is kept.
+    EditOtherTransport,
+}
+
+/// What saving a blank value in an MCP secret row means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpBlankValue {
+    /// The row was added in this form, so there is nothing to keep.
+    New,
+    /// The secret already saved for that key is kept.
+    KeepsSaved,
+    /// The row came from a saved server, but its secret will not be kept, because
+    /// the transport or the name of the row was changed.
+    NotCarriedOver,
 }
 
 /// Formats a model count with grammatically exact singular/plural wording
@@ -5757,26 +6156,9 @@ pub fn sanitized_export_filename(title: &str, format: ExportFormat) -> String {
         ExportFormat::Markdown => "md",
         ExportFormat::Json => "json",
     };
-    let mut slug = String::with_capacity(64);
-    let mut last_dash = false;
-    for ch in title.trim().chars() {
-        if slug.len() >= 56 {
-            break;
-        }
-        if ch.is_ascii_alphanumeric() {
-            slug.push(ch.to_ascii_lowercase());
-            last_dash = false;
-        } else if (ch == '-' || ch == '_' || ch.is_whitespace()) && !slug.is_empty() && !last_dash {
-            slug.push('-');
-            last_dash = true;
-        }
-    }
-    let trimmed = slug.trim_matches('-');
-    let stem = if trimmed.is_empty() || trimmed == "conversation" {
-        "shale-thread"
-    } else {
-        trimmed
-    };
+    let stem = shale_core::export_filename_stem(title)
+        .filter(|stem| stem != "conversation")
+        .unwrap_or_else(|| "shale-thread".to_owned());
     format!("{stem}.{ext}")
 }
 
@@ -6071,7 +6453,7 @@ impl ShaleUiState {
             .as_deref()
             .unwrap_or("")
             .trim();
-        if let Some(preset) = self.active_preset() {
+        if let Some(preset) = self.nameable_preset() {
             let preset_prompt = preset.system_prompt.trim();
             if active_prompt.is_empty() || active_prompt == preset_prompt {
                 return (format!("Inherited from {}", preset.name), false);
@@ -6211,85 +6593,100 @@ fn strip_inline_markdown_links(input: &str) -> String {
     out
 }
 
-/// Normalizes an HTTP endpoint URL for case-insensitive, trailing-slash-agnostic comparison.
-fn normalize_endpoint_url(url: &str) -> String {
-    url.trim().trim_end_matches('/').to_ascii_lowercase()
-}
-
-/// Compares two endpoint URLs, treating `localhost` and `127.0.0.1` as the same host: provider
-/// defaults use the former and runtime discovery reports the latter.
-fn is_same_endpoint(a: &str, b: &str) -> bool {
-    let canonical =
-        |url: &str| normalize_endpoint_url(url).replacen("://localhost", "://127.0.0.1", 1);
-    canonical(a) == canonical(b)
-}
-
-/// Returns the URL requests to this provider use: its own, or the default of its kind.
-fn effective_base_url(cfg: &ProviderConfig) -> &str {
-    if cfg.base_url.trim().is_empty() {
-        cfg.kind.default_base_url()
-    } else {
-        &cfg.base_url
-    }
-}
-
-/// Returns `true` for a model that Ollama lists but forwards to its hosted service.
-fn is_ollama_cloud_model(kind: ProviderKind, model_id: &str) -> bool {
-    kind == ProviderKind::Ollama && (model_id.ends_with("-cloud") || model_id.ends_with(":cloud"))
-}
-
-/// Returns `true` when an endpoint URL names this machine or an address on a private network.
-///
-/// Host names follow `classify_host` in `shale-providers`: `.local`, `.lan` and names without a
-/// dot are private. Anything that is not plainly one of these counts as hosted.
-fn is_private_endpoint(url: &str) -> bool {
-    let url = normalize_endpoint_url(url);
-    let rest = url.split_once("://").map_or(url.as_str(), |(_, rest)| rest);
-    let authority = rest.split(['/', '\\', '?', '#']).next().unwrap_or_default();
-    let host_port = authority.rsplit('@').next().unwrap_or_default();
-    let host = match host_port.strip_prefix('[') {
-        Some(v6) => v6.split(']').next().unwrap_or_default(),
-        None => host_port.split(':').next().unwrap_or_default(),
+/// Returns whether the active branch of `tree` holds the edit in `sent`, so it was accepted.
+fn holds_submitted_edit(tree: &ConversationTree, sent: &SubmittedPrompt) -> bool {
+    let conversation = tree.conversation();
+    let (Some(target), Some(leaf)) = (
+        sent.editing_message_id.and_then(|id| tree.get(id)),
+        conversation.active_leaf,
+    ) else {
+        return false;
     };
-    match host.parse::<std::net::IpAddr>() {
-        Ok(std::net::IpAddr::V4(ip)) => ip.is_loopback() || ip.is_private() || ip.is_unspecified(),
-        Ok(std::net::IpAddr::V6(ip)) => {
-            ip.is_loopback()
-                || ip.is_unique_local()
-                || ip.is_unspecified()
-                || ip
-                    .to_ipv4_mapped()
-                    .is_some_and(|v4| v4.is_loopback() || v4.is_private())
-        }
-        Err(_) => {
-            let host = host.strip_suffix('.').unwrap_or(host);
-            // URL parsers read `134744072` and `0x8080808` as the IPv4 address 8.8.8.8, and
-            // decode escapes such as `%2e`, so only a plain name may count as a LAN host.
-            let is_plain_name = !host.is_empty()
-                && host
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
-                && !host.chars().all(|c| c.is_ascii_digit())
-                && !host.starts_with("0x");
-            is_plain_name
-                || [".localhost", ".local", ".lan"]
-                    .iter()
-                    .any(|suffix| host.ends_with(suffix))
-        }
-    }
+    sent.conversation_id == Some(conversation.id)
+        && tree.active_path(leaf).iter().any(|m| {
+            m.role == Role::User
+                && m.id != target.id
+                && m.parent_id == target.parent_id
+                && m.content == sent.content
+        })
 }
 
-/// Counts whitespace-delimited words in a message body.
+/// Counts words in a message body.
+///
+/// Words are whitespace-delimited, except that each Han, Kana, Bopomofo, Hangul, and Thai
+/// character counts as one word, because most of those scripts put no spaces between words.
 #[must_use]
 pub fn word_count(text: &str) -> usize {
-    text.split_whitespace().count()
+    text.split_whitespace().map(words_in_token).sum()
 }
 
-/// Normalizes Greek final sigma (`'ς'`, U+03C2) to standard lowercase sigma (`'σ'`, U+03C3)
-/// so `"ΟΔΟΣ"`, `"οδος"`, and `"οδοσ"` all match each other under per-character lowercasing.
-#[inline]
-fn normalize_lowercase_char(c: char) -> char {
-    if c == 'ς' { 'σ' } else { c }
+/// Counts the words in one whitespace-delimited `token`.
+///
+/// A token without per-character scripts is one word, whatever its punctuation. In a mixed
+/// token such as `"Rust（语言）"`, each run of other letters or digits is one more word and
+/// punctuation only separates.
+fn words_in_token(token: &str) -> usize {
+    if token.is_ascii() {
+        return 1;
+    }
+    let mut per_character_words = 0usize;
+    let mut other_runs = 0usize;
+    let mut in_other_run = false;
+    for ch in token.chars() {
+        if extends_previous_character(ch) {
+            continue;
+        }
+        if counts_as_own_word(ch) {
+            per_character_words += 1;
+            in_other_run = false;
+        } else if ch.is_alphanumeric() {
+            if !in_other_run {
+                other_runs += 1;
+            }
+            in_other_run = true;
+        } else {
+            in_other_run = false;
+        }
+    }
+    if per_character_words == 0 {
+        1
+    } else {
+        per_character_words + other_runs
+    }
+}
+
+/// Whether [`word_count`] counts `ch` as a word by itself.
+const fn counts_as_own_word(ch: char) -> bool {
+    matches!(
+        ch,
+        // Thai consonants, vowels written on the line, and repetition signs.
+        '\u{0E01}'..='\u{0E30}' | '\u{0E32}' | '\u{0E40}'..='\u{0E46}'
+        // Hangul: leading Jamo (one per decomposed syllable), compatibility Jamo, syllables.
+        | '\u{1100}'..='\u{115F}' | '\u{3131}'..='\u{318E}' | '\u{A960}'..='\u{A97C}'
+        | '\u{AC00}'..='\u{D7A3}'
+        // Hiragana and Katakana, including the prolonged sound mark and halfwidth forms.
+        | '\u{3041}'..='\u{3096}' | '\u{309D}'..='\u{309F}' | '\u{30A1}'..='\u{30FA}'
+        | '\u{30FC}'..='\u{30FF}' | '\u{31F0}'..='\u{31FF}' | '\u{FF66}'..='\u{FF9D}'
+        // Bopomofo.
+        | '\u{3105}'..='\u{312F}' | '\u{31A0}'..='\u{31BF}'
+        // Han ideographs, their iteration and numeral signs, and the supplementary planes.
+        | '\u{3005}'..='\u{3007}' | '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}'
+        | '\u{F900}'..='\u{FAFF}' | '\u{20000}'..='\u{3FFFD}'
+    )
+}
+
+/// Whether `ch` is a mark that [`word_count`] treats as part of the character before it, so
+/// that composed and decomposed forms of the same text have the same count.
+const fn extends_previous_character(ch: char) -> bool {
+    matches!(
+        ch,
+        // Thai vowel signs and tone marks.
+        '\u{0E31}' | '\u{0E33}'..='\u{0E3A}' | '\u{0E47}'..='\u{0E4E}'
+        // Vowel and trailing Jamo of a decomposed Hangul syllable.
+        | '\u{1160}'..='\u{11FF}' | '\u{D7B0}'..='\u{D7FB}'
+        // Combining and halfwidth Kana voicing marks.
+        | '\u{3099}' | '\u{309A}' | '\u{FF9E}' | '\u{FF9F}'
+    )
 }
 
 /// Lowercases a trimmed search query consistently per character (matching the haystack
@@ -6461,13 +6858,6 @@ fn upsert_tool_call(list: &mut Vec<ToolCallRecord>, updated: ToolCallRecord) {
     } else {
         list.push(updated);
     }
-}
-
-/// Rough client-side token estimate (`~4 chars / token`) for composer feedback.
-#[must_use]
-pub fn estimate_tokens(text: &str) -> usize {
-    let chars = text.chars().count();
-    if chars == 0 { 0 } else { chars.div_ceil(4) }
 }
 
 /// Shortens long model identifiers into compact pill labels.
@@ -7062,6 +7452,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
     let quick_ask = QuickAskState {
         prompt: "Fastest Rust link and release size flags on Linux?".into(),
         answered_prompt: Some("Fastest Rust link and release size flags on Linux?".into()),
+        answered_by: None,
         response: "Use `mold` with `clang` in `.cargo/config.toml` for sub-second incremental dev links, and combine `lto = \"thin\"`, `strip = true`, `codegen-units = 1`, and `opt-level = \"z\"` in `[profile.release]` to keep a full GPUI desktop binary well under **30 MB**.\n\n```toml\n[profile.release]\nlto = \"thin\"\nstrip = true\ncodegen-units = 1\nopt-level = \"z\"\n```".into(),
         provider_id: None,
         provider: ProviderKind::OpenAi,
@@ -7080,15 +7471,21 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
     let demo_citations = vec![
         KnowledgeCitation {
             index: 1,
+            folder_name: "shale".into(),
             path: "crates/shale-ui/src/views/thread.rs".into(),
-            line: 44,
+            start_line: 44,
+            end_line: 78,
             excerpt: "MessageScroller::new(\"shale-message-scroller\", self.scroller.clone(), ...) with native SumTree variable-height measurement.".into(),
+            url: None,
         },
         KnowledgeCitation {
             index: 2,
-            path: "docs/architecture.md".into(),
-            line: 112,
+            folder_name: "docs".into(),
+            path: "architecture.md".into(),
+            start_line: 112,
+            end_line: 126,
             excerpt: "Coalesce streaming deltas every 8 ms and call remeasure_items(ix..ix+1) so 10,000-message threads hold 120 FPS.".into(),
+            url: None,
         },
     ];
 
@@ -7156,6 +7553,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
                 "You are a senior Rust and systems engineer. Prefer zero-copy, idiomatic, benchmark-backed answers."
                     .into(),
             ),
+            local_only: false,
         },
         configured_keys: vec![
             ProviderKind::Anthropic,
@@ -7384,6 +7782,63 @@ mod tests {
         }
     }
 
+    fn mention_names(state: &mut ShaleUiState, draft: &str) -> Vec<String> {
+        state.mention_trigger = shale_core::parse_mention_trigger(draft, draft.len());
+        state
+            .mention_entries()
+            .into_iter()
+            .filter_map(|entry| match entry {
+                MentionEntry::AttachIndexedFile(file) => Some(file.relative_path),
+                MentionEntry::AttachKnowledgeFolder { name, .. } => Some(name),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn mention_entries_ignore_unicode_case_and_normalization_form() {
+        let mut state = ShaleUiState::default();
+        let file = |relative_path: &str| IndexedFileEntry {
+            folder_id: "docs".into(),
+            folder_name: "Über".into(),
+            relative_path: relative_path.into(),
+            absolute_path: format!("docs/{relative_path}"),
+            size_bytes: 1,
+        };
+        state.apply_core_event(CoreEvent::IndexedFilesLoaded {
+            files: vec![
+                file("Résumé.md"),
+                file("cafe\u{301}.md"),
+                file("ОТЧЁТ.md"),
+                file("plain.md"),
+            ],
+        });
+        state.knowledge_folders = vec![KnowledgeFolder {
+            id: "docs".into(),
+            name: "U\u{308}ber".into(),
+            path: "docs".into(),
+            indexed_files: 4,
+            chunk_count: 4,
+            enabled: true,
+        }];
+
+        assert_eq!(mention_names(&mut state, "@file résumé"), ["Résumé.md"]);
+        assert_eq!(mention_names(&mut state, "@file café"), ["cafe\u{301}.md"]);
+        assert_eq!(mention_names(&mut state, "@file отчёт"), ["ОТЧЁТ.md"]);
+        assert_eq!(mention_names(&mut state, "@résumé"), ["Résumé.md"]);
+        assert_eq!(mention_names(&mut state, "@file über").len(), 4);
+        assert_eq!(mention_names(&mut state, "@file").len(), 4);
+        assert_eq!(mention_names(&mut state, "@folder über"), ["U\u{308}ber"]);
+        assert!(mention_names(&mut state, "@folder uber").is_empty());
+
+        // A reload replaces the cached keys together with the files.
+        state.apply_core_event(CoreEvent::IndexedFilesLoaded {
+            files: vec![file("Ärger.md")],
+        });
+        assert_eq!(mention_names(&mut state, "@file ärger"), ["Ärger.md"]);
+        assert!(mention_names(&mut state, "@file résumé").is_empty());
+    }
+
     #[test]
     fn format_model_count_uses_exact_singular_and_plural() {
         assert_eq!(format_model_count(0), "0 models");
@@ -7526,6 +7981,139 @@ mod tests {
         assert_eq!(
             state.provider_status_badge(&custom_cfg),
             "Keychain · 1 model"
+        );
+    }
+
+    #[test]
+    fn secret_store_copy_helpers_reflect_keychain_and_volatile_modes() {
+        let mut state = ShaleUiState::default();
+
+        // Keychain-backed default wording
+        assert!(state.empty_state_description().contains("OS keychain"));
+        assert!(state.providers_settings_subtitle().contains("OS keychain"));
+        assert_eq!(state.provider_key_storage_label(), "Stored in OS Keychain");
+        assert_eq!(
+            state.provider_api_key_placeholder(),
+            "Enter API key (stored in OS keychain)"
+        );
+        assert!(
+            state
+                .mcp_secrets_help(McpSecretsForm::Add)
+                .contains("OS keychain")
+        );
+        assert!(
+            state
+                .mcp_secrets_help(McpSecretsForm::Edit)
+                .contains("OS keychain")
+        );
+        assert_eq!(
+            state.mcp_secret_value_placeholder(McpBlankValue::New),
+            "Secret value (masked)"
+        );
+        assert_eq!(
+            state.mcp_secret_value_placeholder(McpBlankValue::KeepsSaved),
+            "Leave blank to keep existing secret"
+        );
+        assert!(state.mcp_import_description().contains("OS keychain"));
+        assert!(
+            state
+                .data_external_config_description()
+                .contains("OS keychain")
+        );
+
+        // Transitioning to volatile triggers placeholder sync and updates all copy honestly.
+        let eff = state.apply_core_event(CoreEvent::SecretStoreStatusChanged {
+            volatile: true,
+            reason: Some("no default keychain".into()),
+        });
+        assert!(eff.sync_secret_store_placeholders);
+        assert!(
+            state
+                .empty_state_description()
+                .contains("this session only")
+        );
+        assert!(
+            state
+                .empty_state_description()
+                .contains("cleared on restart")
+        );
+        assert!(
+            state
+                .providers_settings_subtitle()
+                .contains("this session only")
+        );
+        assert_eq!(
+            state.provider_key_storage_label(),
+            "Session only (volatile memory)"
+        );
+        assert_eq!(
+            state.provider_api_key_placeholder(),
+            "Enter API key (session only — cleared on restart)"
+        );
+        assert!(
+            state
+                .mcp_secrets_help(McpSecretsForm::Add)
+                .contains("this session only")
+        );
+        assert!(
+            state
+                .mcp_secrets_help(McpSecretsForm::Edit)
+                .contains("this session only")
+        );
+        assert!(
+            state
+                .mcp_secrets_help(McpSecretsForm::Edit)
+                .contains("including one in the OS keychain that Shale cannot read right now")
+        );
+        assert_eq!(
+            state.mcp_secret_value_placeholder(McpBlankValue::New),
+            "Secret value (masked, session only)"
+        );
+        assert_eq!(
+            state.mcp_secret_value_placeholder(McpBlankValue::KeepsSaved),
+            "Leave blank to keep saved secret"
+        );
+        assert!(state.mcp_import_description().contains("this session only"));
+        assert!(
+            state
+                .data_external_config_description()
+                .contains("this session only")
+        );
+
+        // "This session only" is not the whole truth if the keychain answers late.
+        for text in [
+            state.empty_state_description(),
+            state.providers_settings_subtitle(),
+            state.mcp_secrets_help(McpSecretsForm::Add),
+            state.mcp_secrets_help(McpSecretsForm::Edit),
+            state.mcp_secrets_help(McpSecretsForm::EditOtherTransport),
+            state.mcp_import_description(),
+            state.data_external_config_description(),
+        ] {
+            assert!(text.ends_with(late_keychain_note!()), "{text}");
+        }
+        assert!(
+            state
+                .providers_settings_subtitle()
+                .contains("cannot be read right now")
+        );
+
+        // Redundant volatile event does not re-trigger placeholder sync.
+        let noop_eff = state.apply_core_event(CoreEvent::SecretStoreStatusChanged {
+            volatile: true,
+            reason: Some("still unavailable".into()),
+        });
+        assert!(!noop_eff.sync_secret_store_placeholders);
+
+        // Restoring keychain triggers placeholder sync.
+        let restore_eff = state.apply_core_event(CoreEvent::SecretStoreStatusChanged {
+            volatile: false,
+            reason: None,
+        });
+        assert!(restore_eff.sync_secret_store_placeholders);
+        assert_eq!(
+            state.provider_api_key_placeholder(),
+            "Enter API key (stored in OS keychain)"
         );
     }
 
@@ -7997,6 +8585,33 @@ mod tests {
         assert!(state.advance_notification_timers(7_000));
         assert!(state.notifications.is_empty());
         assert!(!state.has_expiring_notifications());
+    }
+
+    #[test]
+    fn startup_notices_stay_until_dismissed_and_report_the_dismissal() {
+        let mut state = ShaleUiState::default();
+        state.push_startup_notice(
+            Some("legacy-database:old.db"),
+            NotificationLevel::Warning,
+            "Older Database Found",
+            "old.db",
+        );
+        state.push_startup_notice(None, NotificationLevel::Info, "Database Moved", "new.db");
+        // Neither time nor a burst of other toasts may remove them.
+        for index in 0..5 {
+            state.push_notification(NotificationLevel::Error, "Stream error", index.to_string());
+        }
+        assert_eq!(state.notifications.len(), 3);
+        assert!(state.advance_notification_timers(u64::MAX));
+        let ids: Vec<u64> = state.notifications.iter().map(|toast| toast.id).collect();
+        assert_eq!(ids.len(), 2);
+
+        assert!(matches!(
+            state.dismiss_notification(ids[0]),
+            Some(AppCommand::AcknowledgeStartupNotice { id }) if id == "legacy-database:old.db"
+        ));
+        assert!(state.dismiss_notification(ids[1]).is_none());
+        assert!(state.notifications.is_empty());
     }
 
     #[test]
@@ -8493,15 +9108,15 @@ mod tests {
             "online vLLM runtime must sort in ready section before unconfigured providers"
         );
 
-        // Must be included in default_arena_targets() alongside configured Anthropic.
+        // Without a provider card it cannot be used yet, so it must not take a default column:
+        // Run would fail for a user who chose nothing wrong.
         let targets = state.default_arena_targets();
         assert_eq!(targets.len(), 2);
         assert!(
-            targets.iter().any(|t| {
-                t.provider_kind == ProviderKind::OpenAiCompatible
-                    && t.model_id == "meta-llama/Llama-3.3-70B-Instruct"
-            }),
-            "online vLLM runtime should be included in default_arena_targets(), got {targets:?}"
+            targets
+                .iter()
+                .all(|t| t.provider_kind == ProviderKind::Anthropic),
+            "a runtime without a card must stay out of default_arena_targets(), got {targets:?}"
         );
 
         // When a matching OpenAiCompatible provider config with normalized base_url exists,
@@ -8527,6 +9142,13 @@ mod tests {
         assert_eq!(matched_opt.provider_label, "My Local vLLM");
         assert!(matched_opt.is_configured);
         assert_eq!(matched_opt.status_label, "Local · Online");
+        // With a card it can be used, so it is included alongside Anthropic.
+        assert!(
+            state
+                .default_arena_targets()
+                .iter()
+                .any(|t| t.provider_id == Some(vllm_cfg_id))
+        );
     }
 
     #[test]
@@ -8713,6 +9335,75 @@ mod tests {
         assert!(!state.has_active_pending_approval());
         state.standalone_quick_ask = false;
         assert!(state.has_active_pending_approval());
+    }
+
+    #[test]
+    fn generating_branch_points_at_row_where_branches_split() {
+        let conv = Conversation::new("Split");
+        let conv_id = conv.id;
+        let mut tree = ConversationTree::new(conv);
+        let assistant = |parent, text: &str| {
+            Message::assistant(
+                conv_id,
+                Some(parent),
+                ProviderKind::Anthropic,
+                "claude-sonnet-4-20250514",
+                text,
+                MessageStatus::Complete,
+            )
+        };
+        let mut insert = |msg| tree.insert_message(msg).expect("insert");
+        let prompt_id = insert(Message::user(conv_id, None, "Prompt"));
+        let viewed_id = insert(assistant(prompt_id, "Viewed"));
+        let other_id = insert(assistant(prompt_id, "Other"));
+        let follow_up_id = insert(Message::user(conv_id, Some(other_id), "Follow-up"));
+        let live_id = insert(assistant(follow_up_id, ""));
+        let other_root_id = insert(Message::user(conv_id, None, "Edited prompt"));
+        tree.switch_to_branch(viewed_id).expect("view first reply");
+
+        let mut state = ShaleUiState::default();
+        state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree),
+        });
+        assert!(state.generating_branch().is_none());
+        assert!(!state.is_streaming());
+        let rebuilds = state.active_path_cache_rebuilds();
+
+        // The first delta of an off-path reply is tracked without rebuilding the cache.
+        state.apply_core_event(CoreEvent::StreamDelta {
+            conversation_id: conv_id,
+            message_id: live_id,
+            text_delta: "Hi".into(),
+            reasoning_delta: None,
+        });
+        let generating = |state: &ShaleUiState| state.generating_branch().map(|(r, m)| (r, m.id));
+        assert_eq!(generating(&state), Some((1, live_id)));
+        assert_eq!(state.streaming_message_id(), Some(live_id));
+        assert_eq!(state.active_path_cache_rebuilds(), rebuilds);
+
+        // From another root, the branches split at the first row.
+        let view = |state: &mut ShaleUiState, id| {
+            let tree = state.active_tree.as_mut().expect("tree");
+            tree.switch_to_branch(id).expect("switch");
+        };
+        view(&mut state, other_root_id);
+        assert_eq!(generating(&state), Some((0, live_id)));
+
+        // Viewing the streaming branch itself leaves nothing to point at.
+        view(&mut state, live_id);
+        assert_eq!(generating(&state), None);
+        assert!(state.is_streaming());
+
+        view(&mut state, viewed_id);
+        state.apply_core_event(CoreEvent::StreamFinished {
+            conversation_id: conv_id,
+            message_id: live_id,
+            usage: None,
+            latency: None,
+            status: MessageStatus::Complete,
+        });
+        assert_eq!(generating(&state), None);
+        assert!(!state.is_streaming());
     }
 
     #[test]
@@ -9912,6 +10603,102 @@ mod tests {
     }
 
     #[test]
+    fn message_edit_ends_when_a_reload_drops_the_target_message() {
+        let conv = Conversation::new("Edit target");
+        let bare_tree = ConversationTree::new(conv.clone());
+        let msg = Message::user(conv.id, None, "original prompt");
+        let msg_id = msg.id;
+        let mut tree = ConversationTree::new(conv);
+        tree.insert_message(msg).unwrap();
+        let mut state = ShaleUiState {
+            active_tree: Some(tree.clone()),
+            ..ShaleUiState::default()
+        };
+
+        assert_eq!(state.begin_message_edit(MessageId::new(), "draft"), None);
+        assert_eq!(state.editing_message_id, None);
+        assert_eq!(
+            state.begin_message_edit(msg_id, "draft").as_deref(),
+            Some("original prompt")
+        );
+
+        let kept = state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree),
+        });
+        assert_eq!(kept.restore_composer_text, None);
+        assert_eq!(state.editing_message_id, Some(msg_id));
+
+        let ended = state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(bare_tree),
+        });
+        assert_eq!(ended.restore_composer_text.as_deref(), Some("draft"));
+        assert_eq!(state.editing_message_id, None);
+        assert_eq!(state.end_message_edit(), None);
+    }
+
+    #[test]
+    fn url_pages_arriving_around_a_message_edit_stay_with_the_text_that_requested_them() {
+        let page_ready = |url: &str| CoreEvent::ContextAttachmentReady {
+            attachment: Attachment {
+                id: AttachmentId::new(),
+                name: url.into(),
+                mime_type: "text/plain".into(),
+                kind: AttachmentKind::TextSnippet,
+                size_bytes: 4,
+                path: Some(url.into()),
+                data_base64: Some("cGFnZQ==".into()),
+            },
+            source_url: Some(url.into()),
+        };
+        let page_failed = |url: &str| CoreEvent::ContextAttachmentFailed {
+            label: url.into(),
+            error: "timed out".into(),
+            source_url: Some(url.into()),
+        };
+        let staged = |state: &ShaleUiState| -> Vec<String> {
+            state
+                .composer_attachments
+                .iter()
+                .map(|a| a.name.clone())
+                .collect()
+        };
+        let conv = Conversation::new("Slow pages");
+        let msg = Message::user(conv.id, None, "original prompt");
+        let msg_id = msg.id;
+        let mut tree = ConversationTree::new(conv);
+        tree.insert_message(msg).unwrap();
+        let mut state = ShaleUiState {
+            active_tree: Some(tree),
+            pending_url_fetches: vec!["draft".into(), "broken".into(), "slow".into()],
+            ..ShaleUiState::default()
+        };
+
+        assert!(state.begin_message_edit(msg_id, "draft text").is_some());
+        assert!(state.pending_url_fetches.is_empty());
+        state.pending_url_fetches = vec!["edit".into(), "late edit".into()];
+        for event in [
+            page_ready("draft"),
+            page_failed("broken"),
+            page_ready("edit"),
+        ] {
+            let _ = state.apply_core_event(event);
+        }
+        assert_eq!(staged(&state), ["edit"]);
+        assert_eq!(state.pending_url_fetches, ["late edit"]);
+
+        // The draft gets its own page back and still waits for the slow one; the edit's
+        // unfinished page is dropped with the edit.
+        assert_eq!(state.end_message_edit().as_deref(), Some("draft text"));
+        assert_eq!(staged(&state), ["draft"]);
+        assert_eq!(state.pending_url_fetches, ["slow"]);
+        for event in [page_ready("late edit"), page_ready("slow")] {
+            let _ = state.apply_core_event(event);
+        }
+        assert_eq!(staged(&state), ["draft", "slow"]);
+        assert!(state.pending_url_fetches.is_empty());
+    }
+
+    #[test]
     fn next_turn_context_budget_uses_cached_history_tokens_and_prefers_model_params_system_prompt()
     {
         let mut state = ShaleUiState::default();
@@ -10128,6 +10915,118 @@ mod tests {
     }
 
     #[test]
+    fn composer_and_token_rate_use_the_core_token_estimator() {
+        let mut state = ShaleUiState::default();
+        for (text, chars_div_4) in [
+            ("你好世界，今天天气很好，我们去公园散步吧。", 6),
+            ("日本語のテキストを入力してください。これはテストです。", 7),
+            ("Привет мир, это тестовое предложение.", 10),
+            ("👨\u{200D}👩\u{200D}👧\u{200D}👦👍🏽🇯🇵", 3),
+        ] {
+            let estimate = state.composer_token_estimate(text);
+            assert_eq!(estimate, shale_core::estimate_tokens(text));
+            assert!(estimate > chars_div_4, "{text}: {estimate}");
+            // The gauge on the same row adds only the message framing overhead.
+            assert_eq!(
+                state.next_turn_context_budget(text).breakdown.draft_tokens,
+                estimate + shale_core::MESSAGE_OVERHEAD_TOKENS
+            );
+        }
+
+        // 4 characters: one token by chars/4, four by the core estimator.
+        state.apply_core_event(CoreEvent::StreamDelta {
+            conversation_id: ConversationId::new(),
+            message_id: MessageId::new(),
+            text_delta: "你好世界".into(),
+            reasoning_delta: None,
+        });
+        assert_eq!(state.token_rate_samples.last().copied(), Some(4.0 * 22.0));
+    }
+
+    #[test]
+    fn word_count_handles_scripts_without_spaces() {
+        for (text, expected) in [
+            ("", 0),
+            (" \n\t", 0),
+            // Spaced scripts keep plain whitespace-delimited counting.
+            ("Hello world, don't stop - ever.", 6),
+            ("Привет мир, это тест.", 4),
+            ("naïve café — déjà-vu", 4),
+            ("🚀 done", 2),
+            ("你好世界", 4),
+            ("你好，世界。", 4),
+            ("こんにちは\u{3000}カタカナー", 10),
+            ("한국어 단어", 5),
+            // Marks belong to the character they modify.
+            ("สวัสดี", 4),
+            ("น้ำ", 1),
+            ("か\u{3099}", 1),
+            ("\u{1112}\u{1161}\u{11AB}", 1),
+            ("ｶﾞ", 1),
+            // Mixed tokens count Latin and digit runs once, and punctuation never.
+            ("**你好**!", 2),
+            ("使用Rust（2024版）编写", 7),
+        ] {
+            assert_eq!(word_count(text), expected, "{text:?}");
+        }
+        assert_eq!(word_count(&"漢".repeat(500)), 500);
+    }
+
+    #[test]
+    fn message_text_counts_scan_only_changed_text() {
+        let mut state = ShaleUiState::default();
+        let conv = Conversation::new("Counts");
+        let conv_id = conv.id;
+        let reply = Message::assistant(
+            conv_id,
+            None,
+            ProviderKind::OpenAiCompatible,
+            "local-model",
+            "你好",
+            MessageStatus::Streaming,
+        );
+        let reply_id = reply.id;
+        state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(ConversationTree::from_messages(conv, vec![reply]).expect("tree")),
+        });
+        let counts = |state: &ShaleUiState| {
+            let tree = state.active_tree.as_ref().expect("tree");
+            let content = &tree.get(reply_id).expect("reply").content;
+            state.message_text_counts(reply_id, content)
+        };
+        let scans = |state: &ShaleUiState| state.message_text_cache.borrow().count_scans;
+
+        for _frame in 0..10 {
+            assert_eq!(
+                counts(&state),
+                MessageTextCounts {
+                    words: 2,
+                    tokens: 2
+                }
+            );
+        }
+        assert_eq!(scans(&state), 1);
+
+        state.apply_core_event(CoreEvent::StreamDelta {
+            conversation_id: conv_id,
+            message_id: reply_id,
+            text_delta: "世界".into(),
+            reasoning_delta: None,
+        });
+        assert_eq!(scans(&state), 1, "applying a delta must not scan the reply");
+        for _frame in 0..10 {
+            assert_eq!(
+                counts(&state),
+                MessageTextCounts {
+                    words: 4,
+                    tokens: 4
+                }
+            );
+        }
+        assert_eq!(scans(&state), 2);
+    }
+
+    #[test]
     fn message_text_cache_reuses_arc_buffers_and_bounds_entries() {
         let mut state = ShaleUiState::default();
         let conv1 = Conversation::new("Thread 1");
@@ -10256,16 +11155,218 @@ mod tests {
         assert!(state.message_text_cache.borrow().entries.is_empty());
     }
 
+    #[test]
+    fn global_search_interleaved_windows_and_out_of_order_delivery() {
+        let make_hit = |title: &str, snippet: &str| SearchHit {
+            conversation_id: ConversationId::new(),
+            conversation_title: title.to_owned(),
+            message_id: MessageId::new(),
+            snippet: snippet.to_owned(),
+            role: Role::User,
+            created_at: Utc::now(),
+        };
+
+        let hit_a1 = make_hit("Alpha Thread 1", "alpha first");
+        let hit_b1 = make_hit("Beta Thread 1", "beta match");
+        let hit_a2 = make_hit("Alpha Thread 2", "alpha second");
+
+        // Delivery order #1: A2 arrives before A1, with B1 in between (A2 -> B1 -> A1).
+        let mut win_a = ShaleUiState::default();
+        let mut win_b = ShaleUiState::default();
+        assert_ne!(win_a.window_id, win_b.window_id);
+
+        let cmd_a1 = win_a.begin_global_search("alpha".into(), 50);
+        let cmd_b1 = win_b.begin_global_search("beta".into(), 50);
+        let cmd_a2 = win_a.begin_global_search("alpha2".into(), 50);
+
+        let (a_id, a1_seq) = match cmd_a1 {
+            AppCommand::SearchConversations {
+                window_id,
+                request_seq,
+                query,
+                ..
+            } => {
+                assert_eq!(query, "alpha");
+                (window_id, request_seq)
+            }
+            other => panic!("expected SearchConversations, got {other:?}"),
+        };
+        let (b_id, b1_seq) = match cmd_b1 {
+            AppCommand::SearchConversations {
+                window_id,
+                request_seq,
+                query,
+                ..
+            } => {
+                assert_eq!(query, "beta");
+                (window_id, request_seq)
+            }
+            other => panic!("expected SearchConversations, got {other:?}"),
+        };
+        let (a2_id, a2_seq) = match cmd_a2 {
+            AppCommand::SearchConversations {
+                window_id,
+                request_seq,
+                query,
+                ..
+            } => {
+                assert_eq!(query, "alpha2");
+                (window_id, request_seq)
+            }
+            other => panic!("expected SearchConversations, got {other:?}"),
+        };
+        assert_eq!(a_id, win_a.window_id);
+        assert_eq!(a2_id, win_a.window_id);
+        assert_eq!(b_id, win_b.window_id);
+        assert_eq!(a1_seq, 1);
+        assert_eq!(b1_seq, 1);
+        assert_eq!(a2_seq, 2);
+
+        let ev_a1 = CoreEvent::SearchResults {
+            window_id: a_id,
+            request_seq: a1_seq,
+            query: "alpha".into(),
+            hits: vec![hit_a1.clone()],
+            elapsed_ms: 5,
+        };
+        let ev_b1 = CoreEvent::SearchResults {
+            window_id: b_id,
+            request_seq: b1_seq,
+            query: "beta".into(),
+            hits: vec![hit_b1.clone()],
+            elapsed_ms: 7,
+        };
+        let ev_a2 = CoreEvent::SearchResults {
+            window_id: a_id,
+            request_seq: a2_seq,
+            query: "alpha2".into(),
+            hits: vec![hit_a2.clone()],
+            elapsed_ms: 12,
+        };
+
+        // Broadcast A2 -> B1 -> A1 to BOTH windows.
+        for ev in [&ev_a2, &ev_b1, &ev_a1] {
+            win_a.apply_core_event(ev.clone());
+            win_b.apply_core_event(ev.clone());
+        }
+
+        assert_eq!(win_a.search_query, "alpha2");
+        assert_eq!(win_a.search_hits, vec![hit_a2.clone()]);
+        assert_eq!(win_a.search_elapsed_ms, 12);
+        assert_eq!(win_a.last_applied_search_seq, 2);
+
+        assert_eq!(win_b.search_query, "beta");
+        assert_eq!(win_b.search_hits, vec![hit_b1.clone()]);
+        assert_eq!(win_b.search_elapsed_ms, 7);
+        assert_eq!(win_b.last_applied_search_seq, 1);
+
+        // Delivery order #2: stale A1 arrives FIRST (before A2), then B1, then A2.
+        // Neither window may ever accept A1 even before A2 arrives.
+        let mut win_a = ShaleUiState::default();
+        let mut win_b = ShaleUiState::default();
+        let _ = win_a.begin_global_search("alpha".into(), 50);
+        let _ = win_b.begin_global_search("beta".into(), 50);
+        let _ = win_a.begin_global_search("alpha2".into(), 50);
+
+        let ev_a1 = CoreEvent::SearchResults {
+            window_id: win_a.window_id,
+            request_seq: 1,
+            query: "alpha".into(),
+            hits: vec![hit_a1],
+            elapsed_ms: 5,
+        };
+        let ev_b1 = CoreEvent::SearchResults {
+            window_id: win_b.window_id,
+            request_seq: 1,
+            query: "beta".into(),
+            hits: vec![hit_b1.clone()],
+            elapsed_ms: 7,
+        };
+        let ev_a2 = CoreEvent::SearchResults {
+            window_id: win_a.window_id,
+            request_seq: 2,
+            query: "alpha2".into(),
+            hits: vec![hit_a2.clone()],
+            elapsed_ms: 12,
+        };
+
+        // Deliver stale A1 first: both windows must ignore it.
+        win_a.apply_core_event(ev_a1.clone());
+        win_b.apply_core_event(ev_a1);
+        assert_eq!(win_a.search_query, "alpha2");
+        assert!(
+            win_a.search_hits.is_empty(),
+            "Window A must reject stale A1"
+        );
+        assert_eq!(win_b.search_query, "beta");
+        assert!(
+            win_b.search_hits.is_empty(),
+            "Window B must reject Window A's A1"
+        );
+
+        // Deliver B1 next: only Window B accepts it.
+        win_a.apply_core_event(ev_b1.clone());
+        win_b.apply_core_event(ev_b1);
+        assert_eq!(win_a.search_query, "alpha2");
+        assert!(
+            win_a.search_hits.is_empty(),
+            "Window A must reject Window B's B1"
+        );
+        assert_eq!(win_b.search_query, "beta");
+        assert_eq!(win_b.search_hits, vec![hit_b1.clone()]);
+
+        // Deliver A2 last: only Window A accepts it.
+        win_a.apply_core_event(ev_a2.clone());
+        win_b.apply_core_event(ev_a2);
+        assert_eq!(win_a.search_query, "alpha2");
+        assert_eq!(win_a.search_hits, vec![hit_a2]);
+        assert_eq!(win_b.search_query, "beta");
+        assert_eq!(win_b.search_hits, vec![hit_b1]);
+    }
+
     fn test_core_citation(tag: &str) -> shale_core::KnowledgeCitation {
         shale_core::KnowledgeCitation {
             citation_index: 1,
             folder_id: "docs".into(),
+            folder_name: "docs".into(),
             relative_path: format!("notes/{tag}.md"),
             start_line: 10,
             end_line: 24,
             excerpt: format!("Retrieved RAG excerpt for {tag}."),
             score: 0.92,
+            url: None,
         }
+    }
+
+    #[test]
+    fn citations_keep_line_range_and_folder_name() {
+        let (tree, msgs) = build_rag_tree("Cited Thread", 1);
+        let conversation_id = tree.conversation().id;
+        let mut state = ShaleUiState {
+            active_tree: Some(tree),
+            ..ShaleUiState::default()
+        };
+        let mut single_line = test_core_citation("beta");
+        single_line.citation_index = 2;
+        single_line.folder_name = "archive".into();
+        single_line.end_line = single_line.start_line;
+        state.apply_core_event(CoreEvent::KnowledgeCitationsLoaded {
+            conversation_id,
+            message_id: msgs[0],
+            citations: vec![test_core_citation("alpha"), single_line],
+        });
+
+        let shown: Vec<(String, &str)> = state.message_citations[&msgs[0]]
+            .iter()
+            .map(|c| (c.location(), c.folder_name.as_str()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("notes/alpha.md:10-24".to_owned(), "docs"),
+                ("notes/beta.md:10".to_owned(), "archive"),
+            ]
+        );
     }
 
     fn build_rag_tree(title: &str, assistant_count: usize) -> (ConversationTree, Vec<MessageId>) {
@@ -10366,9 +11467,12 @@ mod tests {
             msgs_c[0],
             vec![KnowledgeCitation {
                 index: 1,
+                folder_name: "docs".into(),
                 path: "README.md".into(),
-                line: 1,
+                start_line: 1,
+                end_line: 1,
                 excerpt: "Direct entry".into(),
+                url: None,
             }],
         );
         state.apply_core_event(CoreEvent::ConversationDeleted {
@@ -10704,534 +11808,6 @@ mod tests {
         assert_eq!(off_branch_effect.remeasure_row, Some(second_oldest_row));
         assert!(off_branch_effect.extra_remeasure_rows.is_empty());
         assert_eq!(off_branch_effect.remeasure_rows(), vec![second_oldest_row]);
-    }
-
-    fn state_with_ready_providers(kinds: &[ProviderKind]) -> ShaleUiState {
-        let mut state = ShaleUiState::default();
-        set_ready_providers(&mut state, kinds);
-        state
-    }
-
-    fn set_ready_providers(state: &mut ShaleUiState, kinds: &[ProviderKind]) {
-        let _ = state.apply_core_event(CoreEvent::ProvidersUpdated {
-            providers: state.providers.clone(),
-            configured_keys: kinds.to_vec(),
-            configured_provider_ids: state
-                .providers
-                .iter()
-                .filter(|c| kinds.contains(&c.kind))
-                .map(|c| c.id)
-                .collect(),
-        });
-    }
-
-    fn ollama_discovered(online: bool, model_ids: &[&str]) -> CoreEvent {
-        let models = model_ids
-            .iter()
-            .map(|id| ModelInfo {
-                id: (*id).into(),
-                display_name: (*id).into(),
-                provider_kind: ProviderKind::Ollama,
-                context_window: 32_768,
-                max_output_tokens: 4_096,
-                supports_vision: false,
-                supports_tools: true,
-                supports_reasoning: false,
-                pricing: None,
-            })
-            .collect();
-        CoreEvent::LocalRuntimesDiscovered {
-            runtimes: vec![DiscoveredRuntimeSummary {
-                preset_id: "ollama".into(),
-                display_name: "Ollama".into(),
-                kind: ProviderKind::Ollama,
-                base_url: "http://127.0.0.1:11434".into(),
-                online,
-                models,
-                detected_server: None,
-            }],
-        }
-    }
-
-    #[test]
-    fn unready_default_falls_back_without_being_persisted_as_the_users_choice() {
-        let mut state = state_with_ready_providers(&[ProviderKind::OpenAi]);
-        assert_eq!(state.active_provider, ProviderKind::OpenAi);
-        let fallback_model = state.active_model_id.clone();
-
-        let saved = state.to_preferences();
-        assert_eq!(saved.active_provider, ProviderKind::Anthropic);
-        assert_eq!(saved.active_model_id, DEFAULT_MODEL_ID);
-
-        // The engine echoes every save, and the echo must not undo the fallback.
-        let _ = state.apply_core_event(CoreEvent::PreferencesLoaded { preferences: saved });
-        assert_eq!(state.active_model_id, fallback_model);
-
-        // Gaining a key for the never-chosen default does not disturb a working session.
-        set_ready_providers(&mut state, &[ProviderKind::Anthropic, ProviderKind::OpenAi]);
-        assert_eq!(state.active_model_id, fallback_model);
-
-        // Losing the fallback's own key moves on to whatever is ready now.
-        set_ready_providers(&mut state, &[ProviderKind::Anthropic]);
-        assert_eq!(state.active_provider, ProviderKind::Anthropic);
-    }
-
-    #[test]
-    fn chosen_model_returns_once_its_provider_is_ready() {
-        let mut state =
-            state_with_ready_providers(&[ProviderKind::OpenAi, ProviderKind::Anthropic]);
-        state.select_model(ProviderKind::Anthropic, "claude-sonnet-4-20250514");
-
-        set_ready_providers(&mut state, &[ProviderKind::OpenAi]);
-        assert_eq!(state.active_provider, ProviderKind::OpenAi);
-        assert_eq!(
-            state.to_preferences().active_model_id,
-            "claude-sonnet-4-20250514"
-        );
-
-        set_ready_providers(&mut state, &[ProviderKind::OpenAi, ProviderKind::Anthropic]);
-        assert_eq!(state.active_model_id, "claude-sonnet-4-20250514");
-
-        // Picking an unready model on purpose survives the echo of its own save.
-        state.select_model(ProviderKind::Google, "gemini-2.5-pro");
-        let preferences = state.to_preferences();
-        let _ = state.apply_core_event(CoreEvent::PreferencesLoaded { preferences });
-        assert_eq!(state.active_model_id, "gemini-2.5-pro");
-        assert!(state.active_provider_setup_notice().is_some());
-    }
-
-    #[test]
-    fn fallback_waits_until_provider_keys_are_known() {
-        let mut state = ShaleUiState::default();
-        let _ = state.apply_core_event(ollama_discovered(true, &["qwen3:8b"]));
-        assert_eq!(state.active_provider, ProviderKind::Anthropic);
-        assert_eq!(state.active_provider_setup_notice(), None);
-
-        // Only installed models are offered, never the built-in catalog's guesses.
-        set_ready_providers(&mut state, &[]);
-        assert_eq!(state.active_provider, ProviderKind::Ollama);
-        assert_eq!(state.active_model_id, "qwen3:8b");
-
-        let _ = state.apply_core_event(ollama_discovered(true, &[]));
-        assert_eq!(state.first_configured_model_selection(), None);
-    }
-
-    #[test]
-    fn preset_from_another_provider_does_not_make_the_selection_alternate() {
-        let mut state = state_with_ready_providers(&[ProviderKind::OpenAi]);
-        let fallback = state.active_model_selection();
-        let preset = state
-            .presets
-            .iter()
-            .find(|p| p.default_provider == Some(ProviderKind::Anthropic))
-            .cloned()
-            .expect("built-in Anthropic preset");
-        state.apply_preset(&preset);
-        assert_eq!(
-            state.to_preferences().active_provider,
-            ProviderKind::Anthropic
-        );
-
-        for _ in 0..4 {
-            set_ready_providers(&mut state, &[ProviderKind::OpenAi]);
-            assert_eq!(state.active_model_selection(), fallback);
-        }
-
-        // Earlier versions saved a preset's kind next to another provider's ID.
-        let mut preferences = state.to_preferences();
-        preferences.active_provider = ProviderKind::Anthropic;
-        preferences.active_model_id = "claude-sonnet-4-20250514".into();
-        preferences.active_provider_id = fallback.provider_id;
-        let _ = state.apply_core_event(CoreEvent::PreferencesLoaded { preferences });
-        for _ in 0..4 {
-            set_ready_providers(&mut state, &[ProviderKind::OpenAi]);
-            assert_eq!(state.active_model_selection(), fallback);
-        }
-    }
-
-    #[test]
-    fn cycling_models_keeps_the_provider_id_in_step_with_the_kind() {
-        let mut state = state_with_ready_providers(&[ProviderKind::OpenAi]);
-        for _ in 0..state.models.len() {
-            state.cycle_model();
-            assert_eq!(
-                state.active_provider_id,
-                state.matching_active_provider_id()
-            );
-        }
-    }
-
-    #[test]
-    fn local_fallback_never_moves_to_a_hosted_provider() {
-        let mut state = state_with_ready_providers(&[]);
-        let _ = state.apply_core_event(ollama_discovered(true, &["qwen3:8b"]));
-        assert_eq!(state.active_provider, ProviderKind::Ollama);
-
-        // Nobody picked Ollama by hand, but the conversation is on this machine now.
-        set_ready_providers(&mut state, &[ProviderKind::OpenAi]);
-        let _ = state.apply_core_event(ollama_discovered(false, &[]));
-        assert_eq!(state.active_provider, ProviderKind::Ollama);
-        assert_eq!(state.active_model_id, "qwen3:8b");
-        assert_eq!(state.quick_ask.provider, ProviderKind::Ollama);
-        assert!(
-            state
-                .active_provider_setup_notice()
-                .is_some_and(|notice| notice.contains("switch model"))
-        );
-    }
-
-    #[test]
-    fn hosted_choice_does_not_reclaim_a_local_session() {
-        let mut state = state_with_ready_providers(&[ProviderKind::Anthropic]);
-        state.select_model(ProviderKind::Anthropic, "claude-sonnet-4-20250514");
-        let _ = state.apply_core_event(ollama_discovered(true, &["qwen3:8b"]));
-        set_ready_providers(&mut state, &[]);
-        assert_eq!(state.active_provider, ProviderKind::Ollama);
-
-        set_ready_providers(&mut state, &[ProviderKind::Anthropic]);
-        assert_eq!(state.active_provider, ProviderKind::Ollama);
-        assert_eq!(
-            state.to_preferences().active_model_id,
-            "claude-sonnet-4-20250514"
-        );
-    }
-
-    #[test]
-    fn local_choice_falls_back_only_to_a_model_that_runs_locally() {
-        let mut state = state_with_ready_providers(&[ProviderKind::OpenAi]);
-        state.select_model(ProviderKind::LmStudio, "local-model");
-        let _ = state.apply_core_event(ollama_discovered(true, &["gpt-oss:120b-cloud"]));
-        assert_eq!(state.active_provider, ProviderKind::LmStudio);
-
-        let installed = ["gpt-oss:120b-cloud", "qwen3:8b"];
-        let _ = state.apply_core_event(ollama_discovered(true, &installed));
-        assert_eq!(state.active_provider, ProviderKind::Ollama);
-        assert_eq!(state.active_model_id, "qwen3:8b");
-        assert_eq!(state.to_preferences().active_model_id, "local-model");
-    }
-
-    #[test]
-    fn removed_custom_endpoint_is_not_replaced_by_a_hosted_provider() {
-        let mut state = state_with_ready_providers(&[ProviderKind::OpenAi]);
-        state.select_model_with_provider(
-            Some(ProviderId::new()),
-            ProviderKind::OpenAiCompatible,
-            "my-local-model",
-        );
-        set_ready_providers(&mut state, &[ProviderKind::OpenAi]);
-        assert_eq!(state.active_provider, ProviderKind::OpenAiCompatible);
-        assert_eq!(state.active_model_id, "my-local-model");
-    }
-
-    /// Puts one OpenAI-compatible card in front of the others and returns its ID.
-    fn add_custom_endpoint(state: &mut ShaleUiState, base_url: &str) -> ProviderId {
-        let mut cfg = ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
-        cfg.base_url = base_url.into();
-        let id = cfg.id;
-        state.providers.insert(0, cfg);
-        id
-    }
-
-    fn provider_id_of(state: &ShaleUiState, kind: ProviderKind) -> Option<ProviderId> {
-        state
-            .providers
-            .iter()
-            .find(|c| c.kind == kind)
-            .map(|c| c.id)
-    }
-
-    fn compatible_models(provider_id: Option<ProviderId>, model_id: &str) -> CoreEvent {
-        CoreEvent::ModelsUpdated {
-            provider_id,
-            provider: ProviderKind::OpenAiCompatible,
-            models: vec![sample_model(model_id, ProviderKind::OpenAiCompatible)],
-        }
-    }
-
-    #[test]
-    fn saved_id_of_another_kind_is_repaired_when_providers_load_after_preferences() {
-        let mut state = ShaleUiState::default();
-        let mut engine_side = ShaleUiState::default();
-        let hosted_id = add_custom_endpoint(&mut engine_side, "https://api.example.com/v1");
-        let ollama_id = provider_id_of(&state, ProviderKind::Ollama);
-        let mut preferences = state.to_preferences();
-        preferences.active_provider_id = Some(hosted_id);
-        preferences.active_provider = ProviderKind::Ollama;
-        preferences.active_model_id = "llama3.2".into();
-
-        let load = CoreEvent::PreferencesLoaded { preferences };
-        let _ = state.apply_core_event(load.clone());
-        assert!(
-            state.active_request_provider_id().is_err(),
-            "nothing may be sent while the saved ID cannot be checked"
-        );
-
-        state.providers = engine_side.providers;
-        set_ready_providers(&mut state, &[]);
-        assert_eq!(state.active_provider_id, ollama_id);
-        assert_eq!(state.active_request_provider_id(), Ok(ollama_id));
-
-        // The opposite order ends in the same place.
-        let _ = state.apply_core_event(load);
-        assert_eq!(state.active_request_provider_id(), Ok(ollama_id));
-        assert_eq!(state.to_preferences().active_provider_id, ollama_id);
-    }
-
-    #[test]
-    fn deleted_endpoint_does_not_break_a_built_in_provider() {
-        let mut state = state_with_ready_providers(&[ProviderKind::Anthropic]);
-        let custom_id = add_custom_endpoint(&mut state, "http://127.0.0.1:8000/v1");
-        state.select_model_with_provider(Some(custom_id), ProviderKind::OpenAiCompatible, "m");
-        state.providers.retain(|c| c.id != custom_id);
-        set_ready_providers(&mut state, &[ProviderKind::Anthropic]);
-        assert!(state.active_request_provider_id().is_err());
-
-        let preset = state
-            .presets
-            .iter()
-            .find(|p| p.default_provider == Some(ProviderKind::Anthropic))
-            .cloned()
-            .expect("built-in Anthropic preset");
-        state.apply_preset(&preset);
-        assert_eq!(
-            state.active_request_provider_id(),
-            Ok(provider_id_of(&state, ProviderKind::Anthropic))
-        );
-    }
-
-    #[test]
-    fn endpoint_of_a_kind_only_selection_is_asked_for_instead_of_guessed() {
-        let mut state = state_with_ready_providers(&[]);
-        let _local_id = add_custom_endpoint(&mut state, "http://127.0.0.1:8000/v1");
-        let hosted_id = add_custom_endpoint(&mut state, "https://api.example.com/v1");
-        set_ready_providers(&mut state, &[]);
-        let _ = state.apply_core_event(compatible_models(Some(hosted_id), "llama"));
-        state.select_model(ProviderKind::Ollama, "qwen3:8b");
-
-        // A preset saved on the local server records only the kind they share.
-        let mut preset = state.presets[0].clone();
-        preset.default_provider = Some(ProviderKind::OpenAiCompatible);
-        preset.default_model = Some("llama".into());
-        state.apply_preset(&preset);
-        for _ in 0..2 {
-            assert!(state.active_request_provider_id().is_err());
-            assert!(state.active_provider_setup_notice().is_some());
-            set_ready_providers(&mut state, &[]);
-            assert_eq!(state.active_provider, ProviderKind::OpenAiCompatible);
-        }
-        assert!(
-            state
-                .request_provider_id(state.quick_ask.provider_id, state.quick_ask.provider)
-                .is_err()
-        );
-    }
-
-    #[test]
-    fn model_picked_by_name_is_linked_only_to_the_one_endpoint_that_lists_it() {
-        let mut state = state_with_ready_providers(&[]);
-        let local_id = add_custom_endpoint(&mut state, "http://127.0.0.1:8000/v1");
-        let hosted_id = add_custom_endpoint(&mut state, "https://api.example.com/v1");
-        let _ = state.apply_core_event(compatible_models(Some(local_id), "llama"));
-        state.select_model(ProviderKind::OpenAiCompatible, "llama");
-        assert_eq!(state.active_request_provider_id(), Ok(Some(local_id)));
-
-        let _ = state.apply_core_event(compatible_models(Some(hosted_id), "llama"));
-        state.select_model(ProviderKind::OpenAiCompatible, "llama");
-        assert!(state.active_request_provider_id().is_err());
-    }
-
-    #[test]
-    fn runtime_without_a_card_is_never_sent_to_another_endpoint() {
-        let mut state = state_with_ready_providers(&[]);
-        add_custom_endpoint(&mut state, "https://api.example.com/v1");
-        state.select_model_with_provider(None, ProviderKind::OpenAiCompatible, "llama");
-        set_ready_providers(&mut state, &[]);
-        assert!(state.active_request_provider_id().is_err());
-
-        state.arena_slots[0].provider_id = None;
-        state.arena_slots[0].provider_kind = ProviderKind::OpenAiCompatible;
-        assert!(
-            state
-                .unready_arena_targets()
-                .iter()
-                .any(|t| t.provider_kind == ProviderKind::OpenAiCompatible)
-        );
-    }
-
-    #[test]
-    fn preset_applied_over_a_fallback_becomes_the_saved_choice() {
-        let mut state =
-            state_with_ready_providers(&[ProviderKind::OpenAi, ProviderKind::Anthropic]);
-        state.select_model(ProviderKind::Anthropic, "claude-sonnet-4-20250514");
-        set_ready_providers(&mut state, &[ProviderKind::OpenAi]);
-        assert_eq!(state.active_provider, ProviderKind::OpenAi);
-
-        let mut preset = state.presets[0].clone();
-        preset.default_provider = Some(ProviderKind::Ollama);
-        preset.default_model = Some("qwen3:8b".into());
-        state.apply_preset(&preset);
-        assert_eq!(state.to_preferences().active_model_id, "qwen3:8b");
-        set_ready_providers(&mut state, &[ProviderKind::OpenAi, ProviderKind::Anthropic]);
-        assert_eq!(state.active_model_id, "qwen3:8b");
-    }
-
-    #[test]
-    fn hosted_choice_does_not_reclaim_a_session_from_a_lan_server() {
-        let mut state = state_with_ready_providers(&[ProviderKind::Anthropic]);
-        state.select_model(ProviderKind::Anthropic, "claude-sonnet-4-20250514");
-        let lan_id = add_custom_endpoint(&mut state, "https://gpu-box/v1");
-        let _ = state.apply_core_event(compatible_models(Some(lan_id), "llama"));
-        set_ready_providers(&mut state, &[]);
-        assert_eq!(state.active_provider_id, Some(lan_id));
-
-        set_ready_providers(&mut state, &[ProviderKind::Anthropic]);
-        assert_eq!(state.active_provider_id, Some(lan_id));
-    }
-
-    #[test]
-    fn ollama_cloud_choice_does_not_reclaim_a_local_session() {
-        let mut state = state_with_ready_providers(&[]);
-        let runtimes = |ollama_online: bool| {
-            let CoreEvent::LocalRuntimesDiscovered { mut runtimes } =
-                ollama_discovered(ollama_online, &["gpt-oss:120b-cloud"])
-            else {
-                unreachable!()
-            };
-            let mut lm_studio = runtimes[0].clone();
-            lm_studio.kind = ProviderKind::LmStudio;
-            lm_studio.base_url = ProviderKind::LmStudio.default_base_url().into();
-            lm_studio.online = true;
-            lm_studio.models = vec![sample_model("local-model", ProviderKind::LmStudio)];
-            runtimes.push(lm_studio);
-            CoreEvent::LocalRuntimesDiscovered { runtimes }
-        };
-        state.select_model(ProviderKind::Ollama, "gpt-oss:120b-cloud");
-        let _ = state.apply_core_event(runtimes(false));
-        assert_eq!(state.active_model_id, "local-model");
-
-        let _ = state.apply_core_event(runtimes(true));
-        assert_eq!(state.active_model_id, "local-model");
-    }
-
-    #[test]
-    fn arena_does_not_block_local_slots_before_any_scan_has_reported() {
-        let mut state = state_with_ready_providers(&[ProviderKind::OpenAi]);
-        state.arena_slots[0].provider_id = provider_id_of(&state, ProviderKind::Ollama);
-        state.arena_slots[0].provider_kind = ProviderKind::Ollama;
-        state.arena_slots_customized = true;
-        assert!(state.unready_arena_targets().is_empty());
-
-        let _ = state.apply_core_event(ollama_discovered(false, &[]));
-        assert_eq!(state.unready_arena_targets().len(), 1);
-    }
-
-    #[test]
-    fn all_local_arena_does_not_gain_a_hosted_column_by_itself() {
-        let mut state = ShaleUiState::default();
-        let is_local = |state: &ShaleUiState| {
-            state
-                .arena_slots
-                .iter()
-                .all(|t| t.provider_kind == ProviderKind::Ollama)
-        };
-        let _ = state.apply_core_event(ollama_discovered(true, &["qwen3:8b", "llama3.2"]));
-        set_ready_providers(&mut state, &[]);
-        assert!(is_local(&state));
-
-        set_ready_providers(&mut state, &[ProviderKind::OpenAi]);
-        assert!(is_local(&state));
-        let _ = state.apply_core_event(ollama_discovered(false, &[]));
-        assert!(is_local(&state));
-
-        // The first report still decides the defaults of a new session.
-        let mut state = ShaleUiState::default();
-        let _ = state.apply_core_event(ollama_discovered(true, &["qwen3:8b"]));
-        set_ready_providers(&mut state, &[ProviderKind::OpenAi]);
-        assert!(!is_local(&state));
-    }
-
-    #[test]
-    fn private_endpoints_are_told_apart_from_hosted_ones() {
-        for url in [
-            "http://localhost:8080/v1",
-            "http://127.0.0.1:8000",
-            "http://[::1]:8000/v1",
-            "http://192.168.1.5:11434",
-            "http://gpu-box.local/v1",
-            "https://gpu-box/v1",
-            "https://GPU-box.lan.:8443/v1",
-            "http://[::ffff:192.168.1.5]:8000/v1",
-        ] {
-            assert!(is_private_endpoint(url), "{url}");
-        }
-        for url in [
-            "https://api.example.com/v1",
-            "https://localhost.example.com",
-            "https://127.0.0.1@api.example.com/v1",
-            "https://8.8.8.8/v1",
-            "https://134744072/v1",
-            "https://0x08080808/v1",
-            "https://api%2eexample%2ecom/v1",
-            "https://api.example.com\\.lan/v1",
-            "",
-        ] {
-            assert!(!is_private_endpoint(url), "{url}");
-        }
-    }
-
-    #[test]
-    fn remote_local_provider_is_not_paired_with_this_machines_models() {
-        let mut state = state_with_ready_providers(&[]);
-        let ollama_id = state
-            .providers
-            .iter_mut()
-            .find(|c| c.kind == ProviderKind::Ollama)
-            .map(|c| {
-                c.base_url = "http://gpu-box.example:11434".into();
-                c.id
-            })
-            .expect("Ollama provider");
-        let CoreEvent::LocalRuntimesDiscovered { runtimes } =
-            ollama_discovered(true, &["remote-model"])
-        else {
-            unreachable!()
-        };
-        let _ = state.apply_core_event(CoreEvent::ModelsUpdated {
-            provider_id: Some(ollama_id),
-            provider: ProviderKind::Ollama,
-            models: runtimes[0].models.clone(),
-        });
-        let _ = state.apply_core_event(ollama_discovered(true, &["laptop-model"]));
-        assert_eq!(
-            state.first_configured_model_selection(),
-            Some((Some(ollama_id), ProviderKind::Ollama, "remote-model".into()))
-        );
-        assert_eq!(state.first_on_device_model_selection(), None);
-    }
-
-    #[test]
-    fn offline_local_choice_is_never_redirected_to_a_hosted_provider() {
-        let mut state = state_with_ready_providers(&[ProviderKind::OpenAi]);
-        state.select_model(ProviderKind::Ollama, "qwen3:8b");
-
-        let _ = state.apply_core_event(ollama_discovered(false, &[]));
-        assert_eq!(state.active_provider, ProviderKind::Ollama);
-        assert_eq!(state.active_model_id, "qwen3:8b");
-        assert!(
-            state
-                .active_provider_setup_notice()
-                .is_some_and(|notice| notice.contains("is not running"))
-        );
-        assert!(state.is_provider_unusable(None, ProviderKind::Ollama));
-
-        // Discovery never probes a custom endpoint, so its silence proves nothing about one.
-        for cfg in &mut state.providers {
-            if cfg.kind == ProviderKind::Ollama {
-                cfg.base_url = "http://gpu-box.example:11434".into();
-            }
-        }
-        assert_eq!(state.active_provider_setup_notice(), None);
-        assert!(!state.is_provider_unusable(None, ProviderKind::Ollama));
     }
 
     #[test]

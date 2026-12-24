@@ -16,8 +16,8 @@ use shale_core::{AppCommand, McpServerStatus, ReasoningEffort, Role};
 
 use crate::motion::{INSPECTOR_COLLAPSED_WIDTH, INSPECTOR_EXPANDED_WIDTH, panel_spring};
 use crate::state::{ShaleUiState, format_branch_preview};
-use crate::theme::{ShalePalette, format_number, format_usd, tabular_mono_features};
-use crate::views::ShaleRootView;
+use crate::theme::{ShalePalette, format_number, format_usd, tabular_mono_features, text_tooltip};
+use crate::views::{REASONING_LEVEL_HINT, ShaleRootView};
 
 impl ShaleRootView {
     pub(crate) fn render_inspector(
@@ -140,6 +140,7 @@ impl ShaleRootView {
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.state.model_params.reasoning_effort = target;
+                        this.commit_sampling_choice();
                         this.persist_preferences();
                         cx.notify();
                     }))
@@ -230,8 +231,10 @@ impl ShaleRootView {
                     .gap(px(8.))
                     .child(
                         div()
+                            .id("inspector-reasoning-label")
                             .text_size(px(11.5))
                             .text_color(p.muted_foreground)
+                            .tooltip(text_tooltip(REASONING_LEVEL_HINT))
                             .child("Reasoning"),
                     )
                     .child(
