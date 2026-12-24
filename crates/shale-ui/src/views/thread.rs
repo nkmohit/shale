@@ -314,6 +314,7 @@ struct ToolCardData {
     output: Option<ToolCardOutput>,
     is_primary_pending: bool,
     always_allow: bool,
+    auto_approved: bool,
 }
 
 /// The part of a finished tool call that its card shows.
@@ -1361,6 +1362,7 @@ fn render_message_row(
                         }),
                         is_primary_pending,
                         always_allow: allowed,
+                        auto_approved: tc.auto_approved,
                     }
                 })
                 .collect()
@@ -1892,6 +1894,7 @@ fn render_tool_call_card(
         output,
         is_primary_pending,
         always_allow,
+        auto_approved,
     } = card;
     let output_row = output.zip(out_toggle_focus);
     let is_pending = approval == ToolApprovalState::Pending;
@@ -1907,6 +1910,12 @@ fn render_tool_call_card(
             .when(!show_shortcut_chips, |this| this.invisible())
             .child(kbd_chip(label, cx))
     };
+    // A denied call never ran, so its auto-approval is not worth reporting.
+    let ran_auto_approved = auto_approved
+        && matches!(
+            approval,
+            ToolApprovalState::Approved | ToolApprovalState::Cancelled { .. }
+        );
 
     let state_tag = match &approval {
         ToolApprovalState::Pending => Tag::custom(
@@ -2027,6 +2036,10 @@ fn render_tool_call_card(
     let show_copy = !args_preview.nesting_truncated;
     let server_label = approval_args::visible_label(&server_id);
     let tool_label = approval_args::visible_label(&tool_name);
+    let view_stop_auto_approve = view.clone();
+    let server_id_stop = server_id.clone();
+    let tool_name_stop = tool_name.clone();
+    let stop_auto_approve_label = format!("Stop auto-approving {server_label}/{tool_label}");
 
     v_flex()
         .id(("mcp-card", row_ix * 16 + tc_idx))
@@ -2089,16 +2102,67 @@ fn render_tool_call_card(
                                 .child(tool_label)
                         }),
                 )
-                .child(state_tag),
+                .child(
+                    h_flex()
+                        .gap(px(6.))
+                        .items_center()
+                        .flex_shrink_0()
+                        .when(ran_auto_approved, |this| {
+                            this.child(
+                                div()
+                                    .id(("mcp-auto-approved", row_ix * 16 + tc_idx))
+                                    .test_support()
+                                    .aria_label("Auto-approved by an Always allow grant")
+                                    .child(
+                                        Tag::custom(p.elevated, p.muted_foreground, p.border)
+                                            .outline()
+                                            .small()
+                                            .child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .whitespace_nowrap()
+                                                    .child("auto-approved"),
+                                            ),
+                                    ),
+                            )
+                        })
+                        // Hidden once the grant is gone: the chip describes this
+                        // past call, the button acts on the current grant.
+                        .when(ran_auto_approved && always_allow, |this| {
+                            this.child(
+                                Button::new(("mcp-stop-auto-approve", row_ix * 16 + tc_idx))
+                                    .ghost()
+                                    .xsmall()
+                                    .label("Stop auto-approving")
+                                    .accessibility_label(stop_auto_approve_label)
+                                    .on_click(move |_, _, cx| {
+                                        view_stop_auto_approve.update(cx, |this, cx| {
+                                            this.revoke_tool_always_allow(
+                                                &server_id_stop,
+                                                &tool_name_stop,
+                                                cx,
+                                            );
+                                        });
+                                    }),
+                            )
+                        })
+                        .child(state_tag),
+                ),
         )
         .when(tool_title.is_some() || !tool_hints.is_empty(), |this| {
-            this.child(render_tool_hints(
-                row_ix * 16 + tc_idx,
-                is_primary_pending,
-                tool_title,
-                &tool_hints,
-                p,
-            ))
+            let hints_id: gpui_kit::ElementId = if is_primary_pending {
+                "mcp-tool-hints".into()
+            } else {
+                ("mcp-tool-hints", row_ix * 16 + tc_idx).into()
+            };
+            this.child(
+                div()
+                    .w_full()
+                    .px(px(12.))
+                    .pt(px(8.))
+                    .child(render_tool_hints(hints_id, tool_title, &tool_hints, p)),
+            )
         })
         .child({
             let args_id: gpui_kit::ElementId = if is_primary_pending {
@@ -2173,7 +2237,7 @@ fn render_tool_call_card(
             block = block.child(render_syntax_json_box(
                 &args_lines,
                 args_id,
-                args_aria,
+                args_aria.into(),
                 p,
                 mono.clone(),
             ));
@@ -2665,18 +2729,12 @@ pub(crate) fn code_block_actions_with_pane(
 ///
 /// The raw tool name stays in the card header and the row says that the claims
 /// are unverified, so a server cannot pass a tool off as something harmless.
-fn render_tool_hints(
-    card_key: usize,
-    is_primary_pending: bool,
+pub(super) fn render_tool_hints(
+    id: gpui_kit::ElementId,
     title: Option<String>,
     hints: &[McpToolHint],
     p: ShalePalette,
-) -> impl IntoElement {
-    let id: gpui_kit::ElementId = if is_primary_pending {
-        "mcp-tool-hints".into()
-    } else {
-        ("mcp-tool-hints", card_key).into()
-    };
+) -> impl IntoElement + use<> {
     let aria = title
         .iter()
         .map(String::as_str)
@@ -2693,8 +2751,6 @@ fn render_tool_hints(
         .flex_wrap()
         .items_center()
         .gap(px(6.))
-        .px(px(12.))
-        .pt(px(8.))
         .children(title.map(|title| {
             div()
                 .min_w_0()
@@ -2799,13 +2855,13 @@ fn copy_tool_output(
 /// Rows come from [`approval_args::preview_tool_arguments`]. Each row is one
 /// text run, so a trailing comma stays next to its value. The box does not
 /// scroll horizontally: a scroller would hide the tail of a padded command.
-fn render_syntax_json_box(
+pub(super) fn render_syntax_json_box(
     lines: &[approval_args::ArgLine],
-    id: impl Into<gpui_kit::ElementId>,
-    aria_label: impl Into<SharedString>,
+    id: gpui_kit::ElementId,
+    aria_label: SharedString,
     p: ShalePalette,
     mono: SharedString,
-) -> impl IntoElement {
+) -> impl IntoElement + use<> {
     let mut box_el = v_flex()
         .id(id)
         .test_support()

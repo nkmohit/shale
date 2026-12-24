@@ -524,6 +524,7 @@ impl ApprovalGate {
 
         let decision_tx = if auto_approved {
             record.approval = ToolApprovalState::Approved;
+            record.auto_approved = true;
             record.started_at = Utc::now();
             let _ = tx.send(Decision::Approved);
             None
@@ -726,6 +727,7 @@ impl ApprovalGate {
             if !grant_is_active {
                 let (decision_tx, decision_rx) = oneshot::channel();
                 entry.record.approval = ToolApprovalState::Pending;
+                entry.record.auto_approved = false;
                 entry.decision_tx = Some(decision_tx);
                 entry.decision_rx = Some(decision_rx);
                 entry.auto_approved_schema = None;
@@ -839,6 +841,31 @@ mod tests {
 
     fn record() -> ToolCallRecord {
         ToolCallRecord::pending("s", "t", json!({"a": 1}))
+    }
+
+    #[test]
+    fn only_grants_mark_a_call_auto_approved_and_revoking_asks_again() {
+        let gate = ApprovalGate::new();
+        let schema = json!({"type": "object"});
+        assert!(gate.allow_tool_always("s", "t", Some(schema.clone())));
+
+        let granted = gate
+            .register_with_policy(None, record(), Some(&schema))
+            .unwrap()
+            .id;
+        assert!(gate.get(granted).unwrap().auto_approved);
+
+        assert!(gate.revoke_tool_always("s", "t"));
+        let asked = gate
+            .register_with_policy(None, record(), Some(&schema))
+            .unwrap()
+            .id;
+        assert_eq!(
+            gate.get(asked).unwrap().approval,
+            ToolApprovalState::Pending
+        );
+        let approved = gate.approve(asked).unwrap();
+        assert!(!approved.auto_approved, "the user approved this call");
     }
 
     #[test]

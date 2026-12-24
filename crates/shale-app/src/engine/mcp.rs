@@ -21,6 +21,7 @@ use super::knowledge::save_message_citations;
 use super::preferences::{ensure_preferences_loaded, read_preferences, write_preferences};
 use super::secret_upgrade::SessionOnly;
 use super::web_tools::WebTurn;
+use super::web_tools::builtin_web_tool_specs;
 use super::*;
 
 pub(super) fn upsert_tool_call_record(list: &mut Vec<ToolCallRecord>, record: ToolCallRecord) {
@@ -310,6 +311,7 @@ pub(super) async fn execute_round_tool_calls(
                     .is_some_and(|r| r.approval == ToolApprovalState::Approved);
                 if auto_approved {
                     record.approval = ToolApprovalState::Approved;
+                    record.auto_approved = true;
                 }
                 let idx = assistant_msg.tool_calls.len();
                 assistant_msg.tool_calls.push(record.clone());
@@ -383,6 +385,7 @@ pub(super) async fn execute_round_tool_calls(
                                 Err(ApprovalError::GrantWithdrawn(_)) => {
                                     let asking = &mut assistant_msg.tool_calls[idx];
                                     asking.approval = ToolApprovalState::Pending;
+                                    asking.auto_approved = false;
                                     let asking = asking.clone();
                                     persist_tool_calls(
                                         state,
@@ -574,6 +577,8 @@ pub(super) struct SavedAlwaysAllow {
     /// write leaves the old entry there, so later writes must drop it instead of
     /// reading the grant back in.
     unsaved_withdrawals: HashSet<String>,
+    /// Keys in the preferences that were last read from or written to disk.
+    stored_keys: HashSet<String>,
 }
 
 impl SavedAlwaysAllow {
@@ -582,7 +587,20 @@ impl SavedAlwaysAllow {
             keys: preferences.always_allow_tools.clone(),
             fingerprints: preferences.always_allow_schema_fingerprints.clone(),
             unsaved_withdrawals: HashSet::new(),
+            stored_keys: preferences.always_allow_tools.iter().cloned().collect(),
         }
+    }
+
+    /// Withdrawn keys that are still on disk, sorted. A restart brings them back
+    /// unless a later write succeeds.
+    fn unsaved_revocations(&self) -> Vec<String> {
+        let mut keys: Vec<String> = self
+            .unsaved_withdrawals
+            .intersection(&self.stored_keys)
+            .cloned()
+            .collect();
+        keys.sort();
+        keys
     }
 
     fn record_grant(&mut self, key: &str, fingerprint: String) {
@@ -701,7 +719,7 @@ async fn prune_saved_always_allow(state: &Arc<EngineState>, is_removed: impl Fn(
             return;
         }
     };
-    state.emit(CoreEvent::PreferencesLoaded { preferences });
+    state.emit_preferences(preferences);
 }
 
 /// Runs `work` on the preferences lane, so that it cannot interleave with a
@@ -800,6 +818,7 @@ pub(super) fn dispatch_set_tool_always_allow(
     if let Some(key) = &revoked_key {
         state.begin_always_allow_revocation(key);
         state.mcp.revoke_always_allow(&server_id, &tool_name);
+        state.emit_always_allow();
     }
     let s = Arc::clone(state);
     state.enqueue_lane(LaneKey::Preferences, async move {
@@ -808,6 +827,47 @@ pub(super) fn dispatch_set_tool_always_allow(
             s.finish_always_allow_revocation(&key);
         }
     });
+}
+
+/// Queues the removal of every `Always allow` grant of one server. Like a single
+/// revocation, it takes effect before this returns.
+pub(super) fn dispatch_revoke_server_always_allow(state: &Arc<EngineState>, server_id: String) {
+    state.begin_always_allow_revocation(&server_id);
+    state.mcp.revoke_always_allow_for_server(&server_id);
+    state.emit_always_allow();
+    let s = Arc::clone(state);
+    state.enqueue_lane(LaneKey::Preferences, async move {
+        handle_revoke_server_always_allow(&s, &server_id).await;
+        s.finish_always_allow_revocation(&server_id);
+    });
+}
+
+/// Must run on the preferences lane, see [`write_always_allow_change`].
+pub(super) async fn handle_revoke_server_always_allow(state: &Arc<EngineState>, server_id: &str) {
+    for key in state.held_always_allow_keys() {
+        if parse_scoped_tool_key(&key).is_some_and(|(id, _)| id == server_id) {
+            state.withdraw_always_allow(&key);
+        }
+    }
+    // Also written when nothing was held: a removal that could not be saved
+    // before is still pending, and this is how the user tries it again.
+    let preferences = match write_always_allow_change(state, None).await {
+        Ok(preferences) => preferences,
+        Err(err) => {
+            tracing::error!(error = %err, "failed to persist always-allow revocation");
+            state.notify(
+                NotificationLevel::Error,
+                "Always-Allow Change Not Saved",
+                format!(
+                    "\"Always allow\" for the tools of `{server_id}` is off for now, but the \
+                     change could not be saved. The tools may be allowed again after a restart: \
+                     {err}"
+                ),
+            );
+            state.preferences_with_saved_always_allow()
+        }
+    };
+    state.emit_preferences(preferences);
 }
 
 pub(super) async fn handle_set_tool_always_allow(
@@ -860,6 +920,9 @@ pub(super) async fn handle_set_tool_always_allow(
                 if let Ok(mut saved) = state.saved_always_allow.lock() {
                     saved.record_grant(&canonical, fingerprint.clone());
                 }
+                // Calls run without asking from here on, so windows must not show
+                // "Ask" while the write is still going on.
+                state.emit_always_allow();
                 Some((canonical.clone(), fingerprint))
             }
             Err(err) => {
@@ -901,7 +964,7 @@ pub(super) async fn handle_set_tool_always_allow(
             return;
         }
     };
-    state.emit(CoreEvent::PreferencesLoaded { preferences });
+    state.emit_preferences(preferences);
 }
 
 /// Warns when `server` passes a credential on its command line. The keychain
@@ -1046,8 +1109,9 @@ impl EngineState {
         self.emit(CoreEvent::TokensMeasured(TokenMeasurement::ToolSchemas {
             tokens: estimate_tool_schema_tokens(&tools),
         }));
-        // The approval card looks up the definition of a built-in tool here too.
-        tools.extend(super::web_tools::builtin_web_tool_specs());
+        // The built-in web tools have no server, but windows need their definition
+        // too: "Always allow" is refused without the one that was shown.
+        tools.extend(builtin_web_tool_specs());
         self.emit(CoreEvent::McpServersUpdated {
             servers: self.mcp.servers(),
             tools,
@@ -1089,6 +1153,48 @@ impl EngineState {
             .unwrap_or_default()
     }
 
+    /// Every key with a saved or an active grant. Can name a key twice.
+    fn held_always_allow_keys(&self) -> Vec<String> {
+        let mut held = self.saved_always_allow().keys;
+        held.extend(self.mcp.always_allowed_canonical_keys());
+        held
+    }
+
+    /// Sends preferences to every window, then the grants that are in force.
+    ///
+    /// The list in `preferences` can still name a tool whose revocation waits for
+    /// its turn on the preferences lane. Every event with that list goes through
+    /// here, so that no window shows such a tool as allowed again.
+    pub(super) fn emit_preferences(&self, mut preferences: AppPreferences) {
+        // Held while sending. An event with an older list could otherwise overtake
+        // the one that a revocation sends.
+        let pending = self.pending_always_allow_revocations();
+        preferences
+            .always_allow_tools
+            .retain(|key| !is_always_allow_revocation_pending(&pending, key));
+        self.emit(CoreEvent::PreferencesLoaded { preferences });
+        self.emit(self.always_allow_event(&pending));
+    }
+
+    /// Tells every window which grants are in force and which revocations are not
+    /// saved, without touching their other settings.
+    pub(super) fn emit_always_allow(&self) {
+        // Held while sending, see `emit_preferences`.
+        let pending = self.pending_always_allow_revocations();
+        self.emit(self.always_allow_event(&pending));
+    }
+
+    fn always_allow_event(&self, pending: &HashMap<String, usize>) -> CoreEvent {
+        let saved = self.saved_always_allow();
+        let unsaved_revocations = saved.unsaved_revocations();
+        let mut granted = saved.keys;
+        granted.retain(|key| !is_always_allow_revocation_pending(pending, key));
+        CoreEvent::AlwaysAllowChanged {
+            granted,
+            unsaved_revocations,
+        }
+    }
+
     /// Makes the tool behind a canonical key ask again, whether or not the change
     /// can be saved.
     fn withdraw_always_allow(&self, key: &str) {
@@ -1103,9 +1209,7 @@ impl EngineState {
     /// Withdraws the grants that `preferences` no longer list, for preferences
     /// that could not be saved.
     pub(super) fn withdraw_unlisted_always_allow(&self, preferences: &AppPreferences) {
-        let mut held = self.saved_always_allow().keys;
-        held.extend(self.mcp.always_allowed_canonical_keys());
-        for key in held {
+        for key in self.held_always_allow_keys() {
             if !preferences.always_allow_tools.contains(&key) {
                 self.withdraw_always_allow(&key);
             }

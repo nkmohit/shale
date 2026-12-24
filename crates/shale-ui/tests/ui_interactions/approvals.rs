@@ -1456,3 +1456,42 @@ fn approval_card_shows_server_hints_and_never_approves_on_them(cx: &mut TestAppC
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn auto_approved_call_can_stop_auto_approving_from_the_thread(cx: &mut TestAppContext) {
+    let mut state = pending_approval_named("filesystem", "read_file", json!({"path": "a"}));
+    let message_id = state.active_messages()[0].id;
+    let call = &mut state
+        .active_tree
+        .as_mut()
+        .unwrap()
+        .get_mut(message_id)
+        .unwrap()
+        .tool_calls[0];
+    call.approval = ToolApprovalState::Approved;
+    call.auto_approved = true;
+    state
+        .always_allow_tools
+        .insert("filesystem::read_file".into());
+    let (handle, view, commands) = mount_window(cx, state);
+
+    let chip = ("mcp-auto-approved", 0usize);
+    let stop = ("mcp-stop-auto-approve", 0usize);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(chip).is_some());
+        window.click(stop, cx);
+        assert!(matches!(
+            commands.lock().unwrap().last(),
+            Some(AppCommand::SetToolAlwaysAllow { server_id, tool_name, allowed: false, .. })
+                if server_id == "filesystem" && tool_name == "read_file"
+        ));
+        assert!(view.read(cx).state().always_allow_tools.is_empty());
+
+        // The chip still explains the past call; there is no grant left to stop.
+        window.render_frame(cx);
+        assert!(window.try_find(chip).is_some());
+        assert!(window.try_find(stop).is_none());
+    })
+    .unwrap();
+}

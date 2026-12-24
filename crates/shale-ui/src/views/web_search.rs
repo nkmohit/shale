@@ -147,20 +147,6 @@ impl ShaleRootView {
         cx.notify();
     }
 
-    /// Withdraws an `Always allow` grant, so the tool asks before every call again.
-    fn revoke_web_tool_grant(&mut self, tool_name: &str, cx: &mut Context<Self>) {
-        self.state
-            .always_allow_tools
-            .remove(&scoped_tool_key(BUILTIN_WEB_SERVER_ID, tool_name));
-        self.emit_command(AppCommand::SetToolAlwaysAllow {
-            server_id: BUILTIN_WEB_SERVER_ID.to_owned(),
-            tool_name: tool_name.to_owned(),
-            allowed: false,
-            shown_definition: None,
-        });
-        cx.notify();
-    }
-
     fn clear_web_search_key_input(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(input) = &self.web_search_key_input {
             input.update(cx, |input, cx| input.set_value("", window, cx));
@@ -208,12 +194,21 @@ impl ShaleRootView {
         // Unlike an MCP server, these tools cannot be deleted to drop a grant.
         let granted_tools = [WEB_SEARCH_TOOL, WEB_FETCH_TOOL]
             .into_iter()
-            .filter(|tool| {
-                self.state
-                    .always_allow_tools
-                    .contains(&scoped_tool_key(BUILTIN_WEB_SERVER_ID, tool))
+            .filter_map(|tool| {
+                let key = scoped_tool_key(BUILTIN_WEB_SERVER_ID, tool);
+                let text = if self.state.always_allow_tools.contains(&key) {
+                    format!("{tool} is always allowed and runs without asking.")
+                } else if self.state.unsaved_always_allow_revocations.contains(&key) {
+                    format!(
+                        "{tool} asks again, but this could not be saved. It may be always \
+                         allowed again after a restart."
+                    )
+                } else {
+                    return None;
+                };
+                Some((tool, text))
             })
-            .map(|tool| {
+            .map(|(tool, text)| {
                 h_flex()
                     .items_center()
                     .justify_between()
@@ -223,7 +218,7 @@ impl ShaleRootView {
                             .min_w_0()
                             .text_size(px(11.5))
                             .text_color(p.muted_foreground)
-                            .child(format!("{tool} is always allowed and runs without asking.")),
+                            .child(text),
                     )
                     .child(
                         Button::new((
@@ -235,7 +230,7 @@ impl ShaleRootView {
                         .label("Ask every time")
                         .accessibility_label(format!("Ask every time before {tool} runs"))
                         .on_click(cx.listener(move |this, _, _, cx| {
-                            this.revoke_web_tool_grant(tool, cx);
+                            this.revoke_tool_always_allow(BUILTIN_WEB_SERVER_ID, tool, cx);
                         })),
                     )
             })

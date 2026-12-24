@@ -395,3 +395,39 @@ async fn grant_saved_without_a_schema_fingerprint_asks_again() {
     session.handle.shutdown();
     mock_task.abort();
 }
+
+#[tokio::test]
+async fn revoking_all_grants_of_a_server_still_asks_after_a_restart() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("revoked.db");
+    let schema_path = dir.path().join("schema.json");
+    write_schema(&schema_path, APPROVED_SCHEMA);
+    let secrets = Arc::new(MemorySecretStore::new());
+    let (mock_url, mock_task) = spawn_targeted_tool_mock_server(SERVER).await;
+    let provider_id = {
+        let store = Store::open(&db_path, secrets.clone()).unwrap();
+        store
+            .upsert_mcp_server(&drifting_mcp_config(&schema_path))
+            .unwrap();
+        save_mock_provider(&store, mock_url)
+    };
+    let mut session = Session::start(&db_path, &secrets).await;
+    session.wait_connected().await;
+    session.grant().await;
+    assert!(session.call_tool(provider_id).await.is_none());
+
+    session
+        .handle
+        .send(AppCommand::RevokeServerAlwaysAllow {
+            server_id: SERVER.into(),
+        })
+        .unwrap();
+    session.wait_grant_withdrawn().await;
+    session.handle.shutdown();
+
+    let mut session = Session::start(&db_path, &secrets).await;
+    session.wait_connected().await;
+    assert!(session.call_tool(provider_id).await.is_some());
+    session.handle.shutdown();
+    mock_task.abort();
+}

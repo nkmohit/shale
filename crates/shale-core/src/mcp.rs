@@ -462,6 +462,10 @@ pub struct ToolCallRecord {
     /// setting can change while the call waits for approval.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destination: Option<String>,
+    /// `true` when an `Always allow` grant approved this call, so the user was
+    /// never asked about it. Absent on records written by older versions.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub auto_approved: bool,
 }
 
 impl ToolCallRecord {
@@ -487,6 +491,7 @@ impl ToolCallRecord {
             round_content_start: None,
             round_content_end: None,
             destination: None,
+            auto_approved: false,
         }
     }
 
@@ -946,5 +951,18 @@ mod tests {
             .expect("serialize denied"),
             json
         );
+    }
+
+    #[test]
+    fn auto_approved_defaults_to_false_and_is_omitted_unless_set() {
+        let mut record = ToolCallRecord::pending("s", "t", Value::Null);
+        let older = serde_json::to_value(&record).unwrap();
+        assert!(older.get("auto_approved").is_none());
+        let decoded: ToolCallRecord = serde_json::from_value(older).unwrap();
+        assert!(!decoded.auto_approved);
+
+        record.auto_approved = true;
+        let json = serde_json::to_value(&record).unwrap();
+        assert_eq!(json["auto_approved"], true);
     }
 }
