@@ -66,6 +66,8 @@ pub(super) async fn handle_update_monthly_budget(
             return;
         }
     };
+    // The row can still list a grant whose removal could not be saved.
+    prefs.always_allow_tools = state.saved_always_allow().into_keys();
     prefs.monthly_budget_usd = monthly_budget_usd;
     if let Some(pct) = warning_pct {
         prefs.budget_warning_pct = pct;
