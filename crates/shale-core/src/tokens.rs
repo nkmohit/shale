@@ -53,6 +53,195 @@ impl ContextBudget {
     }
 }
 
+/// Character class of the run currently being accumulated by [`TokenEstimator`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum RunKind {
+    #[default]
+    None,
+    AsciiAlpha,
+    AsciiDigit,
+    AsciiPunct,
+    Space,
+    NonAsciiTwoByte,
+}
+
+impl RunKind {
+    /// Tokens contributed by a run of `len` consecutive characters of this class.
+    const fn tokens(self, len: usize) -> usize {
+        if len == 0 {
+            return 0;
+        }
+        match self {
+            Self::None => 0,
+            Self::AsciiAlpha => {
+                if len <= 8 {
+                    1
+                } else {
+                    len.div_ceil(5)
+                }
+            }
+            Self::AsciiDigit => len.div_ceil(3),
+            Self::AsciiPunct => len.div_ceil(2),
+            // A single space usually merges into the following word token; longer
+            // indentation runs contribute ~1 token per 4 spaces.
+            Self::Space => len.saturating_sub(1) / 4,
+            // 2-byte UTF-8 runs (accented Latin, Cyrillic, Greek, Arabic) average ~2-3 chars/token.
+            Self::NonAsciiTwoByte => len.div_ceil(2),
+        }
+    }
+}
+
+/// Resumable form of [`estimate_tokens`] for text that arrives in pieces.
+///
+/// Each [`Self::push_str`] costs `O(|text|)` regardless of how much was pushed before,
+/// and [`Self::tokens`] always equals `estimate_tokens` of the concatenated pieces. The
+/// run in progress is carried across calls, so a word split between two streaming deltas
+/// is counted once, which summing `estimate_tokens` per delta would get wrong.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TokenEstimator {
+    /// Tokens from every run that has already ended.
+    closed_tokens: usize,
+    run_kind: RunKind,
+    run_len: usize,
+    byte_len: usize,
+}
+
+impl TokenEstimator {
+    /// Creates an estimator that has already consumed `text`.
+    #[must_use]
+    pub fn from_text(text: &str) -> Self {
+        let mut estimator = Self::default();
+        estimator.push_str(text);
+        estimator
+    }
+
+    /// Total UTF-8 bytes consumed so far.
+    #[must_use]
+    pub const fn byte_len(&self) -> usize {
+        self.byte_len
+    }
+
+    /// Estimated tokens of all text consumed so far, in `O(1)`.
+    #[must_use]
+    pub fn tokens(&self) -> usize {
+        if self.byte_len == 0 {
+            return 0;
+        }
+        self.closed_tokens
+            .saturating_add(self.run_kind.tokens(self.run_len))
+            .max(1)
+    }
+
+    /// Consumes the next piece of text in a single allocation-free pass.
+    pub fn push_str(&mut self, text: &str) {
+        let mut tokens = self.closed_tokens;
+        let mut run_kind = self.run_kind;
+        let mut run_len = self.run_len;
+
+        let bytes = text.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b < 0x80 {
+                match b {
+                    b'a'..=b'z' | b'A'..=b'Z' => {
+                        if run_kind == RunKind::AsciiAlpha {
+                            run_len += 1;
+                        } else {
+                            tokens = tokens.saturating_add(run_kind.tokens(run_len));
+                            run_kind = RunKind::AsciiAlpha;
+                            run_len = 1;
+                        }
+                    }
+                    b'0'..=b'9' => {
+                        if run_kind == RunKind::AsciiDigit {
+                            run_len += 1;
+                        } else {
+                            tokens = tokens.saturating_add(run_kind.tokens(run_len));
+                            run_kind = RunKind::AsciiDigit;
+                            run_len = 1;
+                        }
+                    }
+                    b' ' => {
+                        if run_kind == RunKind::Space {
+                            run_len += 1;
+                        } else {
+                            tokens = tokens.saturating_add(run_kind.tokens(run_len));
+                            run_kind = RunKind::Space;
+                            run_len = 1;
+                        }
+                    }
+                    b'\t' => {
+                        tokens = tokens.saturating_add(run_kind.tokens(run_len));
+                        run_kind = RunKind::None;
+                        run_len = 0;
+                        tokens = tokens.saturating_add(1);
+                    }
+                    b'\n' => {
+                        tokens = tokens.saturating_add(run_kind.tokens(run_len));
+                        run_kind = RunKind::None;
+                        run_len = 0;
+                        tokens = tokens.saturating_add(1);
+                    }
+                    b'\r' => {
+                        // Carriage returns pair with `\n` in CRLF; do not double-count.
+                    }
+                    _ => {
+                        if run_kind == RunKind::AsciiPunct {
+                            run_len += 1;
+                        } else {
+                            tokens = tokens.saturating_add(run_kind.tokens(run_len));
+                            run_kind = RunKind::AsciiPunct;
+                            run_len = 1;
+                        }
+                    }
+                }
+                i += 1;
+            } else {
+                // Decode UTF-8 sequence length from the leading byte (input is valid `&str`).
+                let char_width = if b < 0xE0 {
+                    2
+                } else if b < 0xF0 {
+                    3
+                } else {
+                    4
+                };
+                match char_width {
+                    2 => {
+                        if run_kind == RunKind::NonAsciiTwoByte {
+                            run_len += 1;
+                        } else {
+                            tokens = tokens.saturating_add(run_kind.tokens(run_len));
+                            run_kind = RunKind::NonAsciiTwoByte;
+                            run_len = 1;
+                        }
+                    }
+                    3 => {
+                        // CJK ideographs, Kana, Hangul, and technical symbols: ~1 token per char.
+                        tokens = tokens.saturating_add(run_kind.tokens(run_len));
+                        run_kind = RunKind::None;
+                        run_len = 0;
+                        tokens = tokens.saturating_add(1);
+                    }
+                    _ => {
+                        // 4-byte UTF-8 (emoji, supplementary planes): typically ~2 tokens per char.
+                        tokens = tokens.saturating_add(run_kind.tokens(run_len));
+                        run_kind = RunKind::None;
+                        run_len = 0;
+                        tokens = tokens.saturating_add(2);
+                    }
+                }
+                i = i.saturating_add(char_width);
+            }
+        }
+
+        self.closed_tokens = tokens;
+        self.run_kind = run_kind;
+        self.run_len = run_len;
+        self.byte_len = self.byte_len.saturating_add(text.len());
+    }
+}
+
 /// Estimates the BPE token count of `text` in a single allocation-free `O(N)` pass.
 ///
 /// Tuned for modern BPE tokenizers (cl100k / o200k / Claude / Gemini):
@@ -64,147 +253,7 @@ impl ContextBudget {
 ///   3-byte CJK/symbols, 4-byte emoji).
 #[must_use]
 pub fn estimate_tokens(text: &str) -> usize {
-    if text.is_empty() {
-        return 0;
-    }
-
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum RunKind {
-        None,
-        AsciiAlpha,
-        AsciiDigit,
-        AsciiPunct,
-        Space,
-        NonAsciiTwoByte,
-    }
-
-    let mut tokens = 0usize;
-    let mut run_kind = RunKind::None;
-    let mut run_len = 0usize;
-
-    let flush = |kind: RunKind, len: usize, acc: &mut usize| {
-        if len == 0 {
-            return;
-        }
-        let add = match kind {
-            RunKind::None => 0,
-            RunKind::AsciiAlpha => {
-                if len <= 8 {
-                    1
-                } else {
-                    len.div_ceil(5)
-                }
-            }
-            RunKind::AsciiDigit => len.div_ceil(3),
-            RunKind::AsciiPunct => len.div_ceil(2),
-            // A single space usually merges into the following word token; longer
-            // indentation runs contribute ~1 token per 4 spaces.
-            RunKind::Space => len.saturating_sub(1) / 4,
-            // 2-byte UTF-8 runs (accented Latin, Cyrillic, Greek, Arabic) average ~2-3 chars/token.
-            RunKind::NonAsciiTwoByte => len.div_ceil(2),
-        };
-        *acc = acc.saturating_add(add);
-    };
-
-    let bytes = text.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b < 0x80 {
-            match b {
-                b'a'..=b'z' | b'A'..=b'Z' => {
-                    if run_kind == RunKind::AsciiAlpha {
-                        run_len += 1;
-                    } else {
-                        flush(run_kind, run_len, &mut tokens);
-                        run_kind = RunKind::AsciiAlpha;
-                        run_len = 1;
-                    }
-                }
-                b'0'..=b'9' => {
-                    if run_kind == RunKind::AsciiDigit {
-                        run_len += 1;
-                    } else {
-                        flush(run_kind, run_len, &mut tokens);
-                        run_kind = RunKind::AsciiDigit;
-                        run_len = 1;
-                    }
-                }
-                b' ' => {
-                    if run_kind == RunKind::Space {
-                        run_len += 1;
-                    } else {
-                        flush(run_kind, run_len, &mut tokens);
-                        run_kind = RunKind::Space;
-                        run_len = 1;
-                    }
-                }
-                b'\t' => {
-                    flush(run_kind, run_len, &mut tokens);
-                    run_kind = RunKind::None;
-                    run_len = 0;
-                    tokens = tokens.saturating_add(1);
-                }
-                b'\n' => {
-                    flush(run_kind, run_len, &mut tokens);
-                    run_kind = RunKind::None;
-                    run_len = 0;
-                    tokens = tokens.saturating_add(1);
-                }
-                b'\r' => {
-                    // Carriage returns pair with `\n` in CRLF; do not double-count.
-                }
-                _ => {
-                    if run_kind == RunKind::AsciiPunct {
-                        run_len += 1;
-                    } else {
-                        flush(run_kind, run_len, &mut tokens);
-                        run_kind = RunKind::AsciiPunct;
-                        run_len = 1;
-                    }
-                }
-            }
-            i += 1;
-        } else {
-            // Decode UTF-8 sequence length from the leading byte (input is valid `&str`).
-            let char_width = if b < 0xE0 {
-                2
-            } else if b < 0xF0 {
-                3
-            } else {
-                4
-            };
-            match char_width {
-                2 => {
-                    if run_kind == RunKind::NonAsciiTwoByte {
-                        run_len += 1;
-                    } else {
-                        flush(run_kind, run_len, &mut tokens);
-                        run_kind = RunKind::NonAsciiTwoByte;
-                        run_len = 1;
-                    }
-                }
-                3 => {
-                    // CJK ideographs, Kana, Hangul, and technical symbols: ~1 token per char.
-                    flush(run_kind, run_len, &mut tokens);
-                    run_kind = RunKind::None;
-                    run_len = 0;
-                    tokens = tokens.saturating_add(1);
-                }
-                _ => {
-                    // 4-byte UTF-8 (emoji, supplementary planes): typically ~2 tokens per char.
-                    flush(run_kind, run_len, &mut tokens);
-                    run_kind = RunKind::None;
-                    run_len = 0;
-                    tokens = tokens.saturating_add(2);
-                }
-            }
-            i = i.saturating_add(char_width);
-        }
-    }
-
-    flush(run_kind, run_len, &mut tokens);
-    tokens.max(1)
+    TokenEstimator::from_text(text).tokens()
 }
 
 /// Estimates the prompt token footprint of a single [`Attachment`].
