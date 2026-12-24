@@ -6,6 +6,17 @@ use serde::{Deserialize, Serialize};
 
 use crate::stats::SummaryStats;
 
+/// Limits in ms for the `p50` and `p95` of `shale-bench knowledge-scale`: a search
+/// among 10,000 or 50,000 passages with the vectors in memory, feature-hashed or
+/// neural with at most 768 dimensions. CI runs these sizes.
+///
+/// With 50,000 passages, a busy Apple Silicon Mac needed 34 / 125 ms for 768
+/// dimensions and up to 58 / 140 ms for feature-hashed vectors.
+pub const KNOWLEDGE_SCALE_LIMITS_MS: (f64, f64) = (200.0, 500.0);
+/// The same for neural vectors with more than 768 dimensions. The Mac above needed
+/// 137 / 281 ms for 1,536.
+pub const KNOWLEDGE_SCALE_LARGE_VECTOR_LIMITS_MS: (f64, f64) = (500.0, 1_000.0);
+
 /// Deterministic CI performance budgets passable on headless CI hosts.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct CiBudgets {

@@ -8,6 +8,7 @@ pub mod engine_soak;
 pub mod hardware;
 pub mod html_export;
 pub mod knowledge;
+pub mod knowledge_scale;
 pub mod mock_server;
 pub mod native_latency;
 pub mod runner;

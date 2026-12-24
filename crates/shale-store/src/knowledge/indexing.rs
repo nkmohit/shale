@@ -731,6 +731,9 @@ impl Store {
                 Ok((written, folder_counts_tx(tx)?))
             })?;
             chunks_written += written;
+            if chunks_written > 0 {
+                self.knowledge_vectors.forget_folder(folder_id);
+            }
             return Ok(IndexStats {
                 files_indexed,
                 files_skipped: files_unchanged + skipped_files.len(),
@@ -933,6 +936,10 @@ impl Store {
                 finalize_folder_tx(tx, chunks_written)
             })?
         };
+
+        if chunks_written > 0 || files_removed > 0 {
+            self.knowledge_vectors.forget_folder(folder_id);
+        }
 
         Ok(IndexStats {
             files_indexed,

@@ -202,8 +202,9 @@ For paraphrased queries that share no surface tokens with target passages (such 
 1. **Stage 1a — Conjunctive FTS5 BM25**: Runs a sanitized, quoted FTS5 query (`sanitize_fts_query`) against `knowledge_chunks_fts` (matching both `content` and `relative_path` with `tokenize='porter unicode61'`), ordered by SQLite BM25 `rank ASC` (limit `(top_k * 8).clamp(40, 200)`).
 2. **Stage 1b/1c — Disjunctive FTS5 & CJK Fallback**: If conjunctive hits do not fill the candidate budget, runs a stop-word-filtered `OR` query (up to `MAX_OR_TERMS = 12` terms) and CJK substring matching when CJK terms are present.
 3. **Stage 2 — Vector Scan**:
-   - **Semantic mode (`KnowledgeRetrievalMode::SemanticHybrid`)**: Scans enabled chunk `semantic_vector_blob`s matching `semantic_model` (up to `MAX_VECTOR_FALLBACK_SCAN = 12,000` rows; pure-semantic hits require cosine similarity `>= 0.25`), ensuring paraphrased queries with zero FTS5 overlap retrieve matching passages.
-   - **Lexical fallback mode (`KnowledgeRetrievalMode::LexicalHybrid`)**: Scans enabled 256-byte lexical `vector_blob`s when the total enabled chunk count is `<= 4,000` (`VECTOR_FULL_SCAN_THRESHOLD`) or when FTS5 returns fewer than `max(top_k * 3, 15)` hits. Pure lexical-vector hits (chunks not matched by FTS5 or CJK substring search) require both cosine similarity `>= 0.20` and direct lexical token evidence (exact identifier sub-token, CJK bigram/unigram, `>= 5`-char prefix with `>= 50%` coverage, or diagonal-banded Damerau-Levenshtein typo match for tokens `<= 128` chars sharing the leading character), rejecting unrelated character-trigram hash collisions on out-of-domain queries.
+   - **Semantic mode (`KnowledgeRetrievalMode::SemanticHybrid`)**: Compares the query with every chunk vector of the searched folders that matches the model (see [Vectors in Memory](#vectors-in-memory); pure-semantic hits require cosine similarity `>= 0.25`), ensuring paraphrased queries with zero FTS5 overlap retrieve matching passages.
+   - **Lexical fallback mode (`KnowledgeRetrievalMode::LexicalHybrid`)**: Compares the query with every 256-byte lexical vector of the searched folders when their total chunk count is `<= 4,000` (`VECTOR_FULL_SCAN_THRESHOLD`) or when FTS5 returns fewer than `max(top_k * 3, 15)` hits. Pure lexical-vector hits (chunks not matched by FTS5 or CJK substring search) require both cosine similarity `>= 0.20` and direct lexical token evidence (exact identifier sub-token, CJK bigram/unigram, `>= 5`-char prefix with `>= 50%` coverage, or diagonal-banded Damerau-Levenshtein typo match for tokens `<= 128` chars sharing the leading character), rejecting unrelated character-trigram hash collisions on out-of-domain queries.
+   - Both modes fall back to a SQLite scan of at most 12,000 rows (`MAX_VECTOR_FALLBACK_SCAN`) if the vectors do not fit in memory.
 4. **Stage 3 — Weighted Reciprocal Rank Fusion**: Ranks candidates in separate lists, takes `rrf(rank) = 1 / (60 + rank)` from each list a chunk appears in, and fuses them as:
    ```text
    Semantic mode: score = 0.45 * rrf(fts_rank) + 0.55 * rrf(semantic_rank)   (chunk has a vector for the active model)
@@ -257,6 +258,35 @@ Migrations V2 (`local_knowledge_base`), V7 (`knowledge_semantic_embeddings`), V1
 - **100% offline by default**: With semantic embeddings disabled (the default), files are read locally, hashed, chunked, vectorized, and stored inside your local `shale.db` with zero network requests. When you explicitly enable an embedding endpoint, prefer a local loopback Ollama or LM Studio server to keep all chunk text on-machine; all embedding HTTP calls enforce Shale's connect-time DNS pinning, SSRF blocking, and redirect-disabled hardened client.
 - **Selective prompt disclosure**: Retrieval is automatic. While **RAG** is on (the default), every message searches the folders that are on for its conversation, and the top-`K` matching excerpts are sent to the active LLM provider with it. New folders are on by default. Before excerpts first go to a provider that is not on this machine (a non-loopback base URL), Shale shows a notice that stays until you close it. It appears again with later messages, also after a restart, until it has been closed once. Shale decides this from the address in the base URL, which is all it knows. For a loopback address such as `http://localhost:11434`, Shale itself sends the excerpts only to a program on this machine and shows no notice. It cannot know what that program does with them. They stay on-machine only if it runs the model itself. A gateway such as LiteLLM, or a cloud model in Ollama, passes them on to another service, and Shale shows no notice for that either. If [web search](WEB_SEARCH.md#what-leaves-your-computer) is on or an MCP server is connected, the model can put excerpt text into a search query, an address, or a tool call. Each call waits for your approval unless you granted `Always allow`.
 - **Root containment & secret avoidance**: Symlinks are never followed, dotfiles/dotdirs (such as `.env` and `.git`) are skipped automatically, binary files and files over `2 MiB` are ignored, pre-indexing secret redaction runs before chunking or embedding, and all SQL queries are parameterized with sanitized FTS5 expressions to prevent query injection or FTS5 syntax errors.
+
+---
+
+## Vectors in Memory
+
+The first search that needs the vectors of a folder loads them, on the background thread that runs the search. Later searches read no vectors from SQLite except those of the best candidates.
+
+- **Compact form**: One byte per dimension plus 16 bytes per chunk for neural vectors. Lexical vectors are kept as stored (264 bytes per chunk).
+- **Same results**: For each neural vector Shale also keeps the length of its rounding error. That gives an upper and a lower bound for the exact similarity. Every chunk that could be among the best is scored again from its stored vector, so the ranking and scores equal those of a complete scan.
+- **Limit**: 96 MiB for all windows and chats together, enough for about 128,000 chunks with 768 dimensions or 64,000 with 1,536. The room is reserved before loading, and vectors that a running search still uses keep counting. Folders that were not used for the longest time make room for others.
+- **Over the limit**: If the folders of one search do not fit together, none is loaded, and the SQLite scan compares at most 12,000 chunks. `KnowledgeSearchResult::vector_coverage` holds the number compared and the total, a warning goes to the log, and the app shows a notice once per start, also for the search preview. Words from the message are still looked up in all chunks.
+- **No room at the moment**: The same scan runs if the folders would fit, but searches that are running at that moment still use too much of the memory. `vector_coverage.over_limit` is `false` then, and a separate notice, also once per start, gives this reason.
+- **Waiting**: One search loads at a time. The others wait without a database connection, so opening a chat does not wait for them.
+- **Freshness**: Each search compares the number of chunks and the highest row id of each folder with those of the loaded vectors, in its own read transaction. It never uses vectors of an older index, also when another Shale process changed it.
+- **Freed**: When a folder changes, is turned off in Settings or is removed, and after 10 minutes without a search that uses it.
+- **Folder choices**: Vectors are kept per folder, without text. A search uses only those of the folders that are on for its chat.
+
+Measure it with `cargo run --release -p shale-bench --locked -- knowledge-scale`. It indexes about 10,000 and 50,000 chunks, runs 30 queries three times with the vectors in memory and with the SQLite scan, and fails if a chunk was left out, if results differ from a complete scan, or if a time limit is exceeded (`p50 < 200 ms` and `p95 < 500 ms` up to 768 dimensions, `p50 < 500 ms` and `p95 < 1,000 ms` above). The neural vectors have the sizes of real models but are computed from the text without a model.
+
+Measured on an Apple Silicon Mac that was busy with other builds, so these times are higher than on an idle machine. The first search includes loading, but the scan has read the same database just before, so the file was already in the cache of the system. The first search after a computer start can be slower:
+
+| Passages | Vectors | Memory | First search | In memory p50 / p95 | SQLite scan p50 / p95 | Compared by the scan |
+| ---: | --- | ---: | ---: | ---: | ---: | ---: |
+| 10,198 | lexical | 2.6 MiB | 14.8 ms | 6.5 / 15.5 ms | 16.3 / 28.1 ms | 10,198 |
+| 10,198 | neural, 768 | 7.6 MiB | 121.3 ms | 17.1 / 80.9 ms | 49.8 / 121.0 ms | 10,198 |
+| 10,198 | neural, 1,536 | 15.1 MiB | 328.0 ms | 20.0 / 72.8 ms | 137.5 / 305.9 ms | 10,198 |
+| 51,068 | lexical | 12.9 MiB | 135.9 ms | 30.1 / 96.6 ms | 50.4 / 128.8 ms | 12,000 |
+| 51,068 | neural, 768 | 38.2 MiB | 288.6 ms | 33.9 / 124.9 ms | 86.5 / 342.3 ms | 12,000 |
+| 51,068 | neural, 1,536 | 75.6 MiB | 2,181.3 ms | 137.1 / 281.2 ms | 354.4 / 606.3 ms | 12,000 |
 
 ---
 

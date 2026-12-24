@@ -1241,6 +1241,8 @@ pub(super) async fn handle_search_knowledge_preview(
     .await
     {
         Ok(Ok((res, folder_names))) => {
+            state.report_partial_knowledge_search(res.vector_coverage);
+            state.release_knowledge_vectors_when_idle();
             let hits = res
                 .passages
                 .into_iter()
@@ -1442,6 +1444,68 @@ impl EngineState {
         self.unsaved_knowledge_exclusions
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Tells the user that a search could not compare every passage, once per start
+    /// for each of the two reasons.
+    pub(super) fn report_partial_knowledge_search(
+        &self,
+        coverage: shale_store::KnowledgeVectorCoverage,
+    ) {
+        let notices = &self.partial_knowledge_search_notices;
+        let shown = if coverage.over_limit {
+            &notices.over_limit
+        } else {
+            &notices.memory_in_use
+        };
+        if coverage.is_complete() || shown.swap(true, Ordering::Relaxed) {
+            return;
+        }
+        let (compared, total) = (coverage.compared, coverage.total);
+        let message = if coverage.over_limit {
+            format!(
+                "The searched knowledge folders have {total} passages, more than Shale can keep in memory. Passages that share no word with the search were only looked for among {compared} of them. To search all of them, turn off folders that you do not need."
+            )
+        } else {
+            format!(
+                "Other searches were using the memory for knowledge folders. Passages that share no word with this search were only looked for among {compared} of {total}. The next search can look at all of them again."
+            )
+        };
+        self.notify(
+            NotificationLevel::Warning,
+            "Not All Passages Were Compared",
+            message,
+        );
+    }
+
+    /// Frees the vectors that a search loaded once no search uses them any more. The task ends
+    /// with the last vector, so that nothing wakes up an idle app.
+    pub(super) fn release_knowledge_vectors_when_idle(self: &Arc<Self>) {
+        let has_vectors = |state: &Self| state.store.knowledge_vector_memory().used_bytes > 0;
+        if !has_vectors(self)
+            || self
+                .knowledge_vector_release_scheduled
+                .swap(true, Ordering::AcqRel)
+        {
+            return;
+        }
+        let state = Arc::clone(self);
+        tokio::spawn(async move {
+            while has_vectors(&state) {
+                tokio::select! {
+                    () = state.shutdown.cancelled() => return,
+                    () = tokio::time::sleep(KNOWLEDGE_VECTOR_RELEASE_INTERVAL) => {}
+                }
+                state
+                    .store
+                    .release_idle_knowledge_vectors(KNOWLEDGE_VECTOR_IDLE_TIME);
+            }
+            state
+                .knowledge_vector_release_scheduled
+                .store(false, Ordering::Release);
+            // A search may have loaded some just before the line above.
+            state.release_knowledge_vectors_when_idle();
+        });
     }
 
     /// Keeps a folder out of every search until its queued removal has run.
@@ -1725,6 +1789,8 @@ pub(super) async fn inject_knowledge_context(
             DEFAULT_KNOWLEDGE_TOP_K,
             sem_ref,
         )?;
+        state_search.report_partial_knowledge_search(search_res.vector_coverage);
+        state_search.release_knowledge_vectors_when_idle();
         let mut next_number = numbers_in_use + 1;
         for passage in &mut search_res.passages {
             let known = earlier.iter().find(|citation| {
