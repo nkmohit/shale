@@ -8,7 +8,7 @@ Shale includes a native Rust MCP client (`shale-mcp`) supporting both **stdio** 
 
 ## Configuring MCP Servers
 
-Manage servers from **Settings → MCP Servers** or toggle enabled servers per session from the right **Inspector** (`⌘I` / `Ctrl+I`). You can also import existing MCP server configurations directly in **Settings → MCP Servers** via one-click buttons for **Claude Desktop**, **Cursor**, **VS Code**, and **Zed**, or by entering a custom JSON path (**Import file** / **Settings → Data → Import External IDE / App Config**). Servers can also be bound to an [Assistant Preset](KEYBINDINGS.md#assistant-presets) via `AssistantPreset.enabled_mcp_servers`.
+Manage servers from **Settings → MCP Servers** or toggle enabled servers per session from the right **Inspector** (`⌘I` / `Ctrl+I`). You can also import existing MCP server configurations directly in **Settings → MCP Servers** via one-click buttons for **Claude Desktop**, **Cursor**, **VS Code**, and **Zed**, or by entering the path of a JSON file or a Continue YAML file (**Import file** / **Settings → Data → Import External IDE / App Config**). Servers can also be bound to an [Assistant Preset](KEYBINDINGS.md#assistant-presets) via `AssistantPreset.enabled_mcp_servers`.
 
 An import reads each entry on its own and ends with a notification that lists what needs your attention:
 
@@ -20,6 +20,8 @@ An import reads each entry on its own and ends with a notification that lists wh
 | `args` containing `${NAME}`, where the entry's own `env` defines `NAME` | Kept as is and imported enabled: the server expands it from its environment, as `mcp-remote` does for `--header "Authorization: Bearer ${AUTH_TOKEN}"` |
 | `args` containing any other `${…}`, such as `${workspaceFolder}` or `${PORT:-80}`, or `command` containing any `${…}` | Imported disabled with a warning that names it. If a shell in this command expands it, you can enable the server as it is. Otherwise correct paths before enabling, and put secrets in env vars: `args` are stored in plain text |
 | `url` containing `${…}` | Skipped with a warning |
+| Any MCP server from a Continue file | Imported turned off. These files can be part of a cloned repository, so check what a server runs before you enable it |
+| Continue MCP server with a `${{ … }}` template in `command` or `args` | Skipped with a warning, because only Continue can resolve it |
 | Env var set to `null` | Left unset with a warning |
 | `envFile` or `cwd` | Ignored with a warning |
 | Zed or Continue provider API key containing `${…}` | Not saved, with a warning; a key already stored in Shale is kept |
