@@ -50,7 +50,7 @@ async fn send_message_streams_coalesced_deltas_and_persists_to_sqlite() {
             model_id: model.clone(),
             params: ModelParams::default(),
             use_knowledge: false,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .unwrap();
 
@@ -155,7 +155,7 @@ async fn edit_and_branch_and_switch_branch_persist_and_navigate() {
             model_id: MOCK_ARENA_MODELS[0].0.into(),
             params: ModelParams::default(),
             use_knowledge: false,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .unwrap();
     let first_assistant_id = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
@@ -185,7 +185,7 @@ async fn edit_and_branch_and_switch_branch_persist_and_navigate() {
             model_id: MOCK_ARENA_MODELS[1].0.into(),
             params: ModelParams::default(),
             use_knowledge: false,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .unwrap();
     let second_assistant_id = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
@@ -350,7 +350,7 @@ async fn save_api_key_uses_secret_store_only_and_never_touches_sqlite_file() {
             model_id: MOCK_ARENA_MODELS[0].0.into(),
             params: ModelParams::default(),
             use_knowledge: false,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .unwrap();
     recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
@@ -523,7 +523,7 @@ async fn send_message_with_unpersisted_conversation_id_auto_creates_and_persists
             model_id: model.clone(),
             params: ModelParams::default(),
             use_knowledge: false,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .unwrap();
 
@@ -679,7 +679,7 @@ async fn demo_seed_bootstrap_loads_real_sqlite_tree_and_accepts_send_and_branch_
             model_id: MOCK_ARENA_MODELS[0].0.into(),
             params: ModelParams::default(),
             use_knowledge: false,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .unwrap();
 
@@ -746,7 +746,7 @@ async fn failed_generation_persists_error_status_across_reload() {
             model_id: "claude-sonnet-4".into(),
             params: ModelParams::default(),
             use_knowledge: false,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .unwrap();
 
@@ -1038,7 +1038,7 @@ async fn setting_that_the_server_refuses_is_reported_once() {
                     ..ModelParams::default()
                 },
                 use_knowledge: false,
-                preset_id: None,
+                preset_id: shale_core::ActivePreset::None,
             })
             .unwrap();
         recv_until(&mut rx, Duration::from_secs(10), |event| match event {
@@ -1206,7 +1206,7 @@ async fn openai_refusal_stream_renders_and_persists_across_sqlite_reopen() {
             model_id: "gpt-4.1".into(),
             params: ModelParams::default(),
             use_knowledge: false,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .unwrap();
 
@@ -1253,7 +1253,7 @@ async fn openai_refusal_stream_renders_and_persists_across_sqlite_reopen() {
             model_id: "gpt-4.1".into(),
             params: ModelParams::default(),
             use_knowledge: false,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .unwrap();
 

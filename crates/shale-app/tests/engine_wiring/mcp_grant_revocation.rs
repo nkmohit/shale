@@ -58,7 +58,7 @@ async fn call_tool(handle: &EngineHandle, rx: &mut Events) -> (ToolCallRecord, b
             model_id: "gpt-4.1".into(),
             params: ModelParams::default(),
             use_knowledge: false,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .unwrap();
     recv_until(rx, Duration::from_secs(10), |ev| match ev {

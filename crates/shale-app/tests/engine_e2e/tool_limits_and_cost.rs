@@ -311,7 +311,7 @@ async fn last_round_tool_calls_are_recorded_denied_and_not_marked_complete() {
             model_id: "gpt-4.1".into(),
             params: ModelParams::default(),
             use_knowledge: false,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .unwrap();
 
@@ -692,7 +692,7 @@ async fn arena_run_updates_cost_summary_and_continue_winner_does_not_double_coun
             params: ModelParams::default(),
             usage: None,
             latency: None,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .unwrap();
     let promoted_tree = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {

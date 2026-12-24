@@ -127,7 +127,9 @@ impl Fixture {
                 model_id: "gpt-4o".into(),
                 params: ModelParams::default(),
                 use_knowledge,
-                tool_scope: self.state.request_tool_scope(None),
+                tool_scope: self
+                    .state
+                    .request_tool_scope(shale_core::ActivePreset::None),
             },
         )
         .await;
@@ -353,7 +355,9 @@ async fn continuing_a_kept_reply_stores_it_as_a_whole_first() {
                 provider_id: None,
                 params: ModelParams::default(),
                 use_knowledge: false,
-                tool_scope: fixture.state.request_tool_scope(None),
+                tool_scope: fixture
+                    .state
+                    .request_tool_scope(shale_core::ActivePreset::None),
             },
         )
     };

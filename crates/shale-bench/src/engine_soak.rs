@@ -614,7 +614,7 @@ impl EngineDriver {
                 .to_owned(),
             params: ModelParams::default(),
             use_knowledge: false,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })?;
 
         if stop_mid_stream {

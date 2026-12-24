@@ -144,7 +144,7 @@ impl Harness {
                 model_id: MODEL.into(),
                 params: ModelParams::default(),
                 use_knowledge: false,
-                preset_id: None,
+                preset_id: shale_core::ActivePreset::None,
             })
             .unwrap();
     }
@@ -157,7 +157,7 @@ impl Harness {
                 provider_id: None,
                 params: ModelParams::default(),
                 use_knowledge: false,
-                preset_id: None,
+                preset_id: shale_core::ActivePreset::None,
             })
             .unwrap();
     }
@@ -429,7 +429,7 @@ async fn second_window_and_edit_during_continue_keep_the_joined_text() {
             model_id: MODEL.into(),
             params: ModelParams::default(),
             use_knowledge: false,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .unwrap();
     let (stopped_id, status, _) = h.finished().await;

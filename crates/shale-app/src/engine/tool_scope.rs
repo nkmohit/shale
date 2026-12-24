@@ -2,7 +2,7 @@
 
 use std::sync::Arc;
 
-use shale_core::{AssistantPreset, McpToolSpec, PresetId};
+use shale_core::{ActivePreset, AssistantPreset, McpToolSpec, PresetId};
 use shale_store::{Store, StoreError, StoreResult};
 use tokio::sync::oneshot;
 
@@ -32,9 +32,22 @@ pub(super) enum ToolScope {
 }
 
 impl ToolScope {
-    fn load(store: &Store, preset_id: Option<PresetId>) -> StoreResult<Self> {
-        let Some(preset_id) = preset_id else {
-            return Ok(Self::NoPreset);
+    fn load(store: &Store, active: ActivePreset) -> StoreResult<Self> {
+        let preset_id = match active {
+            ActivePreset::Id(preset_id) => preset_id,
+            ActivePreset::None => return Ok(Self::NoPreset),
+            // The window may not know its preset because the stored ones cannot be read. Taking
+            // that for "no preset" would lift the limit.
+            ActivePreset::Unknown => match store.get_setting(ACTIVE_PRESET_SETTING_KEY)? {
+                None => return Ok(Self::NoPreset),
+                Some(raw) => match raw.parse::<PresetId>() {
+                    Ok(preset_id) => preset_id,
+                    Err(err) => {
+                        tracing::error!(error = %err, "the stored active preset is not an id");
+                        return Ok(Self::Unreadable);
+                    }
+                },
+            },
         };
         match store.get_preset(preset_id) {
             Ok(preset) => Ok(Self::Preset(Box::new(preset))),
@@ -111,21 +124,17 @@ impl ToolScope {
 
 impl EngineState {
     /// Looks up the preset that applies to a request being dispatched now, which is the one
-    /// active in the window that sent it.
+    /// active in the window that sent it, or the stored one while that window knows none.
     ///
     /// Call this while dispatching the command. The lookup runs on the preset lane, so it sees
     /// every preset change sent before the request and none sent after it.
-    pub(super) fn request_tool_scope(
-        self: &Arc<Self>,
-        preset_id: Option<PresetId>,
-    ) -> PendingToolScope {
+    pub(super) fn request_tool_scope(self: &Arc<Self>, active: ActivePreset) -> PendingToolScope {
         let (scope_tx, scope_rx) = oneshot::channel();
         let state = Arc::clone(self);
         self.enqueue_lane(LaneKey::Presets, async move {
             let store = Arc::clone(&state.store);
             let scope =
-                match tokio::task::spawn_blocking(move || ToolScope::load(&store, preset_id)).await
-                {
+                match tokio::task::spawn_blocking(move || ToolScope::load(&store, active)).await {
                     Ok(Ok(scope)) => scope,
                     Ok(Err(err)) => {
                         state.report_persistence_error(

@@ -144,7 +144,7 @@ async fn engine_with_one_turn(
             model_id: "mock-model".into(),
             params: ModelParams::default(),
             use_knowledge: false,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .unwrap();
     recv_until(&mut rx, Duration::from_secs(10), |ev| match ev {

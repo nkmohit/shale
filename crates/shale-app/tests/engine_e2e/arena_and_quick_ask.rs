@@ -156,7 +156,7 @@ async fn promote_quick_ask_and_import_zed_theme_work_end_to_end() {
             params: ModelParams::default(),
             usage: None,
             latency: None,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .unwrap();
 
@@ -754,7 +754,7 @@ async fn quick_ask_streams_in_place_cancels_cleanly_and_promotes_without_re_stre
             params: ModelParams::default(),
             usage: Some(expected_usage),
             latency: Some(expected_latency),
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .unwrap();
 
@@ -875,7 +875,7 @@ async fn quick_asks_in_two_windows_run_independently() {
                         params: ModelParams::default(),
                         usage: None,
                         latency: None,
-                        preset_id: None,
+                        preset_id: shale_core::ActivePreset::None,
                     },
                     _ => continue,
                 };
@@ -962,7 +962,7 @@ async fn stop_arena_and_stop_generation_are_mutually_isolated() {
             model_id: MOCK_ARENA_MODELS[0].0.into(),
             params: ModelParams::default(),
             use_knowledge: false,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .unwrap();
     handle
@@ -1051,7 +1051,7 @@ async fn stop_arena_and_stop_generation_are_mutually_isolated() {
             model_id: MOCK_ARENA_MODELS[0].0.into(),
             params: ModelParams::default(),
             use_knowledge: false,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .unwrap();
     handle
@@ -1612,7 +1612,7 @@ async fn promote_quick_ask_and_arena_continue_switch_initiating_window_and_persi
             params: ModelParams::default(),
             usage: None,
             latency: None,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .expect("send Arena PromoteQuickAsk");
 
@@ -1684,7 +1684,7 @@ async fn promote_quick_ask_and_arena_continue_switch_initiating_window_and_persi
             params: ModelParams::default(),
             usage: None,
             latency: None,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .expect("send Quick Ask PromoteQuickAsk");
 
@@ -1836,7 +1836,7 @@ async fn promote_quick_ask_keeps_the_status_of_an_unfinished_reply() {
                 params: ModelParams::default(),
                 usage: None,
                 latency: None,
-                preset_id: None,
+                preset_id: shale_core::ActivePreset::None,
             })
             .unwrap();
         recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
@@ -1884,7 +1884,7 @@ async fn promote_quick_ask_offers_the_unsent_draft_until_a_window_takes_it() {
         params: ModelParams::default(),
         usage: None,
         latency: None,
-        preset_id: None,
+        preset_id: shale_core::ActivePreset::None,
     };
     handle.send(promotion).unwrap();
     recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
@@ -1986,7 +1986,7 @@ async fn failed_quick_ask_promotion_names_the_conversation_it_could_not_save() {
             params: ModelParams::default(),
             usage: None,
             latency: None,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .unwrap();
     let error = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
@@ -2104,7 +2104,7 @@ async fn quick_ask_uses_the_parameters_of_its_own_window() {
         params,
         usage: None,
         latency: None,
-        preset_id: None,
+        preset_id: shale_core::ActivePreset::None,
     };
     for command in [run, open_as_chat] {
         let label = format!("{command:?}");

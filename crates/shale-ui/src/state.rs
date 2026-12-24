@@ -23,11 +23,11 @@ use shale_core::shortcut::{GlobalShortcut, Platform, parse_shortcut};
 use shale_core::usage_by_day::{UsageByDay, UsageChart, UsageTotals};
 use shale_core::vision::{ModelVisionSupport, vision_support_by_name};
 use shale_core::{
-    AppCommand, AppPreferences, ArenaColumn, ArenaSession, ArenaSessionId, ArenaSessionSummary,
-    ArenaTarget, ArtifactHistory, ArtifactRevision, AssistantPreset, Attachment, AttachmentId,
-    AttachmentKind, AudioCapability, AutoTitleMode, BranchMapRow, BudgetStatus,
-    ContextWindowBudget, Conversation, ConversationId, ConversationSummary, ConversationTree,
-    CoreEvent, CostPeriod, CostSummary, DEFAULT_DIFF_CONTEXT_LINES,
+    ActivePreset, AppCommand, AppPreferences, ArenaColumn, ArenaSession, ArenaSessionId,
+    ArenaSessionSummary, ArenaTarget, ArtifactHistory, ArtifactRevision, AssistantPreset,
+    Attachment, AttachmentId, AttachmentKind, AudioCapability, AutoTitleMode, BranchMapRow,
+    BudgetStatus, ContextWindowBudget, Conversation, ConversationId, ConversationSummary,
+    ConversationTree, CoreEvent, CostPeriod, CostSummary, DEFAULT_DIFF_CONTEXT_LINES,
     DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DEFAULT_MODEL_ID, DEFAULT_OPENAI_MODEL_ID,
     DEFAULT_SYSTEM_DARK_THEME, DEFAULT_SYSTEM_LIGHT_THEME, DictationStatus,
     DiscoveredRuntimeSummary, ExportFormat, Folder, FolderId, GlobalHotkeyState,
@@ -4229,6 +4229,17 @@ impl ShaleUiState {
     pub fn active_preset(&self) -> Option<&AssistantPreset> {
         let id = self.active_preset_id?;
         self.presets.iter().find(|p| p.id == id)
+    }
+
+    /// The active preset as commands name it. Until the stored presets arrive, the ones shown
+    /// are only the built-in list.
+    #[must_use]
+    pub fn active_preset_for_command(&self) -> ActivePreset {
+        if !self.presets_hydrated {
+            return ActivePreset::Unknown;
+        }
+        self.active_preset_id
+            .map_or(ActivePreset::None, ActivePreset::Id)
     }
 
     /// Whether the active preset is local only, so speech and message text must
@@ -14328,6 +14339,26 @@ mod tests {
         // A preset deleted elsewhere is gone here too.
         a.apply_core_event(presets_loaded(&presets[2..], 0));
         assert_eq!(a.active_preset_id, None);
+    }
+
+    #[test]
+    fn commands_name_the_preset_only_once_the_stored_ones_are_known() {
+        let mut state = window_state();
+        assert!(state.active_preset_id.is_some(), "a built-in one is shown");
+        assert_eq!(state.active_preset_for_command(), ActivePreset::Unknown);
+
+        let presets = builtin_presets();
+        let id = presets[1].id;
+        for (active, expected) in [(Some(id), ActivePreset::Id(id)), (None, ActivePreset::None)] {
+            let mut state = window_state();
+            state.apply_core_event(CoreEvent::PresetsUpdated {
+                presets: presets.clone(),
+                active_preset_id: active,
+            });
+            assert_eq!(state.active_preset_for_command(), expected);
+        }
+        state.apply_preset(&presets[2]);
+        assert_eq!(state.active_preset_for_command(), ActivePreset::Unknown);
     }
 
     #[test]

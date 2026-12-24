@@ -85,7 +85,7 @@ async fn sources_of_a_reply_survive_restart_regenerate_compaction_and_fork_633()
             model_id: "rag-model".into(),
             params: ModelParams::default(),
             use_knowledge: true,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .unwrap();
     let finished = |ev: CoreEvent| match ev {
@@ -110,7 +110,7 @@ async fn sources_of_a_reply_survive_restart_regenerate_compaction_and_fork_633()
             model_id: "rag-model".into(),
             params: ModelParams::default(),
             use_knowledge: false,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .unwrap();
     let regenerated = recv_until(&mut rx, Duration::from_secs(5), finished).await;

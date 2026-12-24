@@ -1878,7 +1878,7 @@ mod tests {
                 request_id: Some(request_id),
                 conversation_id: ConversationId::new(),
                 title: None,
-                preset_id: None,
+                preset_id: shale_core::ActivePreset::None,
                 content: first_message.content.clone(),
                 attachments: Vec::new(),
                 provider_id: None,

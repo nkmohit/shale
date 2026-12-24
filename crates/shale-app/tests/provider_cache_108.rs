@@ -296,7 +296,7 @@ async fn send_turn_and_wait_status(
             model_id: "gpt-4o".to_owned(),
             params: ModelParams::default(),
             use_knowledge: false,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .expect("send SendMessage");
     recv_until(rx, Duration::from_secs(5), |ev| match ev {

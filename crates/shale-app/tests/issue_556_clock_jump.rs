@@ -65,7 +65,7 @@ async fn regenerate_after_clock_correction_is_persisted_as_the_newest_branch() {
             model_id: "gpt-4.1".into(),
             params: ModelParams::default(),
             use_knowledge: false,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .unwrap();
 

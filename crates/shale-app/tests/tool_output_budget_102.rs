@@ -288,7 +288,7 @@ async fn parallel_tool_calls_enforce_model_budget_while_preserving_full_stored_o
             attachments: vec![],
             params: ModelParams::default(),
             use_knowledge: false,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .expect("send message");
 
@@ -537,7 +537,7 @@ async fn multi_round_and_multi_turn_preserve_newest_tool_outputs_over_older_turn
             attachments: vec![],
             params: ModelParams::default(),
             use_knowledge: false,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .expect("send turn 1");
 
@@ -577,7 +577,7 @@ async fn multi_round_and_multi_turn_preserve_newest_tool_outputs_over_older_turn
             attachments: vec![],
             params: ModelParams::default(),
             use_knowledge: false,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .expect("send turn 2");
 
@@ -818,7 +818,7 @@ async fn long_tool_loop_keeps_prompt_prefix_cacheable_after_budget_is_exceeded()
             attachments: vec![],
             params: ModelParams::default(),
             use_knowledge: false,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .expect("send message");
     let usage = recv_until(&mut rx, Duration::from_secs(30), |ev| match ev {

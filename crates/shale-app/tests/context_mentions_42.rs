@@ -498,7 +498,7 @@ async fn folder_rag_grounding_injects_cited_passages_into_chat_request() {
             model_id: "gpt-4.1".into(),
             params: ModelParams::default(),
             use_knowledge: true,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .expect("send message");
 

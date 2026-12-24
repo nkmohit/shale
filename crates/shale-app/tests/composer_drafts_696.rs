@@ -73,7 +73,7 @@ impl Fixture {
             model_id: "none".into(),
             params: ModelParams::default(),
             use_knowledge: false,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         }
     }
 
@@ -197,7 +197,7 @@ async fn a_first_message_that_cannot_be_saved_becomes_the_draft_of_its_chat() {
             request_id: Some(1),
             conversation_id: new_chat,
             title: None,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
             content: "first".into(),
             attachments: Vec::new(),
             provider_id: None,
@@ -233,7 +233,7 @@ async fn an_edit_that_cannot_be_saved_is_returned() {
             model_id: "none".into(),
             params: ModelParams::default(),
             use_knowledge: false,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .unwrap();
     let returned = wait_for(&mut events, |event| match event {

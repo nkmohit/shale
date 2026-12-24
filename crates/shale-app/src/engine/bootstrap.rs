@@ -2,8 +2,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use shale_core::{
-    CoreEvent, DiscoveredRuntimeSummary, ModelInfo, NotificationLevel, PresetId, ProviderId,
-    ProviderKind, SearchIndexStatus,
+    CoreEvent, DiscoveredRuntimeSummary, ModelInfo, NotificationLevel, ProviderId, ProviderKind,
+    SearchIndexStatus,
 };
 use shale_providers::detect_local_servers;
 use shale_store::repo::McpCredentialMigration;
@@ -697,6 +697,16 @@ pub(super) fn dispatch_sync_window_state(state: &Arc<EngineState>) {
         send_preferences_to_new_window(&preference_state).await;
     });
 
+    // On the Presets lane, so that no older list follows a newer one. After a failed read
+    // nothing is sent: an empty list would end the preset of every open window, and with it
+    // its limit on MCP servers.
+    let preset_state = Arc::clone(state);
+    state.enqueue_lane(LaneKey::Presets, async move {
+        if !preset_state.shutdown.is_cancelled() {
+            preset_state.emit_presets_updated().await;
+        }
+    });
+
     // A workspace window can join an engine that was started for Quick Ask, when a plain
     // `shale` launch is forwarded here. The task checks for shutdown by itself.
     let (_, already_ready) = watch::channel(true);
@@ -714,23 +724,10 @@ pub(super) fn dispatch_sync_window_state(state: &Arc<EngineState>) {
             let restore_prepared = store.path().is_some_and(shale_store::is_restore_prepared);
             let conversations = store.list_conversations().unwrap_or_default();
             let folders = store.list_folders().unwrap_or_default();
-            let presets = store.list_presets().unwrap_or_default();
-            let active_preset_id = store
-                .get_setting(ACTIVE_PRESET_SETTING_KEY)
-                .ok()
-                .flatten()
-                .and_then(|raw| raw.parse::<PresetId>().ok());
-            (
-                conversations,
-                folders,
-                presets,
-                active_preset_id,
-                restore_prepared,
-            )
+            (conversations, folders, restore_prepared)
         })
         .await;
-        if let Ok((conversations, folders, presets, active_preset_id, restore_prepared)) = snapshot
-        {
+        if let Ok((conversations, folders, restore_prepared)) = snapshot {
             if s.shutdown.is_cancelled() {
                 return;
             }
@@ -741,10 +738,6 @@ pub(super) fn dispatch_sync_window_state(state: &Arc<EngineState>) {
             s.emit(CoreEvent::ConversationsLoaded {
                 conversations,
                 folders,
-            });
-            s.emit(CoreEvent::PresetsUpdated {
-                presets,
-                active_preset_id,
             });
         }
         if s.shutdown.is_cancelled() {

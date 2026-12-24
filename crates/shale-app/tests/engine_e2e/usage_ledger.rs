@@ -184,7 +184,7 @@ async fn quick_ask_is_counted_once_even_when_promoted() {
             params: ModelParams::default(),
             usage: Some(usage),
             latency: None,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .unwrap();
     recv_until(&mut h.rx, Duration::from_secs(5), |ev| match ev {
@@ -249,7 +249,7 @@ async fn deleting_a_conversation_mid_stream_still_counts_the_partial_reply() {
             model_id: MODEL.into(),
             params: ModelParams::default(),
             use_knowledge: false,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .unwrap();
     recv_until(&mut h.rx, Duration::from_secs(10), |ev| match ev {
@@ -318,7 +318,7 @@ async fn assert_first_round_is_counted_when_round_2_fails(
             model_id: "gpt-4.1".into(),
             params: ModelParams::default(),
             use_knowledge: false,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .unwrap();
     let (message_id, tool_call_id) = recv_until(&mut rx, Duration::from_secs(10), |ev| match ev {

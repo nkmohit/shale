@@ -1391,6 +1391,28 @@ impl ArenaTarget {
     }
 }
 
+/// The assistant preset of the window that sends a command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ActivePreset {
+    /// The window has not received the stored presets, so it cannot tell. The engine then uses
+    /// the stored active preset, and offers no MCP tools if it cannot read that.
+    Unknown,
+    /// No preset is active, so nothing limits the MCP servers.
+    None,
+    Id(PresetId),
+}
+
+impl ActivePreset {
+    /// The preset, if the window knows one.
+    #[must_use]
+    pub const fn id(self) -> Option<PresetId> {
+        match self {
+            Self::Unknown | Self::None => None,
+            Self::Id(id) => Some(id),
+        }
+    }
+}
+
 /// Commands emitted by the UI thread and handled asynchronously off-thread.
 // Commands are few and short-lived, so the size of the largest one does not matter.
 #[allow(clippy::large_enum_variant)]
@@ -1413,7 +1435,7 @@ pub enum AppCommand {
         params: ModelParams,
         use_knowledge: bool,
         /// Preset active in the window that sends this. It limits the MCP servers of the reply.
-        preset_id: Option<PresetId>,
+        preset_id: ActivePreset,
     },
     /// Edits an existing message non-destructively on a new branch and streams a response.
     EditAndBranch {
@@ -1427,7 +1449,7 @@ pub enum AppCommand {
         params: ModelParams,
         use_knowledge: bool,
         /// See [`Self::SendMessage`].
-        preset_id: Option<PresetId>,
+        preset_id: ActivePreset,
     },
     /// Regenerates an assistant turn as a new sibling branch under the same user prompt.
     Regenerate {
@@ -1439,7 +1461,7 @@ pub enum AppCommand {
         params: ModelParams,
         use_knowledge: bool,
         /// See [`Self::SendMessage`].
-        preset_id: Option<PresetId>,
+        preset_id: ActivePreset,
     },
     /// Resumes an assistant reply that stopped early, appending to the same message.
     ///
@@ -1452,7 +1474,7 @@ pub enum AppCommand {
         params: ModelParams,
         use_knowledge: bool,
         /// See [`Self::SendMessage`].
-        preset_id: Option<PresetId>,
+        preset_id: ActivePreset,
     },
     /// Cancels an active generation stream or, if the conversation has none, its in-flight
     /// branch compaction and title regeneration.
@@ -1553,7 +1575,7 @@ pub enum AppCommand {
         usage: Option<TokenUsage>,
         latency: Option<ResponseLatency>,
         /// See [`Self::SendMessage`].
-        preset_id: Option<PresetId>,
+        preset_id: ActivePreset,
     },
     /// Executes an FTS5 full-text search across stored conversations, scoped
     /// to the originating window and monotonic per-window request sequence.
@@ -1620,7 +1642,8 @@ pub enum AppCommand {
         /// Allocated by the initiating window.
         conversation_id: ConversationId,
         title: Option<String>,
-        preset_id: Option<PresetId>,
+        /// See [`Self::SendMessage`].
+        preset_id: ActivePreset,
         content: String,
         attachments: Vec<Attachment>,
         provider_id: Option<ProviderId>,
