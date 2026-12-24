@@ -120,10 +120,50 @@ impl BlockProgress {
 /// An unterminated block runs to the end of the message, and typesetting prose as LaTeX
 /// drops its spaces and line breaks. LaTeX allows neither a blank line nor an unescaped
 /// `$` in display math, and a formula nearly always has a command, script or relation.
+/// When in doubt the answer is `false`, because the source is always readable.
 fn looks_like_partial_formula(source: &str) -> bool {
     let has_blank_line = source.lines().any(|line| line.trim().is_empty());
     let has_bare_dollar = source.replace(r"\$", "").contains('$');
-    !has_blank_line && !has_bare_dollar && source.contains(['\\', '^', '_', '=', '+', '<', '>'])
+    !has_blank_line
+        && !has_bare_dollar
+        && source.contains(['\\', '^', '_', '=', '+', '<', '>'])
+        && !has_prose_word(source)
+}
+
+/// Returns `true` if LaTeX `source` has a word of three or more letters that is neither a
+/// command nor the argument of a command that takes text, such as `\text` or `\begin`.
+fn has_prose_word(source: &str) -> bool {
+    const TEXT_COMMANDS: [&str; 6] = ["text", "math", "operatorname", "begin", "end", "tag"];
+
+    let mut rest = source;
+    while let Some(ch) = rest.chars().next() {
+        if ch == '\\' {
+            let after = &rest[1..];
+            let name_len = after.bytes().take_while(u8::is_ascii_alphabetic).count();
+            let (name, after_name) = after.split_at(name_len);
+            rest = if name.is_empty() {
+                // An escaped symbol such as `\{`.
+                let mut chars = after.chars();
+                chars.next();
+                chars.as_str()
+            } else if TEXT_COMMANDS.iter().any(|text| name.starts_with(text)) {
+                after_name.strip_prefix('{').map_or(after_name, |arg| {
+                    arg.find('}').map_or("", |end| &arg[end..])
+                })
+            } else {
+                after_name
+            };
+            continue;
+        }
+        let word_len = rest
+            .find(|c: char| !c.is_alphabetic())
+            .unwrap_or(rest.len());
+        if rest[..word_len].chars().count() >= 3 {
+            return true;
+        }
+        rest = &rest[word_len.max(ch.len_utf8())..];
+    }
+    false
 }
 
 /// Fast ASCII case-insensitive substring check with zero heap allocations.
@@ -773,8 +813,8 @@ pub(crate) fn render_rich_message_body(
 }
 
 /// Renders a display LaTeX math block inside a centered hairline card with `Math` badge
-/// and a `Copy LaTeX` action. An unterminated block is typeset only when it still looks
-/// like a formula; otherwise its source is shown verbatim.
+/// and a `Copy LaTeX` action. An unterminated block always shows its source, and is typeset
+/// above it only when it still looks like a formula.
 fn render_math_display_card(
     row_ix: usize,
     block_idx: usize,
@@ -801,6 +841,9 @@ fn render_math_display_card(
 
     let card_id: SharedString = format!("math-card-r{row_ix}-b{block_idx}").into();
     let copy_id: SharedString = format!("copy-latex-r{row_ix}-b{block_idx}").into();
+    let unterminated_source = (typeset && progress == BlockProgress::Unterminated).then(|| {
+        render_unterminated_source(&format!("math-r{row_ix}-b{block_idx}"), trimmed, p, &mono)
+    });
 
     let body = if let Some(pm) = parsed {
         if pm.parsed.ast.is_empty() {
@@ -897,6 +940,34 @@ fn render_math_display_card(
                 .justify_center()
                 .child(body),
         )
+        .children(unterminated_source)
+}
+
+/// Shows the whole source of an unterminated block below its best-effort render.
+///
+/// Such a block runs to the end of the message, so it can hold ordinary text that the math
+/// or Mermaid parser skips or distorts. The source keeps all of it readable.
+fn render_unterminated_source(
+    id_suffix: &str,
+    source: &str,
+    p: ShalePalette,
+    mono: &SharedString,
+) -> impl IntoElement + use<> {
+    let source = SharedString::from(source.to_owned());
+    div()
+        .id(SharedString::from(format!("source-{id_suffix}")))
+        .test_support()
+        .aria_label(source.clone())
+        .w_full()
+        .px(px(14.))
+        .py(px(10.))
+        .border_t_1()
+        .border_color(p.border_subtle)
+        .font_family(mono.clone())
+        .text_size(px(12.))
+        .line_height(px(18.))
+        .text_color(p.muted_foreground)
+        .child(source)
 }
 
 /// Translates a [`MathNode`] AST into crisp nested GPUI flex/box primitives with real
@@ -1364,7 +1435,7 @@ pub(crate) fn compute_mermaid_canvas_metrics(
 /// Renders a Mermaid fenced block natively in GPUI using [`parse_and_layout_mermaid`],
 /// painting directional edges/arrowheads on a GPUI `canvas` and placing styled `LayoutNode`
 /// cards/pills at deterministic coordinates. Degrades cleanly on malformed syntax.
-/// An unterminated block draws whatever part of the diagram arrived.
+/// An unterminated block draws whatever part of the diagram arrived, with its source below.
 pub(crate) fn render_mermaid_diagram_card(
     row_ix: usize,
     block_idx: usize,
@@ -1453,6 +1524,8 @@ pub(crate) fn render_mermaid_diagram_card_with_id_suffix(
 
     let diagram_body = render_mermaid_canvas(graph, metrics, id_suffix, p, &mono);
     let mono_hint = mono.clone();
+    let unterminated_source = (progress == BlockProgress::Unterminated)
+        .then(|| render_unterminated_source(&format!("mermaid-{id_suffix}"), trimmed, p, &mono));
 
     v_flex()
         .id(card_id)
@@ -1554,6 +1627,7 @@ pub(crate) fn render_mermaid_diagram_card_with_id_suffix(
                 ),
         )
         .child(diagram_body)
+        .children(unterminated_source)
         .into_any_element()
 }
 
@@ -2290,7 +2364,10 @@ mod tests {
             r"\frac{1}{x",
             "E = mc^2",
             "a_1 + a_2\n+ a_3",
-            r"\text{cost} = \$5",
+            r"\text{total cost} = \$5",
+            r"\begin{aligned} x &= 1 \\",
+            r"x \in \{a, b",
+            r"y = \text{number of",
         ] {
             assert!(looks_like_partial_formula(formula), "{formula:?}");
         }
@@ -2300,6 +2377,10 @@ mod tests {
             "is a lot of money",
             "x = 1\n\nThe next paragraph is prose.",
             "a = $5 and more",
+            "E = mc^2\nHere m is the mass and c is the speed of light in a vacuum.",
+            "= process ID of the current shell",
+            r"\frac{1}{x and the rest is prose",
+            "x = 1 это формула",
         ] {
             assert!(!looks_like_partial_formula(prose), "{prose:?}");
         }

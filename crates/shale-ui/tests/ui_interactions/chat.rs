@@ -662,9 +662,10 @@ fn unclosed_math_card_wraps_long_text_at_900x600(cx: &mut TestAppContext) {
     state.sidebar_collapsed = false;
     let conv = Conversation::new("Unclosed Math");
     let conv_id = conv.id;
-    let long_line = "alpha beta gamma delta ".repeat(25);
+    // The relation must not turn the words into a formula, which would not wrap.
+    let long_line = "alpha = beta gamma delta ".repeat(25);
     let mut messages: Vec<Message> = Vec::new();
-    for body in ["x + y", long_line.trim()] {
+    for body in ["alpha = beta", long_line.trim()] {
         let user = Message::user(conv_id, messages.last().map(|m| m.id), "Explain.");
         let reply = Message::assistant(
             conv_id,
@@ -1857,6 +1858,69 @@ fn unclosed_math_and_mermaid_cards_stop_streaming_when_the_reply_stops(cx: &mut 
             for part in stopped_parts {
                 assert!(label.contains(part), "{label:?} must contain {part:?}");
             }
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn text_after_an_unclosed_block_stays_readable_when_the_reply_ends(cx: &mut TestAppContext) {
+    let mermaid =
+        "sequenceDiagram\n    Alice->>Bob: Hello\n\nBob must be online before Alice sends.";
+    let formula = r"\alpha + \beta";
+    let prose = "E = mc^2\nHere m is the mass and c is the speed of light in a vacuum.";
+    // Each case: reply, id and label of the element that shows the whole source.
+    let cases = [
+        (
+            format!("```mermaid\n{mermaid}"),
+            "source-mermaid-r1-b0",
+            mermaid.to_owned(),
+        ),
+        // Text behind the closing backticks keeps the fence open.
+        (
+            format!("```mermaid\n{mermaid}\n``` Done."),
+            "source-mermaid-r1-b0",
+            format!("{mermaid}\n``` Done."),
+        ),
+        (
+            format!("$$\n{formula}"),
+            "source-math-r1-b0",
+            formula.to_owned(),
+        ),
+        // Prose is not typeset, so the card itself shows the source.
+        (
+            format!("$$\n{prose}"),
+            "math-card-r1-b0",
+            format!("Math · unterminated: {prose}"),
+        ),
+        (
+            "$$ = process ID of the current shell".to_owned(),
+            "math-card-r1-b0",
+            "Math · unterminated: = process ID of the current shell".to_owned(),
+        ),
+    ];
+    for (content, id, expected) in cases {
+        let (handle, view, conversation_id, message_id) = mount_streaming_reply(cx, &content);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            view.update(cx, |v, cx| {
+                v.apply_core_event(
+                    CoreEvent::StreamFinished {
+                        conversation_id,
+                        message_id,
+                        usage: None,
+                        latency: None,
+                        status: MessageStatus::Complete,
+                    },
+                    window,
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+            let shown = window.find(id);
+            assert_eq!(shown.label(), Some(expected.as_str()), "{content:?}");
+            let height: f32 = shown.bounds().size.height.into();
+            assert!(height > 0., "{content:?}");
         })
         .unwrap();
     }
