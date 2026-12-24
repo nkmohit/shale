@@ -8,15 +8,15 @@ use std::sync::{Arc, Condvar, Mutex};
 
 use std::time::{Duration, Instant};
 
-use shale_app::{CoreEventReceiver, EngineConfig, EngineHandle, ShaleEngine};
+use shale_app::{EngineConfig, EngineHandle, ShaleEngine};
 
 use shale_bench::{
     DEFAULT_SEED, MOCK_ARENA_MODELS, MockServerConfig, expected_response_tokens, spawn_mock_server,
 };
 
 use shale_core::{
-    AppCommand, Conversation, ConversationId, CoreEvent, Message, MessageStatus, ModelParams,
-    NotificationLevel, ProviderConfig, ProviderKind, SecretKey, SecretStore,
+    AppCommand, Conversation, ConversationId, CoreEvent, Message, MessageId, MessageStatus,
+    ModelParams, NotificationLevel, ProviderConfig, ProviderKind, SecretKey, SecretStore, WindowId,
 };
 
 use shale_store::{MemorySecretStore, Store};
@@ -27,8 +27,9 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use tokio::net::TcpListener;
 
-use tokio::sync::Notify;
+use tokio::sync::{Notify, mpsc};
 
+mod compaction_races;
 mod conversation_switching;
 mod search_keychain_and_persistence;
 mod stream_supersede_and_delete;
@@ -44,7 +45,7 @@ fn test_engine_config(stream_persist_interval: Duration) -> EngineConfig {
     }
 }
 
-async fn wait_bootstrap(rx: &mut CoreEventReceiver) {
+async fn wait_bootstrap(rx: &mut mpsc::UnboundedReceiver<CoreEvent>) {
     let mut got_convs = false;
     let mut got_providers = false;
     let mut got_cost = false;
@@ -62,7 +63,11 @@ async fn wait_bootstrap(rx: &mut CoreEventReceiver) {
     .expect("bootstrap did not complete in time");
 }
 
-async fn recv_until<F, T>(rx: &mut CoreEventReceiver, timeout: Duration, mut pred: F) -> T
+async fn recv_until<F, T>(
+    rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
+    timeout: Duration,
+    mut pred: F,
+) -> T
 where
     F: FnMut(CoreEvent) -> Option<T>,
 {
@@ -80,7 +85,7 @@ where
 
 async fn configure_openai_compat_provider(
     handle: &EngineHandle,
-    rx: &mut CoreEventReceiver,
+    rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
     base_url: String,
 ) {
     let mut cfg = ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);

@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use serde_json::json;
-use shale_app::{CoreEventReceiver, EngineConfig, ShaleEngine};
+use shale_app::{EngineConfig, ShaleEngine};
 use shale_core::{
     AppCommand, Conversation, ConversationTree, CoreEvent, CostPeriod, ExportFormat, Message,
     MessageStatus, NotificationLevel, ProviderConfig, ProviderKind, SecretKey, SecretStore,
@@ -18,7 +18,7 @@ use shale_store::secrets::checkpoint_store_wal;
 use shale_store::{MemorySecretStore, Store};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Notify;
+use tokio::sync::{Notify, mpsc};
 
 fn test_engine_config() -> EngineConfig {
     EngineConfig {
@@ -31,7 +31,7 @@ fn test_engine_config() -> EngineConfig {
     }
 }
 
-async fn wait_bootstrap(rx: &mut CoreEventReceiver) {
+async fn wait_bootstrap(rx: &mut mpsc::UnboundedReceiver<CoreEvent>) {
     let mut got_convs = false;
     let mut got_providers = false;
     let mut got_cost = false;
@@ -49,7 +49,11 @@ async fn wait_bootstrap(rx: &mut CoreEventReceiver) {
     .expect("bootstrap did not complete in time");
 }
 
-async fn recv_until<F, T>(rx: &mut CoreEventReceiver, timeout: Duration, mut pred: F) -> T
+async fn recv_until<F, T>(
+    rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
+    timeout: Duration,
+    mut pred: F,
+) -> T
 where
     F: FnMut(CoreEvent) -> Option<T>,
 {
@@ -477,6 +481,7 @@ async fn export_conversation_deduplicates_and_drains_on_shutdown() {
             conversation_id: conv_id,
             format: ExportFormat::Markdown,
             destination_path: dest.clone(),
+            overwrite_existing: false,
         })
         .expect("send export 1");
     handle
@@ -484,6 +489,7 @@ async fn export_conversation_deduplicates_and_drains_on_shutdown() {
             conversation_id: conv_id,
             format: ExportFormat::Markdown,
             destination_path: dest,
+            overwrite_existing: false,
         })
         .expect("send export 2");
 

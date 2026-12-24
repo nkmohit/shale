@@ -342,11 +342,11 @@ pub trait Transport: Send + Sync + 'static {
 /// Maximum number of leading bytes retained from an oversized line so callers
 /// (such as the stdio reader) can inspect the header (e.g. JSON-RPC `id`)
 /// without buffering the entire line.
-pub(crate) const OVERSIZED_PREFIX_BYTES: usize = 512;
+pub const OVERSIZED_PREFIX_BYTES: usize = 512;
 
 /// Outcome of a bounded line read.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum LineRead {
+pub enum LineRead {
     /// A complete line (without the trailing newline).
     Line(Vec<u8>),
     /// A line longer than the cap; its body was discarded. Holds the total
@@ -360,7 +360,7 @@ pub(crate) enum LineRead {
 ///
 /// Longer lines are consumed and discarded so a misbehaving server cannot
 /// exhaust memory, while the stream stays correctly framed afterwards.
-pub(crate) async fn read_line_capped<R>(reader: &mut R, cap: usize) -> std::io::Result<LineRead>
+pub async fn read_line_capped<R>(reader: &mut R, cap: usize) -> std::io::Result<LineRead>
 where
     R: AsyncBufRead + Unpin,
 {

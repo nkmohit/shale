@@ -4,12 +4,13 @@
 use std::sync::Arc;
 use std::time::Duration;
 
-use shale_app::{CoreEventReceiver, EngineConfig, EngineHandle, ShaleEngine};
+use shale_app::{EngineConfig, EngineHandle, ShaleEngine};
 use shale_core::{
     AppCommand, AppPreferences, AutoTitleMode, Conversation, CoreEvent, CostPeriod, Message,
     MessageStatus, ModelParams, ProviderKind, SpendScope, TokenUsage,
 };
 use shale_store::{MemorySecretStore, Store};
+use tokio::sync::mpsc;
 
 fn test_engine_config() -> EngineConfig {
     EngineConfig {
@@ -22,7 +23,7 @@ fn test_engine_config() -> EngineConfig {
     }
 }
 
-fn spawn_test_engine() -> (EngineHandle, CoreEventReceiver, Arc<Store>) {
+fn spawn_test_engine() -> (EngineHandle, mpsc::UnboundedReceiver<CoreEvent>, Arc<Store>) {
     let secrets = Arc::new(MemorySecretStore::new());
     let store =
         Arc::new(Store::open_in_memory(Arc::clone(&secrets) as _).expect("in-memory store"));
@@ -35,7 +36,11 @@ fn spawn_test_engine() -> (EngineHandle, CoreEventReceiver, Arc<Store>) {
     (handle, rx, store)
 }
 
-async fn recv_matching<F>(rx: &mut CoreEventReceiver, timeout: Duration, mut pred: F) -> CoreEvent
+async fn recv_matching<F>(
+    rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
+    timeout: Duration,
+    mut pred: F,
+) -> CoreEvent
 where
     F: FnMut(&CoreEvent) -> bool,
 {

@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use serde_json::Value;
-use shale_app::{CoreEventReceiver, EngineConfig, ShaleEngine};
+use shale_app::{EngineConfig, ShaleEngine};
 use shale_core::{
     AppCommand, ConversationId, CoreEvent, McpServerConfig, McpServerStatus, McpTransport,
     MessageStatus, ModelParams, NotificationLevel, ProviderConfig, ProviderKind, SecretKey,
@@ -18,9 +18,13 @@ use shale_core::{
 use shale_store::{MemorySecretStore, Store};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, mpsc};
 
-async fn recv_until<F, T>(rx: &mut CoreEventReceiver, timeout: Duration, mut pred: F) -> T
+async fn recv_until<F, T>(
+    rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
+    timeout: Duration,
+    mut pred: F,
+) -> T
 where
     F: FnMut(CoreEvent) -> Option<T>,
 {
@@ -47,7 +51,7 @@ fn test_engine_config() -> EngineConfig {
     }
 }
 
-async fn wait_bootstrap(rx: &mut CoreEventReceiver) {
+async fn wait_bootstrap(rx: &mut mpsc::UnboundedReceiver<CoreEvent>) {
     let mut got_convs = false;
     let mut got_providers = false;
     let mut got_cost = false;
@@ -179,7 +183,7 @@ for raw in sys.stdin:
 
 async fn connect_mcp(
     handle: &shale_app::EngineHandle,
-    rx: &mut CoreEventReceiver,
+    rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
     cfg: McpServerConfig,
 ) {
     let server_id = cfg.id.clone();

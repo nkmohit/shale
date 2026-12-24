@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use shale_app::{CoreEventReceiver, EngineConfig, ShaleEngine};
+use shale_app::{EngineConfig, ShaleEngine};
 use shale_core::{
     AppCommand, Conversation, ConversationTree, CoreEvent, ExportFormat, Message, MessageStatus,
     ModelParams, ProviderConfig, ProviderKind, SecretKey,
@@ -18,9 +18,13 @@ use shale_core::{
 use shale_store::{MemorySecretStore, Store, export_conversation_json};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Mutex;
+use tokio::sync::{Mutex, mpsc};
 
-async fn recv_until<F, T>(rx: &mut CoreEventReceiver, timeout: Duration, mut pred: F) -> T
+async fn recv_until<F, T>(
+    rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
+    timeout: Duration,
+    mut pred: F,
+) -> T
 where
     F: FnMut(CoreEvent) -> Option<T>,
 {
@@ -48,7 +52,7 @@ fn test_engine_config(export_dir: Option<std::path::PathBuf>) -> EngineConfig {
     }
 }
 
-async fn wait_bootstrap(rx: &mut CoreEventReceiver) {
+async fn wait_bootstrap(rx: &mut mpsc::UnboundedReceiver<CoreEvent>) {
     let mut got_convs = false;
     let mut got_providers = false;
     let mut got_cost = false;
@@ -158,7 +162,7 @@ async fn spawn_mock_openai_server() -> (String, Arc<Mutex<Vec<Value>>>) {
 
 async fn configure_provider(
     handle: &shale_app::EngineHandle,
-    rx: &mut CoreEventReceiver,
+    rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
     base_url: String,
 ) {
     let mut cfg = ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
@@ -493,6 +497,7 @@ async fn cached_tree_eliminates_reloads_across_send_branch_edit_regenerate_fork_
             conversation_id: conv_id,
             format: ExportFormat::Json,
             destination_path: "cached-export.json".into(),
+            overwrite_existing: false,
         })
         .expect("export");
     recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {

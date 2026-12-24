@@ -49,6 +49,7 @@ fn user_msg() -> Message {
 }
 
 struct Collected {
+    text: String,
     calls: Vec<(String, Value)>,
     finish: Option<FinishReason>,
 }
@@ -64,10 +65,12 @@ async fn collect(kind: ProviderKind, base_url: String, model: &str) -> Collected
         .stream_chat(req, CancellationToken::new())
         .await
         .expect("stream");
+    let mut text = String::new();
     let mut calls = Vec::new();
     let mut finish = None;
     while let Some(item) = stream.next().await {
         match item.expect("stream item") {
+            StreamPart::Text(delta) => text.push_str(&delta),
             StreamPart::ToolCall {
                 name, arguments, ..
             } => calls.push((name, arguments)),
@@ -75,7 +78,11 @@ async fn collect(kind: ProviderKind, base_url: String, model: &str) -> Collected
             _ => {}
         }
     }
-    Collected { calls, finish }
+    Collected {
+        text,
+        calls,
+        finish,
+    }
 }
 
 #[tokio::test]
@@ -407,6 +414,165 @@ async fn gemini_safety_in_a_later_chunk_stays_content_filter() {
     .await;
 
     assert_eq!(got.finish, Some(FinishReason::ContentFilter));
+    assert_eq!(
+        got.calls,
+        vec![("write_file".into(), json!({"path": "notes.txt"}))]
+    );
+}
+
+#[tokio::test]
+async fn anthropic_context_window_exceeded_with_valid_tool_use_stays_length() {
+    let app = Router::new().route(
+        "/v1/messages",
+        post(|| async {
+            sse_response(concat!(
+                "event: content_block_start\n",
+                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_ctx\",\"name\":\"write_file\",\"input\":{}}}\n\n",
+                "event: content_block_delta\n",
+                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"notes.txt\\\"}\"}}\n\n",
+                "event: content_block_stop\n",
+                "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                "event: message_delta\n",
+                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"model_context_window_exceeded\"},\"usage\":{\"output_tokens\":40}}\n\n",
+                "event: message_stop\n",
+                "data: {\"type\":\"message_stop\"}\n\n"
+            ))
+        }),
+    );
+    let base = spawn_mock(app).await;
+    let got = collect(
+        ProviderKind::Anthropic,
+        format!("{base}/v1"),
+        "claude-sonnet-4-5",
+    )
+    .await;
+
+    assert_eq!(got.finish, Some(FinishReason::Length));
+    assert_eq!(
+        got.calls,
+        vec![("write_file".into(), json!({"path": "notes.txt"}))]
+    );
+}
+
+#[tokio::test]
+async fn anthropic_empty_tool_input_cut_off_by_context_window_is_not_an_object() {
+    let app = Router::new().route(
+        "/v1/messages",
+        post(|| async {
+            sse_response(concat!(
+                "event: content_block_start\n",
+                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_ctx_empty\",\"name\":\"write_file\",\"input\":{}}}\n\n",
+                "event: content_block_stop\n",
+                "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                "event: message_delta\n",
+                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"model_context_window_exceeded\"},\"usage\":{\"output_tokens\":8}}\n\n",
+                "event: message_stop\n",
+                "data: {\"type\":\"message_stop\"}\n\n"
+            ))
+        }),
+    );
+    let base = spawn_mock(app).await;
+    let got = collect(
+        ProviderKind::Anthropic,
+        format!("{base}/v1"),
+        "claude-sonnet-4-5",
+    )
+    .await;
+
+    assert_eq!(got.finish, Some(FinishReason::Length));
+    assert_eq!(
+        got.calls,
+        vec![("write_file".into(), Value::String(String::new()))]
+    );
+}
+
+#[tokio::test]
+async fn anthropic_context_window_exceeded_text_only_finishes_as_length() {
+    let app = Router::new().route(
+        "/v1/messages",
+        post(|| async {
+            sse_response(concat!(
+                "event: content_block_start\n",
+                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n",
+                "event: content_block_delta\n",
+                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"Partial answer before window limit\"}}\n\n",
+                "event: content_block_stop\n",
+                "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                "event: message_delta\n",
+                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"model_context_window_exceeded\"},\"usage\":{\"output_tokens\":16}}\n\n",
+                "event: message_stop\n",
+                "data: {\"type\":\"message_stop\"}\n\n"
+            ))
+        }),
+    );
+    let base = spawn_mock(app).await;
+    let got = collect(
+        ProviderKind::Anthropic,
+        format!("{base}/v1"),
+        "claude-sonnet-4-5",
+    )
+    .await;
+
+    assert_eq!(got.finish, Some(FinishReason::Length));
+    assert_eq!(got.text, "Partial answer before window limit");
+    assert!(got.calls.is_empty());
+}
+
+#[tokio::test]
+async fn anthropic_completed_tool_use_still_finishes_as_tool_calls() {
+    let app = Router::new().route(
+        "/v1/messages",
+        post(|| async {
+            sse_response(concat!(
+                "event: content_block_start\n",
+                "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_ok\",\"name\":\"write_file\",\"input\":{}}}\n\n",
+                "event: content_block_delta\n",
+                "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"path\\\":\\\"notes.txt\\\"}\"}}\n\n",
+                "event: content_block_stop\n",
+                "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                "event: message_delta\n",
+                "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":12}}\n\n",
+                "event: message_stop\n",
+                "data: {\"type\":\"message_stop\"}\n\n"
+            ))
+        }),
+    );
+    let base = spawn_mock(app).await;
+    let got = collect(
+        ProviderKind::Anthropic,
+        format!("{base}/v1"),
+        "claude-sonnet-4-5",
+    )
+    .await;
+
+    assert_eq!(got.finish, Some(FinishReason::ToolCalls));
+    assert_eq!(
+        got.calls,
+        vec![("write_file".into(), json!({"path": "notes.txt"}))]
+    );
+}
+
+#[tokio::test]
+async fn openai_compat_context_window_exceeded_maps_to_length() {
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            sse_response(concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_ctx\",\"type\":\"function\",\"function\":{\"name\":\"write_file\",\"arguments\":\"{\\\"path\\\":\\\"notes.txt\\\"}\"}}]}}]}\n\n",
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"model_context_window_exceeded\"}]}\n\n",
+                "data: [DONE]\n\n"
+            ))
+        }),
+    );
+    let base = spawn_mock(app).await;
+    let got = collect(
+        ProviderKind::OpenAi,
+        format!("{base}/v1"),
+        "claude-sonnet-4-5",
+    )
+    .await;
+
+    assert_eq!(got.finish, Some(FinishReason::Length));
     assert_eq!(
         got.calls,
         vec![("write_file".into(), json!({"path": "notes.txt"}))]

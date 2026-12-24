@@ -23,12 +23,17 @@
 //!   - Headless fallback backend ([`HeadlessBackend`])
 //!   - Deterministic [`MockHotkeyBackend`] + [`MockHotkeyController`] for tests
 
+mod deferred;
 mod keycode;
 mod macos;
 #[cfg(target_os = "macos")]
 mod macos_carbon;
 mod mock;
+#[cfg(target_os = "linux")]
+mod portal_ashpd;
+mod portal_transport;
 mod registry;
+mod request;
 mod shortcut;
 mod status;
 #[cfg(test)]
@@ -47,6 +52,7 @@ mod x11_native;
 
 use std::ops::{BitAnd, BitOr, BitOrAssign};
 
+pub use deferred::DeferredHotkeyDaemon;
 pub use keycode::KeyCode;
 pub use macos::{
     CARBON_EVENT_NOT_HANDLED_ERR, CARBON_HOT_KEY_SIGNATURE, CARBON_NO_ERR, MacOsBackend,
@@ -54,17 +60,19 @@ pub use macos::{
     macos_permission_guidance,
 };
 pub use mock::{MockHotkeyBackend, MockHotkeyController};
+pub use portal_transport::LinuxDbusPortalTransport;
 pub use registry::{DaemonStartOutcome, DaemonState, HotkeyDaemon};
+pub use request::{HotkeyCommand, HotkeyReply, HotkeyRequest, HotkeyRequestSender};
 pub use shortcut::{GlobalShortcut, ShortcutParseError, parse_shortcut, parse_xdg_trigger};
 pub use status::probe_default_hotkey_status;
 pub use types::{
-    BackendAvailability, BackendKind, ConflictReport, HOTKEY_EVENT_CHANNEL_CAPACITY, HotkeyAction,
-    HotkeyBackend, HotkeyError, HotkeyEvent, HotkeyEventSink, RegisteredShortcut,
-    RegistrationFailureReason, ShortcutBinding, hotkey_event_to_core_event,
+    BackendAvailability, BackendKind, ConflictReport, HotkeyAction, HotkeyBackend, HotkeyError,
+    HotkeyEvent, HotkeyEventSink, RegisteredShortcut, RegistrationFailureReason, ShortcutBinding,
+    hotkey_event_to_core_event,
 };
 pub use wayland::{
-    LinuxDbusPortalTransport, LinuxSessionKind, PortalSignal, PortalSignalCallback,
-    PortalTransport, SessionEnv, WaylandPortalBackend, parse_dbus_unix_path,
+    LinuxSessionKind, PortalSignal, PortalSignalCallback, PortalTransport, SessionEnv,
+    WaylandPortalBackend, parse_dbus_unix_path,
 };
 pub use wayland_session::{
     BoundPortalShortcut, PortalRequest, PortalSessionState, PortalShortcutSpec, XdgPortalSession,

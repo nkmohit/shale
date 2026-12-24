@@ -6,7 +6,8 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use shale_app::{EngineHandle, HotkeyDaemon};
+use gpui::App;
+use shale_app::{DeferredHotkeyDaemon, EngineHandle};
 use shale_store::Store;
 use shale_store::secrets::{IntegrityCheckCancel, checkpoint_store_wal};
 use tokio::runtime::Runtime;
@@ -18,6 +19,31 @@ const ENGINE_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Maximum wait for Tokio blocking threads during final runtime shutdown.
 const RUNTIME_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Maximum grace period to wait for an in-flight background global hotkey
+/// startup thread to settle and unregister cleanly during shutdown.
+const HOTKEY_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Longest the UI thread blocks in the GPUI quit callback while the engine drains.
+///
+/// Covers [`ENGINE_DRAIN_TIMEOUT`] plus [`RUNTIME_SHUTDOWN_TIMEOUT`] and leaves
+/// room for the WAL checkpoint, while staying under the roughly 5 s Windows
+/// allows an application to handle `WM_ENDSESSION` before killing it. Only the
+/// hotkey thread join, which runs after all data is persisted, can exceed it.
+const QUIT_CALLBACK_DRAIN_TIMEOUT: Duration = Duration::from_millis(4_500);
+
+/// Extra time for the shutdown worker to report that it has finished.
+const SHUTDOWN_REPORT_MARGIN: Duration = Duration::from_secs(1);
+
+/// Longest a shutdown that is making progress can take: the wait in the quit
+/// callback, then the one in [`ShutdownCoordinator::wait_finished`] after GPUI's
+/// event loop has returned.
+#[cfg(unix)]
+pub(crate) const LONGEST_CLEAN_SHUTDOWN_MILLIS: u128 = QUIT_CALLBACK_DRAIN_TIMEOUT.as_millis()
+    + ENGINE_DRAIN_TIMEOUT.as_millis()
+    + RUNTIME_SHUTDOWN_TIMEOUT.as_millis()
+    + HOTKEY_SHUTDOWN_TIMEOUT.as_millis()
+    + SHUTDOWN_REPORT_MARGIN.as_millis();
 
 /// Environment variable set by `shale-bench compare` to capture exact first-frame
 /// startup readiness without polling window managers or fabricating timers.
@@ -56,6 +82,8 @@ pub(crate) fn write_bench_ready_file(path: &Path) -> std::io::Result<()> {
 
 struct ShutdownResources {
     engine_handle: EngineHandle,
+    hotkey_daemon: Arc<DeferredHotkeyDaemon>,
+    hotkey_shutdown_timeout: Duration,
     runtime: Runtime,
     store: Arc<Store>,
 }
@@ -66,13 +94,15 @@ struct ShutdownResources {
 pub(crate) struct ShutdownCoordinator {
     ui_stop: CancellationToken,
     integrity_cancel: IntegrityCheckCancel,
-    /// Kept separate from [`ShutdownResources`] so [`HotkeyDaemon::shutdown`]
-    /// always runs synchronously on the calling (main/UI) thread before
-    /// spawning the background `"shale-shutdown"` worker. macOS Carbon
-    /// HIToolbox (`UnregisterEventHotKey`, `RemoveEventHandler`) is
-    /// main-thread-only and must never run concurrently with Carbon event
-    /// dispatch from a background thread.
-    hotkey_daemon: Mutex<Option<HotkeyDaemon>>,
+    /// Shared with [`ShutdownResources`] so synchronous teardown of an
+    /// already-ready [`DeferredHotkeyDaemon`] always runs on the calling
+    /// (main/UI) thread before spawning the background `"shale-shutdown"`
+    /// worker (macOS Carbon HIToolbox `UnregisterEventHotKey` /
+    /// `RemoveEventHandler` are main-thread-only), while any still-in-flight
+    /// background startup is signaled non-blockingly and drained/joined by
+    /// `"shale-shutdown"`.
+    hotkey_daemon: Arc<DeferredHotkeyDaemon>,
+    hotkey_shutdown_timeout: Duration,
     resources: Mutex<Option<ShutdownResources>>,
     finished: (Mutex<bool>, Condvar),
 }
@@ -80,16 +110,35 @@ pub(crate) struct ShutdownCoordinator {
 impl ShutdownCoordinator {
     pub(crate) fn new(
         engine_handle: EngineHandle,
-        hotkey_daemon: HotkeyDaemon,
+        hotkey_daemon: Arc<DeferredHotkeyDaemon>,
+        runtime: Runtime,
+        store: Arc<Store>,
+    ) -> Arc<Self> {
+        Self::with_hotkey_timeout(
+            engine_handle,
+            hotkey_daemon,
+            HOTKEY_SHUTDOWN_TIMEOUT,
+            runtime,
+            store,
+        )
+    }
+
+    pub(crate) fn with_hotkey_timeout(
+        engine_handle: EngineHandle,
+        hotkey_daemon: Arc<DeferredHotkeyDaemon>,
+        hotkey_shutdown_timeout: Duration,
         runtime: Runtime,
         store: Arc<Store>,
     ) -> Arc<Self> {
         Arc::new(Self {
             ui_stop: CancellationToken::new(),
             integrity_cancel: IntegrityCheckCancel::new(),
-            hotkey_daemon: Mutex::new(Some(hotkey_daemon)),
+            hotkey_daemon: Arc::clone(&hotkey_daemon),
+            hotkey_shutdown_timeout,
             resources: Mutex::new(Some(ShutdownResources {
                 engine_handle,
+                hotkey_daemon,
+                hotkey_shutdown_timeout,
                 runtime,
                 store,
             })),
@@ -105,24 +154,23 @@ impl ShutdownCoordinator {
         self.integrity_cancel.clone()
     }
 
-    /// Signals UI tasks to stop, shuts down the global hotkey daemon
-    /// synchronously on the calling (main/UI) thread, interrupts any in-flight
+    /// Signals UI tasks to stop, shuts down any ready global hotkey daemon
+    /// synchronously on the calling (main/UI) thread (or marks in-flight
+    /// deferred startup for immediate teardown), interrupts any in-flight
     /// background SQLite integrity check, and launches clean engine drain +
-    /// WAL checkpoint on a dedicated background thread (idempotent).
+    /// WAL checkpoint + hotkey thread join on a dedicated background thread
+    /// (idempotent).
     pub(crate) fn begin_shutdown(self: &Arc<Self>) {
         self.ui_stop.cancel();
         self.integrity_cancel.cancel();
 
-        // Shut down the global hotkey daemon synchronously on the calling
-        // (main) thread BEFORE spawning `"shale-shutdown"` so macOS Carbon
-        // HIToolbox teardown is serialized with Carbon event dispatch.
-        let taken_hotkey = {
-            let mut guard = self.hotkey_daemon.lock().unwrap_or_else(|e| e.into_inner());
-            guard.take()
-        };
-        if let Some(mut hotkey_daemon) = taken_hotkey
-            && let Err(err) = hotkey_daemon.shutdown()
-        {
+        // Shut down an already-ready global hotkey daemon synchronously on the
+        // calling (main) thread BEFORE spawning `"shale-shutdown"` so macOS
+        // Carbon HIToolbox teardown is serialized with Carbon event dispatch.
+        // If background hotkey startup is still in flight, this marks shutdown
+        // non-blockingly so the init thread unregisters cleanly on completion
+        // and `"shale-shutdown"` waits/joins it within its grace timeout.
+        if let Err(err) = self.hotkey_daemon.request_shutdown() {
             tracing::warn!(error = %err, "global hotkey daemon shutdown reported an error");
         }
 
@@ -164,7 +212,16 @@ impl ShutdownCoordinator {
 
     /// Blocks until the clean shutdown sequence has finished (bounded safety timeout).
     pub(crate) fn wait_finished(&self) {
-        let max_wait = ENGINE_DRAIN_TIMEOUT + RUNTIME_SHUTDOWN_TIMEOUT + Duration::from_secs(1);
+        self.wait_finished_for(
+            ENGINE_DRAIN_TIMEOUT
+                + RUNTIME_SHUTDOWN_TIMEOUT
+                + self.hotkey_shutdown_timeout
+                + SHUTDOWN_REPORT_MARGIN,
+        );
+    }
+
+    /// Blocks until the clean shutdown sequence has finished or `max_wait` elapses.
+    fn wait_finished_for(&self, max_wait: Duration) {
         let (lock, cvar) = &self.finished;
         let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
         let deadline = std::time::Instant::now() + max_wait;
@@ -195,9 +252,60 @@ impl ShutdownCoordinator {
     }
 }
 
+/// Registers the GPUI hooks that drain the engine when the last window closes
+/// or the application quits.
+pub(crate) fn install_quit_hooks(cx: &mut App, shutdown: &Arc<ShutdownCoordinator>) {
+    // Trigger clean engine shutdown and app exit immediately when the
+    // last window closes (even when idle with no incoming CoreEvents).
+    let close_shutdown = Arc::clone(shutdown);
+    cx.on_window_closed(move |cx, _window_id| {
+        if cx.windows().is_empty() {
+            close_shutdown.begin_shutdown();
+            cx.quit();
+        }
+    })
+    .detach();
+
+    // The drain must finish inside this callback, not in the future it returns.
+    // GPUI polls that future for only 200 ms, and then `applicationWillTerminate:`
+    // on macOS and `WM_ENDSESSION` on Windows call `exit()` without returning
+    // from `Application::run`. The callback itself has no deadline on any
+    // platform, and by now the application is quitting, so blocking the UI
+    // thread for the bounded drain costs no interactivity.
+    let quit_shutdown = Arc::clone(shutdown);
+    cx.on_app_quit(move |_cx| {
+        quit_shutdown.begin_shutdown();
+        quit_shutdown.wait_finished_for(QUIT_CALLBACK_DRAIN_TIMEOUT);
+        std::future::ready(())
+    })
+    .detach();
+}
+
+/// Quits the application cleanly once `watcher` reports a termination signal.
+#[cfg(unix)]
+pub(crate) fn quit_on_termination_signal(
+    cx: &mut App,
+    shutdown: &Arc<ShutdownCoordinator>,
+    watcher: crate::termination_signals::TerminationSignalReceiver,
+) {
+    let shutdown = Arc::clone(shutdown);
+    cx.spawn(async move |cx| {
+        // An error means the watcher thread is gone, so no signal will arrive.
+        if watcher.await.is_ok() {
+            // `begin_shutdown` must run here, on the main thread, because macOS
+            // hotkey teardown is main-thread-only.
+            shutdown.begin_shutdown();
+            cx.update(|cx| cx.quit());
+        }
+    })
+    .detach();
+}
+
 fn execute_clean_shutdown(resources: ShutdownResources) {
     let ShutdownResources {
         engine_handle,
+        hotkey_daemon,
+        hotkey_shutdown_timeout,
         runtime,
         store,
     } = resources;
@@ -225,10 +333,10 @@ fn execute_clean_shutdown(resources: ShutdownResources) {
         );
     }
 
-    // 3. Shut down the Tokio runtime cleanly once async teardown has drained.
+    // 2. Shut down the Tokio runtime cleanly once async teardown has drained.
     runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
 
-    // 4. Flush and truncate SQLite WAL frames into the main DB file before exit.
+    // 3. Flush and truncate SQLite WAL frames into the main DB file before exit.
     match checkpoint_store_wal(&store) {
         Ok(report) => {
             tracing::debug!(
@@ -244,13 +352,23 @@ fn execute_clean_shutdown(resources: ShutdownResources) {
     }
 
     drop(store);
+
+    // 4. Drain and join any background global hotkey startup thread within a
+    //    bounded grace window (after engine drain and WAL checkpoint so an
+    //    unresponsive Wayland portal never delays data persistence).
+    if !hotkey_daemon.wait_shutdown(hotkey_shutdown_timeout) {
+        tracing::warn!(
+            timeout_ms = hotkey_shutdown_timeout.as_millis(),
+            "in-flight global hotkey startup did not settle within shutdown grace window"
+        );
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use shale_app::cli::open_store_with_recovery;
-    use shale_app::{EngineConfig, ShaleEngine};
+    use shale_app::{EngineConfig, HotkeyDaemon, ShaleEngine};
     use shale_core::SecretStore;
     use shale_store::MemorySecretStore;
     use tokio::runtime::Builder as RuntimeBuilder;
@@ -282,11 +400,12 @@ mod tests {
         let (mock_backend, controller) =
             shale_app::MockHotkeyBackend::new(shale_app::Platform::Linux);
         let (mut hotkey_daemon, _hotkey_rx) = HotkeyDaemon::new(Box::new(mock_backend));
-        hotkey_daemon.start_with_quick_ask();
+        let outcome = hotkey_daemon.start_with_quick_ask();
         assert_eq!(controller.active_bindings().len(), 1);
         assert_eq!(controller.stopped_count(), 0);
 
-        let coord = ShutdownCoordinator::new(handle, hotkey_daemon, runtime, store);
+        let deferred_hotkey = DeferredHotkeyDaemon::from_started(hotkey_daemon, outcome);
+        let coord = ShutdownCoordinator::new(handle, deferred_hotkey, runtime, store);
         let ui_stop = coord.ui_stop_token();
         assert!(!ui_stop.is_cancelled());
 
@@ -386,9 +505,10 @@ mod tests {
         let (mut hotkey_daemon, _hotkey_rx) = HotkeyDaemon::new(Box::new(ThreadRecordingBackend {
             stop_threads: Arc::clone(&stop_threads),
         }));
-        hotkey_daemon.start_with_quick_ask();
+        let outcome = hotkey_daemon.start_with_quick_ask();
 
-        let coord = ShutdownCoordinator::new(handle, hotkey_daemon, runtime, store);
+        let deferred_hotkey = DeferredHotkeyDaemon::from_started(hotkey_daemon, outcome);
+        let coord = ShutdownCoordinator::new(handle, deferred_hotkey, runtime, store);
         let caller_tid = thread::current().id();
 
         // begin_shutdown() must stop the hotkey daemon synchronously on the caller thread
@@ -406,6 +526,247 @@ mod tests {
             assert_eq!(recorded.as_slice(), &[caller_tid]);
         }
         Ok(())
+    }
+
+    #[test]
+    fn shutdown_coordinator_drains_in_flight_deferred_hotkey_startup_cleanly() -> anyhow::Result<()>
+    {
+        use std::sync::mpsc as std_mpsc;
+
+        let dir = tempfile::tempdir()?;
+        let db_path = dir.path().join("shutdown_in_flight_hotkey.db");
+        let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+        let opened = open_store_with_recovery(&db_path, Arc::clone(&secrets))?;
+        let store = opened.store;
+
+        let conv = shale_core::Conversation::new("In-Flight Hotkey Test");
+        store.create_conversation(&conv)?;
+
+        let runtime = RuntimeBuilder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        let engine_cfg = EngineConfig {
+            auto_detect_local: false,
+            rss_poll_interval: Duration::from_secs(60),
+            ..EngineConfig::default()
+        };
+        let (handle, _event_rx) =
+            ShaleEngine::spawn_on(runtime.handle(), Arc::clone(&store), secrets, engine_cfg);
+
+        let (entered_tx, entered_rx) = std_mpsc::channel::<()>();
+        let (release_tx, release_rx) = std_mpsc::channel::<()>();
+        let (mock_backend, controller) =
+            shale_app::MockHotkeyBackend::new(shale_app::Platform::Linux);
+
+        let start_elapsed = std::time::Instant::now();
+        let (deferred_hotkey, _hotkey_rx) = DeferredHotkeyDaemon::spawn_with_factory(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+            Box::new(mock_backend)
+        });
+        // Cold-start path must return immediately without waiting on backend setup.
+        assert!(start_elapsed.elapsed() < Duration::from_millis(100));
+
+        // Confirm background hotkey startup thread is actively in flight.
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("background hotkey init thread should enter factory");
+        assert!(!deferred_hotkey.is_ready());
+
+        let coord = ShutdownCoordinator::new(handle, Arc::clone(&deferred_hotkey), runtime, store);
+
+        // begin_shutdown() must NOT block the caller/UI thread while startup is in flight.
+        let begin_start = std::time::Instant::now();
+        coord.begin_shutdown();
+        assert!(begin_start.elapsed() < Duration::from_millis(100));
+
+        // Unblock the slow startup; the background init thread must immediately tear
+        // down the newly started daemon and settle cleanly before wait_finished returns.
+        release_tx.send(()).expect("unblock slow hotkey factory");
+        coord.wait_finished();
+
+        assert!(deferred_hotkey.is_stopped());
+        assert_eq!(controller.stopped_count(), 1);
+        assert!(controller.active_bindings().is_empty());
+
+        let reopened_store = Store::open(&db_path, Arc::new(MemorySecretStore::new()))?;
+        assert!(reopened_store.conversation_exists(conv.id)?);
+        Ok(())
+    }
+
+    #[test]
+    fn shutdown_coordinator_bounds_wait_when_hotkey_startup_stalls() -> anyhow::Result<()> {
+        use std::sync::mpsc as std_mpsc;
+
+        let dir = tempfile::tempdir()?;
+        let db_path = dir.path().join("shutdown_stalled_hotkey.db");
+        let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+        let opened = open_store_with_recovery(&db_path, Arc::clone(&secrets))?;
+        let store = opened.store;
+
+        let conv = shale_core::Conversation::new("Stalled Hotkey Test");
+        store.create_conversation(&conv)?;
+
+        let runtime = RuntimeBuilder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        let engine_cfg = EngineConfig {
+            auto_detect_local: false,
+            rss_poll_interval: Duration::from_secs(60),
+            ..EngineConfig::default()
+        };
+        let (handle, _event_rx) =
+            ShaleEngine::spawn_on(runtime.handle(), Arc::clone(&store), secrets, engine_cfg);
+
+        let (entered_tx, entered_rx) = std_mpsc::channel::<()>();
+        let (release_tx, release_rx) = std_mpsc::channel::<()>();
+        let (mock_backend, controller) =
+            shale_app::MockHotkeyBackend::new(shale_app::Platform::Linux);
+
+        let (deferred_hotkey, _hotkey_rx) = DeferredHotkeyDaemon::spawn_with_factory(move || {
+            let _ = entered_tx.send(());
+            let _ = release_rx.recv();
+            Box::new(mock_backend)
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("background hotkey init thread should enter factory");
+
+        let coord = ShutdownCoordinator::with_hotkey_timeout(
+            handle,
+            Arc::clone(&deferred_hotkey),
+            Duration::from_millis(80),
+            runtime,
+            store,
+        );
+
+        let shutdown_start = std::time::Instant::now();
+        coord.shutdown_and_wait();
+        let elapsed = shutdown_start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "stalled hotkey startup must not hang shutdown indefinitely (elapsed={elapsed:?})"
+        );
+
+        // SQLite WAL checkpoint still completed even while hotkey startup was stalled.
+        let reopened_store = Store::open(&db_path, Arc::new(MemorySecretStore::new()))?;
+        assert!(reopened_store.conversation_exists(conv.id)?);
+
+        // Release stalled test thread and verify it still cleans up and joins cleanly.
+        let _ = release_tx.send(());
+        assert!(deferred_hotkey.wait_shutdown(Duration::from_secs(2)));
+        assert_eq!(controller.stopped_count(), 1);
+        assert!(controller.active_bindings().is_empty());
+        Ok(())
+    }
+
+    /// GPUI stops waiting for quit futures after 200 ms, and on macOS and at a
+    /// Windows session end the process exits right after that. The engine must
+    /// therefore be drained and the WAL truncated before GPUI polls those futures.
+    #[test]
+    fn app_quit_callback_blocks_until_a_slow_drain_truncated_the_wal() -> anyhow::Result<()> {
+        const DRAIN_DELAY: Duration = Duration::from_millis(700);
+
+        let dir = tempfile::tempdir()?;
+        let db_path = dir.path().join("quit_drain.db");
+        let wal_path = dir.path().join("quit_drain.db-wal");
+        let (coord, store) = coordinator_for_quit_test(&db_path)?;
+        store.create_conversation(&shale_core::Conversation::new("Quit Drain Test"))?;
+        assert!(std::fs::metadata(&wal_path)?.len() > 0);
+
+        // The drain waits for every other store reference before it checkpoints,
+        // so holding one stands for a stream or MCP server that is slow to stop.
+        let cx = gpui::TestAppContext::single();
+        let wal_len_after_hook = Arc::new(Mutex::new(None));
+        cx.update(|cx| {
+            install_quit_hooks(cx, &coord);
+            // GPUI calls quit callbacks in order and polls their futures only
+            // afterwards, so this sees what the hook did before the time limit.
+            // The test executor has no time limit of its own to run into.
+            let recorded = Arc::clone(&wal_len_after_hook);
+            let wal_path = wal_path.clone();
+            cx.on_app_quit(move |_cx| {
+                let wal_len = std::fs::metadata(&wal_path).map_or(0, |meta| meta.len());
+                *recorded.lock().unwrap_or_else(|e| e.into_inner()) = Some(wal_len);
+                std::future::ready(())
+            })
+            .detach();
+        });
+        let ui_stop = coord.ui_stop_token();
+        let slow_task = thread::spawn(move || {
+            while !ui_stop.is_cancelled() {
+                thread::sleep(Duration::from_millis(5));
+            }
+            thread::sleep(DRAIN_DELAY);
+            drop(store);
+        });
+
+        let quit_started = std::time::Instant::now();
+        cx.quit();
+        let elapsed = quit_started.elapsed();
+
+        slow_task.join().expect("slow task");
+        coord.wait_finished();
+        assert_eq!(
+            *wal_len_after_hook.lock().unwrap_or_else(|e| e.into_inner()),
+            Some(0),
+            "WAL was not truncated when the quit callback returned"
+        );
+        assert!(elapsed >= DRAIN_DELAY);
+        assert!(elapsed < QUIT_CALLBACK_DRAIN_TIMEOUT);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn termination_signal_starts_shutdown_on_the_main_thread() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let (coord, store) = coordinator_for_quit_test(&dir.path().join("signal_quit.db"))?;
+        drop(store);
+        let ui_stop = coord.ui_stop_token();
+
+        let cx = gpui::TestAppContext::single();
+        let (signal_tx, signal_rx) = tokio::sync::oneshot::channel();
+        cx.update(|cx| {
+            install_quit_hooks(cx, &coord);
+            quit_on_termination_signal(cx, &coord, signal_rx);
+        });
+        cx.run_until_parked();
+        assert!(!ui_stop.is_cancelled());
+
+        signal_tx.send(()).expect("signal receiver is alive");
+        cx.run_until_parked();
+        assert!(ui_stop.is_cancelled());
+
+        cx.quit();
+        Ok(())
+    }
+
+    fn coordinator_for_quit_test(
+        db_path: &Path,
+    ) -> anyhow::Result<(Arc<ShutdownCoordinator>, Arc<Store>)> {
+        let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+        let store = open_store_with_recovery(db_path, Arc::clone(&secrets))?.store;
+        let runtime = RuntimeBuilder::new_multi_thread()
+            .worker_threads(2)
+            .enable_all()
+            .build()?;
+        let engine_cfg = EngineConfig {
+            auto_detect_local: false,
+            rss_poll_interval: Duration::from_secs(60),
+            ..EngineConfig::default()
+        };
+        let (handle, _event_rx) =
+            ShaleEngine::spawn_on(runtime.handle(), Arc::clone(&store), secrets, engine_cfg);
+        let (mock_backend, _controller) =
+            shale_app::MockHotkeyBackend::new(shale_app::Platform::Linux);
+        let (mut hotkey_daemon, _hotkey_rx) = HotkeyDaemon::new(Box::new(mock_backend));
+        let outcome = hotkey_daemon.start_with_quick_ask();
+        let deferred_hotkey = DeferredHotkeyDaemon::from_started(hotkey_daemon, outcome);
+        let coord = ShutdownCoordinator::new(handle, deferred_hotkey, runtime, Arc::clone(&store));
+        Ok((coord, store))
     }
 
     #[test]

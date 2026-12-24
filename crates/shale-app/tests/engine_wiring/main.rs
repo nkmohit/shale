@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 
 use std::time::Duration;
 
-use shale_app::{CoreEventReceiver, EngineConfig, ShaleEngine};
+use shale_app::{EngineConfig, ShaleEngine};
 
 use shale_core::{
     AppCommand, AppPreferences, AssistantPreset, ConversationId, CoreEvent, ExportFormat,
@@ -31,11 +31,18 @@ use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
 use tokio::net::TcpListener;
 
+use tokio::sync::mpsc;
+
+mod global_hotkey;
 mod mcp_security;
 mod preferences_and_import_export;
 mod providers_and_rag;
 
-async fn recv_until<F, T>(rx: &mut CoreEventReceiver, timeout: Duration, mut pred: F) -> T
+async fn recv_until<F, T>(
+    rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
+    timeout: Duration,
+    mut pred: F,
+) -> T
 where
     F: FnMut(CoreEvent) -> Option<T>,
 {
@@ -51,7 +58,7 @@ where
     .expect("timed out waiting for expected CoreEvent")
 }
 
-async fn wait_bootstrap(rx: &mut CoreEventReceiver) -> AppPreferences {
+async fn wait_bootstrap(rx: &mut mpsc::UnboundedReceiver<CoreEvent>) -> AppPreferences {
     let mut got_convs = false;
     let mut got_providers = false;
     let mut got_cost = false;

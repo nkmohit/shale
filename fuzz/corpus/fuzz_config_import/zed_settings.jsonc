@@ -1,0 +1,12 @@
+// Zed JSONC config with comments and trailing commas
+{
+  /* context servers */
+  "context_servers": {
+    "git": {
+      "command": { "path": "mcp-git", "args": ["--stdio"], "env": { "API_KEY": "secret-123" } },
+    },
+  },
+  "language_models": {
+    "openai": { "api_url": "https://api.openai.com/v1" },
+  },
+}

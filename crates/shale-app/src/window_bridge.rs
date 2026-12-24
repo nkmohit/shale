@@ -11,8 +11,8 @@ use shale_app::cli::{
     DbRecoveryNotice, adjust_event_for_secret_status, integrity_check_notification,
     secret_store_status_event,
 };
-use shale_app::{CoreEventReceiver, HotkeyEvent, hotkey_event_to_core_event};
-use shale_core::{AppCommand, ConversationId, CoreEvent, NotificationLevel};
+use shale_app::{APP_ID, DeferredHotkeyDaemon, HotkeyEvent, HotkeyRequest};
+use shale_core::{AppCommand, ConversationId, CoreEvent, NotificationLevel, WindowId};
 use shale_store::Store;
 use shale_store::secrets::{
     DEFAULT_INTEGRITY_CHECK_INTERVAL_SECS, DeferredSecretStore, IntegrityCheckOutcome,
@@ -23,17 +23,37 @@ use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::app_lifecycle::{ShutdownCoordinator, write_bench_ready_file};
+use crate::hotkey_router::{HotkeyWindowRouter, run_hotkey_event_loop};
 
 /// Maximum number of queued [`CoreEvent`]s applied per UI event-loop wakeup.
 const MAX_EVENTS_PER_TICK: usize = 64;
 
+/// Returns `false` for window-scoped [`CoreEvent`] variants that belong to a
+/// different window, avoiding unnecessary cross-window wakes and updates.
+fn should_deliver_event_to_window(
+    event: &CoreEvent,
+    target_window_id: WindowId,
+    is_primary: bool,
+) -> bool {
+    match event {
+        CoreEvent::SearchResults { window_id, .. } => *window_id == target_window_id,
+        // The engine knows the primary window as `None`.
+        CoreEvent::ConversationLoadFailed { window_id, .. } => {
+            window_id.map_or(is_primary, |id| id == target_window_id)
+        }
+        _ => true,
+    }
+}
+
 pub(crate) struct SecondaryWindowBridgeConfig {
     pub(crate) event_broadcaster: broadcast::Sender<CoreEvent>,
-    pub(crate) new_window_rx: mpsc::Receiver<Option<ConversationId>>,
-    pub(crate) on_command: CommandCallback,
+    pub(crate) new_window_rx: mpsc::UnboundedReceiver<Option<ConversationId>>,
+    /// Sends a command to the engine on behalf of the given secondary window.
+    pub(crate) on_window_command: Arc<dyn Fn(WindowId, AppCommand) + Send + Sync>,
     pub(crate) on_new_window: NewWindowCallback,
     pub(crate) rss_atomic: Arc<AtomicU64>,
     pub(crate) deferred_secrets: Arc<DeferredSecretStore>,
+    pub(crate) hotkey_router: HotkeyWindowRouter,
     pub(crate) ui_stop: CancellationToken,
 }
 
@@ -43,8 +63,12 @@ pub(crate) struct PrimaryWindowBridgeConfig {
     pub(crate) bench_ready_file: Option<PathBuf>,
     pub(crate) on_command: CommandCallback,
     pub(crate) on_new_window: NewWindowCallback,
-    pub(crate) event_rx: CoreEventReceiver,
-    pub(crate) hotkey_rx: mpsc::Receiver<HotkeyEvent>,
+    pub(crate) event_rx: mpsc::UnboundedReceiver<CoreEvent>,
+    pub(crate) hotkey_rx: mpsc::UnboundedReceiver<HotkeyEvent>,
+    pub(crate) hotkey_router: HotkeyWindowRouter,
+    /// Optional main-thread hotkey starter scheduled after the first frame
+    /// (populated on macOS where Carbon HIToolbox APIs are main-thread-only).
+    pub(crate) deferred_hotkey_inline: Option<Arc<DeferredHotkeyDaemon>>,
     pub(crate) deferred_secrets: Arc<DeferredSecretStore>,
     pub(crate) rss_atomic: Arc<AtomicU64>,
     pub(crate) integrity_store: Weak<Store>,
@@ -60,8 +84,20 @@ fn rss_bytes_to_mb(bytes: u64) -> f32 {
     }
 }
 
+/// Applies Shale's application id to `options`.
+///
+/// Without an id, GPUI leaves the Wayland app id and X11 `WM_CLASS` unset, so shells
+/// cannot match the window to its desktop entry, and `Window::activate_window` does
+/// nothing on Wayland. Every window Shale opens must therefore go through this.
+fn with_app_id(options: WindowOptions) -> WindowOptions {
+    WindowOptions {
+        app_id: Some(APP_ID.to_owned()),
+        ..options
+    }
+}
+
 fn primary_window_options(quick_ask: bool, cx: &gpui::App) -> WindowOptions {
-    if quick_ask {
+    let options = if quick_ask {
         WindowOptions {
             window_bounds: Some(WindowBounds::centered(None, size(px(680.), px(420.)), cx)),
             window_min_size: Some(size(px(520.), px(140.))),
@@ -74,15 +110,16 @@ fn primary_window_options(quick_ask: bool, cx: &gpui::App) -> WindowOptions {
             window_min_size: Some(size(px(900.), px(600.))),
             ..TitleBar::window_options()
         }
-    }
+    };
+    with_app_id(options)
 }
 
 fn secondary_window_options(cx: &gpui::App) -> WindowOptions {
-    WindowOptions {
+    with_app_id(WindowOptions {
         window_bounds: Some(WindowBounds::centered(None, size(px(1360.), px(860.)), cx)),
         window_min_size: Some(size(px(900.), px(600.))),
         ..TitleBar::window_options()
-    }
+    })
 }
 
 /// Spawns the secondary workspace window listener sharing the single `ShaleEngine` & `Store`.
@@ -90,10 +127,11 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
     let SecondaryWindowBridgeConfig {
         event_broadcaster,
         mut new_window_rx,
-        on_command,
+        on_window_command,
         on_new_window,
         rss_atomic,
         deferred_secrets,
+        hotkey_router,
         ui_stop,
     } = cfg;
 
@@ -109,13 +147,20 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
             };
 
             let mut win_rx = event_broadcaster.subscribe();
+            let mut win_state = ShaleUiState::default();
+            let win_id = win_state.window_id;
+            // Tag everything this window sends (including its own lag resyncs) so its
+            // selections never supersede another window's in-flight load.
+            let send_window_command = Arc::clone(&on_window_command);
+            let on_command: CommandCallback =
+                Arc::new(move |cmd: AppCommand| send_window_command(win_id, cmd));
             let win_cmd = Arc::clone(&on_command);
             let win_new_win = Arc::clone(&on_new_window);
             let win_rss = Arc::clone(&rss_atomic);
             let win_secrets = Arc::clone(&deferred_secrets);
+            let win_hotkeys = hotkey_router.clone();
             let win_stop = ui_stop.clone();
 
-            let mut win_state = ShaleUiState::default();
             win_state.multi_window_scoped = true;
             win_state.pending_conversation_id = target_conv;
             win_state.perf.rss_mb = rss_bytes_to_mb(win_rss.load(Ordering::Relaxed));
@@ -123,10 +168,12 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
             let open_secondary = cx.update(|cx| {
                 let opts = secondary_window_options(cx);
                 gpui_kit::open_window(opts, cx, move |window, cx| {
-                    cx.new(|cx| {
+                    let view = cx.new(|cx| {
                         ShaleRootView::with_state(win_state, win_cmd, window, cx)
                             .with_new_window_callback(win_new_win)
-                    })
+                    });
+                    win_hotkeys.register(&view, window, cx);
+                    view
                 })
             });
 
@@ -139,14 +186,18 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
             // the startup warning notification toast.
             let probe_view = win_view.clone();
             let probe_secrets = Arc::clone(&win_secrets);
+            let win_status_secrets = Arc::clone(&win_secrets);
             let probe_win = win_handle;
             cx.spawn(async move |cx| {
                 let status = cx
                     .background_executor()
                     .spawn(async move { probe_secrets.wait_status() })
                     .await;
-                let status_event = secret_store_status_event(&status);
                 let _ = probe_win.update(cx, |_, window, cx| {
+                    // A late probe may have upgraded the store since the wait ended;
+                    // never overwrite its event with the older status.
+                    let status = win_status_secrets.try_status().unwrap_or(status);
+                    let status_event = secret_store_status_event(&status);
                     probe_view.update(cx, |v, cx| {
                         v.apply_core_event(status_event, window, cx);
                     });
@@ -155,9 +206,9 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
             .detach();
 
             // Hydrate the newly opened window with current state & requested conversation.
-            let _ = (on_command)(AppCommand::SyncWindowState);
+            (on_command)(AppCommand::SyncWindowState);
             if let Some(conv_id) = target_conv {
-                let _ = (on_command)(AppCommand::SelectConversation {
+                (on_command)(AppCommand::SelectConversation {
                     conversation_id: conv_id,
                 });
             }
@@ -199,7 +250,6 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
             // Per-window broadcast CoreEvent consumer.
             let resync_cmd = Arc::clone(&on_command);
             cx.spawn(async move |cx| {
-                let mut pending_resync = false;
                 loop {
                     let mut lagged_skipped: u64 = 0;
                     let first_event = tokio::select! {
@@ -217,10 +267,18 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
 
                     let mut batch = Vec::with_capacity(8);
                     if let Some(ev) = first_event {
-                        batch.push(ev);
-                        while batch.len() < MAX_EVENTS_PER_TICK {
+                        if should_deliver_event_to_window(&ev, win_id, false) {
+                            batch.push(ev);
+                        }
+                        let mut drained = 1usize;
+                        while drained < MAX_EVENTS_PER_TICK {
                             match win_rx.try_recv() {
-                                Ok(ev) => batch.push(ev),
+                                Ok(ev) => {
+                                    drained += 1;
+                                    if should_deliver_event_to_window(&ev, win_id, false) {
+                                        batch.push(ev);
+                                    }
+                                }
                                 Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
                                     lagged_skipped = lagged_skipped.saturating_add(skipped);
                                     break;
@@ -239,10 +297,20 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
                                         adjust_event_for_secret_status(ev, secret_status.as_ref());
                                     v.apply_core_event(ev, window, cx);
                                 }
-                            });
+                                // After another lag, the resync below chooses again.
+                                if lagged_skipped == 0 {
+                                    v.state_mut().take_deferred_resync()
+                                } else {
+                                    None
+                                }
+                            })
                         });
-                        if updated.is_err() {
-                            break;
+                        match updated {
+                            Ok(Some(conversation_id)) => {
+                                (resync_cmd)(AppCommand::SelectConversation { conversation_id });
+                            }
+                            Ok(None) => {}
+                            Err(_) => break,
                         }
                     }
 
@@ -251,31 +319,19 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
                             skipped = lagged_skipped,
                             "secondary window CoreEvent broadcast receiver lagged; resyncing workspace state"
                         );
-                        let marked = win_handle.update(cx, |_, _, cx| {
-                            win_view.update(cx, |v, _| {
-                                v.state_mut().mark_broadcast_lagged();
-                            });
+                        (resync_cmd)(AppCommand::SyncWindowState);
+                        let resync_conv = win_handle.update(cx, |_, _, cx| {
+                            win_view.update(cx, |v, _| v.state_mut().begin_lag_resync())
                         });
-                        if marked.is_err() {
-                            break;
-                        }
-                        pending_resync = true;
-                    }
-
-                    if pending_resync {
-                        let sync_ok = (resync_cmd)(AppCommand::SyncWindowState).is_ok();
-                        let active_conv = win_handle.update(cx, |_, _, cx| {
-                            win_view.read(cx).state().active_conversation_id()
-                        });
-                        let select_ok = match active_conv {
-                            Ok(Some(conv_id)) => (resync_cmd)(AppCommand::SelectConversation {
-                                conversation_id: conv_id,
-                            })
-                            .is_ok(),
-                            Ok(None) => true,
+                        match resync_conv {
+                            Ok(Some(conv_id)) => {
+                                (resync_cmd)(AppCommand::SelectConversation {
+                                    conversation_id: conv_id,
+                                });
+                            }
+                            Ok(None) => {}
                             Err(_) => break,
-                        };
-                        pending_resync = !(sync_ok && select_ok);
+                        }
                     }
                 }
             })
@@ -285,8 +341,44 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
     .detach();
 }
 
+/// Serves engine rebind and refresh requests on the app's single hotkey daemon,
+/// one at a time, independently of which windows are open.
+///
+/// macOS Carbon calls must stay on the main thread, where this foreground task
+/// runs. Other backends run on the background executor because a Wayland portal
+/// can block on a user prompt.
+pub(crate) fn spawn_hotkey_request_loop(
+    cx: &mut gpui::App,
+    mut requests: mpsc::UnboundedReceiver<HotkeyRequest>,
+    daemon: Arc<DeferredHotkeyDaemon>,
+    ui_stop: CancellationToken,
+) {
+    cx.spawn(async move |cx| {
+        loop {
+            let request = tokio::select! {
+                biased;
+                () = ui_stop.cancelled() => break,
+                request = requests.recv() => match request {
+                    Some(request) => request,
+                    None => break,
+                },
+            };
+            if cfg!(target_os = "macos") {
+                daemon.handle_request(request);
+            } else {
+                let daemon = Arc::clone(&daemon);
+                cx.background_executor()
+                    .spawn(async move { daemon.handle_request(request) })
+                    .await;
+            }
+        }
+    })
+    .detach();
+}
+
 /// Opens the primary GPUI window and bridges CoreEvents, keychain probe status,
-/// throttled SQLite integrity checks, live RSS telemetry, and global hotkeys into it.
+/// throttled SQLite integrity checks, and live RSS telemetry into it. Also starts the
+/// global hotkey loop, which serves every window and outlives the primary one.
 pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindowBridgeConfig) {
     let PrimaryWindowBridgeConfig {
         quick_ask,
@@ -295,7 +387,9 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
         on_command,
         on_new_window,
         mut event_rx,
-        mut hotkey_rx,
+        hotkey_rx,
+        hotkey_router,
+        deferred_hotkey_inline,
         deferred_secrets,
         rss_atomic,
         integrity_store,
@@ -304,6 +398,7 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
     } = cfg;
 
     let mut initial_state = ShaleUiState::default();
+    let primary_window_id = initial_state.window_id;
     initial_state.multi_window_scoped = true;
     initial_state.accept_initial_conversation = !quick_ask;
     initial_state.perf.rss_mb = rss_bytes_to_mb(rss_atomic.load(Ordering::Relaxed));
@@ -316,8 +411,8 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
         );
     }
 
-    let primary_resync_cmd = Arc::clone(&on_command);
     let options = primary_window_options(quick_ask, cx);
+    let primary_hotkeys = hotkey_router.clone();
     let open_task = gpui_kit::open_window(options, cx, move |window, cx| {
         let view = cx.new(|cx| {
             if quick_ask {
@@ -327,6 +422,7 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
                     .with_new_window_callback(on_new_window)
             }
         });
+        primary_hotkeys.register(&view, window, cx);
         if let Some(ready_path) = bench_ready_file {
             window.on_next_frame(move |_window, _cx| {
                 if let Err(err) = write_bench_ready_file(&ready_path) {
@@ -336,6 +432,14 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
                         "failed to write SHALE_BENCH_READY_FILE sentinel"
                     );
                 }
+            });
+        }
+        if let Some(hotkey_starter) = deferred_hotkey_inline {
+            window.on_next_frame(move |_window, app| {
+                app.spawn(async move |_cx| {
+                    let _outcome = hotkey_starter.start_default_inline();
+                })
+                .detach();
             });
         }
         view
@@ -360,20 +464,24 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
         // volatile memory.
         let probe_view = view.clone();
         let probe_secrets = Arc::clone(&deferred_secrets);
+        let status_secrets = Arc::clone(&deferred_secrets);
         cx.spawn(async move |cx| {
             let status = cx
                 .background_executor()
                 .spawn(async move { probe_secrets.wait_status() })
                 .await;
-            let status_event = secret_store_status_event(&status);
-            let warning = status.warning_message();
-            if warning.is_some() {
-                tracing::warn!(
-                    backend = status.label(),
-                    "running with volatile in-memory secret store"
-                );
-            }
             let _ = window_handle.update(cx, |_, window, cx| {
+                // A late probe may have upgraded the store since the wait ended;
+                // never overwrite its event with the older status.
+                let status = status_secrets.try_status().unwrap_or(status);
+                let status_event = secret_store_status_event(&status);
+                let warning = status.warning_message();
+                if warning.is_some() {
+                    tracing::warn!(
+                        backend = status.label(),
+                        "running with volatile in-memory secret store"
+                    );
+                }
                 probe_view.update(cx, |v, cx| {
                     v.apply_core_event(status_event, window, cx);
                     if let Some(warning) = warning {
@@ -496,40 +604,19 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
         })
         .detach();
 
-        // Stream global hotkey events into ShaleRootView so external
-        // Quick Ask triggers activate the window and focus Quick Ask.
-        let hotkey_view = view.clone();
+        // Route global hotkey events to the focused or most recently active
+        // window. This starts once the primary window exists, so events emitted
+        // during startup stay queued, but it outlives that window.
         let hotkey_stop = shutdown.ui_stop_token();
         cx.spawn(async move |cx| {
-            loop {
-                let event = tokio::select! {
-                    biased;
-                    () = hotkey_stop.cancelled() => break,
-                    maybe_ev = hotkey_rx.recv() => match maybe_ev {
-                        Some(ev) => ev,
-                        None => break,
-                    },
-                };
-                if let Some(core_event) = hotkey_event_to_core_event(event) {
-                    let updated = window_handle.update(cx, |_, window, cx| {
-                        hotkey_view.update(cx, |v, cx| {
-                            v.apply_core_event(core_event, window, cx);
-                        });
-                    });
-                    if updated.is_err() {
-                        break;
-                    }
-                }
-            }
+            run_hotkey_event_loop(hotkey_router, hotkey_rx, hotkey_stop, cx).await;
         })
         .detach();
 
-        // Stream CoreEvents from the primary bounded, delta-coalescing channel
-        // (created prior to startup bootstrap so no early bootstrap events are
-        // missed, and dropped cleanly if this window closes while secondary
-        // windows stay open).
+        // Stream CoreEvents from the primary unbounded mpsc channel (created prior
+        // to startup bootstrap so no early bootstrap events are missed, and dropped
+        // cleanly if this window closes while secondary windows stay open).
         let bridge_stop = shutdown.ui_stop_token();
-        let mut pending_resync = false;
         loop {
             let first_event = tokio::select! {
                 biased;
@@ -541,12 +628,23 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
             };
 
             let mut batch = Vec::with_capacity(8);
-            batch.push(first_event);
-            while batch.len() < MAX_EVENTS_PER_TICK {
+            if should_deliver_event_to_window(&first_event, primary_window_id, true) {
+                batch.push(first_event);
+            }
+            let mut drained = 1usize;
+            while drained < MAX_EVENTS_PER_TICK {
                 match event_rx.try_recv() {
-                    Ok(ev) => batch.push(ev),
+                    Ok(ev) => {
+                        drained += 1;
+                        if should_deliver_event_to_window(&ev, primary_window_id, true) {
+                            batch.push(ev);
+                        }
+                    }
                     Err(_) => break,
                 }
+            }
+            if batch.is_empty() {
+                continue;
             }
 
             let secret_status = deferred_secrets.try_status();
@@ -561,32 +659,180 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
             if updated.is_err() {
                 break;
             }
-
-            let dropped = event_rx.take_dropped_count();
-            if dropped > 0 {
-                tracing::warn!(
-                    dropped,
-                    "primary CoreEvent receiver shed non-critical/overflow delta events under backpressure; resyncing workspace state"
-                );
-                pending_resync = true;
-            }
-
-            if pending_resync {
-                let sync_ok = (primary_resync_cmd)(AppCommand::SyncWindowState).is_ok();
-                let active_conv = window_handle.update(cx, |_, _, cx| {
-                    view.read(cx).state().active_conversation_id()
-                });
-                let select_ok = match active_conv {
-                    Ok(Some(conv_id)) => (primary_resync_cmd)(AppCommand::SelectConversation {
-                        conversation_id: conv_id,
-                    })
-                    .is_ok(),
-                    Ok(None) => true,
-                    Err(_) => break,
-                };
-                pending_resync = !(sync_ok && select_ok);
-            }
         }
     })
     .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::TestAppContext;
+    use shale_core::{Conversation, ConversationTree, SecretStore};
+    use shale_store::secrets::MemorySecretStore;
+
+    use super::*;
+
+    #[test]
+    fn window_bridge_filters_cross_window_search_results_only() {
+        let win_a = WindowId::new();
+        let win_b = WindowId::new();
+
+        let ev_a = CoreEvent::SearchResults {
+            window_id: win_a,
+            request_seq: 1,
+            query: "alpha".into(),
+            hits: Vec::new(),
+            elapsed_ms: 2,
+        };
+        let ev_b = CoreEvent::SearchResults {
+            window_id: win_b,
+            request_seq: 1,
+            query: "beta".into(),
+            hits: Vec::new(),
+            elapsed_ms: 3,
+        };
+        let shared = CoreEvent::Notification {
+            level: NotificationLevel::Info,
+            title: "Info".into(),
+            message: "Shared event".into(),
+        };
+
+        assert!(should_deliver_event_to_window(&ev_a, win_a, false));
+        assert!(!should_deliver_event_to_window(&ev_a, win_b, false));
+        assert!(should_deliver_event_to_window(&ev_b, win_b, false));
+        assert!(!should_deliver_event_to_window(&ev_b, win_a, false));
+        assert!(should_deliver_event_to_window(&shared, win_a, false));
+        assert!(should_deliver_event_to_window(&shared, win_b, false));
+    }
+
+    #[test]
+    fn failed_load_reaches_only_the_window_that_asked() {
+        let (window, other) = (WindowId::new(), WindowId::new());
+        let failed = |window_id| CoreEvent::ConversationLoadFailed {
+            window_id,
+            conversation_id: ConversationId::new(),
+        };
+
+        let secondary = failed(Some(window));
+        assert!(should_deliver_event_to_window(&secondary, window, false));
+        assert!(!should_deliver_event_to_window(&secondary, other, false));
+        assert!(!should_deliver_event_to_window(&secondary, other, true));
+
+        let primary = failed(None);
+        assert!(should_deliver_event_to_window(&primary, window, true));
+        assert!(!should_deliver_event_to_window(&primary, window, false));
+    }
+
+    /// Issue #482: a window that lags while it waits for a chat that cannot be opened must
+    /// reload the chat on screen, both at once and after every later lag.
+    #[gpui::test]
+    fn lagging_secondary_window_recovers_from_selecting_a_deleted_chat(cx: &mut TestAppContext) {
+        let (events, _) = broadcast::channel(2);
+        let (new_window_tx, new_window_rx) = mpsc::unbounded_channel();
+        let (command_tx, mut command_rx) = mpsc::unbounded_channel();
+        let ui_stop = CancellationToken::new();
+        let _stop_on_exit = ui_stop.clone().drop_guard();
+        let secrets = DeferredSecretStore::from_probe_fn(Duration::from_secs(5), || {
+            Ok(Arc::new(MemorySecretStore::new()) as Arc<dyn SecretStore>)
+        });
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            spawn_secondary_window_loop(
+                cx,
+                SecondaryWindowBridgeConfig {
+                    event_broadcaster: events.clone(),
+                    new_window_rx,
+                    on_window_command: Arc::new(move |_, command| {
+                        let _ = command_tx.send(command);
+                    }),
+                    on_new_window: Arc::new(|_| {}),
+                    rss_atomic: Arc::new(AtomicU64::new(0)),
+                    deferred_secrets: secrets,
+                    hotkey_router: HotkeyWindowRouter::default(),
+                    ui_stop,
+                },
+            );
+        });
+        let mut selected = || {
+            std::iter::from_fn(|| command_rx.try_recv().ok())
+                .filter_map(|command| match command {
+                    AppCommand::SelectConversation { conversation_id } => Some(conversation_id),
+                    _ => None,
+                })
+                .collect::<Vec<_>>()
+        };
+        let lose_events = |cx: &mut TestAppContext| {
+            for _ in 0..8 {
+                let _ = events.send(CoreEvent::Notification {
+                    level: NotificationLevel::Info,
+                    title: "Info".into(),
+                    message: "Filler".into(),
+                });
+            }
+            cx.run_until_parked();
+        };
+
+        let open_chat = Conversation::new("Open");
+        let open_id = open_chat.id;
+        new_window_tx.send(Some(open_id)).expect("window loop runs");
+        cx.run_until_parked();
+        let _ = events.send(CoreEvent::ConversationLoaded {
+            tree: Box::new(ConversationTree::new(open_chat)),
+        });
+        cx.run_until_parked();
+        assert_eq!(selected(), [open_id]);
+
+        let deleted_id = ConversationId::new();
+        let window = cx.windows()[0].downcast::<gpui_kit::base::Root>();
+        let view = window
+            .expect("root view")
+            .read_with(cx, |root, _| {
+                root.view().clone().downcast::<ShaleRootView>()
+            })
+            .expect("window is open")
+            .expect("Shale view");
+        cx.update(|cx| {
+            view.update(cx, |view, _| {
+                view.state_mut().pending_conversation_id = Some(deleted_id);
+            });
+        });
+
+        lose_events(cx);
+        assert_eq!(selected(), [deleted_id], "the user's click comes first");
+
+        // The engine's answer to a selection of a deleted chat.
+        let _ = events.send(CoreEvent::ConversationDeleted {
+            conversation_id: deleted_id,
+        });
+        cx.run_until_parked();
+        assert_eq!(selected(), [open_id], "the skipped chat is reloaded");
+
+        lose_events(cx);
+        assert_eq!(selected(), [open_id], "later lags reload the open chat");
+        cx.update(|cx| {
+            assert_eq!(
+                view.read(cx).state().active_conversation_id(),
+                Some(open_id)
+            );
+        });
+    }
+
+    #[gpui::test]
+    fn every_window_carries_the_desktop_entry_app_id(cx: &mut TestAppContext) {
+        // The release guard `linux_desktop_entry_matches_window_app_id` ties `APP_ID`
+        // to the packaged desktop file.
+        cx.update(|cx| {
+            for (window, options) in [
+                ("primary", primary_window_options(false, cx)),
+                ("Quick Ask", primary_window_options(true, cx)),
+                ("secondary", secondary_window_options(cx)),
+            ] {
+                assert_eq!(
+                    options.app_id.as_deref(),
+                    Some(APP_ID),
+                    "{window} window must carry the application id"
+                );
+            }
+        });
+    }
 }

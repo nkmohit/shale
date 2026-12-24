@@ -398,3 +398,83 @@ fn trimmed_model_id_and_dimension_mismatch_and_enabled_chunk_checks() {
     );
     assert_eq!(wrong_dim_res.passages[0].relative_path, "sso.md");
 }
+
+#[test]
+fn pure_semantic_threshold_rejects_below_and_accepts_above_cutoff() {
+    struct FixedVectorEmbedder;
+
+    impl KnowledgeEmbedder for FixedVectorEmbedder {
+        fn model_id(&self) -> &str {
+            "fixed-unit-2d"
+        }
+
+        fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, String> {
+            Ok(texts.iter().map(|_| vec![1.0_f32, 0.0_f32]).collect())
+        }
+    }
+
+    let dir = TempDir::new().expect("tempdir");
+    let docs_dir = dir.path().join("docs");
+    fs::create_dir_all(&docs_dir).expect("mkdir");
+    fs::write(
+        docs_dir.join("astronomy.md"),
+        "# Radio Astronomy\nPulsar timing arrays observe millisecond spin stability.\n",
+    )
+    .expect("write doc");
+
+    let store = Store::open_in_memory(Arc::new(MemorySecretStore::new())).expect("open store");
+    let folder = store.add_knowledge_folder("Astro", &docs_dir).expect("add");
+    let stats = store
+        .index_knowledge_folder_with_embedder(&folder.id, Some(&FixedVectorEmbedder))
+        .expect("semantic index");
+    assert_eq!(stats.files_indexed, 1);
+
+    // Query has zero FTS5 overlap with the document so admission depends solely
+    // on MIN_SEMANTIC_SIMILARITY (0.25).
+    let disjoint_query = "xylophone origami";
+
+    // Fixed unit vectors strictly below 0.25 (including 0.22 and 0.24 which
+    // would have passed the prior 0.20 cutoff) must be rejected.
+    for cos in [0.22_f32, 0.24_f32] {
+        let query_vec = [cos, (1.0_f32 - cos * cos).sqrt()];
+        let res = store
+            .query_knowledge_with_semantic_vector(
+                None,
+                disjoint_query,
+                5,
+                Some(("fixed-unit-2d", &query_vec)),
+            )
+            .expect("below-threshold query");
+        assert_eq!(
+            res.retrieval_mode,
+            KnowledgeRetrievalMode::SemanticHybrid {
+                model_id: "fixed-unit-2d".into()
+            }
+        );
+        assert!(
+            res.passages.is_empty(),
+            "expected pure-semantic hit at cosine {cos} < 0.25 to be rejected, got {:?}",
+            res.passages
+        );
+    }
+
+    // Fixed unit vector just above 0.25 (0.26) must be accepted.
+    let cos_above = 0.26_f32;
+    let query_above = [cos_above, (1.0_f32 - cos_above * cos_above).sqrt()];
+    let accepted = store
+        .query_knowledge_with_semantic_vector(
+            None,
+            disjoint_query,
+            5,
+            Some(("fixed-unit-2d", &query_above)),
+        )
+        .expect("above-threshold query");
+    assert_eq!(
+        accepted.retrieval_mode,
+        KnowledgeRetrievalMode::SemanticHybrid {
+            model_id: "fixed-unit-2d".into()
+        }
+    );
+    assert_eq!(accepted.passages.len(), 1);
+    assert_eq!(accepted.passages[0].relative_path, "astronomy.md");
+}
