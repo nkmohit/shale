@@ -267,6 +267,7 @@ impl ArenaSession {
             answer.id = message_id;
             answer.reasoning = col.reasoning.clone();
             answer.usage = col.usage;
+            answer.pricing = col.pricing;
             answer.latency = col.latency;
             answer.citations = col.citations.clone();
             answer.attachments = col.attachments.clone();

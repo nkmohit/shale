@@ -820,6 +820,57 @@ fn load_tree_call_count_and_fast_path_message_decoding() {
     assert_eq!(store.load_tree_call_count(), 2);
 }
 
+/// The chat must show the cost that the Arena column showed.
+#[test]
+fn arena_answers_keep_their_saved_price_in_the_chat() {
+    use shale_core::{ModelPricing, ReplyPricing};
+
+    let store = Store::open_in_memory(Arc::new(MemorySecretStore::new())).unwrap();
+    let conv = Conversation::new("Arena");
+    store.create_conversation(&conv).unwrap();
+    let leaf = Message::user(conv.id, None, "earlier");
+    store.insert_message(&leaf).unwrap();
+    let prices = [
+        Some(ReplyPricing::Rates(ModelPricing::new(7.0, 11.0))),
+        Some(ReplyPricing::Unknown),
+        None,
+    ];
+    let columns = prices
+        .iter()
+        .map(|_| {
+            ArenaColumn::new(
+                ProviderKind::OpenAiCompatible,
+                "gpt-4o",
+                ModelParams::default(),
+            )
+        })
+        .collect();
+    let mut session =
+        ArenaSession::new("Prompt", columns)
+            .unwrap()
+            .with_context(shale_core::ArenaContext {
+                conversation_id: conv.id,
+                leaf_id: leaf.id,
+                user_message_id: shale_core::MessageId::new(),
+                use_knowledge: false,
+            });
+    for (column, pricing) in session.columns.iter_mut().zip(prices) {
+        column.status = MessageStatus::Complete;
+        column.content = "answer".into();
+        column.pricing = pricing;
+    }
+    let messages = session.branch_messages(Utc::now(), |_| false);
+    store
+        .insert_arena_branches(conv.id, &messages, None)
+        .unwrap();
+    let tree = store.load_tree(conv.id).unwrap();
+    let stored: Vec<_> = messages[1..]
+        .iter()
+        .map(|answer| tree.get(answer.id).unwrap().pricing)
+        .collect();
+    assert_eq!(stored, prices);
+}
+
 #[test]
 fn retried_arena_columns_and_their_branches_are_counted_once() {
     let store = Store::open_in_memory(Arc::new(MemorySecretStore::new())).unwrap();
