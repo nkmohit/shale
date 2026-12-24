@@ -22,18 +22,18 @@ use tokio_util::sync::CancellationToken;
 
 use crate::catalog::{
     compat_meta, emits_inline_think, is_compat_chat_model, is_openai_chat_model,
-    is_openai_reasoning_model, local_model, openai_meta,
+    is_openai_reasoning_model, local_model, openai_meta, uses_implicit_open_think,
 };
 use crate::convert::{
     MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, assistant_has_payload,
     assistant_replay_rounds, attachment_text, call_id, inline_image, next_synthetic_call_id,
     object_schema, parse_tool_arguments, system_text, tool_result,
 };
-use crate::error::{ProviderError, redact};
+use crate::error::{ProviderError, redact, truncate_message};
 use crate::http::{
     BaseUrl, DEFAULT_IDLE_TIMEOUT, HardenedClient, HttpClientPool, ReqCtx, SseDecoder,
-    build_provider_clients, byte_stream, drive_sse, get_json, join_url, send_request,
-    sensitive_header, validate_base_url,
+    StreamRequest, build_provider_clients, drive_sse, get_json, join_url, retry_info_secs,
+    send_request, sensitive_header, validate_base_url,
 };
 use crate::local_detect::{parse_lm_studio_models, parse_ollama_tags};
 use crate::sse::{SseEvent, ThinkSegment, ThinkTagSplitter};
@@ -476,7 +476,8 @@ impl LlmProvider for OpenAiProvider {
         };
 
         let mut opts = OpenAiRequestOptions::default();
-        let resp = loop {
+        let mut attempts = 0;
+        let (resp, body) = loop {
             let body = self.build_request_body(&req, opts)?;
             let sent_stream_options = body.get("stream_options").is_some();
             let sent_reasoning_effort = body.get("reasoning_effort").is_some();
@@ -492,10 +493,12 @@ impl LlmProvider for OpenAiProvider {
                 },
                 &ctx,
                 &cancel,
+                &mut attempts,
+                Some(req.response_header_timeout),
             )
             .await
             {
-                Ok(r) => break r,
+                Ok(r) => break (r, body),
                 Err(ProviderError::Http {
                     status: status @ (400 | 422),
                     ref message,
@@ -555,18 +558,30 @@ impl LlmProvider for OpenAiProvider {
             }
         };
 
-        let bytes = byte_stream(resp, self.label(), self.api_key.clone());
-        let decoder = OpenAiSseDecoder::new(
-            self.label(),
-            self.api_key.clone(),
-            should_split_inline_think(self.kind, &req.model),
-        );
+        let request = StreamRequest {
+            client: self.stream_client.clone(),
+            url,
+            headers,
+            body,
+            label: self.label(),
+            secret: self.api_key.clone(),
+            attempts,
+            header_timeout: req.response_header_timeout,
+        };
+        let (label, secret) = (self.label(), self.api_key.clone());
+        let (kind, model) = (self.kind, req.model);
+        // A level that the server rejected above says nothing about this response.
+        let reasoning_requested =
+            opts.include_reasoning_effort && req.params.reasoning_effort.is_some();
         Ok(drive_sse(
-            bytes,
-            decoder,
+            resp,
+            request,
+            move || {
+                let think = inline_think_splitter(kind, &model, reasoning_requested);
+                OpenAiSseDecoder::new(label, secret.clone(), think)
+            },
             cancel,
             self.idle_timeout,
-            self.label(),
         ))
     }
 
@@ -818,33 +833,63 @@ fn should_split_inline_think(kind: ProviderKind, model: &str) -> bool {
 /// [`should_split_inline_think`] in charge, so `OpenAi` runs without inline
 /// `<think>` splitting and local or self-hosted kinds run with it.
 pub(crate) fn sse_decoder_for_fuzzing(kind: ProviderKind) -> impl SseDecoder {
-    OpenAiSseDecoder::new(
-        kind.display_name(),
-        None,
-        should_split_inline_think(kind, ""),
-    )
+    OpenAiSseDecoder::new(kind.display_name(), None, inline_think_splitter(kind, "", true))
+}
+
+/// Selects the inline `<think>` splitter for one response, if any.
+///
+/// Accepting a `</think>` without its opening tag means holding back the start
+/// of the response, so an answer without reasoning would not stream.
+/// [`uses_implicit_open_think`] limits that to responses expected to contain
+/// reasoning. `reasoning_requested` must be `true` only if the server accepted a
+/// reasoning level. `OpenRouter` is exempt because it returns reasoning in a
+/// separate field.
+fn inline_think_splitter(
+    kind: ProviderKind,
+    model: &str,
+    reasoning_requested: bool,
+) -> Option<ThinkTagSplitter> {
+    if !should_split_inline_think(kind, model) {
+        return None;
+    }
+    let may_omit_open_tag =
+        kind != ProviderKind::OpenRouter && uses_implicit_open_think(model, reasoning_requested);
+    Some(if may_omit_open_tag {
+        ThinkTagSplitter::with_implicit_open()
+    } else {
+        ThinkTagSplitter::new()
+    })
 }
 
 struct OpenAiSseDecoder {
     label: &'static str,
     secret: Option<SecretKey>,
     think: Option<ThinkTagSplitter>,
+    /// Whether [`StreamPart::OutputStarted`] was sent for held-back text.
+    reported_held_output: bool,
     tool_calls: ToolCallAccumulator,
     last_usage: Option<TokenUsage>,
     finish_reason: Option<FinishReason>,
     finished: bool,
+    saw_output: bool,
 }
 
 impl OpenAiSseDecoder {
-    fn new(label: &'static str, secret: Option<SecretKey>, enable_inline_think: bool) -> Self {
+    fn new(
+        label: &'static str,
+        secret: Option<SecretKey>,
+        think: Option<ThinkTagSplitter>,
+    ) -> Self {
         Self {
             label,
             secret,
-            think: enable_inline_think.then(ThinkTagSplitter::new),
+            think,
+            reported_held_output: false,
             tool_calls: ToolCallAccumulator::default(),
             last_usage: None,
             finish_reason: None,
             finished: false,
+            saw_output: false,
         }
     }
 
@@ -886,6 +931,8 @@ impl OpenAiSseDecoder {
 }
 
 impl SseDecoder for OpenAiSseDecoder {
+    const BASE_URL_HINT: &'static str = " (often needs /v1)";
+
     fn on_event(
         &mut self,
         event: SseEvent,
@@ -900,6 +947,10 @@ impl SseDecoder for OpenAiSseDecoder {
             return Ok(crate::http::Flow::Done);
         }
 
+        // Parsing twice is limited to the few chunks before the first output.
+        if !self.saw_output {
+            self.saw_output = chunk_has_output(data);
+        }
         let chunk: ChunkEnvelope = serde_json::from_str(data).map_err(|e| {
             ProviderError::Protocol(format!(
                 "{}: malformed SSE JSON chunk ({})",
@@ -922,19 +973,17 @@ impl SseDecoder for OpenAiSseDecoder {
                 .get("code")
                 .and_then(Value::as_u64)
                 .and_then(|c| u16::try_from(c).ok());
-            let clean = redact(&msg, self.secret.as_ref());
+            let clean = truncate_message(&redact(&msg, self.secret.as_ref()));
             return Err(match status {
                 Some(401 | 403) => ProviderError::Auth {
                     message: format!("{}: {clean}", self.label),
                 },
-                Some(429) => ProviderError::RateLimit {
-                    retry_after_secs: None,
-                    message: format!("{}: {clean}", self.label),
-                },
-                Some(code) => ProviderError::Http {
-                    status: code,
-                    message: format!("{}: {clean}", self.label),
-                },
+                Some(code) => ProviderError::from_upstream_status(
+                    code,
+                    // Gemini's OpenAI-compatible endpoint also sends `RetryInfo`.
+                    retry_info_secs(&err_val),
+                    format!("{}: {clean}", self.label),
+                ),
                 None => ProviderError::Protocol(format!("{}: {clean}", self.label)),
             });
         }
@@ -983,6 +1032,10 @@ impl SseDecoder for OpenAiSseDecoder {
                     if let Some(think) = self.think.as_mut() {
                         let mut segs = Vec::new();
                         think.push(&content, &mut segs);
+                        if think.is_holding_back() && !self.reported_held_output {
+                            self.reported_held_output = true;
+                            out.push_back(StreamPart::OutputStarted);
+                        }
                         Self::emit_think_segments(segs, out);
                     } else {
                         out.push_back(StreamPart::Text(content));
@@ -1020,6 +1073,53 @@ impl SseDecoder for OpenAiSseDecoder {
         }
         self.finalize(out);
         Ok(())
+    }
+
+    fn saw_output(&self) -> bool {
+        self.saw_output
+    }
+
+    fn on_abort(&mut self, out: &mut VecDeque<StreamPart>) {
+        self.finish_inline_think(out);
+    }
+}
+
+/// Whether a raw chunk carries model output or billed output tokens.
+///
+/// Reads the raw JSON instead of [`ChunkDelta`] so that fields Shale does not
+/// display, such as `refusal` or encrypted reasoning, also count as output.
+fn chunk_has_output(data: &str) -> bool {
+    let Ok(chunk) = serde_json::from_str::<Value>(data) else {
+        return false;
+    };
+    let billed = chunk
+        .pointer("/usage/completion_tokens")
+        .and_then(Value::as_u64)
+        .is_some_and(|tokens| tokens > 0);
+    let choices = chunk.get("choices").and_then(Value::as_array);
+    billed
+        || choices.into_iter().flatten().any(|choice| {
+            // OpenRouter ends a failed stream with `finish_reason: "error"`.
+            let finished = choice
+                .get("finish_reason")
+                .and_then(Value::as_str)
+                .is_some_and(|reason| !reason.is_empty() && reason != "error");
+            let delta = choice.get("delta").and_then(Value::as_object);
+            finished
+                || delta
+                    .into_iter()
+                    .flatten()
+                    .any(|(field, value)| field != "role" && !is_blank_json(value))
+        })
+}
+
+fn is_blank_json(value: &Value) -> bool {
+    match value {
+        Value::Null => true,
+        Value::String(s) => s.is_empty(),
+        Value::Array(items) => items.is_empty(),
+        Value::Object(map) => map.is_empty(),
+        Value::Bool(_) | Value::Number(_) => false,
     }
 }
 
@@ -1297,6 +1397,47 @@ mod tests {
             }
         }
 
+        // A missing opening tag is accepted only where reasoning is expected,
+        // because it holds the start of the response back.
+        for (model, by_name, with_effort) in [
+            ("Qwen/Qwen3-235B-A22B-Thinking-2507", true, true),
+            ("deepseek-ai/DeepSeek-R1-0528", true, true),
+            ("deepseek-r1:8b", true, true),
+            ("deepseek-r1-distill-llama-70b", true, true),
+            ("MiniMaxAI/MiniMax-M2", true, true),
+            ("moonshotai/Kimi-K2-Thinking", true, true),
+            // Its template always opens the block, unlike other coder models.
+            ("agentica-org/DeepCoder-14B-Preview", true, true),
+            // Reasoning can be off on the server, so the name is not enough.
+            ("zai-org/GLM-4.7", false, true),
+            ("moonshotai/Kimi-K2.5", false, true),
+            ("deepseek-ai/DeepSeek-V3.1", false, true),
+            ("nvidia/Nemotron-3-Nano-30B-A3B", false, true),
+            ("qwen3:8b", false, true),
+            ("prod-reasoner", false, true),
+            // Never held back, even with a level left over from another model.
+            ("qwen/qwen3-235b-a22b-2507", false, false),
+            ("Qwen/Qwen3-Coder-30B-A3B-Instruct", false, false),
+            ("qwen3-coder:30b", false, false),
+            ("qwen3-8b-nothink", false, false),
+            ("llama3.2", false, false),
+            ("llama-3.3-70b-versatile", false, false),
+            ("mistral-large-latest", false, false),
+            ("openai/gpt-5", false, false),
+            ("gpt-5-thinking", false, false),
+            ("grok-4-thinking", false, false),
+            ("o3", false, false),
+            ("anthropic/claude-sonnet-4", false, false),
+            ("anthropic/claude-3.7-sonnet:thinking", false, false),
+        ] {
+            assert_eq!(uses_implicit_open_think(model, false), by_name, "{model}");
+            assert_eq!(
+                uses_implicit_open_think(model, true),
+                with_effort,
+                "{model}"
+            );
+        }
+
         // OpenRouter: disabled for non-inline-think cloud models, including
         // Claude and Gemini thinking variants that emit structured reasoning.
         for model in [
@@ -1332,6 +1473,29 @@ mod tests {
                 should_split_inline_think(ProviderKind::OpenRouter, model),
                 "OpenRouter must allow inline <think> for {model}"
             );
+        }
+    }
+
+    #[test]
+    fn model_listings_price_free_variants_at_zero() {
+        // No `pricing` object, so both parsers fall back to the built-in table.
+        let listing = serde_json::json!({
+            "data": [
+                { "id": "deepseek/deepseek-r1:free" },
+                { "id": "deepseek/deepseek-r1" },
+            ]
+        });
+        for models in [
+            parse_compat_models(ProviderKind::OpenAiCompatible, &listing),
+            parse_openrouter_models(&listing),
+        ] {
+            assert_eq!(models.len(), 2);
+            assert_eq!(models[0].pricing, Some(ModelPricing::free()));
+            assert_eq!(
+                models[1].pricing,
+                default_model_pricing("deepseek/deepseek-r1")
+            );
+            assert_ne!(models[1].pricing, Some(ModelPricing::free()));
         }
     }
 }

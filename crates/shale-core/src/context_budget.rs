@@ -10,6 +10,7 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 
 use crate::ids::MessageId;
+use crate::text::{grapheme_count, truncate_graphemes};
 use crate::tokens::{
     MESSAGE_OVERHEAD_TOKENS, estimate_attachment_tokens, estimate_message_tokens, estimate_tokens,
 };
@@ -24,8 +25,12 @@ pub const DEFAULT_CRITICAL_THRESHOLD_PCT: f64 = 90.0;
 /// Default utilization percentage at which UI surfaces a branch-compaction chip.
 pub const DEFAULT_COMPACTION_SUGGEST_PCT: f64 = 85.0;
 
-/// Default maximum character length for deterministically generated conversation titles.
+/// Maximum length, in user-perceived characters (grapheme clusters) and including the
+/// ellipsis, of every conversation title Shale derives: heuristic, LLM-written, or imported.
 pub const DEFAULT_AUTO_TITLE_MAX_CHARS: usize = 52;
+
+/// Ellipsis that marks a shortened conversation title.
+const TITLE_ELLIPSIS: &str = "…";
 
 /// Fallback title when the first user prompt contains no usable prose tokens.
 pub const FALLBACK_CONVERSATION_TITLE: &str = "New Conversation";
@@ -483,7 +488,15 @@ pub fn build_compaction_prompt(messages: &[&Message]) -> String {
     out
 }
 
-/// Generates a clean, deterministic title (`<= 52` characters) from the first user message.
+/// Caps an already cleaned title at [`DEFAULT_AUTO_TITLE_MAX_CHARS`] user-perceived
+/// characters, ending it with `…` when it was shortened.
+#[must_use]
+pub fn truncate_conversation_title(title: &str) -> String {
+    truncate_graphemes(title, DEFAULT_AUTO_TITLE_MAX_CHARS, TITLE_ELLIPSIS)
+}
+
+/// Generates a clean, deterministic title (`<= 52` user-perceived characters) from the
+/// first user message.
 ///
 /// Strips fenced code blocks, Markdown formatting, images, links, bare URLs, HTML tags,
 /// and conversational filler prefixes, then applies technical-aware Title Case and
@@ -493,7 +506,8 @@ pub fn generate_auto_title(first_user_turn: &str) -> String {
     generate_auto_title_with_max_chars(first_user_turn, DEFAULT_AUTO_TITLE_MAX_CHARS)
 }
 
-/// Same as [`generate_auto_title`] with a caller-specified maximum character length.
+/// Same as [`generate_auto_title`] with a caller-specified maximum length in
+/// user-perceived characters (grapheme clusters).
 #[must_use]
 pub fn generate_auto_title_with_max_chars(first_user_turn: &str, max_chars: usize) -> String {
     if max_chars == 0 {
@@ -512,7 +526,7 @@ pub fn generate_auto_title_with_max_chars(first_user_turn: &str, max_chars: usiz
         .collect();
 
     if raw_words.is_empty() {
-        return truncate_chars_cleanly(FALLBACK_CONVERSATION_TITLE, max_chars);
+        return truncate_graphemes(FALLBACK_CONVERSATION_TITLE, max_chars, TITLE_ELLIPSIS);
     }
 
     let last_idx = raw_words.len().saturating_sub(1);
@@ -1122,7 +1136,8 @@ fn capitalize_word(lower: &str) -> String {
 
 fn assemble_title_within_limit(words: &[String], max_chars: usize) -> String {
     let joined = words.join(" ");
-    if joined.chars().count() <= max_chars {
+    let hard_cut = truncate_graphemes(&joined, max_chars, TITLE_ELLIPSIS);
+    if hard_cut == joined {
         return joined;
     }
 
@@ -1133,7 +1148,7 @@ fn assemble_title_within_limit(words: &[String], max_chars: usize) -> String {
     let budget_with_ellipsis = max_chars.saturating_sub(1);
 
     for word in words {
-        let w_len = word.chars().count();
+        let w_len = grapheme_count(word);
         let added = if chosen.is_empty() { w_len } else { w_len + 1 };
         if current_chars.saturating_add(added) <= budget_with_ellipsis {
             chosen.push(word.as_str());
@@ -1156,24 +1171,11 @@ fn assemble_title_within_limit(words: &[String], max_chars: usize) -> String {
     }
 
     if chosen.is_empty() {
-        return truncate_chars_cleanly(&joined, max_chars);
+        return hard_cut;
     }
 
     let mut result = chosen.join(" ");
-    if result.chars().count() < max_chars {
-        result.push('…');
-    }
-    result
-}
-
-fn truncate_chars_cleanly(text: &str, max_chars: usize) -> String {
-    if text.chars().count() <= max_chars {
-        return text.to_owned();
-    }
-    if max_chars <= 1 {
-        return text.chars().take(max_chars).collect();
-    }
-    let mut out: String = text.chars().take(max_chars - 1).collect();
-    out.push('…');
-    out
+    result.push_str(TITLE_ELLIPSIS);
+    // The words fit by grapheme count. This pass only bounds words made of oversized clusters.
+    truncate_graphemes(&result, max_chars, TITLE_ELLIPSIS)
 }
