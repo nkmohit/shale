@@ -617,6 +617,7 @@ impl ShaleRootView {
                     format!("{name}/")
                 };
                 let folder_name = folder.name.clone();
+                let remove_question = folder.remove_question();
                 let count_label = format!("{} indexed", folder.indexed_files);
                 sec = sec.child(
                     h_flex()
@@ -669,8 +670,9 @@ impl ShaleRootView {
                                     .ghost()
                                     .xsmall()
                                     .icon(IconName::RefreshCw)
+                                    .disabled(folder.is_being_indexed())
                                     .accessibility_label(format!("Reindex folder {idx}"))
-                                    .tooltip("Reindex folder")
+                                    .tooltip(folder.index_action())
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.emit_command(AppCommand::ReindexKnowledgeFolder {
                                             folder_id: folder_id_reindex.clone(),
@@ -691,6 +693,7 @@ impl ShaleRootView {
                                         this.request_delete(
                                             DeleteTarget::KnowledgeFolder {
                                                 folder_id: folder_id_remove.clone(),
+                                                question: remove_question.clone(),
                                             },
                                             folder_name.clone(),
                                             window,
@@ -720,6 +723,13 @@ impl ShaleRootView {
                                 ),
                         ),
                 );
+                sec = sec.children(self.render_knowledge_index_status(
+                    "inspector-knowledge",
+                    idx,
+                    folder,
+                    &p,
+                    cx,
+                ));
             }
             sec
         });

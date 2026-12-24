@@ -65,10 +65,10 @@ pub use events::{
     DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS,
     DiscoveredRuntimeSummary, ExportFormat, ExternalAppKind, GlobalHotkeyState, GlobalHotkeyStatus,
     ImportSummary, IndexedFileEntry, KnowledgeCitation, KnowledgeEmbeddingConfig,
-    KnowledgeFolderProposal, KnowledgeFolderSummary, KnowledgeIndexReport, KnowledgePreviewHit,
-    KnowledgeSkipReason, KnowledgeSkippedFile, MAX_RESPONSE_HEADER_TIMEOUT_SECS,
-    MIN_RESPONSE_HEADER_TIMEOUT_SECS, NotificationLevel, SearchIndexStatus, SendMode, ToolRefusal,
-    UpdateCheckStatus,
+    KnowledgeFolderProposal, KnowledgeFolderSummary, KnowledgeIndexReport, KnowledgeIndexState,
+    KnowledgePreviewHit, KnowledgeSkipReason, KnowledgeSkippedFile,
+    MAX_RESPONSE_HEADER_TIMEOUT_SECS, MIN_RESPONSE_HEADER_TIMEOUT_SECS, NotificationLevel,
+    SearchIndexStatus, SendMode, ToolRefusal, UpdateCheckStatus,
 };
 pub use filename::{ascii_fallback_file_name, export_filename_stem, portable_file_name};
 pub use hidden_text::{is_invisible_char, strip_invisible_chars};

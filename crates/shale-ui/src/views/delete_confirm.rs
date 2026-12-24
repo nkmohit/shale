@@ -77,14 +77,9 @@ fn delete_copy(pending: &PendingDelete) -> (&'static str, String, &'static str) 
             ),
             "Delete",
         ),
-        DeleteTarget::KnowledgeFolder { .. } => (
-            "Remove knowledge folder?",
-            format!(
-                "“{name}” and its search index will be removed from Shale. The files on disk are \
-                 not changed."
-            ),
-            "Remove",
-        ),
+        DeleteTarget::KnowledgeFolder { question, .. } => {
+            ("Remove knowledge folder?", question.clone(), "Remove")
+        }
         DeleteTarget::McpServer { .. } => (
             "Delete MCP server?",
             format!(
@@ -222,7 +217,7 @@ impl ShaleRootView {
                 }
                 self.emit_command(AppCommand::DeletePromptTemplate { command });
             }
-            DeleteTarget::KnowledgeFolder { folder_id } => {
+            DeleteTarget::KnowledgeFolder { folder_id, .. } => {
                 self.state.knowledge_folders.retain(|f| f.id != folder_id);
                 self.emit_command(AppCommand::RemoveKnowledgeFolder { folder_id });
             }

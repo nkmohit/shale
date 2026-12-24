@@ -408,22 +408,6 @@ async fn rejected_chunk_is_reported_and_later_files_keep_semantic_vectors() {
     .await;
     assert_eq!(coverage, (3, Some(2)));
 
-    let (level, message) = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
-        CoreEvent::Notification {
-            level,
-            title,
-            message,
-            ..
-        } if title == "Knowledge Folder Indexed" => Some((level, message)),
-        _ => None,
-    })
-    .await;
-    assert_eq!(level, shale_core::NotificationLevel::Warning);
-    assert!(
-        message.contains("2 chunks succeeded, 1 failed"),
-        "{message}"
-    );
-
     // Turning embeddings off refreshes the cards without a reindex.
     handle
         .send(AppCommand::SavePreferences {

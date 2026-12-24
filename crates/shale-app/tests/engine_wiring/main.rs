@@ -16,9 +16,9 @@ use shale_app::{EngineConfig, ShaleEngine};
 
 use shale_core::{
     AppCommand, AppPreferences, AssistantPreset, ConversationId, CoreEvent, ExportFormat,
-    McpServerConfig, McpServerStatus, McpTransport, MessageStatus, ModelParams, NotificationLevel,
-    PresetId, ProviderConfig, ProviderId, ProviderKind, SecretKey, SecretStore, SendMode,
-    UpdateCheckStatus,
+    KnowledgeIndexState, McpServerConfig, McpServerStatus, McpTransport, MessageStatus,
+    ModelParams, NotificationLevel, PresetId, ProviderConfig, ProviderId, ProviderKind, SecretKey,
+    SecretStore, SendMode, UpdateCheckStatus,
 };
 
 use shale_providers::{LocalProbeKind, LocalRuntimeTarget, current_platform_target, sha256_hex};

@@ -5197,6 +5197,7 @@ impl ShaleRootView {
                 let fid_reindex = folder.id.clone();
                 let fid_remove = folder.id.clone();
                 let folder_name = folder.name.clone();
+                let remove_question = folder.remove_question();
                 let enabled = folder.enabled;
                 let stats = folder.stats_label();
 
@@ -5251,7 +5252,14 @@ impl ShaleRootView {
                                         .text_color(p.muted_foreground)
                                         .truncate()
                                         .child(folder.path.clone()),
-                                ),
+                                )
+                                .children(self.render_knowledge_index_status(
+                                    "settings-knowledge",
+                                    idx,
+                                    folder,
+                                    &p,
+                                    cx,
+                                )),
                         )
                         .child(
                             h_flex()
@@ -5265,7 +5273,8 @@ impl ShaleRootView {
                                     .outline()
                                     .xsmall()
                                     .icon(IconName::RefreshCw)
-                                    .label("Reindex")
+                                    .label(folder.index_action())
+                                    .disabled(folder.is_being_indexed())
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.emit_command(AppCommand::ReindexKnowledgeFolder {
                                             folder_id: fid_reindex.clone(),
@@ -5306,6 +5315,7 @@ impl ShaleRootView {
                                         this.request_delete(
                                             DeleteTarget::KnowledgeFolder {
                                                 folder_id: fid_remove.clone(),
+                                                question: remove_question.clone(),
                                             },
                                             folder_name.clone(),
                                             window,
@@ -5385,16 +5395,21 @@ impl ShaleRootView {
                                         .max_h(px(200.))
                                         .overflow_y_scrollbar()
                                         .gap(px(4.))
-                                        .children(report.skipped_files.iter().map(|file| {
-                                            h_flex()
+                                        .children(report.skipped_files.iter().enumerate().map(
+                                            |(file_ix, file)| {
+                                                // The reason goes below the path. Next to it, a
+                                                // long reason leaves no room in a narrow window.
+                                                v_flex()
                                                 .w_full()
-                                                .gap(px(10.))
-                                                .justify_between()
                                                 .text_size(px(11.))
                                                 .child(
                                                     div()
-                                                        .flex_1()
-                                                        .min_w_0()
+                                                        .id(SharedString::from(format!(
+                                                            "knowledge-skipped-path-{idx}-{file_ix}"
+                                                        )))
+                                                        .test_support()
+                                                        .aria_label(file.relative_path.clone())
+                                                        .w_full()
                                                         .truncate()
                                                         .font_family(mono.clone())
                                                         .text_color(p.foreground)
@@ -5402,11 +5417,11 @@ impl ShaleRootView {
                                                 )
                                                 .child(
                                                     div()
-                                                        .flex_shrink_0()
                                                         .text_color(p.muted_foreground)
                                                         .child(file.status_text()),
                                                 )
-                                        }))
+                                            },
+                                        ))
                                         .when(unlisted > 0, |this| {
                                             this.child(
                                                 div()

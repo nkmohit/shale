@@ -22,9 +22,9 @@ use shale_core::{
     DEFAULT_DIFF_CONTEXT_LINES, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DEFAULT_MODEL_ID,
     DEFAULT_OPENAI_MODEL_ID, DiscoveredRuntimeSummary, ExportFormat, Folder, FolderId,
     GlobalHotkeyState, GlobalHotkeyStatus, ImportSummary, IndexedFileEntry, KnowledgeIndexReport,
-    KnowledgePreviewHit, MAX_ARENA_COLUMNS, McpCatalog, McpPromptSpec, McpRequestId,
-    McpResourceSpec, McpResourceTemplateSpec, McpServerConfig, McpServerStatus, McpToolSpec,
-    McpTransport, MentionCategory, MentionTrigger, Message, MessageId, MessageStatus,
+    KnowledgeIndexState, KnowledgePreviewHit, MAX_ARENA_COLUMNS, McpCatalog, McpPromptSpec,
+    McpRequestId, McpResourceSpec, McpResourceTemplateSpec, McpServerConfig, McpServerStatus,
+    McpToolSpec, McpTransport, MentionCategory, MentionTrigger, Message, MessageId, MessageStatus,
     ModelCostBreakdown, ModelInfo, ModelParams, NotificationLevel, PresetId, PromptLibrary,
     PromptTemplate, ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, ResponseLatency,
     Role, SearchHit, SearchIndexStatus, ShaleThemeTokens, SpendGuardrail, SpendScope, SpendStatus,
@@ -39,7 +39,7 @@ use crate::distinct_names::distinct_names;
 
 pub use shale_core::SendMode;
 
-use crate::theme::format_number;
+use crate::theme::{format_bytes, format_number};
 
 /// Item that a [`PendingDelete`] removes once the user confirms it.
 #[derive(Debug, Clone, PartialEq)]
@@ -70,6 +70,8 @@ pub enum DeleteTarget {
     },
     KnowledgeFolder {
         folder_id: String,
+        /// From [`KnowledgeFolder::remove_question`].
+        question: String,
     },
     McpServer {
         server_id: String,
@@ -399,9 +401,104 @@ pub struct KnowledgeFolder {
     pub enabled: bool,
     /// What the last index run left out, if the folder has been indexed.
     pub index_report: Option<KnowledgeIndexReport>,
+    pub index_state: KnowledgeIndexState,
+    pub last_indexed_at: Option<DateTime<Utc>>,
+    /// Approximate database space used by the index, if it was measured.
+    pub storage_bytes: Option<u64>,
 }
 
 impl KnowledgeFolder {
+    /// Short label for an index that is not simply ready to use.
+    #[must_use]
+    pub fn index_badge(&self) -> Option<&'static str> {
+        match self.index_state {
+            KnowledgeIndexState::Never => Some("Needs indexing"),
+            KnowledgeIndexState::Stopped => Some("Indexing stopped"),
+            KnowledgeIndexState::Queued => Some("Waiting to index…"),
+            KnowledgeIndexState::Indexing => Some("Indexing…"),
+            KnowledgeIndexState::Unreachable => Some("Not reachable"),
+            KnowledgeIndexState::Failed(_) => Some("Indexing failed"),
+            KnowledgeIndexState::Ready => None,
+        }
+    }
+
+    /// Age and size of the stored index, as in `Indexed 3h ago · 41.0 MB`.
+    #[must_use]
+    pub fn index_summary(&self) -> Option<String> {
+        let mut summary = match relative_time_short(self.last_indexed_at?).as_str() {
+            "now" => "Indexed just now".to_owned(),
+            age => format!("Indexed {age} ago"),
+        };
+        if let Some(bytes) = self.storage_bytes {
+            summary.push_str(&format!(" · {}", format_bytes(bytes)));
+        }
+        Some(summary)
+    }
+
+    /// Whether an index run of this folder waits or is in progress.
+    #[must_use]
+    pub fn is_being_indexed(&self) -> bool {
+        matches!(
+            self.index_state,
+            KnowledgeIndexState::Queued | KnowledgeIndexState::Indexing
+        )
+    }
+
+    /// Label of the button that starts an index run.
+    #[must_use]
+    pub fn index_action(&self) -> &'static str {
+        match self.index_state {
+            KnowledgeIndexState::Never => "Resume indexing",
+            KnowledgeIndexState::Stopped => "Try again",
+            _ => "Reindex",
+        }
+    }
+
+    /// Whether the user can confirm that the files of an unreachable folder are gone.
+    #[must_use]
+    pub fn can_index_as_is(&self) -> bool {
+        self.index_state == KnowledgeIndexState::Unreachable && self.indexed_files > 0
+    }
+
+    /// What went wrong in the last index run, and what the user can do about it.
+    #[must_use]
+    pub fn index_problem(&self) -> Option<String> {
+        match &self.index_state {
+            KnowledgeIndexState::Unreachable if self.can_index_as_is() => Some(
+                "The folder is missing, empty or holds other files, so its earlier index was kept and chats can still quote it. If its drive or share is away, reconnect it and reindex. If you emptied the folder yourself, choose “Index as it is now” or remove it."
+                    .into(),
+            ),
+            KnowledgeIndexState::Unreachable => Some(
+                "The folder is missing. Reconnect its drive or share and reindex, or remove the folder."
+                    .into(),
+            ),
+            KnowledgeIndexState::Stopped => Some(
+                "The first index of this folder was stopped before it was complete, and does not start by itself again. Try again, or remove the folder."
+                    .into(),
+            ),
+            KnowledgeIndexState::Failed(reason) => Some(reason.clone()),
+            _ => None,
+        }
+    }
+
+    /// Question asked before the folder is removed.
+    #[must_use]
+    pub fn remove_question(&self) -> String {
+        let index = match self.indexed_files {
+            0 => "index".to_owned(),
+            files => format!("{}-file index", format_number(files as u64)),
+        };
+        let alternative = if self.enabled {
+            "To keep the index, turn the folder off instead."
+        } else {
+            "The folder is already turned off, so chats do not use it."
+        };
+        format!(
+            "Remove “{}” and delete its {index}? Your own files stay where they are. {alternative}",
+            self.name
+        )
+    }
+
     /// One line counting the files the last index run could not use, or `None`
     /// when there were none.
     #[must_use]
@@ -4533,6 +4630,9 @@ impl ShaleUiState {
                             .map(|n| usize::try_from(n).unwrap_or(usize::MAX)),
                         enabled: f.enabled,
                         index_report: f.index_report,
+                        index_state: f.index_state,
+                        last_indexed_at: f.last_indexed_at,
+                        storage_bytes: f.storage_bytes,
                     })
                     .collect();
                 // Confirmed in another window or added from Settings meanwhile.
@@ -4559,23 +4659,28 @@ impl ShaleUiState {
             CoreEvent::KnowledgeFolderIndexed {
                 folder_id,
                 files_indexed,
-                chunks_indexed,
                 semantic_chunks_embedded,
                 semantic_chunks_failed,
-                elapsed_ms,
+                files_skipped,
+                files_removed,
+                doc_count,
+                chunk_count,
+                ..
             } => {
+                let mut title = "Knowledge folder indexed".to_owned();
                 if let Some(folder) = self
                     .knowledge_folders
                     .iter_mut()
                     .find(|f| f.id == folder_id)
                 {
-                    folder.indexed_files = files_indexed;
-                    folder.chunk_count = chunks_indexed;
+                    folder.indexed_files = usize::try_from(doc_count).unwrap_or(usize::MAX);
+                    folder.chunk_count = usize::try_from(chunk_count).unwrap_or(usize::MAX);
+                    title = format!("Indexed “{}”", folder.name);
                     // Coverage of the whole folder follows in `KnowledgeFoldersUpdated`.
                     folder.semantic_chunk_count = None;
                 }
                 let mut body =
-                    format!("{files_indexed} files · {chunks_indexed} chunks in {elapsed_ms}ms");
+                    index_run_summary(doc_count, files_indexed, files_removed, files_skipped);
                 if semantic_chunks_embedded > 0 || semantic_chunks_failed > 0 {
                     body.push_str(&format!(
                         " · semantic: {semantic_chunks_embedded} embedded, {semantic_chunks_failed} failed"
@@ -4586,7 +4691,7 @@ impl ShaleUiState {
                 } else {
                     NotificationLevel::Success
                 };
-                self.push_notification(level, "Knowledge folder indexed", body);
+                self.push_notification(level, title, body);
             }
             CoreEvent::KnowledgeCitationsLoaded {
                 conversation_id,
@@ -8040,6 +8145,26 @@ pub fn short_model_label(model_id: &str) -> String {
     }
 }
 
+/// Describes a finished index run: files in the index now, then what the run changed.
+fn index_run_summary(total: u64, updated: usize, removed: usize, skipped: usize) -> String {
+    let noun = if total == 1 { "file" } else { "files" };
+    let changes: Vec<String> = [
+        (updated, "updated"),
+        (removed, "removed"),
+        (skipped, "could not be indexed"),
+    ]
+    .into_iter()
+    .filter(|(count, _)| *count > 0)
+    .map(|(count, what)| format!("{} {what}", format_number(count as u64)))
+    .collect();
+    let changes = if changes.is_empty() {
+        "no changes".to_owned()
+    } else {
+        changes.join(", ")
+    };
+    format!("Up to date: {} {noun} ({changes})", format_number(total))
+}
+
 /// Formats relative elapsed time concisely against an explicit `now` timestamp (`2m`, `2h`, `3d`).
 #[must_use]
 pub fn relative_time_short_at(ts: chrono::DateTime<Utc>, now: chrono::DateTime<Utc>) -> String {
@@ -8663,6 +8788,9 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
         semantic_chunk_count: None,
         enabled: true,
         index_report: None,
+        index_state: KnowledgeIndexState::Ready,
+        last_indexed_at: None,
+        storage_bytes: None,
     }];
 
     let search_hits = vec![
@@ -8989,6 +9117,9 @@ mod tests {
             semantic_chunk_count: None,
             enabled: true,
             index_report: None,
+            index_state: KnowledgeIndexState::Ready,
+            last_indexed_at: None,
+            storage_bytes: None,
         }];
 
         assert_eq!(mention_names(&mut state, "@file résumé"), ["Résumé.md"]);
@@ -9006,6 +9137,47 @@ mod tests {
         });
         assert_eq!(mention_names(&mut state, "@file ärger"), ["Ärger.md"]);
         assert!(mention_names(&mut state, "@file résumé").is_empty());
+    }
+
+    #[test]
+    fn finished_index_run_shows_totals_and_names_what_changed() {
+        let mut state = ShaleUiState::default();
+        state.knowledge_folders = vec![KnowledgeFolder {
+            id: "docs".into(),
+            name: "docs".into(),
+            path: "docs".into(),
+            indexed_files: 3_000,
+            chunk_count: 9_000,
+            semantic_chunk_count: None,
+            enabled: true,
+            index_report: None,
+            index_state: KnowledgeIndexState::Ready,
+            last_indexed_at: None,
+            storage_bytes: None,
+        }];
+        let mut finish_run = |files_indexed, files_removed, files_skipped| {
+            state.apply_core_event(CoreEvent::KnowledgeFolderIndexed {
+                folder_id: "docs".into(),
+                files_indexed,
+                chunks_indexed: files_indexed,
+                semantic_chunks_embedded: 0,
+                semantic_chunks_failed: 0,
+                files_skipped,
+                files_removed,
+                doc_count: 3_000,
+                chunk_count: 9_000,
+                elapsed_ms: 5,
+            });
+            let folder = &state.knowledge_folders[0];
+            assert_eq!((folder.indexed_files, folder.chunk_count), (3_000, 9_000));
+            state.notifications.last().unwrap().message.clone()
+        };
+
+        assert_eq!(finish_run(0, 0, 0), "Up to date: 3,000 files (no changes)");
+        assert_eq!(
+            finish_run(12, 10, 4),
+            "Up to date: 3,000 files (12 updated, 10 removed, 4 could not be indexed)"
+        );
     }
 
     #[test]
@@ -11383,6 +11555,8 @@ mod tests {
             semantic_chunk_count,
             last_indexed_at: None,
             index_report: None,
+            index_state: KnowledgeIndexState::Ready,
+            storage_bytes: None,
         };
         let indexed = |embedded, failed| CoreEvent::KnowledgeFolderIndexed {
             folder_id: "kb".into(),
@@ -11390,6 +11564,10 @@ mod tests {
             chunks_indexed: 3,
             semantic_chunks_embedded: embedded,
             semantic_chunks_failed: failed,
+            files_skipped: 0,
+            files_removed: 0,
+            doc_count: 3,
+            chunk_count: 3,
             elapsed_ms: 5,
         };
 
