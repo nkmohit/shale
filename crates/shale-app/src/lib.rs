@@ -27,6 +27,7 @@ pub mod rss;
 pub mod rss_sampler;
 pub mod startup;
 pub mod startup_trace;
+pub mod voice;
 pub mod windows_console;
 mod windows_dialog;
 
@@ -61,3 +62,4 @@ pub use startup_trace::{
     SHALE_STARTUP_TRACE_ENV, StartupPhaseSample, StartupTracer, startup_trace_enabled_from_env,
     startup_trace_enabled_from_value,
 };
+pub use voice::{AudioBackend, AudioClip, AudioError, Recording, native_audio_backend};

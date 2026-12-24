@@ -10,6 +10,7 @@ use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::{AppContext as _, Context, Entity, Window};
 
 use crate::state::{AppMode, McpBlankValue, SendMode, SettingsTab};
+use crate::views::voice::VoiceInputs;
 use crate::views::{ShaleRootView, mcp_target_placeholder, parse_max_tokens};
 
 /// Lazily initialized inputs for the `Settings → Presets` editor form.
@@ -129,7 +130,13 @@ impl ShaleRootView {
                 self.ensure_external_config_path_input(window, cx);
                 self.ensure_export_path_input(window, cx);
             }
-            SettingsTab::General | SettingsTab::Keybindings => {}
+            SettingsTab::General => {
+                if self.voice_inputs.is_none() {
+                    let inputs = VoiceInputs::new(&self.state.voice, window, cx);
+                    self.voice_inputs = Some(inputs);
+                }
+            }
+            SettingsTab::Keybindings => {}
         }
     }
 

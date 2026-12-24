@@ -78,6 +78,7 @@ pub(super) async fn load_preferences(state: &Arc<EngineState>) -> bool {
     if let Ok(mut saved) = state.saved_always_allow.lock() {
         *saved = SavedAlwaysAllow::from_preferences(&preferences);
     }
+    state.choose_voice_settings(preferences.voice.clone());
     state.set_cached_preferences(&preferences);
     state.preferences_loaded.store(true, Ordering::SeqCst);
     state.emit_preferences(preferences);

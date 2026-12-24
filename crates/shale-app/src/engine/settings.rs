@@ -12,15 +12,28 @@ use crate::cli::{APP_VERSION, acknowledge_startup_notice};
 use crate::hotkey::{HotkeyCommand, HotkeyReply};
 
 use super::preferences::{
-    edit_stored_preferences, read_preferences, reject_change_based_on_defaults, write_preferences,
+    edit_stored_preferences, ensure_preferences_loaded, read_preferences,
+    reject_change_based_on_defaults, write_preferences,
 };
 use super::*;
 
 pub(super) async fn handle_select_preset(state: &Arc<EngineState>, preset_id: PresetId) {
     let store = Arc::clone(&state.store);
     let id_str = preset_id.to_string();
-    match tokio::task::spawn_blocking(move || store.set_setting(ACTIVE_PRESET_SETTING_KEY, &id_str))
-        .await
+    let voice_state = Arc::clone(state);
+    match tokio::task::spawn_blocking(move || {
+        // Before the save, because the window shows the preset as active even
+        // when the save fails.
+        if store.list_presets().is_ok_and(|presets| {
+            presets
+                .iter()
+                .any(|preset| preset.id == preset_id && preset.is_local_only())
+        }) {
+            voice_state.keep_voice_on_local_network();
+        }
+        store.set_setting(ACTIVE_PRESET_SETTING_KEY, &id_str)
+    })
+    .await
     {
         Ok(Ok(())) => state.emit_presets_updated().await,
         Ok(Err(err)) => {
@@ -115,11 +128,13 @@ pub(super) async fn handle_save_preferences_snapshot(
     }
 }
 
-/// Returns whether the preferences were saved. The user is told when they were not.
+/// Stores `preferences` with the voice settings the user chose, whatever voice
+/// settings they hold. Returns whether the preferences were saved. The user is told when they were not.
 pub(super) async fn handle_save_preferences(
     state: &Arc<EngineState>,
     mut preferences: AppPreferences,
 ) -> bool {
+    preferences.voice = state.chosen_voice_settings();
     preferences.sanitize();
     let listed_by_ui = preferences.always_allow_tools.clone();
     state.bind_always_allow_preferences(&mut preferences);
@@ -183,6 +198,24 @@ pub(super) async fn handle_change_preference(
     if !edit_stored_preferences(state, edit).await {
         state.emit(CoreEvent::PreferenceChangeFailed { change });
     }
+}
+
+/// Makes `voice` the user's choice and stores it with the other saved preferences.
+/// The choice stands when that fails, so the old settings are not used any more.
+pub(super) async fn handle_save_voice_settings(
+    state: &Arc<EngineState>,
+    mut voice: shale_core::VoiceConfig,
+) {
+    // Loading makes the stored settings the chosen ones, so it comes first.
+    if !ensure_preferences_loaded(state).await {
+        reject_change_based_on_defaults(state).await;
+        return;
+    }
+    voice.sanitize();
+    state.choose_voice_settings(voice);
+    // Saving adds the choice made above. When it fails, every window is still shown
+    // that choice and not the old settings.
+    edit_stored_preferences(state, |_| {}).await;
 }
 
 pub(super) async fn handle_save_preset(state: &Arc<EngineState>, preset: AssistantPreset) {
@@ -421,6 +454,12 @@ impl EngineState {
         .await
         {
             Ok(Ok((presets, active_preset_id))) => {
+                if presets
+                    .iter()
+                    .any(|preset| Some(preset.id) == active_preset_id && preset.is_local_only())
+                {
+                    self.keep_voice_on_local_network();
+                }
                 self.emit(CoreEvent::PresetsUpdated {
                     presets,
                     active_preset_id,

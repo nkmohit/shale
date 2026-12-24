@@ -45,6 +45,7 @@ gpui_kit::actions!(
         TogglePerfChip,
         ToggleKeyboardCheatSheet,
         AttachFile,
+        ToggleDictation,
         PasteRaw,
         ToggleContextBudget,
         CompactActiveBranch,
@@ -335,6 +336,15 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
         contexts: WORKSPACE,
         needs_explicit_choice: false,
         actions: &[keys::<AttachFile>(&["cmd-u"], &["ctrl-u"])],
+    },
+    Shortcut {
+        section: ShortcutSection::Composer,
+        label: "Start or Stop Dictation",
+        notes: "Records into the draft and transcribes it. `Esc` discards. See [Voice](VOICE.md)",
+        contexts: WORKSPACE,
+        // It turns the microphone on.
+        needs_explicit_choice: true,
+        actions: &[keys::<ToggleDictation>(&["cmd-shift-l"], &["ctrl-shift-l"])],
     },
     Shortcut {
         section: ShortcutSection::Composer,

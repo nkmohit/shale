@@ -1165,7 +1165,11 @@ impl EngineState {
     /// The list in `preferences` can still name a tool whose revocation waits for
     /// its turn on the preferences lane. Every event with that list goes through
     /// here, so that no window shows such a tool as allowed again.
+    ///
+    /// The voice settings are the ones the user chose, also while they could not be
+    /// saved.
     pub(super) fn emit_preferences(&self, mut preferences: AppPreferences) {
+        preferences.voice = self.chosen_voice_settings();
         // Held while sending. An event with an older list could otherwise overtake
         // the one that a revocation sends.
         let pending = self.pending_always_allow_revocations();

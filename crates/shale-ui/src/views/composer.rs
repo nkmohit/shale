@@ -2034,6 +2034,7 @@ impl ShaleRootView {
                                             .text_color(p.muted_foreground),
                                     ),
                             )
+                            .child(self.render_dictation_button(window, cx))
                             .child(web_toggle)
                             .child(
                                 div()

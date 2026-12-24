@@ -24,21 +24,22 @@ use shale_core::vision::{ModelVisionSupport, vision_support_by_name};
 use shale_core::{
     AppCommand, AppPreferences, ArenaColumn, ArenaSession, ArenaSessionId, ArenaSessionSummary,
     ArenaTarget, ArtifactHistory, ArtifactRevision, AssistantPreset, Attachment, AttachmentId,
-    AttachmentKind, AutoTitleMode, BranchMapRow, BudgetStatus, ContextWindowBudget, Conversation,
-    ConversationId, ConversationSummary, ConversationTree, CoreEvent, CostPeriod, CostSummary,
-    DEFAULT_DIFF_CONTEXT_LINES, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DEFAULT_MODEL_ID,
-    DEFAULT_OPENAI_MODEL_ID, DiscoveredRuntimeSummary, ExportFormat, Folder, FolderId,
-    GlobalHotkeyState, GlobalHotkeyStatus, ImageSize, ImageTokenRule, ImportSummary,
-    IndexedFileEntry, KnowledgeFileStatus, KnowledgeIndexReport, KnowledgeIndexState,
-    KnowledgePreviewHit, MAX_ARENA_COLUMNS, McpCatalog, McpPromptSpec, McpRequestId,
-    McpResourceSpec, McpResourceTemplateSpec, McpServerConfig, McpServerStatus, McpToolAnnotations,
-    McpToolHint, McpToolSpec, McpTransport, MentionCategory, MentionTrigger, Message, MessageId,
-    MessageStatus, ModelCostBreakdown, ModelInfo, ModelParams, NotificationDuration,
-    NotificationLevel, PresetId, PromptLibrary, PromptTemplate, ProviderConfig, ProviderId,
-    ProviderKind, ReasoningEffort, ResponseLatency, Role, SearchHit, SearchIndexStatus,
-    ShaleThemeTokens, SpendGuardrail, SpendScope, SpendStatus, TokenEstimator, TokenMeasurement,
-    TokenUsage, ToolApprovalState, ToolCallId, ToolCallRecord, ToolRefusal, UpdateCheckStatus,
-    WindowId, builtin_model_catalog, builtin_presets, estimate_cost_for_model,
+    AttachmentKind, AudioCapability, AutoTitleMode, BranchMapRow, BudgetStatus,
+    ContextWindowBudget, Conversation, ConversationId, ConversationSummary, ConversationTree,
+    CoreEvent, CostPeriod, CostSummary, DEFAULT_DIFF_CONTEXT_LINES,
+    DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DEFAULT_MODEL_ID, DEFAULT_OPENAI_MODEL_ID, DictationStatus,
+    DiscoveredRuntimeSummary, ExportFormat, Folder, FolderId, GlobalHotkeyState,
+    GlobalHotkeyStatus, ImageSize, ImageTokenRule, ImportSummary, IndexedFileEntry,
+    KnowledgeFileStatus, KnowledgeIndexReport, KnowledgeIndexState, KnowledgePreviewHit,
+    MAX_ARENA_COLUMNS, McpCatalog, McpPromptSpec, McpRequestId, McpResourceSpec,
+    McpResourceTemplateSpec, McpServerConfig, McpServerStatus, McpToolAnnotations, McpToolHint,
+    McpToolSpec, McpTransport, MentionCategory, MentionTrigger, Message, MessageId, MessageStatus,
+    ModelCostBreakdown, ModelInfo, ModelParams, NotificationDuration, NotificationLevel, PresetId,
+    PromptLibrary, PromptTemplate, ProviderConfig, ProviderId, ProviderKind, ReadAloudStatus,
+    ReasoningEffort, ResponseLatency, Role, SearchHit, SearchIndexStatus, ShaleThemeTokens,
+    SpendGuardrail, SpendScope, SpendStatus, TokenEstimator, TokenMeasurement, TokenUsage,
+    ToolApprovalState, ToolCallId, ToolCallRecord, ToolRefusal, UpdateCheckStatus, VoiceConfig,
+    VoiceSessionId, WindowId, builtin_model_catalog, builtin_presets, estimate_cost_for_model,
     estimate_message_tokens, estimate_message_tokens_without_images, estimate_tokens,
     estimate_tool_schema_tokens, estimate_turn_cost_usd, extract_tree_artifacts, fold_for_match,
     inline_image_data, is_builtin_theme_name, move_text_to_reasoning, normalize_lowercase_char,
@@ -145,6 +146,39 @@ pub const ARTIFACT_PANE_DEFAULT_WIDTH: f32 = 460.0;
 /// belonging to the active conversation stay intact unless the active conversation alone
 /// exceeds this cap.
 pub const MAX_CACHED_MESSAGE_CITATIONS: usize = 256;
+
+/// Stage of the dictation this window started.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DictationPhase {
+    /// Requested, but the microphone is not open yet.
+    Starting,
+    /// The microphone is on.
+    Recording,
+    /// The microphone went away, the limit was reached, or the recording could not
+    /// be sent. The audio waits for the user to transcribe or discard it.
+    Interrupted,
+    /// Recording ended and a transcript is on its way.
+    Transcribing,
+}
+
+/// Dictation started from this window. Sessions of other windows are not tracked,
+/// so their transcripts never land in this window's draft.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DictationSession {
+    pub session_id: VoiceSessionId,
+    pub phase: DictationPhase,
+    /// The recording was thrown away and only waits for the engine to confirm
+    /// that the microphone is closed. A transcript that was already on its way
+    /// is dropped.
+    pub discarded: bool,
+}
+
+/// Message being read aloud. Playback is shared by all windows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ReadAloudSession {
+    pub session_id: VoiceSessionId,
+    pub message_id: MessageId,
+}
 
 /// Built-in inline slash command surfaced in the Composer `/` menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1322,6 +1356,9 @@ pub struct CoreEventEffect {
     pub sync_monthly_budget: Option<f64>,
     pub sync_knowledge_embeddings: bool,
     pub sync_web_search: bool,
+    pub sync_voice: bool,
+    /// Transcript to insert into the composer draft.
+    pub insert_dictation: Option<String>,
     pub sync_provider_urls: bool,
     pub sync_secret_store_placeholders: bool,
     pub sync_model_params: bool,
@@ -2655,6 +2692,11 @@ pub struct ShaleUiState {
     pub web_search_keys: Vec<shale_core::WebSearchBackend>,
     /// The backends of `web_search_keys` whose key is held in memory only.
     pub session_only_web_search_keys: Vec<shale_core::WebSearchBackend>,
+    pub voice: VoiceConfig,
+    pub dictation: Option<DictationSession>,
+    pub read_aloud: Option<ReadAloudSession>,
+    /// Audio models last listed for each capability, kept out of [`Self::models`].
+    pub audio_models: HashMap<AudioCapability, Vec<String>>,
     pub knowledge_folders: Vec<KnowledgeFolder>,
     /// Dropped folders waiting for the user to confirm them, oldest first.
     pub pending_folder_proposals: Vec<shale_core::KnowledgeFolderProposal>,
@@ -2920,6 +2962,10 @@ impl Default for ShaleUiState {
             web_search: shale_core::WebSearchConfig::default(),
             web_search_keys: Vec::new(),
             session_only_web_search_keys: Vec::new(),
+            voice: VoiceConfig::default(),
+            dictation: None,
+            read_aloud: None,
+            audio_models: HashMap::new(),
             knowledge_folders: Vec::new(),
             pending_folder_proposals: Vec::new(),
             knowledge_index_progress: HashMap::new(),
@@ -4130,6 +4176,14 @@ impl ShaleUiState {
     pub fn active_preset(&self) -> Option<&AssistantPreset> {
         let id = self.active_preset_id?;
         self.presets.iter().find(|p| p.id == id)
+    }
+
+    /// Whether the active preset is local only, so speech and message text must
+    /// not go to a hosted audio service.
+    #[must_use]
+    pub fn local_network_only(&self) -> bool {
+        self.active_preset()
+            .is_some_and(AssistantPreset::is_local_only)
     }
 
     /// Counts total tools exposed across enabled and connected MCP servers.
@@ -5578,6 +5632,7 @@ impl ShaleUiState {
                     format_global_shortcut_display(&self.global_quick_ask_shortcut);
                 self.knowledge_embeddings = preferences.knowledge_embeddings;
                 self.web_search = preferences.web_search;
+                self.voice = preferences.voice;
                 self.always_allow_tools = preferences
                     .always_allow_tools
                     .into_iter()
@@ -5609,6 +5664,7 @@ impl ShaleUiState {
                 }
                 effect.sync_knowledge_embeddings = true;
                 effect.sync_web_search = true;
+                effect.sync_voice = true;
                 effect.sync_model_params = true;
             }
             CoreEvent::AlwaysAllowChanged {
@@ -5856,6 +5912,19 @@ impl ShaleUiState {
                         format!("{label}: {error}"),
                     );
                 }
+            }
+            CoreEvent::DictationUpdated { session_id, status } => {
+                self.apply_dictation_status(session_id, status, &mut effect);
+            }
+            CoreEvent::ReadAloudUpdated {
+                session_id,
+                message_id,
+                status,
+            } => self.apply_read_aloud_status(session_id, message_id, status),
+            CoreEvent::AudioModelsListed {
+                capability, models, ..
+            } => {
+                self.audio_models.insert(capability, models);
             }
             CoreEvent::UpdateCheckCompleted { status } => {
                 self.update_check_result = Some(status.clone());
@@ -7333,6 +7402,7 @@ impl ShaleUiState {
             keep_in_tray: self.keep_in_tray,
             knowledge_embeddings: self.knowledge_embeddings.clone(),
             web_search: self.web_search.clone(),
+            voice: self.voice.clone(),
             always_allow_tools: always_allow,
             // Owned by the engine, which fills in its own copy when saving.
             always_allow_schema_fingerprints: BTreeMap::new(),
@@ -7369,6 +7439,96 @@ impl ShaleUiState {
         AppCommand::SavePreferenceChanges {
             states: states.clone(),
         }
+    }
+
+    fn apply_dictation_status(
+        &mut self,
+        session_id: VoiceSessionId,
+        status: DictationStatus,
+        effect: &mut CoreEventEffect,
+    ) {
+        let Some(session) = self
+            .dictation
+            .as_mut()
+            .filter(|session| session.session_id == session_id)
+        else {
+            return;
+        };
+        match status {
+            DictationStatus::Recording => session.phase = DictationPhase::Recording,
+            DictationStatus::Transcribing => session.phase = DictationPhase::Transcribing,
+            DictationStatus::Interrupted { reason } => {
+                session.phase = DictationPhase::Interrupted;
+                if !session.discarded {
+                    self.push_notification(
+                        NotificationLevel::Warning,
+                        "Recording kept",
+                        format!(
+                            "{reason} What you said so far is kept: press the microphone button to transcribe it, or Esc to discard it."
+                        ),
+                    );
+                }
+            }
+            DictationStatus::Completed { text } => {
+                if !session.discarded {
+                    effect.insert_dictation = Some(text);
+                }
+                self.dictation = None;
+            }
+            DictationStatus::Cancelled => self.dictation = None,
+            DictationStatus::Failed { error } => {
+                self.dictation = None;
+                self.push_notification(NotificationLevel::Error, "Dictation failed", error);
+            }
+        }
+    }
+
+    fn apply_read_aloud_status(
+        &mut self,
+        session_id: VoiceSessionId,
+        message_id: MessageId,
+        status: ReadAloudStatus,
+    ) {
+        let is_current = self
+            .read_aloud
+            .is_some_and(|reading| reading.session_id == session_id);
+        match status {
+            // Session ids are time-ordered, so a late event of a replaced session
+            // cannot take over from the one started after it.
+            ReadAloudStatus::Speaking => {
+                if self
+                    .read_aloud
+                    .is_none_or(|reading| reading.session_id <= session_id)
+                {
+                    self.read_aloud = Some(ReadAloudSession {
+                        session_id,
+                        message_id,
+                    });
+                }
+            }
+            ReadAloudStatus::Finished if is_current => self.read_aloud = None,
+            ReadAloudStatus::Failed { error } if is_current => {
+                self.read_aloud = None;
+                self.push_notification(NotificationLevel::Error, "Could not read aloud", error);
+            }
+            ReadAloudStatus::Finished | ReadAloudStatus::Failed { .. } => {}
+        }
+    }
+
+    /// Latest finished response with text on the active branch.
+    #[must_use]
+    pub fn last_readable_response(&self) -> Option<MessageId> {
+        let tree = self.active_tree.as_ref()?;
+        (0..self.active_message_count())
+            .rev()
+            .filter_map(|row| self.active_path_node(row))
+            .filter_map(|node| tree.get(node.message_id))
+            .find(|message| {
+                message.role == Role::Assistant
+                    && message.status != MessageStatus::Streaming
+                    && !message.content.trim().is_empty()
+            })
+            .map(|message| message.id)
     }
 
     /// Computes the live next-turn [`ContextWindowBudget`] across the active thread's

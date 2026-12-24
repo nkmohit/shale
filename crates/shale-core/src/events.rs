@@ -13,7 +13,7 @@ use crate::arena::{ArenaColumn, ArenaSession, ArenaSessionSummary};
 use crate::context_budget::SpendScope;
 use crate::ids::{
     ArenaSessionId, AttachmentId, ConversationId, FolderId, McpRequestId, MessageId, PresetId,
-    ProviderId, ToolCallId, WindowId,
+    ProviderId, ToolCallId, VoiceSessionId, WindowId,
 };
 use crate::image_tokens::ImageSize;
 use crate::mcp::{
@@ -33,6 +33,7 @@ use crate::tree::{
 };
 use crate::usage_by_day::UsageByDay;
 use crate::vision::ModelVisionSupport;
+use crate::voice::{AudioCapability, DictationStatus, ReadAloudStatus, VoiceConfig};
 use crate::web_search::{BUILTIN_WEB_SERVER_ID, WebSearchBackend, WebSearchConfig};
 
 /// Supported conversation export file formats.
@@ -363,6 +364,8 @@ pub struct AppPreferences {
     pub knowledge_embeddings: KnowledgeEmbeddingConfig,
     /// Built-in web search toggle and backend selection (never contains API keys).
     pub web_search: WebSearchConfig,
+    /// Dictation and read-aloud endpoints and engine choice.
+    pub voice: VoiceConfig,
     /// Canonical server-scoped `"{server_id}::{tool_name}"` allowlist keys.
     /// Bare tool names without a server scope are rejected by [`Self::sanitize`].
     pub always_allow_tools: Vec<String>,
@@ -411,6 +414,7 @@ impl Default for AppPreferences {
             response_header_timeout_secs: DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS,
             knowledge_embeddings: KnowledgeEmbeddingConfig::default(),
             web_search: WebSearchConfig::default(),
+            voice: VoiceConfig::default(),
             always_allow_tools: Vec::new(),
             always_allow_schema_fingerprints: BTreeMap::new(),
             active_provider_id: None,
@@ -666,6 +670,7 @@ impl AppPreferences {
             MAX_RESPONSE_HEADER_TIMEOUT_SECS,
         );
         self.knowledge_embeddings.sanitize();
+        self.voice.sanitize();
         self.web_search.sanitize();
 
         self.model_params.temperature = self
@@ -1727,6 +1732,9 @@ pub enum AppCommand {
     /// Runs an explicit, manual opt-in check for newer Shale releases.
     CheckForUpdates,
     /// Persists user workspace preferences under `ui.preferences.v1`.
+    ///
+    /// `preferences.voice` is ignored: a window can hold an outdated copy, and
+    /// that must not decide where audio goes. Use [`Self::SaveVoiceSettings`].
     SavePreferences { preferences: AppPreferences },
     /// Persists one preference without touching the others. Answered by
     /// [`CoreEvent::PreferencesLoaded`], or by [`CoreEvent::PreferenceChangeFailed`].
@@ -1741,6 +1749,9 @@ pub enum AppCommand {
     /// Starts with the defaults and holds every change made since, because the engine may have
     /// refused the earlier ones. Applying a change a second time does no harm.
     SavePreferenceChanges { states: Vec<AppPreferences> },
+    /// Chooses and persists the dictation and read-aloud settings. Until they are
+    /// stored, nothing is sent to any voice endpoint.
+    SaveVoiceSettings { voice: VoiceConfig },
     /// Activates an assistant preset for the current workspace context.
     SelectPreset { preset_id: PresetId },
     /// Creates or updates a custom assistant preset.
@@ -1827,6 +1838,40 @@ pub enum AppCommand {
         monthly_budget_usd: f64,
         warning_pct: Option<f64>,
         confirm_over_budget: Option<bool>,
+    },
+    /// Opens the microphone on a background thread. Refused while another
+    /// dictation is running or waits for the user, in this window or another.
+    StartDictation {
+        session_id: VoiceSessionId,
+        /// The active preset is local only, so hosted endpoints are refused.
+        local_network_only: bool,
+    },
+    /// Ends recording and transcribes what was captured, or answers
+    /// [`DictationStatus::Interrupted`] with "go on".
+    StopDictation {
+        session_id: VoiceSessionId,
+        /// As in [`Self::StartDictation`]. Sent again because the preset can
+        /// change during a recording.
+        local_network_only: bool,
+    },
+    /// Discards a dictation without producing text.
+    CancelDictation { session_id: VoiceSessionId },
+    /// Speaks a message with the configured speech engine, replacing any message
+    /// already being read.
+    ReadAloud {
+        session_id: VoiceSessionId,
+        message_id: MessageId,
+        /// Message body as Markdown.
+        content: String,
+        /// The active preset is local only, so hosted endpoints are refused.
+        local_network_only: bool,
+    },
+    /// Stops reading aloud. Ignored when `session_id` is no longer playing.
+    StopReadAloud { session_id: VoiceSessionId },
+    /// Lists the audio models an OpenAI-compatible endpoint offers.
+    ListAudioModels {
+        endpoint_url: String,
+        capability: AudioCapability,
     },
 }
 
@@ -2365,6 +2410,24 @@ pub enum CoreEvent {
     BranchCompactionFailed {
         conversation_id: ConversationId,
         reason: String,
+    },
+    /// A dictation session changed state.
+    DictationUpdated {
+        session_id: VoiceSessionId,
+        status: DictationStatus,
+    },
+    /// A read-aloud session changed state.
+    ReadAloudUpdated {
+        session_id: VoiceSessionId,
+        message_id: MessageId,
+        status: ReadAloudStatus,
+    },
+    /// Audio models offered by an endpoint, kept apart from the chat catalog in
+    /// [`CoreEvent::ModelsUpdated`].
+    AudioModelsListed {
+        endpoint_url: String,
+        capability: AudioCapability,
+        models: Vec<String>,
     },
     /// User-facing status toast notification.
     Notification {
