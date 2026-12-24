@@ -16,7 +16,7 @@ use shale_core::library::{
 use shale_core::{AppCommand, FileIdentity, NotificationLevel, SavePermission};
 
 use crate::theme::ShalePalette;
-use crate::views::{ShaleRootView, home_dir_from_env};
+use crate::views::ShaleRootView;
 
 /// Most lines of one list that the card shows. More than any real list has, because the user
 /// has to see everything that an import changes or leaves out. A made-up file can have
@@ -231,7 +231,10 @@ impl ShaleRootView {
     }
 
     fn choose_library_destination(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let directory = home_dir_from_env()
+        let directory = self
+            .state
+            .home_dir
+            .as_ref()
             .map(|home| home.join("Downloads"))
             .unwrap_or_default();
         let name = format!(

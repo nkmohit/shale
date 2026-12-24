@@ -5,6 +5,7 @@
 
 use std::path::{Path, PathBuf};
 
+#[expect(clippy::disallowed_methods, reason = "a test may read the sources")]
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).expect("read source directory") {
         let path = entry.expect("read directory entry").path();
@@ -17,6 +18,7 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 /// Reads a source file without its comment lines and trailing test modules.
+#[expect(clippy::disallowed_methods, reason = "a test may read the sources")]
 fn production_code(path: &Path) -> String {
     let source = std::fs::read_to_string(path).expect("read source file");
     let lines: Vec<&str> = source.lines().collect();
