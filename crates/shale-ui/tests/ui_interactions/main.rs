@@ -39,6 +39,7 @@ mod cost_and_inspector;
 mod helpers;
 mod layout_and_chrome;
 mod menus;
+mod model_picker;
 mod overlays;
 mod quick_ask;
 mod quick_ask_models;

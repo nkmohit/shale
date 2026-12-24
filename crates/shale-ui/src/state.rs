@@ -31,6 +31,8 @@ use shale_core::{
     extract_tree_artifacts, fold_for_match, normalize_lowercase_char,
 };
 
+use crate::model_picker::ModelPickerCache;
+
 pub use shale_core::SendMode;
 
 /// Callback invoked by the UI whenever user interaction emits a [`shale_core::AppCommand`].
@@ -1972,6 +1974,7 @@ pub struct ShaleUiState {
     message_text_cache: RefCell<MessageTextCache>,
     sidebar_cache: RefCell<SidebarCache>,
     branch_map_cache: RefCell<BranchMapCache>,
+    pub(crate) model_picker_cache: RefCell<ModelPickerCache>,
 }
 
 impl Default for ShaleUiState {
@@ -2138,6 +2141,7 @@ impl Default for ShaleUiState {
             message_text_cache: RefCell::new(MessageTextCache::default()),
             sidebar_cache: RefCell::new(SidebarCache::default()),
             branch_map_cache: RefCell::new(BranchMapCache::default()),
+            model_picker_cache: RefCell::new(ModelPickerCache::default()),
         };
         state.sync_default_arena_slots();
         state
@@ -3514,6 +3518,7 @@ impl ShaleUiState {
                     self.models.retain(|m| m.provider_kind != provider);
                     self.models.extend(models);
                 }
+                self.invalidate_model_picker_catalog();
                 self.sync_quick_ask_model();
                 self.resolve_refresh_models_toast_on_update(provider_id, provider, model_count);
                 self.sync_default_arena_slots();
@@ -3526,6 +3531,7 @@ impl ShaleUiState {
                 self.providers = providers;
                 self.configured_keys = configured_keys;
                 self.configured_provider_ids = configured_provider_ids;
+                self.invalidate_model_picker_catalog();
                 self.sync_quick_ask_model();
                 self.sync_default_arena_slots();
                 effect.sync_provider_urls = true;
@@ -3747,6 +3753,7 @@ impl ShaleUiState {
                     .iter()
                     .any(|r| r.online && r.kind == ProviderKind::Ollama);
                 self.discovered_runtimes = runtimes;
+                self.invalidate_model_picker_catalog();
                 self.sync_quick_ask_model();
                 self.sync_default_arena_slots();
             }
@@ -5139,7 +5146,10 @@ impl ShaleUiState {
         }
     }
 
-    /// Returns the provider-grouped list of selectable models for the filterable model picker.
+    /// Builds the provider-grouped list of selectable models for the filterable model picker.
+    ///
+    /// This copies the whole catalogue. Read [`Self::model_picker_catalog`] instead, which keeps
+    /// the result until its inputs change.
     ///
     /// Configured / online-local provider groups appear before unconfigured / offline ones,
     /// and all models belonging to the same provider stay contiguous under one group header.
@@ -5307,32 +5317,10 @@ impl ShaleUiState {
         ready_out
     }
 
-    /// Filters [`Self::model_picker_options`] by whitespace-separated case-insensitive tokens,
-    /// matching model display name, model ID, provider label, or readiness status.
+    /// Returns copies of the models matching `query`. [`Self::model_picker_matches`] copies nothing.
     #[must_use]
     pub fn filtered_model_picker_options(&self, query: &str) -> Vec<ModelPickerOption> {
-        let trimmed = query.trim().to_lowercase();
-        let all = self.model_picker_options();
-        if trimmed.is_empty() {
-            return all;
-        }
-        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
-        all.into_iter()
-            .filter(|opt| {
-                let display_l = opt.display_name.to_lowercase();
-                let id_l = opt.model_id.to_lowercase();
-                let provider_l = opt.provider_label.to_lowercase();
-                let kind_l = opt.provider.display_name().to_lowercase();
-                let status_l = opt.status_label.to_lowercase();
-                tokens.iter().all(|tok| {
-                    display_l.contains(tok)
-                        || id_l.contains(tok)
-                        || provider_l.contains(tok)
-                        || kind_l.contains(tok)
-                        || status_l.contains(tok)
-                })
-            })
-            .collect()
+        self.model_picker_matches(query).iter().cloned().collect()
     }
 
     /// Builds default Arena comparison targets from providers with configured keys
@@ -5340,7 +5328,8 @@ impl ShaleUiState {
     /// when no provider is configured yet.
     #[must_use]
     pub fn default_arena_targets(&self) -> Vec<ArenaTarget> {
-        let options = self.model_picker_options();
+        let catalog = self.model_picker_catalog();
+        let options = catalog.options();
         let ready: Vec<&ModelPickerOption> =
             options.iter().filter(|opt| opt.is_configured).collect();
 
@@ -5411,7 +5400,7 @@ impl ShaleUiState {
                     params: ModelParams::default(),
                 });
             }
-            for opt in &options {
+            for opt in options {
                 if targets.len() >= MIN_ARENA_COLUMNS {
                     break;
                 }
@@ -5500,7 +5489,8 @@ impl ShaleUiState {
             .map(|t| (t.provider_kind, t.model_id.as_str()))
             .collect();
 
-        let options = self.model_picker_options();
+        let catalog = self.model_picker_catalog();
+        let options = catalog.options();
         let chosen = options
             .iter()
             .find(|opt| {

@@ -7,6 +7,7 @@ extern crate gpui_kit as gpui;
 
 pub mod actions;
 pub mod menus;
+mod model_picker;
 pub mod motion;
 pub mod state;
 pub mod theme;
@@ -14,6 +15,7 @@ pub mod views;
 
 pub use actions::register_keybindings;
 pub use menus::register_app_menus;
+pub use model_picker::{ModelPickerCatalog, ModelPickerMatches, ModelPickerRow};
 pub use state::{
     ActivePathNode, AppMode, ArenaColumnBadges, ArtifactPaneState, ArtifactViewMode,
     BUILTIN_PROVIDER_PRESETS, BUILTIN_SLASH_COMMANDS, CommandCallback, CoreEventEffect,

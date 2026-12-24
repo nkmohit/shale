@@ -79,8 +79,9 @@ Built-in presets map to `hotkey_slot` slots `1`–`5`, and custom presets can bi
 
 | Action | macOS | Windows / Linux | Context |
 | --- | --- | --- | --- |
-| Move selection up / down | `↑` / `↓` | `Up` / `Down` | Command Palette, Global Search, and focused Sidebar thread list |
-| Confirm selection | `↵` | `Enter` | Runs highlighted palette command, jumps to search hit, or opens focused sidebar thread |
+| Move selection up / down | `↑` / `↓` | `Up` / `Down` | Command Palette, model picker, Global Search, and focused Sidebar thread list |
+| Move by a page, or to the first / last model | `Page Up` / `Page Down`, `Home` / `End` | `Page Up` / `Page Down`, `Home` / `End` | Model picker |
+| Confirm selection | `↵` | `Enter` | Runs highlighted palette command, picks the highlighted model, jumps to search hit, or opens focused sidebar thread |
 | Next / previous find match | `↵` / `⇧↵` | `Enter` / `Shift+Enter` | In-chat find bar (`⌘F` / `Ctrl+F`) |
 | Close overlay / find bar | `Esc` | `Esc` | Closes Command Palette, Global Search, In-Chat Find, Quick Ask, or cancels Edit & Branch |
 

@@ -27,11 +27,12 @@ use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::message_scroller::MessageScrollerState;
 use gpui_kit::component::slider::{SliderEvent, SliderState};
-use gpui_kit::component::{ActiveTheme as _, v_flex};
+use gpui_kit::component::{ActiveTheme as _, VirtualListScrollHandle, v_flex};
 use gpui_kit::{
-    AppContext as _, Context, Entity, FocusHandle, Focusable, IntoElement, KeyDownEvent,
+    App, AppContext as _, Context, Entity, FocusHandle, Focusable, IntoElement, KeyDownEvent,
     ListAlignment, ListOffset, ListState, ParentElement as _, Pixels, Render, ScrollHandle,
-    Styled as _, Subscription, Task, WeakFocusHandle, Window, div, point, prelude::*, px,
+    ScrollStrategy, Styled as _, Subscription, Task, WeakFocusHandle, Window, div, point,
+    prelude::*, px,
 };
 use shale_core::mcp::strip_redacted_query;
 use shale_core::{
@@ -56,6 +57,7 @@ use crate::actions::{
     TogglePerfChip, ToggleQuickAsk, ToggleSidebar, ToggleSystemPromptEditor, ToggleTheme, ZoomIn,
     ZoomOut, ZoomReset,
 };
+use crate::model_picker::ModelPickerMatches;
 use crate::state::{
     AppMode, CommandCallback, FrameTimingTracker, InChatFindField, InChatFindMatch, McpBlankValue,
     McpSecretsForm, MentionEntry, ModelPickerOption, ModelPickerTarget, PendingSend,
@@ -140,6 +142,8 @@ pub struct ShaleRootView {
     pane_cycle_index: usize,
     pub(crate) sidebar_list_state: ListState,
     pub(crate) sidebar_list_sync_key: SidebarListSyncKey,
+    pub(crate) model_picker_scroll: VirtualListScrollHandle,
+    pub(crate) model_picker_row_sizes: Option<overlays::ModelPickerRowSizes>,
     pub(crate) scroller: Entity<MessageScrollerState>,
     pub(crate) arena_scroll_handles: Vec<ScrollHandle>,
     pub(crate) arena_track_scroll_handle: ScrollHandle,
@@ -693,6 +697,7 @@ impl ShaleRootView {
                 InputEvent::Change => {
                     this.state.model_picker_query = state.read(cx).value().to_string();
                     this.state.model_picker_selected = 0;
+                    this.scroll_model_picker_to_top();
                     cx.notify();
                 }
                 InputEvent::PressEnter { .. } => {
@@ -857,7 +862,8 @@ impl ShaleRootView {
             ),
         );
 
-        // Intercept Up/Down/Tab/Enter/Esc before Textarea keybindings whenever the Slash Command picker is open
+        // Intercept Up/Down/Tab/Enter/Esc before Textarea keybindings whenever the Slash Command picker is open,
+        // and the paging keys, which the model picker's own Input would otherwise consume.
         let weak_self = cx.weak_entity();
         subscriptions.push(cx.intercept_keystrokes(move |event, window, cx| {
             let ks = &event.keystroke;
@@ -866,11 +872,18 @@ impl ShaleRootView {
                 return;
             }
             let key = ks.key.as_str();
-            if !matches!(key, "down" | "up" | "tab" | "enter" | "escape") {
+            if !matches!(
+                key,
+                "down" | "up" | "tab" | "enter" | "escape" | "home" | "end" | "pageup" | "pagedown"
+            ) {
                 return;
             }
             let shift = ks.modifiers.shift;
             let _ = weak_self.update(cx, |this, cx| {
+                if !shift && this.page_model_picker_selection(key, window, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
                 if this.active_prompt_vars.is_some() {
                     if this.state.mode == AppMode::Chat
                         && !this.has_modal_overlay_open()
@@ -970,6 +983,8 @@ impl ShaleRootView {
             pane_cycle_index: 0,
             sidebar_list_state,
             sidebar_list_sync_key: SidebarListSyncKey::default(),
+            model_picker_scroll: VirtualListScrollHandle::new(),
+            model_picker_row_sizes: None,
             scroller,
             arena_scroll_handles,
             arena_track_scroll_handle,
@@ -1082,7 +1097,15 @@ impl ShaleRootView {
         if matches!(event, CoreEvent::ArenaStarted { .. }) {
             self.bump_arena_entrance_generation();
         }
+        let shown_models = self
+            .state
+            .model_picker_target
+            .is_some()
+            .then(|| self.model_picker_matches(cx));
         let mut effect = self.state.apply_core_event(event);
+        if let Some(shown) = shown_models {
+            self.keep_model_picker_selection(&shown, cx);
+        }
         if let Some(text) = effect.restore_composer_text.take() {
             self.replace_composer_text(text, window, cx);
         }
@@ -4267,6 +4290,7 @@ impl ShaleRootView {
         self.state.model_picker_target = Some(target);
         self.state.model_picker_query.clear();
         self.state.model_picker_selected = 0;
+        self.scroll_model_picker_to_top();
         self.model_picker_input.update(cx, |input, cx| {
             if !input.value().is_empty() {
                 input.set_value("", window, cx);
@@ -4290,16 +4314,107 @@ impl ShaleRootView {
 
     /// Moves the keyboard highlight inside the model picker overlay.
     pub(crate) fn move_model_picker_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let query = self.model_picker_input.read(cx).value().to_string();
-        let len = self.state.filtered_model_picker_options(&query).len();
+        let matches = self.model_picker_matches(cx);
+        let len = matches.len();
         if len == 0 {
             self.state.model_picker_selected = 0;
             return;
         }
         let cur = self.state.model_picker_selected.min(len - 1) as isize;
         let next = (cur + delta).rem_euclid(len as isize) as usize;
-        self.state.model_picker_selected = next;
+        self.select_model_picker_position(next, &matches, cx);
+    }
+
+    /// Returns the models matching the text in the model picker's search input.
+    pub(crate) fn model_picker_matches(&self, cx: &App) -> Arc<ModelPickerMatches> {
+        self.state
+            .model_picker_matches(&self.model_picker_input.read(cx).value())
+    }
+
+    fn scroll_model_picker_to_top(&self) {
+        self.model_picker_scroll.set_offset(point(px(0.), px(0.)));
+        // Replaces a scroll to a row of the previous list that has not been drawn yet.
+        self.model_picker_scroll
+            .scroll_to_item(0, ScrollStrategy::Nearest);
+    }
+
+    /// Highlights the model at `position` and scrolls just far enough to show it.
+    fn select_model_picker_position(
+        &mut self,
+        position: usize,
+        matches: &ModelPickerMatches,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.model_picker_selected = position;
+        // The first model brings the heading above it into view too.
+        let row = if position == 0 {
+            Some(0)
+        } else {
+            matches.row_of(position)
+        };
+        if let Some(row) = row {
+            self.model_picker_scroll
+                .scroll_to_item(row, ScrollStrategy::Nearest);
+        }
         cx.notify();
+    }
+
+    /// Moves the highlight for Page Up, Page Down, Home and End while the picker's input is
+    /// focused. Unlike the arrow keys these stop at both ends. Returns whether `key` was used.
+    fn page_model_picker_selection(
+        &mut self,
+        key: &str,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !matches!(key, "home" | "end" | "pageup" | "pagedown")
+            || self.state.model_picker_target.is_none()
+            || !self
+                .model_picker_input
+                .read(cx)
+                .focus_handle(cx)
+                .is_focused(window)
+        {
+            return false;
+        }
+        let matches = self.model_picker_matches(cx);
+        let Some(last) = matches.len().checked_sub(1) else {
+            return true;
+        };
+        let current = self.state.model_picker_selected.min(last);
+        let page = overlays::model_picker_page_len(self.model_picker_scroll.bounds().size.height);
+        let next = match key {
+            "home" => 0,
+            "end" => last,
+            "pageup" => current.saturating_sub(page),
+            _ => (current + page).min(last),
+        };
+        self.select_model_picker_position(next, &matches, cx);
+        true
+    }
+
+    /// Keeps the same model highlighted, at the same place on screen, when an event has changed the
+    /// list while the picker is open. Otherwise Return could pick a model the user never moved to.
+    fn keep_model_picker_selection(&mut self, shown: &Arc<ModelPickerMatches>, cx: &App) {
+        let matches = self.model_picker_matches(cx);
+        if Arc::ptr_eq(shown, &matches) {
+            return;
+        }
+        let old = self
+            .state
+            .model_picker_selected
+            .min(shown.len().saturating_sub(1));
+        let new = shown
+            .option_at(old)
+            .and_then(|option| matches.position_of(option));
+        self.state.model_picker_selected =
+            new.unwrap_or_else(|| old.min(matches.len().saturating_sub(1)));
+        if let Some(new) = new {
+            let mut offset = self.model_picker_scroll.offset();
+            offset.y += overlays::model_picker_option_top(shown, old)
+                - overlays::model_picker_option_top(&matches, new);
+            self.model_picker_scroll.set_offset(offset);
+        }
     }
 
     /// Applies `option` to the current [`ModelPickerTarget`] and closes the picker.
@@ -4344,14 +4459,13 @@ impl ShaleRootView {
         if self.state.model_picker_target.is_none() {
             return;
         }
-        let query = self.model_picker_input.read(cx).value().to_string();
-        let options = self.state.filtered_model_picker_options(&query);
-        if options.is_empty() {
-            return;
-        }
-        let idx = self.state.model_picker_selected.min(options.len() - 1);
-        if let Some(opt) = options.get(idx).cloned() {
-            self.apply_model_picker_option(&opt, window, cx);
+        let matches = self.model_picker_matches(cx);
+        let idx = self
+            .state
+            .model_picker_selected
+            .min(matches.len().saturating_sub(1));
+        if let Some(opt) = matches.option_at(idx) {
+            self.apply_model_picker_option(opt, window, cx);
         }
     }
 
