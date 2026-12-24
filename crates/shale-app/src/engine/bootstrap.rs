@@ -11,6 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::conversations::handle_select_conversation;
 use super::dispatch::dispatch_command;
+use super::mcp::reconcile_saved_always_allow;
 use super::*;
 
 pub(super) async fn run_engine_loop(
@@ -209,10 +210,9 @@ pub(super) fn spawn_bootstrap(
                     let mut prefs = opt_prefs.unwrap_or_default();
                     prefs.sanitize();
                     if let Ok(mut saved) = pref_state.saved_always_allow.lock() {
-                        saved.clone_from(&prefs.always_allow_tools);
+                        *saved = SavedAlwaysAllow::from_preferences(&prefs);
                     }
                     pref_state.set_cached_preferences(&prefs);
-                    pref_state.sync_saved_always_allow_to_mcp();
                     pref_state.emit(CoreEvent::PreferencesLoaded { preferences: prefs });
                 }
                 Ok(Err(err)) => {
@@ -256,6 +256,7 @@ pub(super) fn spawn_bootstrap(
                 return;
             }
             provider_state.emit_providers_updated().await;
+            provider_state.emit_web_search_keys().await;
         });
     }
 
@@ -333,6 +334,9 @@ pub(super) fn spawn_bootstrap(
                                 let _ = mcp_rx.borrow_and_update();
                             }
                         }
+                        if watch_state.has_drifted_saved_always_allow() {
+                            reconcile_saved_always_allow(&watch_state).await;
+                        }
                         watch_state.emit_mcp_snapshot();
                         last_emitted = Some(std::time::Instant::now());
                     }
@@ -381,7 +385,7 @@ pub(super) fn spawn_bootstrap(
                                         "MCP server failed to connect"
                                     );
                                 }
-                                connect_state.sync_saved_always_allow_to_mcp();
+                                reconcile_saved_always_allow(&connect_state).await;
                                 connect_state.emit_mcp_snapshot();
                             }
                         }
@@ -595,6 +599,9 @@ pub(super) fn dispatch_sync_window_state(state: &Arc<EngineState>) {
             if s.shutdown.is_cancelled() {
                 return;
             }
+            // The disk may still list a grant whose removal could not be saved, and
+            // every window would then show that tool as allowed.
+            preferences.always_allow_tools = s.saved_always_allow().into_keys();
             preferences.sanitize();
             s.emit(CoreEvent::ConversationsLoaded {
                 conversations,
@@ -644,6 +651,7 @@ pub(super) fn dispatch_sync_window_state(state: &Arc<EngineState>) {
 
         // Emit providers, knowledge folders, MCP servers, and cost summary.
         s.emit_providers_updated().await;
+        s.emit_web_search_keys().await;
         if s.shutdown.is_cancelled() {
             return;
         }
