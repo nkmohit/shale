@@ -91,21 +91,22 @@ impl ShownElicitation {
     }
 }
 
-/// Tells a new press of Enter or Space from the repeats of a held key.
+/// Tells a new press of Enter or Space, the keys that activate a button, from
+/// the repeats of a held key.
 ///
-/// Only macOS marks repeats, and GPUI passes that mark on only for keys without
-/// a shortcut. So a press counts as new if the key was released before it. With
-/// the shortcut modifier it must also be the first since the modifier went down.
+/// The rule is the one of [`super::approval_keys::ApprovalKeyGuard`], which
+/// covers presses with the shortcut modifier: a press is new if the platform
+/// says so, or else if the key was released before it. All windows share this,
+/// because a held key goes on in a window that opens or becomes active.
 #[derive(Debug, Default)]
-pub(super) struct AnswerKeys {
+pub(super) struct ActivationKeys {
     enter_down: bool,
     space_down: bool,
-    modifier_down: bool,
-    /// A tracked key was pressed since the modifier went down.
-    used_since_modifier: bool,
 }
 
-impl AnswerKeys {
+impl gpui_kit::Global for ActivationKeys {}
+
+impl ActivationKeys {
     fn down(&mut self, key: &str) -> Option<&mut bool> {
         match key {
             "enter" => Some(&mut self.enter_down),
@@ -114,35 +115,16 @@ impl AnswerKeys {
         }
     }
 
-    /// Records that the shortcut modifier is down or up.
-    pub(super) fn set_modifier(&mut self, down: bool) {
-        if down == self.modifier_down {
-            return;
-        }
-        self.modifier_down = down;
-        self.used_since_modifier = false;
-        if !down && cfg!(target_os = "macos") {
-            // AppKit does not report the release of a key while `⌘` is down. If
-            // it is still held, its next repeat is marked, see `mark_held`.
-            self.enter_down = false;
-            self.space_down = false;
-        }
-    }
-
     /// Records a key press. Returns whether it is a new press of Enter or
-    /// Space, or `None` for other keys.
-    pub(super) fn press(&mut self, key: &str, with_modifier: bool) -> Option<bool> {
-        if !with_modifier {
-            // Input tools can post keys without separate modifier events.
-            self.set_modifier(false);
-        }
-        // Without modifier events, only the release of the key can tell.
-        let with_modifier = with_modifier && self.modifier_down;
-        let used = with_modifier && self.used_since_modifier;
+    /// Space, or `None` for other keys. `platform_repeat` is the answer of the
+    /// [`super::KeyRepeatProbe`].
+    pub(super) fn press(&mut self, key: &str, platform_repeat: Option<bool>) -> Option<bool> {
         let down = self.down(key)?;
-        let new = !std::mem::replace(down, true) && !used;
-        self.used_since_modifier |= with_modifier;
-        Some(new)
+        match platform_repeat {
+            // A platform that marks repeats may never report the release.
+            Some(repeat) => Some(!repeat),
+            None => Some(!std::mem::replace(down, true)),
+        }
     }
 
     pub(super) fn release(&mut self, key: &str) {
@@ -159,32 +141,22 @@ mod tests {
     #[test]
     fn only_the_first_press_of_a_held_key_is_new() {
         for key in ["enter", "space"] {
-            let mut keys = AnswerKeys::default();
-            assert_eq!(keys.press(key, false), Some(true));
-            assert_eq!(keys.press(key, false), Some(false));
+            let mut keys = ActivationKeys::default();
+            assert_eq!(keys.press(key, None), Some(true));
+            assert_eq!(keys.press(key, None), Some(false));
             keys.release(key);
-            assert_eq!(keys.press(key, false), Some(true));
+            assert_eq!(keys.press(key, None), Some(true));
         }
-        assert_eq!(AnswerKeys::default().press("a", false), None);
+        assert_eq!(ActivationKeys::default().press("a", None), None);
     }
 
     #[test]
-    fn a_shortcut_needs_a_new_press_after_its_modifier() {
-        let mut keys = AnswerKeys::default();
-        // Held since before the modifier went down.
-        keys.press("enter", false);
-        keys.set_modifier(true);
-        assert_eq!(keys.press("enter", true), Some(false));
-
-        let mut keys = AnswerKeys::default();
-        keys.set_modifier(true);
-        assert_eq!(keys.press("enter", true), Some(true));
-        assert_eq!(keys.press("enter", true), Some(false));
-        // The release is not always reported while the modifier is down.
-        keys.set_modifier(false);
-        keys.release("enter");
-        keys.set_modifier(true);
-        assert_eq!(keys.press("enter", true), Some(true));
+    fn the_mark_of_the_platform_decides_when_there_is_one() {
+        let mut keys = ActivationKeys::default();
+        assert_eq!(keys.press("enter", Some(false)), Some(true));
+        assert_eq!(keys.press("enter", Some(true)), Some(false));
+        // The release was not reported, as on macOS while `⌘` is down.
+        assert_eq!(keys.press("enter", Some(false)), Some(true));
     }
 
     #[test]

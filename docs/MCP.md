@@ -165,7 +165,7 @@ While an approved tool call runs, its server can ask you something: a confirmati
 - **Only during a tool call.** Requests at any other time are refused. A card disappears when its tool call ends, when you stop generation, delete the chat, or turn off or remove the server, or when the server withdraws the request. A request without an answer is cancelled 10 minutes after it was first shown.
 - **Timeouts wait for you.** The tool call timeout is paused while a card is open.
 - **Limits.** A server can have 3 questions open and ask up to 10 times per minute. Shale declines the rest with an error. A form can have up to 32 fields.
-- **Keyboard.** `Cmd+Enter` / `Ctrl+Enter` in a field submits the form and never sends the message in the composer.
+- **Keyboard.** `F6` / `Shift+F6` move the focus to the card. While it is there, `Cmd+Enter` / `Ctrl+Enter` submits the form. From a card, the shortcut never sends the message in the composer, approves a tool call, or opens a link.
 
 Shale handles the three ways the protocol defines to ask: `elicitation/create` requests during a call, the `-32042` error that lists pages to visit first (`2025-11-25`), and `resultType: "input_required"` results (`2026-07-28`). For the last two, Shale calls the tool again with the same arguments once you are done, at most 10 times. The call you approved is repeated unchanged, so it does not ask for approval again.
 

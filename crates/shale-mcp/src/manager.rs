@@ -632,7 +632,7 @@ impl McpManager {
                     entry.consecutive_failures = 0;
                     None
                 }
-                CallHealth::Unavailable(_) => {
+                CallHealth::Unavailable => {
                     // The reason can hold a response body, which may repeat what
                     // the user entered in a form.
                     tracing::debug!(server = %server_id, "mcp server unavailable");

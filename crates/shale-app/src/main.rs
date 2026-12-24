@@ -10,6 +10,8 @@ extern crate gpui_kit as gpui;
 
 mod app_lifecycle;
 mod hotkey_router;
+#[cfg(target_os = "macos")]
+mod key_repeat;
 mod startup_error_window;
 #[cfg(unix)]
 mod termination_signals;
@@ -195,6 +197,8 @@ fn run_app(config: CliConfig, diagnostics: &Diagnostics) -> ExitCode {
                 cx.set_app_identity(APP_ID, APP_NAME);
                 gpui_kit::init(cx);
                 register_keybindings(cx);
+                #[cfg(target_os = "macos")]
+                shale_ui::set_key_repeat_probe(cx, key_repeat::current_key_press_is_repeat);
                 // Only macOS has a system menu bar; it reads the keymap set above.
                 #[cfg(target_os = "macos")]
                 shale_ui::register_app_menus(cx);

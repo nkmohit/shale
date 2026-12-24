@@ -183,6 +183,7 @@ async fn keep_open(listener: Listener, mut reopened: bool) {
         transport,
         next_id,
         version,
+        capabilities,
         check_server,
         state,
     } = listener;

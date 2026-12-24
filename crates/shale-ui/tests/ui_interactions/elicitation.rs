@@ -456,7 +456,7 @@ fn a_new_question_does_not_replace_the_one_being_read(cx: &mut TestAppContext) {
 }
 
 fn key(window: &mut Window, name: &str, down: bool, cx: &mut gpui_kit::App) {
-    let keystroke = Keystroke::parse(name).unwrap();
+    let keystroke = Keystroke::parse_with_os(name, cx.platform_info().os).unwrap();
     let event = if down {
         PlatformInput::KeyDown(KeyDownEvent {
             keystroke,
@@ -466,6 +466,21 @@ fn key(window: &mut Window, name: &str, down: bool, cx: &mut gpui_kit::App) {
     } else {
         PlatformInput::KeyUp(KeyUpEvent { keystroke })
     };
+    window.dispatch_event(event, cx);
+    window.render_frame(cx);
+}
+
+/// Presses or releases the shortcut modifier.
+fn modifier(window: &mut Window, down: bool, cx: &mut gpui_kit::App) {
+    let modifiers = if down {
+        gpui_kit::Modifiers::secondary_key(cx)
+    } else {
+        gpui_kit::Modifiers::default()
+    };
+    let event = PlatformInput::ModifiersChanged(gpui_kit::ModifiersChangedEvent {
+        modifiers,
+        capslock: window.capslock(),
+    });
     window.dispatch_event(event, cx);
     window.render_frame(cx);
 }
@@ -483,6 +498,7 @@ fn a_held_shortcut_submits_one_form_and_never_the_composer(cx: &mut TestAppConte
     cx.update_window(handle.into(), |_, window, cx| {
         window.click(row("input", ids[0], "0"), cx);
         window.input("reports", cx);
+        modifier(window, true, cx);
         key(window, &send, true, cx);
         key(window, &send, true, cx);
     })
@@ -498,18 +514,14 @@ fn a_held_shortcut_submits_one_form_and_never_the_composer(cx: &mut TestAppConte
         key(window, &send, true, cx);
         assert_eq!(answers(&commands).len(), 1, "a held key is not a new press");
         key(window, &send, false, cx);
+        modifier(window, false, cx);
+        modifier(window, true, cx);
         key(window, &send, true, cx);
     })
     .unwrap();
     let answered: Vec<_> = answers(&commands).into_iter().map(|(id, _)| id).collect();
     assert_eq!(answered, ids);
-    let sent = commands.lock().unwrap().iter().any(|command| {
-        matches!(
-            command,
-            AppCommand::SendMessage { .. } | AppCommand::ApproveToolCall { .. }
-        )
-    });
-    assert!(!sent, "the shortcut must stay on the card");
+    assert!(!leaked(&commands), "the shortcut must stay on the card");
 }
 
 #[gpui_kit::test]
@@ -555,6 +567,83 @@ fn enter_and_space_need_a_press_that_began_on_the_card(cx: &mut TestAppContext) 
     }
 }
 
+/// Commands that a key pressed on a card must never cause.
+fn leaked(commands: &Commands) -> bool {
+    commands.lock().unwrap().iter().any(|command| {
+        matches!(
+            command,
+            AppCommand::SendMessage { .. }
+                | AppCommand::ApproveToolCall { .. }
+                | AppCommand::DenyToolCall { .. }
+        )
+    })
+}
+
+#[gpui_kit::test]
+fn shortcuts_on_a_card_leave_the_draft_and_tool_calls_alone(cx: &mut TestAppContext) {
+    let calls = [
+        ("a draft", demo_showcase_state(), "half a message"),
+        (
+            "a waiting tool call",
+            pending_approval_state(json!({"command": "ls"})),
+            "",
+        ),
+    ];
+    for (case, state, draft) in calls {
+        let form = ElicitationKind::Form {
+            fields: vec![field("folder", true, text())],
+        };
+        let (form, link) = (request("Which one?", form), request("Sign in", link()));
+        let ids = [form.id, link.id];
+        let (handle, view, commands) = mount_window(cx, state);
+        show(cx, handle, &view, vec![form, link]);
+        cx.update_window(handle.into(), |_, window, cx| {
+            let composer = view.read(cx).composer_input().clone();
+            composer.update(cx, |input, cx| input.set_value(draft, window, cx));
+            // Too early to count, but the key must not go elsewhere either.
+            window.click(row("input", ids[0], "0"), cx);
+            window.press(&mod_shortcut("enter"), cx);
+        })
+        .unwrap();
+        settle(cx, handle);
+        cx.update_window(handle.into(), |_, window, cx| {
+            for shortcut in ["enter", "backspace"] {
+                // The required field is empty, so the form cannot be sent.
+                modifier(window, true, cx);
+                window.press(&mod_shortcut(shortcut), cx);
+                modifier(window, false, cx);
+            }
+            assert!(answers(&commands).is_empty(), "{case}");
+            assert!(!leaked(&commands), "{case}");
+
+            window.input("reports", cx);
+            modifier(window, true, cx);
+            window.press(&mod_shortcut("enter"), cx);
+            modifier(window, false, cx);
+            assert_eq!(answers(&commands).len(), 1, "{case}");
+        })
+        .unwrap();
+        settle(cx, handle);
+        cx.update_window(handle.into(), |_, window, cx| {
+            assert_eq!(window.find(part("card", ids[1])).focused(), Some(true));
+            modifier(window, true, cx);
+            window.press(&mod_shortcut("enter"), cx);
+            window.press(&mod_shortcut("backspace"), cx);
+            modifier(window, false, cx);
+            assert_eq!(
+                answers(&commands).len(),
+                1,
+                "a link opens only by its button"
+            );
+            assert!(!leaked(&commands), "{case}");
+            let composer = view.read(cx).composer_input().clone();
+            assert_eq!(composer.read(cx).value().as_ref(), draft, "{case}");
+        })
+        .unwrap();
+        assert_eq!(cx.opened_url(), None);
+    }
+}
+
 /// Mounts one request in a chat at the smallest window size.
 fn mount_small(
     cx: &mut TestAppContext,
@@ -573,8 +662,9 @@ fn mount_small(
 #[gpui_kit::test]
 fn the_address_and_its_warnings_stay_visible_in_a_small_window(cx: &mut TestAppContext) {
     let long_message = format!("Sign in to continue{}", "\n".repeat(60));
-    let long_url = format!("http://xn--pple-43d.com/{}", "a".repeat(2_000));
     for zoom in [1.0, 1.4] {
+        // Differs per round, because the test context remembers what was opened.
+        let long_url = format!("http://xn--pple-43d.com/{zoom}{}", "a".repeat(2_000));
         let request = request(
             &long_message,
             ElicitationKind::Url {
@@ -619,13 +709,14 @@ fn the_address_and_its_warnings_stay_visible_in_a_small_window(cx: &mut TestAppC
             scroll_to(window, part("url", id), -5_000., cx);
         })
         .unwrap();
-        assert_eq!(cx.opened_url(), None);
+        assert_ne!(cx.opened_url(), Some(long_url.clone()));
         draw(cx, handle);
         cx.update_window(handle.into(), |_, window, cx| {
             window.click(part("open", id), cx);
         })
         .unwrap();
         assert_eq!(answers(&commands).len(), 1, "zoom {zoom}");
+        assert_eq!(cx.opened_url(), Some(long_url));
     }
 }
 

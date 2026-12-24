@@ -23,9 +23,9 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AnyElement, App, AppContext as _, ClickEvent, Context, Entity, FontWeight,
-    InteractiveElement as _, IntoElement, KeyDownEvent, KeyUpEvent, Keystroke,
-    ModifiersChangedEvent, MouseDownEvent, ParentElement as _, Role, ScrollHandle, SharedString,
-    StatefulInteractiveElement as _, Styled as _, Window, canvas, div, px,
+    InteractiveElement as _, IntoElement, Keystroke, MouseDownEvent, ParentElement as _, Role,
+    ScrollHandle, SharedString, StatefulInteractiveElement as _, Styled as _, Window, canvas, div,
+    px,
 };
 use serde_json::{Value, json};
 use shale_core::{
@@ -35,7 +35,8 @@ use shale_core::{
 
 use crate::actions::{ApprovePendingTool, DenyPendingTool, SendPrompt};
 use crate::theme::{ShaleFocusRingExt as _, ShalePalette};
-use crate::views::answer_guard::{ANSWER_DELAY, ShownElicitation};
+use crate::views::answer_guard::{ANSWER_DELAY, ActivationKeys, ShownElicitation};
+use crate::views::approval_keys::{ApprovalKeyGuard, platform_reports_repeat};
 use crate::views::{ShaleRootView, approval_args};
 
 /// Longest tool name or chat title shown on the card.
@@ -216,52 +217,28 @@ impl ShaleRootView {
             .is_some_and(|card| card.take_click(event))
     }
 
-    /// Records every key press, whatever it goes on to do.
+    /// Records every press of Enter or Space, whatever it goes on to do. Runs
+    /// after the [`ApprovalKeyGuard`] has seen the press.
     pub(super) fn track_answer_key(
         &mut self,
         keystroke: &Keystroke,
         window: &Window,
-        cx: &Context<Self>,
-    ) {
-        let with_modifier = keystroke.modifiers.secondary(cx);
-        let Some(new) = self.answer_keys.press(&keystroke.key, with_modifier) else {
-            return;
-        };
-        let on_card = self.elicitation_focus.contains_focused(window, cx);
-        if let Some(card) = &mut self.shown_elicitation
-            && new
-        {
-            card.key_down(on_card);
-        }
-    }
-
-    /// Handles the platform's mark for a repeated key, which not all have. The
-    /// key may have gone down before this window heard of it.
-    pub(super) fn track_held_answer_key(&mut self, event: &KeyDownEvent) {
-        if event.is_held
-            && matches!(event.keystroke.key.as_str(), "enter" | "space")
-            && let Some(card) = &mut self.shown_elicitation
-        {
-            card.key_down(false);
-        }
-    }
-
-    pub(super) fn handle_answer_key_up(
-        &mut self,
-        event: &KeyUpEvent,
-        _: &mut Window,
-        _: &mut Context<Self>,
-    ) {
-        self.answer_keys.release(&event.keystroke.key);
-    }
-
-    pub(super) fn handle_answer_modifiers(
-        &mut self,
-        event: &ModifiersChangedEvent,
-        _: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.answer_keys.set_modifier(event.modifiers.secondary(cx));
+        let platform_repeat = platform_reports_repeat(cx);
+        let Some(mut new) = cx
+            .default_global::<ActivationKeys>()
+            .press(&keystroke.key, platform_repeat)
+        else {
+            return;
+        };
+        if keystroke.modifiers.secondary(cx) {
+            new = !ApprovalKeyGuard::current(cx).press_is_repeat();
+        }
+        let on_card = self.elicitation_focus.contains_focused(window, cx);
+        if new && let Some(card) = &mut self.shown_elicitation {
+            card.key_down(on_card);
+        }
     }
 
     /// Why the card cannot be accepted yet, or `None` when it can.
@@ -427,7 +404,7 @@ impl ShaleRootView {
         let mut body = v_flex()
             .id(part_id("body", id))
             .test_support()
-            .flex_shrink()
+            .flex_shrink_1()
             .min_h_0()
             .overflow_y_scroll()
             .track_scroll(&card.body_scroll)
@@ -496,7 +473,7 @@ impl ShaleRootView {
             v_flex()
                 .w_full()
                 .min_h_0()
-                .flex_shrink()
+                .flex_shrink_1()
                 .px(px(20.))
                 .pt(px(8.))
                 .child(
@@ -524,7 +501,7 @@ impl ShaleRootView {
                         .on_action(|_: &DenyPendingTool, _, _| {})
                         .w_full()
                         .min_h_0()
-                        .flex_shrink()
+                        .flex_shrink_1()
                         .overflow_hidden()
                         .max_w(px(760.))
                         .mx_auto()
@@ -536,7 +513,7 @@ impl ShaleRootView {
                         .child(
                             v_flex()
                                 .relative()
-                                .flex_shrink()
+                                .flex_shrink_1()
                                 .min_h(px(44.))
                                 .max_h(max_body_height)
                                 .child(body)
@@ -1070,7 +1047,7 @@ fn render_address(
                         .test_support()
                         .role(Role::Paragraph)
                         .aria_label(format!("Full address: {url}"))
-                        .flex_shrink()
+                        .flex_shrink_1()
                         .min_h_0()
                         .w_full()
                         .overflow_y_scroll()

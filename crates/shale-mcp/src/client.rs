@@ -163,7 +163,7 @@ pub(crate) enum CallHealth {
     Healthy,
     /// The server could not be reached or could not start a session. It says
     /// nothing about how a running server behaves, so it never disconnects it.
-    Unavailable(String),
+    Unavailable,
     TransientFailure(String),
     FatalFailure(String),
 }
@@ -203,7 +203,7 @@ impl CallHealth {
             }
             | McpError::NotConnected(_)
             | McpError::SessionExpired
-            | McpError::SessionUnavailable(_) => Self::Unavailable(reason),
+            | McpError::SessionUnavailable(_) => Self::Unavailable,
             _ => Self::TransientFailure(reason),
         }
     }
@@ -1324,7 +1324,7 @@ impl McpClient {
             ),
             Err(err) => {
                 let health = CallHealth::of_error(&err);
-                if matches!(health, CallHealth::Unavailable(_)) && self.stopped_reason().is_none() {
+                if matches!(health, CallHealth::Unavailable) && self.stopped_reason().is_none() {
                     self.unreachable_call.notify_one();
                 }
                 (error_output(format!("tool call failed: {err}")), health)
@@ -1774,8 +1774,12 @@ mod tests {
     }
 
     async fn call_job(client: &McpClient) -> ToolCallOutput {
+        let call = CallContext {
+            tool_name: "job".to_owned(),
+            conversation_id: None,
+        };
         client
-            .call_tool_checked("job", json!({}), Duration::from_secs(5))
+            .call_tool_checked(&call, json!({}), Duration::from_secs(5))
             .await
             .0
     }
