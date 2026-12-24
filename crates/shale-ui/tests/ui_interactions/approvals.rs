@@ -1362,3 +1362,97 @@ fn web_search_approval_card_names_the_search_service(cx: &mut TestAppContext) {
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn approval_card_shows_server_hints_and_never_approves_on_them(cx: &mut TestAppContext) {
+    let annotated = |hints: McpToolAnnotations| {
+        let mut state = pending_approval_named("github", "delete_issue", json!({"id": 1}));
+        state.mcp_tools = vec![
+            // Same tool name on another server: its hints must not be borrowed.
+            McpToolSpec {
+                server_id: "other".into(),
+                name: "delete_issue".into(),
+                title: Some("Wrong server".into()),
+                ..McpToolSpec::default()
+            },
+            McpToolSpec {
+                server_id: "github".into(),
+                name: "delete_issue".into(),
+                title: Some(format!("Delete{}issue", '\u{202E}')),
+                annotations: Some(hints),
+                ..McpToolSpec::default()
+            },
+        ];
+        state
+    };
+    let cases = [
+        (
+            McpToolAnnotations {
+                destructive_hint: Some(true),
+                read_only_hint: Some(true),
+                open_world_hint: Some(true),
+                ..McpToolAnnotations::default()
+            },
+            "Delete⟨U+202E⟩issue. Destructive. Open-world. Reported by the server, not verified",
+        ),
+        (
+            McpToolAnnotations {
+                read_only_hint: Some(true),
+                ..McpToolAnnotations::default()
+            },
+            "Delete⟨U+202E⟩issue. Read-only. Reported by the server, not verified",
+        ),
+    ];
+    for (hints, expected) in cases {
+        let (handle, view, commands) = mount_window(cx, annotated(hints));
+        cx.update_window(handle.into(), |_, window, cx| {
+            let scroller = view.read(cx).scroller().clone();
+            scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+            window.render_frame(cx);
+            let label = window
+                .find("mcp-tool-hints")
+                .label()
+                .expect("hints are exposed to the accessibility tree")
+                .to_string();
+            assert_eq!(label, expected);
+            // The raw name stays visible next to the server-chosen title.
+            let name = window.find("mcp-tool-name").label().unwrap().to_string();
+            assert_eq!(name, "delete_issue");
+            let state = view.read(cx).state();
+            assert_eq!(
+                state.active_messages().last().unwrap().tool_calls[0].approval,
+                ToolApprovalState::Pending
+            );
+            assert!(
+                !commands
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .any(|c| matches!(c, AppCommand::ApproveToolCall { .. })),
+                "a hint must never approve a call"
+            );
+            // "Always allow" names exactly the definition on the card.
+            let shown = state.mcp_tools[1].approval_binding();
+            window.click(("mcp-always-allow", 0usize), cx);
+            assert!(commands.lock().unwrap().iter().any(|c| matches!(
+                c,
+                AppCommand::SetToolAlwaysAllow { allowed: true, shown_definition, .. }
+                    if shown_definition.as_ref() == Some(&shown)
+            )));
+            // Hints describe a pending decision, not a call that already ran.
+            window.click("mcp-approve-btn", cx);
+            window.render_frame(cx);
+            assert!(window.try_find("mcp-tool-hints").is_none());
+        })
+        .unwrap();
+    }
+
+    // A tool the server did not describe gets no row at all.
+    let (handle, _, _) = mount_window(cx, pending_approval_state(json!({"cmd": "ls"})));
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("mcp-approve-btn").is_some());
+        assert!(window.try_find("mcp-tool-hints").is_none());
+    })
+    .unwrap();
+}

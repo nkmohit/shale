@@ -289,7 +289,9 @@ async fn last_round_tool_calls_are_recorded_denied_and_not_marked_complete() {
         CoreEvent::McpServersUpdated { servers, tools }
             if servers.iter().any(|(cfg, st)| {
                 cfg.id == "mock-fs" && matches!(st, shale_core::McpServerStatus::Connected { .. })
-            }) && !tools.is_empty() =>
+            }) && tools
+                .iter()
+                .any(|t| t.server_id != shale_core::BUILTIN_WEB_SERVER_ID) =>
         {
             Some(())
         }

@@ -40,6 +40,7 @@ fn tools(count: usize) -> Vec<McpToolSpec> {
                 },
                 "required": ["owner", "query"],
             }),
+            ..McpToolSpec::default()
         })
         .collect()
 }

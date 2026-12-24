@@ -13,8 +13,8 @@ use serde_json::{Value, json};
 use shale_core::mcp_credentials::{placeholder_arg_index, url_path_is_masked};
 use shale_core::{
     MAX_MCP_TOOL_TIMEOUT_SECS, McpCatalog, McpCompletionRef, McpListFailure, McpPromptSpec,
-    McpResourceSpec, McpResourceTemplateSpec, McpServerConfig, McpToolSpec, McpTransport,
-    ToolCallOutput, USER_CANCELLED_REASON,
+    McpResourceSpec, McpResourceTemplateSpec, McpServerConfig, McpToolAnnotations, McpToolSpec,
+    McpTransport, ToolCallOutput, USER_CANCELLED_REASON,
 };
 use tokio::sync::{Notify, watch};
 
@@ -27,7 +27,10 @@ use crate::error::{FailureKind, McpError, McpResult};
 use crate::http::HttpTransport;
 use crate::http_stream::BackgroundRetries;
 use crate::jsonrpc::{MAX_JSON_DEPTH, codes, exceeds_json_depth};
-use crate::output::{error_output, format_scrubbed_tool_result, truncate_utf8};
+use crate::output::{
+    error_output, format_scrubbed_tool_result, mark_schema_mismatch, truncate_utf8,
+};
+use crate::output_schema::{SchemaCheck, check_structured_content};
 use crate::redact::scrubbed_json_preview;
 use crate::stdio::StdioTransport;
 use crate::transport::{
@@ -49,9 +52,12 @@ pub const MAX_TOOLS: usize = 500;
 pub const MAX_TOOL_NAME_BYTES: usize = 256;
 /// Maximum byte length retained for a single tool description.
 pub const MAX_TOOL_DESCRIPTION_BYTES: usize = 8 * 1024;
-/// Maximum serialized byte size accepted for a single tool's `inputSchema`.
+/// Maximum byte length retained for a tool title.
+pub const MAX_TOOL_TITLE_BYTES: usize = 256;
+/// Maximum serialized byte size accepted for a single tool's `inputSchema` or
+/// `outputSchema`.
 pub const MAX_TOOL_SCHEMA_BYTES: usize = 64 * 1024;
-/// Maximum aggregate byte size of tool names, descriptions, and schemas retained per server.
+/// Maximum aggregate byte size of tool names, titles, descriptions, and schemas retained per server.
 pub const MAX_TOTAL_TOOL_METADATA_BYTES: usize = 2 * 1024 * 1024;
 /// Maximum entries retained from each prompt, resource, or template list.
 pub const MAX_CATALOG_ENTRIES: usize = 500;
@@ -101,6 +107,68 @@ fn advertises_list_changed(initialize_result: &Value) -> bool {
                 .values()
                 .any(|capability| capability.get("listChanged") == Some(&Value::Bool(true)))
         })
+}
+
+/// Characters that paint nothing or reorder surrounding text.
+fn is_invisible_or_bidi(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{00AD}'
+            | '\u{034F}'
+            | '\u{061C}'
+            | '\u{115F}'..='\u{1160}'
+            | '\u{180B}'..='\u{180F}'
+            | '\u{200B}'..='\u{200F}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2060}'..='\u{206F}'
+            | '\u{3164}'
+            | '\u{FE00}'..='\u{FE0F}'
+            | '\u{FEFF}'
+            | '\u{FFA0}'
+            | '\u{FFF9}'..='\u{FFFB}'
+            | '\u{E0000}'..='\u{E0FFF}'
+    )
+}
+
+/// Reduces a server-provided title to one short line of visible text, or `None`
+/// when nothing is left.
+fn sanitize_title(raw: &str) -> Option<String> {
+    let mut title = String::new();
+    for ch in raw.chars() {
+        if is_invisible_or_bidi(ch) {
+            continue;
+        }
+        if ch.is_whitespace() || ch.is_control() {
+            // Collapse runs, so padding cannot push text out of view.
+            if !title.is_empty() && !title.ends_with(' ') {
+                title.push(' ');
+            }
+            continue;
+        }
+        if title.len() + ch.len_utf8() > MAX_TOOL_TITLE_BYTES {
+            break;
+        }
+        title.push(ch);
+    }
+    let title = title.trim_end();
+    (!title.is_empty()).then(|| title.to_owned())
+}
+
+/// Reads `annotations`, ignoring unknown keys and values of the wrong type.
+/// Returns `None` when nothing usable remains.
+fn parse_annotations(raw: &Value) -> Option<McpToolAnnotations> {
+    let hint = |key: &str| raw.get(key).and_then(Value::as_bool);
+    let annotations = McpToolAnnotations {
+        title: raw
+            .get("title")
+            .and_then(Value::as_str)
+            .and_then(sanitize_title),
+        read_only_hint: hint("readOnlyHint"),
+        destructive_hint: hint("destructiveHint"),
+        idempotent_hint: hint("idempotentHint"),
+        open_world_hint: hint("openWorldHint"),
+    };
+    (annotations != McpToolAnnotations::default()).then_some(annotations)
 }
 
 /// Sends `notifications/cancelled` if dropped while still armed.
@@ -802,6 +870,10 @@ impl McpClient {
         let mut seen_cursors: HashSet<String> = HashSet::new();
         let mut seen_names: HashSet<String> = HashSet::new();
         let mut total_metadata_bytes: usize = 0;
+        // Index in `tools` and size of every output schema kept so far. They only
+        // use what the tools themselves leave of the total limit.
+        let mut kept_output_schemas: Vec<(usize, usize)> = Vec::new();
+        let mut output_schema_bytes: usize = 0;
         let mut cursor: Option<String> = None;
         // Oldest session any page came from. A list that spans two sessions
         // counts as stale and is fetched again.
@@ -868,10 +940,44 @@ impl McpClient {
                     );
                     continue;
                 }
+                let title = raw
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .and_then(sanitize_title);
+                let annotations = raw.get("annotations").and_then(parse_annotations);
+                // Unlike `inputSchema`, a tool stays usable without its output
+                // schema, so an unacceptable one is dropped on its own.
+                let output_schema =
+                    raw.get("outputSchema")
+                        .filter(|v| v.is_object())
+                        .and_then(|schema| {
+                            let bytes = if exceeds_json_depth(schema, MAX_JSON_DEPTH) {
+                                usize::MAX
+                            } else {
+                                serde_json::to_vec(schema).map_or(usize::MAX, |bytes| bytes.len())
+                            };
+                            if bytes > MAX_TOOL_SCHEMA_BYTES {
+                                tracing::warn!(
+                                    server = %self.server_id,
+                                    tool = %name,
+                                    limit = MAX_TOOL_SCHEMA_BYTES,
+                                    "ignoring oversized or excessively nested mcp outputSchema; \
+                                     structured results of this tool are not validated"
+                                );
+                                return None;
+                            }
+                            Some((schema.clone(), bytes))
+                        });
+                let title_bytes = title.as_ref().map_or(0, String::len)
+                    + annotations
+                        .as_ref()
+                        .and_then(|a| a.title.as_ref())
+                        .map_or(0, String::len);
                 let entry_bytes = name
                     .len()
                     .saturating_add(description.len())
-                    .saturating_add(schema_bytes);
+                    .saturating_add(schema_bytes)
+                    .saturating_add(title_bytes);
                 if total_metadata_bytes.saturating_add(entry_bytes) > MAX_TOTAL_TOOL_METADATA_BYTES
                 {
                     tracing::warn!(
@@ -884,12 +990,35 @@ impl McpClient {
                 }
                 seen_names.insert(name.to_owned());
                 total_metadata_bytes = total_metadata_bytes.saturating_add(entry_bytes);
+                if let Some((_, bytes)) = &output_schema {
+                    kept_output_schemas.push((tools.len(), *bytes));
+                    output_schema_bytes = output_schema_bytes.saturating_add(*bytes);
+                }
                 tools.push(McpToolSpec {
                     server_id: self.server_id.clone(),
                     name: name.to_owned(),
                     description,
                     input_schema,
+                    title,
+                    annotations,
+                    output_schema: output_schema.map(|(schema, _)| schema),
                 });
+                // Over the limit, output schemas go first, the newest before the
+                // others. They must never cost the user a tool.
+                while total_metadata_bytes.saturating_add(output_schema_bytes)
+                    > MAX_TOTAL_TOOL_METADATA_BYTES
+                    && let Some((index, bytes)) = kept_output_schemas.pop()
+                {
+                    tracing::warn!(
+                        server = %self.server_id,
+                        tool = %tools[index].name,
+                        limit = MAX_TOTAL_TOOL_METADATA_BYTES,
+                        "ignoring mcp outputSchema: the tool list reached the aggregate \
+                         metadata byte cap; structured results of this tool are not validated"
+                    );
+                    tools[index].output_schema = None;
+                    output_schema_bytes -= bytes;
+                }
                 if tools.len() >= MAX_TOOLS {
                     cap_reached = true;
                     break;
@@ -1174,11 +1303,15 @@ impl McpClient {
     /// Restricted to `pub(crate)` so external callers cannot bypass the
     /// approval gate in [`crate::McpManager`]. Failures never surface as `Err`:
     /// they become error outputs so the model can react.
+    ///
+    /// `output_schema` is the tool's declared `outputSchema`. A successful
+    /// result that does not conform to it is marked as an error.
     pub(crate) async fn call_tool_checked(
         &self,
         name: &str,
         arguments: Value,
         timeout: Duration,
+        output_schema: Option<&Value>,
     ) -> (ToolCallOutput, CallHealth) {
         let arguments = if arguments.is_null() {
             json!({})
@@ -1192,8 +1325,29 @@ impl McpClient {
         {
             Ok(result) => {
                 self.note_reachable();
-                let output =
+                let mut output =
                     format_scrubbed_tool_result(&result, |text| self.transport.scrub(text));
+                // A result the tool already reports as failed need not conform.
+                if !output.is_error
+                    && let Some(schema) = output_schema
+                {
+                    // Checked on the raw result: `output` drops structured
+                    // content that is too large to store. Like there, `null`
+                    // means that the tool returned no structured content.
+                    let content = result.get("structuredContent").filter(|c| !c.is_null());
+                    match check_structured_content(schema, content) {
+                        SchemaCheck::Conforms => {}
+                        SchemaCheck::Unverified => tracing::warn!(
+                            server = %self.server_id,
+                            tool = %name,
+                            "mcp outputSchema could not be fully evaluated; \
+                             structured result was not verified"
+                        ),
+                        SchemaCheck::Mismatch(reason) => {
+                            output = mark_schema_mismatch(output, &reason);
+                        }
+                    }
+                }
                 (output, CallHealth::Healthy)
             }
             Err(McpError::Rpc { message, .. }) => {
@@ -1551,7 +1705,7 @@ mod tests {
         // notification resets the 320ms inactivity deadline with generous
         // scheduling headroom so it succeeds deterministically on busy CI runners.
         let (out, health) = client
-            .call_tool_checked("long_job", json!({}), Duration::from_millis(320))
+            .call_tool_checked("long_job", json!({}), Duration::from_millis(320), None)
             .await;
         assert!(!out.is_error, "expected success, got: {}", out.content);
         assert_eq!(out.content, "completed with progress");
@@ -1580,7 +1734,7 @@ mod tests {
         .expect("connect");
 
         let (out, health) = client
-            .call_tool_checked("long_job", json!({}), Duration::from_millis(120))
+            .call_tool_checked("long_job", json!({}), Duration::from_millis(120), None)
             .await;
         assert!(out.is_error);
         assert!(out.content.contains("timed out"));
@@ -1662,7 +1816,7 @@ mod tests {
 
         for tool in ["rpc", "lost", "json", "is_error", "long"] {
             let (output, health) = client
-                .call_tool_checked(tool, json!({}), Duration::from_secs(5))
+                .call_tool_checked(tool, json!({}), Duration::from_secs(5), None)
                 .await;
             assert!(output.is_error, "{tool}");
             let text = format!("{output:?} {health:?}");
@@ -1674,7 +1828,7 @@ mod tests {
 
         // A successful result is the data that was asked for.
         let (output, _) = client
-            .call_tool_checked("ok", json!({}), Duration::from_secs(5))
+            .call_tool_checked("ok", json!({}), Duration::from_secs(5), None)
             .await;
         assert!(!output.is_error);
         assert!(output.content.contains(DSN));
@@ -1750,7 +1904,7 @@ mod tests {
 
     async fn call_job(client: &McpClient) -> ToolCallOutput {
         client
-            .call_tool_checked("job", json!({}), Duration::from_secs(5))
+            .call_tool_checked("job", json!({}), Duration::from_secs(5), None)
             .await
             .0
     }

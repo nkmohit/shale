@@ -17,6 +17,7 @@ mod http_stream;
 pub mod jsonrpc;
 pub mod manager;
 pub mod output;
+mod output_schema;
 mod redact;
 pub mod stdio;
 pub mod transport;

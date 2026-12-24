@@ -270,7 +270,9 @@ async fn parallel_tool_calls_enforce_model_budget_while_preserving_full_stored_o
         CoreEvent::McpServersUpdated { servers, tools }
             if servers.iter().any(|(c, st)| {
                 c.id == "bulk" && matches!(st, McpServerStatus::Connected { .. })
-            }) && !tools.is_empty() =>
+            }) && tools
+                .iter()
+                .any(|t| t.server_id != shale_core::BUILTIN_WEB_SERVER_ID) =>
         {
             Some(())
         }
@@ -515,7 +517,9 @@ async fn multi_round_and_multi_turn_preserve_newest_tool_outputs_over_older_turn
         CoreEvent::McpServersUpdated { servers, tools }
             if servers.iter().any(|(c, st)| {
                 c.id == "bulk" && matches!(st, McpServerStatus::Connected { .. })
-            }) && !tools.is_empty() =>
+            }) && tools
+                .iter()
+                .any(|t| t.server_id != shale_core::BUILTIN_WEB_SERVER_ID) =>
         {
             Some(())
         }
@@ -792,7 +796,13 @@ async fn long_tool_loop_keeps_prompt_prefix_cacheable_after_budget_is_exceeded()
         })
         .expect("save mcp");
     recv_until(&mut rx, Duration::from_secs(10), |ev| match ev {
-        CoreEvent::McpServersUpdated { tools, .. } if !tools.is_empty() => Some(()),
+        CoreEvent::McpServersUpdated { tools, .. }
+            if tools
+                .iter()
+                .any(|t| t.server_id != shale_core::BUILTIN_WEB_SERVER_ID) =>
+        {
+            Some(())
+        }
         _ => None,
     })
     .await;

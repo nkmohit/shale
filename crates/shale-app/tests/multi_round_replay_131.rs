@@ -194,7 +194,11 @@ async fn connect_mcp(
         CoreEvent::McpServersUpdated { servers, tools }
             if servers.iter().any(|(c, st)| {
                 c.id == server_id && matches!(st, McpServerStatus::Connected { .. })
-            }) && tools.len() >= 2 =>
+            }) && tools
+                .iter()
+                .filter(|t| t.server_id != shale_core::BUILTIN_WEB_SERVER_ID)
+                .count()
+                >= 2 =>
         {
             Some(())
         }

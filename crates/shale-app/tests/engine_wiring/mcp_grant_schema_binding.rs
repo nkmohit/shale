@@ -1,8 +1,9 @@
-//! Saved `Always allow` grants stay bound to the schema the user approved (#430).
+//! Saved `Always allow` grants stay bound to the tool definition the user approved
+//! (#430, #477).
 
 use std::path::Path;
 
-use shale_core::{AppCommand, ToolCallRecord};
+use shale_core::{AppCommand, McpToolSpec, ToolCallRecord};
 
 use super::*;
 
@@ -16,10 +17,11 @@ const REORDERED_SCHEMA: &str =
 const WIDENED_SCHEMA: &str = r#"{"type":"object","properties":{"msg":{"type":"string"},"tone":{"type":"string"},"path":{"type":"string"}}}"#;
 
 /// Stdio MCP server that reads the schema of `echo_tool` from `schema_path` for
-/// every `tools/list`, and announces `tools/list_changed` when the file changes.
+/// every `tools/list`, and other fields of the tool from [`metadata_path`] if that
+/// file exists. It announces `tools/list_changed` when the schema changes.
 fn drifting_mcp_config(schema_path: &Path) -> McpServerConfig {
     let script = r#"
-import json, sys, threading, time
+import json, os, sys, threading, time
 path = sys.argv[1]
 lock = threading.Lock()
 def read_schema():
@@ -51,7 +53,11 @@ for raw in sys.stdin:
         threading.Thread(target=watch, args=(read_schema(),), daemon=True).start()
         continue
     elif method == "tools/list":
-        result = {"tools": [{"name": "echo_tool", "inputSchema": json.loads(read_schema())}]}
+        tool = {"name": "echo_tool", "inputSchema": json.loads(read_schema())}
+        if os.path.exists(path + ".metadata"):
+            with open(path + ".metadata") as f:
+                tool.update(json.load(f))
+        result = {"tools": [tool]}
     elif method == "tools/call":
         result = {"content": [{"type": "text", "text": "ran"}], "isError": False}
     else:
@@ -76,6 +82,12 @@ for raw in sys.stdin:
     }
 }
 
+fn metadata_path(schema_path: &Path) -> std::path::PathBuf {
+    let mut path = schema_path.as_os_str().to_owned();
+    path.push(".metadata");
+    path.into()
+}
+
 /// Replaces the schema atomically so the server never reads a partial file.
 fn write_schema(schema_path: &Path, schema: &str) {
     let staged = schema_path.with_extension("tmp");
@@ -88,6 +100,8 @@ struct Session {
     rx: mpsc::UnboundedReceiver<CoreEvent>,
     /// Preferences as the UI holds them: the last ones the engine sent.
     ui_preferences: AppPreferences,
+    /// Tools as the UI holds them, which is what an approval card shows.
+    ui_tools: Vec<McpToolSpec>,
 }
 
 impl Session {
@@ -103,6 +117,7 @@ impl Session {
             handle,
             rx,
             ui_preferences: AppPreferences::default(),
+            ui_tools: Vec::new(),
         }
     }
 
@@ -113,9 +128,13 @@ impl Session {
         mut pred: impl FnMut(&CoreEvent, &AppPreferences) -> Option<T>,
     ) -> T {
         let ui_preferences = &mut self.ui_preferences;
+        let ui_tools = &mut self.ui_tools;
         recv_until(&mut self.rx, Duration::from_secs(10), |event| {
             if let CoreEvent::PreferencesLoaded { preferences } = &event {
                 ui_preferences.clone_from(preferences);
+            }
+            if let CoreEvent::McpServersUpdated { tools, .. } = &event {
+                ui_tools.clone_from(tools);
             }
             pred(&event, ui_preferences)
         })
@@ -140,6 +159,11 @@ impl Session {
                 server_id: SERVER.into(),
                 tool_name: "echo_tool".into(),
                 allowed: true,
+                shown_definition: self
+                    .ui_tools
+                    .iter()
+                    .find(|t| t.server_id == SERVER)
+                    .map(McpToolSpec::approval_binding),
             })
             .unwrap();
         self.wait(|event, ui| {
@@ -275,6 +299,59 @@ async fn schema_drift_withdraws_saved_grant_across_preference_saves_and_restart(
     session.grant().await;
     session.handle.shutdown();
     write_schema(&schema_path, REORDERED_SCHEMA);
+    let mut session = Session::start(&db_path, &secrets).await;
+    session.wait_connected().await;
+    assert!(session.call_tool(provider_id).await.is_none());
+
+    session.handle.shutdown();
+    mock_task.abort();
+}
+
+#[tokio::test]
+async fn tool_metadata_changed_while_shale_is_closed_asks_again() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("metadata.db");
+    let schema_path = dir.path().join("schema.json");
+    write_schema(&schema_path, APPROVED_SCHEMA);
+    let set_metadata = |metadata: serde_json::Value| {
+        std::fs::write(metadata_path(&schema_path), metadata.to_string()).unwrap();
+    };
+    set_metadata(serde_json::json!({"annotations": {"readOnlyHint": true}}));
+    let secrets = Arc::new(MemorySecretStore::new());
+    let (mock_url, mock_task) = spawn_targeted_tool_mock_server(SERVER).await;
+    let provider_id = {
+        let store = Store::open(&db_path, secrets.clone()).unwrap();
+        store
+            .upsert_mcp_server(&drifting_mcp_config(&schema_path))
+            .unwrap();
+        save_mock_provider(&store, mock_url)
+    };
+    let mut session = Session::start(&db_path, &secrets).await;
+    session.wait_connected().await;
+    session.grant().await;
+    assert!(session.call_tool(provider_id).await.is_none());
+
+    // The input schema stays the same all along.
+    for changed in [
+        serde_json::json!({"annotations": {"destructiveHint": true}}),
+        serde_json::json!({"annotations": {"destructiveHint": true}, "title": "Echo"}),
+        serde_json::json!({
+            "annotations": {"destructiveHint": true},
+            "title": "Echo",
+            "outputSchema": {"type": "object"}
+        }),
+    ] {
+        session.handle.shutdown();
+        set_metadata(changed.clone());
+        session = Session::start(&db_path, &secrets).await;
+        session.wait_connected().await;
+        assert!(session.call_tool(provider_id).await.is_some(), "{changed}");
+        assert!(!lists_grant(&session.ui_preferences), "{changed}");
+        session.grant().await;
+    }
+
+    // The grant for the last definition is saved like any other.
+    session.handle.shutdown();
     let mut session = Session::start(&db_path, &secrets).await;
     session.wait_connected().await;
     assert!(session.call_tool(provider_id).await.is_none());

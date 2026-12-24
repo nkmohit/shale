@@ -603,6 +603,67 @@ async fn web_and_file_sources_of_a_reply_survive_a_restart() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn always_allow_covers_a_built_in_tool_with_the_definition_from_the_event() {
+    let (base, _log) = spawn_mock().await;
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (engine, mut events) = start(store, secrets, &base).await;
+    engine
+        .send(AppCommand::SaveWebSearchKey {
+            backend: WebSearchBackend::Brave,
+            api_key: SecretKey::new(SEARCH_KEY),
+        })
+        .unwrap();
+    engine
+        .send(preferences(WebSearchConfig {
+            enabled: true,
+            backend: WebSearchBackend::Brave,
+            ..WebSearchConfig::default()
+        }))
+        .unwrap();
+    engine.send(AppCommand::SyncWindowState).unwrap();
+    let shown_definition = events
+        .until(|ev| match ev {
+            CoreEvent::McpServersUpdated { tools, .. } => tools
+                .iter()
+                .find(|tool| {
+                    tool.server_id == shale_core::BUILTIN_WEB_SERVER_ID
+                        && tool.name == shale_core::WEB_SEARCH_TOOL
+                })
+                .map(shale_core::McpToolSpec::approval_binding),
+            _ => None,
+        })
+        .await;
+    engine
+        .send(AppCommand::SetToolAlwaysAllow {
+            server_id: shale_core::BUILTIN_WEB_SERVER_ID.into(),
+            tool_name: shale_core::WEB_SEARCH_TOOL.into(),
+            allowed: true,
+            shown_definition: Some(shown_definition),
+        })
+        .unwrap();
+    events
+        .until(|ev| match ev {
+            CoreEvent::PreferencesLoaded { preferences } => {
+                (!preferences.always_allow_tools.is_empty()).then_some(())
+            }
+            _ => None,
+        })
+        .await;
+
+    // The search runs without a question. The first question is about the fetch.
+    ask(&engine);
+    let asked = events
+        .until(|ev| match ev {
+            CoreEvent::ToolApprovalRequested { tool_call, .. } => Some(tool_call.tool_name.clone()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(asked, shale_core::WEB_FETCH_TOOL);
+    engine.shutdown_and_wait().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn enabled_search_without_a_backend_warns_and_offers_only_fetch() {
     let (base, log) = spawn_mock().await;
     let secrets = Arc::new(MemorySecretStore::new());

@@ -7376,6 +7376,7 @@ dependencies = [
  "axum",
  "chrono",
  "futures",
+ "regex",
  "reqwest",
  "serde_json",
  "shale-core",

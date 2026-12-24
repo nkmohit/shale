@@ -794,6 +794,7 @@ pub(super) fn dispatch_set_tool_always_allow(
     server_id: String,
     tool_name: String,
     allowed: bool,
+    shown_definition: Option<Value>,
 ) {
     let revoked_key = (!allowed).then(|| scoped_tool_key(&server_id, &tool_name));
     if let Some(key) = &revoked_key {
@@ -802,7 +803,7 @@ pub(super) fn dispatch_set_tool_always_allow(
     }
     let s = Arc::clone(state);
     state.enqueue_lane(LaneKey::Preferences, async move {
-        handle_set_tool_always_allow(&s, server_id, tool_name, allowed).await;
+        handle_set_tool_always_allow(&s, server_id, tool_name, allowed, shown_definition).await;
         if let Some(key) = revoked_key {
             s.finish_always_allow_revocation(&key);
         }
@@ -814,6 +815,7 @@ pub(super) async fn handle_set_tool_always_allow(
     server_id: String,
     tool_name: String,
     allowed: bool,
+    shown_definition: Option<Value>,
 ) {
     let canonical = scoped_tool_key(&server_id, &tool_name);
     if parse_scoped_tool_key(&canonical).is_none() {
@@ -837,7 +839,13 @@ pub(super) async fn handle_set_tool_always_allow(
             if is_always_allow_revocation_pending(&pending, &canonical) {
                 None
             } else {
-                Some(state.mcp.grant_always_allow(&server_id, &tool_name))
+                // No live definition is `Null`, so a missing one is refused too.
+                let shown_definition = shown_definition.unwrap_or_default();
+                Some(
+                    state
+                        .mcp
+                        .grant_always_allow(&server_id, &tool_name, &shown_definition),
+                )
             }
         };
         let Some(grant) = grant else {
@@ -1034,10 +1042,12 @@ pub(super) async fn handle_set_mcp_server_enabled(
 
 impl EngineState {
     pub(super) fn emit_mcp_snapshot(&self) {
-        let tools = self.mcp.tools();
+        let mut tools = self.mcp.tools();
         self.emit(CoreEvent::TokensMeasured(TokenMeasurement::ToolSchemas {
             tokens: estimate_tool_schema_tokens(&tools),
         }));
+        // The approval card looks up the definition of a built-in tool here too.
+        tools.extend(super::web_tools::builtin_web_tool_specs());
         self.emit(CoreEvent::McpServersUpdated {
             servers: self.mcp.servers(),
             tools,

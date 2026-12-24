@@ -560,8 +560,9 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
             server_id,
             tool_name,
             allowed,
+            shown_definition,
         } => {
-            dispatch_set_tool_always_allow(state, server_id, tool_name, allowed);
+            dispatch_set_tool_always_allow(state, server_id, tool_name, allowed, shown_definition);
         }
         AppCommand::RefreshModels {
             provider_id,
