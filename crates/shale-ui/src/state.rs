@@ -5399,19 +5399,19 @@ impl ShaleUiState {
                     );
                 }
             }
-            if cfg.kind.is_local() {
-                if let Some(runtime) = self.online_runtime_of_card(cfg) {
-                    for model in &runtime.models {
-                        push_option(
-                            Some(cfg.id),
-                            cfg.kind,
-                            cfg.display_name.clone(),
-                            model.id.clone(),
-                            model.display_name.clone(),
-                            false,
-                            Some((true, "Local · Online")),
-                        );
-                    }
+            if cfg.kind.is_local()
+                && let Some(runtime) = self.online_runtime_of_card(cfg)
+            {
+                for model in &runtime.models {
+                    push_option(
+                        Some(cfg.id),
+                        cfg.kind,
+                        cfg.display_name.clone(),
+                        model.id.clone(),
+                        model.display_name.clone(),
+                        false,
+                        Some((true, "Local · Online")),
+                    );
                 }
             }
             if cfg.kind != ProviderKind::OpenAiCompatible {
@@ -8742,8 +8742,10 @@ mod tests {
 
     #[test]
     fn select_preset_slot_supports_slots_6_through_9() {
-        let mut state = ShaleUiState::default();
-        state.providers_loaded = true;
+        let mut state = ShaleUiState {
+            providers_loaded: true,
+            ..ShaleUiState::default()
+        };
         let mut ids = Vec::new();
         for slot in 6..=9u8 {
             let id = PresetId::new();
