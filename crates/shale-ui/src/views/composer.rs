@@ -18,10 +18,7 @@ use gpui_kit::{
     ParentElement as _, SharedString, Styled as _, Window, div, prelude::*, px, relative,
 };
 
-use shale_core::{
-    Attachment, AttachmentId, AttachmentKind, MentionCategory, decode_base64_utf8,
-    estimate_attachment_tokens,
-};
+use shale_core::{Attachment, AttachmentId, AttachmentKind, MentionCategory, decode_base64_utf8};
 
 use crate::state::{
     MentionEntry, PendingSend, SendMode, ShaleUiState, SlashMenuItem, short_preset_label,
@@ -243,10 +240,9 @@ impl ComposerAttachmentPreviewCache {
 fn build_attachment_preview_body(att: &Attachment) -> SharedString {
     let body = match att.kind {
         AttachmentKind::Image => format!(
-            "Image attachment ({}) · {} · ~{} tok",
+            "Image attachment ({}) · {}",
             att.mime_type,
             format_bytes(att.size_bytes),
-            format_number(estimate_attachment_tokens(att) as u64)
         ),
         AttachmentKind::File | AttachmentKind::TextSnippet => att
             .data_base64
@@ -460,8 +456,9 @@ impl ShaleRootView {
         let mono = cx.theme().mono_font_family.clone();
         let text_value = self.composer_input.read(cx).value();
         let has_text = !text_value.trim().is_empty();
-        let tok_est = self.state.composer_token_estimate(&text_value);
-        let next_budget = self.state.next_turn_context_budget(text_value.as_ref());
+        let next_turn = self.state.next_turn_estimate(text_value.as_ref());
+        let tok_est = next_turn.draft_readout_tokens;
+        let next_budget = next_turn.budget;
         let next_turn_cost = self
             .state
             .estimated_next_turn_cost_usd(next_budget.used_tokens);
@@ -1273,7 +1270,7 @@ impl ShaleRootView {
             }
             for (idx, att) in attachments.iter().enumerate() {
                 let att_id = att.id;
-                let att_tokens = estimate_attachment_tokens(att);
+                let att_tokens = next_turn.attachment_tokens.get(idx).copied().unwrap_or(0);
                 let size_str = format_bytes(att.size_bytes);
                 let tok_str = format!("~{} tok", format_number(att_tokens as u64));
                 let name = att.name.clone();
@@ -2147,14 +2144,23 @@ impl ShaleRootView {
                             Some(usd) => format!(" · ~{}", format_usd(usd)),
                             None => String::new(),
                         };
+                        let reserve_suffix = match next_budget.reserved_output_tokens {
+                            0 => String::new(),
+                            reserved => {
+                                format!(" ({} reserved for the reply)", format_compact_tokens(reserved))
+                            }
+                        };
                         let gauge_tooltip = format!(
-                            "System {} + History {} + Attachments {} + Draft {} = {} / {}{}",
+                            "System {} + History {} + Attachments {} + Draft {} + Tools {} + Knowledge {} = {} / {}{}{}",
                             format_number(next_budget.breakdown.system_tokens as u64),
                             format_number(next_budget.breakdown.history_tokens as u64),
                             format_number(next_budget.breakdown.attachment_tokens as u64),
                             format_number(next_budget.breakdown.draft_tokens as u64),
+                            format_number(next_budget.breakdown.tools_tokens as u64),
+                            format_number(next_budget.breakdown.retrieval_tokens as u64),
                             format_compact_tokens(next_budget.used_tokens),
                             format_compact_tokens(next_budget.limit_tokens),
+                            reserve_suffix,
                             cost_suffix,
                         );
                         let gauge_aria = format!(
@@ -2476,7 +2482,22 @@ impl ShaleRootView {
                     "Current draft",
                     format!("{} tok", format_number(b.draft_tokens as u64)),
                 ))
+                .child(row(
+                    "MCP tools",
+                    format!("{} tok", format_number(b.tools_tokens as u64)),
+                ))
+                .child(row(
+                    "Knowledge passages (up to)",
+                    format!("{} tok", format_number(b.retrieval_tokens as u64)),
+                ))
                 .child(div().h(px(1.)).bg(p.border_subtle))
+                .child(row(
+                    "Reserved for the reply",
+                    format!(
+                        "{} tok",
+                        format_number(next_budget.reserved_output_tokens as u64)
+                    ),
+                ))
                 .child(row(
                     "Remaining headroom",
                     format!("{} tok", format_number(next_budget.remaining_tokens as u64)),

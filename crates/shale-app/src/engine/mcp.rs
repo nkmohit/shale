@@ -8,7 +8,8 @@ use serde_json::Value;
 use shale_core::mcp::{parse_scoped_tool_key, scoped_tool_key};
 use shale_core::{
     AppPreferences, BUILTIN_WEB_SERVER_ID, ConversationId, CoreEvent, McpServerConfig, Message,
-    MessageId, NotificationLevel, ToolApprovalState, ToolCallId, ToolCallOutput, ToolCallRecord,
+    MessageId, NotificationLevel, TokenMeasurement, ToolApprovalState, ToolCallId, ToolCallOutput,
+    ToolCallRecord, estimate_tool_schema_tokens,
 };
 use shale_mcp::{ApprovalError, DEFAULT_CALL_TIMEOUT};
 use shale_providers::{ChatRequest, sha256_hex};
@@ -1014,9 +1015,13 @@ pub(super) async fn handle_set_mcp_server_enabled(
 
 impl EngineState {
     pub(super) fn emit_mcp_snapshot(&self) {
+        let tools = self.mcp.tools();
+        self.emit(CoreEvent::TokensMeasured(TokenMeasurement::ToolSchemas {
+            tokens: estimate_tool_schema_tokens(&tools),
+        }));
         self.emit(CoreEvent::McpServersUpdated {
             servers: self.mcp.servers(),
-            tools: self.mcp.tools(),
+            tools,
         });
         self.emit(CoreEvent::McpCatalogUpdated {
             catalog: self.mcp.catalog(),

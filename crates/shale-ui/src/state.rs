@@ -22,21 +22,23 @@ use shale_core::{
     ConversationSummary, ConversationTree, CoreEvent, CostPeriod, CostSummary,
     DEFAULT_DIFF_CONTEXT_LINES, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DEFAULT_MODEL_ID,
     DEFAULT_OPENAI_MODEL_ID, DiscoveredRuntimeSummary, ExportFormat, Folder, FolderId,
-    GlobalHotkeyState, GlobalHotkeyStatus, ImportSummary, IndexedFileEntry, KnowledgeFileStatus,
-    KnowledgeIndexReport, KnowledgeIndexState, KnowledgePreviewHit, MAX_ARENA_COLUMNS, McpCatalog,
-    McpPromptSpec, McpRequestId, McpResourceSpec, McpResourceTemplateSpec, McpServerConfig,
-    McpServerStatus, McpToolSpec, McpTransport, MentionCategory, MentionTrigger, Message,
-    MessageId, MessageStatus, ModelCostBreakdown, ModelInfo, ModelParams, NotificationLevel,
-    PresetId, PromptLibrary, PromptTemplate, ProviderConfig, ProviderId, ProviderKind,
-    ReasoningEffort, ResponseLatency, Role, SearchHit, SearchIndexStatus, ShaleThemeTokens,
-    SpendGuardrail, SpendScope, SpendStatus, TokenEstimator, TokenUsage, ToolCallId,
-    ToolCallRecord, ToolRefusal, UpdateCheckStatus, WindowId, builtin_model_catalog,
-    builtin_presets, calculate_context_budget_from_history_tokens, estimate_attachment_tokens,
-    estimate_cost_for_model, estimate_message_tokens, estimate_tokens, estimate_turn_cost_usd,
-    extract_tree_artifacts, fold_for_match, is_builtin_theme_name, move_text_to_reasoning,
-    normalize_lowercase_char,
+    GlobalHotkeyState, GlobalHotkeyStatus, ImageSize, ImageTokenRule, ImportSummary,
+    IndexedFileEntry, KnowledgeFileStatus, KnowledgeIndexReport, KnowledgeIndexState,
+    KnowledgePreviewHit, MAX_ARENA_COLUMNS, McpCatalog, McpPromptSpec, McpRequestId,
+    McpResourceSpec, McpResourceTemplateSpec, McpServerConfig, McpServerStatus, McpToolSpec,
+    McpTransport, MentionCategory, MentionTrigger, Message, MessageId, MessageStatus,
+    ModelCostBreakdown, ModelInfo, ModelParams, NotificationLevel, PresetId, PromptLibrary,
+    PromptTemplate, ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, ResponseLatency,
+    Role, SearchHit, SearchIndexStatus, ShaleThemeTokens, SpendGuardrail, SpendScope, SpendStatus,
+    TokenEstimator, TokenMeasurement, TokenUsage, ToolCallId, ToolCallRecord, ToolRefusal,
+    UpdateCheckStatus, WindowId, builtin_model_catalog, builtin_presets, estimate_cost_for_model,
+    estimate_message_tokens, estimate_message_tokens_without_images, estimate_tokens,
+    estimate_tool_schema_tokens, estimate_turn_cost_usd, extract_tree_artifacts, fold_for_match,
+    inline_image_data, is_builtin_theme_name, move_text_to_reasoning, normalize_lowercase_char,
+    reserved_output_tokens,
 };
 
+use crate::context_gauge::{ContextGauge, NextRequest, NextTurnEstimate};
 use crate::distinct_names::distinct_names;
 
 pub use shale_core::SendMode;
@@ -1366,7 +1368,10 @@ struct ActivePathCache {
     first_pending_tool_call: Option<(MessageId, ToolCallId)>,
     active_usage: TokenUsage,
     active_cost_usd: f64,
+    /// Estimate of the path without [`Self::history_images`].
     history_tokens: usize,
+    /// Images on the path that are sent as pixels. Their cost depends on the selected model.
+    history_images: Vec<AttachmentId>,
     /// Message last known to be generating anywhere in the tree, on or off the active path.
     /// Readers must re-check its status, which changes in place without a rebuild.
     generating_message_id: Option<MessageId>,
@@ -1506,6 +1511,7 @@ impl ActivePathCache {
         self.active_usage = TokenUsage::default();
         self.active_cost_usd = 0.0;
         self.history_tokens = 0;
+        self.history_images.clear();
         self.generating_message_id = None;
         self.generating_branch_row = None;
         self.streaming_tokens = None;
@@ -1532,7 +1538,13 @@ impl ActivePathCache {
                 for (ix, msg) in path.into_iter().enumerate() {
                     self.history_tokens = self
                         .history_tokens
-                        .saturating_add(estimate_message_tokens(msg));
+                        .saturating_add(estimate_message_tokens_without_images(msg));
+                    self.history_images.extend(
+                        msg.attachments
+                            .iter()
+                            .filter(|attachment| inline_image_data(attachment).is_some())
+                            .map(|attachment| attachment.id),
+                    );
                     let (sibling_index, sibling_count, siblings) = t.sibling_slice(msg.id);
                     let prev_sibling_id = sibling_index
                         .checked_sub(1)
@@ -2479,6 +2491,7 @@ pub struct ShaleUiState {
     next_toast_id: u64,
     sidebar_generation: u64,
     branch_map_generation: u64,
+    context_gauge: ContextGauge,
     active_path_cache: RefCell<ActivePathCache>,
     arena_text_cache: RefCell<ArenaTextCache>,
     message_text_cache: RefCell<MessageTextCache>,
@@ -2671,6 +2684,7 @@ impl Default for ShaleUiState {
             next_toast_id: 1,
             sidebar_generation: 1,
             branch_map_generation: 1,
+            context_gauge: ContextGauge::default(),
             active_path_cache: RefCell::new(ActivePathCache::default()),
             arena_text_cache: RefCell::new(ArenaTextCache::default()),
             message_text_cache: RefCell::new(MessageTextCache::default()),
@@ -3031,7 +3045,14 @@ impl ShaleUiState {
     #[must_use]
     pub fn active_history_tokens(&self) -> usize {
         self.ensure_active_path_cache();
-        self.active_path_cache.borrow().history_tokens
+        let cache = self.active_path_cache.borrow();
+        let rule = self.image_token_rule();
+        cache
+            .history_images
+            .iter()
+            .fold(cache.history_tokens, |total, &id| {
+                total.saturating_add(self.context_gauge.image_tokens(id, rule))
+            })
     }
 
     /// Number of times a stream delta had to scan a whole message to start its running token
@@ -4550,6 +4571,7 @@ impl ShaleUiState {
                     }
                 }
             }
+            CoreEvent::TokensMeasured(measurement) => self.context_gauge.apply(measurement),
             CoreEvent::McpServersUpdated { servers, tools } => {
                 self.mcp_servers = servers;
                 self.mcp_tools = tools;
@@ -5814,13 +5836,23 @@ impl ShaleUiState {
     /// Computes live estimated tokens for the composer draft plus all attached files/images.
     #[must_use]
     pub fn composer_token_estimate(&self, draft_text: &str) -> usize {
-        let draft_tokens = estimate_tokens(draft_text);
-        let attachment_tokens: usize = self
-            .composer_attachments
-            .iter()
-            .map(estimate_attachment_tokens)
-            .sum();
-        draft_tokens.saturating_add(attachment_tokens)
+        self.next_turn_estimate(draft_text).draft_readout_tokens
+    }
+
+    fn image_token_rule(&self) -> ImageTokenRule {
+        // The engine leaves pictures out of requests to such a model.
+        if self.active_model_vision_support() == Some(false) {
+            return ImageTokenRule::Flat(0);
+        }
+        let model = self.composer_model();
+        ImageTokenRule::for_model(model.provider, &model.model_id)
+    }
+
+    /// Records the size of an image that the UI itself created, such as a pasted one.
+    pub(crate) fn record_image_size(&mut self, id: AttachmentId, size: ImageSize) {
+        self.context_gauge.apply(TokenMeasurement::Images {
+            sizes: vec![(id, size)],
+        });
     }
 
     /// Display name of an MCP server, falling back to its id. The id is added
@@ -6276,9 +6308,18 @@ impl ShaleUiState {
     /// Computes the live next-turn [`ContextWindowBudget`] across the active thread's
     /// system prompt (`model_params.system_prompt` with fallback to the active preset),
     /// the `O(1)` cached active conversation path token sum, staged draft attachments,
-    /// and current composer `draft_text`.
+    /// current composer `draft_text`, MCP tool definitions, and knowledge passages, measured
+    /// against the context window minus the output the request reserves, or against the
+    /// largest prompt the provider accepts when that is less.
+    ///
+    /// Repeated calls with unchanged inputs return the previous result.
     #[must_use]
     pub fn next_turn_context_budget(&self, draft_text: &str) -> ContextWindowBudget {
+        self.next_turn_estimate(draft_text).budget
+    }
+
+    /// Every token count that the composer and the inspector show for the next request.
+    pub(crate) fn next_turn_estimate(&self, draft_text: &str) -> Arc<NextTurnEstimate> {
         let system_prompt = self
             .model_params
             .system_prompt
@@ -6290,18 +6331,35 @@ impl ShaleUiState {
                     .filter(|s| !s.trim().is_empty())
             });
         let model = self.composer_model();
-        let ctx_window = self
-            .model_info(model.provider, &model.model_id)
-            .map_or(200_000usize, |m| m.context_window as usize);
-        let history_tokens = self.active_history_tokens();
+        let info = self.model_info(model.provider, &model.model_id);
+        self.ensure_active_path_cache();
+        let path_cache = self.active_path_cache.borrow();
 
-        calculate_context_budget_from_history_tokens(
+        self.context_gauge.estimate(&NextRequest {
+            conversation_id: path_cache.conversation_id,
+            path_rows: &path_cache.row_index_by_id,
+            provider: model.provider,
+            model_id: &model.model_id,
+            context_window: info.map_or(200_000, |m| m.context_window as usize),
+            reserved_output_tokens: reserved_output_tokens(
+                model.provider,
+                &model.model_id,
+                self.model_params.max_tokens,
+                info.map_or(0, |m| m.max_output_tokens),
+            ),
             system_prompt,
-            history_tokens,
+            history_text_tokens: path_cache.history_tokens,
+            history_images: &path_cache.history_images,
             draft_text,
-            &self.composer_attachments,
-            ctx_window,
-        )
+            draft_attachments: &self.composer_attachments,
+            // The engine looks nothing up while no folder of the conversation has indexed text.
+            uses_knowledge: self.knowledge_rag_enabled
+                && self
+                    .active_knowledge_folders()
+                    .any(|folder| folder.chunk_count > 0),
+            offers_tools: self.model_params.tools_enabled && !self.active_model_lacks_tools(),
+            image_rule: self.image_token_rule(),
+        })
     }
 
     /// Estimates the USD cost for the next turn given `estimated_input_tokens` and the
@@ -9026,6 +9084,11 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
         },
     ];
 
+    let mut context_gauge = ContextGauge::default();
+    context_gauge.apply(TokenMeasurement::ToolSchemas {
+        tokens: estimate_tool_schema_tokens(&mcp_tools),
+    });
+
     let composer_attachments = vec![Attachment {
         id: shale_core::AttachmentId::new(),
         name: "shale_architecture.md".into(),
@@ -9159,6 +9222,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
         active_preset_id: rust_preset_id,
         mcp_servers,
         mcp_tools,
+        context_gauge,
         mcp_enabled_in_composer: true,
         knowledge_folders,
         composer_attachments,
@@ -12594,6 +12658,227 @@ mod tests {
             with_custom.breakdown.system_tokens > with_preset.breakdown.system_tokens,
             "model_params.system_prompt must be reflected in next_turn_context_budget"
         );
+    }
+
+    #[test]
+    fn context_budget_counts_tools_knowledge_images_and_reserved_output() {
+        let mut state = ShaleUiState::default();
+        state.select_model(ProviderKind::OpenAi, "gpt-4o");
+        state.model_params = ModelParams::default();
+        state.models = vec![ModelInfo {
+            id: "gpt-4o".into(),
+            provider_kind: ProviderKind::OpenAi,
+            display_name: "GPT-4o".into(),
+            context_window: 128_000,
+            max_output_tokens: 16_384,
+            supports_vision: Some(true),
+            supports_tools: true,
+            supports_reasoning: false,
+            pricing: None,
+        }];
+        let conversation = Conversation::new("Gauge");
+        let mut message = Message::user(conversation.id, None, "What is this?");
+        let image_id = AttachmentId::new();
+        message.attachments.push(Attachment {
+            id: image_id,
+            name: "shot.png".into(),
+            mime_type: "image/png".into(),
+            kind: AttachmentKind::Image,
+            size_bytes: 1,
+            path: None,
+            data_base64: Some("AAAA".into()),
+        });
+        state.apply_core_event(CoreEvent::TokensMeasured(TokenMeasurement::Images {
+            sizes: vec![(
+                image_id,
+                ImageSize {
+                    width: 2_560,
+                    height: 1_600,
+                },
+            )],
+        }));
+        state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(
+                ConversationTree::from_messages(conversation, vec![message]).expect("tree"),
+            ),
+        });
+
+        let base = state.next_turn_context_budget("draft");
+        assert_eq!(base.limit_tokens, 128_000);
+        assert!((1_105..1_200).contains(&base.breakdown.history_tokens));
+        assert_eq!(base.breakdown.history_tokens, state.active_history_tokens());
+
+        // Asking again, as every frame does, does not compute the budget again.
+        let computations = state.context_gauge.computations();
+        for _ in 0..3 {
+            assert_eq!(state.next_turn_context_budget("draft"), base);
+        }
+        assert_eq!(state.context_gauge.computations(), computations);
+
+        state.apply_core_event(CoreEvent::TokensMeasured(TokenMeasurement::ToolSchemas {
+            tokens: 12_000,
+        }));
+        let with_tools = state.next_turn_context_budget("draft");
+        assert_eq!(with_tools.used_tokens, base.used_tokens + 12_000);
+
+        // A folder without indexed text adds nothing to the request.
+        state.knowledge_rag_enabled = true;
+        state.knowledge_folders = vec![KnowledgeFolder {
+            id: "docs".into(),
+            name: "docs".into(),
+            path: "./docs".into(),
+            indexed_files: 0,
+            chunk_count: 0,
+            semantic_chunk_count: None,
+            enabled: true,
+            index_report: None,
+            index_state: KnowledgeIndexState::Ready,
+            last_indexed_at: None,
+            storage_bytes: None,
+        }];
+        assert_eq!(state.next_turn_context_budget("draft"), with_tools);
+        state.knowledge_folders[0].chunk_count = 9;
+        let with_knowledge = state.next_turn_context_budget("draft");
+        assert_eq!(
+            with_knowledge.used_tokens,
+            with_tools.used_tokens + shale_core::KNOWLEDGE_RESERVE_TOKENS
+        );
+
+        state.model_params.max_tokens = Some(8_000);
+        let with_reserve = state.next_turn_context_budget("draft");
+        assert_eq!(with_reserve.limit_tokens, 120_000);
+        assert!(with_reserve.utilization_pct > with_knowledge.utilization_pct);
+
+        // The provider counted a quarter more than the estimate.
+        state.apply_core_event(CoreEvent::TokensMeasured(TokenMeasurement::Request {
+            conversation_id: ConversationId::new(),
+            message_id: MessageId::new(),
+            provider: ProviderKind::OpenAi,
+            model_id: "gpt-4o".into(),
+            estimated_tokens: 10_000,
+            reported_input_tokens: 12_500,
+        }));
+        let calibrated = state.next_turn_context_budget("draft");
+        assert_eq!(calibrated.breakdown.tools_tokens, 15_000);
+
+        // The same image costs more on another model, without a new scan of the path.
+        let rebuilds = state.active_path_cache_rebuilds();
+        let on_openai = state.active_history_tokens();
+        state.select_model(ProviderKind::Anthropic, "claude-opus-5-6");
+        assert!(state.active_history_tokens() > on_openai + 3_000);
+        assert_eq!(state.active_path_cache_rebuilds(), rebuilds);
+    }
+
+    #[test]
+    fn a_picture_or_a_cheap_reply_does_not_shrink_a_large_paste() {
+        const MODEL: &str = "mistralai/mistral-small-3.2-24b-instruct";
+        let provider = ProviderKind::OpenRouter;
+        let mut state = ShaleUiState::default();
+        state.select_model(provider, MODEL);
+        state.model_params = ModelParams::default();
+        state.models = vec![ModelInfo {
+            id: MODEL.into(),
+            provider_kind: provider,
+            display_name: MODEL.into(),
+            context_window: 131_072,
+            max_output_tokens: 16_384,
+            supports_vision: Some(true),
+            supports_tools: true,
+            supports_reasoning: false,
+            pricing: None,
+        }];
+        let conversation = Conversation::new("Log");
+        let conversation_id = conversation.id;
+        let question = Message::user(conversation_id, None, "word ".repeat(4_000));
+        let reply = Message::assistant(
+            conversation_id,
+            Some(question.id),
+            provider,
+            MODEL,
+            "Done.",
+            MessageStatus::Complete,
+        );
+        let reply_id = reply.id;
+        state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(
+                ConversationTree::from_messages(conversation, vec![question, reply]).expect("tree"),
+            ),
+        });
+        let estimated_tokens = state.next_turn_context_budget("").used_tokens;
+        let measured = |message_id| {
+            CoreEvent::TokensMeasured(TokenMeasurement::Request {
+                conversation_id,
+                message_id,
+                provider,
+                model_id: MODEL.into(),
+                estimated_tokens,
+                reported_input_tokens: estimated_tokens as u64 / 2,
+            })
+        };
+
+        // Measured on another branch: this path was never counted, so nothing is lowered.
+        state.apply_core_event(measured(MessageId::new()));
+        assert_eq!(
+            state.next_turn_context_budget("").used_tokens,
+            estimated_tokens
+        );
+
+        state.apply_core_event(measured(reply_id));
+        let lowered = state.next_turn_context_budget("").used_tokens;
+        assert!(lowered.abs_diff(estimated_tokens / 2) <= 2, "{lowered}");
+
+        // The pasted log is new text. It must not be halved too.
+        let log = "word ".repeat(140_000);
+        let log_tokens = shale_core::estimate_tokens(&log);
+        let with_log = state.next_turn_context_budget(&log);
+        assert!(with_log.breakdown.draft_tokens >= log_tokens);
+        assert_eq!(with_log.status, BudgetStatus::Critical);
+    }
+
+    #[test]
+    fn chips_and_readout_agree_with_the_gauge() {
+        let mut state = ShaleUiState::default();
+        state.select_model(ProviderKind::OpenAi, "gpt-4o");
+        let attachment = |kind, mime_type: &str, data: String| Attachment {
+            id: AttachmentId::new(),
+            name: "attached".into(),
+            mime_type: mime_type.into(),
+            kind,
+            size_bytes: 1,
+            path: None,
+            data_base64: Some(data),
+        };
+        let log = shale_core::encode_base64("one line of a log file\n".repeat(500).as_bytes());
+        state.composer_attachments = vec![
+            attachment(AttachmentKind::TextSnippet, "text/plain", log),
+            attachment(AttachmentKind::Image, "image/png", "AAAA".into()),
+        ];
+        let before = state.next_turn_estimate("Why does this fail?");
+        state.apply_core_event(CoreEvent::TokensMeasured(TokenMeasurement::Request {
+            conversation_id: ConversationId::new(),
+            message_id: MessageId::new(),
+            provider: ProviderKind::OpenAi,
+            model_id: "gpt-4o".into(),
+            estimated_tokens: 10_000,
+            reported_input_tokens: 15_000,
+        }));
+        let after = state.next_turn_estimate("Why does this fail?");
+
+        assert_eq!(after.attachment_tokens.len(), 2);
+        assert!(after.attachment_tokens[0].abs_diff(before.attachment_tokens[0] * 3 / 2) <= 1);
+        // The cost of a picture follows its own rule and not the ratio learned from text.
+        assert_eq!(after.attachment_tokens[1], before.attachment_tokens[1]);
+        let breakdown = after.budget.breakdown;
+        assert_eq!(
+            after.attachment_tokens.iter().sum::<usize>(),
+            breakdown.attachment_tokens
+        );
+        let framing = breakdown.draft_tokens + breakdown.attachment_tokens
+            - state.composer_token_estimate("Why does this fail?");
+        assert!((5..=7).contains(&framing), "{framing}");
+
+        state.composer_attachments.clear();
+        assert_eq!(state.composer_token_estimate(""), 0);
     }
 
     /// Loads a two-message thread whose assistant reply is mid-stream with the given text.

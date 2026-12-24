@@ -4,9 +4,9 @@ use std::sync::{Arc, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use shale_core::{
-    ConversationId, CoreEvent, Message, MessageId, ModelParams, NotificationLevel, ProviderId,
-    ProviderKind, Role, UsageSource, build_compaction_prompt, estimate_context_usage,
-    truncate_graphemes,
+    ConversationId, CoreEvent, ImageTokenRule, Message, MessageId, ModelParams, NotificationLevel,
+    ProviderId, ProviderKind, Role, UsageSource, build_compaction_prompt,
+    estimate_message_tokens_for, truncate_graphemes,
 };
 use shale_mcp::apply_tool_output_budget;
 use tokio::sync::oneshot;
@@ -455,6 +455,12 @@ struct OutlineFallback {
     reason: String,
 }
 
+fn path_tokens<'a>(path: impl IntoIterator<Item = &'a Message>, rule: ImageTokenRule) -> usize {
+    path.into_iter().fold(0, |total, message| {
+        total.saturating_add(estimate_message_tokens_for(message, rule))
+    })
+}
+
 /// Summary text ready to be written, with what is needed to announce it.
 struct PendingSummary {
     text: String,
@@ -462,6 +468,8 @@ struct PendingSummary {
     fallback: Option<OutlineFallback>,
     compacted_count: usize,
     tokens_before: usize,
+    /// How the model counts pictures, so that both numbers match the context gauge.
+    image_rule: ImageTokenRule,
     /// Active leaf when compaction started, to notice a branch switch during the run.
     active_leaf: Option<MessageId>,
 }
@@ -571,8 +579,8 @@ async fn run_branch_compaction(
         Err(_) => return,
     };
 
-    let path_refs: Vec<&Message> = snapshot.path.iter().collect();
-    let tokens_before = estimate_context_usage(&path_refs, 0).used_tokens;
+    let image_rule = ImageTokenRule::for_model(req.provider, &req.model_id);
+    let tokens_before = path_tokens(&snapshot.path, image_rule);
     let compacted_count = snapshot.path.len();
     let budget = state.config.tool_output_budget.unwrap_or_else(|| {
         ToolOutputBudget::for_context_window(state.cached_context_window(
@@ -625,6 +633,7 @@ async fn run_branch_compaction(
         fallback,
         compacted_count,
         tokens_before,
+        image_rule,
         active_leaf: snapshot.active_leaf,
     };
     let persisted = state
@@ -654,6 +663,7 @@ async fn persist_summary(
         fallback,
         compacted_count,
         tokens_before,
+        image_rule,
         active_leaf: leaf_at_start,
     } = summary;
 
@@ -684,7 +694,7 @@ async fn persist_summary(
             tree.conversation_mut().active_leaf = current_leaf;
         }
         let new_path = tree.active_path(summary_id);
-        let tokens_after = estimate_context_usage(&new_path, 0).used_tokens;
+        let tokens_after = path_tokens(new_path, image_rule);
         Ok::<_, shale_store::StoreError>((tree, summary_msg, tokens_after, activated))
     })
     .await;

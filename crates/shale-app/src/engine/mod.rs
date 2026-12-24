@@ -24,6 +24,7 @@ mod mcp_context;
 mod models;
 mod providers;
 mod quick_ask;
+mod request_tokens;
 mod resume;
 mod scheduler;
 mod secret_upgrade;
@@ -134,9 +135,9 @@ const DEFAULT_KNOWLEDGE_TOP_K: usize = 6;
 
 /// Maximum character budget for formatted local knowledge citations injected into system context.
 ///
-/// The store places the closest neural match by this size: lower
-/// `PROMPT_PASSAGE_CHARS` in `shale-store` too if this gets smaller.
-const DEFAULT_KNOWLEDGE_CONTEXT_CHARS: usize = 8_000;
+/// The context gauge reserves room for the same amount. The store places the closest neural
+/// match by this size: lower `PROMPT_PASSAGE_CHARS` in `shale-store` too if this gets smaller.
+const DEFAULT_KNOWLEDGE_CONTEXT_CHARS: usize = shale_core::MAX_KNOWLEDGE_CONTEXT_CHARS;
 
 /// Shown when a tool call is cut off by the output token limit and is not run.
 const TRUNCATED_TOOL_CALL_REASON: &str = "The model output was cut off by the token limit before the tool call finished. The tool was not executed.";
@@ -487,6 +488,9 @@ struct EngineState {
     /// an edited or deleted server, with the number of withdrawals whose turn on
     /// the preferences lane has not finished. None of these can be granted.
     pending_always_allow_revocations: Mutex<HashMap<String, usize>>,
+    /// Sizes read from image headers, `None` when a header could not be read, with the length
+    /// of the data they were read from. An edited message can keep the id of a shrunk image.
+    image_sizes: Mutex<HashMap<shale_core::AttachmentId, (usize, Option<shale_core::ImageSize>)>>,
     preferences: Mutex<AppPreferences>,
     manually_renamed_conversations: Mutex<HashSet<ConversationId>>,
     budget_alert_state: Mutex<BudgetAlertState>,
@@ -591,6 +595,7 @@ impl ShaleEngine {
             http_client_pool: Arc::new(HttpClientPool::new()),
             saved_always_allow: Mutex::new(SavedAlwaysAllow::default()),
             pending_always_allow_revocations: Mutex::new(HashMap::new()),
+            image_sizes: Mutex::new(HashMap::new()),
             preferences: Mutex::new(AppPreferences::default()),
             manually_renamed_conversations: Mutex::new(HashSet::new()),
             budget_alert_state: Mutex::new(BudgetAlertState::default()),
@@ -688,6 +693,7 @@ async fn report_panics_to_user(
 
 impl EngineState {
     fn emit(&self, event: CoreEvent) {
+        self.emit_image_sizes_for(&event);
         if self.event_broadcast_tx.receiver_count() > 0 {
             let _ = self.event_broadcast_tx.send(event.clone());
         }
