@@ -2308,6 +2308,8 @@ pub struct ShaleUiState {
     pub pending_delete: Option<PendingDelete>,
     pub slash_menu_open: bool,
     pub slash_menu_selected: usize,
+    /// `true` once the arrow keys moved the picker highlight for the current draft.
+    pub slash_menu_navigated: bool,
     pub mention_menu_open: bool,
     pub mention_trigger: Option<MentionTrigger>,
     pub mention_selected: usize,
@@ -2585,6 +2587,7 @@ impl Default for ShaleUiState {
             pending_delete: None,
             slash_menu_open: false,
             slash_menu_selected: 0,
+            slash_menu_navigated: false,
             mention_menu_open: false,
             mention_trigger: None,
             mention_selected: 0,
@@ -4041,6 +4044,7 @@ impl ShaleUiState {
     fn reset_composer_transients(&mut self) {
         self.slash_menu_open = false;
         self.slash_menu_selected = 0;
+        self.slash_menu_navigated = false;
         self.mention_menu_open = false;
         self.mention_trigger = None;
         self.mention_selected = 0;
@@ -8296,6 +8300,34 @@ impl ShaleUiState {
             Some(offset) => format_message_timestamp_in(ts, &offset),
             None => format_message_timestamp_local(ts),
         }
+    }
+
+    /// Formats `now` as the user's calendar day (`YYYY-MM-DD`) for the `{{date}}` built-in.
+    ///
+    /// Uses the same timezone as [`Self::format_message_timestamp`].
+    #[must_use]
+    pub fn format_prompt_date(&self, now: DateTime<Utc>) -> String {
+        match self.timestamp_offset {
+            Some(offset) => now.with_timezone(&offset).date_naive(),
+            None => now.with_timezone(&Local).date_naive(),
+        }
+        .format("%Y-%m-%d")
+        .to_string()
+    }
+
+    /// Returns whether Enter runs the highlighted picker entry instead of sending `draft`.
+    ///
+    /// The picker also matches titles, tags and descriptions, so a message such as `/api` can
+    /// keep it open without naming a command. Enter runs an entry only when `draft` starts a
+    /// command name or the user moved the highlight; otherwise nothing is highlighted.
+    #[must_use]
+    pub fn slash_menu_enter_applies(&self, draft: &str) -> bool {
+        let typed = draft.trim_start().to_ascii_lowercase();
+        self.slash_menu_navigated
+            || self
+                .filtered_slash_menu_items(draft)
+                .iter()
+                .any(|item| item.name().starts_with(&typed))
     }
 
     /// Lists everything the Composer `/` menu offers for `draft`.
@@ -14877,6 +14909,10 @@ mod tests {
         );
         state.timestamp_offset = Some(ist);
         assert_eq!(state.format_message_timestamp(msg.created_at), "23:16");
+
+        // {{date}} is the user's calendar day: 19:30 UTC is already the next day in India.
+        let late_utc = Utc.with_ymd_and_hms(2026, 12, 19, 19, 30, 0).unwrap();
+        assert_eq!(state.format_prompt_date(late_utc), "2026-12-20");
         assert_eq!(msg.created_at, ts_evening);
     }
 }

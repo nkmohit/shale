@@ -375,13 +375,17 @@ fn issue_47_prompt_var_bar_does_not_hijack_global_keys_outside_var_inputs(cx: &m
             "Tab inside variable input should cycle to next variable input"
         );
 
-        // 4. Switching mode to Settings clears active_prompt_vars.
+        // 4. Settings does not show the variable bar, and Chat then shows it with its text.
+        var_inputs[1].update(cx, |s, cx| s.set_value("let a = 1;", window, cx));
         view.update(cx, |v, cx| v.set_mode(AppMode::Settings, window, cx));
         window.render_frame(cx);
-        assert!(
-            view.read(cx).active_prompt_var_inputs().is_empty(),
-            "Switching to Settings mode must clear active_prompt_vars"
-        );
+        assert!(window.try_find("shale-prompt-var-bar").is_none());
+        window.press("escape", cx);
+        view.update(cx, |v, cx| v.set_mode(AppMode::Chat, window, cx));
+        window.render_frame(cx);
+        assert!(window.try_find("shale-prompt-var-bar").is_some());
+        let var_inputs = view.read(cx).active_prompt_var_inputs();
+        assert_eq!(var_inputs[1].read(cx).value().as_ref(), "let a = 1;");
     })
     .unwrap();
 }
@@ -807,4 +811,641 @@ fn issue_353_settings_prompts_actions_stay_in_bounds_at_900x600(cx: &mut TestApp
         );
     })
     .unwrap();
+}
+
+fn state_with_template(command: &str, body: &str) -> shale_ui::ShaleUiState {
+    let mut state = demo_showcase_state();
+    state
+        .prompt_library
+        .upsert(shale_core::PromptTemplate::new(command, "Custom", body))
+        .unwrap();
+    state
+}
+
+/// Types `line` into the composer and presses Enter.
+///
+/// Every step is its own update, because the composer's change and Enter events are delivered
+/// only when an update ends.
+fn enter_line(
+    cx: &mut TestAppContext,
+    handle: WindowHandle<Root>,
+    view: &Entity<ShaleRootView>,
+    line: &str,
+) {
+    type_line(cx, handle, view, line);
+    press_key(cx, handle, "enter");
+}
+
+fn type_line(
+    cx: &mut TestAppContext,
+    handle: WindowHandle<Root>,
+    view: &Entity<ShaleRootView>,
+    line: &str,
+) {
+    cx.update_window(handle.into(), |_, window, cx| {
+        let composer = view.read(cx).composer_input().clone();
+        composer.update(cx, |s, cx| {
+            s.focus(window, cx);
+            // Unlike `set_value`, this reports the change, so the picker opens as when typing.
+            s.replace_all(line.to_owned(), window, cx);
+        });
+    })
+    .unwrap();
+}
+
+fn press_key(cx: &mut TestAppContext, handle: WindowHandle<Root>, key: &str) {
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.press(key, cx);
+    })
+    .unwrap();
+    cx.update_window(handle.into(), |_, window, cx| window.render_frame(cx))
+        .unwrap();
+}
+
+fn sent_messages(commands: &Arc<Mutex<Vec<AppCommand>>>) -> Vec<String> {
+    commands
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|c| match c {
+            AppCommand::SendMessage { content, .. } => Some(content.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+#[gpui_kit::test]
+fn issue_585_code_pasted_into_a_template_field_keeps_its_lines(cx: &mut TestAppContext) {
+    let (handle, view, _commands) = mount_window(cx, demo_showcase_state());
+    enter_line(cx, handle, &view, "/explain");
+    cx.update_window(handle.into(), |_, window, cx| {
+        let fields = view.read(cx).active_prompt_var_inputs();
+        assert_eq!(fields.len(), 3, "language, audience and code");
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("a\n    b\n\tc".into()));
+        fields[2].update(cx, |s, cx| s.focus(window, cx));
+        window.render_frame(cx);
+        window.press(&mod_shortcut("v"), cx);
+        window.render_frame(cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        let prompt = view.read(cx).composer_input().read(cx).value().to_string();
+        assert!(prompt.contains("a\n    b\n\tc"), "{prompt}");
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn issue_588_command_with_text_sends_the_filled_template(cx: &mut TestAppContext) {
+    let (handle, view, commands) = mount_window(cx, demo_showcase_state());
+    enter_line(cx, handle, &view, "/summarize hello {{format}} world");
+    // Lines that name no template are sent as typed, even when the picker is open for them.
+    for line in ["/usr/bin", "/unknown word", "/tldr"] {
+        enter_line(cx, handle, &view, line);
+    }
+
+    let sent = sent_messages(&commands);
+    assert_eq!(sent.len(), 4, "{sent:?}");
+    assert!(sent[0].starts_with("Summarize the content below as concise bullet points"));
+    assert!(sent[0].ends_with("hello {{format}} world"), "{}", sent[0]);
+    assert_eq!(sent[1..], ["/usr/bin", "/unknown word", "/tldr"]);
+    assert!(commands.lock().unwrap().iter().any(|c| matches!(
+        c,
+        AppCommand::RecordPromptTemplateUse { command } if command == "/summarize"
+    )));
+}
+
+#[gpui_kit::test]
+fn issue_588_command_with_text_opens_the_strip_when_fields_are_missing(cx: &mut TestAppContext) {
+    let (handle, view, commands) =
+        mount_window(cx, state_with_template("/status", "Status on {{date}}."));
+    enter_line(cx, handle, &view, "/fix it panics");
+    cx.update_window(handle.into(), |_, window, cx| {
+        let fields = view.read(cx).active_prompt_var_inputs();
+        assert_eq!(fields.len(), 3, "error, language and code");
+        assert_eq!(fields[0].read(cx).value().as_ref(), "it panics");
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).active_prompt_var_inputs().is_empty());
+        let composer = view.read(cx).composer_input().clone();
+        assert_eq!(composer.read(cx).value().as_ref(), "/fix it panics");
+    })
+    .unwrap();
+
+    // A template without fields has no place for the text, so nothing is sent or lost.
+    enter_line(cx, handle, &view, "/status all good");
+    cx.update_window(handle.into(), |_, _, cx| {
+        let composer = view.read(cx).composer_input().clone();
+        assert_eq!(composer.read(cx).value().as_ref(), "/status all good");
+        assert!(
+            view.read(cx)
+                .state()
+                .notifications
+                .iter()
+                .any(|n| n.title == "Message not sent")
+        );
+    })
+    .unwrap();
+    assert!(sent_messages(&commands).is_empty());
+}
+
+#[gpui_kit::test]
+fn issue_589_builtins_without_a_value_are_asked_for(cx: &mut TestAppContext) {
+    let (handle, view, _commands) = mount_window(
+        cx,
+        state_with_template("/tr", "Translate: {{selection}} / {{clipboard}}"),
+    );
+    enter_line(cx, handle, &view, "/tr");
+    cx.update_window(handle.into(), |_, window, cx| {
+        let fields = view.read(cx).active_prompt_var_inputs();
+        assert_eq!(fields.len(), 2, "selection and the empty clipboard");
+
+        // Text copied while the strip is open must not end up in the clipboard field.
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("later copy".into()));
+        fields[0].update(cx, |s, cx| s.set_value("see {{date}}", window, cx));
+        window.click("prompt-var-insert-btn", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).composer_input().read(cx).value().as_ref(),
+            "Translate: see {{date}} / {{clipboard}}"
+        );
+        assert!(
+            view.read(cx)
+                .state()
+                .notifications
+                .iter()
+                .any(|n| n.message.contains("{{clipboard}}") && !n.message.contains("{{date}}")),
+            "the user must be told which field is still empty"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn issue_589_clipboard_text_is_never_read_as_a_template_or_command(cx: &mut TestAppContext) {
+    let (handle, view, commands) = mount_window(cx, state_with_template("/paste", "{{clipboard}}"));
+    let copied = "/summarize {{date}} {{model}}";
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(copied.into()));
+    })
+    .unwrap();
+    enter_line(cx, handle, &view, "/paste");
+    cx.update_window(handle.into(), |_, _, cx| {
+        assert_eq!(
+            view.read(cx).composer_input().read(cx).value().as_ref(),
+            copied
+        );
+    })
+    .unwrap();
+    press_key(cx, handle, "enter");
+    assert_eq!(sent_messages(&commands), [copied]);
+}
+
+#[gpui_kit::test]
+fn issue_590_prompt_editor_has_no_scope_switch_and_keeps_the_stored_flag(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    let mut haiku = shale_core::PromptTemplate::new("/haiku", "Haiku", "Write a haiku.");
+    haiku.is_global = false;
+    state.prompt_library = shale_core::PromptLibrary::from_templates(vec![haiku]);
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Prompts;
+    let (handle, _view, commands) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("settings-prompt-global-switch").is_none());
+        scroll_settings_until_visible(window, "settings-edit-prompt-0", cx);
+        window.click("settings-edit-prompt-0", cx);
+        window.render_frame(cx);
+        scroll_settings_until_visible(window, "settings-save-prompt-btn", cx);
+        window.click("settings-save-prompt-btn", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    assert!(commands.lock().unwrap().iter().any(|c| matches!(
+        c,
+        AppCommand::SavePromptTemplate { template } if !template.is_global
+    )));
+}
+
+#[gpui_kit::test]
+fn issue_588_escape_keeps_a_line_that_starts_with_a_template_command_as_text(
+    cx: &mut TestAppContext,
+) {
+    let (handle, view, commands) = mount_window(cx, demo_showcase_state());
+    let lines = ["/test", "/test folder is empty, why?"];
+    for line in lines {
+        type_line(cx, handle, &view, line);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            // The menu or the line above the composer names both choices.
+            let menu_open = view.read(cx).state().slash_menu_open;
+            assert_eq!(menu_open, line == "/test");
+            assert_eq!(window.try_find("slash-menu-choices").is_some(), menu_open);
+            assert_eq!(
+                window.try_find("composer-template-hint").is_some(),
+                !menu_open
+            );
+        })
+        .unwrap();
+        press_key(cx, handle, "escape");
+        cx.update_window(handle.into(), |_, window, _| {
+            assert!(window.try_find("composer-template-hint").is_none());
+        })
+        .unwrap();
+        press_key(cx, handle, "enter");
+    }
+    assert_eq!(sent_messages(&commands), lines);
+}
+
+#[gpui_kit::test]
+fn issue_588_hint_names_the_field_and_the_defaults(cx: &mut TestAppContext) {
+    let mut state = state_with_template("/ask", "{{question}} {{clipboard}}");
+    let status = shale_core::PromptTemplate::new("/status", "Status", "Status on {{date}}.");
+    state.prompt_library.upsert(status).unwrap();
+    let (handle, view, _commands) = mount_window(cx, state);
+    for (line, expected) in [
+        (
+            "/explain fn main() {}",
+            "Enter sends /explain (code: your text, language: Rust, audience: senior engineer). \
+             Esc keeps your line as text.",
+        ),
+        (
+            "/ask why",
+            "Enter opens /ask (question: your text). Esc keeps your line as text.",
+        ),
+        (
+            "/status now",
+            "/status has no field for your text. Esc keeps your line as text.",
+        ),
+    ] {
+        type_line(cx, handle, &view, line);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let hint = window.find("composer-template-hint");
+            assert_eq!(hint.label().unwrap(), expected);
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn issue_588_clipboard_text_is_shown_before_anything_is_sent(cx: &mut TestAppContext) {
+    let body = "{{question}}\nContext: {{clipboard}}";
+    let (handle, view, commands) = mount_window(cx, state_with_template("/ask", body));
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("hunter2".into()));
+    })
+    .unwrap();
+    enter_line(cx, handle, &view, "/ask why does this fail");
+    assert!(sent_messages(&commands).is_empty());
+    cx.update_window(handle.into(), |_, window, cx| {
+        let fields = view.read(cx).active_prompt_var_inputs();
+        assert_eq!(fields.len(), 2, "question and clipboard");
+        assert_eq!(fields[0].read(cx).value().as_ref(), "why does this fail");
+        assert_eq!(fields[1].read(cx).value().as_ref(), "hunter2");
+        fields[1].update(cx, |s, cx| s.set_value("", window, cx));
+        window.click("prompt-var-insert-btn", cx);
+        // Text removed from the field must not come back from the clipboard.
+        assert_eq!(
+            view.read(cx).composer_input().read(cx).value().as_ref(),
+            "why does this fail\nContext: {{clipboard}}"
+        );
+    })
+    .unwrap();
+    assert!(sent_messages(&commands).is_empty());
+}
+
+#[gpui_kit::test]
+fn issue_585_template_fields_survive_a_change_of_chat(cx: &mut TestAppContext) {
+    let (handle, view, commands) = mount_window(cx, demo_showcase_state());
+    enter_line(cx, handle, &view, "/fix it panics");
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("sidebar-new-chat", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("shale-prompt-var-bar").is_some());
+    })
+    .unwrap();
+
+    // Another template must not replace the filled fields.
+    enter_line(cx, handle, &view, "/review");
+    // An ordinary draft is kept below the prompt when the fields are inserted.
+    enter_line(cx, handle, &view, "unrelated");
+    type_line(cx, handle, &view, "also this");
+    cx.update_window(handle.into(), |_, window, cx| {
+        let fields = view.read(cx).active_prompt_var_inputs();
+        assert_eq!(fields[0].read(cx).value().as_ref(), "it panics");
+        window.render_frame(cx);
+        window.click("prompt-var-insert-btn", cx);
+        let prompt = view.read(cx).composer_input().read(cx).value().to_string();
+        assert!(prompt.contains("it panics"), "{prompt}");
+        assert!(prompt.ends_with("\n\nalso this"), "{prompt}");
+    })
+    .unwrap();
+    let used = commands.lock().unwrap();
+    assert!(!used.iter().any(|c| matches!(
+        c,
+        AppCommand::RecordPromptTemplateUse { command } if command == "/review"
+    )));
+}
+
+#[gpui_kit::test]
+fn issue_585_many_long_template_fields_stay_inside_a_small_window(cx: &mut TestAppContext) {
+    let mut state = state_with_template("/form", "{{a}} {{b}} {{c}} {{d}} {{e}} {{f}}");
+    state.sidebar_collapsed = false;
+    let (handle, view, _commands) = mount_window_with_size(cx, state, size(px(900.), px(600.)));
+    enter_line(cx, handle, &view, "/form");
+    cx.update_window(handle.into(), |_, window, cx| {
+        for field in view.read(cx).active_prompt_var_inputs() {
+            field.update(cx, |s, cx| s.set_value("x\n".repeat(8), window, cx));
+        }
+        window.render_frame(cx);
+        window.render_frame(cx);
+        let fields = window.find("prompt-var-fields").bounds();
+        assert!(fields.size.height <= px(181.), "{fields:?}");
+        assert!(window.find("shale-prompt-var-bar").bounds().top() >= px(0.));
+        assert!(window.find("composer-toolbar").bounds().bottom() <= px(600.));
+
+        // Shift+Tab goes to the last field, which has to scroll into view.
+        window.press("shift-tab", cx);
+        window.render_frame(cx);
+        window.render_frame(cx);
+        let last = window.find("prompt-var-input-5").bounds();
+        assert!(
+            last.bottom() <= fields.bottom() + px(1.),
+            "{last:?} {fields:?}"
+        );
+    })
+    .unwrap();
+}
+
+const SEND_MODES: [shale_core::SendMode; 2] = [
+    shale_core::SendMode::EnterSends,
+    shale_core::SendMode::ModEnterSends,
+];
+
+/// The key that sends the composer in `mode`.
+fn send_key(mode: shale_core::SendMode) -> String {
+    match mode {
+        shale_core::SendMode::EnterSends => "enter".to_owned(),
+        shale_core::SendMode::ModEnterSends => mod_shortcut("enter"),
+    }
+}
+
+/// Dispatches one bare press or release of `key`. A press without a release before it is what a
+/// held key repeats.
+fn send_key_event(cx: &mut TestAppContext, handle: WindowHandle<Root>, key: &str, down: bool) {
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let keystroke = gpui_kit::Keystroke::parse_with_os(key, cx.platform_info().os).unwrap();
+        let event = if down {
+            gpui_kit::PlatformInput::KeyDown(gpui_kit::KeyDownEvent {
+                keystroke,
+                is_held: false,
+                prefer_character_input: false,
+            })
+        } else {
+            gpui_kit::PlatformInput::KeyUp(gpui_kit::KeyUpEvent { keystroke })
+        };
+        window.dispatch_event(event, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+/// Presses `key` and keeps it down for a few repeats, without releasing it.
+fn hold_key(cx: &mut TestAppContext, handle: WindowHandle<Root>, key: &str) {
+    for _ in 0..4 {
+        send_key_event(cx, handle, key, true);
+    }
+}
+
+fn copy_text(cx: &mut TestAppContext, text: &str) {
+    cx.update(|cx| cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text.into())));
+}
+
+fn composer_text(cx: &mut TestAppContext, view: &Entity<ShaleRootView>) -> String {
+    view.read_with(cx, |view, cx| {
+        view.composer_input().read(cx).value().to_string()
+    })
+}
+
+#[gpui_kit::test]
+fn issue_588_one_mod_enter_does_not_send_the_clipboard_it_just_inserted(cx: &mut TestAppContext) {
+    for mode in SEND_MODES {
+        let mut state = state_with_template("/tidy", "Fix the grammar: {{clipboard}}");
+        state.send_mode = mode;
+        let (handle, view, commands) = mount_window(cx, state);
+        copy_text(cx, "hunter2");
+        type_line(cx, handle, &view, "/tidy");
+        press_key(cx, handle, &mod_shortcut("enter"));
+        cx.run_until_parked();
+        assert_eq!(composer_text(cx, &view), "Fix the grammar: hunter2");
+        assert!(sent_messages(&commands).is_empty(), "{mode:?}");
+
+        // Now that the prompt is on screen, a new press sends it once.
+        press_key(cx, handle, &mod_shortcut("enter"));
+        cx.run_until_parked();
+        assert_eq!(sent_messages(&commands), ["Fix the grammar: hunter2"]);
+    }
+}
+
+#[gpui_kit::test]
+fn issue_588_attachments_are_not_sent_alone_while_fields_are_open(cx: &mut TestAppContext) {
+    for mode in SEND_MODES {
+        let mut state = demo_showcase_state();
+        state.send_mode = mode;
+        assert!(!state.composer_attachments.is_empty());
+        // The send button replaces the stop button once no reply is streaming.
+        if let Some(tree) = state.active_tree.as_mut()
+            && let Some(leaf) = tree.conversation().active_leaf
+            && let Some(message) = tree.get_mut(leaf)
+        {
+            message.status = MessageStatus::Complete;
+        }
+        let (handle, view, commands) = mount_window(cx, state);
+        type_line(cx, handle, &view, "/fix");
+        // The first press opens the fields. The second one is pressed inside a field.
+        for _ in 0..2 {
+            press_key(cx, handle, &mod_shortcut("enter"));
+            cx.run_until_parked();
+            view.read_with(cx, |view, _| {
+                assert!(!view.active_prompt_var_inputs().is_empty(), "{mode:?}");
+                assert!(!view.state().composer_attachments.is_empty(), "{mode:?}");
+            });
+            assert!(sent_messages(&commands).is_empty(), "{mode:?}");
+        }
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.click("composer-send-btn", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        assert!(sent_messages(&commands).is_empty(), "{mode:?}");
+    }
+}
+
+#[gpui_kit::test]
+fn issue_588_a_held_send_key_stops_at_the_fields_and_at_the_prompt(cx: &mut TestAppContext) {
+    for mode in SEND_MODES {
+        let mut state = state_with_template("/ask", "{{question}}\nContext: {{clipboard}}");
+        state.send_mode = mode;
+        let (handle, view, commands) = mount_window(cx, state);
+        copy_text(cx, "hunter2");
+        type_line(cx, handle, &view, "/ask why does this fail");
+        let key = send_key(mode);
+
+        hold_key(cx, handle, &key);
+        // On Wayland and Windows the key goes on repeating after the modifier is released.
+        send_key_event(cx, handle, "enter", true);
+        view.read_with(cx, |view, cx| {
+            let fields = view.active_prompt_var_inputs();
+            assert_eq!(fields.len(), 2, "{mode:?}");
+            assert_eq!(fields[0].read(cx).value().as_ref(), "why does this fail");
+            assert_eq!(fields[1].read(cx).value().as_ref(), "hunter2");
+        });
+        assert!(sent_messages(&commands).is_empty(), "{mode:?}");
+        send_key_event(cx, handle, "enter", false);
+
+        // Enter inserts the prompt, and holding it neither sends it nor adds lines to it.
+        hold_key(cx, handle, "enter");
+        let prompt = "why does this fail\nContext: hunter2";
+        assert_eq!(composer_text(cx, &view), prompt, "{mode:?}");
+        assert!(sent_messages(&commands).is_empty(), "{mode:?}");
+        send_key_event(cx, handle, "enter", false);
+
+        hold_key(cx, handle, &key);
+        assert_eq!(sent_messages(&commands), [prompt], "{mode:?}");
+        send_key_event(cx, handle, &key, false);
+    }
+}
+
+#[gpui_kit::test]
+fn issue_588_a_held_enter_in_the_picker_only_inserts_the_prompt(cx: &mut TestAppContext) {
+    for mode in SEND_MODES {
+        let mut state = state_with_template("/tidy", "Fix the grammar: {{clipboard}}");
+        state.send_mode = mode;
+        let (handle, view, commands) = mount_window(cx, state);
+        copy_text(cx, "hunter2");
+        type_line(cx, handle, &view, "/tidy");
+        hold_key(cx, handle, "enter");
+        assert_eq!(composer_text(cx, &view), "Fix the grammar: hunter2");
+        assert!(sent_messages(&commands).is_empty(), "{mode:?}");
+        send_key_event(cx, handle, "enter", false);
+    }
+}
+
+#[gpui_kit::test]
+fn a_held_enter_still_adds_lines_when_it_does_not_send(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.send_mode = shale_core::SendMode::ModEnterSends;
+    let (handle, view, _commands) = mount_window(cx, state);
+    type_line(cx, handle, &view, "one");
+    hold_key(cx, handle, "enter");
+    assert_eq!(composer_text(cx, &view).matches('\n').count(), 4);
+}
+
+#[gpui_kit::test]
+fn issue_588_a_clipboard_template_opens_as_the_hint_says_without_copied_text(
+    cx: &mut TestAppContext,
+) {
+    let mut state = state_with_template("/ask", "{{question}} {{clipboard|none}}");
+    for (command, body) in [
+        ("/about", "{{question}} {{selection|nothing}}"),
+        ("/tidy", "Fix the grammar: {{clipboard}}"),
+    ] {
+        let template = shale_core::PromptTemplate::new(command, "Custom", body);
+        state.prompt_library.upsert(template).unwrap();
+    }
+    let (handle, view, commands) = mount_window(cx, state);
+    for (line, expected) in [
+        (
+            "/about why",
+            "Enter sends /about (question: your text, selection: nothing). \
+             Esc keeps your line as text.",
+        ),
+        (
+            "/tidy me go",
+            "Enter opens /tidy (clipboard: your text). Esc keeps your line as text.",
+        ),
+        (
+            "/ask why",
+            "Enter opens /ask (question: your text). Esc keeps your line as text.",
+        ),
+    ] {
+        type_line(cx, handle, &view, line);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let hint = window.find("composer-template-hint");
+            assert_eq!(hint.label().unwrap(), expected);
+        })
+        .unwrap();
+    }
+    press_key(cx, handle, "enter");
+    assert!(sent_messages(&commands).is_empty());
+    view.read_with(cx, |view, cx| {
+        let fields = view.active_prompt_var_inputs();
+        assert_eq!(fields.len(), 2, "question and clipboard");
+        assert_eq!(fields[0].read(cx).value().as_ref(), "why");
+        assert_eq!(fields[1].read(cx).value().as_ref(), "none");
+    });
+}
+
+#[gpui_kit::test]
+fn issue_588_escape_puts_the_typed_line_above_newer_text(cx: &mut TestAppContext) {
+    let (handle, view, _commands) = mount_window(cx, demo_showcase_state());
+    enter_line(cx, handle, &view, "/fix it panics");
+    type_line(cx, handle, &view, "also this");
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("prompt-var-cancel-btn", cx);
+    })
+    .unwrap();
+    assert_eq!(composer_text(cx, &view), "/fix it panics\n\nalso this");
+}
+
+#[gpui_kit::test]
+fn a_held_enter_on_a_built_in_command_runs_it_once_and_sends_nothing(cx: &mut TestAppContext) {
+    // The composer holds a picture, which could be sent without any text.
+    let (handle, view, commands) = mount_window(cx, demo_showcase_state());
+    assert!(view.read_with(cx, |view, _| !view.state().composer_attachments.is_empty()));
+    type_line(cx, handle, &view, "/theme");
+    hold_key(cx, handle, "enter");
+    assert_eq!(composer_text(cx, &view), "");
+    assert!(sent_messages(&commands).is_empty());
+    send_key_event(cx, handle, "enter", false);
+
+    // The command replaces the text of an edit, and the draft from before comes back.
+    let (handle, view, commands) = mount_window(cx, demo_showcase_state());
+    type_line(cx, handle, &view, "unfinished draft");
+    press_key(cx, handle, &mod_shortcut("e"));
+    type_line(cx, handle, &view, "/clear");
+    hold_key(cx, handle, "enter");
+    assert!(sent_messages(&commands).is_empty());
+    let created = commands
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|command| matches!(command, AppCommand::CreateConversation { .. }))
+        .count();
+    assert_eq!(created, 1);
+    send_key_event(cx, handle, "enter", false);
+}
+
+#[gpui_kit::test]
+fn a_held_send_key_does_not_send_the_draft_that_returns_after_an_edit(cx: &mut TestAppContext) {
+    for mode in SEND_MODES {
+        let mut state = demo_showcase_state();
+        state.send_mode = mode;
+        let (handle, view, commands) = mount_window(cx, state);
+        type_line(cx, handle, &view, "unfinished draft");
+        press_key(cx, handle, &mod_shortcut("e"));
+        assert!(view.read_with(cx, |view, _| view.state().editing_message_id.is_some()));
+        type_line(cx, handle, &view, "edited");
+        hold_key(cx, handle, &send_key(mode));
+        assert_eq!(composer_text(cx, &view), "unfinished draft", "{mode:?}");
+        assert!(sent_messages(&commands).is_empty(), "{mode:?}");
+        send_key_event(cx, handle, "enter", false);
+    }
 }

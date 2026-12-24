@@ -753,7 +753,7 @@ impl ShaleRootView {
             desc: cx.new(|cx| InputState::new(window, cx).placeholder("Short description")),
             body: cx.new(|cx| {
                 TextareaState::new(window, cx)
-                    .placeholder("Prompt template body. Use {{variable}} or {{variable|default=...}} (built-ins: {{date}}, {{model}}, {{clipboard}}).")
+                    .placeholder("Prompt template body. Use {{variable}} or {{variable|default=...}} (built-ins: {{clipboard}}, {{date}}, {{model}}, {{selection}}).")
                     .auto_grow(3, 7)
                     .soft_wrap(true)
             }),

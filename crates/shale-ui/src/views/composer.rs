@@ -10,7 +10,7 @@ use std::hash::{Hash, Hasher};
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::base::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, Textarea};
+use gpui_kit::component::input::Textarea;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
@@ -538,11 +538,10 @@ impl ShaleRootView {
         } else {
             Vec::new()
         };
-        let slash_selected = if slash_items.is_empty() {
-            0
-        } else {
-            self.state.slash_menu_selected.min(slash_items.len() - 1)
-        };
+        // Highlighted only when Enter would run it.
+        let slash_selected = (!slash_items.is_empty()
+            && self.state.slash_menu_enter_applies(&text_value))
+        .then(|| self.state.slash_menu_selected.min(slash_items.len() - 1));
 
         let slash_menu = (!slash_items.is_empty()).then(|| {
             let mut list = v_flex()
@@ -553,7 +552,7 @@ impl ShaleRootView {
             let mut last_header: Option<String> = None;
 
             for (idx, item) in slash_items.iter().enumerate() {
-                let is_sel = idx == slash_selected;
+                let is_sel = slash_selected == Some(idx);
                 let header = match item {
                     SlashMenuItem::Prompt(_) => "PROMPTS".to_owned(),
                     SlashMenuItem::McpPrompt(item) => {
@@ -753,6 +752,26 @@ impl ShaleRootView {
                         ),
                 )
                 .child(list)
+                .child(
+                    div()
+                        .id("slash-menu-choices")
+                        .test_support()
+                        .px(px(12.))
+                        .py(px(6.))
+                        .border_t_1()
+                        .border_color(p.border_subtle)
+                        .text_size(px(11.))
+                        .text_color(p.muted_foreground)
+                        .child(match slash_selected.and_then(|idx| slash_items.get(idx)) {
+                            Some(item) => {
+                                format!("Enter runs {}. Esc keeps your line as text.", item.name())
+                            }
+                            None => format!(
+                                "{} sends your line as text. ↑↓ picks a command.",
+                                self.send_key_label()
+                            ),
+                        }),
+                )
         });
 
         // Floating `@` Context Mention Popover (`@file`, `@folder`, `@knowledge`, `@url`, `@mcp`)
@@ -1675,8 +1694,14 @@ impl ShaleRootView {
 
         if let Some(ref active_vars) = self.active_prompt_vars {
             let mut fields_row = h_flex()
+                .id("prompt-var-fields")
+                .test_support()
                 .flex_1()
                 .min_w_0()
+                // Keeps the Insert button and the toolbar in the window when there are many fields.
+                .max_h(px(180.))
+                .overflow_y_scroll()
+                .track_scroll(&active_vars.fields_scroll)
                 .flex_wrap()
                 .items_center()
                 .gap(px(6.));
@@ -1703,12 +1728,20 @@ impl ShaleRootView {
                                 }),
                         )
                         .child(
-                            div().w(px(140.)).child(
-                                Input::new(input_entity)
-                                    .id(SharedString::from(format!("prompt-var-input-{idx}")))
-                                    .small()
-                                    .aria_label(format!("Template variable {}", field.name)),
-                            ),
+                            // Fields without a default usually take code or other long text.
+                            div()
+                                .id(SharedString::from(format!("prompt-var-input-{idx}")))
+                                .test_support()
+                                .w(px(if field.default_value.is_some() {
+                                    140.
+                                } else {
+                                    280.
+                                }))
+                                .child(
+                                    Textarea::new(input_entity)
+                                        .small()
+                                        .aria_label(format!("Template variable {}", field.name)),
+                                ),
                         ),
                 );
             }
@@ -1752,6 +1785,13 @@ impl ShaleRootView {
                             .gap(px(4.))
                             .items_center()
                             .flex_shrink_0()
+                            .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(p.tertiary)
+                                    .whitespace_nowrap()
+                                    .child("⇧↵ newline"),
+                            )
                             .child(
                                 Button::new("prompt-var-insert-btn")
                                     .primary()
@@ -1814,6 +1854,35 @@ impl ShaleRootView {
                 }
                 card = card.child(row);
             }
+        }
+
+        if let Some(hint) = self.template_draft_hint(&text_value) {
+            card = card.child(
+                h_flex()
+                    .id("composer-template-hint")
+                    .test_support()
+                    .aria_label(hint.clone())
+                    .w_full()
+                    .px(px(12.))
+                    .pt(px(6.))
+                    .gap(px(8.))
+                    .items_center()
+                    .justify_between()
+                    .text_size(px(11.))
+                    .text_color(p.muted_foreground)
+                    .child(div().flex_1().min_w_0().child(hint))
+                    .child(
+                        Button::new("composer-keep-as-text-btn")
+                            .ghost()
+                            .xsmall()
+                            .label("Keep as text")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.keep_draft_as_text(cx);
+                                this.composer_input
+                                    .update(cx, |input, cx| input.focus(window, cx));
+                            })),
+                    ),
+            );
         }
 
         card = card
