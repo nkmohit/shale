@@ -16,6 +16,7 @@ fn state_with_unmatched_local_preset() -> shale_ui::ShaleUiState {
     let hosted = custom_endpoint("https://llm.example.com/v1");
     let removed = custom_endpoint("http://127.0.0.1:8000/v1");
     let mut state = shale_ui::ShaleUiState::default();
+    state.providers_loaded = true;
     state.select_model_with_provider(Some(hosted.id), hosted.kind, "hosted-model");
     state.providers = vec![hosted];
     let preset = AssistantPreset {
@@ -440,4 +441,126 @@ fn editing_the_active_preset_answers_the_question_after_a_removal(cx: &mut TestA
         );
     })
     .unwrap();
+}
+
+/// Two windows, and the stored providers arrive after the user has already acted in one.
+#[gpui_kit::test]
+fn shipped_preset_applied_during_the_start_keeps_the_local_server(cx: &mut TestAppContext) {
+    let hosted = ProviderConfig::for_kind(ProviderKind::OpenAi);
+    let local = ProviderConfig {
+        base_url: "http://localhost:9000/v1".into(),
+        ..ProviderConfig::for_kind(ProviderKind::OpenAi)
+    };
+    let shipped = shale_core::builtin_presets()
+        .into_iter()
+        .find(|p| p.default_provider == Some(ProviderKind::OpenAi) && p.hotkey_slot.is_some())
+        .expect("shipped OpenAI preset with a shortcut");
+    let slot = shipped.hotkey_slot.expect("shortcut");
+    let start = [
+        CoreEvent::PreferencesLoaded {
+            preferences: shale_core::AppPreferences {
+                active_provider: local.kind,
+                active_provider_id: Some(local.id),
+                active_provider_id_is_exact: true,
+                active_model_id: "qwen".into(),
+                ..Default::default()
+            },
+        },
+        CoreEvent::PresetsUpdated {
+            presets: shale_core::builtin_presets(),
+            active_preset_id: Some(shipped.id),
+        },
+    ];
+    let providers = CoreEvent::ProvidersUpdated {
+        providers: vec![hosted, local.clone()],
+        configured_keys: vec![ProviderKind::OpenAi],
+        configured_provider_ids: Vec::new(),
+    };
+    let open = |cx: &mut TestAppContext| {
+        let (handle, view, commands) = mount_window(cx, shale_ui::ShaleUiState::default());
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.state_mut().providers_loaded = false;
+                for event in start.clone() {
+                    v.apply_core_event(event, window, cx);
+                }
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+        commands.lock().unwrap().clear();
+        (handle, view, commands)
+    };
+    let (first, first_view, first_commands) = open(cx);
+    let (second, second_view, second_commands) = open(cx);
+
+    cx.update_window(first.into(), |_, window, cx| {
+        window.press(&mod_shortcut(&slot.to_string()), cx);
+        window.render_frame(cx);
+        let composer = first_view.read(cx).composer_input().clone();
+        composer.update(cx, |s, cx| s.set_value("private question", window, cx));
+        window.render_frame(cx);
+        window.click("composer-send-btn", cx);
+        window.render_frame(cx);
+        assert_eq!(composer.read(cx).value().to_string(), "private question");
+        let notifications = &first_view.read(cx).state().notifications;
+        assert!(notifications.iter().any(|n| n.title == "Still Loading"));
+        assert!(
+            notifications
+                .iter()
+                .any(|n| n.message.starts_with("Nothing was sent."))
+        );
+    })
+    .unwrap();
+    // Neither sent nor saved, so the second window cannot learn a wrong provider either.
+    assert!(first_commands.lock().unwrap().iter().all(|c| !matches!(
+        c,
+        AppCommand::SavePreferences { .. }
+            | AppCommand::SelectPreset { .. }
+            | AppCommand::SendMessage { .. }
+            | AppCommand::CreateConversation { .. }
+    )));
+
+    let mut deliver = |handle: WindowHandle<Root>, view: &Entity<ShaleRootView>, event| {
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |v, cx| v.apply_core_event(event, window, cx));
+            window.render_frame(cx);
+        })
+        .unwrap();
+    };
+    deliver(first, &first_view, providers.clone());
+    let saved: Vec<_> = first_commands
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|c| match c {
+            AppCommand::SavePreferences { preferences } => Some(preferences.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].active_provider_id, Some(local.id));
+    assert!(
+        first_commands.lock().unwrap().iter().any(
+            |c| matches!(c, AppCommand::SelectPreset { preset_id } if *preset_id == shipped.id)
+        )
+    );
+
+    // The second window gets that choice while its own providers are still missing.
+    deliver(
+        second,
+        &second_view,
+        CoreEvent::PreferencesLoaded {
+            preferences: saved[0].clone(),
+        },
+    );
+    deliver(second, &second_view, providers);
+    assert!(second_commands.lock().unwrap().iter().all(|c| !matches!(
+        c,
+        AppCommand::SavePreferences { .. } | AppCommand::SelectPreset { .. }
+    )));
+    for view in [&first_view, &second_view] {
+        let chosen = cx.update(|cx| view.read(cx).state().active_request_provider_id());
+        assert_eq!(chosen, Ok(Some(local.id)));
+    }
 }

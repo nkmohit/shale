@@ -148,6 +148,11 @@ impl ShaleUiState {
         kind: ProviderKind,
         model_id: &str,
     ) -> Option<ProviderId> {
+        // The picker showed the built-in cards. The rule for requests decides once the stored
+        // ones are known, and nothing is sent before.
+        if !self.providers_loaded {
+            return None;
+        }
         let uses_default_address = kind != ProviderKind::OpenAiCompatible
             && !self.providers.iter().any(|c| c.kind == kind);
         if provider_id.is_some() || uses_default_address {

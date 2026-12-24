@@ -1987,7 +1987,9 @@ impl ShaleRootView {
                     self.state.quick_ask.custom_model_selected = false;
                 }
                 self.state.select_model(provider, model_id);
-                self.persist_preferences();
+                if !self.notify_if_choice_waits(cx) {
+                    self.persist_preferences();
+                }
             }
             PaletteAction::SelectPreset(preset_id) => {
                 if let Some(preset) = self
@@ -1998,7 +2000,6 @@ impl ShaleRootView {
                     .cloned()
                 {
                     self.apply_preset_and_sync(&preset, window, cx);
-                    self.emit_command(AppCommand::SelectPreset { preset_id });
                 }
             }
         }

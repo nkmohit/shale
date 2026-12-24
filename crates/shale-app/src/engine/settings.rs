@@ -133,17 +133,25 @@ pub(super) async fn handle_save_preferences(
 
 pub(super) async fn handle_save_preset(state: &Arc<EngineState>, preset: AssistantPreset) {
     let store = Arc::clone(&state.store);
-    match tokio::task::spawn_blocking(move || store.upsert_preset(&preset)).await {
-        Ok(Ok(())) => state.emit_presets_updated().await,
-        Ok(Err(err)) => {
-            state.notify(
-                NotificationLevel::Error,
-                "Preset Save Failed",
-                format!("{err}"),
-            );
+    let name = preset.name.clone();
+    let error = match tokio::task::spawn_blocking(move || store.upsert_preset(&preset)).await {
+        Ok(Ok(())) => None,
+        Ok(Err(err)) => Some(err.to_string()),
+        Err(err) => {
+            tracing::error!(error = %err, "save preset panicked");
+            Some("Shale ran into an internal error.".to_owned())
         }
-        Err(err) => tracing::error!(error = %err, "save preset panicked"),
+    };
+    if let Some(error) = error {
+        state.notify(
+            NotificationLevel::Error,
+            "Preset Save Failed",
+            format!("Your changes to \"{name}\" were not saved. {error}"),
+        );
     }
+    // Also after a failure: the windows then show the stored preset again, and the user can
+    // repeat the edit.
+    state.emit_presets_updated().await;
 }
 
 pub(super) async fn handle_delete_preset(state: &Arc<EngineState>, preset_id: PresetId) {

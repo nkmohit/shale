@@ -2149,3 +2149,44 @@ async fn url_context_with_little_text_is_attached_and_warned_about() {
         "a normal page must not raise a notification"
     );
 }
+
+/// A window shows an edited preset at once. If it cannot be saved, the window has to show the
+/// stored one again, so that the user can repeat the edit.
+#[tokio::test]
+async fn failed_save_of_a_preset_is_reported_and_undone_in_the_windows() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let db_path = dir.path().join("presets.db");
+    let secrets: Arc<dyn SecretStore> = Arc::new(shale_store::MemorySecretStore::new());
+    let store = Store::open(&db_path, Arc::clone(&secrets)).expect("store");
+    let stored = store.list_presets().expect("presets").remove(0);
+    let (state, mut event_rx) = test_engine_state_with_store(store, secrets);
+    rusqlite::Connection::open(&db_path)
+        .expect("second connection")
+        .execute_batch(
+            "CREATE TRIGGER fail_inserts BEFORE INSERT ON presets
+             BEGIN SELECT RAISE(FAIL, 'disk full'); END;
+             CREATE TRIGGER fail_updates BEFORE UPDATE ON presets
+             BEGIN SELECT RAISE(FAIL, 'disk full'); END;",
+        )
+        .expect("install failing triggers");
+
+    let edited = shale_core::AssistantPreset {
+        name: "Edited".into(),
+        ..stored.clone()
+    };
+    settings::handle_save_preset(&state, edited).await;
+
+    let mut is_reported = false;
+    let mut shown = None;
+    while let Ok(event) = event_rx.try_recv() {
+        match event {
+            CoreEvent::Notification { title, message, .. } => {
+                is_reported |= title == "Preset Save Failed" && message.contains("Edited");
+            }
+            CoreEvent::PresetsUpdated { presets, .. } => shown = Some(presets),
+            _ => {}
+        }
+    }
+    assert!(is_reported);
+    assert!(shown.is_some_and(|presets| presets.contains(&stored)));
+}

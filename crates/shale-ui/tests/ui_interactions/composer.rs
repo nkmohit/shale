@@ -1223,6 +1223,7 @@ fn composer_toolbar_controls_do_not_clip_at_900x600_across_scales_and_large_thre
     let template = demo_showcase_state();
     let mut bench = benchmark_10k_state();
     bench.sidebar_collapsed = false;
+    bench.providers_loaded = true;
     bench.knowledge_folders = template.knowledge_folders;
     bench.knowledge_rag_enabled = true;
     bench.mcp_servers = template.mcp_servers;

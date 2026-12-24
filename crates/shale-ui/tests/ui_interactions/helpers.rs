@@ -21,13 +21,15 @@ pub(super) fn mount_window(
 
 pub(super) fn mount_window_with_size(
     cx: &mut TestAppContext,
-    state: shale_ui::ShaleUiState,
+    mut state: shale_ui::ShaleUiState,
     window_size: gpui_kit::Size<gpui_kit::Pixels>,
 ) -> (
     WindowHandle<Root>,
     Entity<ShaleRootView>,
     Arc<Mutex<Vec<AppCommand>>>,
 ) {
+    // Nothing is sent before the stored providers are known. Tests of the start reset this.
+    state.providers_loaded = true;
     cx.update(|cx| {
         gpui_kit::init(cx);
         register_keybindings(cx);

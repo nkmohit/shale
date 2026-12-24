@@ -22,15 +22,17 @@ use shale_core::{
     FolderId, GlobalHotkeyState, GlobalHotkeyStatus, ImportSummary, IndexedFileEntry,
     KnowledgePreviewHit, MAX_ARENA_COLUMNS, McpServerConfig, McpServerStatus, McpToolSpec,
     McpTransport, MentionCategory, MentionTrigger, Message, MessageId, MessageStatus,
-    ModelCostBreakdown, ModelInfo, ModelParams, NotificationLevel, PresetId, PromptLibrary,
-    PromptTemplate, ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, ResponseLatency,
-    ReturnedPromptSource, Role, SearchHit, SearchIndexStatus, ShaleThemeTokens, SpendGuardrail,
-    SpendScope, SpendStatus, TokenEstimator, TokenUsage, ToolCallId, ToolCallRecord,
-    UpdateCheckStatus, WindowId, builtin_model_catalog, builtin_presets,
+    ModelCostBreakdown, ModelInfo, ModelParams, NotificationLevel, PresetId, PresetInstance,
+    PromptLibrary, PromptTemplate, ProviderConfig, ProviderId, ProviderKind, ReasoningEffort,
+    ResponseLatency, ReturnedPromptSource, Role, SearchHit, SearchIndexStatus, ShaleThemeTokens,
+    SpendGuardrail, SpendScope, SpendStatus, TokenEstimator, TokenUsage, ToolCallId,
+    ToolCallRecord, UpdateCheckStatus, WindowId, builtin_model_catalog, builtin_presets,
     calculate_context_budget_from_history_tokens, estimate_attachment_tokens,
     estimate_cost_for_model, estimate_message_tokens, estimate_tokens, estimate_turn_cost_usd,
     extract_tree_artifacts, fold_for_match, normalize_lowercase_char,
 };
+
+use crate::provider_routing::WaitingChoice;
 
 pub use shale_core::SendMode;
 
@@ -788,8 +790,11 @@ pub struct CoreEventEffect {
     pub sync_secret_store_placeholders: bool,
     pub sync_model_params: bool,
     /// Save the preferences, because a provider that an earlier version stored turned out
-    /// to be unreliable. Without this a restart would trust the stored ID again.
+    /// to be unreliable, or because a choice that waited for the providers was applied.
+    /// Without this a restart would trust the stored ID again.
     pub persist_preferences: bool,
+    /// Store this as the active preset. It was chosen while the providers were loading.
+    pub selected_preset: Option<PresetId>,
     pub flush_pending_send: Option<ConversationId>,
     pub open_quick_ask: bool,
     /// Send [`ShaleUiState::repeat_global_search`], whose results can now be complete.
@@ -1917,12 +1922,16 @@ pub struct ShaleUiState {
     pub active_provider_id_is_exact: bool,
     /// See [`AppPreferences::active_model_was_picked`].
     pub active_model_was_picked: bool,
-    /// `true` while `active_provider_id` was filled in by `repair_active_provider_id`
-    /// and not by the user, a preset or the stored preferences.
-    pub(crate) active_provider_id_was_repaired: bool,
+    /// What `active_provider_id` was before `repair_active_provider_id` filled it in. `None`
+    /// while it comes from the user, a preset or the stored preferences.
+    pub(crate) provider_id_before_repair: Option<Option<ProviderId>>,
     /// The preset with which the user has just named a provider, until
     /// `repair_active_provider_id` can use that answer.
     pub(crate) preset_with_open_answer: Option<PresetId>,
+    /// The provider named in an edit of the active preset that the engine has not saved yet.
+    pub(crate) unsaved_answer: Option<(PresetId, PresetInstance)>,
+    /// What the user chose before the stored providers had arrived.
+    pub(crate) waiting_choices: Vec<WaitingChoice>,
     /// Address of the scanned server behind a selection without a card, see
     /// [`AppPreferences::active_scanned_url`].
     pub active_scanned_url: Option<String>,
@@ -2112,8 +2121,10 @@ impl Default for ShaleUiState {
             active_provider_id: None,
             active_provider_id_is_exact: false,
             active_model_was_picked: false,
-            active_provider_id_was_repaired: false,
+            provider_id_before_repair: None,
             preset_with_open_answer: None,
+            unsaved_answer: None,
+            waiting_choices: Vec::new(),
             active_scanned_url: None,
             active_provider: ProviderKind::Anthropic,
             active_model_id: DEFAULT_MODEL_ID.into(),
@@ -2924,6 +2935,9 @@ impl ShaleUiState {
         model_id: impl Into<String>,
     ) {
         let model_id: String = model_id.into();
+        if self.wait_for_providers(WaitingChoice::Model(provider, model_id.clone())) {
+            return;
+        }
         let id = self.picked_provider_id(provider_id, provider, &model_id);
         self.set_picked_provider_id(id);
         self.active_scanned_url = self.scanned_url_of_pick(id, provider, &model_id);
@@ -2943,8 +2957,12 @@ impl ShaleUiState {
         Some(preset.id)
     }
 
-    /// Applies an [`AssistantPreset`]'s model and parameters to active UI state.
+    /// Applies an [`AssistantPreset`]'s model and parameters to active UI state, or as soon as
+    /// the stored providers have arrived.
     pub fn apply_preset(&mut self, preset: &AssistantPreset) {
+        if self.wait_for_providers(WaitingChoice::Preset(preset.id)) {
+            return;
+        }
         self.active_preset_id = Some(preset.id);
         if preset.default_provider.is_some() || preset.default_model.is_some() {
             self.active_scanned_url = None;
@@ -3632,6 +3650,7 @@ impl ShaleUiState {
                 self.configured_provider_ids = configured_provider_ids;
                 self.link_scanned_selection();
                 effect.persist_preferences = self.repair_active_provider_id();
+                self.apply_waiting_choices(&mut effect);
                 self.sync_quick_ask_model();
                 self.sync_default_arena_slots();
                 effect.sync_provider_urls = true;
@@ -3642,19 +3661,23 @@ impl ShaleUiState {
             } => {
                 // The first list only replaces the built-in presets. After that, a change comes
                 // from the preset editor of another window.
-                if self.presets_loaded
-                    && let Some(edited) =
-                        presets.iter().find(|p| Some(p.id) == self.active_preset_id)
-                {
-                    self.note_edited_preset(edited);
+                let is_first_list = !std::mem::replace(&mut self.presets_loaded, true);
+                if !is_first_list {
+                    self.note_stored_presets(&presets);
                 }
                 self.presets = presets;
-                self.presets_loaded = true;
                 if self.active_preset_id != active_preset_id {
-                    self.forget_choices_of_previous_preset();
+                    // The first list brings the saved preset, which is no choice of another
+                    // window made after one that waits here.
+                    let waiting = std::mem::take(&mut self.waiting_choices);
+                    self.forget_choices_of_previous_preset(active_preset_id);
+                    if is_first_list {
+                        self.waiting_choices = waiting;
+                    }
                 }
                 self.active_preset_id = active_preset_id;
                 effect.persist_preferences = self.repair_active_provider_id();
+                self.apply_waiting_choices(&mut effect);
                 self.sync_quick_ask_model();
                 effect.sync_model_params = true;
             }
@@ -3703,7 +3726,9 @@ impl ShaleUiState {
                 self.active_model_id = preferences.active_model_id;
                 self.link_scanned_selection();
                 self.model_params = preferences.model_params;
+                effect.sync_model_params = true;
                 effect.persist_preferences = self.repair_active_provider_id();
+                self.apply_waiting_choices(&mut effect);
                 self.sync_quick_ask_model();
                 self.sync_default_arena_slots();
                 effect.apply_preferences_theme = Some((
@@ -3715,7 +3740,6 @@ impl ShaleUiState {
                 effect.sync_monthly_budget = Some(self.monthly_budget_usd);
                 effect.sync_knowledge_embeddings = true;
                 effect.sync_web_search = true;
-                effect.sync_model_params = true;
             }
             CoreEvent::WebSearchKeysUpdated { configured } => {
                 self.web_search_keys = configured;
@@ -7538,6 +7562,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
             ProviderKind::OpenAi,
             ProviderKind::Google,
         ],
+        providers_loaded: true,
         presets,
         active_preset_id: rust_preset_id,
         mcp_servers,
@@ -8718,6 +8743,7 @@ mod tests {
     #[test]
     fn select_preset_slot_supports_slots_6_through_9() {
         let mut state = ShaleUiState::default();
+        state.providers_loaded = true;
         let mut ids = Vec::new();
         for slot in 6..=9u8 {
             let id = PresetId::new();

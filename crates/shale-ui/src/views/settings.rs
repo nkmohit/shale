@@ -2954,9 +2954,6 @@ impl ShaleRootView {
                                             window,
                                             cx,
                                         );
-                                        this.emit_command(AppCommand::SelectPreset {
-                                            preset_id: pid,
-                                        });
                                         cx.notify();
                                     },
                                 )),

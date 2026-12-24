@@ -13,7 +13,6 @@ use gpui_kit::{
     Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _,
     Window, div, prelude::*, px, relative,
 };
-use shale_core::AppCommand;
 
 use crate::state::{AppMode, SettingsTab, short_preset_label};
 use crate::theme::{ShalePalette, platform_shortcut, shale_strata_mark, text_tooltip};
@@ -235,7 +234,6 @@ impl ShaleRootView {
                     .items_center()
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.apply_preset_and_sync(&preset_clone, window, cx);
-                        this.emit_command(AppCommand::SelectPreset { preset_id });
                         cx.notify();
                     }))
                     .child(
