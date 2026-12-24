@@ -78,6 +78,25 @@ async fn generated_images_are_stored_priced_shown_in_arena_and_saved() {
     )
     .await;
 
+    // A hosted card of this kind only gets requests that name it (#859).
+    let provider_id = store
+        .list_provider_configs()
+        .unwrap()
+        .into_iter()
+        .find(|card| card.base_url.contains("2130706433"))
+        .map(|card| card.id);
+    assert!(provider_id.is_some());
+    let send = |conversation_id, model| {
+        let mut command = send(conversation_id, model);
+        if let AppCommand::SendMessage {
+            provider_id: card, ..
+        } = &mut command
+        {
+            *card = provider_id;
+        }
+        command
+    };
+
     // Inline base64 reply, billed by the reported tokens.
     let conversation_id = ConversationId::new();
     handle.send(send(conversation_id, "gpt-image-1")).unwrap();
@@ -108,11 +127,14 @@ async fn generated_images_are_stored_priced_shown_in_arena_and_saved() {
     handle
         .send(AppCommand::RunArena {
             prompt: "a paper boat".into(),
-            targets: vec![ArenaTarget::new(
-                ProviderKind::OpenAiCompatible,
-                "dall-e-3",
-                ModelParams::default(),
-            )],
+            targets: vec![ArenaTarget {
+                provider_id,
+                ..ArenaTarget::new(
+                    ProviderKind::OpenAiCompatible,
+                    "dall-e-3",
+                    ModelParams::default(),
+                )
+            }],
         })
         .unwrap();
     let mut arena_images = 0;
@@ -186,7 +208,7 @@ async fn generated_images_are_stored_priced_shown_in_arena_and_saved() {
             window_id: shale_core::WindowId::new(),
             request_id: 7,
             prompt: "hello".into(),
-            provider_id: None,
+            provider_id,
             provider: ProviderKind::OpenAiCompatible,
             model_id: "dall-e-3".into(),
             params: ModelParams::default(),
