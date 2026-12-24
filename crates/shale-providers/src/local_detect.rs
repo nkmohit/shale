@@ -52,8 +52,33 @@ impl LocalDetectionReport {
 
 /// Concurrently probes default local Ollama and LM Studio endpoints with a
 /// 300 ms timeout and proxy bypass. Never sends any `Authorization` header.
+///
+/// Most computers run neither server. A plain TCP connect finds that out without
+/// building the HTTP client, which would stay in memory until the app quits.
 pub async fn detect_local_servers() -> LocalDetectionReport {
+    let (ollama_listens, lm_studio_listens) = tokio::join!(
+        accepts_tcp(OLLAMA_PROBE_BASE, LOCAL_PROBE_TIMEOUT),
+        accepts_tcp(LM_STUDIO_PROBE_BASE, LOCAL_PROBE_TIMEOUT),
+    );
+    if !ollama_listens && !lm_studio_listens {
+        return LocalDetectionReport {
+            ollama: offline(ProviderKind::Ollama, OLLAMA_PROBE_BASE),
+            lm_studio: offline(ProviderKind::LmStudio, LM_STUDIO_PROBE_BASE),
+        };
+    }
     detect_local_servers_at(OLLAMA_PROBE_BASE, LM_STUDIO_PROBE_BASE, LOCAL_PROBE_TIMEOUT).await
+}
+
+/// Whether something accepts TCP connections at the host and port of `base_url`.
+async fn accepts_tcp(base_url: &str, timeout: Duration) -> bool {
+    let Ok(url) = url::Url::parse(base_url) else {
+        return false;
+    };
+    let (Some(host), Some(port)) = (url.host_str(), url.port_or_known_default()) else {
+        return false;
+    };
+    let connect = tokio::net::TcpStream::connect((host, port));
+    matches!(tokio::time::timeout(timeout, connect).await, Ok(Ok(_)))
 }
 
 /// Concurrently probes custom Ollama and LM Studio base URLs with `timeout`.
@@ -235,6 +260,28 @@ mod tests {
 
     use super::*;
     use crate::http::shared_loopback_discovery_client;
+
+    #[tokio::test]
+    async fn accepts_tcp_tells_a_listening_port_from_a_closed_one() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let base_url = format!("http://{}/v1", listener.local_addr().expect("addr"));
+        assert!(accepts_tcp(&base_url, LOCAL_PROBE_TIMEOUT).await);
+
+        // Bound but not listening, so no other test can take the port.
+        let closed = tokio::net::TcpSocket::new_v4().expect("socket");
+        closed
+            .bind("127.0.0.1:0".parse().expect("address"))
+            .expect("bind");
+        let base_url = format!("http://{}/v1", closed.local_addr().expect("addr"));
+        assert!(!accepts_tcp(&base_url, LOCAL_PROBE_TIMEOUT).await);
+
+        // Both default addresses must parse, or no server would ever be found.
+        for base_url in [OLLAMA_PROBE_BASE, LM_STUDIO_PROBE_BASE] {
+            let url = url::Url::parse(base_url).expect("valid URL");
+            assert_eq!(url.host_str(), Some("127.0.0.1"));
+            assert!(url.port().is_some());
+        }
+    }
 
     #[tokio::test]
     async fn detect_local_servers_reuses_shared_client_and_enforces_per_call_timeout() {

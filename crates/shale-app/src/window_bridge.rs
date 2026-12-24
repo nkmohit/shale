@@ -11,7 +11,9 @@ use shale_app::cli::{
     DbRecoveryNotice, adjust_event_for_secret_status, integrity_check_notification,
     secret_store_status_event,
 };
-use shale_app::{APP_ID, DeferredHotkeyDaemon, HotkeyEvent, HotkeyRequest, StartupTracer};
+use shale_app::{
+    APP_ID, DeferredHotkeyDaemon, HotkeyEvent, HotkeyRequest, LazyEventBroadcaster, StartupTracer,
+};
 use shale_core::{AppCommand, ConversationId, CoreEvent, NotificationLevel, WindowId};
 use shale_store::Store;
 use shale_store::secrets::{
@@ -38,7 +40,7 @@ fn should_deliver_event_to_window(event: &CoreEvent, target_window_id: WindowId)
 }
 
 pub(crate) struct SecondaryWindowBridgeConfig {
-    pub(crate) event_broadcaster: broadcast::Sender<CoreEvent>,
+    pub(crate) event_broadcaster: LazyEventBroadcaster,
     pub(crate) new_window_rx: mpsc::UnboundedReceiver<Option<ConversationId>>,
     pub(crate) on_command: CommandCallback,
     pub(crate) on_new_window: NewWindowCallback,
@@ -223,7 +225,10 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
                         rss_view.update(cx, |v, cx| {
                             if (v.state().perf.rss_mb - rss_mb).abs() >= 0.1 {
                                 v.state_mut().perf.rss_mb = rss_mb;
-                                cx.notify();
+                                // Only the performance chip shows this number.
+                                if v.state().show_perf_chip {
+                                    cx.notify();
+                                }
                             }
                         });
                     });
@@ -578,7 +583,10 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
                     rss_view.update(cx, |v, cx| {
                         if (v.state().perf.rss_mb - rss_mb).abs() >= 0.1 {
                             v.state_mut().perf.rss_mb = rss_mb;
-                            cx.notify();
+                            // Only the performance chip shows this number.
+                            if v.state().show_perf_chip {
+                                cx.notify();
+                            }
                         }
                     });
                 });

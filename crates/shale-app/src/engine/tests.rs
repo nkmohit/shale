@@ -184,13 +184,12 @@ pub(super) fn test_engine_state() -> (Arc<EngineState>, mpsc::UnboundedReceiver<
     let secrets: Arc<dyn SecretStore> = Arc::new(shale_store::MemorySecretStore::new());
     let store = Arc::new(Store::open_in_memory(Arc::clone(&secrets)).expect("in-memory store"));
     let (event_tx, event_rx) = mpsc::unbounded_channel();
-    let (event_broadcast_tx, _) = broadcast::channel(64);
     let state = Arc::new(EngineState {
         store,
         secrets,
         mcp: Arc::new(McpManager::new()),
         event_tx,
-        event_broadcast_tx,
+        event_broadcaster: LazyEventBroadcaster::default(),
         config: EngineConfig::default(),
         shutdown: CancellationToken::new(),
         streams: Mutex::new(StreamRegistry::new()),
@@ -1212,4 +1211,53 @@ async fn silent_server_ends_chat_arena_and_quick_ask_at_the_preferred_header_dea
         );
     }
     server.abort();
+}
+
+/// The broadcast channel takes most of a megabyte, which one window never uses (#360).
+#[tokio::test]
+async fn broadcast_channel_is_created_by_the_first_extra_window() {
+    let secrets: Arc<dyn SecretStore> = Arc::new(shale_store::MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(Arc::clone(&secrets)).expect("in-memory store"));
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store,
+        secrets,
+        EngineConfig {
+            auto_detect_local: false,
+            ..EngineConfig::default()
+        },
+    );
+
+    tokio::time::timeout(Duration::from_secs(20), async {
+        // Startup sends events, and none of them may create the channel.
+        while !matches!(
+            rx.recv().await.expect("event channel open"),
+            CoreEvent::CostSummaryUpdated { .. }
+        ) {}
+    })
+    .await
+    .expect("startup did not finish");
+
+    let broadcaster = handle.event_broadcaster();
+    assert!(!broadcaster.is_initialized());
+
+    // The first extra window creates the channel and gets every later event.
+    let mut second_window = broadcaster.subscribe();
+    handle
+        .send(AppCommand::CreateConversation {
+            title: Some("Second window".into()),
+            folder_id: None,
+            preset_id: None,
+        })
+        .expect("send CreateConversation");
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !matches!(
+            second_window.recv().await.expect("broadcast channel open"),
+            CoreEvent::ConversationLoaded { tree, .. }
+                if tree.conversation().title == "Second window"
+        ) {}
+    })
+    .await
+    .expect("the second window missed the event");
+    handle.shutdown();
 }

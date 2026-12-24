@@ -137,13 +137,12 @@ mod tests {
 
     use gpui_kit::{AppContext as _, TestAppContext, WindowOptions};
     use shale_app::{
-        HotkeyDaemon, MockHotkeyBackend, MockHotkeyController, Platform, QUICK_ASK_SHORTCUT_ID,
-        ShortcutBinding,
+        HotkeyDaemon, LazyEventBroadcaster, MockHotkeyBackend, MockHotkeyController, Platform,
+        QUICK_ASK_SHORTCUT_ID, ShortcutBinding,
     };
     use shale_core::{ConversationId, SecretStore};
     use shale_store::secrets::{DeferredSecretStore, MemorySecretStore};
     use shale_ui::{CommandCallback, ShaleUiState};
-    use tokio::sync::broadcast;
 
     use super::*;
     use crate::window_bridge::{SecondaryWindowBridgeConfig, spawn_secondary_window_loop};
@@ -159,7 +158,7 @@ mod tests {
         hotkeys: MockHotkeyController,
         ui_stop: CancellationToken,
         _daemon: HotkeyDaemon,
-        _events: broadcast::Sender<CoreEvent>,
+        _events: LazyEventBroadcaster,
     }
 
     impl Harness {
@@ -174,7 +173,7 @@ mod tests {
             let router = HotkeyWindowRouter::default();
             let ui_stop = CancellationToken::new();
             let on_command: CommandCallback = Arc::new(|_| {});
-            let (events, _) = broadcast::channel(16);
+            let events = LazyEventBroadcaster::default();
             let (new_window_tx, new_window_rx) = mpsc::unbounded_channel();
             let secrets = DeferredSecretStore::from_probe_fn(Duration::from_secs(5), || {
                 Ok(Arc::new(MemorySecretStore::new()) as Arc<dyn SecretStore>)
