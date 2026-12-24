@@ -3,7 +3,9 @@ use std::fs;
 use tempfile::tempdir;
 
 use super::MAX_WALK_DEPTH;
-use super::ingestion::{read_file_safely_within_root, walk_indexable_files_with_limits};
+#[cfg(unix)]
+use super::ingestion::read_file_safely_within_root;
+use super::ingestion::walk_indexable_files_with_limits;
 
 #[test]
 fn walk_enforces_file_count_and_depth_limits() -> Result<(), Box<dyn std::error::Error>> {

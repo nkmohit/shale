@@ -1,14 +1,17 @@
 //! MCP server configuration CRUD and secret-store isolation.
 
 use std::collections::BTreeMap;
+use std::sync::PoisonError;
 
-use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use shale_core::mcp::{MAX_MCP_TOOL_TIMEOUT_SECS, MIN_MCP_TOOL_TIMEOUT_SECS, REDACTED_PLACEHOLDER};
 use shale_core::mcp_credentials::{
     arg_placeholder, first_unresolved_arg, mask_args, mask_url_path, placeholder_arg_index,
     url_path_is_masked,
 };
-use shale_core::{CoreError, McpServerConfig, McpTransport, SecretKey, SecretStore};
+use shale_core::{
+    CoreError, McpServerConfig, McpTransport, SecretKey, SecretStore, SecretTransaction,
+};
 
 use crate::db::Store;
 use crate::error::{StoreError, StoreResult};
@@ -41,18 +44,80 @@ pub fn mcp_url_query_account(server_id: &str) -> String {
     format!("mcp:{server_id}:url:query")
 }
 
-/// Keychain account holding the full text of MCP server `server_id`'s stdio
-/// argument at `index`, when that argument contains a credential.
+/// Keychain account holding the full text of a stdio argument of MCP server
+/// `server_id` that contains a credential. `credential_id` is the id in the
+/// marker that replaces the credential in SQLite.
 #[must_use]
-pub fn mcp_arg_account(server_id: &str, index: usize) -> String {
-    format!("mcp:{server_id}:arg:{index}")
+pub fn mcp_arg_account(server_id: &str, credential_id: &str) -> String {
+    format!("mcp:{server_id}:arg:{credential_id}")
 }
 
 /// Keychain account holding the endpoint URL (without its query) of an HTTP MCP
-/// server whose path contains a credential.
+/// server whose path contains a credential, like [`mcp_arg_account`].
 #[must_use]
-pub fn mcp_url_path_account(server_id: &str) -> String {
-    format!("mcp:{server_id}:url:path")
+pub fn mcp_url_path_account(server_id: &str, credential_id: &str) -> String {
+    format!("mcp:{server_id}:url:path:{credential_id}")
+}
+
+const MARKER_PREFIX: &str = "[REDACTED-";
+
+/// Text that stands for a credential in SQLite, and the id it names.
+///
+/// The id is random and never used again, so a row cannot load a credential that
+/// was saved for something else. A position or name is not enough: the row and
+/// the keychain drift apart when a server is edited while the keychain is out of
+/// reach. Outside this module a credential is shown as [`arg_placeholder`] or
+/// [`REDACTED_PLACEHOLDER`] instead.
+fn new_marker() -> (String, String) {
+    let id = uuid::Uuid::new_v4().simple().to_string();
+    (format!("{MARKER_PREFIX}{id}]"), id)
+}
+
+/// Id named by the first marker in `text`.
+fn marker_id(text: &str) -> Option<&str> {
+    text.match_indices(MARKER_PREFIX).find_map(|(start, _)| {
+        let rest = &text[start + MARKER_PREFIX.len()..];
+        let id = rest.get(..32)?;
+        (rest[32..].starts_with(']') && id.bytes().all(|b| b.is_ascii_hexdigit())).then_some(id)
+    })
+}
+
+/// Replaces the markers in `text` with `placeholder`. All of them name one id.
+fn show_marker(text: &str, placeholder: &str) -> String {
+    match marker_id(text) {
+        Some(id) => text.replace(&format!("{MARKER_PREFIX}{id}]"), placeholder),
+        None => text.to_owned(),
+    }
+}
+
+/// Whether `value` could be what the stored `text` was before its credential was
+/// replaced, so that the readable part of a row always holds.
+fn fits_marker(text: &str, value: &str) -> bool {
+    let shown = show_marker(text, "\0");
+    let mut parts = shown.split('\0');
+    let Some(mut rest) = parts.next().and_then(|first| value.strip_prefix(first)) else {
+        return false;
+    };
+    let mut parts = parts.peekable();
+    while let Some(part) = parts.next() {
+        if parts.peek().is_none() {
+            return rest.ends_with(part);
+        }
+        let Some(found) = rest.find(part) else {
+            return false;
+        };
+        rest = &rest[found + part.len()..];
+    }
+    rest.is_empty()
+}
+
+/// Account of a header or query with the row text `stored`. It has an id only if
+/// it was entered for a new host while the keychain was out of reach.
+fn scoped_account(plain: String, stored: &str) -> String {
+    match marker_id(stored) {
+        Some(id) => format!("{plain}:{id}"),
+        None => plain,
+    }
 }
 
 /// Validates an HTTP MCP server URL and separates any query string into a secret
@@ -113,231 +178,329 @@ fn validate_and_strip_mcp_http_url(raw: &str) -> StoreResult<(String, Option<Str
     }
 }
 
-/// Endpoint URL without its query string.
-fn url_base(url: &str) -> &str {
-    url.split_once('?').map_or(url, |(base, _)| base)
-}
-
-/// Inline credentials that must stay in SQLite for now. See
-/// [`resolve_masked_args`].
-#[derive(Default)]
-struct RetainedInline {
-    args: Vec<usize>,
-    url: bool,
-}
-
-/// Masks credentials found in the args or URL path of `transport` and returns
-/// the `(account, value)` pairs to place in the secret store.
-fn take_inline_credentials(
-    server_id: &str,
-    transport: &mut McpTransport,
-    retained: &RetainedInline,
-) -> Vec<AccountSecret> {
-    let mut secrets = Vec::new();
-    match transport {
-        McpTransport::Stdio { args, .. } => {
-            let masked = mask_args(args);
-            for (index, (arg, masked)) in args.iter_mut().zip(masked).enumerate() {
-                if *arg != masked && !retained.args.contains(&index) {
-                    let value = std::mem::replace(arg, masked);
-                    secrets.push((mcp_arg_account(server_id, index), value));
-                }
-            }
-        }
-        McpTransport::Http { url, .. } => {
-            let base = url_base(url);
-            let masked = mask_url_path(base);
-            if masked != base && !retained.url {
-                let value = base.to_owned();
-                *url = format!("{masked}{}", &url[value.len()..]);
-                secrets.push((mcp_url_path_account(server_id), value));
-            }
-        }
+/// Splits a URL into the part before its query and the query, if it has one.
+fn split_query(url: &str) -> (&str, Option<&str>) {
+    match url.split_once('?') {
+        Some((base, query)) => (base, Some(query)),
+        None => (url, None),
     }
-    secrets
 }
 
-/// Resolves the placeholders of an edited argument list against the stored
-/// arguments, returning the arguments and the keychain entries they keep.
+/// Scheme, host and port of an endpoint URL, for comparison.
+fn url_origin(url: &str) -> String {
+    let authority = url.find("://").map_or(0, |pos| pos + 3);
+    let end = url[authority..]
+        .find(['/', '?'])
+        .map_or(url.len(), |len| authority + len);
+    url[..end].to_ascii_lowercase()
+}
+
+/// A transport as it is written to SQLite, and what the secret store gets.
+#[derive(Default)]
+struct StrippedCredentials {
+    /// An empty value keeps the existing entry.
+    secrets: Vec<AccountSecret>,
+    /// Those of `secrets` that so far are plaintext in the stored row.
+    moved: Vec<AccountSecret>,
+}
+
+struct StrippedTransport {
+    transport: McpTransport,
+    secrets: Vec<AccountSecret>,
+    moved: Vec<AccountSecret>,
+}
+
+/// Rejects text that looks like a marker, which only this module may write.
+fn reject_marker(text: &str) -> StoreResult<()> {
+    if marker_id(text).is_none() {
+        return Ok(());
+    }
+    Err(StoreError::Core(CoreError::InvalidMcpConfig(
+        "an argument or the URL contains a marker that Shale reserves for stored credentials"
+            .into(),
+    )))
+}
+
+/// Replaces credentials in `args` with markers.
 ///
-/// A placeholder names the argument it came from, so its credential follows it
-/// to a new position. If the stored argument is still plaintext (written before
-/// arguments were protected), its text is carried over. It then stays in SQLite
-/// when the secret store is volatile, because moving the only durable copy
-/// there would lose the credential on exit.
-fn resolve_masked_args(
+/// A placeholder names a position in `previous`, the stored arguments, and its
+/// credential follows it to a new position without being read. If the stored
+/// argument is still plaintext (written before arguments were protected), it
+/// moves to the secret store only if that is `persistent`. Otherwise it stays in
+/// SQLite, because the only durable copy would be lost on exit.
+fn strip_args(
     server_id: &str,
     args: &[String],
     previous: &[String],
-    secrets: &dyn SecretStore,
-    retained: &mut RetainedInline,
-) -> StoreResult<(Vec<String>, Vec<AccountSecret>)> {
-    if let Some(index) = first_unresolved_arg(previous, args) {
+    persistent: bool,
+    out: &mut StrippedCredentials,
+) -> StoreResult<Vec<String>> {
+    let shown = shown_args(previous);
+    if let Some(index) = first_unresolved_arg(&shown, args) {
         return Err(StoreError::Core(CoreError::InvalidMcpConfig(format!(
             "argument {} was changed around a stored credential; enter its full value again",
             index + 1
         ))));
     }
-    let mut resolved = Vec::with_capacity(args.len());
-    let mut kept = Vec::new();
+    let masked = mask_args(args);
+    let previous_masked = mask_args(&shown);
+    let mut stripped = Vec::with_capacity(args.len());
     for (index, arg) in args.iter().enumerate() {
-        let Some((source, stored)) =
-            placeholder_arg_index(arg).and_then(|i| Some((i, previous.get(i)?)))
-        else {
-            resolved.push(arg.clone());
-            continue;
-        };
-        if placeholder_arg_index(stored).is_none() {
-            if !secrets.is_persistent() {
-                retained.args.push(index);
+        reject_marker(arg)?;
+        let kept = placeholder_arg_index(arg).and_then(|i| Some((i, previous.get(i)?)));
+        let (source, value, masked) = match kept {
+            Some((_, stored)) if let Some(id) = marker_id(stored) => {
+                out.secrets
+                    .push((mcp_arg_account(server_id, id), String::new()));
+                stripped.push(stored.clone());
+                continue;
             }
-            resolved.push(stored.clone());
-            continue;
+            Some((_, stored)) if !persistent => {
+                stripped.push(stored.clone());
+                continue;
+            }
+            Some((source, stored)) => (source, stored, &previous_masked[source]),
+            None if masked[index] == *arg => {
+                stripped.push(arg.clone());
+                continue;
+            }
+            None => (index, arg, &masked[index]),
+        };
+        let (marker, id) = new_marker();
+        let secret = (mcp_arg_account(server_id, &id), value.clone());
+        if kept.is_some() {
+            out.moved.push(secret.clone());
         }
-        resolved.push(arg.replace(&arg_placeholder(source), &arg_placeholder(index)));
-        let account = mcp_arg_account(server_id, index);
-        if source == index {
-            // An empty value keeps the existing keychain entry.
-            kept.push((account, String::new()));
-        } else if let Some(value) = secrets.get(&mcp_arg_account(server_id, source))? {
-            kept.push((account, value.expose().to_owned()));
-        }
+        out.secrets.push(secret);
+        stripped.push(masked.replace(&arg_placeholder(source), &marker));
     }
-    Ok((resolved, kept))
+    Ok(stripped)
 }
 
-/// Resolves a masked URL path against the stored endpoint, like
-/// [`resolve_masked_args`]. `url` has already had its query removed or redacted.
-fn resolve_masked_url(
+/// Replaces a credential in the path of `base`, an endpoint URL without its
+/// query, like [`strip_args`].
+fn strip_url_path(
     server_id: &str,
-    url: String,
+    base: &str,
     previous: Option<&str>,
-    secrets: &dyn SecretStore,
-    retained: &mut RetainedInline,
-) -> StoreResult<(String, Option<AccountSecret>)> {
-    let base = url_base(&url);
-    if !url_path_is_masked(base) {
-        return Ok((url, None));
-    }
-    let Some(stored) = previous
-        .map(url_base)
-        .filter(|stored| mask_url_path(stored) == base)
-    else {
-        return Err(StoreError::Core(CoreError::InvalidMcpConfig(
-            "the URL was changed around a stored credential; enter the full URL again".into(),
-        )));
+    persistent: bool,
+    out: &mut StrippedCredentials,
+) -> StoreResult<String> {
+    reject_marker(base)?;
+    let is_kept = url_path_is_masked(base);
+    let value = if is_kept {
+        let Some(stored) = previous
+            .filter(|stored| mask_url_path(&show_marker(stored, REDACTED_PLACEHOLDER)) == base)
+        else {
+            return Err(StoreError::Core(CoreError::InvalidMcpConfig(
+                "the URL was changed around a stored credential; enter the full URL again".into(),
+            )));
+        };
+        if let Some(id) = marker_id(stored) {
+            out.secrets
+                .push((mcp_url_path_account(server_id, id), String::new()));
+            return Ok(stored.to_owned());
+        }
+        if !persistent {
+            return Ok(stored.to_owned());
+        }
+        stored
+    } else {
+        base
     };
-    if url_path_is_masked(stored) {
-        return Ok((url, Some((mcp_url_path_account(server_id), String::new()))));
+    let masked = mask_url_path(value);
+    if masked == value {
+        return Ok(value.to_owned());
     }
-    retained.url = !secrets.is_persistent();
-    Ok((format!("{stored}{}", &url[base.len()..]), None))
+    let (marker, id) = new_marker();
+    let secret = (mcp_url_path_account(server_id, &id), value.to_owned());
+    if is_kept {
+        out.moved.push(secret.clone());
+    }
+    out.secrets.push(secret);
+    Ok(masked.replace(REDACTED_PLACEHOLDER, &marker))
 }
 
-/// Splits a transport into a secret-free copy (env and header values blanked,
-/// argument, URL path, and query credentials masked) and the `(account, value)`
-/// pairs to place in the secret store. An empty value keeps the existing entry.
+/// Splits a transport into the secret-free copy for SQLite and the
+/// `(account, value)` pairs to place in the secret store.
 ///
-/// `previous` is the transport stored in SQLite, used to resolve masked values
-/// sent back by the UI.
+/// `previous` is the stored transport, used to resolve the placeholders that a
+/// form sends back. `persistent` tells whether the secret store keeps values
+/// after a restart.
 fn strip_transport(
     server_id: &str,
     transport: &McpTransport,
     previous: Option<&McpTransport>,
-    store: &dyn SecretStore,
-) -> StoreResult<(McpTransport, Vec<AccountSecret>)> {
-    let mut retained = RetainedInline::default();
-    let (mut stripped, mut secrets) = match transport {
+    persistent: bool,
+) -> StoreResult<StrippedTransport> {
+    let mut out = StrippedCredentials::default();
+    let transport = match transport {
         McpTransport::Stdio { command, args, env } => {
             let previous_args = match previous {
                 Some(McpTransport::Stdio { args, .. }) => args.as_slice(),
                 _ => &[],
             };
-            let (args, mut secrets) =
-                resolve_masked_args(server_id, args, previous_args, store, &mut retained)?;
+            let args = strip_args(server_id, args, previous_args, persistent, &mut out)?;
             let mut blanked = BTreeMap::new();
             for (k, v) in env {
-                secrets.push((mcp_env_account(server_id, k), v.clone()));
+                out.secrets.push((mcp_env_account(server_id, k), v.clone()));
                 blanked.insert(k.clone(), String::new());
             }
-            (
-                McpTransport::Stdio {
-                    command: command.clone(),
-                    args,
-                    env: blanked,
-                },
-                secrets,
-            )
+            McpTransport::Stdio {
+                command: command.clone(),
+                args,
+                env: blanked,
+            }
         }
         McpTransport::Http { url, headers } => {
             let (safe_url, query_secret) = validate_and_strip_mcp_http_url(url)?;
-            let previous_url = match previous {
-                Some(McpTransport::Http { url, .. }) => Some(url.as_str()),
+            let (base, _) = split_query(&safe_url);
+            let previous = match previous {
+                Some(McpTransport::Http { url, headers }) => Some((split_query(url), headers)),
                 _ => None,
             };
-            let (safe_url, kept_path) =
-                resolve_masked_url(server_id, safe_url, previous_url, store, &mut retained)?;
-            let mut secrets = Vec::with_capacity(headers.len() + 2);
+            // The keychain may still hold the value for the old host under this
+            // name. If it is out of reach, that entry cannot be replaced, so a
+            // new value gets a name of its own.
+            let is_new_host = previous
+                .as_ref()
+                .is_some_and(|((stored, _), _)| url_origin(stored) != url_origin(base));
+            let needs_own_account = is_new_host && !persistent;
+            let row_text = |value: &str, stored: Option<&str>| {
+                if needs_own_account && !value.is_empty() {
+                    return new_marker().0;
+                }
+                stored
+                    .filter(|stored| marker_id(stored).is_some())
+                    .unwrap_or_default()
+                    .to_owned()
+            };
+
             let mut blanked = BTreeMap::new();
             for (k, v) in headers {
-                secrets.push((mcp_header_account(server_id, k), v.clone()));
-                blanked.insert(k.clone(), String::new());
+                let stored = previous
+                    .as_ref()
+                    .and_then(|(_, headers)| headers.get(k))
+                    .map(String::as_str);
+                let text = row_text(v, stored);
+                let account = scoped_account(mcp_header_account(server_id, k), &text);
+                out.secrets.push((account, v.clone()));
+                blanked.insert(k.clone(), text);
             }
-            if let Some(query_val) = query_secret {
-                secrets.push((mcp_url_query_account(server_id), query_val));
-            }
-            secrets.extend(kept_path);
-            (
-                McpTransport::Http {
-                    url: safe_url,
-                    headers: blanked,
+            let query = query_secret.map(|value| {
+                let stored = previous.as_ref().and_then(|((_, query), _)| *query);
+                let text = row_text(&value, stored);
+                let account = scoped_account(mcp_url_query_account(server_id), &text);
+                out.secrets.push((account, value));
+                if text.is_empty() {
+                    REDACTED_PLACEHOLDER.to_owned()
+                } else {
+                    text
+                }
+            });
+            let previous_base = previous.as_ref().map(|((base, _), _)| *base);
+            let base = strip_url_path(server_id, base, previous_base, persistent, &mut out)?;
+            McpTransport::Http {
+                url: match query {
+                    Some(query) => format!("{base}?{query}"),
+                    None => base,
                 },
-                secrets,
-            )
+                headers: blanked,
+            }
         }
     };
-    secrets.extend(take_inline_credentials(server_id, &mut stripped, &retained));
-    Ok((stripped, secrets))
+    Ok(StrippedTransport {
+        transport,
+        secrets: out.secrets,
+        moved: out.moved,
+    })
 }
 
-fn transport_accounts(server_id: &str, transport: &McpTransport) -> Vec<String> {
-    match transport {
+/// Stored arguments with placeholders instead of markers.
+fn shown_args(stored: &[String]) -> Vec<String> {
+    stored
+        .iter()
+        .enumerate()
+        .map(|(index, arg)| show_marker(arg, &arg_placeholder(index)))
+        .collect()
+}
+
+/// A stored transport as an edit form shows it, without any secret.
+fn shown_transport(stored: &McpTransport) -> McpTransport {
+    match stored {
+        McpTransport::Stdio { command, args, env } => McpTransport::Stdio {
+            command: command.clone(),
+            args: shown_args(args),
+            env: env.clone(),
+        },
+        McpTransport::Http { url, headers } => McpTransport::Http {
+            url: show_marker(split_query(url).0, REDACTED_PLACEHOLDER)
+                + if url.contains('?') { "?[REDACTED]" } else { "" },
+            headers: headers.clone(),
+        },
+    }
+    .redacted_for_ui()
+}
+
+/// Whether a stored transport holds a credential as plaintext, as rows from
+/// earlier versions do.
+fn has_plaintext_credential(server_id: &str, stored: &McpTransport) -> bool {
+    strip_transport(server_id, &shown_transport(stored), Some(stored), true)
+        .is_ok_and(|stripped| !stripped.moved.is_empty())
+}
+
+fn transport_accounts(server_id: &str, stored: &McpTransport) -> Vec<String> {
+    match stored {
         McpTransport::Stdio { args, env, .. } => {
-            let masked_args = args
+            let arg_accounts = args
                 .iter()
-                .enumerate()
-                .filter(|(_, arg)| placeholder_arg_index(arg).is_some())
-                .map(|(index, _)| mcp_arg_account(server_id, index));
+                .filter_map(|arg| marker_id(arg))
+                .map(|id| mcp_arg_account(server_id, id));
             env.keys()
                 .map(|k| mcp_env_account(server_id, k))
-                .chain(masked_args)
+                .chain(arg_accounts)
                 .collect()
         }
         McpTransport::Http { url, headers } => {
             let mut accounts: Vec<String> = headers
-                .keys()
-                .map(|k| mcp_header_account(server_id, k))
+                .iter()
+                .map(|(k, stored)| scoped_account(mcp_header_account(server_id, k), stored))
                 .collect();
-            if url.contains('?') {
-                accounts.push(mcp_url_query_account(server_id));
+            let (base, query) = split_query(url);
+            if let Some(query) = query {
+                accounts.push(scoped_account(mcp_url_query_account(server_id), query));
             }
-            if url_path_is_masked(url) {
-                accounts.push(mcp_url_path_account(server_id));
+            if let Some(id) = marker_id(base) {
+                accounts.push(mcp_url_path_account(server_id, id));
             }
             accounts
         }
     }
 }
 
-/// Makes SQLite overwrite replaced row content with zeros instead of leaving it
-/// in free space, for updates that remove a plaintext credential.
-fn set_secure_delete(conn: &Connection, enabled: bool) -> StoreResult<()> {
-    let sql = if enabled {
-        "PRAGMA secure_delete = ON"
+/// Runs `change`, making SQLite overwrite replaced row content with zeros if
+/// `enabled` instead of leaving it in free space.
+fn with_secure_delete<T>(
+    conn: &mut Connection,
+    enabled: bool,
+    change: impl FnOnce(&mut Connection) -> StoreResult<T>,
+) -> StoreResult<T> {
+    if !enabled {
+        return change(conn);
+    }
+    // Restored afterwards rather than switched off, in case it was on already.
+    let before: i64 = conn.query_row("PRAGMA secure_delete", [], |r| r.get(0))?;
+    conn.query_row("PRAGMA secure_delete = ON", [], |_| Ok(()))?;
+    let result = change(conn);
+    let restore = if before == 2 {
+        "PRAGMA secure_delete = FAST".to_owned()
     } else {
-        "PRAGMA secure_delete = OFF"
+        format!("PRAGMA secure_delete = {before}")
     };
-    Ok(conn.query_row(sql, [], |_| Ok(()))?)
+    if let Err(err) = conn.query_row(&restore, [], |_| Ok(())) {
+        tracing::warn!(error = %err, "could not restore the SQLite secure_delete setting");
+    }
+    result
 }
 
 /// Outcome of [`Store::migrate_inline_mcp_credentials`], as server ids.
@@ -353,14 +516,103 @@ pub struct McpCredentialMigration {
 enum SecretOp {
     Set(String, SecretKey),
     Delete(String),
+    /// Keep the secret, but make sure it is not left in session memory only.
+    Persist(String),
 }
 
-/// Applies `ops` against `secrets`, recording each account's prior value so
-/// callers can roll back on subsequent secret-store or SQLite commit failures.
-fn apply_secret_ops(
-    secrets: &dyn SecretStore,
+impl SecretOp {
+    fn account(&self) -> &str {
+        match self {
+            Self::Set(account, _) | Self::Delete(account) | Self::Persist(account) => account,
+        }
+    }
+}
+
+/// A change of one server that [`Store::change_mcp_server`] carries out.
+struct McpChange {
     ops: Vec<SecretOp>,
-) -> StoreResult<Vec<(String, Option<SecretKey>)>> {
+    /// Credentials whose only durable copy is the row that is replaced. The
+    /// secret store must hold them persistently before that happens.
+    moved: Vec<AccountSecret>,
+    /// The new row content, empty for a deletion.
+    transport_json: String,
+}
+
+/// Fails unless `secrets` returns every value of `moved` and will still do so
+/// after a restart.
+fn verify_moved(secrets: &dyn SecretStore, moved: &[AccountSecret]) -> StoreResult<()> {
+    for (account, value) in moved {
+        if secrets.is_session_only(account)
+            || secrets.get(account)?.is_none_or(|s| s.expose() != value)
+        {
+            return Err(StoreError::SecretStore(format!(
+                "`{account}` was not kept by the keychain"
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// How to undo the changes made by [`apply_secret_ops`]. Dropping it keeps them.
+enum SecretUndo<'a> {
+    /// The store undoes its own changes because it cannot see prior values.
+    Transaction(Box<dyn SecretTransaction + 'a>),
+    /// Prior values to write back.
+    PriorValues(&'a dyn SecretStore, Vec<(String, Option<SecretKey>)>),
+}
+
+impl SecretUndo<'_> {
+    fn roll_back(self) -> RollbackOutcome {
+        match self {
+            Self::Transaction(transaction) => {
+                transaction.rollback();
+                RollbackOutcome::Restored
+            }
+            Self::PriorValues(secrets, prior) => rollback_secret_ops(secrets, prior),
+        }
+    }
+}
+
+/// Whether undoing secret changes brought back every earlier value.
+#[derive(Clone, Copy, PartialEq, Eq)]
+#[must_use]
+enum RollbackOutcome {
+    Restored,
+    /// The keychain rejected an earlier value, so that it is gone.
+    SecretLost,
+}
+
+impl RollbackOutcome {
+    /// Adds to `err` that the user has to enter a secret again, if that is so.
+    fn explain(self, err: StoreError) -> StoreError {
+        match self {
+            Self::Restored => err,
+            Self::SecretLost => StoreError::SecretStore(format!(
+                "{err}. A secret saved earlier for this server could not be put back into the keychain and is lost; edit the server and enter its secrets again"
+            )),
+        }
+    }
+}
+
+/// Applies `ops` against `secrets`, returning how to undo them if the SQLite
+/// commit fails. Undoes them itself if one of them fails.
+fn apply_secret_ops(secrets: &dyn SecretStore, ops: Vec<SecretOp>) -> StoreResult<SecretUndo<'_>> {
+    if let Some(mut transaction) = secrets.begin_transaction() {
+        for op in ops {
+            let result = match op {
+                SecretOp::Set(account, value) => transaction.set(&account, &value),
+                SecretOp::Delete(account) => transaction.delete(&account),
+                // Session-only storage is all there is while a transaction is open.
+                SecretOp::Persist(_) => Ok(()),
+            };
+            if let Err(err) = result {
+                transaction.rollback();
+                return Err(err.into());
+            }
+        }
+        return Ok(SecretUndo::Transaction(transaction));
+    }
+
     let mut rollback: Vec<(String, Option<SecretKey>)> = Vec::with_capacity(ops.len());
     for op in ops {
         match op {
@@ -368,13 +620,11 @@ fn apply_secret_ops(
                 let prev = match secrets.get(&account) {
                     Ok(prev) => prev,
                     Err(err) => {
-                        rollback_secret_ops(secrets, rollback);
-                        return Err(err.into());
+                        return Err(rollback_secret_ops(secrets, rollback).explain(err.into()));
                     }
                 };
                 if let Err(err) = secrets.set(&account, &value) {
-                    rollback_secret_ops(secrets, rollback);
-                    return Err(err.into());
+                    return Err(rollback_secret_ops(secrets, rollback).explain(err.into()));
                 }
                 rollback.push((account, prev));
             }
@@ -382,27 +632,35 @@ fn apply_secret_ops(
                 let prev = match secrets.get(&account) {
                     Ok(prev) => prev,
                     Err(err) => {
-                        rollback_secret_ops(secrets, rollback);
-                        return Err(err.into());
+                        return Err(rollback_secret_ops(secrets, rollback).explain(err.into()));
                     }
                 };
                 if let Err(err) = secrets.delete(&account) {
-                    rollback_secret_ops(secrets, rollback);
-                    return Err(err.into());
+                    return Err(rollback_secret_ops(secrets, rollback).explain(err.into()));
                 }
                 rollback.push((account, prev));
             }
+            SecretOp::Persist(account) => {
+                // Nothing to undo: the change belongs to an earlier, committed save.
+                if let Err(err) = secrets.persist_session_change(&account) {
+                    return Err(rollback_secret_ops(secrets, rollback).explain(err.into()));
+                }
+            }
         }
     }
-    Ok(rollback)
+    Ok(SecretUndo::PriorValues(secrets, rollback))
 }
 
 /// Restores accounts modified by [`apply_secret_ops`] in reverse order.
 /// Never logs secret values.
-fn rollback_secret_ops(secrets: &dyn SecretStore, rollback: Vec<(String, Option<SecretKey>)>) {
+fn rollback_secret_ops(
+    secrets: &dyn SecretStore,
+    rollback: Vec<(String, Option<SecretKey>)>,
+) -> RollbackOutcome {
+    let mut outcome = RollbackOutcome::Restored;
     for (account, prev) in rollback.into_iter().rev() {
-        let res = match prev {
-            Some(old_value) => secrets.set(&account, &old_value),
+        let res = match &prev {
+            Some(old_value) => secrets.set(&account, old_value),
             None => secrets.delete(&account),
         };
         if let Err(err) = res {
@@ -411,20 +669,84 @@ fn rollback_secret_ops(secrets: &dyn SecretStore, rollback: Vec<(String, Option<
                 error = %err,
                 "failed to roll back MCP secret mutation"
             );
+            if prev.is_some() {
+                outcome = RollbackOutcome::SecretLost;
+            }
         }
     }
+    outcome
 }
 
-/// MCP server configurations. Secret values are stripped before anything
-/// touches SQLite and are kept in the [`shale_core::SecretStore`] under
-/// `mcp:<id>:env:<KEY>`, `mcp:<id>:header:<KEY>`, `mcp:<id>:arg:<N>`,
-/// `mcp:<id>:url:query`, and `mcp:<id>:url:path`.
+/// Result of [`Store::import_mcp_server`]. Carries the stored configuration
+/// with its secrets rehydrated.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum McpServerImport {
+    /// A new row was created. Its id differs from the requested one when that
+    /// id already belonged to another server.
+    Added(McpServerConfig),
+    /// A server with the same name, transport and secrets already existed, so
+    /// nothing was written.
+    AlreadyPresent(McpServerConfig),
+}
+
+/// Copy of `transport` without the env vars or headers called one of `names`.
+fn without_names(transport: &McpTransport, names: &[String]) -> McpTransport {
+    let mut transport = transport.clone();
+    match &mut transport {
+        McpTransport::Stdio { env, .. } => env.retain(|key, _| !names.contains(key)),
+        McpTransport::Http { headers, .. } => {
+            headers.retain(|key, _| !names.iter().any(|name| name.eq_ignore_ascii_case(key)));
+        }
+    }
+    transport
+}
+
+/// Whether two transports are the same server, including their secret values. A
+/// secret that could not be read is never the same as one that is known.
+fn is_same_transport(left: &McpTransport, right: &McpTransport) -> StoreResult<bool> {
+    Ok(match (left, right) {
+        (
+            McpTransport::Http { url, headers },
+            McpTransport::Http {
+                url: other_url,
+                headers: other_headers,
+            },
+        ) => {
+            headers == other_headers
+                && validate_and_strip_mcp_http_url(url)?
+                    == validate_and_strip_mcp_http_url(other_url)?
+        }
+        _ => left == right,
+    })
+}
+
+/// Stored transport JSON of MCP server `id`, or `None` if there is no such server.
+fn stored_transport_json(conn: &Connection, id: &str) -> StoreResult<Option<String>> {
+    Ok(conn
+        .query_row(
+            "SELECT transport_json FROM mcp_servers WHERE id = ?1",
+            params![id],
+            |r| r.get(0),
+        )
+        .optional()?)
+}
+
+/// MCP server configurations. Secret values are stripped before anything touches
+/// SQLite and are kept in the [`shale_core::SecretStore`] under
+/// `mcp:<id>:env:<KEY>`, `mcp:<id>:header:<KEY>`, `mcp:<id>:url:query`,
+/// `mcp:<id>:arg:<credential id>` and `mcp:<id>:url:path:<credential id>`.
 ///
 /// Every env and header value is treated as secret. Credentials in `args` and
 /// URL paths are recognised heuristically (see [`shale_core::mcp_credentials`]).
 /// `command` is stored as is and must not contain credentials.
 impl Store {
     /// Lists MCP servers with secret values rehydrated from the secret store.
+    ///
+    /// A secret that the store does not hold (for example because the session
+    /// runs without the OS keychain) stays recognizable: env and header keys keep
+    /// an empty value, a URL keeps its `[REDACTED]` markers, and an argument keeps
+    /// its placeholder, which `shale-mcp` refuses to connect with. Passing the
+    /// config back to [`Self::upsert_mcp_server`] leaves that secret alone.
     pub fn list_mcp_servers(&self) -> StoreResult<Vec<McpServerConfig>> {
         let rows = self.with_read_conn(|conn| {
             let mut stmt = conn.prepare(
@@ -495,35 +817,49 @@ impl Store {
                     *v = fetch(mcp_env_account(&id, k))?;
                 }
                 for (index, arg) in args.iter_mut().enumerate() {
-                    if placeholder_arg_index(arg).is_some() {
-                        // A missing entry leaves the placeholder in place, which
-                        // `shale-mcp` refuses to launch with.
-                        let value = fetch(mcp_arg_account(&id, index))?;
-                        if !value.is_empty() {
-                            *arg = value;
-                        }
+                    if let Some(credential) = marker_id(arg) {
+                        let value = fetch(mcp_arg_account(&id, credential))?;
+                        *arg = if !value.is_empty() && fits_marker(arg, &value) {
+                            value
+                        } else {
+                            show_marker(arg, &arg_placeholder(index))
+                        };
                     }
                 }
             }
             McpTransport::Http { url, headers } => {
                 for (k, v) in headers.iter_mut() {
-                    *v = fetch(mcp_header_account(&id, k))?;
+                    *v = fetch(scoped_account(mcp_header_account(&id, k), v))?;
                 }
-                let redacted_suffix = format!("?{REDACTED_PLACEHOLDER}");
-                if let Some(base) = url.strip_suffix(&redacted_suffix) {
-                    let query = fetch(mcp_url_query_account(&id))?;
-                    if !query.is_empty() {
-                        *url = format!("{base}?{query}");
+                let (stored_base, stored_query) = split_query(url);
+                let mut base = stored_base.to_owned();
+                if let Some(credential) = marker_id(stored_base) {
+                    let value = fetch(mcp_url_path_account(&id, credential))?;
+                    base = if !value.is_empty() && fits_marker(stored_base, &value) {
+                        value
                     } else {
-                        *url = base.to_owned();
-                    }
+                        show_marker(stored_base, REDACTED_PLACEHOLDER)
+                    };
                 }
-                if url_path_is_masked(url) {
-                    let base = fetch(mcp_url_path_account(&id))?;
-                    if !base.is_empty() {
-                        *url = format!("{base}{}", &url[url_base(url).len()..]);
+                *url = match stored_query {
+                    // Only a marker stands for a saved query.
+                    Some(stored)
+                        if stored != REDACTED_PLACEHOLDER && marker_id(stored).is_none() =>
+                    {
+                        format!("{base}?{stored}")
                     }
-                }
+                    Some(stored) => {
+                        let query = fetch(scoped_account(mcp_url_query_account(&id), stored))?;
+                        // Otherwise keep the marker. Without it, saving the server
+                        // again would look like the user removed the query.
+                        if query.is_empty() {
+                            format!("{base}?{REDACTED_PLACEHOLDER}")
+                        } else {
+                            format!("{base}?{query}")
+                        }
+                    }
+                    None => base,
+                };
             }
         }
         Ok(McpServerConfig {
@@ -553,8 +889,8 @@ impl Store {
         })?;
         let mut outcome = McpCredentialMigration::default();
         for (id, json) in rows {
-            let mut transport: McpTransport = parse_json("mcp transport", &json)?;
-            if take_inline_credentials(&id, &mut transport, &RetainedInline::default()).is_empty() {
+            let transport: McpTransport = parse_json("mcp transport", &json)?;
+            if !has_plaintext_credential(&id, &transport) {
                 continue;
             }
             if !self.secrets().is_persistent() {
@@ -583,52 +919,32 @@ impl Store {
     }
 
     fn migrate_inline_credentials_of(&self, id: &str) -> StoreResult<()> {
-        let secrets = self.secrets().as_ref();
-        self.with_conn(|conn| {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            // Read again under the write lock: the server may have been edited.
-            let json: Option<String> = tx
-                .query_row(
-                    "SELECT transport_json FROM mcp_servers WHERE id = ?1",
-                    params![id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            let Some(json) = json else {
-                return Ok(());
+        let plan = |previous: Option<&McpTransport>| {
+            // The server may have been edited or deleted since it was listed.
+            let Some(previous) = previous else {
+                return Ok(None);
             };
-            let mut transport: McpTransport = parse_json("mcp transport", &json)?;
-            let moved = take_inline_credentials(id, &mut transport, &RetainedInline::default());
-            let transport_json = serde_json::to_string(&transport)?;
-            let ops = moved
-                .iter()
-                .map(|(account, value)| {
-                    SecretOp::Set(account.clone(), SecretKey::new(value.clone()))
-                })
-                .collect();
-            let rollback = apply_secret_ops(secrets, ops)?;
-            let commit = || -> StoreResult<()> {
-                for (account, value) in &moved {
-                    if secrets.get(account)?.is_none_or(|s| s.expose() != value) {
-                        return Err(StoreError::SecretStore(format!(
-                            "`{account}` could not be read back after it was stored"
-                        )));
-                    }
-                }
-                set_secure_delete(&tx, true)?;
-                tx.execute(
-                    "UPDATE mcp_servers SET transport_json = ?2 WHERE id = ?1",
-                    params![id, transport_json],
-                )?;
-                Ok(tx.commit()?)
-            };
-            let result = commit();
-            if result.is_err() {
-                rollback_secret_ops(secrets, rollback);
-            }
-            set_secure_delete(conn, false)?;
-            result
+            let stripped = strip_transport(id, &shown_transport(previous), Some(previous), true)?;
+            Ok(Some(McpChange {
+                ops: stripped
+                    .moved
+                    .iter()
+                    .map(|(account, value)| {
+                        SecretOp::Set(account.clone(), SecretKey::new(value.clone()))
+                    })
+                    .collect(),
+                moved: stripped.moved,
+                transport_json: serde_json::to_string(&stripped.transport)?,
+            }))
+        };
+        self.change_mcp_server(id, plan, |tx, transport_json| {
+            tx.execute(
+                "UPDATE mcp_servers SET transport_json = ?2 WHERE id = ?1",
+                params![id, transport_json],
+            )?;
+            Ok(())
         })
+        .map(drop)
     }
 
     /// Inserts or updates an MCP server. Secret values (env values, HTTP header
@@ -637,51 +953,129 @@ impl Store {
     ///
     /// Existing keychain secrets are preserved when an update carries the empty
     /// values and placeholders of [`McpServerConfig::redacted_for_ui`]. A masked
-    /// argument may move, but editing the text around its placeholder is an
-    /// error because the stored value no longer applies. Removing a key or
+    /// argument may move, but editing its flag or the text around its placeholder
+    /// is an error because the stored value no longer applies. Removing a key or
     /// deleting the server deletes its corresponding secret-store entry.
     ///
-    /// Executes the SQLite upsert inside a `BEGIN IMMEDIATE` transaction before
-    /// mutating secrets, and rolls back both SQLite and secret-store mutations
-    /// if either side fails so the two stores cannot diverge.
+    /// A preserved secret that the OS keychain rejected earlier in this session
+    /// is written again, so success means that no secret is left behind in memory
+    /// while the keychain is in use.
+    ///
+    /// If either SQLite or the secret store fails, the changes to both are rolled
+    /// back so they cannot diverge.
     pub fn upsert_mcp_server(&self, server: &McpServerConfig) -> StoreResult<()> {
+        self.write_mcp_server(server, true).map(|_| ())
+    }
+
+    /// Adds an MCP server that came from an external file, never replacing an
+    /// existing server.
+    ///
+    /// The requested id is only a suggestion: when another server owns it, the
+    /// import gets the next free `<id>-2`, `<id>-3`, ... suffix. Imported files
+    /// are untrusted (a cloned repository can ship one), and replacing a row
+    /// would hand that server's stored credentials to a command or URL the file
+    /// chose, because [`Self::upsert_mcp_server`] keeps secrets for empty values.
+    /// For the same reason an empty imported value means "no secret" here, and
+    /// any stale secret-store entry under the new id is deleted.
+    ///
+    /// Importing the same definition again returns
+    /// [`McpServerImport::AlreadyPresent`] instead of accumulating copies.
+    ///
+    /// `unset_names` are env vars or headers that the file names without a usable
+    /// value. They are ignored in that comparison, so a value the user has since
+    /// entered for one does not make the next import add a second server.
+    pub fn import_mcp_server(
+        &self,
+        server: &McpServerConfig,
+        unset_names: &[String],
+    ) -> StoreResult<McpServerImport> {
+        let mut candidate = server.clone();
+        let mut suffix = 2usize;
+        loop {
+            match self.get_mcp_server(&candidate.id) {
+                Ok(existing) => {
+                    if existing.name == candidate.name
+                        && is_same_transport(
+                            &without_names(&existing.transport, unset_names),
+                            &candidate.transport,
+                        )?
+                    {
+                        return Ok(McpServerImport::AlreadyPresent(existing));
+                    }
+                }
+                Err(StoreError::NotFound { .. }) => {
+                    // The insert re-checks the id inside its transaction, so a row
+                    // created since the lookup is skipped rather than replaced.
+                    if self.write_mcp_server(&candidate, false)? {
+                        // The row is stored, so a failed read-back must not make the
+                        // caller treat this server as not imported.
+                        let added = self.get_mcp_server(&candidate.id).unwrap_or_else(|err| {
+                            tracing::warn!(error = %err, "could not read back an imported MCP server");
+                            candidate
+                        });
+                        return Ok(McpServerImport::Added(added));
+                    }
+                }
+                Err(err) => return Err(err),
+            }
+            candidate.id = format!("{}-{suffix}", server.id);
+            suffix += 1;
+        }
+    }
+
+    /// Shared write path. Returns `false` without changing anything when the id
+    /// is taken and `replace_existing` is not set.
+    fn write_mcp_server(
+        &self,
+        server: &McpServerConfig,
+        replace_existing: bool,
+    ) -> StoreResult<bool> {
         let persisted_timeout = server.tool_timeout_secs.and_then(|secs| {
             i64::try_from(secs.clamp(MIN_MCP_TOOL_TIMEOUT_SECS, MAX_MCP_TOOL_TIMEOUT_SECS)).ok()
         });
 
-        self.with_conn(|conn| {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-
-            let previous: Option<String> = tx
-                .query_row(
-                    "SELECT transport_json FROM mcp_servers WHERE id = ?1",
-                    params![server.id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            let previous: Option<McpTransport> = previous
-                .map(|json| parse_json("mcp transport", &json))
-                .transpose()?;
-            let previous_accounts = previous
-                .as_ref()
-                .map(|t| transport_accounts(&server.id, t))
-                .unwrap_or_default();
-            let (stripped, secrets) = strip_transport(
+        let plan = |previous: Option<&McpTransport>| {
+            if previous.is_some() && !replace_existing {
+                return Ok(None);
+            }
+            // Without a previous row, as for every import, a placeholder is an
+            // error: it must not resolve to a credential of another server.
+            let StrippedTransport {
+                transport,
+                secrets,
+                moved,
+            } = strip_transport(
                 &server.id,
                 &server.transport,
-                previous.as_ref(),
-                self.secrets().as_ref(),
+                previous,
+                self.secrets().is_persistent(),
             )?;
-            let transport_json = serde_json::to_string(&stripped)?;
-            // Rows from earlier versions may hold plaintext that this replaces.
-            let replaces_plaintext = previous.is_some_and(|mut t| {
-                !take_inline_credentials(&server.id, &mut t, &RetainedInline::default()).is_empty()
-            });
-            if replaces_plaintext {
-                set_secure_delete(&tx, true)?;
+            let previous_accounts =
+                previous.map_or_else(Vec::new, |t| transport_accounts(&server.id, t));
+            let mut ops = Vec::with_capacity(secrets.len() + previous_accounts.len());
+            for (account, value) in &secrets {
+                ops.push(if !value.is_empty() {
+                    SecretOp::Set(account.clone(), SecretKey::new(value.clone()))
+                } else if previous_accounts.contains(account) {
+                    SecretOp::Persist(account.clone())
+                } else {
+                    // Brand-new key with empty value: ensure no stale secret exists.
+                    SecretOp::Delete(account.clone())
+                });
             }
-
-            let order = next_sort(&tx, "mcp_servers")?;
+            for account in previous_accounts {
+                if !secrets.iter().any(|(kept, _)| *kept == account) {
+                    ops.push(SecretOp::Delete(account));
+                }
+            }
+            Ok(Some(McpChange {
+                ops,
+                moved,
+                transport_json: serde_json::to_string(&transport)?,
+            }))
+        };
+        self.change_mcp_server(&server.id, plan, |tx, transport_json| {
+            let order = next_sort(tx, "mcp_servers")?;
             tx.execute(
                 "INSERT INTO mcp_servers (id, name, transport_json, enabled, sort_order, tool_timeout_secs)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)
@@ -697,34 +1091,107 @@ impl Store {
                     persisted_timeout
                 ],
             )?;
-
-            let mut kept = Vec::with_capacity(secrets.len());
-            let mut ops = Vec::with_capacity(secrets.len() + previous_accounts.len());
-            for (account, value) in secrets {
-                kept.push(account.clone());
-                if value.is_empty() {
-                    if !previous_accounts.contains(&account) {
-                        // Brand-new key with empty value: ensure no stale secret exists.
-                        ops.push(SecretOp::Delete(account));
-                    }
-                } else {
-                    ops.push(SecretOp::Set(account, SecretKey::new(value)));
-                }
-            }
-            for account in previous_accounts.into_iter().filter(|a| !kept.contains(a)) {
-                ops.push(SecretOp::Delete(account));
-            }
-
-            let rollback = apply_secret_ops(self.secrets().as_ref(), ops)?;
-            if let Err(err) = tx.commit() {
-                rollback_secret_ops(self.secrets().as_ref(), rollback);
-                return Err(err.into());
-            }
-            if replaces_plaintext {
-                set_secure_delete(conn, false)?;
-            }
             Ok(())
         })
+    }
+
+    /// Whether a secret of the stored MCP server `id` is held in memory only and
+    /// will be lost on restart.
+    pub fn mcp_server_has_session_only_secret(&self, id: &str) -> StoreResult<bool> {
+        let Some(json) = self.with_read_conn(|conn| stored_transport_json(conn, id))? else {
+            return Ok(false);
+        };
+        let transport: McpTransport = parse_json("mcp transport", &json)?;
+        Ok(transport_accounts(id, &transport)
+            .iter()
+            .any(|account| self.secrets().is_session_only(account)))
+    }
+
+    /// Changes the secrets and then the row of MCP server `id`, or neither.
+    ///
+    /// `plan` derives the change from the stored transport; `None` means there is
+    /// nothing to do, and the result is then `false`. It may run more than once.
+    ///
+    /// Keychain calls can wait on an OS prompt, so they (and undoing them) run
+    /// without the database connection: chat messages can still be saved. The
+    /// row is therefore checked again before it is written, and the change starts
+    /// over if another process replaced it in the meantime.
+    fn change_mcp_server(
+        &self,
+        id: &str,
+        plan: impl Fn(Option<&McpTransport>) -> StoreResult<Option<McpChange>>,
+        write_row: impl Fn(&Transaction<'_>, &str) -> StoreResult<()>,
+    ) -> StoreResult<bool> {
+        let _changes = self
+            .mcp_change_lock
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let secrets = self.secrets().as_ref();
+        // Accounts of rows that another process replaced while this one changed
+        // secrets. Undoing may have brought back values that it had deleted.
+        let mut outdated: Vec<String> = Vec::new();
+        loop {
+            let previous = self.with_conn(|conn| stored_transport_json(conn, id))?;
+            let transport: Option<McpTransport> = previous
+                .as_deref()
+                .map(|json| parse_json("mcp transport", json))
+                .transpose()?;
+            let current_accounts = transport
+                .as_ref()
+                .map_or_else(Vec::new, |t| transport_accounts(id, t));
+            let change = plan(transport.as_ref())?;
+            let mut ops = Vec::new();
+            let mut moved = Vec::new();
+            let mut transport_json = None;
+            if let Some(change) = change {
+                ops = change.ops;
+                moved = change.moved;
+                transport_json = Some(change.transport_json);
+            }
+            for account in &outdated {
+                if !current_accounts.contains(account)
+                    && !ops.iter().any(|op| op.account() == account)
+                {
+                    ops.push(SecretOp::Delete(account.clone()));
+                }
+            }
+
+            if ops.is_empty() && transport_json.is_none() {
+                return Ok(false);
+            }
+            let undo = apply_secret_ops(secrets, ops)?;
+            let Some(transport_json) = transport_json else {
+                return Ok(false);
+            };
+            let replaces_plaintext = transport
+                .as_ref()
+                .is_some_and(|t| has_plaintext_credential(id, t));
+            let written = verify_moved(secrets, &moved).and_then(|()| {
+                self.with_conn(|conn| {
+                    with_secure_delete(conn, replaces_plaintext, |conn| {
+                        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                        if stored_transport_json(&tx, id)? != previous {
+                            return Ok(false);
+                        }
+                        write_row(&tx, &transport_json)?;
+                        tx.commit()?;
+                        Ok(true)
+                    })
+                })
+            });
+            match written {
+                Ok(true) => return Ok(true),
+                Ok(false) => {
+                    if undo.roll_back() == RollbackOutcome::SecretLost {
+                        return Err(RollbackOutcome::SecretLost.explain(StoreError::SecretStore(
+                            "the server was changed by another Shale process".into(),
+                        )));
+                    }
+                    outdated.extend(current_accounts);
+                }
+                Err(err) => return Err(undo.roll_back().explain(err)),
+            }
+        }
     }
 
     /// Toggles an MCP server's `enabled` flag without touching or round-tripping
@@ -742,37 +1209,22 @@ impl Store {
 
     /// Deletes an MCP server and its secrets. Returns `false` if absent.
     ///
-    /// Executes the SQLite `DELETE` inside a `BEGIN IMMEDIATE` transaction
-    /// before removing secret-store entries, and rolls back both stores if
-    /// either secret removal or commit fails.
+    /// If either SQLite or the secret store fails, the changes to both are rolled
+    /// back.
     pub fn delete_mcp_server(&self, id: &str) -> StoreResult<bool> {
-        self.with_conn(|conn| {
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let previous: Option<String> = tx
-                .query_row(
-                    "SELECT transport_json FROM mcp_servers WHERE id = ?1",
-                    params![id],
-                    |r| r.get(0),
-                )
-                .optional()?;
-            let Some(json) = previous else {
-                return Ok(false);
-            };
-            let transport: McpTransport = parse_json("mcp transport", &json)?;
-            let changed = tx.execute("DELETE FROM mcp_servers WHERE id = ?1", params![id])?;
-            if changed == 0 {
-                return Ok(false);
-            }
-            let ops = transport_accounts(id, &transport)
-                .into_iter()
-                .map(SecretOp::Delete)
-                .collect();
-            let rollback = apply_secret_ops(self.secrets().as_ref(), ops)?;
-            if let Err(err) = tx.commit() {
-                rollback_secret_ops(self.secrets().as_ref(), rollback);
-                return Err(err.into());
-            }
-            Ok(true)
+        let plan = |previous: Option<&McpTransport>| {
+            Ok(previous.map(|transport| McpChange {
+                ops: transport_accounts(id, transport)
+                    .into_iter()
+                    .map(SecretOp::Delete)
+                    .collect(),
+                moved: Vec::new(),
+                transport_json: String::new(),
+            }))
+        };
+        self.change_mcp_server(id, plan, |tx, _| {
+            tx.execute("DELETE FROM mcp_servers WHERE id = ?1", params![id])?;
+            Ok(())
         })
     }
 }

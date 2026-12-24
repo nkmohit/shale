@@ -2,14 +2,17 @@
 
 use std::collections::HashMap;
 use std::pin::Pin;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use futures::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use shale_core::events::DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS;
 use shale_core::mcp::McpToolSpec;
 use shale_core::provider::{ModelInfo, ModelParams, ProviderKind, TokenUsage};
 use shale_core::tree::Message;
+use shale_core::web_search::WebSearchResult;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::ProviderError;
@@ -17,6 +20,10 @@ use crate::tool_names::{ToolNameMap, ToolRef};
 
 /// Boxed stream of provider parts returned by [`LlmProvider::stream_chat`].
 pub type PartStream = Pin<Box<dyn Stream<Item = Result<StreamPart, ProviderError>> + Send>>;
+
+/// [`FinishReason::Other`] value for a turn the provider paused while running
+/// its own server-side tools. The answer so far is valid but may be incomplete.
+pub const PAUSED_TURN_REASON: &str = "pause_turn";
 
 /// Why the model stopped generating.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -73,6 +80,10 @@ impl FinishReason {
 /// successful stream.
 #[derive(Debug, Clone, PartialEq)]
 pub enum StreamPart {
+    /// The model has started to answer, but the text is held back until it is
+    /// known whether it is reasoning. Sent at most once, before that text, so
+    /// that latency is measured from the arrival of the first token.
+    OutputStarted,
     /// Visible answer text delta.
     Text(String),
     /// Reasoning / thinking text delta.
@@ -92,10 +103,42 @@ pub enum StreamPart {
         arguments: Value,
         provider_state: Option<Value>,
     },
+    /// A web page cited by the provider's own server-side search.
+    WebCitation(WebSearchResult),
+    /// Replay metadata for the rest of this turn only. Follows the `ToolCall`
+    /// parts; store it in [`ChatRequest::replay_state`] under
+    /// `provider_call_id`, replacing any earlier entry, and do not persist it.
+    /// Carries the full content of a response that used native web search.
+    ReplayState {
+        provider_call_id: String,
+        state: Value,
+    },
     /// Final (cumulative) token usage.
     Usage(TokenUsage),
     /// End of the response.
     Finish(FinishReason),
+}
+
+/// Which parts of a request a later request can repeat.
+///
+/// Providers that bill cache writes above the normal input price (Anthropic) use
+/// this to skip writes that nothing could read. Others may ignore it.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum PromptReuse {
+    /// The next turn repeats the whole prompt.
+    #[default]
+    Conversation,
+    /// The system prompt ends in text chosen for this turn, such as retrieved
+    /// passages, so the next turn repeats only what comes before that text.
+    Turn {
+        /// Length of the leading part of `params.system_prompt` that later turns repeat.
+        stable_system_bytes: usize,
+        /// Whether the messages are worth caching for another request of this turn's
+        /// tool loop.
+        cache_messages: bool,
+    },
+    /// Nothing follows this request (Quick Ask, Arena, title generation).
+    OneOff,
 }
 
 /// A provider-agnostic chat completion request.
@@ -112,14 +155,23 @@ pub struct ChatRequest {
     /// Wire-name map for `tools` (kept in sync by [`ChatRequest::with_tools`]).
     pub tool_names: ToolNameMap,
     /// Opaque replay metadata keyed by `provider_call_id`, as previously
-    /// returned in [`StreamPart::ToolCall::provider_state`]. Used to replay
-    /// Anthropic thinking blocks and Gemini thought signatures within a tool loop.
+    /// returned in [`StreamPart::ToolCall::provider_state`] or
+    /// [`StreamPart::ReplayState`]. Used to replay Anthropic thinking and web
+    /// search blocks and Gemini thought signatures within a tool loop.
     pub replay_state: HashMap<String, Value>,
     /// Optional discovered per-model output token ceiling from model discovery
     /// (`ModelInfo.max_output_tokens`). Providers that must send an explicit
     /// `max_tokens` field on every wire request (such as Anthropic) prefer this
     /// over hardcoded family heuristics when `params.max_tokens` is unset.
     pub discovered_max_output_tokens: Option<u32>,
+    /// Ask the provider to run its own server-side web search. Only set this
+    /// when [`LlmProvider::supports_native_web_search`] returns `true`.
+    pub native_web_search: bool,
+    /// How much of this prompt later requests can repeat.
+    pub prompt_reuse: PromptReuse,
+    /// Longest wait for response headers on each HTTP attempt. Separate from
+    /// the per-chunk idle timeout, which only starts once headers arrive.
+    pub response_header_timeout: Duration,
 }
 
 impl ChatRequest {
@@ -134,6 +186,11 @@ impl ChatRequest {
             tool_names: ToolNameMap::default(),
             replay_state: HashMap::new(),
             discovered_max_output_tokens: None,
+            native_web_search: false,
+            prompt_reuse: PromptReuse::default(),
+            response_header_timeout: Duration::from_secs(u64::from(
+                DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS,
+            )),
         }
     }
 
@@ -152,6 +209,13 @@ impl ChatRequest {
         self
     }
 
+    /// Declares how much of this prompt later requests can repeat.
+    #[must_use]
+    pub const fn with_prompt_reuse(mut self, reuse: PromptReuse) -> Self {
+        self.prompt_reuse = reuse;
+        self
+    }
+
     /// Attaches a discovered per-model output token limit from model discovery.
     /// Zero values are treated as unknown (`None`).
     #[must_use]
@@ -160,6 +224,20 @@ impl ChatRequest {
             Some(n) if n > 0 => Some(n),
             _ => None,
         };
+        self
+    }
+
+    /// Enables or disables the provider's server-side web search.
+    #[must_use]
+    pub const fn with_native_web_search(mut self, enabled: bool) -> Self {
+        self.native_web_search = enabled;
+        self
+    }
+
+    /// Overrides how long each HTTP attempt may wait for response headers.
+    #[must_use]
+    pub const fn with_response_header_timeout(mut self, timeout: Duration) -> Self {
+        self.response_header_timeout = timeout;
         self
     }
 
@@ -182,6 +260,11 @@ impl ChatRequest {
 pub trait LlmProvider: Send + Sync {
     /// Provider family implemented by this client.
     fn kind(&self) -> ProviderKind;
+
+    /// Whether this endpoint can run its own web search for `model`.
+    fn supports_native_web_search(&self, _model: &str) -> bool {
+        false
+    }
 
     /// Lists models available from this provider.
     async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError>;

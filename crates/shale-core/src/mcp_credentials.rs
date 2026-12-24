@@ -94,24 +94,35 @@ pub fn arg_credentials(args: &[String]) -> Vec<String> {
 /// Such an argument cannot be completed from the keychain. Its surrounding text
 /// was edited (for example the host next to a password), it was never stored, or
 /// the flag that marks it as a credential (`--token`) was removed or renamed.
-/// Without that flag the restored value would no longer be recognised and masked.
+/// A credential entered for one flag is not a value for another one.
 #[must_use]
 pub fn first_unresolved_arg(previous: &[String], next: &[String]) -> Option<usize> {
-    let follows_secret_flag = |args: &[String], index: usize| {
-        index
-            .checked_sub(1)
-            .and_then(|i| args.get(i))
-            .is_some_and(|flag| is_secret_flag(flag))
-    };
     let masked = mask_args(previous);
     next.iter().enumerate().position(|(index, arg)| {
         placeholder_arg_index(arg).is_some_and(|source| {
             masked.get(source) != Some(arg)
-                || (*arg == arg_placeholder(source)
-                    && follows_secret_flag(previous, source)
-                    && !follows_secret_flag(next, index))
+                || secret_flag_before(previous, source) != secret_flag_before(next, index)
         })
     })
+}
+
+/// The flag that marks the argument at `index` as a credential, if there is one.
+fn secret_flag_before(args: &[String], index: usize) -> Option<&str> {
+    let flag = args.get(index.checked_sub(1)?)?;
+    is_secret_flag(flag).then_some(flag.as_str())
+}
+
+/// Returns `args` with every [`arg_placeholder`] naming the position it is at
+/// now, as in the masked form of the arguments once they are saved.
+#[must_use]
+pub fn renumber_arg_placeholders(args: &[String]) -> Vec<String> {
+    args.iter()
+        .enumerate()
+        .map(|(index, arg)| match placeholder_arg_index(arg) {
+            Some(source) => arg.replace(&arg_placeholder(source), &arg_placeholder(index)),
+            None => arg.clone(),
+        })
+        .collect()
 }
 
 /// Returns `url` with token-like path segments replaced by
@@ -119,13 +130,17 @@ pub fn first_unresolved_arg(previous: &[String], next: &[String]) -> Option<usiz
 #[must_use]
 pub fn mask_url_path(url: &str) -> String {
     let path = url_path_range(url);
-    let spans = path_spans(&url[path.clone()], path.start);
+    let spans = path_spans(&url[path.clone()], path.start, PathKind::Endpoint);
     replace_spans(url, &spans, REDACTED_PLACEHOLDER)
 }
 
 /// [`mask_url_path`] for a bare path component.
 pub(crate) fn mask_path(path: &str) -> String {
-    replace_spans(path, &path_spans(path, 0), REDACTED_PLACEHOLDER)
+    replace_spans(
+        path,
+        &path_spans(path, 0, PathKind::Endpoint),
+        REDACTED_PLACEHOLDER,
+    )
 }
 
 /// Credential strings found in the path of `url`, for scrubbing logs and errors.
@@ -133,7 +148,7 @@ pub(crate) fn mask_path(path: &str) -> String {
 pub fn url_path_credentials(url: &str) -> Vec<String> {
     let path = url_path_range(url);
     let mut found = Vec::new();
-    for span in path_spans(&url[path.clone()], path.start) {
+    for span in path_spans(&url[path.clone()], path.start, PathKind::Endpoint) {
         push_variants(&url[span], &mut found);
     }
     found
@@ -167,6 +182,12 @@ fn push_variants(secret: &str, out: &mut Vec<String>) {
     }
     for variant in variants {
         out.push(variant.to_owned());
+        // A credential inside a JSON argument is echoed without its escapes.
+        if variant.contains('\\')
+            && let Ok(unescaped) = serde_json::from_str::<String>(&format!("\"{variant}\""))
+        {
+            out.push(unescaped);
+        }
         if let Some(decoded) = percent_decode(variant) {
             out.push(decoded);
         }
@@ -234,7 +255,7 @@ fn merge_spans(mut spans: Vec<Range<usize>>) -> Vec<Range<usize>> {
 }
 
 /// Records `range` unless it is empty, already masked, or a variable reference
-/// such as `${TOKEN}` that holds no credential itself.
+/// such as `${TOKEN}` or `Bearer ${TOKEN}` that holds no credential itself.
 fn push_span(text: &str, range: Range<usize>, out: &mut Vec<Range<usize>>) {
     let value = &text[range.clone()];
     if !value.trim().is_empty() && !is_variable_reference(value) && value != REDACTED_PLACEHOLDER {
@@ -244,11 +265,30 @@ fn push_span(text: &str, range: Range<usize>, out: &mut Vec<Range<usize>>) {
 
 fn is_variable_reference(value: &str) -> bool {
     let value = value.trim().trim_matches(['"', '\'']);
+    let value = auth_scheme_len(value).map_or(value, |len| value[len..].trim_start());
     let Some(name) = value.strip_prefix('$') else {
         return false;
     };
-    (name.starts_with('{') && name.find('}') == Some(name.len() - 1))
-        || name.starts_with("env:")
+    let is_word = |text: &str| {
+        !text.is_empty()
+            && text
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.'))
+    };
+    let braced = name
+        .strip_prefix('{')
+        .and_then(|name| name.strip_suffix('}'));
+    if let Some(name) = braced {
+        // `${NAME}` and `${input:some-id}`. A shell default such as
+        // `${TOKEN:-value}` or `${TOKEN-value}` can hold the credential itself.
+        return match name.split_once(':') {
+            Some((kind, name)) => {
+                is_word(kind) && !name.starts_with('-') && is_word(&name.replace('-', "_"))
+            }
+            None => is_word(name),
+        };
+    }
+    name.starts_with("env:")
         || (!name.is_empty()
             && name
                 .bytes()
@@ -279,6 +319,14 @@ fn is_secret_name(name: &str) -> bool {
         return false;
     }
     let lower = name.to_ascii_lowercase();
+    // `--no-auth` switches something off and takes no credential.
+    if ["no", "disable", "skip", "without"].iter().any(|word| {
+        lower
+            .strip_prefix(word)
+            .is_some_and(|rest| rest.starts_with(['-', '_']))
+    }) {
+        return false;
+    }
     const SUFFIXES: &[&str] = &[
         "key",
         "token",
@@ -305,19 +353,27 @@ fn has_token_prefix(value: &str) -> bool {
     value.len() >= MIN_PREFIXED_TOKEN_LEN && TOKEN_PREFIXES.iter().any(|p| value.starts_with(p))
 }
 
-fn has_auth_scheme(value: &str) -> bool {
-    ["bearer ", "basic "].iter().any(|scheme| {
-        value
-            .get(..scheme.len())
-            .is_some_and(|head| head.eq_ignore_ascii_case(scheme))
+/// Length of a leading `Bearer ` or `Basic `.
+fn auth_scheme_len(value: &str) -> Option<usize> {
+    ["bearer ", "basic "].iter().find_map(|scheme| {
+        let head = value.get(..scheme.len())?;
+        head.eq_ignore_ascii_case(scheme).then_some(scheme.len())
     })
 }
 
 /// Finds credentials in free-form argument text: `name=value`, `Header: value`,
-/// URLs, key/value connection strings, and bare vendor tokens.
+/// URLs, key/value connection strings, JSON, and bare vendor tokens.
 fn scan_text(text: &str, range: Range<usize>, out: &mut Vec<Range<usize>>) {
     let part = &text[range.clone()];
-    if has_auth_scheme(part) || (has_token_prefix(part) && !part.contains(char::is_whitespace)) {
+    if part.trim_start().starts_with(['{', '[']) {
+        scan_json(text, range.clone(), out);
+        // Also finds a URL outside quotes, if this is not really JSON.
+        scan_urls(text, range, out);
+        return;
+    }
+    if auth_scheme_len(part).is_some()
+        || (has_token_prefix(part) && !part.contains(char::is_whitespace))
+    {
         push_span(text, range, out);
         return;
     }
@@ -344,6 +400,65 @@ fn scan_text(text: &str, range: Range<usize>, out: &mut Vec<Range<usize>>) {
     scan_words(text, range, out);
 }
 
+/// Scans a configuration passed as JSON (`--config '{"token": "..."}'`). Values
+/// are masked inside their quotes, so the text stays readable. Works on the raw
+/// text because the credentials have to be located in it, and accepts malformed
+/// input.
+fn scan_json(text: &str, range: Range<usize>, out: &mut Vec<Range<usize>>) {
+    let bytes = text.as_bytes();
+    // Whether the values that follow belong to a key named like a credential.
+    // `outer` keeps that of the enclosing arrays and objects.
+    let mut is_secret = false;
+    let mut outer: Vec<(bool, bool)> = Vec::new();
+    let mut last_string = 0..0;
+    let mut pos = range.start;
+    while pos < range.end {
+        match bytes[pos] {
+            open @ (b'{' | b'[') => {
+                outer.push((open == b'[', is_secret));
+                is_secret &= open == b'[';
+            }
+            b'}' | b']' => is_secret = outer.pop().is_some_and(|(_, secret)| secret),
+            b',' => {
+                is_secret = outer
+                    .last()
+                    .is_some_and(|(is_array, secret)| *is_array && *secret);
+            }
+            b':' => is_secret = is_secret_name(&text[last_string.clone()]),
+            b'"' => {
+                let start = pos + 1;
+                pos = start;
+                while pos < range.end && bytes[pos] != b'"' {
+                    pos += if bytes[pos] == b'\\' { 2 } else { 1 };
+                }
+                pos = pos.min(range.end);
+                last_string = start..pos;
+                let is_key = text[(pos + 1).min(range.end)..range.end]
+                    .trim_start()
+                    .starts_with(':');
+                if is_secret {
+                    push_span(text, start..pos, out);
+                } else if !is_key {
+                    scan_text(text, start..pos, out);
+                }
+            }
+            b if b.is_ascii_whitespace() => {}
+            _ => {
+                let start = pos;
+                while pos < range.end && !matches!(bytes[pos], b',' | b'}' | b']' | b':' | b'"') {
+                    pos += 1;
+                }
+                let value = text[start..pos].trim_end();
+                if is_secret && !matches!(value, "true" | "false" | "null") {
+                    push_span(text, start..start + value.len(), out);
+                }
+                continue;
+            }
+        }
+        pos += 1;
+    }
+}
+
 fn scan_urls(text: &str, range: Range<usize>, out: &mut Vec<Range<usize>>) {
     let mut cursor = range.start;
     while let Some(found) = text[cursor..range.end].find("://") {
@@ -352,16 +467,62 @@ fn scan_urls(text: &str, range: Range<usize>, out: &mut Vec<Range<usize>>) {
         let end = text[start..range.end]
             .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>'))
             .map_or(range.end, |len| start + len);
-        let is_http = ["http", "https", "ws", "wss"]
+        let scheme = &text[range.start..scheme_end];
+        let path_kind = if !["http", "https", "ws", "wss"]
             .iter()
-            .any(|scheme| text[range.start..scheme_end].ends_with(scheme));
-        scan_url(text, start..end, is_http, out);
+            .any(|name| scheme.ends_with(name))
+        {
+            None
+        } else if scheme.ends_with("git+https")
+            || scheme.ends_with("git+http")
+            || is_package_url(&text[start..end])
+        {
+            Some(PathKind::Package)
+        } else {
+            Some(PathKind::Endpoint)
+        };
+        scan_url(text, start..end, path_kind, out);
         cursor = end;
     }
 }
 
-/// Scans a URL from its authority to its end.
-fn scan_url(text: &str, range: Range<usize>, is_http: bool, out: &mut Vec<Range<usize>>) {
+/// `true` for the address of a package or repository, given from its authority
+/// on. Names and versions there look like tokens but are ordinary configuration.
+fn is_package_url(rest: &str) -> bool {
+    const HOSTS: &[&str] = &[
+        "github.com",
+        "githubusercontent.com",
+        "gitlab.com",
+        "bitbucket.org",
+        "codeberg.org",
+        "npmjs.org",
+        "pythonhosted.org",
+        "pypi.org",
+        "crates.io",
+        "jsr.io",
+    ];
+    const FILE_SUFFIXES: &[&str] = &[
+        ".git", ".tgz", ".tar.gz", ".zip", ".whl", ".jar", ".mcpb", ".dxt",
+    ];
+    let rest = &rest[..rest.find(['?', '#']).unwrap_or(rest.len())];
+    let (authority, path) = rest.split_once('/').unwrap_or((rest, ""));
+    let host = authority.rsplit('@').next().unwrap_or(authority);
+    let host = host.split(':').next().unwrap_or(host).to_ascii_lowercase();
+    HOSTS.iter().any(|known| {
+        host.strip_suffix(known)
+            .is_some_and(|sub| sub.is_empty() || sub.ends_with('.'))
+    }) || FILE_SUFFIXES.iter().any(|suffix| path.ends_with(suffix))
+        || path.contains("/releases/download/")
+}
+
+/// Scans a URL from its authority to its end. `path_kind` is `None` unless the
+/// URL is a web address.
+fn scan_url(
+    text: &str,
+    range: Range<usize>,
+    path_kind: Option<PathKind>,
+    out: &mut Vec<Range<usize>>,
+) {
     let rest = &text[range.clone()];
     let authority_len = rest.find(['/', '?', '#']).unwrap_or(rest.len());
     let authority = &rest[..authority_len];
@@ -378,8 +539,15 @@ fn scan_url(text: &str, range: Range<usize>, is_http: bool, out: &mut Vec<Range<
         }
     });
     if let Some(len) = userinfo_len {
-        let password = rest[..len].split_once(':').map_or("", |(_, p)| p);
-        if !is_variable_reference(password) {
+        let userinfo = &rest[..len];
+        let password = userinfo.split_once(':').map(|(_, password)| password);
+        // Alone, `git@` or a database user is a name. A web address has a token
+        // there instead.
+        let is_credential = match password {
+            Some(password) => !is_variable_reference(password),
+            None => (path_kind.is_some() && userinfo != "git") || has_token_prefix(userinfo),
+        };
+        if is_credential {
             push_span(text, range.start..range.start + len, out);
         }
     }
@@ -387,8 +555,8 @@ fn scan_url(text: &str, range: Range<usize>, is_http: bool, out: &mut Vec<Range<
     let tail_start = range.start + userinfo_len.map_or(authority_len, |len| len.max(authority_len));
     let tail = &text[tail_start..range.end];
     let query_start = tail_start + tail.find(['?', '#']).unwrap_or(tail.len());
-    if is_http {
-        out.extend(path_spans(&text[tail_start..query_start], tail_start));
+    if let Some(kind) = path_kind {
+        out.extend(path_spans(&text[tail_start..query_start], tail_start, kind));
     }
     let mut start = query_start;
     for pair in text[query_start..range.end].split(['?', '&', ';', '#']) {
@@ -483,8 +651,18 @@ fn url_path_range(url: &str) -> Range<usize> {
     start..end
 }
 
+/// What the path of a web address stands for.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PathKind {
+    /// A service, whose path may contain a generated token.
+    Endpoint,
+    /// A package or repository. Only a marked secret or a vendor token counts.
+    Package,
+}
+
 /// Finds credential segments in a URL path starting at byte `offset`.
-fn path_spans(path: &str, offset: usize) -> Vec<Range<usize>> {
+fn path_spans(path: &str, offset: usize, kind: PathKind) -> Vec<Range<usize>> {
+    let is_endpoint = kind == PathKind::Endpoint;
     let mut spans = Vec::new();
     let mut start = offset;
     let mut after_marker = false;
@@ -494,11 +672,11 @@ fn path_spans(path: &str, offset: usize) -> Vec<Range<usize>> {
         let is_secret = segment != REDACTED_PLACEHOLDER
             && ((after_marker && segment.len() >= 6)
                 || has_token_prefix(segment)
-                || is_opaque_segment(segment));
+                || (is_endpoint && is_opaque_segment(segment)));
         if is_secret {
             spans.push(start..start + segment.len());
         }
-        after_marker = !is_secret && (segment == "s" || is_secret_name(segment));
+        after_marker = !is_secret && (segment == "s" || (is_endpoint && is_secret_name(segment)));
         start += segment.len() + 1;
     }
     spans
@@ -576,6 +754,34 @@ mod tests {
             ),
             (&["ghp_FAKEFAKEFAKEFAKE"], &["[REDACTED:0]"]),
             (
+                &[
+                    "--config",
+                    r#"{"api": {"token": "fa\"ke", "n": 1}, "url": "x"}"#,
+                ],
+                &[
+                    "--config",
+                    r#"{"api": {"token": "[REDACTED:1]", "n": 1}, "url": "x"}"#,
+                ],
+            ),
+            (
+                &[r#"--config={"password": 1234, "auth": ["fake"], "db": "pg://u:fake@h"}"#],
+                &[
+                    r#"--config={"password": [REDACTED:0], "auth": ["[REDACTED:0]"], "db": "pg://[REDACTED:0]@h"}"#,
+                ],
+            ),
+            (
+                &["--header", "Authorization: Bearer ${TOKEN:-fake}"],
+                &["--header", "Authorization: [REDACTED:1]"],
+            ),
+            (
+                &["git+https://fake@github.com/org/repo"],
+                &["git+https://[REDACTED:0]@github.com/org/repo"],
+            ),
+            (
+                &["https://files.example/s/fakefake/server.tgz"],
+                &["https://files.example/s/[REDACTED:0]/server.tgz"],
+            ),
+            (
                 &["-c", "exec server --token fake --port 80"],
                 &["-c", "exec server --token [REDACTED:1] --port 80"],
             ),
@@ -606,6 +812,22 @@ mod tests {
             "http://[::1]:8080/mcp",
             "postgresql://db:5432/prod?sslmode=require",
             "sk-learn",
+            // Package sources (#754).
+            "git+https://github.com/org/mcp-server-foo@v1.2.0",
+            "git+https://github.com/GoogleCloudPlatform/mcp-toolbox",
+            "git+https://git.example.com/GoogleCloudPlatform/mcp-auth/tools-v1.2.3-beta",
+            "git+ssh://git@git.example.com/org/my-mcp-server-1.2.3",
+            "https://github.com/org/repo/releases/download/v1.2.3/my-package-1.2.3.tgz",
+            "https://git.example.com/org/repo/releases/download/v1.2.3-beta.1/my-package-1.2.3",
+            // The token is in the environment.
+            "--header",
+            "Authorization: Bearer ${AUTH_TOKEN}",
+            "Authorization:${AUTH_HEADER}",
+            "--token",
+            "${input:my-token-id}",
+            "--no-auth",
+            "/data/dir",
+            r#"{"mode": "fast", "token": "${TOKEN}", "auth": true, "paths": ["/a", "b"]}"#,
             "C:\\tools\\server.exe",
             "",
         ]);
@@ -629,12 +851,14 @@ mod tests {
     #[test]
     fn placeholders_resolve_only_against_the_unmodified_argument() {
         let previous = args(&["--token", "fake", "postgresql://u:fake@db/x"]);
-        let moved = args(&[
-            "postgresql://[REDACTED:2]@db/x",
-            "--api-key",
-            "[REDACTED:1]",
-        ]);
+        let moved = args(&["postgresql://[REDACTED:2]@db/x", "--token", "[REDACTED:1]"]);
         assert_eq!(first_unresolved_arg(&previous, &moved), None);
+        assert_eq!(
+            renumber_arg_placeholders(&moved),
+            args(&["postgresql://[REDACTED:0]@db/x", "--token", "[REDACTED:2]"])
+        );
+        let other_flag = args(&["--api-key", "[REDACTED:1]"]);
+        assert_eq!(first_unresolved_arg(&previous, &other_flag), Some(1));
         let without_flag = args(&["--verbose", "[REDACTED:1]"]);
         assert_eq!(first_unresolved_arg(&previous, &without_flag), Some(1));
         let new_host = args(&["postgresql://[REDACTED:2]@elsewhere/x"]);
@@ -685,6 +909,10 @@ mod tests {
             "password='open",
             "\\",
             "$",
+            "{\"token\":\"\\",
+            "[{\"é\\é",
+            "{\"token\":é}",
+            "]}:,",
         ] {
             let list = args(&[input, "--token", input]);
             let masked = mask_args(&list);

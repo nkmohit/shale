@@ -22,25 +22,40 @@ workspace = true
 
 [dependencies]
 anyhow.workspace = true
+base64.workspace = true
 chrono.workspace = true
 dirs.workspace = true
+flate2.workspace = true
 futures.workspace = true
 gpui-kit.workspace = true
+image = { workspace = true, features = ["gif", "jpeg", "webp"] }
 serde_json.workspace = true
 shale-core.workspace = true
 shale-mcp.workspace = true
 shale-providers.workspace = true
 shale-store.workspace = true
 shale-ui.workspace = true
-tokio.workspace = true
+tokio = { workspace = true, features = ["signal"] }
 tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
+# Stay on the ashpd line (and runtime feature) that gpui-kit uses, so that no
+# second zbus 5 stack is linked.
+ashpd = { version = "0.13", default-features = false, features = ["async-io", "global_shortcuts"] }
 x11rb = "0.13.2"
+
+[build-dependencies]
+embed-resource = "3.0"
 
 [dev-dependencies]
 rusqlite.workspace = true
+gpui-kit = { workspace = true, features = ["test-support"] }
 shale-bench = { path = "../shale-bench" }
+minisign.workspace = true
 tempfile.workspace = true
+
+[target.'cfg(target_os = "linux")'.dev-dependencies]
+# The `bus-impl` feature lets the portal tests play the session bus.
+zbus = { version = "5.19", default-features = false, features = ["async-io", "bus-impl"] }
