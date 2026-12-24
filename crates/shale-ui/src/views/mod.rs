@@ -7,7 +7,6 @@ mod artifact_pane;
 mod composer;
 pub(crate) mod composer_drafts;
 mod empty_state;
-mod held_enter;
 mod inspector;
 pub mod overlays;
 mod quick_ask;
@@ -51,7 +50,6 @@ use shale_core::{
 
 use self::approval_keys::{ApprovalKeyGuard, platform_reports_repeat};
 pub use self::approval_keys::{KeyRepeatProbe, set_key_repeat_probe};
-use self::held_enter::EnterPress;
 use crate::actions::{
     ApprovePendingTool, AttachFile, CompactActiveBranch, CopyActiveArtifact, CycleArtifactViewMode,
     CyclePaneNext, CyclePanePrev, DenyPendingTool, DismissOverlay, EditAndBranch, FocusSearch,
@@ -980,12 +978,6 @@ impl ShaleRootView {
         let root_window = window.window_handle();
         subscriptions.push(cx.intercept_keystrokes(move |event, window, cx| {
             if window.window_handle() == root_window {
-                // Before the guard records this press.
-                let is_repeat = ApprovalKeyGuard::current(cx)
-                    .is_repeat(&event.keystroke, platform_reports_repeat(cx));
-                if event.keystroke.key == "enter" && EnterPress::record(is_repeat, window, cx) {
-                    cx.stop_propagation();
-                }
                 let _ = root_view.update(cx, |this, cx| {
                     this.track_approval_key_press(&event.keystroke, cx);
                 });
@@ -4840,11 +4832,6 @@ impl ShaleRootView {
         cx: &mut Context<Self>,
     ) {
         let ks = &event.keystroke;
-        // GPUI still calls the first listener for a key press that an interceptor has stopped.
-        if ks.key == "enter" && EnterPress::is_ignored(cx) {
-            cx.stop_propagation();
-            return;
-        }
         let plain = !ks.modifiers.control
             && !ks.modifiers.platform
             && !ks.modifiers.alt

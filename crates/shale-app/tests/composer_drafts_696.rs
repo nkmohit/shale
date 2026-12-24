@@ -433,7 +433,8 @@ async fn a_chat_gets_its_automatic_title_only_with_the_message() {
     })
     .await;
     assert!(saved);
-    assert!(fixture.stored(Some(fixture.chat)).is_empty());
+    let draft = fixture.stored(Some(fixture.chat)).text;
+    assert_eq!(draft, "Plan the garden party", "only the rejected one");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

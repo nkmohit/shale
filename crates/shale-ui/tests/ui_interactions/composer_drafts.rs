@@ -551,8 +551,8 @@ fn the_platform_repeat_mark_replaces_a_lost_release_of_enter(cx: &mut TestAppCon
     .unwrap();
     enter_key(true, handle, cx);
     cx.update_window(handle.into(), |_, window, cx| {
-        window.render_frame(cx);
-        window.input("typed", cx);
+        let composer = view.read(cx).composer_input().clone();
+        composer.update(cx, |input, cx| input.set_value("typed", window, cx));
     })
     .unwrap();
     IS_REPEAT.store(true, Ordering::Relaxed);

@@ -106,16 +106,6 @@ impl ApprovalKeyGuard {
         self.used_since_modifier_press = false;
     }
 
-    /// Whether a press of Enter or Backspace that is not recorded yet repeats one that was not
-    /// released, with or without the modifier.
-    pub(super) fn is_repeat(
-        mut self,
-        keystroke: &Keystroke,
-        platform_repeat: Option<bool>,
-    ) -> bool {
-        platform_repeat.unwrap_or_else(|| self.down.entry(&keystroke.key).is_some_and(|down| *down))
-    }
-
     /// Records a key press, whatever that press goes on to do. `platform_repeat` is the answer of
     /// the [`KeyRepeatProbe`].
     pub(super) fn press(
