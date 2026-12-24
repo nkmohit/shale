@@ -104,6 +104,9 @@ async fn collect_output(
                 output.hit_token_limit = reason == FinishReason::Length;
                 output.refused = matches!(reason, FinishReason::ContentFilter(_));
             }
+            Ok(StreamPart::TextWasReasoning) => {
+                output.reasoning.push_str(&std::mem::take(&mut output.text));
+            }
             // Usage parts are cumulative, so the last one of a request wins.
             Ok(StreamPart::Usage(usage)) => {
                 reported.truncate(earlier_requests);
@@ -112,6 +115,10 @@ async fn collect_output(
             Ok(_) => {}
             Err(err) => output.error = Some(err.to_string()),
         }
+    }
+    // The model stopped after its reasoning, so there is no answer.
+    if output.text.trim_end().ends_with("</think>") {
+        output.reasoning.push_str(&std::mem::take(&mut output.text));
     }
     Ok(output)
 }

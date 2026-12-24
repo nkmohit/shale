@@ -399,6 +399,36 @@ pub struct Message {
     pub status: MessageStatus,
 }
 
+/// Moves `content` from byte `from` to the end of `reasoning`.
+///
+/// A model that streams `reasoning…</think>answer` without an opening tag shows
+/// only at the closing tag that its text so far was reasoning. As in a complete
+/// `<think>` block, line breaks before the reasoning are dropped, and blank
+/// reasoning is dropped entirely. Does nothing if `from` is not a character
+/// boundary inside `content`.
+pub fn move_text_to_reasoning(content: &mut String, reasoning: &mut Option<String>, from: usize) {
+    if !content.is_char_boundary(from) {
+        return;
+    }
+    // Taking the whole buffer avoids copying a long text.
+    let mut moved = if from == 0 {
+        std::mem::take(content)
+    } else {
+        let tail = content[from..].to_owned();
+        content.truncate(from);
+        tail
+    };
+    if moved.trim().is_empty() {
+        return;
+    }
+    let line_breaks = moved.len() - moved.trim_start_matches(['\n', '\r']).len();
+    moved.drain(..line_breaks);
+    match reasoning {
+        Some(reasoning) => reasoning.push_str(&moved),
+        None => *reasoning = Some(moved),
+    }
+}
+
 impl Message {
     /// Creates a completed user message.
     #[must_use]

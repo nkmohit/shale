@@ -108,6 +108,14 @@ impl ArenaSession {
         Ok(())
     }
 
+    /// Moves the text of `column_index` to its reasoning, after a closing tag
+    /// showed what it was.
+    pub fn move_text_to_reasoning(&mut self, column_index: usize) {
+        if let Some(col) = self.columns.get_mut(column_index) {
+            crate::tree::move_text_to_reasoning(&mut col.content, &mut col.reasoning, 0);
+        }
+    }
+
     /// Marks `column_index` as the user-selected winner of this comparison.
     pub fn pick_winner(&mut self, column_index: usize) -> CoreResult<()> {
         if column_index >= self.columns.len() {

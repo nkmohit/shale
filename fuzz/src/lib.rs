@@ -149,6 +149,8 @@ fn flatten_think(segments: Vec<ThinkSegment>) -> (String, String) {
         match seg {
             ThinkSegment::Text(s) => text.push_str(&s),
             ThinkSegment::Reasoning(s) => reasoning.push_str(&s),
+            // The text so far turned out to be reasoning, as `</think>` without an opening tag shows.
+            ThinkSegment::TextWasReasoning => reasoning.push_str(&std::mem::take(&mut text)),
         }
     }
     (text, reasoning)

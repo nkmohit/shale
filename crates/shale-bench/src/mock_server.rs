@@ -1344,7 +1344,8 @@ async fn consume_single_column(
                 coalesced_flushes += 1;
                 flush_cpu_samples_ms.push(cpu_ms);
             }
-            CoalescedEvent::OutputStarted => {}
+            // The benchmark server sends no think tags.
+            CoalescedEvent::TextWasReasoning => {}
             CoalescedEvent::ToolCall { .. } => {
                 tool_calls_received += 1;
             }

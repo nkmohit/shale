@@ -82,7 +82,7 @@ use crate::theme::{
 pub type NewWindowCallback = Arc<dyn Fn(Option<ConversationId>) + Send + Sync>;
 
 /// Help shown next to the Reasoning level in the Inspector and the preset editor.
-pub(crate) const REASONING_LEVEL_HINT: &str = "Set a level for models that can reason. If a local model shows its reasoning in the answer, a level can separate the two, but text may then appear later. If replies stop streaming, choose Off.";
+pub(crate) const REASONING_LEVEL_HINT: &str = "How much a model that can reason should think before it answers. With Off, Shale does not ask for reasoning, but some models reason anyway.";
 
 /// Returns a persistent, keyed [`FocusHandle`] for custom interactive controls so they participate
 /// in Tab focus traversal and keyboard activation (`Enter` / `Space`).
@@ -4348,6 +4348,7 @@ impl ShaleRootView {
     pub(crate) fn cancel_quick_ask(&mut self, cx: &mut Context<Self>) {
         if self.state.quick_ask.is_streaming || self.state.quick_ask.active_request_id.is_some() {
             let request_id = self.state.quick_ask.active_request_id.take();
+            self.state.quick_ask.stopped_request_id = request_id;
             self.state.quick_ask.is_streaming = false;
             self.state.quick_ask.response_status = Some(shale_core::MessageStatus::Cancelled);
             self.emit_command(AppCommand::CancelQuickAsk {

@@ -97,7 +97,7 @@ async fn openai_split_multibyte_utf8_empty_choices_usage_and_parallel_tools() {
             StreamPart::WebCitation(page) => panic!("unexpected citation: {page:?}"),
             StreamPart::ReplayState { state, .. } => panic!("unexpected replay state: {state}"),
             StreamPart::Finish(f) => finish = Some(f),
-            StreamPart::OutputStarted | StreamPart::Reasoning(_) => {}
+            StreamPart::TextWasReasoning | StreamPart::Reasoning(_) => {}
         }
     }
 

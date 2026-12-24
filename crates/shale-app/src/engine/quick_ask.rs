@@ -1,7 +1,6 @@
 use std::sync::Arc;
 use std::time::Instant;
 
-use futures::StreamExt as _;
 use shale_core::{
     Conversation, ConversationId, CoreEvent, Message, MessageStatus, ModelParams,
     NotificationLevel, PresetId, ProviderId, ProviderKind, ResponseLatency, TokenUsage,
@@ -14,6 +13,7 @@ use shale_store::Store;
 use tokio_util::sync::CancellationToken;
 
 use super::assistant_stream::{AssistantStreamParams, spawn_assistant_stream};
+use super::streaming::next_stream_event;
 use super::titles::derive_conversation_title;
 use super::turns::status_for_finish;
 use super::*;
@@ -247,13 +247,8 @@ pub(super) async fn run_quick_ask_stream(
     // `Some(error)` when the provider failed, `None` when the stream ended or
     // was cancelled. Every exit falls through to the recording step below.
     let failure = loop {
-        let item = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => break None,
-            next_item = stream.next() => match next_item {
-                Some(item) => item,
-                None => break None,
-            },
+        let Some(item) = next_stream_event(&mut stream, &cancel).await else {
+            break None;
         };
         match item {
             Ok(CoalescedEvent::Delta(delta)) => {
@@ -274,13 +269,17 @@ pub(super) async fn run_quick_ask_stream(
                 final_latency = Some(summary.latency);
                 finish_reason = Some(summary.finish_reason);
             }
+            Ok(CoalescedEvent::TextWasReasoning) => {
+                state.emit(CoreEvent::QuickAskTextWasReasoning {
+                    window_id: req.window_id,
+                    request_id: req.request_id,
+                });
+            }
             Ok(
                 CoalescedEvent::ToolCall { .. }
                 | CoalescedEvent::WebCitation(_)
                 | CoalescedEvent::ReplayState { .. },
             ) => {}
-            // The summary's latency already accounts for it.
-            Ok(CoalescedEvent::OutputStarted) => {}
             Err(err) => break Some(err),
         }
     };

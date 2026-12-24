@@ -6,11 +6,12 @@
 
 use std::sync::{Arc, LazyLock};
 
+use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::highlighter::{HighlightTheme, HighlightThemeStyle};
 use gpui_kit::component::{ActiveTheme as _, Theme, ThemeColor, ThemeMode, box_shadow};
 use gpui_kit::{
-    AnyView, App, BoxShadow, Div, FontFeatures, FontId, FontWeight, Hsla, Rgba, SharedString,
-    Styled as _, TextSystem, Window, div, font, hsla, prelude::*, px, rgb, rgba,
+    AnyView, App, BoxShadow, Div, FontFeatures, FontId, FontWeight, Hsla, Pixels, Rgba,
+    SharedString, Styled as _, TextSystem, Window, div, font, hsla, prelude::*, px, rgb, rgba,
 };
 use serde_json::json;
 use shale_core::{
@@ -1261,12 +1262,28 @@ pub fn platform_shortcut(mac: &'static str, non_mac: &'static str) -> &'static s
     }
 }
 
+/// Widest a text tooltip may get before its text wraps.
+const TOOLTIP_MAX_WIDTH: Pixels = px(320.);
+
 /// Builds a text tooltip the way the GPUI `Tooltip` example does.
+///
+/// Without a maximum width, GPUI lays a long text out on one line, which is cut off
+/// at the edge of the window.
 pub fn text_tooltip(
     text: impl Into<SharedString>,
 ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     let text = text.into();
-    move |window, cx| gpui_kit::component::tooltip::Tooltip::new(text.clone()).build(window, cx)
+    move |window, cx| {
+        let text = text.clone();
+        gpui_kit::component::tooltip::Tooltip::element(move |_, _| {
+            div()
+                .id("text-tooltip")
+                .test_support()
+                .max_w(TOOLTIP_MAX_WIDTH)
+                .child(text.clone())
+        })
+        .build(window, cx)
+    }
 }
 
 /// Renders a crisp Shale keycap chip (`18px` height, `11px` medium tabular mono, nowrap).
