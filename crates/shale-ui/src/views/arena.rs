@@ -268,6 +268,8 @@ impl ShaleRootView {
             self.arena_track_scroll_handle
                 .set_offset(point(px(0.), px(0.)));
         }
+        // Three labeled footer buttons need as much room as the full header status.
+        let compact_actions = layout.compact_header_status;
 
         let winner_target = session.and_then(|s| {
             let idx = s.winner?;
@@ -388,21 +390,12 @@ impl ShaleRootView {
                                     "Continue in chat"
                                 })
                                 .on_click(cx.listener(move |this, _, window, cx| {
-                                    if let Some(s) = &this.state.arena_session
-                                        && s.id == winner_sess_id
-                                        && let Some(col) = s.columns.get(winner_idx)
-                                        && matches!(col.status, MessageStatus::Complete)
-                                        && !col.content.trim().is_empty()
-                                    {
-                                        let prompt = s.prompt.clone();
-                                        let response = col.content.clone();
-                                        let provider = col.provider_kind;
-                                        let model_id = col.model_id.clone();
-                                        this.emit_promote_to_chat(
-                                            prompt, response, provider, model_id, None, None,
-                                        );
-                                        this.set_mode(AppMode::Chat, window, cx);
-                                    }
+                                    this.continue_arena_column(
+                                        winner_sess_id,
+                                        winner_idx,
+                                        window,
+                                        cx,
+                                    );
                                 })),
                         )
                     })
@@ -1367,6 +1360,38 @@ impl ShaleRootView {
                                         }
                                     })),
                             )
+                            .when(is_streaming, |this| {
+                                this.child(
+                                    Button::new(SharedString::from(format!(
+                                        "arena-stop-col-{idx}"
+                                    )))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::Square)
+                                    .when(!compact_actions, |b| b.label("Stop"))
+                                    .accessibility_label(format!("Stop column {}", idx + 1))
+                                    .tooltip("Stop only this column")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.stop_arena_column(idx, cx);
+                                    })),
+                                )
+                            })
+                            .when(!is_streaming && !col.has_answer(), |this| {
+                                this.child(
+                                    Button::new(SharedString::from(format!(
+                                        "arena-retry-col-{idx}"
+                                    )))
+                                    .ghost()
+                                    .xsmall()
+                                    .icon(IconName::RefreshCw)
+                                    .when(!compact_actions, |b| b.label("Retry"))
+                                    .accessibility_label(format!("Retry column {}", idx + 1))
+                                    .tooltip("Run only this column again")
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.retry_arena_column(idx, cx);
+                                    })),
+                                )
+                            })
                             .child(
                                 Button::new(SharedString::from(format!(
                                     "arena-continue-chat-{idx}"
@@ -1381,21 +1406,7 @@ impl ShaleRootView {
                                 })
                                 .on_click(cx.listener(
                                     move |this, _, window, cx| {
-                                        if let Some(s) = &this.state.arena_session
-                                            && s.id == sess_id
-                                            && let Some(c) = s.columns.get(idx)
-                                            && matches!(c.status, MessageStatus::Complete)
-                                            && !c.content.trim().is_empty()
-                                        {
-                                            let prompt = s.prompt.clone();
-                                            let response = c.content.clone();
-                                            let provider = c.provider_kind;
-                                            let model_id = c.model_id.clone();
-                                            this.emit_promote_to_chat(
-                                                prompt, response, provider, model_id, None, None,
-                                            );
-                                            this.set_mode(AppMode::Chat, window, cx);
-                                        }
+                                        this.continue_arena_column(sess_id, idx, window, cx);
                                     },
                                 )),
                             ),
@@ -1688,11 +1699,69 @@ impl ShaleRootView {
             .border_color(p.input_border)
             .overflow_hidden();
 
+        if let Some(point) = &self.state.arena_branch_point {
+            arena_composer_card = arena_composer_card.child(
+                h_flex()
+                    .id("arena-context-bar")
+                    .test_support()
+                    .aria_label(format!(
+                        "Continuing {} with {} messages of context",
+                        point.title, point.message_count
+                    ))
+                    .px(px(12.))
+                    .py(px(5.))
+                    .border_b_1()
+                    .border_color(p.border_subtle)
+                    .bg(p.surface)
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .text_size(px(11.5))
+                            .text_color(p.muted_foreground)
+                            .child(format!(
+                                "Continuing \u{201c}{}\u{201d} \u{b7} {} {} of context",
+                                point.title,
+                                point.message_count,
+                                if point.message_count == 1 {
+                                    "message"
+                                } else {
+                                    "messages"
+                                }
+                            )),
+                    )
+                    .child(
+                        Button::new("arena-context-clear")
+                            .ghost()
+                            .xsmall()
+                            .icon(IconName::Close)
+                            .accessibility_label("Remove conversation context")
+                            .tooltip("Send the prompt without the conversation")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.arena_branch_point = None;
+                                cx.notify();
+                            })),
+                    ),
+            );
+        }
+
         if self.state.pending_arena_over_budget_confirm {
+            let retried_model = self.state.pending_arena_retry_column.and_then(|index| {
+                let targets = self.state.resolved_arena_targets();
+                targets.get(index).map(|target| target.model_id.clone())
+            });
             arena_composer_card = arena_composer_card.child(self.render_over_budget_banner(
                 "arena",
-                "Run anyway",
-                None,
+                if retried_model.is_some() {
+                    "Retry anyway"
+                } else {
+                    "Run anyway"
+                },
+                retried_model.as_deref(),
                 Self::confirm_over_budget_arena_send,
                 p,
                 cx,

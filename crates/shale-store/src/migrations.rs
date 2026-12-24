@@ -619,6 +619,11 @@ pub(crate) fn branch_choices_backfill() -> &'static str {
     &V16_BRANCH_CHOICES[start..]
 }
 
+/// Schema version 17: conversation that an Arena run continues.
+const V17_ARENA_CONTEXT: &str = r#"
+ALTER TABLE arena_sessions ADD COLUMN context_json TEXT;
+"#;
+
 /// All migrations in ascending version order.
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -700,6 +705,11 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 16,
         name: "branch_choices",
         sql: V16_BRANCH_CHOICES,
+    },
+    Migration {
+        version: 17,
+        name: "arena_context",
+        sql: V17_ARENA_CONTEXT,
     },
 ];
 

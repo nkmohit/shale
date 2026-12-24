@@ -9,7 +9,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::analytics::{CostPeriod, CostSummary, SearchHit};
-use crate::arena::ArenaSession;
+use crate::arena::{ArenaColumn, ArenaSession};
 use crate::context_budget::SpendScope;
 use crate::ids::{
     ArenaSessionId, AttachmentId, ConversationId, FolderId, McpRequestId, MessageId, PresetId,
@@ -1088,12 +1088,36 @@ pub enum AppCommand {
     },
     /// Cancels an active Arena session without affecting chat streams or other sessions.
     StopArena { session_id: ArenaSessionId },
+    /// Cancels one column of an Arena session and leaves the other columns streaming.
+    StopArenaColumn {
+        session_id: ArenaSessionId,
+        column_index: usize,
+    },
+    /// Clears one finished, failed, or stopped Arena column and runs only that column again.
+    RetryArenaColumn {
+        session_id: ArenaSessionId,
+        column_index: usize,
+        target: ArenaTarget,
+    },
     /// Runs up to 4 models side-by-side on the same prompt.
     RunArena {
         prompt: String,
         targets: Vec<ArenaTarget>,
     },
+    /// Runs up to 4 models side-by-side on the next turn of an existing conversation.
+    ///
+    /// Every column receives the path from the root to `leaf_id` followed by `prompt`.
+    RunArenaFromConversation {
+        conversation_id: ConversationId,
+        leaf_id: MessageId,
+        prompt: String,
+        targets: Vec<ArenaTarget>,
+        use_knowledge: bool,
+    },
     /// Records the user's preferred column in an arena session.
+    ///
+    /// For a run that continues a conversation, this also adds the prompt and every completed
+    /// column to that conversation as sibling branches, with the winner as the active one.
     PickArenaWinner {
         session_id: ArenaSessionId,
         column_index: usize,
@@ -1617,6 +1641,20 @@ pub enum CoreEvent {
         latency: Option<ResponseLatency>,
         cost_usd: Option<f64>,
         status: MessageStatus,
+    },
+    /// One column of an arena session was cleared and is running again.
+    ArenaColumnRestarted {
+        session_id: ArenaSessionId,
+        column_index: usize,
+        column: Box<ArenaColumn>,
+    },
+    /// Messages were added to a conversation beside its active path.
+    ///
+    /// `active_leaf` is the message whose branch becomes active, or `None` to keep the current one.
+    BranchesAdded {
+        conversation_id: ConversationId,
+        messages: Vec<Message>,
+        active_leaf: Option<MessageId>,
     },
     /// Arena winner recorded.
     ArenaWinnerPicked {

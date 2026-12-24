@@ -31,6 +31,7 @@ use shale_ui::{
 
 mod approvals;
 mod arena;
+mod arena_context;
 mod arena_controls;
 mod artifact_pane;
 mod branch_map;

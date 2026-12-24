@@ -1,15 +1,47 @@
 //! Multi-model side-by-side arena comparison models.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Duration, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, CoreResult};
-use crate::ids::ArenaSessionId;
+use crate::events::KnowledgeCitation;
+use crate::ids::{ArenaSessionId, ConversationId, MessageId};
 use crate::provider::{ModelParams, ProviderKind, ResponseLatency, TokenUsage};
-use crate::tree::MessageStatus;
+use crate::tree::{Message, MessageStatus};
 
 /// Maximum number of concurrent model columns in an arena comparison.
 pub const MAX_ARENA_COLUMNS: usize = 4;
+
+/// Existing conversation that an [`ArenaSession`] continues.
+///
+/// The user turn's message ID is reserved when the run starts, so adding the answers to the
+/// conversation tree is idempotent: anything already present in the tree is skipped.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ArenaContext {
+    pub conversation_id: ConversationId,
+    /// Message the prompt follows. Every column receives the path from the root to it.
+    pub leaf_id: MessageId,
+    /// ID the prompt gets once it is added to the conversation as a user turn.
+    pub user_message_id: MessageId,
+    /// Whether enabled local knowledge folders are searched for each column, as in chat.
+    #[serde(default)]
+    pub use_knowledge: bool,
+}
+
+/// Usage billed for an earlier attempt of a column that was retried.
+///
+/// Kept apart from the column's current usage so that a retry never drops spend from analytics.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ArenaAttemptUsage {
+    pub provider_kind: ProviderKind,
+    pub model_id: String,
+    pub usage: TokenUsage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost_usd: Option<f64>,
+    /// When the attempt started, or `None` if it started with the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<DateTime<Utc>>,
+}
 
 /// A single model response column inside an [`ArenaSession`].
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -27,6 +59,18 @@ pub struct ArenaColumn {
     pub latency: Option<ResponseLatency>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,
+    /// ID this answer gets once it is added to the conversation in [`ArenaSession::context`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message_id: Option<MessageId>,
+    /// Billed usage of earlier attempts that were replaced by a retry.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prior_attempts: Vec<ArenaAttemptUsage>,
+    /// When the current attempt started, or `None` if it started with the session.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<DateTime<Utc>>,
+    /// Sources of the answer, as in [`Message::citations`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub citations: Vec<KnowledgeCitation>,
 }
 
 impl ArenaColumn {
@@ -47,7 +91,20 @@ impl ArenaColumn {
             usage: None,
             latency: None,
             cost_usd: None,
+            message_id: None,
+            prior_attempts: Vec::new(),
+            started_at: None,
+            citations: Vec::new(),
         }
+    }
+
+    /// Returns `true` once the column holds a finished, non-empty answer.
+    #[must_use]
+    pub fn has_answer(&self) -> bool {
+        matches!(
+            self.status,
+            MessageStatus::Complete | MessageStatus::EndedEarly(_)
+        ) && !self.content.trim().is_empty()
     }
 }
 
@@ -59,6 +116,9 @@ pub struct ArenaSession {
     pub columns: Vec<ArenaColumn>,
     pub winner: Option<usize>,
     pub created_at: DateTime<Utc>,
+    /// Conversation this run continues, or `None` for a standalone prompt.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub context: Option<ArenaContext>,
 }
 
 impl ArenaSession {
@@ -76,7 +136,109 @@ impl ArenaSession {
             columns,
             winner: None,
             created_at: Utc::now(),
+            context: None,
         })
+    }
+
+    /// Makes this session continue the conversation in `context` and reserves a message ID for
+    /// every column's answer.
+    #[must_use]
+    pub fn with_context(mut self, context: ArenaContext) -> Self {
+        self.context = Some(context);
+        for col in &mut self.columns {
+            col.message_id = Some(MessageId::new());
+        }
+        self
+    }
+
+    /// Clears `column_index` so it can run again on the given model, leaving every other column
+    /// untouched. Usage already billed for the column moves to [`ArenaColumn::prior_attempts`].
+    pub fn restart_column(
+        &mut self,
+        column_index: usize,
+        provider_kind: ProviderKind,
+        model_id: impl Into<String>,
+        params: ModelParams,
+    ) -> CoreResult<()> {
+        let len = self.columns.len();
+        let col = self.columns.get_mut(column_index).ok_or_else(|| {
+            CoreError::InvalidArenaConfig(format!(
+                "column index {column_index} out of bounds for {len} columns"
+            ))
+        })?;
+        let mut fresh = ArenaColumn::new(provider_kind, model_id, params);
+        // An answer that is already in the conversation stays there, so the new attempt needs an
+        // ID of its own.
+        fresh.message_id = self.context.map(|_| MessageId::new());
+        fresh.started_at = Some(Utc::now());
+        fresh.prior_attempts = std::mem::take(&mut col.prior_attempts);
+        if let Some(usage) = col.usage {
+            fresh.prior_attempts.push(ArenaAttemptUsage {
+                provider_kind: col.provider_kind,
+                model_id: std::mem::take(&mut col.model_id),
+                usage,
+                cost_usd: col.cost_usd,
+                started_at: col.started_at,
+            });
+        }
+        *col = fresh;
+        if self.winner == Some(column_index) {
+            self.winner = None;
+        }
+        Ok(())
+    }
+
+    /// Builds the conversation messages for this run that `already_present` does not report as
+    /// part of the tree: the user turn once, then one assistant sibling per completed column.
+    ///
+    /// `base` is the creation time of the first one, see
+    /// [`ConversationTree::next_message_time`](crate::ConversationTree::next_message_time).
+    /// Returns nothing for a session without [`Self::context`].
+    #[must_use]
+    pub fn branch_messages(
+        &self,
+        base: DateTime<Utc>,
+        already_present: impl Fn(MessageId) -> bool,
+    ) -> Vec<Message> {
+        let Some(context) = self.context else {
+            return Vec::new();
+        };
+        // Siblings are ordered by creation time, so distinct timestamps keep the column order.
+        let mut messages = Vec::with_capacity(self.columns.len() + 1);
+        if !already_present(context.user_message_id) {
+            let mut user = Message::user(
+                context.conversation_id,
+                Some(context.leaf_id),
+                self.prompt.clone(),
+            );
+            user.id = context.user_message_id;
+            user.created_at = base;
+            messages.push(user);
+        }
+        for (offset, col) in (1_i64..).zip(&self.columns) {
+            let Some(message_id) = col.message_id.filter(|&id| !already_present(id)) else {
+                continue;
+            };
+            if !col.has_answer() {
+                continue;
+            }
+            let mut answer = Message::assistant(
+                context.conversation_id,
+                Some(context.user_message_id),
+                col.provider_kind,
+                col.model_id.clone(),
+                col.content.clone(),
+                col.status.clone(),
+            );
+            answer.id = message_id;
+            answer.reasoning = col.reasoning.clone();
+            answer.usage = col.usage;
+            answer.latency = col.latency;
+            answer.citations = col.citations.clone();
+            answer.created_at = base + Duration::microseconds(offset);
+            messages.push(answer);
+        }
+        messages
     }
 
     /// Appends streamed text and optional reasoning text to `column_index`.
@@ -134,9 +296,18 @@ impl ArenaSession {
         self.winner.and_then(|idx| self.columns.get(idx))
     }
 
-    /// Total estimated USD cost across all columns in the session.
+    /// Total estimated USD cost across all columns in the session, including retried attempts.
     #[must_use]
     pub fn total_cost_usd(&self) -> f64 {
-        self.columns.iter().filter_map(|c| c.cost_usd).sum()
+        self.columns
+            .iter()
+            .flat_map(|c| {
+                c.prior_attempts
+                    .iter()
+                    .map(|attempt| attempt.cost_usd)
+                    .chain([c.cost_usd])
+            })
+            .flatten()
+            .sum()
     }
 }

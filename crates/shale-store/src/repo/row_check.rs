@@ -83,7 +83,7 @@ pub(crate) const ROW_CHECKS: &[RowCheck] = &[
     },
     RowCheck {
         table: "arena_sessions",
-        columns: "id, prompt, columns_json, winner, created_at",
+        columns: "id, prompt, columns_json, winner, created_at, context_json",
         decode: |r| arena_from_row(arena_row(r)?).map(drop),
     },
     RowCheck {

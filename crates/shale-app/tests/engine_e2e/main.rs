@@ -27,6 +27,7 @@ use shale_store::{MemorySecretStore, Store};
 use tokio::sync::mpsc;
 
 mod arena_and_quick_ask;
+mod arena_branching;
 mod cancellation;
 mod chat_and_branching;
 mod helpers;
