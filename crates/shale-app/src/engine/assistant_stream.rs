@@ -828,6 +828,9 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             } else {
                 progress.meter.finish_round(round_usage);
             }
+            if let Some(usage) = &round_usage {
+                state.emit_request_measurement(&assistant_msg, &chat_req, provider_kind, usage);
+            }
 
             if cancel.is_cancelled() {
                 finalize_cancelled(

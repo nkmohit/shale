@@ -11,7 +11,7 @@ use serde_json::Value;
 use shale_app::{EngineConfig, ShaleEngine, ToolOutputBudget};
 use shale_core::{
     AppCommand, ConversationId, CoreEvent, McpServerConfig, McpServerStatus, McpTransport,
-    MessageStatus, ModelParams, ProviderConfig, ProviderKind, SecretKey,
+    MessageStatus, ModelParams, ProviderConfig, ProviderKind, SecretKey, TokenMeasurement,
 };
 use shale_mcp::TOOL_OUTPUT_OMITTED_PREFIX;
 use shale_store::{MemorySecretStore, Store};
@@ -192,12 +192,14 @@ async fn parallel_tool_calls_enforce_model_budget_while_preserving_full_stored_o
                         "{\"index\":3,\"id\":\"call_3\",\"type\":\"function\",\"function\":{\"name\":\"bulk__read_file\",\"arguments\":\"{\\\"path\\\":\\\"d.txt\\\"}\"}}",
                         "]},\"finish_reason\":null}]}\n\n",
                         "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                        "data: {\"id\":\"c1\",\"choices\":[],\"usage\":{\"prompt_tokens\":2000,\"completion_tokens\":5,\"total_tokens\":2005}}\n\n",
                         "data: [DONE]\n\n"
                     )
                 } else {
                     concat!(
                         "data: {\"id\":\"c2\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Done summarizing.\"},\"finish_reason\":null}]}\n\n",
                         "data: {\"id\":\"c2\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: {\"id\":\"c2\",\"choices\":[],\"usage\":{\"prompt_tokens\":2000,\"completion_tokens\":5,\"total_tokens\":2005}}\n\n",
                         "data: [DONE]\n\n"
                     )
                 };
@@ -293,6 +295,7 @@ async fn parallel_tool_calls_enforce_model_budget_while_preserving_full_stored_o
 
     // Approve all 4 tool calls as they arrive, and wait for stream finish.
     let mut approved_count = 0usize;
+    let mut estimates = Vec::new();
     let final_msg_id = recv_until(&mut rx, Duration::from_secs(15), |ev| match ev {
         CoreEvent::ToolApprovalRequested {
             conversation_id,
@@ -313,12 +316,27 @@ async fn parallel_tool_calls_enforce_model_budget_while_preserving_full_stored_o
             status: MessageStatus::Complete,
             ..
         } if conversation_id == conv_id => Some(message_id),
+        CoreEvent::TokensMeasured(TokenMeasurement::Request {
+            estimated_tokens,
+            reported_input_tokens,
+            ..
+        }) => {
+            assert_eq!(reported_input_tokens, 2_000);
+            estimates.push(estimated_tokens);
+            None
+        }
         CoreEvent::StreamError { error, .. } => panic!("stream error: {error}"),
         _ => None,
     })
     .await;
 
     assert_eq!(approved_count, 4);
+
+    // Each round is compared with its own usage (#607). The second estimate must describe the
+    // shortened outputs that were sent, not the 4 x 1,000 tokens that are stored.
+    assert_eq!(estimates.len(), 2, "one measurement per round");
+    assert!(estimates[1] > estimates[0]);
+    assert!(estimates[1] - estimates[0] < 1_500, "{estimates:?}");
 
     // Full outputs (> 4096 bytes each) must remain intact in SQLite for UI display.
     let stored = store

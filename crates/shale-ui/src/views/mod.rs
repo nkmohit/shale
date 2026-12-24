@@ -4114,10 +4114,15 @@ impl ShaleRootView {
                 mime_type,
                 extension,
             } => {
+                let id = AttachmentId::new();
+                // Looks only at the header bytes of the picture already in memory.
+                if let Some(size) = shale_core::ImageSize::from_bytes(&image.bytes) {
+                    self.state.record_image_size(id, size);
+                }
                 self.state
                     .composer_attachments
                     .push(pasted_image_attachment(
-                        AttachmentId::new(),
+                        id,
                         &image.bytes,
                         mime_type,
                         extension,
@@ -4138,6 +4143,12 @@ impl ShaleRootView {
                 cx.spawn(async move |this, cx| {
                     let converted = conversion.await;
                     let _ = this.update(cx, |this, cx| {
+                        if let Ok(Some(attachment)) = &converted
+                            && let Some(size) = shale_core::inline_image_data(attachment)
+                                .and_then(shale_core::ImageSize::from_base64)
+                        {
+                            this.state.record_image_size(id, size);
+                        }
                         // The composer may hold another draft by now, so ask for the one that
                         // the image was pasted into.
                         let Some(attachments) = this.state.finish_image_conversion(id) else {
@@ -7209,8 +7220,8 @@ fn pasted_image_attachment(
     mime_type: &str,
     extension: &str,
 ) -> Attachment {
-    let dims = parse_image_dimensions(bytes)
-        .map(|(w, h)| format!("-{w}x{h}"))
+    let dims = shale_core::ImageSize::from_bytes(bytes)
+        .map(|size| format!("-{}x{}", size.width, size.height))
         .unwrap_or_default();
     Attachment {
         id,
@@ -7221,27 +7232,6 @@ fn pasted_image_attachment(
         path: None,
         data_base64: Some(encode_base64(bytes)),
     }
-}
-
-/// Extracts pixel `(width, height)` from PNG IHDR or GIF headers without any I/O or image decoder crate.
-fn parse_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
-    // PNG: 8-byte signature + 4-byte length + "IHDR" + 4-byte width + 4-byte height
-    if bytes.len() >= 24 && bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
-        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
-        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
-        if w > 0 && h > 0 {
-            return Some((w, h));
-        }
-    }
-    // GIF: "GIF87a" or "GIF89a" + 2-byte LE width + 2-byte LE height
-    if bytes.len() >= 10 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
-        let w = u32::from(u16::from_le_bytes([bytes[6], bytes[7]]));
-        let h = u32::from(u16::from_le_bytes([bytes[8], bytes[9]]));
-        if w > 0 && h > 0 {
-            return Some((w, h));
-        }
-    }
-    None
 }
 
 /// Converts a UTF-8 byte offset in `text` into a 0-based `(line, char_col)` [`gpui_kit::component::input::Position`].

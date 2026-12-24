@@ -7,13 +7,17 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::image_tokens::{ImageSize, ImageTokenRule};
+use crate::mcp::McpToolSpec;
 use crate::tree::{Attachment, AttachmentKind, Message};
 
 /// Approximate framing overhead per chat message (role header and turn delimiters).
 pub const MESSAGE_OVERHEAD_TOKENS: usize = 4;
 
-/// Baseline token estimate for an attached image tile when exact provider image
-/// dimensions are not decoded in `shale-core`.
+/// Token estimate for an image known only by name, such as one from an imported chat.
+///
+/// Its pixels cannot be sent, so this is only a small allowance. Images that carry their
+/// data are estimated by [`ImageTokenRule`].
 pub const IMAGE_ATTACHMENT_ESTIMATE_TOKENS: usize = 256;
 
 /// Maximum decoded byte size of a text attachment inlined into a provider prompt (512 KiB).
@@ -21,6 +25,9 @@ pub const IMAGE_ATTACHMENT_ESTIMATE_TOKENS: usize = 256;
 /// Mirrors `shale_providers::convert::MAX_INLINE_TEXT_BYTES` so context-budget
 /// estimates never count truncated tail bytes that are never sent to the model.
 pub const MAX_INLINE_TEXT_ATTACHMENT_BYTES: usize = 512 * 1024;
+
+/// Framing of one tool definition: its JSON object, field names, and server prefix.
+const TOOL_OVERHEAD_TOKENS: usize = 12;
 
 /// Maximum base64-encoded prefix decoded when estimating an inline text attachment.
 const MAX_INLINE_TEXT_BASE64_BYTES: usize = MAX_INLINE_TEXT_ATTACHMENT_BYTES.div_ceil(3) * 4;
@@ -261,8 +268,9 @@ pub fn estimate_tokens(text: &str) -> usize {
 /// Mirrors what Shale providers actually transmit in a request:
 /// - Attachments with neither `data_base64` nor a `path`, such as those of imported chats,
 ///   are only a record of a file. Nothing can be sent for them, so they contribute `0` tokens.
-/// - [`AttachmentKind::Image`] uses a vision-tile estimate ([`IMAGE_ATTACHMENT_ESTIMATE_TOKENS`])
-///   rather than raw file bytes.
+/// - [`AttachmentKind::Image`] with inline data is estimated from the width and height in its
+///   header with the default [`ImageTokenRule`], which errs on the high side. Use
+///   [`estimate_attachment_tokens_for`] when the model is known.
 /// - [`AttachmentKind::File`] and [`AttachmentKind::TextSnippet`] with inline `data_base64`
 ///   decode up to [`MAX_INLINE_TEXT_ATTACHMENT_BYTES`] and count tokens from the extracted
 ///   UTF-8 text; binary payloads (containing NUL bytes or invalid UTF-8, such as PDFs or
@@ -274,8 +282,20 @@ pub fn estimate_tokens(text: &str) -> usize {
 ///   contribute `0` tokens instead of raw `size_bytes / 4`.
 #[must_use]
 pub fn estimate_attachment_tokens(attachment: &Attachment) -> usize {
+    estimate_attachment_tokens_for(attachment, ImageTokenRule::default())
+}
+
+/// Same as [`estimate_attachment_tokens`] with the image rule of the model in use.
+///
+/// Reads the image header on every call. Code that runs on each frame should keep the
+/// [`ImageSize`] and call [`ImageTokenRule::tokens`] instead.
+#[must_use]
+pub fn estimate_attachment_tokens_for(attachment: &Attachment, rule: ImageTokenRule) -> usize {
     if attachment.data_base64.is_none() && attachment.path.is_none() {
         return 0;
+    }
+    if let Some(data) = inline_image_data(attachment) {
+        return rule.tokens(ImageSize::from_base64(data));
     }
     match attachment.kind {
         AttachmentKind::Image => IMAGE_ATTACHMENT_ESTIMATE_TOKENS,
@@ -304,6 +324,28 @@ pub fn estimate_attachment_tokens(attachment: &Attachment) -> usize {
     }
 }
 
+/// Returns the base64 data of an image attachment that is sent to the model as pixels.
+#[must_use]
+pub fn inline_image_data(attachment: &Attachment) -> Option<&str> {
+    attachment
+        .data_base64
+        .as_deref()
+        .filter(|data| attachment.kind == AttachmentKind::Image && !data.trim().is_empty())
+}
+
+/// Estimates the tokens that the definitions of `tools` add to every request.
+#[must_use]
+pub fn estimate_tool_schema_tokens(tools: &[McpToolSpec]) -> usize {
+    tools.iter().fold(0usize, |total, tool| {
+        total
+            .saturating_add(TOOL_OVERHEAD_TOKENS)
+            .saturating_add(estimate_tokens(&tool.server_id))
+            .saturating_add(estimate_tokens(&tool.name))
+            .saturating_add(estimate_tokens(&tool.description))
+            .saturating_add(estimate_json_tokens(&tool.input_schema))
+    })
+}
+
 /// Estimates the total prompt token footprint of a single [`Message`], including
 /// per-message framing overhead, body text, in-flight reasoning text, tool call
 /// payloads, and attachment estimates.
@@ -321,6 +363,31 @@ pub fn estimate_attachment_tokens(attachment: &Attachment) -> usize {
 /// also gets the reasoning of messages without tool calls.
 #[must_use]
 pub fn estimate_message_tokens(message: &Message) -> usize {
+    message_tokens(message, estimate_attachment_tokens)
+}
+
+/// Same as [`estimate_message_tokens`] with the image rule of the model in use.
+#[must_use]
+pub fn estimate_message_tokens_for(message: &Message, rule: ImageTokenRule) -> usize {
+    message_tokens(message, |attachment| {
+        estimate_attachment_tokens_for(attachment, rule)
+    })
+}
+
+/// Same as [`estimate_message_tokens`] without the images that carry data, for callers that
+/// count those separately because their cost changes with the selected model.
+#[must_use]
+pub fn estimate_message_tokens_without_images(message: &Message) -> usize {
+    message_tokens(message, |attachment| {
+        if inline_image_data(attachment).is_some() {
+            0
+        } else {
+            estimate_attachment_tokens(attachment)
+        }
+    })
+}
+
+fn message_tokens(message: &Message, attachment_tokens: impl Fn(&Attachment) -> usize) -> usize {
     let mut total = MESSAGE_OVERHEAD_TOKENS;
     total = total.saturating_add(estimate_tokens(&message.content));
 
@@ -344,7 +411,7 @@ pub fn estimate_message_tokens(message: &Message) -> usize {
     }
 
     for attachment in &message.attachments {
-        total = total.saturating_add(estimate_attachment_tokens(attachment));
+        total = total.saturating_add(attachment_tokens(attachment));
     }
 
     total
@@ -595,7 +662,7 @@ fn has_textual_extension(filename: &str) -> bool {
     )
 }
 
-const fn decode_base64_val(b: u8) -> Option<u8> {
+pub(crate) const fn decode_base64_val(b: u8) -> Option<u8> {
     match b {
         b'A'..=b'Z' => Some(b - b'A'),
         b'a'..=b'z' => Some(b - b'a' + 26),

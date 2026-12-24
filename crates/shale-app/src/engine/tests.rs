@@ -266,6 +266,7 @@ fn test_engine_state_with_store(
         http_client_pool: Arc::new(HttpClientPool::new()),
         saved_always_allow: Mutex::new(SavedAlwaysAllow::default()),
         pending_always_allow_revocations: Mutex::new(HashMap::new()),
+        image_sizes: Mutex::new(HashMap::new()),
         preferences: Mutex::new(AppPreferences::default()),
         manually_renamed_conversations: Mutex::new(HashSet::new()),
         budget_alert_state: Mutex::new(BudgetAlertState::default()),
