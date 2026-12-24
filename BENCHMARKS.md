@@ -121,4 +121,7 @@ cargo run --release -p shale-bench -- mock-server --port 11499 --tps 80 --ttft-m
 
 # 4. Run 20-iteration cold-launch & full process-tree RSS/PSS comparison
 cargo run --release -p shale-bench -- compare --apps shale,cherry-studio,chatbox --runs 20 --out compare.csv
+
+# 5. Count the heap allocations of one frame (long tool outputs, open palette with 1,000 models)
+cargo test -p shale-bench --test render_allocations -- --nocapture
 ```

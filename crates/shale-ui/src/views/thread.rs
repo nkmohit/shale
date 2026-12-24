@@ -14,10 +14,10 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex,
 };
 use gpui_kit::{
-    App, Axis, ClipboardItem, Context, Display, Div, ElementId, Entity, FontWeight, HighlightStyle,
-    Hsla, InteractiveElement as _, IntoElement, Overflow, ParentElement as _, PathBuilder,
-    ScrollHandle, SharedString, StyleRefinement, Styled as _, StyledText, Window, canvas, div,
-    point, prelude::*, px,
+    App, Axis, ClipboardItem, Context, Display, Div, ElementId, Entity, FocusHandle, FontWeight,
+    HighlightStyle, Hsla, InteractiveElement as _, IntoElement, Overflow, ParentElement as _,
+    PathBuilder, ScrollHandle, SharedString, StyleRefinement, Styled as _, StyledText, Window,
+    canvas, div, point, prelude::*, px,
 };
 use shale_core::markdown::{MarkdownBlockKind, RichBlock, split_rich_blocks};
 use shale_core::{
@@ -240,7 +240,8 @@ impl ShaleRootView {
 struct ReasoningRowData {
     tok_hint: String,
     open: bool,
-    text: String,
+    /// Empty while the disclosure is closed.
+    text: SharedString,
     find_matches: Vec<(usize, Range<usize>)>,
     active_find_ix: usize,
 }
@@ -255,9 +256,51 @@ fn render_message_row(
     let mono = cx.theme().mono_font_family.clone();
     let row_group: SharedString = format!("msg-row-grp-{ix}").into();
 
-    // Build all elements that only need `&App` while borrowing `&Message` directly from the
-    // active tree via `ActivePathCache`, avoiding per-frame path rebuilds, sibling `Vec`
-    // allocations, `Message` clones, and `HashSet` clones.
+    // Create the focus handles first: they need `&mut App`, and the row borrows its message
+    // from the view until it is built. Nothing below this point may need `&mut App`.
+    let (has_reasoning, citation_indices, calls_with_output) = {
+        let state = &view.read(cx).state;
+        let Some(msg) = state
+            .active_path_node(ix)
+            .and_then(|node| state.active_tree.as_ref()?.get(node.message_id))
+        else {
+            return div().into_any_element();
+        };
+        (
+            msg.reasoning.is_some(),
+            state
+                .message_citations
+                .get(&msg.id)
+                .map(|citations| citations.iter().map(|cite| cite.index).collect::<Vec<_>>())
+                .unwrap_or_default(),
+            msg.tool_calls
+                .iter()
+                .map(|call| call.output.is_some())
+                .collect::<Vec<_>>(),
+        )
+    };
+    let reasoning_focus =
+        has_reasoning.then(|| keyed_focus_handle(("focus-reasoning-toggle", ix), window, cx));
+    let sources_focus = (!citation_indices.is_empty())
+        .then(|| keyed_focus_handle(("focus-sources-toggle", ix), window, cx));
+    let citation_focuses: Vec<FocusHandle> = citation_indices
+        .into_iter()
+        .map(|cite_idx| keyed_focus_handle(("focus-citation-pill", ix * 32 + cite_idx), window, cx))
+        .collect();
+    // One entry per tool call, so that the index of a call is also the index of its handle.
+    let output_focuses: Vec<Option<FocusHandle>> = calls_with_output
+        .into_iter()
+        .enumerate()
+        .map(|(tc_idx, has_output)| {
+            has_output
+                .then(|| keyed_focus_handle(("focus-mcp-out-toggle", ix * 16 + tc_idx), window, cx))
+        })
+        .collect();
+    let cx: &App = cx;
+
+    // Build the row while borrowing `&Message` directly from the active tree via
+    // `ActivePathCache`, avoiding per-frame path rebuilds, sibling `Vec` allocations, and
+    // clones of the `Message`, its tool calls (with their whole output), and its citations.
     let (
         conv_id,
         msg_id,
@@ -1073,7 +1116,7 @@ fn render_message_row(
             .when_some(branch_switcher, |this, sw| this.child(sw))
             .child(secondary_strip);
 
-        // Extract only optional sub-blocks that require `&mut App` (focus handles / tool cards).
+        // Optional sub-blocks, borrowed because their text can be hundreds of KiB.
         let reasoning_info = msg.reasoning.as_ref().map(|reasoning| {
             let open = root.state.expanded_reasoning.contains(&msg_id);
             let tok_hint = msg
@@ -1092,9 +1135,9 @@ fn render_message_row(
                 tok_hint,
                 open,
                 text: if open {
-                    reasoning.clone()
+                    SharedString::from(reasoning.as_str())
                 } else {
-                    String::new()
+                    SharedString::default()
                 },
                 find_matches,
                 active_find_ix,
@@ -1106,7 +1149,7 @@ fn render_message_row(
             .message_citations
             .get(&msg_id)
             .filter(|c| !c.is_empty())
-            .map(|c| (c.clone(), root.state.expanded_sources.contains(&msg_id)));
+            .map(|c| (c, root.state.expanded_sources.contains(&msg_id)));
 
         let tool_calls_info = if msg.tool_calls.is_empty() {
             Vec::new()
@@ -1120,7 +1163,7 @@ fn render_message_row(
                         .state
                         .always_allow_tools
                         .contains(&tc.scoped_tool_key());
-                    (tc.clone(), is_primary_pending, output_open, allowed)
+                    (tc, is_primary_pending, output_open, allowed)
                 })
                 .collect()
         };
@@ -1143,9 +1186,9 @@ fn render_message_row(
     };
 
     // Optional collapsible reasoning disclosure
-    let reasoning_block = reasoning_info.map(|info| {
+    let reasoning_row = reasoning_info.zip(reasoning_focus);
+    let reasoning_block = reasoning_row.map(|(info, reasoning_focus)| {
         let view_toggle = view.clone();
-        let reasoning_focus = keyed_focus_handle(("focus-reasoning-toggle", ix), window, cx);
         v_flex()
             .w_full()
             .gap(px(6.))
@@ -1228,10 +1271,10 @@ fn render_message_row(
     });
 
     // Clickable `[1]` citation pills + collapsible `Sources (N)` drawer
-    let sources_block = citations_info.map(|(citations, sources_open)| {
+    let sources_row = citations_info.zip(sources_focus);
+    let sources_block = sources_row.map(|((citations, sources_open), sources_focus)| {
         let count = citations.len();
         let view_toggle = view.clone();
-        let sources_focus = keyed_focus_handle(("focus-sources-toggle", ix), window, cx);
         let mut pill_row = h_flex().gap(px(6.)).items_center().flex_wrap();
         pill_row = pill_row.child(
             div()
@@ -1307,11 +1350,9 @@ fn render_message_row(
                 ),
         );
 
-        for cite in &citations {
+        for (cite, cite_focus) in citations.iter().zip(&citation_focuses) {
             let cite_idx = cite.index;
             let view_pill = view.clone();
-            let cite_focus =
-                keyed_focus_handle(("focus-citation-pill", ix * 32 + cite_idx), window, cx);
             pill_row = pill_row.child(
                 div()
                     .id(if ix == 1 && cite_idx == 1 {
@@ -1325,7 +1366,7 @@ fn render_message_row(
                         cite.location(),
                         cite.folder_name
                     ))
-                    .track_focus(&cite_focus)
+                    .track_focus(cite_focus)
                     .tab_index(0)
                     .tab_stop(true)
                     .cursor_pointer()
@@ -1449,7 +1490,7 @@ fn render_message_row(
     let has_tool_calls = !tool_calls_info.is_empty();
     let mut tool_cards = v_flex().w_full().gap(px(10.));
     for (tc_idx, (tc, is_primary_pending, output_open, allowed)) in
-        tool_calls_info.iter().enumerate()
+        tool_calls_info.into_iter().enumerate()
     {
         tool_cards = tool_cards.child(render_tool_call_card(
             view,
@@ -1458,10 +1499,10 @@ fn render_message_row(
             ix,
             tc_idx,
             tc,
-            *is_primary_pending,
-            *output_open,
-            *allowed,
-            window,
+            is_primary_pending,
+            output_open,
+            allowed,
+            output_focuses[tc_idx].as_ref(),
             cx,
         ));
     }
@@ -1550,9 +1591,11 @@ fn render_tool_call_card(
     is_primary_pending: bool,
     output_open: bool,
     always_allow: bool,
-    window: &mut Window,
-    cx: &mut App,
+    // Set exactly when the call has an output.
+    out_toggle_focus: Option<&FocusHandle>,
+    cx: &App,
 ) -> impl IntoElement {
+    let output_row = tc.output.as_ref().zip(out_toggle_focus);
     let p = ShalePalette::from_app(cx);
     let mono = cx.theme().mono_font_family.clone();
     let tc_id = tc.id;
@@ -1927,14 +1970,12 @@ fn render_tool_call_card(
                     ),
             )
         })
-        .when_some(tc.output.as_ref(), |this, output| {
+        .when_some(output_row, |this, (output, out_toggle_focus)| {
             let duration_label = tc
                 .duration_ms()
                 .map(|ms| format!("Output · {ms}ms"))
                 .unwrap_or_else(|| "Output".into());
             let is_err = output.is_error;
-            let out_toggle_focus =
-                keyed_focus_handle(("focus-mcp-out-toggle", row_ix * 16 + tc_idx), window, cx);
             let expanded_preview = if output_open {
                 let root = view.read(cx);
                 Some(tool_output_preview::cached_preview(
@@ -1956,7 +1997,7 @@ fn render_tool_call_card(
                             .id(("mcp-out-toggle", row_ix * 16 + tc_idx))
                             .test_support()
                             .aria_label(duration_label.clone())
-                            .track_focus(&out_toggle_focus)
+                            .track_focus(out_toggle_focus)
                             .tab_index(0)
                             .tab_stop(true)
                             .cursor_pointer()

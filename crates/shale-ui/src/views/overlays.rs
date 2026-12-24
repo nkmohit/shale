@@ -16,7 +16,8 @@ use shale_core::{
 };
 
 use crate::state::{
-    AppMode, ModelPickerTarget, SendMode, SettingsTab, relative_time_short, search_hit_has_code,
+    AppMode, ModelPickerTarget, SendMode, SettingsTab, ShaleUiState, relative_time_short,
+    search_hit_has_code,
 };
 use crate::theme::{
     ShalePalette, builtin_all_themes, kbd_chip, platform_shortcut, popover_shadow, provider_dot,
@@ -109,6 +110,71 @@ fn is_fuzzy_subsequence(needle: &str, haystack: &str) -> bool {
     false
 }
 
+/// Label, subtitle, and search text of one model in the Command Palette.
+pub(crate) struct PaletteModelRow {
+    provider_kind: ProviderKind,
+    model_id: String,
+    label: String,
+    subtitle: String,
+    label_lower: String,
+    subtitle_lower: String,
+    /// Model ID, display name, and provider names.
+    terms_lower: Vec<String>,
+}
+
+/// Prepares the model rows, so that a frame or a keystroke only has to search them.
+fn build_palette_model_rows(state: &ShaleUiState) -> Vec<PaletteModelRow> {
+    let mut provider_names_by_model: HashMap<(ProviderKind, &str), Vec<&str>> = HashMap::new();
+    for cfg in &state.providers {
+        if let Some(list) = state.models_by_provider_id.get(&cfg.id) {
+            for m in list {
+                let names = provider_names_by_model
+                    .entry((m.provider_kind, m.id.as_str()))
+                    .or_default();
+                if !names.contains(&cfg.display_name.as_str()) {
+                    names.push(cfg.display_name.as_str());
+                }
+            }
+        }
+    }
+
+    state
+        .models
+        .iter()
+        .map(|model| {
+            let kind_name = model.provider_kind.display_name();
+            let mapped_names = provider_names_by_model
+                .get(&(model.provider_kind, model.id.as_str()))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let primary_provider = mapped_names.first().copied().unwrap_or(kind_name);
+            let mut search_terms = Vec::with_capacity(mapped_names.len() + 3);
+            search_terms.push(model.id.as_str());
+            search_terms.push(model.display_name.as_str());
+            search_terms.extend_from_slice(mapped_names);
+            if !mapped_names.contains(&kind_name) {
+                search_terms.push(kind_name);
+            }
+
+            let label = format!("Model: {}", model.display_name);
+            let subtitle = if model.id.eq_ignore_ascii_case(&model.display_name) {
+                primary_provider.to_owned()
+            } else {
+                format!("{primary_provider} · {}", model.id)
+            };
+            PaletteModelRow {
+                provider_kind: model.provider_kind,
+                model_id: model.id.clone(),
+                label_lower: label.to_lowercase(),
+                subtitle_lower: subtitle.to_lowercase(),
+                terms_lower: search_terms.iter().map(|s| s.to_lowercase()).collect(),
+                label,
+                subtitle,
+            }
+        })
+        .collect()
+}
+
 fn palette_match_score(
     group: &str,
     label: &str,
@@ -119,16 +185,30 @@ fn palette_match_score(
     if query.raw.is_empty() {
         return Some(0);
     }
-    let label_l = label.to_lowercase();
-    if label_l.contains(query.raw) {
+    let terms_l: Vec<String> = search_terms.iter().map(|s| s.to_lowercase()).collect();
+    palette_match_score_lowercase(
+        &group.to_lowercase(),
+        &label.to_lowercase(),
+        &subtitle.map(str::to_lowercase).unwrap_or_default(),
+        &terms_l,
+        query,
+    )
+}
+
+/// [`palette_match_score`] for text that is already lowercase. Does not allocate.
+fn palette_match_score_lowercase(
+    group_l: &str,
+    label_l: &str,
+    subtitle_l: &str,
+    terms_l: &[String],
+    query: &PaletteQuery<'_>,
+) -> Option<u8> {
+    if query.raw.is_empty() || label_l.contains(query.raw) {
         return Some(0);
     }
-    let terms_l: Vec<String> = search_terms.iter().map(|s| s.to_lowercase()).collect();
     if terms_l.iter().any(|t| t.contains(query.raw)) {
         return Some(0);
     }
-    let group_l = group.to_lowercase();
-    let subtitle_l = subtitle.map(str::to_lowercase).unwrap_or_default();
     if subtitle_l.contains(query.raw) || group_l.contains(query.raw) {
         return Some(1);
     }
@@ -143,7 +223,7 @@ fn palette_match_score(
         return Some(2);
     }
     if query.allow_fuzzy
-        && (is_fuzzy_subsequence(query.raw, &label_l)
+        && (is_fuzzy_subsequence(query.raw, label_l)
             || terms_l.iter().any(|t| is_fuzzy_subsequence(query.raw, t)))
     {
         return Some(3);
@@ -376,60 +456,31 @@ impl ShaleRootView {
         }
 
         if !is_empty_query || matched.len() < limit {
-            let mut provider_names_by_model: HashMap<(shale_core::ProviderKind, &str), Vec<&str>> =
-                HashMap::new();
-            for cfg in &self.state.providers {
-                if let Some(list) = self.state.models_by_provider_id.get(&cfg.id) {
-                    for m in list {
-                        let names = provider_names_by_model
-                            .entry((m.provider_kind, m.id.as_str()))
-                            .or_default();
-                        if !names.contains(&cfg.display_name.as_str()) {
-                            names.push(cfg.display_name.as_str());
-                        }
-                    }
-                }
-            }
-
-            for model in &self.state.models {
+            let model_rows = self
+                .palette_model_rows
+                .get_or_init(|| build_palette_model_rows(&self.state));
+            for row in model_rows {
                 if is_empty_query && matched.len() >= limit {
                     break;
                 }
-                let kind_name = model.provider_kind.display_name();
-                let mapped_names = provider_names_by_model
-                    .get(&(model.provider_kind, model.id.as_str()))
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                let primary_provider = mapped_names.first().copied().unwrap_or(kind_name);
-                let mut search_terms = Vec::with_capacity(mapped_names.len() + 3);
-                search_terms.push(model.id.as_str());
-                search_terms.push(model.display_name.as_str());
-                search_terms.extend_from_slice(mapped_names);
-                if !mapped_names.contains(&kind_name) {
-                    search_terms.push(kind_name);
-                }
-
-                let label = format!("Model: {}", model.display_name);
-                let subtitle = if model.id.eq_ignore_ascii_case(&model.display_name) {
-                    primary_provider.to_owned()
-                } else {
-                    format!("{primary_provider} · {}", model.id)
-                };
-
-                if let Some(score) =
-                    palette_match_score("MODELS", &label, Some(&subtitle), &search_terms, &query)
-                {
+                if let Some(score) = palette_match_score_lowercase(
+                    "models",
+                    &row.label_lower,
+                    &row.subtitle_lower,
+                    &row.terms_lower,
+                    &query,
+                ) {
                     matched.push((
                         score,
                         PaletteEntry {
                             group: "MODELS",
                             icon: IconName::Bot,
-                            label,
-                            subtitle: Some(subtitle),
+                            label: row.label.clone(),
+                            subtitle: Some(row.subtitle.clone()),
                             shortcut: None,
                             action: PaletteAction::SelectModel(
-                                model.provider_kind,
-                                model.id.clone(),
+                                row.provider_kind,
+                                row.model_id.clone(),
                             ),
                         },
                     ));

@@ -157,6 +157,9 @@ pub struct ShaleRootView {
     pub(crate) arena_composer_input: Entity<TextareaState>,
     pub(crate) quick_ask_input: Entity<InputState>,
     pub(crate) palette_input: Entity<InputState>,
+    /// Model rows of the Command Palette, built on first use after it opens. Dropped when it
+    /// opens or closes, when the models or providers change, and by [`Self::state_mut`].
+    palette_model_rows: std::cell::OnceCell<Vec<overlays::PaletteModelRow>>,
     pub(crate) model_picker_input: Entity<InputState>,
     pub(crate) global_search_input: Entity<InputState>,
     pub(crate) in_chat_find_input: Entity<InputState>,
@@ -969,6 +972,7 @@ impl ShaleRootView {
             arena_composer_input,
             quick_ask_input,
             palette_input,
+            palette_model_rows: Default::default(),
             model_picker_input,
             global_search_input,
             in_chat_find_input,
@@ -1061,6 +1065,12 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if matches!(
+            event,
+            CoreEvent::ModelsUpdated { .. } | CoreEvent::ProvidersUpdated { .. }
+        ) {
+            self.palette_model_rows.take();
+        }
         if matches!(event, CoreEvent::ArenaStarted { .. }) {
             self.bump_arena_entrance_generation();
         }
@@ -4048,6 +4058,7 @@ impl ShaleRootView {
         self.state.command_palette_query.clear();
         self.state.command_palette_selected = 0;
         self.state.command_palette_no_match_feedback = false;
+        self.palette_model_rows.take();
         self.palette_input.update(cx, |input, cx| {
             if !input.value().is_empty() {
                 input.set_value("", window, cx);
@@ -4060,6 +4071,7 @@ impl ShaleRootView {
     /// Closes the Command Palette overlay and clears its query, selection, and feedback state.
     pub(crate) fn close_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.state.command_palette_open = false;
+        self.palette_model_rows.take();
         self.state.command_palette_query.clear();
         self.state.command_palette_selected = 0;
         self.state.command_palette_no_match_feedback = false;
@@ -5189,6 +5201,7 @@ impl ShaleRootView {
 
     /// Returns a mutable reference to the current [`ShaleUiState`].
     pub fn state_mut(&mut self) -> &mut ShaleUiState {
+        self.palette_model_rows.take();
         &mut self.state
     }
 
