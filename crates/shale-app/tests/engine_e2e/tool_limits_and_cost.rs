@@ -382,6 +382,7 @@ async fn last_round_tool_calls_are_recorded_denied_and_not_marked_complete() {
                 conversation_id,
                 message_id,
                 error,
+                ..
             } if conversation_id == conv_id => {
                 assert!(
                     error.contains("max tool rounds (2) reached"),

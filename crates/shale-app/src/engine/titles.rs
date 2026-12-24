@@ -447,6 +447,7 @@ pub(super) fn maybe_spawn_background_auto_title(
                     persist_refined_title(
                         &state,
                         conversation_id,
+                        current_title,
                         refined_title,
                         assistant_message_id,
                         deletion_count,
@@ -458,11 +459,13 @@ pub(super) fn maybe_spawn_background_auto_title(
     }))
 }
 
-/// Stores a title refined by a model, unless the user has typed a title (also before the last
-/// restart) or deleted the conversation or the answer the title was made from.
+/// Stores a title refined by a model if the title is still `replaced_title`, unless the user has
+/// typed a title (also before the last restart) or deleted the conversation or the answer the
+/// title was made from.
 pub(super) async fn persist_refined_title(
     state: &Arc<EngineState>,
     conversation_id: ConversationId,
+    replaced_title: String,
     title: String,
     source_message_id: MessageId,
     deletion_count: u64,
@@ -477,7 +480,12 @@ pub(super) async fn persist_refined_title(
     let store = Arc::clone(&state.store);
     match tokio::task::spawn_blocking(move || {
         if store.conversation_title_origin(conversation_id)? == TitleOrigin::User
-            || !store.set_automatic_title(conversation_id, &title, source_message_id)?
+            || !store.replace_automatic_title(
+                conversation_id,
+                &replaced_title,
+                &title,
+                source_message_id,
+            )?
         {
             return Ok(None);
         }
@@ -493,7 +501,9 @@ pub(super) async fn persist_refined_title(
                 .await;
         }
         Ok(Ok(None)) => {
-            tracing::debug!("background auto-title dropped: typed title or deleted source message");
+            tracing::debug!(
+                "background auto-title dropped: changed title or deleted source message"
+            );
         }
         Ok(Err(err)) => {
             tracing::debug!(error = %err, "background auto-title persistence skipped");
@@ -552,12 +562,12 @@ async fn load_title_source(
 ) -> Option<TitleSource> {
     state.flush_dirty_active_streams().await;
     let cached = state.cached_tree_clone(conversation_id);
-    let store = Arc::clone(&state.store);
+    let load_state = Arc::clone(&state);
 
     let extracted = match tokio::task::spawn_blocking(move || {
         let tree = match cached {
             Some(tree) => tree,
-            None => store.load_tree(conversation_id)?,
+            None => load_state.load_tree_blocking(conversation_id)?,
         };
         let path: Vec<&Message> = tree
             .conversation()

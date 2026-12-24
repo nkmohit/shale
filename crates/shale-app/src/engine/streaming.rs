@@ -9,13 +9,14 @@ use shale_core::{
     move_text_to_reasoning,
 };
 use shale_providers::CoalescedStream;
-use tokio::sync::{Mutex as AsyncMutex, oneshot, watch};
+use tokio::sync::{Mutex as AsyncMutex, Notify, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::mcp::upsert_tool_call_record;
 use super::scheduler::BackgroundTaskKey;
 use super::stream_recovery::recover_panicked_stream;
 use super::tree_cache::reconcile_orphaned_streaming_messages;
+use super::unsaved_replies::UnsavedReply;
 use super::*;
 
 /// Identifies one streaming run.
@@ -84,6 +85,14 @@ pub(super) struct StreamRegistry {
     abandoned_replies: HashSet<MessageId>,
     next_terminal_seq: u64,
     next_run: u64,
+    /// Finished replies that could not be written to SQLite yet.
+    pub(super) unsaved: HashMap<MessageId, UnsavedReply>,
+    pub(super) unsaved_retry_running: bool,
+    /// Held around every write of an unsaved reply, so that a retry already under way cannot
+    /// write the old text over a reply that **Continue** has made longer.
+    pub(super) unsaved_write: Arc<Mutex<()>>,
+    /// Makes the retry task try before its pause ends.
+    pub(super) unsaved_retry: Arc<Notify>,
 }
 
 impl StreamRegistry {
@@ -96,6 +105,10 @@ impl StreamRegistry {
             abandoned_replies: HashSet::new(),
             next_terminal_seq: 0,
             next_run: 0,
+            unsaved: HashMap::new(),
+            unsaved_retry_running: false,
+            unsaved_write: Arc::default(),
+            unsaved_retry: Arc::new(Notify::new()),
         }
     }
 
@@ -122,6 +135,7 @@ impl StreamRegistry {
             msg.latency = term.message.latency;
             msg.status = term.message.status.clone();
         }
+        self.overlay_unsaved(conversation_id, tree);
     }
 
     fn record_terminal(&mut self, conversation_id: ConversationId, message: Message) {
@@ -178,6 +192,8 @@ impl ActiveStreamGuard {
             )
             .await;
             state.remove_active_stream(message.conversation_id, run);
+            // The panic may have hit after a failed save, before the turn asked for retries.
+            state.retry_unsaved_reply(message.id);
             let _ = done_tx.send(true);
         });
     }
@@ -261,6 +277,9 @@ impl EngineState {
         message_id: MessageId,
     ) -> Option<Message> {
         let reg = self.streams.lock().ok()?;
+        if let Some(unsaved) = reg.unsaved_in(conversation_id).find(|m| m.id == message_id) {
+            return Some(unsaved.clone());
+        }
         let message = &reg.last_terminal.get(&conversation_id)?.message;
         (message.id == message_id && !message.status.is_in_progress()).then(|| message.clone())
     }
@@ -806,12 +825,21 @@ impl EngineState {
             msg.latency = term.message.latency;
             msg.status = term.message.status.clone();
         }
+        reg.overlay_unsaved(conversation_id, &mut tree);
 
         // Emit while holding the stream registry lock so no StreamDelta or StreamFinished
         // can interleave out-of-order with the overlaid snapshot.
         self.emit(CoreEvent::ConversationLoaded {
             tree: Box::new(tree),
         });
+        // A window opened after the failed save has not heard of it yet.
+        for unsaved in reg.unsaved_in(conversation_id) {
+            self.emit(CoreEvent::ReplySaveStateChanged {
+                conversation_id,
+                message_id: unsaved.id,
+                saved: false,
+            });
+        }
     }
 
     pub(super) fn finalize_stream_and_emit(
@@ -845,6 +873,13 @@ impl EngineState {
         }
         reg.record_terminal(conversation_id, terminal_snapshot.clone());
         self.emit(event);
+        if reg.unsaved.contains_key(&message_id) {
+            self.emit(CoreEvent::ReplySaveStateChanged {
+                conversation_id,
+                message_id,
+                saved: false,
+            });
+        }
         true
     }
 }

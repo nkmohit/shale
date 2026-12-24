@@ -2728,6 +2728,8 @@ pub struct ShaleUiState {
     message_citation_conversations: HashMap<MessageId, ConversationId>,
     /// Insertion/recency order (oldest at front, most recent at back) for bounded citation eviction.
     message_citation_order: VecDeque<MessageId>,
+    /// Finished replies that storage has not accepted yet, so they exist only in memory.
+    pub unsaved_reply_ids: HashSet<MessageId>,
     pub copied_message_id: Option<MessageId>,
     pub copied_plain_message_id: Option<MessageId>,
     pub editing_message_id: Option<MessageId>,
@@ -2991,6 +2993,7 @@ impl Default for ShaleUiState {
             message_citations: HashMap::new(),
             message_citation_conversations: HashMap::new(),
             message_citation_order: VecDeque::new(),
+            unsaved_reply_ids: HashSet::new(),
             copied_message_id: None,
             copied_plain_message_id: None,
             editing_message_id: None,
@@ -4889,6 +4892,7 @@ impl ShaleUiState {
                     for &id in &removed {
                         self.remove_message_citation(id);
                         self.expanded_reasoning.remove(&id);
+                        self.unsaved_reply_ids.remove(&id);
                     }
                     self.message_citation_order
                         .retain(|id| !removed.contains(id));
@@ -5109,10 +5113,25 @@ impl ShaleUiState {
                     }
                 }
             }
+            CoreEvent::ReplySaveStateChanged {
+                conversation_id: _,
+                message_id,
+                saved,
+            } => {
+                let changed = if saved {
+                    self.unsaved_reply_ids.remove(&message_id)
+                } else {
+                    self.unsaved_reply_ids.insert(message_id)
+                };
+                if changed {
+                    effect.remeasure_row = self.active_row_index(message_id);
+                }
+            }
             CoreEvent::StreamError {
                 conversation_id,
                 message_id,
                 error,
+                usage,
             } => {
                 self.announced_reply_ids.remove(&message_id);
                 effect.activity = self.track_reply_ended(
@@ -5128,12 +5147,19 @@ impl ShaleUiState {
                     if let Some(msg) = tree.get_mut(message_id) {
                         let before = estimate_message_tokens(msg);
                         msg.status = MessageStatus::Error(error.clone());
+                        msg.usage = usage;
                         let after = estimate_message_tokens(msg);
                         token_delta = Some((before, after));
                     }
                     matched_active = true;
                 }
                 if matched_active {
+                    if let Some(tree) = self.active_tree.as_ref() {
+                        let (active_usage, active_cost_usd) = tree.active_path_usage_and_cost();
+                        let cache = self.active_path_cache.get_mut();
+                        cache.active_usage = active_usage;
+                        cache.active_cost_usd = active_cost_usd;
+                    }
                     self.invalidate_branch_map_cache();
                     if let Some(ix) = self.active_row_index(message_id) {
                         if let Some((before, after)) = token_delta {
@@ -6767,6 +6793,7 @@ impl ShaleUiState {
     /// announces deletions that are still waiting.
     pub(crate) fn forget_after_missed_events(&mut self) -> bool {
         self.deleting_messages.clear();
+        self.unsaved_reply_ids.clear();
         self.search_hits.clear();
         self.global_search_selected = 0;
         !self.search_query.trim().is_empty()

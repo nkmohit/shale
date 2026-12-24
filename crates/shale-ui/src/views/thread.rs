@@ -108,6 +108,21 @@ pub(crate) fn estimate_thread_card_inner_width(
 }
 
 impl ShaleRootView {
+    fn copy_message_markdown(&mut self, message_id: MessageId, cx: &mut Context<Self>) {
+        if let Some(message) = self
+            .state
+            .active_tree
+            .as_ref()
+            .and_then(|tree| tree.get(message_id))
+        {
+            cx.write_to_clipboard(ClipboardItem::new_string(message.content.clone()));
+            self.state.copied_message_id = Some(message_id);
+            self.state.copied_plain_message_id = None;
+            self.state.announce("Copied");
+            cx.notify();
+        }
+    }
+
     pub(crate) fn render_thread(
         &self,
         window: &mut Window,
@@ -419,6 +434,7 @@ fn render_message_row(
         body_el,
         error_banner,
         ended_early_notice,
+        unsaved_banner,
         actions_row,
         reasoning_info,
         citations_info,
@@ -948,6 +964,56 @@ fn render_message_row(
             _ => None,
         };
 
+        // Stays until storage accepts the reply, because it would be lost with the app.
+        let unsaved_banner = root.state.unsaved_reply_ids.contains(&msg_id).then(|| {
+            let view_copy = view.clone();
+            let text = "Not saved. This reply is only in memory; Shale keeps trying to save it.";
+            h_flex()
+                .id(("msg-unsaved", ix))
+                .test_support()
+                .aria_label(text)
+                .w_full()
+                .px(px(12.))
+                .py(px(8.))
+                .rounded(px(6.))
+                .bg(p.danger.opacity(0.10))
+                .border_1()
+                .border_color(p.danger.opacity(0.35))
+                .gap(px(8.))
+                .items_center()
+                .child(
+                    Icon::new(IconName::TriangleAlert)
+                        .small()
+                        .text_color(p.danger),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(12.5))
+                        .text_color(p.danger)
+                        .child(text),
+                )
+                .when(!msg.content.is_empty(), |this| {
+                    this.child(
+                        Button::new(("msg-unsaved-copy", ix))
+                            .ghost()
+                            .xsmall()
+                            .icon(if copied {
+                                IconName::Check
+                            } else {
+                                IconName::Copy
+                            })
+                            .label(if copied { "Copied" } else { "Copy reply" })
+                            .on_click(move |_, _, cx| {
+                                view_copy.update(cx, |this, cx| {
+                                    this.copy_message_markdown(msg_id, cx);
+                                });
+                            }),
+                    )
+                })
+        });
+
         // Action row: branch switcher `< 2/3 >` stays visible; secondary actions reveal on row hover
         // for older messages while remaining immediately visible on the latest or stopped assistant message.
         let always_show_secondary = is_assistant && (is_last || is_cancelled);
@@ -1078,19 +1144,7 @@ fn render_message_row(
                     .tooltip("Copy Markdown")
                     .on_click(move |_, _, cx| {
                         view_copy.update(cx, |this, cx| {
-                            if let Some(text) = this
-                                .state
-                                .active_tree
-                                .as_ref()
-                                .and_then(|t| t.get(msg_id))
-                                .map(|m| m.content.clone())
-                            {
-                                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
-                                this.state.copied_message_id = Some(msg_id);
-                                this.state.copied_plain_message_id = None;
-                                this.state.announce("Copied");
-                                cx.notify();
-                            }
+                            this.copy_message_markdown(msg_id, cx);
                         });
                     }),
             );
@@ -1410,6 +1464,7 @@ fn render_message_row(
             body_el,
             error_banner,
             ended_early_notice,
+            unsaved_banner,
             actions_row,
             reasoning_info,
             citations_info,
@@ -1806,6 +1861,7 @@ fn render_message_row(
             .when_some(sources_block, |this, src| this.child(src))
             .when_some(error_banner, |this, err| this.child(err))
             .when_some(ended_early_notice, |this, notice| this.child(notice))
+            .when_some(unsaved_banner, |this, unsaved| this.child(unsaved))
             .child(div().pt(px(2.)).child(actions_row))
     };
 

@@ -604,6 +604,28 @@ impl Store {
         })
     }
 
+    /// Like [`Store::set_automatic_title`], but only if the title is still `expected_title`.
+    ///
+    /// The check and the write are one statement, so a title the user saved in the meantime
+    /// cannot be overwritten.
+    pub fn replace_automatic_title(
+        &self,
+        id: ConversationId,
+        expected_title: &str,
+        title: &str,
+        source: MessageId,
+    ) -> StoreResult<bool> {
+        self.with_conn(|conn| {
+            let n = conn.execute(
+                "UPDATE conversations SET title = ?2, title_source = ?3
+                 WHERE id = ?1 AND title = ?4
+                   AND EXISTS (SELECT 1 FROM messages WHERE id = ?3 AND conversation_id = ?1)",
+                params![id.to_string(), title, source.to_string(), expected_title],
+            )?;
+            Ok(n > 0)
+        })
+    }
+
     /// Pins or unpins a conversation.
     pub fn set_conversation_pinned(&self, id: ConversationId, pinned: bool) -> StoreResult<()> {
         self.with_conn(|conn| {

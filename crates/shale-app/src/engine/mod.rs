@@ -38,10 +38,13 @@ mod titles;
 mod tree_cache;
 mod turn_meter;
 mod turns;
+mod unsaved_replies;
 mod utility_completion;
 mod voice;
 mod web_tools;
 
+#[cfg(test)]
+mod lost_results_tests;
 #[cfg(test)]
 mod panic_tests;
 #[cfg(test)]
@@ -646,6 +649,8 @@ struct EngineState {
     /// Messages deleted since the start. An Arena run on screen can still hold their text and
     /// must not add it again. No run can be reopened after a restart, so memory is enough.
     deleted_messages: Mutex<HashSet<MessageId>>,
+    /// The last warning that semantic retrieval fell back to keyword search.
+    reported_semantic_fallback: Mutex<Option<String>>,
     budget_alert_state: Mutex<BudgetAlertState>,
     active_cost_period: Mutex<CostPeriod>,
     cost_cache: Mutex<Option<CostSummaryCache>>,
@@ -766,6 +771,7 @@ impl ShaleEngine {
             manually_renamed_conversations: Mutex::new(HashSet::new()),
             pending_message_deletions: Mutex::new(HashSet::new()),
             deleted_messages: Mutex::new(HashSet::new()),
+            reported_semantic_fallback: Mutex::new(None),
             budget_alert_state: Mutex::new(BudgetAlertState::default()),
             active_cost_period: Mutex::new(CostPeriod::Last30Days),
             cost_cache: Mutex::new(None),

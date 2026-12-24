@@ -751,6 +751,7 @@ async fn failed_generation_persists_error_status_across_reload() {
             conversation_id,
             message_id,
             error,
+            ..
         } if conversation_id == conv_id => Some((message_id, error)),
         _ => None,
     })

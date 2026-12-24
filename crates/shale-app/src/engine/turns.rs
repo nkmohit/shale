@@ -15,6 +15,7 @@ use super::images::fit_new_attachments;
 use super::resume::{RunUsage, TurnProgress};
 use super::titles::derive_conversation_title;
 use super::tree_cache::reconcile_tree_in_progress_messages;
+use super::unsaved_replies::save_finished_reply;
 use super::*;
 
 pub(super) struct SendMessageParams {
@@ -503,32 +504,17 @@ pub(super) async fn finalize_cancelled(
     assistant_msg.usage = resolved_usage;
     assistant_msg.latency = latency;
 
+    if !save_finished_reply(
+        state,
+        assistant_msg,
+        &counted,
+        suppress_events,
+        persist_lock,
+    )
+    .await
     {
-        let _persist_guard = persist_lock.lock().await;
-        if suppress_events.load(Ordering::SeqCst) || state.is_conversation_deleted(conversation_id)
-        {
-            record_discarded_usage(state, assistant_msg, progress, run_usage, requests).await;
-            return;
-        }
-        let store = Arc::clone(&state.store);
-        let to_save = counted.clone();
-        let snap = assistant_msg.clone();
-        match tokio::task::spawn_blocking(move || to_save.save(&store, &snap)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(shale_store::StoreError::NotFound { .. }))
-                if suppress_events.load(Ordering::SeqCst)
-                    || state.is_conversation_deleted(conversation_id) =>
-            {
-                record_discarded_usage(state, assistant_msg, progress, run_usage, requests).await;
-                return;
-            }
-            Ok(Err(err)) => {
-                state.report_persistence_error("Failed to persist cancelled message", err);
-            }
-            Err(err) => {
-                state.report_persistence_error("Cancelled message persistence task failed", err);
-            }
-        }
+        record_discarded_usage(state, assistant_msg, progress, run_usage, requests).await;
+        return;
     }
 
     let emitted = state.finalize_stream_and_emit(
@@ -550,6 +536,7 @@ pub(super) async fn finalize_cancelled(
             .emit_conversation_summary_updated(conversation_id)
             .await;
     }
+    state.retry_unsaved_reply(message_id);
 }
 
 /// Stores and announces a failed run. Returns `false` if events are suppressed.
@@ -583,32 +570,17 @@ pub(super) async fn persist_and_emit_stream_error(
     assistant_msg.status = resumed_status
         .clone()
         .unwrap_or_else(|| MessageStatus::Error(error.clone()));
+    if !save_finished_reply(
+        state,
+        assistant_msg,
+        &counted,
+        suppress_events,
+        persist_lock,
+    )
+    .await
     {
-        let _persist_guard = persist_lock.lock().await;
-        if suppress_events.load(Ordering::SeqCst) || state.is_conversation_deleted(conversation_id)
-        {
-            record_discarded_usage(state, assistant_msg, progress, run_usage, requests).await;
-            return false;
-        }
-        let store = Arc::clone(&state.store);
-        let to_save = counted.clone();
-        let snap = assistant_msg.clone();
-        match tokio::task::spawn_blocking(move || to_save.save(&store, &snap)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(shale_store::StoreError::NotFound { .. }))
-                if suppress_events.load(Ordering::SeqCst)
-                    || state.is_conversation_deleted(conversation_id) =>
-            {
-                record_discarded_usage(state, assistant_msg, progress, run_usage, requests).await;
-                return false;
-            }
-            Ok(Err(err)) => {
-                state.report_persistence_error("Failed to persist stream error state", err);
-            }
-            Err(err) => {
-                state.report_persistence_error("Stream error persistence task failed", err);
-            }
-        }
+        record_discarded_usage(state, assistant_msg, progress, run_usage, requests).await;
+        return false;
     }
 
     let event = match &resumed_status {
@@ -623,6 +595,7 @@ pub(super) async fn persist_and_emit_stream_error(
             conversation_id,
             message_id,
             error: error.clone(),
+            usage: assistant_msg.usage,
         },
     };
     let emitted = state.finalize_stream_and_emit(
@@ -638,6 +611,7 @@ pub(super) async fn persist_and_emit_stream_error(
             state.notify(NotificationLevel::Error, "Continue Failed", error);
         }
     }
+    state.retry_unsaved_reply(message_id);
     emitted
 }
 

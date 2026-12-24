@@ -33,6 +33,7 @@ use super::turns::{
     chat_status_for_finish, combine_usage, finalize_cancelled, persist_and_emit_stream_error,
     record_discarded_usage,
 };
+use super::unsaved_replies::save_finished_reply;
 use super::web_tools::{
     NATIVE_SEARCH_REFUSED_HINT, WebTurn, is_native_search_refusal, notify_web_search_left_out,
 };
@@ -919,53 +920,24 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                 assistant_msg.usage = progress.message_usage(total_usage);
                 assistant_msg.latency = Some(latency);
 
+                if !save_finished_reply(
+                    &state,
+                    &assistant_msg,
+                    &counted,
+                    &suppress_events,
+                    &persist_lock,
+                )
+                .await
                 {
-                    let _persist_guard = persist_lock.lock().await;
-                    if suppress_events.load(Ordering::SeqCst)
-                        || state.is_conversation_deleted(conversation_id)
-                    {
-                        record_discarded_usage(
-                            &state,
-                            &assistant_msg,
-                            &progress,
-                            total_usage,
-                            round as u64 + 1,
-                        )
-                        .await;
-                        return;
-                    }
-                    let store = Arc::clone(&state.store);
-                    let snap = assistant_msg.clone();
-                    let to_save = counted.clone();
-                    match tokio::task::spawn_blocking(move || to_save.save(&store, &snap)).await {
-                        Ok(Ok(())) => {}
-                        Ok(Err(shale_store::StoreError::NotFound { .. }))
-                            if suppress_events.load(Ordering::SeqCst)
-                                || state.is_conversation_deleted(conversation_id) =>
-                        {
-                            record_discarded_usage(
-                                &state,
-                                &assistant_msg,
-                                &progress,
-                                total_usage,
-                                round as u64 + 1,
-                            )
-                            .await;
-                            return;
-                        }
-                        Ok(Err(err)) => {
-                            state.report_persistence_error(
-                                "Failed to persist completed message",
-                                err,
-                            );
-                        }
-                        Err(err) => {
-                            state.report_persistence_error(
-                                "Completed message persistence task failed",
-                                err,
-                            );
-                        }
-                    }
+                    record_discarded_usage(
+                        &state,
+                        &assistant_msg,
+                        &progress,
+                        total_usage,
+                        round as u64 + 1,
+                    )
+                    .await;
+                    return;
                 }
 
                 let emitted = state.finalize_stream_and_emit(
@@ -1016,6 +988,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                         );
                     }
                 }
+                state.retry_unsaved_reply(message_id);
                 return;
             }
 

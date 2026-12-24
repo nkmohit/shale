@@ -668,6 +668,7 @@ mod tests {
             conversation_id: id,
             message_id,
             error: "HTTP 500".into(),
+            usage: None,
         });
         assert_eq!(state.conversation_mark(id), Some(ActivityMark::Failed));
         let toast = &state.notifications[0];

@@ -152,9 +152,9 @@ async fn load_arena_history(
     let mut history = match state.cached_tree_clone(conversation_id) {
         Some(tree) => tree.active_path(leaf_id).into_iter().cloned().collect(),
         None => {
-            let store = Arc::clone(&state.store);
+            let state = Arc::clone(state);
             tokio::task::spawn_blocking(move || {
-                let tree = store.load_tree(conversation_id)?;
+                let tree = state.load_tree_blocking(conversation_id)?;
                 let path: Vec<Message> = tree.active_path(leaf_id).into_iter().cloned().collect();
                 Ok::<_, shale_store::StoreError>(path)
             })
@@ -1090,10 +1090,10 @@ async fn add_arena_branches(
     }
 
     let cached = state.cached_tree_clone(conversation_id);
-    let store = Arc::clone(&state.store);
+    let load_state = Arc::clone(state);
     let loaded = tokio::task::spawn_blocking(move || match cached {
         Some(tree) => Ok(tree),
-        None => store.load_tree(conversation_id),
+        None => load_state.load_tree_blocking(conversation_id),
     })
     .await;
     let mut tree = match loaded {

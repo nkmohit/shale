@@ -564,7 +564,12 @@ async fn configured_knowledge_embedder(
     let loaded = tokio::task::spawn_blocking(move || read_preferences(&store)).await;
     let mut config = match loaded {
         Ok(Ok(Some(decoded))) => decoded.preferences.knowledge_embeddings,
-        Ok(_) => return Ok(None),
+        Ok(Ok(None)) => return Ok(None),
+        Ok(Err(err)) => {
+            return Err(ProviderError::InvalidConfig(format!(
+                "could not read the embedding settings: {err}"
+            )));
+        }
         Err(err) => {
             tracing::error!(error = %err, "embedding preferences task panicked");
             return Ok(None);
@@ -578,19 +583,43 @@ async fn configured_knowledge_embedder(
 }
 
 /// Resolves the optional embedding client for a chat turn. An invalid
-/// configuration is only logged, triggering automatic lexical fallback.
+/// configuration is reported once and triggers automatic lexical fallback.
 pub(super) async fn resolve_knowledge_embedder(
     state: &Arc<EngineState>,
 ) -> Option<Arc<OpenAiEmbeddingClient>> {
     configured_knowledge_embedder(state)
         .await
         .unwrap_or_else(|err| {
-            tracing::warn!(
-                error = %err,
-                "invalid semantic embedding configuration; falling back to built-in lexical retrieval"
-            );
+            let model = state.current_preferences().knowledge_embeddings.model;
+            warn_semantic_fallback(state, &model, &err.to_string());
             None
         })
+}
+
+/// Tells the user that a chat turn searched Local Knowledge by keywords only, although semantic
+/// embeddings are configured. Every message would repeat the same problem, so it is shown again
+/// only after a different problem or a successful embedding request.
+fn warn_semantic_fallback(state: &EngineState, model: &str, problem: &str) {
+    tracing::warn!(
+        model,
+        problem,
+        "semantic retrieval unavailable; falling back to built-in lexical retrieval"
+    );
+    let message = format!(
+        "The embedding model \"{}\" could not be used, so only keyword search is used: {problem}",
+        model.trim()
+    );
+    let is_new = state
+        .reported_semantic_fallback
+        .lock()
+        .is_ok_and(|mut reported| reported.replace(message.clone()).as_ref() != Some(&message));
+    if is_new {
+        state.notify(
+            NotificationLevel::Warning,
+            "Semantic Embeddings Unavailable",
+            message,
+        );
+    }
 }
 
 /// Resolves the optional embedder for indexing a folder. Unlike a chat turn,
@@ -1229,6 +1258,12 @@ pub(super) async fn handle_search_knowledge_preview(
         }
         Ok(Err(err)) => {
             tracing::warn!(error = %err, "search_knowledge_preview failed");
+            state.notify(
+                NotificationLevel::Error,
+                "Knowledge Search Failed",
+                format!("Local Knowledge could not be searched: {err}"),
+            );
+            // Clears the hits of the previous query, which would look like results of this one.
             state.emit(CoreEvent::KnowledgePreviewResults {
                 query,
                 hits: Vec::new(),
@@ -1250,13 +1285,22 @@ pub(super) async fn handle_list_indexed_files(
             state.emit(CoreEvent::IndexedFilesLoaded { files });
         }
         Ok(Err(err)) => {
-            tracing::warn!(error = %err, "list_indexed_files failed");
+            state.report_indexed_files_error(&err);
         }
         Err(err) => tracing::error!(error = %err, "list_indexed_files task panicked"),
     }
 }
 
 impl EngineState {
+    fn report_indexed_files_error(&self, err: &shale_store::StoreError) {
+        tracing::warn!(error = %err, "list_indexed_files failed");
+        self.notify(
+            NotificationLevel::Error,
+            "Indexed Files Unavailable",
+            format!("The list of indexed files could not be loaded: {err}"),
+        );
+    }
+
     /// Cancels every queued and running index of `folder_id`, returning whether
     /// there was one to cancel.
     pub(super) fn cancel_knowledge_index(&self, folder_id: &str) -> bool {
@@ -1486,14 +1530,17 @@ impl EngineState {
                     })
                     .collect()
             };
-            let files = store.list_indexed_files("", 200).unwrap_or_default();
+            let files = store.list_indexed_files("", 200);
             Ok::<_, shale_store::StoreError>((summaries, files))
         })
         .await
         {
             Ok(Ok((folders, files))) => {
                 self.emit(CoreEvent::KnowledgeFoldersUpdated { folders });
-                self.emit(CoreEvent::IndexedFilesLoaded { files });
+                match files {
+                    Ok(files) => self.emit(CoreEvent::IndexedFilesLoaded { files }),
+                    Err(err) => self.report_indexed_files_error(&err),
+                }
             }
             Ok(Err(err)) => {
                 self.notify(
@@ -1543,6 +1590,20 @@ pub(super) async fn inject_knowledge_context(
         return Some(citations);
     }
 
+    // The reply goes on without passages, but the user must know that it is not grounded.
+    let warn_unavailable = |err: &dyn std::fmt::Display| {
+        tracing::warn!(error = %err, "local knowledge retrieval failed; continuing without citations");
+        if !suppress_events.load(Ordering::SeqCst)
+            && !state.is_conversation_deleted(conversation_id)
+        {
+            state.notify(
+                NotificationLevel::Warning,
+                "Local Knowledge Unavailable",
+                format!("This reply does not use your knowledge folders: {err}"),
+            );
+        }
+    };
+
     tokio::select! {
         biased;
         () = cancel.cancelled() => return None,
@@ -1562,28 +1623,35 @@ pub(super) async fn inject_knowledge_context(
         Ok(Ok(Some(ids))) => ids,
         Ok(Ok(None)) => return Some(citations),
         Ok(Err(err)) => {
-            tracing::warn!(error = %err, "could not resolve knowledge folders; continuing without citations");
+            warn_unavailable(&err);
             return Some(citations);
         }
         Err(err) => {
-            tracing::error!(error = %err, "knowledge folder resolution task panicked");
+            warn_unavailable(&err);
             return Some(citations);
         }
     };
 
-    let semantic_query: Option<(String, Vec<f32>)> = if let Some(client) =
-        resolve_knowledge_embedder(state).await
-    {
+    let embedder = resolve_knowledge_embedder(state).await;
+    let semantic_query: Option<(String, Vec<f32>)> = if let Some(client) = embedder {
         let store_sem = Arc::clone(&state.store);
         let model_id_check = client.model_id().to_owned();
         let semantic_folder_ids = folder_ids.clone();
-        let has_matching_semantic = tokio::task::spawn_blocking(move || {
+        let has_matching_semantic = match tokio::task::spawn_blocking(move || {
             store_sem.has_enabled_semantic_chunks(Some(&semantic_folder_ids), &model_id_check)
         })
         .await
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or(false);
+        {
+            Ok(Ok(has_matching)) => has_matching,
+            Ok(Err(err)) => {
+                warn_semantic_fallback(state, client.model_id(), &err.to_string());
+                false
+            }
+            Err(err) => {
+                warn_semantic_fallback(state, client.model_id(), &err.to_string());
+                false
+            }
+        };
 
         if has_matching_semantic {
             let query_slice = [query_text.as_str()];
@@ -1597,21 +1665,21 @@ pub(super) async fn inject_knowledge_context(
             }
             match embed_outcome {
                 Some(Ok(mut vecs)) if vecs.len() == 1 => {
+                    if let Ok(mut reported) = state.reported_semantic_fallback.lock() {
+                        *reported = None;
+                    }
                     Some((client.model_id().to_owned(), vecs.remove(0)))
                 }
                 Some(Ok(_)) => {
-                    tracing::warn!(
-                        model = client.model_id(),
-                        "semantic embedding endpoint returned unexpected batch size; falling back to lexical RAG"
+                    warn_semantic_fallback(
+                        state,
+                        client.model_id(),
+                        "the endpoint returned an unexpected number of vectors",
                     );
                     None
                 }
                 Some(Err(err)) => {
-                    tracing::warn!(
-                        model = client.model_id(),
-                        error = %err,
-                        "semantic query embedding failed; falling back to lexical RAG"
-                    );
+                    warn_semantic_fallback(state, client.model_id(), &err.to_string());
                     None
                 }
                 None => None,
@@ -1716,10 +1784,10 @@ pub(super) async fn inject_knowledge_context(
         }
         Ok(Ok(_)) => {}
         Ok(Err(err)) => {
-            tracing::warn!(error = %err, "local knowledge RAG query failed; continuing without citations");
+            warn_unavailable(&err);
         }
         Err(err) => {
-            tracing::error!(error = %err, "local knowledge RAG query task panicked");
+            warn_unavailable(&err);
         }
     }
 

@@ -308,6 +308,7 @@ fn test_engine_state_with_store(
         manually_renamed_conversations: Mutex::new(HashSet::new()),
         pending_message_deletions: Mutex::new(HashSet::new()),
         deleted_messages: Mutex::new(HashSet::new()),
+        reported_semantic_fallback: Mutex::new(None),
         budget_alert_state: Mutex::new(BudgetAlertState::default()),
         active_cost_period: Mutex::new(CostPeriod::Last30Days),
         cost_cache: Mutex::new(None),
@@ -1320,7 +1321,15 @@ async fn a_late_model_written_title_never_replaces_a_title_typed_before_a_restar
         .rename_conversation(conv_id, "My title")
         .expect("rename");
     state.invalidate_cached_tree(conv_id);
-    persist_refined_title(&state, conv_id, "Zebra Credential".into(), answer, 0).await;
+    persist_refined_title(
+        &state,
+        conv_id,
+        "My title".into(),
+        "Zebra Credential".into(),
+        answer,
+        0,
+    )
+    .await;
     assert_eq!(stored_title(&state, conv_id), "My title");
 }
 
@@ -1347,7 +1356,15 @@ async fn deleting_a_message_never_changes_a_title_the_user_typed() {
 async fn deleting_a_source_message_replaces_a_model_written_title_and_blocks_a_late_one() {
     let (state, _event_rx) = test_engine_state();
     let (conv_id, secret, answer, _) = seed_secret_prompt(&state, "New Chat");
-    persist_refined_title(&state, conv_id, "Zebra Credential".into(), answer, 0).await;
+    persist_refined_title(
+        &state,
+        conv_id,
+        "New Chat".into(),
+        "Zebra Credential".into(),
+        answer,
+        0,
+    )
+    .await;
     assert_eq!(stored_title(&state, conv_id), "Zebra Credential");
 
     // A fork inherits the origin, pointing at its own copy of the source.
@@ -1370,7 +1387,15 @@ async fn deleting_a_source_message_replaces_a_model_written_title_and_blocks_a_l
     handle_delete_message(&state, conv_id, secret).await;
     assert_eq!(stored_title(&state, conv_id), "Plan a garden");
     // A title request that was still running when its source was deleted.
-    persist_refined_title(&state, conv_id, "Zebra Credential".into(), answer, 0).await;
+    persist_refined_title(
+        &state,
+        conv_id,
+        "Plan a garden".into(),
+        "Zebra Credential".into(),
+        answer,
+        0,
+    )
+    .await;
     assert_eq!(stored_title(&state, conv_id), "Plan a garden");
 }
 
