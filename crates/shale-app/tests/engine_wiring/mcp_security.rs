@@ -460,7 +460,7 @@ async fn external_import_cannot_take_over_existing_server_secrets_or_approvals_4
     handle.shutdown();
 }
 
-/// Secret store whose writes to provider accounts fail while `locked` is set.
+/// Secret store whose writes to provider keys fail while `locked` is set.
 struct LockableSecretStore {
     inner: MemorySecretStore,
     locked: std::sync::atomic::AtomicBool,
@@ -472,7 +472,8 @@ impl SecretStore for LockableSecretStore {
     }
 
     fn set(&self, account: &str, secret: &SecretKey) -> shale_core::CoreResult<()> {
-        if account.starts_with("provider:") && self.locked.load(Ordering::SeqCst) {
+        let is_provider_key = account.starts_with("provider:") || account.starts_with("endpoint:");
+        if is_provider_key && self.locked.load(Ordering::SeqCst) {
             return Err(shale_core::CoreError::SecretStoreUnavailable(
                 "keychain is locked".into(),
             ));
@@ -535,7 +536,7 @@ async fn failed_external_import_still_settles_added_servers_before_a_retry_429()
     });
     let path = dir.path().join("zed").join("settings.json");
     let (level, message, server_ids) = import_config_file(&handle, &mut rx, &path, &config).await;
-    assert_eq!(level, NotificationLevel::Error, "{message}");
+    assert_eq!(level, NotificationLevel::Warning, "{message}");
     assert!(message.contains("keychain is locked"), "{message}");
     assert!(store.get_mcp_server("github-2").is_ok());
 

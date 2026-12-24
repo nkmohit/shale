@@ -29,9 +29,7 @@ use crate::motion::{
     INSPECTOR_EXPANDED_WIDTH, SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_EXPANDED_WIDTH,
     render_streaming_caret,
 };
-use crate::state::{
-    AppMode, InChatFindField, KnowledgeCitation, estimate_tokens, strip_markdown_plain, word_count,
-};
+use crate::state::{AppMode, InChatFindField, KnowledgeCitation, strip_markdown_plain};
 use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, format_number, format_usd, kbd_chip, platform_shortcut,
     popover_shadow, provider_dot_color, provider_short_badge, tabular_mono_features, text_tooltip,
@@ -41,6 +39,9 @@ use crate::views::rich_blocks::uuid_element_key;
 use crate::views::{
     ShaleRootView, approval_args, keyed_focus_handle, tool_images, tool_output_preview,
 };
+
+/// Element id range reserved per message row for its citations.
+const CITATION_IDS_PER_ROW: usize = 1024;
 
 /// Estimates the inner width available to full-width Mermaid cards inside
 /// the active chat thread column, accounting for the sidebar, inspector, artifact pane,
@@ -1028,12 +1029,16 @@ fn render_message_row(
         }
 
         let word_tok_badge = (is_assistant && !msg.content.trim().is_empty()).then(|| {
-            let words = word_count(&msg.content);
+            let counts = root.state.message_text_counts(msg_id, &msg.content);
+            let words = counts.words;
             let toks = msg
                 .usage
-                .map(|u| u.output_tokens as usize)
-                .unwrap_or_else(|| estimate_tokens(&msg.content));
+                .map_or(counts.tokens, |u| u.output_tokens as usize);
+            let label = format!("{words} words · {toks} tok");
             div()
+                .id(SharedString::from(format!("msg-word-token-badge-{ix}")))
+                .test_support()
+                .aria_label(label.clone())
                 .px(px(6.))
                 .py(px(2.))
                 .rounded(px(4.))
@@ -1047,7 +1052,7 @@ fn render_message_row(
                 .text_color(p.tertiary)
                 .whitespace_nowrap()
                 .flex_shrink_0()
-                .child(format!("{words} words · {toks} tok"))
+                .child(label)
         });
 
         let secondary_strip = h_flex()
@@ -1312,14 +1317,17 @@ fn render_message_row(
         for cite in &citations {
             let cite_idx = cite.index;
             let view_pill = view.clone();
-            let cite_focus =
-                keyed_focus_handle(("focus-citation-pill", ix * 32 + cite_idx), window, cx);
+            let cite_focus = keyed_focus_handle(
+                ("focus-citation-pill", ix * CITATION_IDS_PER_ROW + cite_idx),
+                window,
+                cx,
+            );
             pill_row = pill_row.child(
                 div()
                     .id(if ix == 1 && cite_idx == 1 {
                         gpui_kit::ElementId::from("citation-pill-1")
                     } else {
-                        ("citation-pill", ix * 32 + cite_idx).into()
+                        ("citation-pill", ix * CITATION_IDS_PER_ROW + cite_idx).into()
                     })
                     .test_support()
                     .aria_label(format!(
@@ -1433,6 +1441,40 @@ fn render_message_row(
                                         .child(cite.folder_name.clone()),
                                 ),
                         )
+                        .when_some(cite.url.clone(), |row, url| {
+                            let link_focus = keyed_focus_handle(
+                                ("focus-citation-link", ix * CITATION_IDS_PER_ROW + c_ix),
+                                window,
+                                cx,
+                            );
+                            row.child(
+                                div()
+                                    .id(("citation-link", ix * CITATION_IDS_PER_ROW + c_ix))
+                                    .test_support()
+                                    .aria_label(format!("Open {url}"))
+                                    .track_focus(&link_focus)
+                                    .tab_index(0)
+                                    .tab_stop(true)
+                                    .cursor_pointer()
+                                    .rounded(px(4.))
+                                    .border_1()
+                                    .border_color(gpui_kit::transparent_black())
+                                    .text_size(px(11.5))
+                                    .font_family(mono.clone())
+                                    .text_color(p.primary)
+                                    .truncate()
+                                    .shale_focus_ring(p)
+                                    .child(url.clone())
+                                    .on_click(move |_, _, cx| {
+                                        // Citation URLs come from search services and
+                                        // providers, so never hand other schemes to the OS.
+                                        if url.starts_with("https://") || url.starts_with("http://")
+                                        {
+                                            cx.open_url(&url);
+                                        }
+                                    }),
+                            )
+                        })
                         .child(
                             div()
                                 .text_size(px(12.))
@@ -1535,7 +1577,14 @@ fn render_citation_location(cite: &KnowledgeCitation) -> Div {
             div()
                 .min_w_0()
                 .overflow_hidden()
-                .text_ellipsis_start()
+                .map(|path| {
+                    // A page title reads from its start, a file path from its end.
+                    if cite.url.is_some() {
+                        path.text_ellipsis()
+                    } else {
+                        path.text_ellipsis_start()
+                    }
+                })
                 .child(cite.path.clone()),
         )
         .child(
@@ -1785,6 +1834,25 @@ fn render_tool_call_card(
                         .whitespace_normal()
                         .child(size_label),
                 );
+            // Only a waiting call will still be sent. After a denial this line would be wrong.
+            if let Some(destination) = tc.destination.as_ref().filter(|_| is_pending) {
+                let text = format!(
+                    "Sends this query to {}.",
+                    approval_args::visible_label(destination)
+                );
+                block = block.child(
+                    div()
+                        .id(("mcp-destination", row_ix * 16 + tc_idx))
+                        .test_support()
+                        .aria_label(text.clone())
+                        .w_full()
+                        .min_w_0()
+                        .text_size(px(11.5))
+                        .text_color(p.foreground)
+                        .whitespace_normal()
+                        .child(text),
+                );
+            }
             if let Some(note) = hidden_label.clone() {
                 block = block.child(approval_note(hidden_id, note, p, mono.clone()));
             }

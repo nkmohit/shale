@@ -291,12 +291,7 @@ fn attachment_from_fetched_url(fetched: shale_providers::FetchedUrlContext) -> A
 
 pub(super) async fn handle_fetch_url_context(state: &Arc<EngineState>, url: String) {
     match shale_providers::fetch_url_context(&url).await {
-        Ok(fetched) => {
-            state.emit(CoreEvent::ContextAttachmentReady {
-                attachment: attachment_from_fetched_url(fetched),
-                source_url: Some(url),
-            });
-        }
+        Ok(fetched) => publish_url_context(state, fetched, url),
         Err(err) => {
             state.emit(CoreEvent::ContextAttachmentFailed {
                 label: url.clone(),
@@ -305,6 +300,22 @@ pub(super) async fn handle_fetch_url_context(state: &Arc<EngineState>, url: Stri
             });
             state.notify(NotificationLevel::Warning, "URL Context Error", err);
         }
+    }
+}
+
+/// Attaches a fetched page and tells the user if its text is probably incomplete.
+pub(super) fn publish_url_context(
+    state: &EngineState,
+    mut fetched: shale_providers::FetchedUrlContext,
+    source_url: String,
+) {
+    let warning = fetched.warning.take();
+    state.emit(CoreEvent::ContextAttachmentReady {
+        attachment: attachment_from_fetched_url(fetched),
+        source_url: Some(source_url),
+    });
+    if let Some(warning) = warning {
+        state.notify(NotificationLevel::Warning, "Little Text on Page", warning);
     }
 }
 
@@ -363,6 +374,7 @@ mod tests {
                 content: "Body".into(),
                 size_bytes: 4,
                 truncated: false,
+                warning: None,
             });
             // The composer picks the globe icon from the `https://` prefix.
             assert_eq!(attachment.path, Some(format!("https://{host}")));

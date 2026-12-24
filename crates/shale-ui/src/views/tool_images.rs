@@ -201,8 +201,8 @@ fn decode(image: &ToolImage) -> Result<DecodedImage, SharedString> {
     preview.apply_orientation(orientation);
     let mut pixels = preview.into_rgba8();
     // GPUI expects BGRA.
-    for pixel in pixels.chunks_exact_mut(4) {
-        pixel.swap(0, 2);
+    for pixel in pixels.pixels_mut() {
+        pixel.0.swap(0, 2);
     }
     Ok(DecodedImage {
         pixels: u64::from(preview_width) * u64::from(preview_height),

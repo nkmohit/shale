@@ -675,6 +675,38 @@ fn mermaid_subgraphs_and_composite_states_render_titled_containers(cx: &mut Test
 }
 
 #[gpui_kit::test]
+fn reply_badge_counts_unspaced_scripts_when_usage_is_missing(cx: &mut TestAppContext) {
+    let mut state = shale_ui::ShaleUiState::default();
+    state.mode = AppMode::Chat;
+    let conv = Conversation::new("Japanese reply without usage");
+    let user = Message::user(conv.id, None, "Say something in Japanese.");
+    let reply_text = "日本語のテキストを入力してください。これはテストです。";
+    let reply = Message::assistant(
+        conv.id,
+        Some(user.id),
+        ProviderKind::OpenAiCompatible,
+        "local-model",
+        reply_text,
+        MessageStatus::Complete,
+    );
+    state.active_tree =
+        Some(ConversationTree::from_messages(conv, vec![user, reply]).expect("valid tree"));
+    let (handle, _view, _) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        // 27 characters, two of them full stops.
+        let tokens = shale_core::estimate_tokens(reply_text);
+        assert_eq!(tokens, 27);
+        assert_eq!(
+            window.find("msg-word-token-badge-1").label(),
+            Some(format!("25 words · {tokens} tok").as_str())
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn stopped_message_renders_badge_partial_usage_continue_action_and_never_zero_tps(
     cx: &mut TestAppContext,
 ) {
@@ -1355,7 +1387,7 @@ fn active_citation_eviction_remeasures_both_evicted_and_incoming_scroller_rows(
                 excerpt: format!(
                     "Detailed retrieved excerpt #{c_ix} for turn {ix} covering virtual list row invalidation."
                 ),
-                score: 0.94,
+                score: 0.94, url: None,
             })
             .collect();
         state.apply_core_event(CoreEvent::KnowledgeCitationsLoaded {
@@ -1440,6 +1472,7 @@ fn active_citation_eviction_remeasures_both_evicted_and_incoming_scroller_rows(
                                 "Incoming 257th citation that evicts the oldest active citation."
                                     .into(),
                             score: 0.96,
+                            url: None,
                         }],
                     },
                     window,

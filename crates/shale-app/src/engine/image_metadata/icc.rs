@@ -31,7 +31,8 @@ pub(super) fn clean_icc_profile(profile: &[u8]) -> Option<Vec<u8>> {
         return None;
     }
     let table = profile.get(HEADER_LEN + 4..)?;
-    let entries: Vec<&[u8]> = table.chunks_exact(TAG_ENTRY_LEN).take(tag_count).collect();
+    let (entries, _) = table.as_chunks::<TAG_ENTRY_LEN>();
+    let entries = entries.get(..tag_count).unwrap_or(entries);
 
     // Both texts are required by the standard, so they are replaced, not left out.
     let is_v4 = profile[8] >= 4;

@@ -265,6 +265,31 @@ impl McpToolSpec {
     pub fn scoped_key(&self) -> String {
         scoped_tool_key(&self.server_id, &self.name)
     }
+
+    /// The parts of the tool an `Always allow` grant is bound to.
+    ///
+    /// The approval gate compares this value and [`Self::saved_grant_binding`]
+    /// contains it, so a tool field added here covers active and saved grants.
+    #[must_use]
+    pub fn approval_binding(&self) -> Value {
+        self.input_schema.clone()
+    }
+
+    /// Everything a saved `Always allow` grant is bound to: this tool's
+    /// [`Self::approval_binding`] and the `transport` of the server offering it.
+    ///
+    /// Without the transport, a server that replaces another one under the same id
+    /// would inherit its grants by offering the same tool. The transport is
+    /// reduced to its secret-free form: command, arguments and variable names, or
+    /// URL without credentials and query, and header names. A new secret value
+    /// alone is not noticed.
+    #[must_use]
+    pub fn saved_grant_binding(&self, transport: &McpTransport) -> Value {
+        serde_json::json!({
+            "transport": transport.redacted_for_ui(),
+            "tool": self.approval_binding(),
+        })
+    }
 }
 
 /// Reason on `notifications/cancelled` and on [`ToolApprovalState::Cancelled`]
@@ -352,6 +377,11 @@ pub struct ToolCallRecord {
     /// for the assistant text emitted during this tool-call round.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub round_content_end: Option<usize>,
+    /// Outside service that receives the arguments of a built-in tool call, such as
+    /// the search service of `web_search`. Set when the call is created, because the
+    /// setting can change while the call waits for approval.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub destination: Option<String>,
 }
 
 impl ToolCallRecord {
@@ -376,6 +406,7 @@ impl ToolCallRecord {
             round_index: None,
             round_content_start: None,
             round_content_end: None,
+            destination: None,
         }
     }
 
@@ -493,6 +524,57 @@ mod tests {
         }
         assert!(dbg.contains("mcp.example.com/v1"));
         assert!(dbg.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn saved_grant_binding_covers_the_transport_without_its_secrets() {
+        let tool = McpToolSpec {
+            server_id: "fs".into(),
+            name: "write_file".into(),
+            description: String::new(),
+            input_schema: serde_json::json!({"type": "object"}),
+        };
+        let stdio = |command: &str, arg: &str, token: &str| McpTransport::Stdio {
+            command: command.into(),
+            args: vec![arg.into()],
+            env: BTreeMap::from([("TOKEN".into(), token.into())]),
+        };
+        let http = |url: &str, token: &str| McpTransport::Http {
+            url: url.into(),
+            headers: BTreeMap::from([("Authorization".into(), token.into())]),
+        };
+
+        let local = tool.saved_grant_binding(&stdio("npx", "~/notes", "secret_1"));
+        let remote = tool.saved_grant_binding(&http("https://a.example/mcp?key=secret_1", "t1"));
+        assert!(!format!("{local}{remote}").contains("secret_1"));
+        assert_eq!(
+            local,
+            tool.saved_grant_binding(&stdio("npx", "~/notes", "secret_2"))
+        );
+        assert_eq!(
+            remote,
+            tool.saved_grant_binding(&http("https://a.example/mcp?key=secret_2", "t2"))
+        );
+
+        for other in [
+            stdio("npx", "~", "secret_1"),
+            stdio("other", "~/notes", "secret_1"),
+            http("https://a.example/mcp?key=secret_1", "t1"),
+        ] {
+            assert_ne!(local, tool.saved_grant_binding(&other));
+        }
+        assert_ne!(
+            remote,
+            tool.saved_grant_binding(&http("https://b.example/mcp?key=secret_1", "t1"))
+        );
+        let widened = McpToolSpec {
+            input_schema: serde_json::json!({}),
+            ..tool
+        };
+        assert_ne!(
+            local,
+            widened.saved_grant_binding(&stdio("npx", "~/notes", "secret_1"))
+        );
     }
 
     #[test]
