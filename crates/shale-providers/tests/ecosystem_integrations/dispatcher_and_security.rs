@@ -143,6 +143,117 @@ fn default_external_config_paths_cover_macos_linux_and_windows_without_disk_io()
     assert_eq!(current.len(), 5);
 }
 
+/// Resolves `app`'s path from `vars`, with `/` separators so results match on every host.
+fn resolve_config_path(
+    app: ExternalAppKind,
+    platform: TargetPlatform,
+    vars: &[(&str, &str)],
+) -> Option<String> {
+    external_config_path_from_env(app, platform, |name| {
+        vars.iter()
+            .find(|(key, _)| *key == name)
+            .map(|(_, value)| value.into())
+    })
+    .map(|path| path.to_string_lossy().replace('\\', "/"))
+}
+
+#[test]
+fn linux_config_paths_honor_absolute_xdg_config_home() {
+    let app_files = [
+        (
+            ExternalAppKind::ClaudeDesktop,
+            "Claude/claude_desktop_config.json",
+        ),
+        (ExternalAppKind::VsCode, "Code/User/mcp.json"),
+        (ExternalAppKind::Zed, "zed/settings.json"),
+    ];
+    let home = ("HOME", "/home/u");
+    for (app, file) in app_files {
+        let resolve = |vars: &[(&str, &str)]| resolve_config_path(app, TargetPlatform::Linux, vars);
+        let custom = Some(format!("/home/u/.xdg/{file}"));
+        let fallback = Some(format!("/home/u/.config/{file}"));
+
+        assert_eq!(
+            resolve(&[home, ("XDG_CONFIG_HOME", "/home/u/.xdg")]),
+            custom
+        );
+        assert_eq!(resolve(&[("XDG_CONFIG_HOME", "/home/u/.xdg")]), custom);
+        assert_eq!(resolve(&[home]), fallback);
+        // The XDG spec says that empty and relative values must be ignored.
+        assert_eq!(resolve(&[home, ("XDG_CONFIG_HOME", "")]), fallback);
+        assert_eq!(resolve(&[home, ("XDG_CONFIG_HOME", ".xdg")]), fallback);
+        assert_eq!(resolve(&[]), None);
+        assert_eq!(resolve(&[("HOME", "")]), None);
+    }
+
+    // Cursor keeps this file in the home directory, not in the XDG config directory.
+    assert_eq!(
+        resolve_config_path(
+            ExternalAppKind::Cursor,
+            TargetPlatform::Linux,
+            &[home, ("XDG_CONFIG_HOME", "/home/u/.xdg")],
+        )
+        .as_deref(),
+        Some("/home/u/.cursor/mcp.json")
+    );
+}
+
+#[test]
+fn windows_config_paths_prefer_userprofile_over_home() {
+    let msys_home = ("HOME", r"C:\msys64\home\u");
+    let profile = ("USERPROFILE", r"C:\Users\u");
+    let resolve = |app, vars: &[(&str, &str)]| {
+        resolve_config_path(app, TargetPlatform::Windows, vars).expect("path resolves")
+    };
+
+    assert_eq!(
+        resolve(ExternalAppKind::Cursor, &[msys_home, profile]),
+        "C:/Users/u/.cursor/mcp.json"
+    );
+    assert_eq!(
+        resolve(ExternalAppKind::Cursor, &[msys_home]),
+        "C:/msys64/home/u/.cursor/mcp.json"
+    );
+    assert_eq!(
+        resolve(ExternalAppKind::VsCode, &[msys_home, profile]),
+        "C:/Users/u/AppData/Roaming/Code/User/mcp.json"
+    );
+    assert_eq!(
+        resolve(
+            ExternalAppKind::Zed,
+            &[msys_home, profile, ("APPDATA", r"D:\Roaming")]
+        ),
+        "D:/Roaming/Zed/settings.json"
+    );
+}
+
+#[test]
+fn macos_config_paths_use_home_and_ignore_other_platforms_variables() {
+    let vars = [
+        ("HOME", "/Users/u"),
+        ("USERPROFILE", "/elsewhere"),
+        ("APPDATA", "/elsewhere"),
+        ("XDG_CONFIG_HOME", "/elsewhere"),
+    ];
+    for (app, expected) in [
+        (
+            ExternalAppKind::ClaudeDesktop,
+            "/Users/u/Library/Application Support/Claude/claude_desktop_config.json",
+        ),
+        (ExternalAppKind::Cursor, "/Users/u/.cursor/mcp.json"),
+        (
+            ExternalAppKind::VsCode,
+            "/Users/u/Library/Application Support/Code/User/mcp.json",
+        ),
+        (ExternalAppKind::Zed, "/Users/u/.config/zed/settings.json"),
+    ] {
+        assert_eq!(
+            resolve_config_path(app, TargetPlatform::MacOs, &vars).as_deref(),
+            Some(expected)
+        );
+    }
+}
+
 #[test]
 fn secret_classifier_distinguishes_credentials_from_benign_env_and_headers() {
     for secret_key in [

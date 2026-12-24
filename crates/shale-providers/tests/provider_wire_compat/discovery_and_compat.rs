@@ -279,7 +279,10 @@ async fn openai_compat_422_retry_deepseek_cache_usage_and_structured_reasoning_p
             StreamPart::Text(t) => text.push_str(&t),
             StreamPart::Usage(u) => usage = Some(u),
             StreamPart::Finish(f) => finish = Some(f),
-            StreamPart::OutputStarted | StreamPart::ToolCall { .. } => {}
+            StreamPart::OutputStarted
+            | StreamPart::ToolCall { .. }
+            | StreamPart::WebCitation(_)
+            | StreamPart::ReplayState { .. } => {}
         }
     }
 

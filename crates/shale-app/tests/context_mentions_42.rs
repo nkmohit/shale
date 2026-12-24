@@ -98,13 +98,16 @@ async fn attach_files_ingests_text_png_folder_and_rejects_binary() {
     assert_eq!(text_att.mime_type, "text/x-rust");
     assert!(text_att.data_base64.is_some());
 
-    // 2. PNG image ingestion (minimal 1x1 PNG header + bytes)
+    // 2. PNG image ingestion (a complete 1x1 PNG: damaged images are refused)
     let png_file = dir.path().join("shot.png");
-    let png_bytes: &[u8] = &[
-        0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x00, 0x00, 0x00, 0x0D, b'I', b'H', b'D',
-        b'R', 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
-    ];
-    std::fs::write(&png_file, png_bytes).expect("write png");
+    let mut png_bytes = Vec::new();
+    image::GrayImage::new(1, 1)
+        .write_to(
+            &mut std::io::Cursor::new(&mut png_bytes),
+            image::ImageFormat::Png,
+        )
+        .expect("encode png");
+    std::fs::write(&png_file, &png_bytes).expect("write png");
 
     engine
         .send(AppCommand::AttachFiles {
