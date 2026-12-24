@@ -50,7 +50,7 @@ fn seed_long_conversation(
 
 async fn flush_command_queue_barrier(
     handle: &EngineHandle,
-    rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
+    rx: &mut CoreEventReceiver,
     query: &str,
 ) {
     handle

@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use shale_app::{EngineConfig, EngineHandle, ShaleEngine};
+use shale_app::{CoreEventReceiver, EngineConfig, EngineHandle, ShaleEngine};
 use shale_core::{
     AppCommand, AppPreferences, AutoTitleMode, ConversationId, CoreEvent, MessageId, MessageStatus,
     ModelParams, NotificationLevel, ProviderConfig, ProviderKind, SecretKey, SecretStore as _,
@@ -14,7 +14,6 @@ use shale_core::{
 use shale_store::{MemorySecretStore, Store};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
 
 const SEARCH_KEY: &str = "brave-secret-key-410";
 /// The mock rejects this model's requests like an organization without web search.
@@ -237,7 +236,7 @@ fn citation() -> Value {
 
 /// Receives events while keeping a copy of each one for the key-leak check.
 struct Events {
-    rx: mpsc::UnboundedReceiver<CoreEvent>,
+    rx: CoreEventReceiver,
     seen: Vec<CoreEvent>,
 }
 

@@ -211,7 +211,7 @@ fn select_provider_config_default_kind_is_deterministic() {
     }
 }
 
-pub(super) fn test_engine_state() -> (Arc<EngineState>, mpsc::UnboundedReceiver<CoreEvent>) {
+pub(super) fn test_engine_state() -> (Arc<EngineState>, CoreEventReceiver) {
     let secrets: Arc<dyn SecretStore> = Arc::new(shale_store::MemorySecretStore::new());
     let store = Store::open_in_memory(Arc::clone(&secrets)).expect("in-memory store");
     test_engine_state_with_store(store, secrets)
@@ -220,9 +220,9 @@ pub(super) fn test_engine_state() -> (Arc<EngineState>, mpsc::UnboundedReceiver<
 fn test_engine_state_with_store(
     store: Store,
     secrets: Arc<dyn SecretStore>,
-) -> (Arc<EngineState>, mpsc::UnboundedReceiver<CoreEvent>) {
+) -> (Arc<EngineState>, CoreEventReceiver) {
     let store = Arc::new(store);
-    let (event_tx, event_rx) = mpsc::unbounded_channel();
+    let (event_tx, event_rx) = core_event_channel();
     let (event_broadcast_tx, _) = broadcast::channel(64);
     let state = Arc::new(EngineState {
         store,
@@ -863,7 +863,7 @@ async fn drifted_grant_stays_revoked_when_the_server_restores_the_old_schema() {
 /// with `write_note` connected on the servers `notes` and `other`.
 struct UnreliableStorage {
     state: Arc<EngineState>,
-    event_rx: mpsc::UnboundedReceiver<CoreEvent>,
+    event_rx: CoreEventReceiver,
     /// Second connection to the same database file.
     database: rusqlite::Connection,
     widened_flag: std::path::PathBuf,
@@ -1465,27 +1465,28 @@ async fn revocation_applies_at_once_while_older_changes_are_still_being_written(
     app.database
         .execute_batch("BEGIN IMMEDIATE;")
         .expect("hold the write lock");
+    let dispatch = |command| {
+        let command = WindowCommand {
+            window_id: None,
+            command,
+        };
+        super::dispatch::dispatch_command(&app.state, command);
+    };
     let set_allowed = |allowed| {
-        super::dispatch::dispatch_command(
-            &app.state,
-            AppCommand::SetToolAlwaysAllow {
-                server_id: "notes".into(),
-                tool_name: "write_note".into(),
-                allowed,
-            },
-        );
+        dispatch(AppCommand::SetToolAlwaysAllow {
+            server_id: "notes".into(),
+            tool_name: "write_note".into(),
+            allowed,
+        });
     };
     for theme in ["Tokyo Night", "Nord"] {
-        super::dispatch::dispatch_command(
-            &app.state,
-            AppCommand::SavePreferences {
-                preferences: AppPreferences {
-                    active_theme_name: theme.into(),
-                    always_allow_tools: app.ui_allows.clone(),
-                    ..AppPreferences::default()
-                },
+        dispatch(AppCommand::SavePreferences {
+            preferences: AppPreferences {
+                active_theme_name: theme.into(),
+                always_allow_tools: app.ui_allows.clone(),
+                ..AppPreferences::default()
             },
-        );
+        });
     }
     set_allowed(true);
     // Let the first save take its copy of the grants and start to write.
@@ -1752,9 +1753,7 @@ async fn assert_next_send_keeps_reply(
 
 #[tokio::test]
 async fn failed_selection_and_promotion_name_the_conversation_and_window() {
-    fn failed_loads(
-        rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
-    ) -> Vec<(Option<WindowId>, ConversationId)> {
+    fn failed_loads(rx: &mut CoreEventReceiver) -> Vec<(Option<WindowId>, ConversationId)> {
         std::iter::from_fn(|| rx.try_recv().ok())
             .filter_map(|event| match event {
                 CoreEvent::ConversationLoadFailed {
@@ -2153,4 +2152,173 @@ async fn url_context_with_little_text_is_attached_and_warned_about() {
         rx.try_recv().is_err(),
         "a normal page must not raise a notification"
     );
+}
+
+/// A command that the engine loop handles without any I/O.
+fn ordinary_command() -> AppCommand {
+    AppCommand::SearchConversations {
+        window_id: WindowId::new(),
+        request_seq: 0,
+        query: String::new(),
+        limit: 1,
+    }
+}
+
+/// An urgent command that the engine loop handles without any I/O.
+fn urgent_command() -> AppCommand {
+    AppCommand::CancelQuickAsk {
+        window_id: WindowId::new(),
+        request_id: None,
+    }
+}
+
+/// Sends copies of `command` until the queue refuses one, and returns how many it took.
+fn fill_queue(commands: &CommandSender, command: &AppCommand) -> usize {
+    (0..)
+        .take_while(|_| match commands.send(command.clone()) {
+            Ok(()) => true,
+            Err(refused) => {
+                assert!(matches!(*refused, mpsc::error::TrySendError::Full(_)));
+                false
+            }
+        })
+        .count()
+}
+
+/// Issue #292: a full command queue still takes a Stop or an answer to an approval, and
+/// carries it out after everything the user did before.
+#[test]
+fn full_command_queue_keeps_room_for_urgent_commands_in_order() {
+    let (commands, mut cmd_rx) = CommandSender::channel();
+    let ordinary = COMMAND_CAPACITY - COMMAND_SLOTS_FOR_URGENT;
+    assert_eq!(fill_queue(&commands, &ordinary_command()), ordinary);
+    let approval = AppCommand::ApproveToolCall {
+        conversation_id: ConversationId::new(),
+        message_id: MessageId::new(),
+        tool_call_id: shale_core::ToolCallId::new(),
+    };
+    commands.send(urgent_command()).expect("room for a cancel");
+    commands.send(approval).expect("room for an answer");
+
+    let queued: Vec<_> = std::iter::from_fn(|| cmd_rx.try_recv().ok())
+        .map(|queued| queued.command)
+        .collect();
+    assert_eq!(queued.len(), ordinary + 2);
+    assert!(matches!(
+        queued[ordinary..],
+        [
+            AppCommand::CancelQuickAsk { .. },
+            AppCommand::ApproveToolCall { .. }
+        ]
+    ));
+
+    drop(cmd_rx);
+    assert!(matches!(
+        *commands
+            .send(ordinary_command())
+            .expect_err("engine is gone"),
+        mpsc::error::TrySendError::Closed(_)
+    ));
+}
+
+/// Issue #292: windows that stop reading, or are gone, must not slow down the engine, the
+/// other windows or the exit, and refused commands are reported once there is room again.
+#[tokio::test]
+async fn stalled_windows_and_full_queues_hold_up_neither_the_engine_nor_the_exit() {
+    const LIMIT: Duration = Duration::from_secs(20);
+
+    let (mut state, mut stalled_primary) = test_engine_state();
+    Arc::get_mut(&mut state)
+        .expect("nobody else holds the state")
+        .config
+        .auto_detect_local = false;
+    let stalled_secondary = state.event_broadcast_tx.subscribe();
+    let (conversation_id, message_id) = (ConversationId::new(), MessageId::new());
+    let approval = CoreEvent::ToolApprovalRequested {
+        conversation_id,
+        message_id,
+        tool_call: shale_core::ToolCallRecord::pending("fs", "read", serde_json::json!({})),
+    };
+    let error = CoreEvent::StreamError {
+        conversation_id,
+        message_id,
+        error: "rate limited".into(),
+    };
+    state.emit(approval.clone());
+    state.emit(error.clone());
+    for i in 0..10_000 {
+        state.notify(NotificationLevel::Info, "Progress", i.to_string());
+    }
+
+    let (commands, cmd_rx) = CommandSender::channel();
+    let mut refused = commands.refused_tx.subscribe();
+    let window_id = WindowId::new();
+    let create = AppCommand::CreateConversation {
+        title: Some("After the stall".into()),
+        folder_id: None,
+        preset_id: None,
+    };
+    fill_queue(&commands, &ordinary_command());
+    fill_queue(&commands, &urgent_command());
+    commands
+        .send_from_window(window_id, create.clone())
+        .expect_err("the queue is full");
+    assert!(
+        !refused.has_changed().expect("sender lives"),
+        "a window cannot recover while the queue is full"
+    );
+
+    let mut attentive = state.event_broadcast_tx.subscribe();
+    let engine = tokio::spawn(run_engine_loop(
+        Arc::clone(&state),
+        cmd_rx,
+        commands.refused_tx.clone(),
+        None,
+    ));
+    tokio::time::timeout(LIMIT, refused.changed())
+        .await
+        .expect("the refusals are reported")
+        .expect("sender lives");
+    {
+        let refused = refused.borrow();
+        assert_eq!(refused.total(), 3);
+        assert!(refused.refused_creation_since(Some(window_id), 0));
+        assert!(!refused.refused_creation_since(Some(window_id), 3));
+        assert!(!refused.refused_creation_since(None, 0));
+    }
+
+    let mut loaded_in_other_window = async || {
+        commands.send(create.clone()).expect("there is room again");
+        tokio::time::timeout(LIMIT, async {
+            loop {
+                match attentive.recv().await {
+                    Ok(CoreEvent::ConversationLoaded { .. }) => break,
+                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
+                    Err(broadcast::error::RecvError::Closed) => panic!("engine is gone"),
+                }
+            }
+        })
+        .await
+        .expect("another window keeps working");
+    };
+    loaded_in_other_window().await;
+
+    assert!(stalled_primary.take_missed() > 0, "the window must resync");
+    let waiting: Vec<_> = std::iter::from_fn(|| stalled_primary.try_recv().ok()).collect();
+    assert_eq!(waiting[..2], [approval, error]);
+    assert!(waiting.iter().any(|event| matches!(
+        event,
+        CoreEvent::Notification { title, .. } if title == "Action Not Carried Out"
+    )));
+
+    drop(stalled_primary);
+    loaded_in_other_window().await;
+
+    fill_queue(&commands, &ordinary_command());
+    state.shutdown.cancel();
+    tokio::time::timeout(LIMIT, engine)
+        .await
+        .expect("quitting must not hang")
+        .expect("engine loop");
+    drop(stalled_secondary);
 }

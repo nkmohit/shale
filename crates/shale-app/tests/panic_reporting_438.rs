@@ -5,13 +5,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use shale_app::diagnostics::{RotatingLog, install_panic_hook};
-use shale_app::{EngineConfig, ShaleEngine};
+use shale_app::{CoreEventReceiver, EngineConfig, ShaleEngine};
 use shale_core::{AppCommand, CoreEvent, NotificationLevel, SecretStore, WindowId};
 use shale_store::{MemorySecretStore, Store};
-use tokio::sync::mpsc::UnboundedReceiver;
 
 async fn wait_for<T>(
-    events: &mut UnboundedReceiver<CoreEvent>,
+    events: &mut CoreEventReceiver,
     mut select: impl FnMut(CoreEvent) -> Option<T>,
 ) -> T {
     tokio::time::timeout(Duration::from_secs(20), async {

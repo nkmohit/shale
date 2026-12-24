@@ -48,6 +48,9 @@ use crate::window_bridge::{
     spawn_primary_window_bridge, spawn_secondary_window_loop,
 };
 
+/// New windows that can wait to be opened while the UI thread is busy.
+const NEW_WINDOW_CAPACITY: usize = 32;
+
 fn main() -> ExitCode {
     let cli_action = match parse_args(std::env::args().skip(1)) {
         Ok(action) => action,
@@ -140,22 +143,25 @@ fn run_app(config: CliConfig, diagnostics: &Diagnostics) -> ExitCode {
 
     let event_broadcaster = engine_handle.event_broadcaster();
     let command_sender = engine_handle.command_sender();
+    let refused_commands = engine_handle.refused_commands();
     let primary_sender = command_sender.clone();
     let on_command: CommandCallback = Arc::new(move |cmd: AppCommand| {
+        // The engine reports a refused command to the user and to the window itself.
         if let Err(err) = primary_sender.send(cmd) {
-            tracing::warn!(error = %err, "engine command channel closed");
+            tracing::warn!(error = %err, "engine did not take a command");
         }
     });
     let on_window_command = Arc::new(move |window_id: WindowId, cmd: AppCommand| {
         if let Err(err) = command_sender.send_from_window(window_id, cmd) {
-            tracing::warn!(error = %err, "engine command channel closed");
+            tracing::warn!(error = %err, "engine did not take a command");
         }
     });
 
-    let (new_window_tx, new_window_rx) = mpsc::unbounded_channel::<Option<ConversationId>>();
+    let (new_window_tx, new_window_rx) =
+        mpsc::channel::<Option<ConversationId>>(NEW_WINDOW_CAPACITY);
     let on_new_window: NewWindowCallback = Arc::new(move |conv_id: Option<ConversationId>| {
-        if let Err(err) = new_window_tx.send(conv_id) {
-            tracing::warn!(error = %err, "new-window channel closed");
+        if let Err(err) = new_window_tx.try_send(conv_id) {
+            tracing::warn!(error = %err, "could not open another window");
         }
     });
 
@@ -225,6 +231,7 @@ fn run_app(config: CliConfig, diagnostics: &Diagnostics) -> ExitCode {
                         event_broadcaster,
                         new_window_rx,
                         on_window_command,
+                        refused_commands: refused_commands.clone(),
                         on_new_window: Arc::clone(&on_new_window),
                         rss_atomic: Arc::clone(&rss_atomic),
                         deferred_secrets: Arc::clone(&deferred_secrets),
@@ -244,6 +251,7 @@ fn run_app(config: CliConfig, diagnostics: &Diagnostics) -> ExitCode {
                         on_command,
                         on_new_window,
                         event_rx: primary_event_rx,
+                        refused_commands,
                         hotkey_rx,
                         hotkey_router,
                         deferred_hotkey_inline,

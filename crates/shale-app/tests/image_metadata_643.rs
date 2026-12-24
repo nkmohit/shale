@@ -4,7 +4,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use base64::Engine as _;
-use shale_app::{EngineConfig, ShaleEngine};
+use shale_app::{CoreEventReceiver, EngineConfig, ShaleEngine};
 use shale_core::{
     AppCommand, Attachment, AttachmentId, AttachmentKind, Conversation, CoreEvent, Message,
     ModelParams, ProviderConfig, ProviderKind, SecretKey, SecretStore as _,
@@ -79,7 +79,7 @@ fn assert_clean_and_upright(data_base64: &str) {
 /// Waits for one turn to end. Returns the request that was sent and the warnings about images.
 async fn finish_turn(
     listener: &tokio::net::TcpListener,
-    events: &mut tokio::sync::mpsc::UnboundedReceiver<CoreEvent>,
+    events: &mut CoreEventReceiver,
 ) -> (serde_json::Value, Vec<String>) {
     let wait_for_finish = async {
         let mut warnings = Vec::new();

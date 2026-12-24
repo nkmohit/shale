@@ -425,7 +425,7 @@ impl Drop for ClearPause {
 /// not sent yet. The engine is held there for a short time.
 struct UnsentAutoApprovedCall {
     handle: shale_app::EngineHandle,
-    rx: mpsc::UnboundedReceiver<CoreEvent>,
+    rx: CoreEventReceiver,
     store: Arc<Store>,
     conv_id: shale_core::ConversationId,
     msg_id: shale_core::MessageId,

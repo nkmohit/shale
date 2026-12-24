@@ -11,19 +11,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use serde_json::{Value, json};
-use shale_app::{EngineConfig, ShaleEngine};
+use shale_app::{CoreEventReceiver, EngineConfig, ShaleEngine};
 use shale_core::{AppCommand, AppPreferences, CoreEvent, KnowledgeEmbeddingConfig};
 use shale_store::{KnowledgeRetrievalMode, MemorySecretStore, Store};
 use tempfile::TempDir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpListener;
-use tokio::sync::mpsc;
 
-async fn recv_until<F, T>(
-    rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
-    timeout: Duration,
-    mut pred: F,
-) -> T
+async fn recv_until<F, T>(rx: &mut CoreEventReceiver, timeout: Duration, mut pred: F) -> T
 where
     F: FnMut(CoreEvent) -> Option<T>,
 {

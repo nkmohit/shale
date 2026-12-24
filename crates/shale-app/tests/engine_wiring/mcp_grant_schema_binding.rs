@@ -85,7 +85,7 @@ fn write_schema(schema_path: &Path, schema: &str) {
 
 struct Session {
     handle: shale_app::EngineHandle,
-    rx: mpsc::UnboundedReceiver<CoreEvent>,
+    rx: CoreEventReceiver,
     /// Preferences as the UI holds them: the last ones the engine sent.
     ui_preferences: AppPreferences,
 }

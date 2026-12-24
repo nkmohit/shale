@@ -7,7 +7,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, mpsc as std_mpsc};
 use std::time::Duration;
 
-use shale_app::{EngineConfig, ShaleEngine};
+use shale_app::{CoreEventReceiver, EngineConfig, ShaleEngine};
 use shale_core::{
     AppCommand, CoreError, CoreEvent, CoreResult, McpServerConfig, McpServerStatus, McpTransport,
     NotificationLevel, ProviderConfig, ProviderKind, SecretKey, SecretStore, WebSearchBackend,
@@ -22,7 +22,7 @@ use tokio::sync::mpsc;
 const TEST_DEADLINE: Duration = Duration::from_secs(20);
 
 async fn recv_until(
-    rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
+    rx: &mut CoreEventReceiver,
     mut pred: impl FnMut(&CoreEvent) -> bool,
 ) -> CoreEvent {
     tokio::time::timeout(TEST_DEADLINE, async {
@@ -217,7 +217,7 @@ impl SecretStore for RejectingKeychain {
 
 /// Next notification with one of `titles`.
 async fn next_notification(
-    events: &mut mpsc::UnboundedReceiver<CoreEvent>,
+    events: &mut CoreEventReceiver,
     titles: &[&str],
 ) -> (NotificationLevel, String, String) {
     let event = recv_until(

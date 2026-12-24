@@ -583,7 +583,7 @@ async fn external_config_import_keeps_a_working_provider_key_over_a_placeholder(
 /// Sends one import and returns the level and message of its final notification.
 async fn import_external_config(
     handle: &shale_app::EngineHandle,
-    rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
+    rx: &mut CoreEventReceiver,
     path: &std::path::Path,
     json: &str,
 ) -> (NotificationLevel, String) {
@@ -1386,10 +1386,7 @@ async fn safe_atomic_private_export_resolves_relative_paths_and_rejects_symlinks
 }
 
 /// Waits for the next success notification titled `expected` and returns its message.
-async fn recv_success_message(
-    rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
-    expected: &str,
-) -> String {
+async fn recv_success_message(rx: &mut CoreEventReceiver, expected: &str) -> String {
     recv_until(rx, Duration::from_secs(5), |ev| match ev {
         CoreEvent::Notification {
             level: NotificationLevel::Success,

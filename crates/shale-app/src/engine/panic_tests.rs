@@ -15,7 +15,7 @@ const REPLY_START: &str = "The whole";
 /// A registered stream whose task the test drives up to the point where it panics.
 struct StreamUnderTest {
     state: Arc<EngineState>,
-    events: mpsc::UnboundedReceiver<CoreEvent>,
+    events: CoreEventReceiver,
     conversation_id: ConversationId,
     message_id: MessageId,
     initial_message: Message,
@@ -296,7 +296,7 @@ async fn panic_after_a_drain_timeout_keeps_the_text_already_saved() {
 
 /// Waits for the first event accepted by `matches`.
 async fn next_event(
-    events: &mut mpsc::UnboundedReceiver<CoreEvent>,
+    events: &mut CoreEventReceiver,
     matches: impl Fn(&CoreEvent) -> bool,
 ) -> CoreEvent {
     tokio::time::timeout(Duration::from_secs(10), async {

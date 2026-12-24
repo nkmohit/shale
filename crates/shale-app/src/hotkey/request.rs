@@ -9,6 +9,10 @@
 use shale_core::GlobalHotkeyStatus;
 use tokio::sync::{mpsc, oneshot};
 
+/// Requests that can wait for the daemon. The engine sends one at a time and awaits the
+/// reply, so more than one only waits if a caller gave up on its reply.
+const HOTKEY_REQUEST_CAPACITY: usize = 8;
+
 /// Operation the engine asks the global hotkey daemon to perform.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HotkeyCommand {
@@ -40,14 +44,14 @@ pub struct HotkeyRequest {
 /// Cloneable, non-blocking sender half of the hotkey request channel.
 #[derive(Debug, Clone)]
 pub struct HotkeyRequestSender {
-    tx: mpsc::UnboundedSender<HotkeyRequest>,
+    tx: mpsc::Sender<HotkeyRequest>,
 }
 
 impl HotkeyRequestSender {
     /// Creates a connected sender and receiver pair.
     #[must_use]
-    pub fn channel() -> (Self, mpsc::UnboundedReceiver<HotkeyRequest>) {
-        let (tx, rx) = mpsc::unbounded_channel();
+    pub fn channel() -> (Self, mpsc::Receiver<HotkeyRequest>) {
+        let (tx, rx) = mpsc::channel(HOTKEY_REQUEST_CAPACITY);
         (Self { tx }, rx)
     }
 
@@ -55,7 +59,7 @@ impl HotkeyRequestSender {
     /// receiver was dropped before the request was handled.
     pub async fn request(&self, command: HotkeyCommand) -> Option<HotkeyReply> {
         let (reply, response) = oneshot::channel();
-        self.tx.send(HotkeyRequest { command, reply }).ok()?;
+        self.tx.send(HotkeyRequest { command, reply }).await.ok()?;
         response.await.ok()
     }
 }

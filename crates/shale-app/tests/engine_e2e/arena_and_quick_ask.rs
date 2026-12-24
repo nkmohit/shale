@@ -406,7 +406,7 @@ async fn cancelling_active_4_column_arena_aborts_all_streams_and_empties_active_
 /// finished and column 1 has streamed its partial text.
 async fn start_gated_arena(
     handle: &shale_app::EngineHandle,
-    rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
+    rx: &mut CoreEventReceiver,
     base_url: String,
     second_model: &str,
 ) -> shale_core::ArenaSessionId {

@@ -108,7 +108,7 @@ impl HotkeyWindowRouter {
 /// last window closes) or until the daemon drops its sender.
 pub(crate) async fn run_hotkey_event_loop(
     router: HotkeyWindowRouter,
-    mut hotkey_rx: mpsc::UnboundedReceiver<HotkeyEvent>,
+    mut hotkey_rx: mpsc::Receiver<HotkeyEvent>,
     ui_stop: CancellationToken,
     cx: &mut AsyncApp,
 ) {
@@ -138,12 +138,12 @@ mod tests {
     use gpui_kit::{AppContext as _, TestAppContext, WindowOptions};
     use shale_app::{
         HotkeyDaemon, MockHotkeyBackend, MockHotkeyController, Platform, QUICK_ASK_SHORTCUT_ID,
-        ShortcutBinding,
+        RefusedCommands, ShortcutBinding,
     };
     use shale_core::{ConversationId, SecretStore};
     use shale_store::secrets::{DeferredSecretStore, MemorySecretStore};
     use shale_ui::{CommandCallback, ShaleUiState};
-    use tokio::sync::broadcast;
+    use tokio::sync::{broadcast, watch};
 
     use super::*;
     use crate::window_bridge::{SecondaryWindowBridgeConfig, spawn_secondary_window_loop};
@@ -155,7 +155,7 @@ mod tests {
     struct Harness {
         router: HotkeyWindowRouter,
         primary: OpenWindow,
-        new_window_tx: mpsc::UnboundedSender<Option<ConversationId>>,
+        new_window_tx: mpsc::Sender<Option<ConversationId>>,
         hotkeys: MockHotkeyController,
         ui_stop: CancellationToken,
         _daemon: HotkeyDaemon,
@@ -175,7 +175,7 @@ mod tests {
             let ui_stop = CancellationToken::new();
             let on_command: CommandCallback = Arc::new(|_| {});
             let (events, _) = broadcast::channel(16);
-            let (new_window_tx, new_window_rx) = mpsc::unbounded_channel();
+            let (new_window_tx, new_window_rx) = mpsc::channel(4);
             let secrets = DeferredSecretStore::from_probe_fn(Duration::from_secs(5), || {
                 Ok(Arc::new(MemorySecretStore::new()) as Arc<dyn SecretStore>)
             });
@@ -205,6 +205,7 @@ mod tests {
                         event_broadcaster: events.clone(),
                         new_window_rx,
                         on_window_command: Arc::new(|_, _| {}),
+                        refused_commands: watch::channel(RefusedCommands::default()).1,
                         on_new_window: Arc::new(|_| {}),
                         rss_atomic: Arc::new(AtomicU64::new(0)),
                         deferred_secrets: secrets,
@@ -236,7 +237,9 @@ mod tests {
 
         fn open_secondary(&self, cx: &mut TestAppContext) -> OpenWindow {
             let before = self.router.windows.borrow().len();
-            self.new_window_tx.send(None).expect("window loop is alive");
+            self.new_window_tx
+                .try_send(None)
+                .expect("window loop is alive");
             cx.run_until_parked();
             assert_eq!(self.router.windows.borrow().len(), before + 1);
             newest_window(&self.router)

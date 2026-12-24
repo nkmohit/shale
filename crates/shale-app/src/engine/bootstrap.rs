@@ -16,7 +16,8 @@ use super::*;
 
 pub(super) async fn run_engine_loop(
     state: Arc<EngineState>,
-    mut cmd_rx: mpsc::UnboundedReceiver<WindowCommand>,
+    mut cmd_rx: mpsc::Receiver<WindowCommand>,
+    refused_tx: watch::Sender<RefusedCommands>,
     startup_max_seq: Option<i64>,
 ) {
     if state.shutdown.is_cancelled() {
@@ -25,6 +26,7 @@ pub(super) async fn run_engine_loop(
     }
 
     let bootstrap_tasks = spawn_bootstrap(&state, startup_max_seq);
+    let mut announced_refusals = 0;
 
     loop {
         tokio::select! {
@@ -35,6 +37,10 @@ pub(super) async fn run_engine_loop(
                     break;
                 };
                 dispatch_command(&state, cmd);
+                // Only now can the windows send what they need to recover.
+                if cmd_rx.is_empty() {
+                    announce_refused_commands(&state, &refused_tx, &mut announced_refusals);
+                }
             }
         }
     }
@@ -44,6 +50,26 @@ pub(super) async fn run_engine_loop(
         task.abort();
     }
     shutdown_engine(&state).await;
+}
+
+/// Tells the windows about commands that were refused since the last call, if any.
+fn announce_refused_commands(
+    state: &EngineState,
+    refused_tx: &watch::Sender<RefusedCommands>,
+    announced: &mut u64,
+) {
+    let has_new = refused_tx.send_if_modified(|refused| {
+        let has_new = refused.total != *announced;
+        *announced = refused.total;
+        has_new
+    });
+    if has_new {
+        state.notify(
+            NotificationLevel::Error,
+            "Action Not Carried Out",
+            "Shale was too busy to accept your last action. Please check the result and try again.",
+        );
+    }
 }
 
 pub(super) async fn shutdown_engine(state: &Arc<EngineState>) {
