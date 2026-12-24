@@ -1,6 +1,8 @@
 //! Configured credentials must not reach `tracing` output or error messages,
 //! whichever way a server repeats them (#431, #601).
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 mod support;
 
 use std::collections::BTreeMap;

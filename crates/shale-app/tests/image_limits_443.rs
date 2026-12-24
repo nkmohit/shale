@@ -1,5 +1,7 @@
 //! Regression test for conversations blocked by an image Anthropic rejects (#443, #552).
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::sync::Arc;
 use std::time::Duration;
 

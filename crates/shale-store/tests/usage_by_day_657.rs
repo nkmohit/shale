@@ -1,5 +1,7 @@
 //! Issue #657: usage per local calendar day, provider, and model.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::sync::Arc;
 use std::time::Instant;
 

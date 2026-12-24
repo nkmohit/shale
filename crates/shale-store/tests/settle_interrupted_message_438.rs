@@ -1,6 +1,8 @@
 //! Recovery after a panicked stream task may settle a reply that is still in
 //! progress, but must never change a finished one or shorten saved text.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::sync::Arc;
 
 use shale_core::{Conversation, Message, MessageStatus, ProviderKind, ToolCallRecord};

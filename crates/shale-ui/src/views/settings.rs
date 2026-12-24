@@ -4332,6 +4332,7 @@ impl ShaleRootView {
             "Create Custom Preset"
         };
 
+        #[expect(clippy::expect_used, reason = "the message says what creates it")]
         let preset_inputs = self
             .preset_editor_inputs
             .as_ref()
@@ -4818,6 +4819,7 @@ impl ShaleRootView {
                 );
         }
 
+        #[expect(clippy::expect_used, reason = "the message says what creates it")]
         let prompt_inputs = self
             .prompt_editor_inputs
             .as_ref()
@@ -6872,10 +6874,12 @@ impl ShaleRootView {
                     ),
             )
             .when(semantic_enabled, |this| {
+                #[expect(clippy::expect_used, reason = "the message says what creates it")]
                 let endpoint_input = self
                     .knowledge_embed_endpoint_input
                     .as_ref()
                     .expect("knowledge_embed_endpoint_input initialized when Data tab is active");
+                #[expect(clippy::expect_used, reason = "the message says what creates it")]
                 let model_input = self
                     .knowledge_embed_model_input
                     .as_ref()

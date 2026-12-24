@@ -1,3 +1,5 @@
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::io::Cursor;
 
 use std::sync::Arc;

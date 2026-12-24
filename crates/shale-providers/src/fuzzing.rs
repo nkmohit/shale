@@ -90,6 +90,7 @@ pub fn fuzz_drive_stream(
 
     // The driver arms an idle timeout for every read, so it needs a timer. The
     // runtime has no I/O driver, so nothing on it can use a socket.
+    #[expect(clippy::expect_used, reason = "only tests and fuzz targets call this")]
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()
@@ -173,6 +174,7 @@ fn offline_client() -> HardenedClient {
     static CLIENT: OnceLock<HardenedClient> = OnceLock::new();
     CLIENT
         .get_or_init(|| {
+            #[expect(clippy::expect_used, reason = "only tests and fuzz targets call this")]
             let (client, _) = build_provider_clients(
                 true,
                 None,

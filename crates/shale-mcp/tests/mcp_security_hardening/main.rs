@@ -2,6 +2,8 @@
 //! and the `shale-mcp` halves of Issues #51 (SSRF, DNS validation, HTTPS, headers)
 //! and #55 (tools/list pagination/caps and strict JSON-RPC framing).
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 #[path = "../support/mod.rs"]
 mod support;
 

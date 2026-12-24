@@ -7,6 +7,8 @@
 //!   is cached per model id and respected on subsequent Anthropic requests as well as
 //!   OpenAI/OpenRouter and Gemini model discovery.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::sync::Arc;
 
 use axum::Router;

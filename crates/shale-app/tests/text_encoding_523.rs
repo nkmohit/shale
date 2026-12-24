@@ -1,5 +1,7 @@
 //! Attaching text files that are not plain UTF-8 (issue #523).
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;

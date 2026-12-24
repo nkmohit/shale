@@ -21,6 +21,8 @@
 //! `--leak-env` makes the server misbehave: it repeats that variable and its own
 //! arguments on stdout, on stderr, and in a `notifications/message`.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 #[path = "tools.rs"]
 mod tools;
 

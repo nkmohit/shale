@@ -2,6 +2,8 @@
 //! Arena session it came from, must never be counted twice, and must not keep
 //! anything that identifies the deleted content.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration, TimeZone, Utc};

@@ -202,6 +202,9 @@ impl WindowsNativeState {
                 entry: entry_for_worker,
                 reply: reply_tx,
             },
+            // SAFETY: `PostThreadMessageW` takes only integers, so there is no memory
+            // for it to misuse. `thread_id` names the worker, which created its message
+            // queue before publishing the id. If it has exited, the call returns 0.
             || unsafe { PostThreadMessageW(thread_id, WM_APP_HOTKEY_CMD, 0, 0) != 0 },
         );
         if !posted {
@@ -237,6 +240,8 @@ impl WindowsNativeState {
                     atom_id,
                     reply: reply_tx,
                 },
+                // SAFETY: Same as in `register`: only integers are passed, and
+                // `thread_id` names the worker that owns the message queue.
                 || unsafe { PostThreadMessageW(thread_id, WM_APP_HOTKEY_CMD, 0, 0) != 0 },
             );
             if posted {
@@ -256,6 +261,9 @@ impl WindowsNativeState {
     }
 
     pub(super) fn stop(&mut self) {
+        // SAFETY: Only integers are passed. The unjoined `worker_thread` handle keeps
+        // Windows from reusing `self.thread_id`, so `WM_QUIT` reaches no other thread.
+        // If the worker already exited, the call fails and the result is ignored.
         unsafe {
             let _ = PostThreadMessageW(self.thread_id, WM_QUIT, 0, 0);
         }
@@ -268,13 +276,19 @@ impl WindowsNativeState {
 fn run_message_loop(shared: Arc<Mutex<WindowsSharedState>>, ready_tx: std_mpsc::SyncSender<u32>) {
     let mut msg = Msg::default();
     // Force creation of this thread's message queue before publishing thread_id.
+    // SAFETY: `msg` is a live, writable `Msg`, whose `repr(C)` layout matches the
+    // Win32 `MSG` on 64-bit and 32-bit targets. A null window handle selects the
+    // queue owned by the calling thread.
     unsafe {
         let _ = PeekMessageW(&mut msg, std::ptr::null_mut(), 0, 0, PM_NOREMOVE);
     }
+    // SAFETY: `GetCurrentThreadId` takes no arguments and cannot fail.
     let thread_id = unsafe { GetCurrentThreadId() };
     let _ = ready_tx.send(thread_id);
 
     loop {
+        // SAFETY: `msg` outlives the call and is only written by it. A null window
+        // handle reads the message queue that this thread owns.
         let ret = unsafe { GetMessageW(&mut msg, std::ptr::null_mut(), 0, 0) };
         if ret <= 0 {
             break;
@@ -288,6 +302,9 @@ fn run_message_loop(shared: Arc<Mutex<WindowsSharedState>>, ready_tx: std_mpsc::
                 drain_commands(
                     &shared,
                     |atom_id, spec| {
+                        // SAFETY: The call takes no memory from us. A null window handle
+                        // ties the hotkey to the calling thread, and `drain_commands`
+                        // runs this closure on the worker that reads its `WM_HOTKEY`s.
                         let ok = unsafe {
                             RegisterHotKey(
                                 std::ptr::null_mut(),
@@ -299,9 +316,14 @@ fn run_message_loop(shared: Arc<Mutex<WindowsSharedState>>, ready_tx: std_mpsc::
                         if ok != 0 {
                             Ok(())
                         } else {
+                            // SAFETY: `GetLastError` takes no arguments and reads this
+                            // thread's error slot, which `RegisterHotKey` has just set.
                             Err(unsafe { GetLastError() })
                         }
                     },
+                    // SAFETY: No memory is passed. Hotkeys belong to the thread that
+                    // registered them, and this closure runs on that same worker. An
+                    // unknown `atom_id` only makes the call return 0.
                     |atom_id| unsafe {
                         let _ = UnregisterHotKey(std::ptr::null_mut(), atom_id);
                     },
@@ -313,6 +335,8 @@ fn run_message_loop(shared: Arc<Mutex<WindowsSharedState>>, ready_tx: std_mpsc::
 
     // Unregister any remaining hotkeys owned by this thread before exit.
     for atom_id in drain_registered_atoms(&shared) {
+        // SAFETY: No memory is passed, and this is still the worker thread that
+        // registered every `atom_id` with a null window handle.
         unsafe {
             let _ = UnregisterHotKey(std::ptr::null_mut(), atom_id);
         }

@@ -111,6 +111,10 @@ extern "C" fn hotkey_event_handler(
         signature: 0,
         id: 0,
     };
+    // SAFETY: Carbon passes a valid `event` for the duration of this callback.
+    // `hk_id` is a live, writable `repr(C)` `EventHotKeyID`, the type requested by
+    // `TYPE_EVENT_HOT_KEY_ID`, and the buffer size is its exact size. Both optional
+    // out-pointers may be null.
     let status = unsafe {
         GetEventParameter(
             event,
@@ -145,6 +149,10 @@ impl MacOsNativeState {
             event_kind: EVENT_HOT_KEY_PRESSED,
         };
         let mut handler_ref: EventHandlerRef = std::ptr::null_mut();
+        // SAFETY: `spec` and `handler_ref` outlive the call, and Carbon copies the one
+        // `EventTypeSpec` it is told to read. `user_data_raw` comes from
+        // `Arc::into_raw`, so it holds a strong count that keeps the state alive until
+        // `stop()` removes the handler and releases it, or until the error path below.
         let status = unsafe {
             InstallEventHandler(
                 GetApplicationEventTarget(),
@@ -204,6 +212,9 @@ impl MacOsNativeState {
         let carbon_id = self.next_carbon_id;
         self.next_carbon_id = self.next_carbon_id.wrapping_add(1).max(1);
         let mut hotkey_ref: EventHotKeyRef = std::ptr::null_mut();
+        // SAFETY: `EventHotKeyID` is passed by value with the `repr(C)` layout Carbon
+        // declares, `GetApplicationEventTarget` returns the process-lifetime
+        // application target, and `hotkey_ref` is a live out-pointer.
         let status = unsafe {
             RegisterEventHotKey(
                 u32::from(spec.virtual_keycode),
@@ -259,6 +270,9 @@ impl MacOsNativeState {
                 .by_carbon_id
                 .remove(&carbon_id);
             if !hotkey_ref.0.is_null() {
+                // SAFETY: `hotkey_ref` came from a successful `RegisterEventHotKey`
+                // and has just been removed from `registered`, so it is still valid
+                // and is unregistered exactly once.
                 unsafe {
                     let _ = UnregisterEventHotKey(hotkey_ref.0);
                 }
@@ -276,6 +290,8 @@ impl MacOsNativeState {
     pub(super) fn stop(&mut self) {
         for (_, (_, hotkey_ref, _, _)) in std::mem::take(&mut self.registered) {
             if !hotkey_ref.0.is_null() {
+                // SAFETY: As in `unregister`: a live reference from Carbon that was
+                // just taken out of `registered`, so it is unregistered exactly once.
                 unsafe {
                     let _ = UnregisterEventHotKey(hotkey_ref.0);
                 }
@@ -287,6 +303,9 @@ impl MacOsNativeState {
             .by_carbon_id
             .clear();
         if !self.handler_ref.0.is_null() {
+            // SAFETY: `handler_ref` came from a successful `InstallEventHandler`, and
+            // `MacOsBackend::stop()` takes this state out of its `Option` first, so the
+            // handler is removed only once.
             unsafe {
                 let _ = RemoveEventHandler(self.handler_ref.0);
             }

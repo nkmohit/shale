@@ -6,6 +6,7 @@
 //! ```text
 //! SHALE_X11_LAYOUT_TEST=1 xvfb-run -a -s "-noreset" cargo test -p shale-app --test x11_layout_change
 //! ```
+#![allow(clippy::expect_used, clippy::unwrap_used)]
 #![cfg(target_os = "linux")]
 
 use std::process::Command;

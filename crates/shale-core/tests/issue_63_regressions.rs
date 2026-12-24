@@ -1,5 +1,7 @@
 //! Regression tests for Issue #63 across `theme`, `tree`, and `provider`.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use chrono::{Duration, TimeZone, Utc};
 use shale_core::{
     Conversation, ConversationTree, CoreError, MAX_ZED_THEME_JSON_BYTES, Message, MessageId,

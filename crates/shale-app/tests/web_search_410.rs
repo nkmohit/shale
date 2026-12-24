@@ -1,6 +1,8 @@
 //! End-to-end tests for Issue #410: built-in `web_search` / `web_fetch` tools
 //! offered without any MCP server, run against a local mock server.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 

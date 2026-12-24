@@ -1,5 +1,7 @@
 //! Cost summaries for generated images (#415) must not read the stored image data.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::sync::Arc;
 
 use rusqlite::{Connection, params};

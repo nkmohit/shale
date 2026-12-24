@@ -5,6 +5,8 @@
 //! Every test runs against a scripted loopback server with no external network
 //! access.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{Duration, Instant};

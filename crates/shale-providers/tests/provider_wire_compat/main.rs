@@ -3,6 +3,8 @@
 //! thinking & `content_block.input`, Anthropic/Gemini/OpenAI-compat wire
 //! compatibility, schema sanitization, and model-discovery pagination.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::collections::{HashMap, HashSet};
 
 use std::sync::Arc;

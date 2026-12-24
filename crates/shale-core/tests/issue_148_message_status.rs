@@ -1,6 +1,8 @@
 //! Regression for issue #148: `MessageStatus::Error` must serialize, and rows
 //! written before that fix (unit variants only) must still deserialize.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use shale_core::{MessageStatus, StopReason};
 
 #[test]

@@ -69,6 +69,13 @@ Shale builds its interface on `gpui-kit` (backed by official `gpui = "=0.3.0"` w
 3. Never block the GPUI UI thread: all storage, HTTP streaming, MCP subprocess I/O, and synchronous OS keychain operations run off the UI thread (using Tokio tasks and `tokio::task::spawn_blocking` for blocking calls).
 4. Library crates expose typed errors via `thiserror`; restrict `anyhow` to binaries (`shale-app`, `shale-bench`) and tests.
 
+Clippy enforces these rules:
+
+- Every `unsafe` block and `unsafe impl` needs its own `// SAFETY:` comment. `shale-net`, `shale-providers`, and `shale-ui` forbid `unsafe`; `shale-store` allows it for single functions only.
+- `unwrap()` and `expect()` are denied outside tests. If a value is always present, use `expect` with `#[expect(clippy::expect_used, reason = "...")]` on that statement or function. Clippy does not exempt helper functions in `tests/`, so start each integration test crate with `#![allow(clippy::expect_used, clippy::unwrap_used)]`. It also does not recognize a module with `#[cfg(all(test, ...))]` as a test; such a module needs the same line without the `!`.
+
+Clippy only sees code for the host platform. When you change `cfg(windows)` or `cfg(target_os = "linux")` code on another OS, check these rules by hand, and use `#[allow]` instead of `#[expect]` for a lint that not every OS reports.
+
 ## Development Workflow & Commands
 
 Run these checks before opening a pull request:
@@ -81,7 +88,7 @@ cargo check --workspace
 cargo fmt --all -- --check
 
 # Lint with all warnings denied
-cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --all-targets --locked -- -D warnings
 
 # Run the full workspace test suite
 cargo test --workspace

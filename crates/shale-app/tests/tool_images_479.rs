@@ -2,6 +2,8 @@
 //! vision model on the next round, is stored, and is described in text to a
 //! model without vision.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;

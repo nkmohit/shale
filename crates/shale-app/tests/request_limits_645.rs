@@ -1,5 +1,7 @@
 //! A conversation whose images outgrow the request limit of its provider keeps working (#645).
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::sync::Arc;
 use std::time::Duration;
 

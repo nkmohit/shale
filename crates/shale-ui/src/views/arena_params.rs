@@ -194,6 +194,7 @@ impl ShaleRootView {
 
     /// Returns the Arena parameter editor's system prompt input.
     #[must_use]
+    #[expect(clippy::expect_used, reason = "the message says what creates it")]
     pub fn arena_param_system_prompt_input(&self) -> &Entity<TextareaState> {
         &self
             .arena_param_form
@@ -204,6 +205,7 @@ impl ShaleRootView {
 
     /// Returns the Arena parameter editor's temperature input.
     #[must_use]
+    #[expect(clippy::expect_used, reason = "the message says what creates it")]
     pub fn arena_param_temperature_input(&self) -> &Entity<InputState> {
         &self
             .arena_param_form

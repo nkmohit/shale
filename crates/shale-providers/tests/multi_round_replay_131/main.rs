@@ -4,6 +4,8 @@
 //! `thoughtSignature`), while remaining 100% backward compatible with legacy
 //! single-round SQLite rows.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::collections::HashMap;
 
 use std::sync::Arc;

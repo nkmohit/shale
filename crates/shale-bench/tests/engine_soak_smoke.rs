@@ -3,6 +3,8 @@
 //! The RSS verdict is deliberately not asserted here: it needs the longer release run
 //! in CI, while registry and task counts are exact even in a debug build on a busy host.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use shale_app::{MAX_CACHED_TREES, MAX_TERMINAL_SNAPSHOTS};
 use shale_bench::{
     EngineSoakConfig, MIN_ENGINE_SOAK_WARMUP, format_engine_soak_json, format_engine_soak_markdown,

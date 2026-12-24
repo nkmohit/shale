@@ -3,6 +3,8 @@
 //! user-facing docs must say so. When that daemon is unreachable, secrets fall
 //! back to a volatile in-memory store that does not survive a new process.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::time::Duration;
 
 use shale_core::{SecretKey, SecretStore};

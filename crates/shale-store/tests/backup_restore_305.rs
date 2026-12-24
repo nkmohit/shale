@@ -7,6 +7,8 @@
 //!
 //! Stops and failures in the middle of a restore are tested in `src/backup.rs`.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::fs;
 use std::path::PathBuf;
 use std::sync::{Arc, Barrier};

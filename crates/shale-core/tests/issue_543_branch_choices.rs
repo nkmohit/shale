@@ -1,6 +1,8 @@
 //! Regression tests for issue #543: branch choices below an inactive branch
 //! must survive rebuilding a [`ConversationTree`] from its messages.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use shale_core::{
     Conversation, ConversationId, ConversationTree, Message, MessageId, MessageStatus, ProviderKind,

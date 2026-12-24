@@ -17,6 +17,8 @@
 //! Never change an existing entry or dump to make a test pass: put the schema
 //! change in a new migration instead.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::path::Path;
 use std::sync::Arc;
 

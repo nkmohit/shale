@@ -1,6 +1,8 @@
 //! Regression tests for issue #556: message order must survive a system clock
 //! that moves backwards.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use chrono::{DateTime, Duration, TimeZone, Utc};
 use shale_core::{
     Conversation, ConversationId, ConversationTree, Message, MessageId, MessageStatus,

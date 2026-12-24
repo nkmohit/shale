@@ -1,6 +1,8 @@
 //! Wire tests for `OpenAiEmbeddingClient` against a local mock `/v1/embeddings`
 //! HTTP server (Ollama / OpenAI-compatible protocol).
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::sync::{Arc, Mutex};
 
 use axum::extract::State;

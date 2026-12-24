@@ -1,6 +1,8 @@
 //! Regression test for issue #446: a proxy change in the OS network settings
 //! reaches a provider that was already used, without a restart.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 

@@ -1,6 +1,8 @@
 //! End-to-end engine tests for Issue #553: PDF text that cannot be decoded is
 //! reported to the user instead of being attached or indexed as glyph codes.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;

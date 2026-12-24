@@ -27,6 +27,10 @@ unused_dependencies = "allow"
 [workspace.lints.clippy]
 dbg_macro = "deny"
 redundant_clone = "warn"
+undocumented_unsafe_blocks = "deny"
+# Tests may unwrap: see `allow-*-in-tests` in clippy.toml.
+unwrap_used = "deny"
+expect_used = "deny"
 
 [workspace.dependencies]
 # Internal workspace crates

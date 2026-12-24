@@ -1,6 +1,8 @@
 //! Property tests for the OpenAI-compatible, Anthropic, and Gemini stream
 //! decoders, which turn untrusted SSE event JSON into [`StreamPart`]s.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 #[path = "support/stream_oracle.rs"]
 mod stream_oracle;
 

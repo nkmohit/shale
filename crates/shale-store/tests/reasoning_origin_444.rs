@@ -1,6 +1,8 @@
 //! Issue #444: a message keeps the origin of its reasoning, and rows from before
 //! the origin was stored load as unknown.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::sync::Arc;
 
 use rusqlite::{Connection, params};

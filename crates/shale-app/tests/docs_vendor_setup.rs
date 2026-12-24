@@ -2,6 +2,8 @@
 //! `CONTRIBUTING.md`, `.gitignore`, `scripts/setup-vendor.sh`, `Cargo.toml`,
 //! and `Cargo.lock`.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;

@@ -645,6 +645,8 @@ mod windows_job {
     // SAFETY: Windows kernel Job Object handles are thread-safe and may be
     // transferred across threads and closed from any thread.
     unsafe impl Send for WindowsJobObject {}
+    // SAFETY: `&WindowsJobObject` only exposes `terminate`, and the kernel
+    // serializes concurrent `TerminateJobObject` calls on the same handle.
     unsafe impl Sync for WindowsJobObject {}
 
     impl WindowsJobObject {

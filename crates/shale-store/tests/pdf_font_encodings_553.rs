@@ -4,6 +4,8 @@
 //! The PDFs are synthetic, but their font dictionaries, CMaps, and operators copy
 //! the structure written by Chrome (Skia), macOS Quartz, LibreOffice, Word, and TeX.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::io::Write as _;
 use std::sync::Arc;
 use std::time::{Duration, Instant};

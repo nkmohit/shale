@@ -1,6 +1,8 @@
 //! Engine-level OAuth sign-in for remote MCP servers (#473), against the mock
 //! authorization server from `shale-mcp`. No real browser is opened.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 #[path = "../../shale-mcp/tests/support/http_server.rs"]
 mod http_server;
 #[path = "../../shale-mcp/tests/support/tools.rs"]

@@ -2,6 +2,8 @@
 //!
 //! Expected amounts use the providers' published standard rates, checked 2026-12-23.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use serde_json::json;
 use shale_core::{
     ConversationId, Message, MessageStatus, ModelPricing, ProviderKind, TokenUsage, ToolCallRecord,

@@ -1,5 +1,7 @@
 //! Adversarial security & reliability hardening tests for `shale-mcp`.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 mod support;
 
 use std::collections::BTreeMap;

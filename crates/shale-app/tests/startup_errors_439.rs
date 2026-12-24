@@ -1,5 +1,7 @@
 //! Every fatal startup error must reach the presenter and the log (issue 439).
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 use std::time::Duration;

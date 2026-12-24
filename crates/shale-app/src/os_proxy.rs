@@ -56,8 +56,8 @@ mod platform {
     pub(super) fn read() -> Option<OsProxySettings> {
         let proxies = SCDynamicStoreBuilder::new("shale").build()?.get_proxies()?;
         let settings = parse(&proxies);
-        // SAFETY: a constant string exported by SystemConfiguration.
         if settings.is_none()
+            // SAFETY: a constant string exported by SystemConfiguration.
             && is_enabled(&proxies, unsafe { kSCPropNetProxiesProxyAutoConfigEnable })
         {
             warn_pac_unsupported();

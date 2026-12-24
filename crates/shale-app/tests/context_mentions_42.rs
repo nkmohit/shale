@@ -4,6 +4,8 @@
 //! - Live `SearchKnowledgePreview` & `ListIndexedFiles`
 //! - `@folder` RAG grounding injecting `[1]` cited passages into outgoing `ChatRequest`
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 

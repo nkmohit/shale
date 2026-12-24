@@ -4,6 +4,8 @@
 //! Every successful import is checked against the store it wrote to; see
 //! [`import_oracle`].
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 #[path = "support/import_oracle.rs"]
 mod import_oracle;
 

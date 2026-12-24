@@ -1,6 +1,8 @@
 //! Regression tests for issue #436: one running instance per database, launch
 //! handoff to it, and crash recovery that never touches a live instance's rows.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::io::{BufRead as _, BufReader, Read as _};
 use std::path::Path;
 use std::process::{Command, Stdio};

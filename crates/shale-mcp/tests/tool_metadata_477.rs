@@ -1,6 +1,8 @@
 //! Issue #477: tool `title`, `annotations` and `outputSchema` survive discovery,
 //! never weaken approval, and `structuredContent` is validated.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 mod support;
 
 use std::collections::BTreeMap;

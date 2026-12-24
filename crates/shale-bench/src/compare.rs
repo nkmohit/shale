@@ -1546,7 +1546,10 @@ fn run_command_with_deadline(
     let mut guard = ChildReaper(Some(child));
 
     loop {
-        match guard.0.as_mut().expect("probe child present").try_wait() {
+        let Some(child) = guard.0.as_mut() else {
+            return TimedCommandOutcome::SpawnFailed;
+        };
+        match child.try_wait() {
             Ok(Some(status)) => {
                 guard.0 = None;
                 let mut stdout = Vec::new();

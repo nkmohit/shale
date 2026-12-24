@@ -845,6 +845,7 @@ impl ShaleRootView {
         })
     }
 
+    #[expect(clippy::expect_used, reason = "the function itself creates them")]
     pub(crate) fn ensure_mcp_editor_inputs(
         &mut self,
         window: &mut Window,

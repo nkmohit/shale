@@ -1480,6 +1480,8 @@ pub use crate::integrity::{
     feature = "system-keyring",
     any(target_os = "linux", target_os = "freebsd")
 ))]
+// Clippy takes only a plain `#[cfg(test)]` for a test module, not `cfg(all(test, ..))`.
+#[allow(clippy::expect_used, clippy::unwrap_used)]
 mod oo7_tests {
     use std::collections::HashMap;
     use std::io::{BufRead, BufReader};

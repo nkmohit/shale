@@ -3,6 +3,8 @@
 //! in `crates/shale-ui` and command handlers in `crates/shale-app`, and that
 //! every `crates/**` path cited by the project's Markdown docs exists.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::fs;
 use std::path::{Path, PathBuf};
 

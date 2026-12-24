@@ -761,6 +761,13 @@ fn remove_abandoned_temp_files(folder: &Path, now: SystemTime) {
 /// SMB can reject that with `ENOTSUP`, and the standard library has no fallback, so this uses a
 /// plain `fsync` there. Any other error means that the data may not be on disk.
 #[cfg_attr(not(target_os = "macos"), expect(unused_variables))]
+#[cfg_attr(
+    target_os = "macos",
+    expect(
+        unsafe_code,
+        reason = "the standard library has no plain `fsync` on macOS"
+    )
+)]
 pub(crate) fn flush_or_fall_back(
     file: &std::fs::File,
     result: std::io::Result<()>,

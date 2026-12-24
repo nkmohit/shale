@@ -9,6 +9,8 @@
 //! - `get_conversation_summary` fetches a single row by primary key.
 //! - `delete_conversation` leaves the cost summary unchanged (issue #465).
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::sync::Arc;
 
 use chrono::{Duration, Utc};

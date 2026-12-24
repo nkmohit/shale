@@ -4,6 +4,8 @@
 //! search ordering, non-blocking command dispatch, and SQLite write error
 //! surfacing.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::sync::{Arc, Condvar, Mutex};
 
 use std::time::{Duration, Instant};

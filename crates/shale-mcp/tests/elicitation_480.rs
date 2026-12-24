@@ -1,5 +1,7 @@
 //! End-to-end tests for user input requested by MCP servers (issue #480).
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 mod support;
 
 use std::collections::BTreeMap;

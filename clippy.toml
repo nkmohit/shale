@@ -1,3 +1,10 @@
+# `unwrap_used` and `expect_used` are denied workspace-wide in Cargo.toml. These settings cover
+# `#[test]` functions and `#[cfg(test)]` modules. Clippy does not apply them to helper functions
+# in `tests/`, so integration test crates carry
+# `#![allow(clippy::expect_used, clippy::unwrap_used)]`.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+
 # Views of model output must use `model_markdown` in shale-ui, which checks links before the
 # operating system sees them. The default click handler opens any URL scheme.
 disallowed-methods = [

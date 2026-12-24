@@ -1,6 +1,8 @@
 //! Moving the default database with real processes and, on Windows, with real
 //! network paths and junctions.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::io::{BufRead as _, BufReader, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};

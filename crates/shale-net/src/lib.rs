@@ -13,6 +13,8 @@
 //!   and applies the OS proxy settings when no variable is set.
 //! * [`tls_roots`]: trusts the OS certificate store next to the bundled roots.
 
+#![forbid(unsafe_code)]
+
 pub mod ip;
 pub mod own_network;
 pub mod proxy;

@@ -14,6 +14,10 @@ pub(crate) enum ProfileStorage {
 /// Asks Windows about the current user's profile. If it does not answer, the
 /// local directory is assumed not to be safe.
 #[cfg(windows)]
+#[allow(
+    unsafe_code,
+    reason = "the standard library does not offer `GetProfileType`"
+)]
 pub(crate) fn profile_storage() -> ProfileStorage {
     #[link(name = "userenv")]
     unsafe extern "system" {

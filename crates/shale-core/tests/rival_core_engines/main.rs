@@ -2,6 +2,8 @@
 //! Myers/LCS line-diff & artifact detection engine, and context-window / compaction /
 //! auto-title / spend guardrail primitives.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::collections::BTreeMap;
 
 use std::time::Instant;

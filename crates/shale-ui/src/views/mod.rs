@@ -3515,6 +3515,7 @@ impl ShaleRootView {
         self.preset_editor_tools_enabled = preset.default_params.tools_enabled;
         self.preset_editor_mcp_servers = preset.enabled_mcp_servers.clone();
         self.ensure_preset_editor_inputs(window, cx);
+        #[expect(clippy::expect_used, reason = "the call above creates it")]
         let inputs = self
             .preset_editor_inputs
             .as_ref()
@@ -3656,6 +3657,7 @@ impl ShaleRootView {
         cx: &mut Context<Self>,
     ) {
         self.ensure_preset_editor_inputs(window, cx);
+        #[expect(clippy::expect_used, reason = "the call above creates it")]
         let inputs = self
             .preset_editor_inputs
             .as_ref()
@@ -3917,6 +3919,7 @@ impl ShaleRootView {
         self.editing_prompt_id = Some(tpl.id.clone());
         self.prompt_editor_category = tpl.category;
         self.ensure_prompt_editor_inputs(window, cx);
+        #[expect(clippy::expect_used, reason = "the call above creates it")]
         let inputs = self
             .prompt_editor_inputs
             .as_ref()
@@ -3944,6 +3947,7 @@ impl ShaleRootView {
         cx: &mut Context<Self>,
     ) {
         self.ensure_prompt_editor_inputs(window, cx);
+        #[expect(clippy::expect_used, reason = "the call above creates it")]
         let inputs = self
             .prompt_editor_inputs
             .as_ref()
@@ -4054,6 +4058,7 @@ impl ShaleRootView {
         cx: &mut Context<Self>,
     ) {
         self.ensure_prompt_editor_inputs(window, cx);
+        #[expect(clippy::expect_used, reason = "the call above creates it")]
         let json_io = self
             .prompt_editor_inputs
             .as_ref()
@@ -4249,6 +4254,7 @@ impl ShaleRootView {
         };
 
         self.ensure_mcp_editor_inputs(window, cx);
+        #[expect(clippy::expect_used, reason = "the call above creates it")]
         let inputs = self
             .mcp_editor_inputs
             .as_ref()
@@ -4433,6 +4439,7 @@ impl ShaleRootView {
     /// to the engine's OS keychain store and storing only a redacted copy in UI state.
     pub(crate) fn submit_add_mcp_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.ensure_mcp_editor_inputs(window, cx);
+        #[expect(clippy::expect_used, reason = "the call above creates it")]
         let inputs = self
             .mcp_editor_inputs
             .as_ref()
@@ -7992,6 +7999,7 @@ impl ShaleRootView {
 
     /// Returns the Sidebar `+ Folder` [`InputState`] entity.
     #[must_use]
+    #[expect(clippy::expect_used, reason = "the message says what creates it")]
     pub fn new_folder_input(&self) -> &Entity<InputState> {
         self.new_folder_input
             .as_ref()
@@ -8000,6 +8008,7 @@ impl ShaleRootView {
 
     /// Returns the Sidebar inline rename [`InputState`] entity.
     #[must_use]
+    #[expect(clippy::expect_used, reason = "the message says what creates it")]
     pub fn rename_input(&self) -> &Entity<InputState> {
         self.rename_input
             .as_ref()
@@ -8014,6 +8023,7 @@ impl ShaleRootView {
 
     /// Returns the Knowledge Base add-folder [`InputState`] entity.
     #[must_use]
+    #[expect(clippy::expect_used, reason = "the message says what creates it")]
     pub fn knowledge_folder_input(&self) -> &Entity<InputState> {
         self.knowledge_folder_input
             .as_ref()
@@ -8022,6 +8032,7 @@ impl ShaleRootView {
 
     /// Returns the Universal Auto-Import path [`InputState`] entity.
     #[must_use]
+    #[expect(clippy::expect_used, reason = "the message says what creates it")]
     pub fn import_path_input(&self) -> &Entity<InputState> {
         self.import_path_input
             .as_ref()
@@ -8046,6 +8057,7 @@ impl ShaleRootView {
 
     /// Returns the External IDE/App Config path [`InputState`] entity.
     #[must_use]
+    #[expect(clippy::expect_used, reason = "the message says what creates it")]
     pub fn external_config_path_input(&self) -> &Entity<InputState> {
         self.external_config_path_input.as_ref().expect(
             "external_config_path_input is initialized when Settings → Data or MCP is opened",
@@ -8054,6 +8066,7 @@ impl ShaleRootView {
 
     /// Returns the custom export path [`InputState`] entity.
     #[must_use]
+    #[expect(clippy::expect_used, reason = "the message says what creates it")]
     pub fn export_path_input(&self) -> &Entity<InputState> {
         self.export_path_input
             .as_ref()
@@ -8062,6 +8075,7 @@ impl ShaleRootView {
 
     /// Returns the monthly USD budget [`InputState`] entity.
     #[must_use]
+    #[expect(clippy::expect_used, reason = "the message says what creates it")]
     pub fn monthly_budget_input(&self) -> &Entity<InputState> {
         self.monthly_budget_input
             .as_ref()
@@ -8070,6 +8084,7 @@ impl ShaleRootView {
 
     /// Returns the custom preset name [`InputState`] entity.
     #[must_use]
+    #[expect(clippy::expect_used, reason = "the message says what creates it")]
     pub fn new_preset_name_input(&self) -> &Entity<InputState> {
         &self
             .preset_editor_inputs
@@ -8080,6 +8095,7 @@ impl ShaleRootView {
 
     /// Returns the custom preset prompt [`TextareaState`] entity.
     #[must_use]
+    #[expect(clippy::expect_used, reason = "the message says what creates it")]
     pub fn new_preset_prompt_input(&self) -> &Entity<TextareaState> {
         &self
             .preset_editor_inputs
@@ -8090,6 +8106,7 @@ impl ShaleRootView {
 
     /// Returns the web search API key [`InputState`] entity.
     #[must_use]
+    #[expect(clippy::expect_used, reason = "the message says what creates it")]
     pub fn web_search_key_input(&self) -> &Entity<InputState> {
         self.web_search_key_input
             .as_ref()
@@ -8098,6 +8115,7 @@ impl ShaleRootView {
 
     /// Returns the SearXNG URL input state entity.
     #[must_use]
+    #[expect(clippy::expect_used, reason = "the message says what creates it")]
     pub fn web_search_url_input(&self) -> &Entity<InputState> {
         self.web_search_url_input
             .as_ref()
@@ -8106,6 +8124,7 @@ impl ShaleRootView {
 
     /// Returns the new MCP server name [`InputState`] entity.
     #[must_use]
+    #[expect(clippy::expect_used, reason = "the message says what creates it")]
     pub fn new_mcp_name_input(&self) -> &Entity<InputState> {
         &self
             .mcp_editor_inputs
@@ -8116,6 +8135,7 @@ impl ShaleRootView {
 
     /// Returns the new MCP server command/URL [`InputState`] entity.
     #[must_use]
+    #[expect(clippy::expect_used, reason = "the message says what creates it")]
     pub fn new_mcp_cmd_input(&self) -> &Entity<InputState> {
         &self
             .mcp_editor_inputs
@@ -8126,6 +8146,7 @@ impl ShaleRootView {
 
     /// Returns the MCP server stdio arguments [`InputState`] entity.
     #[must_use]
+    #[expect(clippy::expect_used, reason = "the message says what creates it")]
     pub fn new_mcp_args_input(&self) -> &Entity<InputState> {
         &self
             .mcp_editor_inputs
@@ -8136,6 +8157,7 @@ impl ShaleRootView {
 
     /// OAuth client ID input in the MCP server form.
     #[must_use]
+    #[expect(clippy::expect_used, reason = "the message says what creates it")]
     pub fn new_mcp_client_id_input(&self) -> &Entity<InputState> {
         &self
             .mcp_editor_inputs
@@ -8146,6 +8168,7 @@ impl ShaleRootView {
 
     /// Returns the MCP server tool timeout [`InputState`] entity.
     #[must_use]
+    #[expect(clippy::expect_used, reason = "the message says what creates it")]
     pub fn new_mcp_timeout_input(&self) -> &Entity<InputState> {
         &self
             .mcp_editor_inputs
@@ -8198,6 +8221,7 @@ impl ShaleRootView {
 
     /// Returns the Inspector max-tokens [`InputState`] entity.
     #[must_use]
+    #[expect(clippy::expect_used, reason = "the message says what creates it")]
     pub fn max_tokens_input(&self) -> &Entity<InputState> {
         self.max_tokens_input
             .as_ref()
@@ -8206,6 +8230,7 @@ impl ShaleRootView {
 
     /// Returns the Inspector inline system prompt [`TextareaState`] entity.
     #[must_use]
+    #[expect(clippy::expect_used, reason = "the message says what creates it")]
     pub fn inspector_system_prompt_input(&self) -> &Entity<TextareaState> {
         self.inspector_system_prompt_input
             .as_ref()
@@ -8214,6 +8239,7 @@ impl ShaleRootView {
 
     /// Returns the Settings -> Prompts command slug [`InputState`] entity.
     #[must_use]
+    #[expect(clippy::expect_used, reason = "the message says what creates it")]
     pub fn prompt_cmd_input(&self) -> &Entity<InputState> {
         &self
             .prompt_editor_inputs
@@ -8224,6 +8250,7 @@ impl ShaleRootView {
 
     /// Returns the Settings -> Prompts title [`InputState`] entity.
     #[must_use]
+    #[expect(clippy::expect_used, reason = "the message says what creates it")]
     pub fn prompt_title_input(&self) -> &Entity<InputState> {
         &self
             .prompt_editor_inputs
@@ -8234,6 +8261,7 @@ impl ShaleRootView {
 
     /// Returns the Settings -> Prompts template body [`TextareaState`] entity.
     #[must_use]
+    #[expect(clippy::expect_used, reason = "the message says what creates it")]
     pub fn prompt_body_input(&self) -> &Entity<TextareaState> {
         &self
             .prompt_editor_inputs
@@ -8244,6 +8272,7 @@ impl ShaleRootView {
 
     /// Returns the Settings -> Prompts JSON import/export [`TextareaState`] entity.
     #[must_use]
+    #[expect(clippy::expect_used, reason = "the message says what creates it")]
     pub fn prompt_json_io_input(&self) -> &Entity<TextareaState> {
         &self
             .prompt_editor_inputs
@@ -8260,6 +8289,7 @@ impl ShaleRootView {
 
     /// Returns the Settings -> Presets temperature [`InputState`] entity.
     #[must_use]
+    #[expect(clippy::expect_used, reason = "the message says what creates it")]
     pub fn new_preset_temp_input(&self) -> &Entity<InputState> {
         &self
             .preset_editor_inputs
@@ -8279,6 +8309,7 @@ impl ShaleRootView {
 
     /// Returns the Arena composer [`TextareaState`] entity.
     #[must_use]
+    #[expect(clippy::expect_used, reason = "the message says what creates it")]
     pub fn arena_composer_input(&self) -> &Entity<TextareaState> {
         self.arena_composer_input
             .as_ref()
@@ -8287,6 +8318,7 @@ impl ShaleRootView {
 
     /// Returns the Zed theme JSON [`TextareaState`] entity in Settings -> Appearance.
     #[must_use]
+    #[expect(clippy::expect_used, reason = "the message says what creates it")]
     pub fn zed_theme_input(&self) -> &Entity<TextareaState> {
         self.zed_theme_input
             .as_ref()
@@ -8301,6 +8333,7 @@ impl ShaleRootView {
 
     /// Returns the Quick Ask [`InputState`] entity.
     #[must_use]
+    #[expect(clippy::expect_used, reason = "the message says what creates it")]
     pub fn quick_ask_input(&self) -> &Entity<InputState> {
         self.quick_ask_input
             .as_ref()
@@ -8309,6 +8342,7 @@ impl ShaleRootView {
 
     /// Returns the Command Palette [`InputState`] entity.
     #[must_use]
+    #[expect(clippy::expect_used, reason = "the message says what creates it")]
     pub fn palette_input(&self) -> &Entity<InputState> {
         self.palette_input
             .as_ref()
@@ -8317,6 +8351,7 @@ impl ShaleRootView {
 
     /// Returns the Model Picker search [`InputState`] entity.
     #[must_use]
+    #[expect(clippy::expect_used, reason = "the message says what creates it")]
     pub fn model_picker_input(&self) -> &Entity<InputState> {
         self.model_picker_input
             .as_ref()
@@ -8325,6 +8360,7 @@ impl ShaleRootView {
 
     /// Returns the In-Chat Find [`InputState`] entity.
     #[must_use]
+    #[expect(clippy::expect_used, reason = "the message says what creates it")]
     pub fn in_chat_find_input(&self) -> &Entity<InputState> {
         self.in_chat_find_input
             .as_ref()
@@ -8333,6 +8369,7 @@ impl ShaleRootView {
 
     /// Returns the Global Search [`InputState`] entity.
     #[must_use]
+    #[expect(clippy::expect_used, reason = "the message says what creates it")]
     pub fn global_search_input(&self) -> &Entity<InputState> {
         self.global_search_input
             .as_ref()

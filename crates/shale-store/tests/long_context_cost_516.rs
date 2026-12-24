@@ -1,5 +1,7 @@
 //! Spend analytics price each message on its own prompt length (#516).
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration, TimeZone, Utc};

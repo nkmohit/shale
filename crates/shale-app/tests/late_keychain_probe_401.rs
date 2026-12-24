@@ -2,6 +2,8 @@
 //! timeout, the engine announces the new backend and reloads the provider and
 //! MCP credentials that looked missing until then.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::collections::BTreeMap;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, mpsc as std_mpsc};

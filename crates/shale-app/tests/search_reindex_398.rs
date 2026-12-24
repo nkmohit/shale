@@ -1,5 +1,7 @@
 //! The engine finishes a pending search index update in the background and says so (#398).
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::sync::Arc;
 use std::time::Duration;
 
