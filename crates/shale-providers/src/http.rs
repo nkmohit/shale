@@ -364,6 +364,14 @@ impl HardenedClient {
         }
     }
 
+    /// Starts a DELETE that preflights on [`HardenedRequest::send`].
+    pub(crate) fn delete(&self, url: impl reqwest::IntoUrl) -> HardenedRequest {
+        HardenedRequest {
+            client: self.clone(),
+            builder: self.client.delete(url),
+        }
+    }
+
     /// Validates `url` when a proxy would resolve it instead of this client.
     ///
     /// # Errors

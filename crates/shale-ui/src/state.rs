@@ -31,25 +31,26 @@ use shale_core::{
     CostSummary, DEFAULT_DIFF_CONTEXT_LINES, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DEFAULT_MODEL_ID,
     DEFAULT_OPENAI_MODEL_ID, DiscoveredRuntimeSummary, ExportFormat, Folder, FolderId,
     GlobalHotkeyState, GlobalHotkeyStatus, HtmlExportOptions, HtmlExportReport, ImageSize,
-    ImageTokenRule, ImageUsage, ImportSummary, IndexedFileEntry, KnowledgeFileStatus,
-    KnowledgeIndexReport, KnowledgeIndexState, KnowledgePreviewHit, MAX_ARENA_COLUMNS, McpCatalog,
-    McpPromptSpec, McpRequestId, McpResourceSpec, McpResourceTemplateSpec, McpServerConfig,
-    McpServerStatus, McpToolSpec, McpTransport, MentionCategory, MentionTrigger, Message,
-    MessageId, MessageStatus, ModelCostBreakdown, ModelInfo, ModelParams, NotificationLevel,
-    PresetId, PromptLibrary, PromptTemplate, ProviderConfig, ProviderId, ProviderKind,
-    ReasoningEffort, RequestLimits, ResponseLatency, Role, SearchHit, SearchIndexStatus,
-    ShaleThemeTokens, SpendGuardrail, SpendScope, SpendStatus, TokenEstimator, TokenMeasurement,
-    TokenUsage, ToolCallId, ToolCallRecord, ToolRefusal, UpdateCheckStatus, WindowId,
-    builtin_model_catalog, builtin_presets, estimate_cost_for_model, estimate_message_tokens,
-    estimate_message_tokens_without_images, estimate_tokens, estimate_tool_schema_tokens,
-    estimate_turn_cost_usd, extract_tree_artifacts, fold_for_match, inline_image_data,
-    is_builtin_theme_name, move_text_to_reasoning, normalize_lowercase_char, request_limits,
-    reserved_output_tokens,
+    ImageTokenRule, ImageUsage, ImportSummary, IndexedFileEntry, InstalledLocalModel,
+    KnowledgeFileStatus, KnowledgeIndexReport, KnowledgeIndexState, KnowledgePreviewHit,
+    MAX_ARENA_COLUMNS, McpCatalog, McpPromptSpec, McpRequestId, McpResourceSpec,
+    McpResourceTemplateSpec, McpServerConfig, McpServerStatus, McpToolSpec, McpTransport,
+    MentionCategory, MentionTrigger, Message, MessageId, MessageStatus, ModelCostBreakdown,
+    ModelInfo, ModelParams, NotificationLevel, PresetId, PromptLibrary, PromptTemplate,
+    ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, RequestLimits, ResponseLatency,
+    Role, SearchHit, SearchIndexStatus, ShaleThemeTokens, SpendGuardrail, SpendScope, SpendStatus,
+    TokenEstimator, TokenMeasurement, TokenUsage, ToolCallId, ToolCallRecord, ToolRefusal,
+    UpdateCheckStatus, WindowId, builtin_model_catalog, builtin_presets, estimate_cost_for_model,
+    estimate_message_tokens, estimate_message_tokens_without_images, estimate_tokens,
+    estimate_tool_schema_tokens, estimate_turn_cost_usd, extract_tree_artifacts, fold_for_match,
+    inline_image_data, is_builtin_theme_name, move_text_to_reasoning, normalize_lowercase_char,
+    request_limits, reserved_output_tokens, server_address,
 };
 
 use crate::actions::global_shortcut_rules;
 use crate::context_gauge::{ContextGauge, NextRequest, NextTurnEstimate};
 use crate::distinct_names::distinct_names;
+use crate::local_models::LocalModelsPanel;
 
 pub use shale_core::SendMode;
 
@@ -90,6 +91,13 @@ pub enum DeleteTarget {
     },
     McpServer {
         server_id: String,
+    },
+    LocalModel {
+        provider_id: ProviderId,
+        /// Server that the dialog names. The model is deleted there or not at all.
+        base_url: String,
+        /// Replaced when the server lists the model again while the dialog is open.
+        model: InstalledLocalModel,
     },
 }
 
@@ -2733,6 +2741,8 @@ pub struct ShaleUiState {
     pub session_only_provider_ids: Vec<ProviderId>,
     pub discovered_runtimes: Vec<DiscoveredRuntimeSummary>,
     pub local_discovery_in_progress: bool,
+    /// Model management on the Ollama and LM Studio cards in Settings.
+    pub local_models: HashMap<ProviderId, LocalModelsPanel>,
     pub last_import_summary: Option<ImportSummary>,
     /// What the next HTML export includes.
     pub html_export_options: HtmlExportOptions,
@@ -3041,6 +3051,7 @@ impl Default for ShaleUiState {
             session_only_provider_ids: Vec::new(),
             discovered_runtimes: Vec::new(),
             local_discovery_in_progress: false,
+            local_models: HashMap::new(),
             last_import_summary: None,
             html_export_options: HtmlExportOptions::default(),
             last_html_export: None,
@@ -5070,6 +5081,69 @@ impl ShaleUiState {
         })
     }
 
+    /// Replaces what discovery once found on a local server with its newest model list, so
+    /// that the model picker loses deleted models and the card counts new ones.
+    fn update_discovered_models(&mut self, provider_id: ProviderId, models: &[ModelInfo]) {
+        let Some(config) = self.providers.iter().find(|c| c.id == provider_id) else {
+            return;
+        };
+        if !config.kind.is_local() {
+            return;
+        }
+        for runtime in &mut self.discovered_runtimes {
+            if runtime.kind == config.kind
+                && server_address(&runtime.base_url) == server_address(&config.base_url)
+            {
+                runtime.models = models.to_vec();
+            }
+        }
+    }
+
+    /// Gives an open delete dialog the newest size and use of its model, or closes it if the
+    /// model is no longer installed.
+    fn update_pending_model_delete(
+        &mut self,
+        provider_id: ProviderId,
+        installed: &[InstalledLocalModel],
+    ) {
+        if let Some(PendingDelete {
+            target:
+                DeleteTarget::LocalModel {
+                    provider_id: id,
+                    model,
+                    ..
+                },
+            ..
+        }) = &mut self.pending_delete
+            && *id == provider_id
+        {
+            match installed.iter().find(|entry| entry.name == model.name) {
+                Some(newest) => *model = newest.clone(),
+                None => self.pending_delete = None,
+            }
+        }
+    }
+
+    /// Closes an open delete dialog if its provider was removed or got another address, for
+    /// example in another window. The question was about the old server.
+    fn close_outdated_model_delete(&mut self) {
+        if let Some(PendingDelete {
+            target:
+                DeleteTarget::LocalModel {
+                    provider_id,
+                    base_url,
+                    ..
+                },
+            ..
+        }) = &self.pending_delete
+            && !self.providers.iter().any(|config| {
+                config.id == *provider_id && config.effective_base_url() == base_url.as_str()
+            })
+        {
+            self.pending_delete = None;
+        }
+    }
+
     /// Applies an incoming [`CoreEvent`] from the background engine.
     pub fn apply_core_event(&mut self, event: CoreEvent) -> CoreEventEffect {
         let mut effect = CoreEventEffect::default();
@@ -6046,6 +6120,7 @@ impl ShaleUiState {
             } => {
                 let model_count = models.len();
                 if let Some(pid) = provider_id {
+                    self.update_discovered_models(pid, &models);
                     self.models_by_provider_id.insert(pid, models.clone());
                     // A refresh replaces the saved answers in the engine as well. An old
                     // "text-only" must not hold images back once the provider stops saying so.
@@ -6071,6 +6146,39 @@ impl ShaleUiState {
                 self.resolve_refresh_models_toast_on_update(provider_id, provider, model_count);
                 self.sync_default_arena_slots();
             }
+            CoreEvent::LocalModelsListed {
+                provider_id,
+                models,
+            } => {
+                self.update_pending_model_delete(provider_id, &models);
+                self.local_models
+                    .entry(provider_id)
+                    .or_default()
+                    .set_installed(models);
+            }
+            CoreEvent::LocalModelsListFailed { provider_id, error } => self
+                .local_models
+                .entry(provider_id)
+                .or_default()
+                .set_list_error(error),
+            CoreEvent::LocalModelPullProgressed {
+                provider_id,
+                model,
+                progress,
+            } => self
+                .local_models
+                .entry(provider_id)
+                .or_default()
+                .set_download(model, progress),
+            CoreEvent::LocalModelPullEnded {
+                provider_id,
+                model,
+                outcome,
+            } => self
+                .local_models
+                .entry(provider_id)
+                .or_default()
+                .end_download(model, outcome),
             CoreEvent::ModelVisionSupportLoaded { support } => {
                 self.saved_model_vision = support;
             }
@@ -6082,6 +6190,7 @@ impl ShaleUiState {
                 session_only_provider_ids,
             } => {
                 self.providers = providers;
+                self.close_outdated_model_delete();
                 self.configured_keys = configured_keys;
                 self.configured_provider_ids = configured_provider_ids;
                 self.session_only_provider_ids = session_only_provider_ids;

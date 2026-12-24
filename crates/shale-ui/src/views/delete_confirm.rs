@@ -14,6 +14,7 @@ use gpui_kit::{
 };
 use shale_core::{AppCommand, ConversationId};
 
+use crate::local_models::delete_question;
 use crate::state::{DeleteTarget, PendingDelete};
 use crate::theme::{ShalePalette, popover_shadow};
 use crate::views::ShaleRootView;
@@ -89,6 +90,9 @@ fn delete_copy(pending: &PendingDelete) -> (&'static str, String, &'static str) 
             ),
             "Delete",
         ),
+        DeleteTarget::LocalModel {
+            model, base_url, ..
+        } => ("Delete model?", delete_question(model, base_url), "Delete"),
     }
 }
 
@@ -214,6 +218,17 @@ impl ShaleRootView {
             }
             DeleteTarget::McpServer { server_id } => {
                 self.delete_mcp_server(&server_id, window, cx);
+            }
+            DeleteTarget::LocalModel {
+                provider_id,
+                base_url,
+                model,
+            } => {
+                self.emit_command(AppCommand::DeleteLocalModel {
+                    provider_id,
+                    base_url,
+                    model: model.name,
+                });
             }
         }
         cx.notify();

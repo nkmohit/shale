@@ -42,6 +42,10 @@ use super::knowledge::{
     handle_set_conversation_knowledge_folder, handle_test_knowledge_embeddings,
     handle_toggle_knowledge_folder,
 };
+use super::local_models::{
+    dispatch_delete_local_model, dispatch_list_local_models, dispatch_pull_local_model,
+    stop_local_model_pull,
+};
 use super::local_runtime::handle_unload_local_models;
 use super::mcp::{
     dispatch_approve_tool_call, dispatch_deny_tool_call, dispatch_set_tool_always_allow,
@@ -690,6 +694,26 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
                 }
             });
         }
+        AppCommand::ListLocalModels { provider_id } => {
+            dispatch_list_local_models(state, provider_id);
+        }
+        AppCommand::PullLocalModel {
+            provider_id,
+            base_url,
+            model,
+        } => {
+            dispatch_pull_local_model(state, provider_id, base_url, model);
+        }
+        AppCommand::StopLocalModelPull { provider_id } => {
+            stop_local_model_pull(state, provider_id);
+        }
+        AppCommand::DeleteLocalModel {
+            provider_id,
+            base_url,
+            model,
+        } => {
+            dispatch_delete_local_model(state, provider_id, base_url, model);
+        }
         AppCommand::SaveProviderConfig { config } => {
             let s = Arc::clone(state);
             let new_key_is_being_saved = state.key_saves.contains(&config.keychain_account);
@@ -698,6 +722,7 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
             });
         }
         AppCommand::DeleteProviderConfig { provider_id } => {
+            stop_local_model_pull(state, provider_id);
             let s = Arc::clone(state);
             state.enqueue_lane(LaneKey::Providers, async move {
                 handle_delete_provider_config(&s, provider_id).await;

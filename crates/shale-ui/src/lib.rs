@@ -10,6 +10,7 @@ pub mod activity;
 pub mod bench_probe;
 mod context_gauge;
 mod distinct_names;
+pub mod local_models;
 pub mod menus;
 pub mod motion;
 mod plain_text;

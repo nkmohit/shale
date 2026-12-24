@@ -20,6 +20,7 @@ pub mod ids;
 pub mod image;
 pub mod image_tokens;
 pub mod jsonc;
+pub mod local_models;
 pub mod local_runtime;
 pub mod markdown;
 pub mod math;
@@ -33,6 +34,7 @@ pub mod panic;
 pub mod preset;
 pub mod prompts;
 pub mod provider;
+pub mod provider_choice;
 pub mod request_limits;
 pub mod text;
 pub mod text_encoding;
@@ -115,6 +117,9 @@ pub use ids::{
 };
 pub use image::{MAX_IMAGE_BYTES, sniff_image_mime};
 pub use image_tokens::{ImageSize, ImageTokenRule};
+pub use local_models::{
+    InstalledLocalModel, LocalModelPullOutcome, LocalModelPullProgress, LocalModelPullStage,
+};
 pub use local_runtime::{
     DEFAULT_LOCAL_CONTEXT_TOKENS, KeepLoaded, LoadedModel, ModelHost, OllamaSettings,
     ServedContext, is_hosted_ollama, is_ollama_cloud_model, ollama_model_key, same_ollama_model,
@@ -172,6 +177,7 @@ pub use provider::{
     estimate_cost_for_model_at, pricing_change_instants, pricing_for_model_at,
     scheduled_model_pricing_at,
 };
+pub use provider_choice::{EndpointClass, endpoint_class};
 pub use request_limits::{
     AttachmentRefusal, ImageUsage, MAX_STORED_IMAGE_BYTES, RequestLimits, is_first_party_anthropic,
     request_limits,

@@ -326,6 +326,7 @@ fn test_engine_state_with_store_and_notices(
         session_only_keys_shown: AtomicBool::new(false),
         session_only_web_search_keys_shown: AtomicBool::new(false),
         http_client_pool: Arc::new(HttpClientPool::new()),
+        local_model_pulls: Mutex::default(),
         saved_always_allow: Mutex::new(SavedAlwaysAllow::default()),
         pending_always_allow_revocations: Mutex::new(HashMap::new()),
         image_sizes: Mutex::new(HashMap::new()),

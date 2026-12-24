@@ -20,6 +20,9 @@ pub(super) enum LaneKey {
     Conversation(ConversationId),
     Folders,
     Providers,
+    /// Listing and deleting the models of one local runtime, so that an older list can
+    /// never arrive after a newer one.
+    LocalModels(ProviderId),
     Secrets,
     Presets,
     Preferences,
@@ -240,6 +243,8 @@ pub(super) enum BackgroundTaskKey {
         provider_id: Option<ProviderId>,
         provider: ProviderKind,
     },
+    /// One model download per local runtime.
+    PullLocalModel(ProviderId),
     CostSummary,
 }
 
