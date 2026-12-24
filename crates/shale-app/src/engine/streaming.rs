@@ -18,6 +18,13 @@ use super::stream_recovery::recover_panicked_stream;
 use super::tree_cache::reconcile_orphaned_streaming_messages;
 use super::*;
 
+/// Identifies one streaming run.
+///
+/// **Continue** starts a second run for the same message, so the message id alone
+/// cannot tell whether a registry entry belongs to the run that is cleaning up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct StreamRun(u64);
+
 /// Longest wait after Stop for text that the provider stream still holds.
 const STOP_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
 
@@ -46,6 +53,7 @@ pub(super) async fn next_stream_event(
 
 /// Live in-memory state for an actively streaming assistant message.
 pub(super) struct ActiveStream {
+    run: StreamRun,
     message_id: MessageId,
     pub(super) cancel: CancellationToken,
     pub(super) done_tx: watch::Sender<bool>,
@@ -70,6 +78,7 @@ pub(super) struct StreamRegistry {
     pub(super) last_terminal: HashMap<ConversationId, TerminalStreamSnapshot>,
     pub(super) deleted_conversations: HashSet<ConversationId>,
     next_terminal_seq: u64,
+    next_run: u64,
 }
 
 impl StreamRegistry {
@@ -79,6 +88,7 @@ impl StreamRegistry {
             last_terminal: HashMap::new(),
             deleted_conversations: HashSet::new(),
             next_terminal_seq: 0,
+            next_run: 0,
         }
     }
 
@@ -128,7 +138,7 @@ impl StreamRegistry {
 pub(super) struct ActiveStreamGuard {
     pub(super) state: Arc<EngineState>,
     pub(super) conversation_id: ConversationId,
-    pub(super) message_id: MessageId,
+    pub(super) run: StreamRun,
     pub(super) done_tx: watch::Sender<bool>,
     /// The message as it was when streaming began, used to rebuild it after a panic.
     pub(super) initial_message: Message,
@@ -144,6 +154,7 @@ impl ActiveStreamGuard {
     /// waits for this message to settle.
     fn finish_after_panic(&self, runtime: &tokio::runtime::Handle) {
         let state = Arc::clone(&self.state);
+        let run = self.run;
         let mut message = self.initial_message.clone();
         let was_live = state.copy_active_stream_into(&mut message);
         let suppress_events = Arc::clone(&self.suppress_events);
@@ -158,7 +169,7 @@ impl ActiveStreamGuard {
                 &persist_lock,
             )
             .await;
-            state.remove_active_stream(message.conversation_id, message.id);
+            state.remove_active_stream(message.conversation_id, run);
             let _ = done_tx.send(true);
         });
     }
@@ -173,7 +184,7 @@ impl Drop for ActiveStreamGuard {
             return;
         }
         self.state
-            .remove_active_stream(self.conversation_id, self.message_id);
+            .remove_active_stream(self.conversation_id, self.run);
         let _ = self.done_tx.send(true);
     }
 }
@@ -271,7 +282,7 @@ impl EngineState {
                         active.suppress_events.store(true, Ordering::SeqCst);
                     }
                     active.cancel.cancel();
-                    Some((active.message_id, active.done_tx.subscribe()))
+                    Some((active.run, active.message_id, active.done_tx.subscribe()))
                 }
                 _ => None,
             }
@@ -280,7 +291,7 @@ impl EngineState {
         self.mcp
             .cancel_pending_for_conversation(conversation_id, cancel_reason);
 
-        if let Some((mid, mut done_rx)) = waiter {
+        if let Some((run, mid, mut done_rx)) = waiter {
             let drained =
                 tokio::time::timeout(STREAM_DRAIN_TIMEOUT, done_rx.wait_for(|&done| done)).await;
             if drained.is_err() {
@@ -289,38 +300,55 @@ impl EngineState {
                     message_id = %mid,
                     "timed out waiting for superseded stream to finish draining"
                 );
-                self.remove_active_stream(conversation_id, mid);
+                self.remove_active_stream(conversation_id, run);
             }
         }
     }
 
+    /// Makes `message` the conversation's live stream and returns the new run's identity.
     pub(super) fn register_conversation_stream(
         &self,
         conversation_id: ConversationId,
-        message_id: MessageId,
+        message: &Message,
         cancel: CancellationToken,
         done_tx: watch::Sender<bool>,
         suppress_events: Arc<AtomicBool>,
         persist_lock: Arc<AsyncMutex<()>>,
-    ) {
+    ) -> StreamRun {
+        // A poisoned lock holds no entry, so this value never matches one.
+        let mut run = StreamRun(0);
         if let Ok(mut reg) = self.streams.lock() {
+            reg.next_run += 1;
+            run = StreamRun(reg.next_run);
             reg.deleted_conversations.remove(&conversation_id);
+            // The snapshot of an earlier run of this message is out of date from here on.
+            // Settling the message from it would drop the text that this run adds.
+            if reg
+                .last_terminal
+                .get(&conversation_id)
+                .is_some_and(|earlier| earlier.message.id == message.id)
+            {
+                reg.last_terminal.remove(&conversation_id);
+            }
             let entry = ActiveStream {
-                message_id,
+                run,
+                message_id: message.id,
                 cancel,
                 done_tx,
                 suppress_events,
                 persist_lock,
-                content: String::new(),
-                reasoning: None,
-                tool_calls: Vec::new(),
-                persisted_content_len: 0,
-                persisted_reasoning_len: 0,
+                // A resumed reply starts with text that is already stored.
+                content: message.content.clone(),
+                reasoning: message.reasoning.clone(),
+                tool_calls: message.tool_calls.clone(),
+                persisted_content_len: message.content.len(),
+                persisted_reasoning_len: message.reasoning.as_deref().map_or(0, str::len),
             };
             if let Some(prev) = reg.active.insert(conversation_id, entry) {
                 prev.cancel.cancel();
             }
         }
+        run
     }
 
     /// Overwrites `message` with the content streamed for it so far.
@@ -340,13 +368,22 @@ impl EngineState {
         false
     }
 
-    pub(super) fn remove_active_stream(
+    pub(super) fn is_message_streaming(
         &self,
         conversation_id: ConversationId,
         message_id: MessageId,
-    ) {
+    ) -> bool {
+        self.streams.lock().is_ok_and(|reg| {
+            reg.active
+                .get(&conversation_id)
+                .is_some_and(|active| active.message_id == message_id)
+        })
+    }
+
+    /// Clears the entry of `run`. Does nothing if another run has taken its place.
+    pub(super) fn remove_active_stream(&self, conversation_id: ConversationId, run: StreamRun) {
         if let Ok(mut reg) = self.streams.lock()
-            && matches!(reg.active.get(&conversation_id), Some(active) if active.message_id == message_id)
+            && matches!(reg.active.get(&conversation_id), Some(active) if active.run == run)
         {
             reg.active.remove(&conversation_id);
         }

@@ -5,7 +5,7 @@ use std::sync::atomic::AtomicBool;
 use shale_core::{Conversation, Message, MessageId, MessageStatus, ModelParams, TokenUsage};
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
-use super::streaming::ActiveStreamGuard;
+use super::streaming::{ActiveStreamGuard, StreamRun};
 use super::tests::test_engine_state;
 use super::*;
 
@@ -18,6 +18,7 @@ struct StreamUnderTest {
     events: mpsc::UnboundedReceiver<CoreEvent>,
     conversation_id: ConversationId,
     message_id: MessageId,
+    run: StreamRun,
     initial_message: Message,
     done_tx: watch::Sender<bool>,
     suppress_events: Arc<AtomicBool>,
@@ -53,9 +54,9 @@ impl StreamUnderTest {
         let (done_tx, _) = watch::channel(false);
         let suppress_events = Arc::new(AtomicBool::new(false));
         let persist_lock = Arc::new(AsyncMutex::new(()));
-        state.register_conversation_stream(
+        let run = state.register_conversation_stream(
             conversation_id,
-            message_id,
+            &initial_message,
             CancellationToken::new(),
             done_tx.clone(),
             Arc::clone(&suppress_events),
@@ -66,6 +67,7 @@ impl StreamUnderTest {
             events,
             conversation_id,
             message_id,
+            run,
             initial_message,
             done_tx,
             suppress_events,
@@ -130,7 +132,7 @@ impl StreamUnderTest {
         let guard = ActiveStreamGuard {
             state: Arc::clone(&self.state),
             conversation_id: self.conversation_id,
-            message_id: self.message_id,
+            run: self.run,
             done_tx: self.done_tx.clone(),
             initial_message: self.initial_message.clone(),
             suppress_events: Arc::clone(&self.suppress_events),
@@ -289,7 +291,7 @@ async fn panic_after_a_drain_timeout_keeps_the_text_already_saved() {
     // A command that waited too long for this stream drops its registry entry.
     stream
         .state
-        .remove_active_stream(stream.conversation_id, stream.message_id);
+        .remove_active_stream(stream.conversation_id, stream.run);
     let events = stream.panic_and_recover().await;
     stream.assert_interrupted_with(&events, REPLY_START);
 }

@@ -14,10 +14,12 @@ use super::providers::{
     ProviderCacheKey, handle_install_provider_preset, resolve_env_api_key_with,
     resolve_preset_for_config, select_provider_config,
 };
+use super::resume::{ResumedReply, RunUsage, TurnProgress};
 use super::settings::{
     handle_delete_prompt_template, handle_record_prompt_template_use, handle_save_preferences,
     handle_save_prompt_template,
 };
+use super::streaming::ActiveStreamGuard;
 use super::titles::{maybe_spawn_background_auto_title, title_request_params};
 use super::tree_cache::{estimate_tree_bytes, reconcile_orphaned_streaming_messages};
 use super::turns::{SendMessageParams, handle_send_message, resolve_cancelled_usage};
@@ -26,8 +28,8 @@ use chrono::{TimeZone as _, Utc};
 use shale_core::{
     AssistantPreset, AutoTitleMode, Conversation, ConversationTree, ExportFormat, ExternalAppKind,
     Folder, Message, MessageId, MessageStatus, ModelParams, PresetId, PromptTemplate,
-    ProviderConfig, ReasoningEffort, SearchIndexStatus, TokenUsage, ToolCallOutput, ToolCallRecord,
-    WindowId,
+    ProviderConfig, ReasoningEffort, SearchIndexStatus, StopReason, TokenUsage, ToolCallOutput,
+    ToolCallRecord, WindowId,
 };
 use std::sync::atomic::AtomicBool;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -292,7 +294,7 @@ fn finalize_stream_and_emit_updates_cache_before_clearing_active_and_emitting() 
     let (done_tx, _done_rx) = watch::channel(false);
     state.register_conversation_stream(
         conv_id,
-        asst_id,
+        &asst_streaming,
         CancellationToken::new(),
         done_tx,
         Arc::clone(&suppress),
@@ -391,7 +393,7 @@ fn finalize_stream_and_emit_updates_cache_before_clearing_active_and_emitting() 
     let (done_tx2, _done_rx2) = watch::channel(false);
     state.register_conversation_stream(
         sup_conv_id,
-        sup_asst_id,
+        &sup_asst,
         CancellationToken::new(),
         done_tx2,
         Arc::clone(&sup_flag),
@@ -550,7 +552,7 @@ fn registry_snapshot_reports_live_entries_and_caps_retained_ones() {
         let (done_tx, _done_rx) = watch::channel(false);
         state.register_conversation_stream(
             conversation_id,
-            message.id,
+            &message,
             CancellationToken::new(),
             done_tx,
             Arc::clone(&suppress_events),
@@ -787,7 +789,7 @@ async fn switch_branch_on_cache_miss_waits_for_stream_checkpoint_and_caches_pers
     let (done_tx, _done_rx) = watch::channel(false);
     state.register_conversation_stream(
         conv_id,
-        live.id,
+        &live,
         cancel.clone(),
         done_tx,
         Arc::new(AtomicBool::new(false)),
@@ -832,6 +834,127 @@ async fn switch_branch_on_cache_miss_waits_for_stream_checkpoint_and_caches_pers
         emitted.get(live.id).expect("live").content,
         "saved buffered"
     );
+}
+
+/// Continue starts a second run for the same message while the first one may still be
+/// recording its cost. The first run's cleanup must leave the second one registered.
+#[tokio::test]
+async fn a_finished_run_does_not_unregister_the_run_that_continues_its_reply() {
+    let (state, _event_rx) = test_engine_state();
+    let conv_id = ConversationId::new();
+    let mut reply = Message::assistant(
+        conv_id,
+        None,
+        ProviderKind::OpenAiCompatible,
+        "mock-model",
+        "Half an ans",
+        MessageStatus::EndedEarly(StopReason::OutputLimit),
+    );
+    let register = |message: &Message, cancel: &CancellationToken| {
+        let suppress = Arc::new(AtomicBool::new(false));
+        let persist_lock = Arc::new(AsyncMutex::new(()));
+        let (done_tx, _) = watch::channel(false);
+        let run = state.register_conversation_stream(
+            conv_id,
+            message,
+            cancel.clone(),
+            done_tx.clone(),
+            Arc::clone(&suppress),
+            Arc::clone(&persist_lock),
+        );
+        let guard = ActiveStreamGuard {
+            state: Arc::clone(&state),
+            conversation_id: conv_id,
+            run,
+            done_tx,
+            initial_message: message.clone(),
+            suppress_events: Arc::clone(&suppress),
+            persist_lock,
+        };
+        (guard, suppress)
+    };
+
+    let (first_guard, suppress) = register(&reply, &CancellationToken::new());
+    let emitted = state.finalize_stream_and_emit(
+        conv_id,
+        reply.id,
+        &suppress,
+        &reply,
+        CoreEvent::StreamFinished {
+            conversation_id: conv_id,
+            message_id: reply.id,
+            usage: None,
+            latency: None,
+            status: reply.status.clone(),
+        },
+    );
+    assert!(emitted);
+    assert!(state.terminal_message(conv_id, reply.id).is_some());
+
+    reply.status = MessageStatus::Streaming;
+    let second_cancel = CancellationToken::new();
+    let (second_guard, _) = register(&reply, &second_cancel);
+    // Settling from the first run's snapshot would drop what the second run adds.
+    assert!(state.terminal_message(conv_id, reply.id).is_none());
+
+    drop(first_guard);
+    assert!(state.is_message_streaming(conv_id, reply.id));
+    assert!(state.cancel_conversation_stream(conv_id, Some(reply.id)));
+    assert!(second_cancel.is_cancelled());
+
+    drop(second_guard);
+    assert!(!state.is_message_streaming(conv_id, reply.id));
+}
+
+/// The money for a continuation is spent when it runs, not when the reply was started.
+#[tokio::test]
+async fn continuing_an_old_reply_counts_toward_the_current_30_days() {
+    let (state, _event_rx) = test_engine_state();
+    let usage = |output_tokens| TokenUsage {
+        input_tokens: 1_000,
+        output_tokens,
+        ..TokenUsage::default()
+    };
+    let cost = |usage: &TokenUsage| {
+        shale_core::estimate_cost_for_model(ProviderKind::OpenAi, "gpt-4o", usage)
+            .expect("priced model")
+    };
+    let (first, added) = (usage(500), usage(300));
+
+    // (age of the reply in days, requests and usage expected in the 30-day summary)
+    for (age_days, requests, expected_usage) in [(40, 1, added), (1, 2, first + added)] {
+        if let Ok(mut cache) = state.cost_cache.lock() {
+            *cache = None;
+        }
+        state.emit_cost_summary().await;
+        let mut reply = Message::assistant(
+            ConversationId::new(),
+            None,
+            ProviderKind::OpenAi,
+            "gpt-4o",
+            "Half",
+            MessageStatus::EndedEarly(StopReason::OutputLimit),
+        );
+        reply.created_at = chrono::Utc::now() - chrono::Duration::days(age_days);
+        reply.usage = Some(first);
+        if age_days < 30 {
+            state
+                .record_message_cost(&reply, RunUsage::WholeMessage)
+                .await;
+        }
+
+        let progress = TurnProgress::new(Some(ResumedReply::capture(&reply)));
+        reply.usage = Some(first + added);
+        let counted = RunUsage::of(&progress, &reply, Some(added), 1);
+        state.record_message_cost(&reply, counted).await;
+
+        let cache = state.cost_cache.lock().expect("cost cache");
+        let summary = &cache.as_ref().expect("cached costs").summaries[&CostPeriod::Last30Days];
+        assert_eq!(summary.by_model.len(), 1);
+        assert_eq!(summary.by_model[0].request_count, requests);
+        assert_eq!(summary.by_model[0].usage, expected_usage);
+        assert!((summary.total_cost_usd - cost(&expected_usage)).abs() < 1e-9);
+    }
 }
 
 #[test]
@@ -1794,7 +1917,11 @@ impl StreamingReply {
         let (done_tx, _done_rx) = watch::channel(false);
         state.register_conversation_stream(
             conversation_id,
-            streaming.id,
+            // The text arrives below, as a delta.
+            &Message {
+                content: String::new(),
+                ..streaming.clone()
+            },
             CancellationToken::new(),
             done_tx,
             Arc::clone(&suppress),
@@ -2709,7 +2836,9 @@ async fn live_spend_total_prices_a_tool_loop_like_the_stored_message() {
         ..TokenUsage::default()
     });
     state.store.insert_message(&turn).expect("insert turn");
-    state.record_message_cost(&turn).await;
+    state
+        .record_message_cost(&turn, RunUsage::WholeMessage)
+        .await;
 
     let live = loop {
         match event_rx.recv().await.expect("cost update") {

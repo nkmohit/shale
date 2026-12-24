@@ -677,6 +677,24 @@ mod tests {
     }
 
     #[test]
+    fn markdown_export_marks_replies_cut_off_by_the_output_limit() -> StoreResult<()> {
+        let conv = Conversation::new("Truncated Export");
+        let conv_id = conv.id;
+        let mut tree = ConversationTree::new(conv);
+        tree.insert_message(Message::assistant(
+            conv_id,
+            None,
+            ProviderKind::OpenAi,
+            "gpt-4.1",
+            "Half an ans",
+            MessageStatus::EndedEarly(shale_core::StopReason::OutputLimit),
+        ))?;
+        let md = export_conversation_markdown(&tree);
+        assert!(md.contains("_(Stopped: output limit reached)_"));
+        Ok(())
+    }
+
+    #[test]
     fn markdown_export_marks_replies_stopped_by_a_safety_filter() -> StoreResult<()> {
         let conv = Conversation::new("Blocked Export");
         let conv_id = conv.id;

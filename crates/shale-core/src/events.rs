@@ -660,6 +660,17 @@ pub enum AppCommand {
         params: ModelParams,
         use_knowledge: bool,
     },
+    /// Resumes an assistant reply that stopped early, appending to the same message.
+    ///
+    /// The model recorded on the message is used, so the reply keeps one author.
+    /// `provider_id` only selects between configured instances of its provider.
+    ContinueReply {
+        conversation_id: ConversationId,
+        assistant_message_id: MessageId,
+        provider_id: Option<ProviderId>,
+        params: ModelParams,
+        use_knowledge: bool,
+    },
     /// Cancels an active generation stream or, if the conversation has none, its in-flight
     /// branch compaction and title regeneration.
     StopGeneration {

@@ -276,6 +276,11 @@ pub enum MessageStatus {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "reason", rename_all = "snake_case")]
 pub enum StopReason {
+    /// The reply reached the maximum number of output tokens.
+    OutputLimit,
+    /// The conversation filled the model's context window. A continuation would be
+    /// longer still, so it cannot help.
+    ContextWindow,
     /// A safety filter blocked the reply, or the model refused to go on.
     ContentFilter {
         /// The provider's own wording, such as `SAFETY` or `refusal`.
@@ -293,12 +298,23 @@ impl StopReason {
     #[must_use]
     pub fn notice(&self) -> Cow<'static, str> {
         match self {
+            Self::OutputLimit => "Stopped: output limit reached".into(),
+            Self::ContextWindow => "Stopped: the model's context window is full".into(),
             Self::ContentFilter { provider_reason } => {
                 format!("Stopped by the provider's safety filter ({provider_reason})").into()
             }
             Self::Other { provider_reason } => {
                 format!("Stopped early by the provider ({provider_reason})").into()
             }
+        }
+    }
+
+    /// Returns `true` if asking the model for more text can finish the reply.
+    #[must_use]
+    pub const fn can_continue(&self) -> bool {
+        match self {
+            Self::OutputLimit => true,
+            Self::ContextWindow | Self::ContentFilter { .. } | Self::Other { .. } => false,
         }
     }
 }
@@ -308,6 +324,16 @@ impl MessageStatus {
     #[must_use]
     pub const fn is_in_progress(&self) -> bool {
         matches!(self, Self::Pending | Self::Streaming)
+    }
+
+    /// Returns `true` if **Continue** may extend a reply in this state.
+    #[must_use]
+    pub const fn can_continue(&self) -> bool {
+        match self {
+            Self::Cancelled => true,
+            Self::EndedEarly(reason) => reason.can_continue(),
+            Self::Pending | Self::Streaming | Self::Complete | Self::Error(_) => false,
+        }
     }
 }
 

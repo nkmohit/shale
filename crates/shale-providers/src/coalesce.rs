@@ -39,6 +39,9 @@ pub struct CoalesceConfig {
     pub pricing: Option<ModelPricing>,
     /// Monotonic timestamp when the request was initiated (for TTFT / total_ms).
     pub started_at: Instant,
+    /// Set when the response extends answer text the user already sees: whether that text
+    /// ends with a newline. A refusal is then set apart from it.
+    pub open_text_ends_with_newline: Option<bool>,
 }
 
 impl CoalesceConfig {
@@ -51,6 +54,7 @@ impl CoalesceConfig {
             model_id: model_id.into(),
             pricing: None,
             started_at: Instant::now(),
+            open_text_ends_with_newline: None,
         }
     }
 
@@ -72,6 +76,13 @@ impl CoalesceConfig {
     #[must_use]
     pub const fn with_started_at(mut self, started_at: Instant) -> Self {
         self.started_at = started_at;
+        self
+    }
+
+    /// Tells the stream that its text is appended to unfinished answer text.
+    #[must_use]
+    pub const fn with_open_text(mut self, ends_with_newline: bool) -> Self {
+        self.open_text_ends_with_newline = Some(ends_with_newline);
         self
     }
 }
@@ -323,12 +334,18 @@ pub fn coalesce_stream(inner: PartStream, mut config: CoalesceConfig) -> Coalesc
     if config.pricing.is_none() && !config.provider_kind.is_local() {
         config.pricing = default_model_pricing(&config.model_id);
     }
+    let visible_tail = config
+        .open_text_ends_with_newline
+        .map(|ends_with_newline| VisibleTail {
+            is_refusal: false,
+            ends_with_newline,
+        });
     let state = CoalesceState {
         inner,
         config,
         pending_text: String::new(),
         pending_reasoning: String::new(),
-        visible_tail: None,
+        visible_tail,
         timer: Box::pin(tokio::time::sleep(Duration::ZERO)),
         timer_active: false,
         ttft_ms: None,

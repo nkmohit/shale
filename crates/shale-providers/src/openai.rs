@@ -1659,7 +1659,10 @@ impl OpenAiSseDecoder {
         }
         self.finish_inline_think(out);
 
-        let truncated = matches!(self.finish_reason, Some(FinishReason::Length));
+        let truncated = self
+            .finish_reason
+            .as_ref()
+            .is_some_and(FinishReason::is_truncated);
         let had_tools = self
             .tool_calls
             .drain_into(out, truncated, self.reasoning.take_state());

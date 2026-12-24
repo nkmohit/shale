@@ -1275,7 +1275,8 @@ impl AnthropicSseDecoder {
         match reason {
             "end_turn" | "stop_sequence" => FinishReason::Stop,
             "pause_turn" => FinishReason::Other(PAUSED_TURN_REASON.to_owned()),
-            "max_tokens" | "model_context_window_exceeded" => FinishReason::Length,
+            "max_tokens" => FinishReason::Length,
+            "model_context_window_exceeded" => FinishReason::ContextWindow,
             "tool_use" => FinishReason::ToolCalls,
             "refusal" => FinishReason::ContentFilter(reason.to_owned()),
             other => FinishReason::Other(other.to_owned()),
@@ -1336,7 +1337,10 @@ impl AnthropicSseDecoder {
     }
 
     fn emit_pending_tools(&mut self, out: &mut VecDeque<StreamPart>) {
-        let truncated = matches!(self.stop_reason, Some(FinishReason::Length));
+        let truncated = self
+            .stop_reason
+            .as_ref()
+            .is_some_and(FinishReason::is_truncated);
         let replay_key = self.pending_tools.first().map(|tool| tool.id.clone());
         for tool in self.pending_tools.drain(..) {
             let arguments = if !tool.json_buf.trim().is_empty() {
