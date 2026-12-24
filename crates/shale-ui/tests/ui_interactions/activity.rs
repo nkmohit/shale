@@ -168,6 +168,7 @@ impl Chats {
 
     fn reply_finished(&self) -> CoreEvent {
         CoreEvent::StreamFinished {
+            pricing: None,
             conversation_id: self.background.id,
             message_id: self.reply.id,
             usage: None,

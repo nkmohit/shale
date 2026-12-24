@@ -16,7 +16,7 @@ const REPRICED_MODEL: &str = "openai/gpt-4o";
 /// In the built-in price table, but listed without a fixed price.
 const UNPRICED_MODEL: &str = "openai/gpt-4.1";
 
-type Events = mpsc::UnboundedReceiver<CoreEvent>;
+type Events = CoreEventReceiver;
 
 /// Serves a model list and replies of 1M input and 1M output tokens. Priced models cost
 /// `usd_per_million` for input and for output.
@@ -167,6 +167,7 @@ async fn chat_replies_keep_the_openrouter_price_of_their_request() {
         let conv_id = ConversationId::new();
         handle
             .send(AppCommand::SendMessage {
+                preset_id: shale_core::ActivePreset::None,
                 conversation_id: conv_id,
                 parent_id: None,
                 content: "price this".into(),
@@ -280,8 +281,8 @@ async fn promoted_quick_ask_answer_keeps_its_openrouter_price() {
             provider: ProviderKind::OpenRouter,
             model_id: LIVE_ONLY_MODEL.into(),
             model_chosen: false,
-            preset_id: None,
-            params: None,
+            preset_id: shale_core::ActivePreset::None,
+            params: ModelParams::default(),
             usage,
             latency,
             pricing,

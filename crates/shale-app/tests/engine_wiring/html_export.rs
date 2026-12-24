@@ -1,7 +1,7 @@
 use super::*;
 use shale_core::{HtmlExportOptions, HtmlExportReport};
 
-async fn recv_report(rx: &mut mpsc::UnboundedReceiver<CoreEvent>) -> HtmlExportReport {
+async fn recv_report(rx: &mut CoreEventReceiver) -> HtmlExportReport {
     recv_until(rx, Duration::from_secs(10), |ev| match ev {
         CoreEvent::HtmlExportReported { report } => Some(report),
         CoreEvent::Notification {
@@ -65,7 +65,6 @@ async fn html_export_counts_first_then_saves_without_replacing_a_file_655() {
                 conversation_id,
                 format: ExportFormat::Html(options),
                 destination_path: String::new(),
-                overwrite_existing: false,
             })
             .unwrap();
         let report = recv_report(&mut rx).await;
@@ -161,7 +160,6 @@ async fn html_export_shows_the_instructions_that_the_chat_uses() {
                         ..HtmlExportOptions::default()
                     }),
                     destination_path: String::new(),
-                    overwrite_existing: false,
                 })
                 .unwrap();
             let report = recv_report(&mut rx).await;
@@ -235,7 +233,6 @@ async fn html_export_removes_metadata_from_older_pictures_655() {
                 ..HtmlExportOptions::default()
             }),
             destination_path: String::new(),
-            overwrite_existing: false,
         })
         .unwrap();
     let report = recv_report(&mut rx).await;

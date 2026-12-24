@@ -102,7 +102,7 @@ async fn openai_split_multibyte_utf8_empty_choices_usage_and_parallel_tools() {
             StreamPart::ReplayState { state, .. } => panic!("unexpected replay state: {state}"),
             StreamPart::Finish(f) => finish = Some(f),
             StreamPart::Image(_) => panic!("unexpected image"),
-            StreamPart::TextWasReasoning | StreamPart::Reasoning(_) => {}
+            StreamPart::TextWasReasoning | StreamPart::Progress | StreamPart::Reasoning(_) => {}
         }
     }
 

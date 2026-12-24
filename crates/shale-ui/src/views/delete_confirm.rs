@@ -201,15 +201,7 @@ impl ShaleRootView {
                 self.sync_provider_url_widgets(window, cx);
                 self.emit_command(AppCommand::DeleteProviderConfig { provider_id });
             }
-            DeleteTarget::Preset { preset_id } => {
-                if self.state.forget_preset(preset_id) {
-                    self.sync_model_param_widgets(window, cx);
-                }
-                if self.editing_preset_id == Some(preset_id) {
-                    self.editing_preset_id = None;
-                }
-                self.emit_command(AppCommand::DeletePreset { preset_id });
-            }
+            DeleteTarget::Preset { preset_id } => self.delete_preset(preset_id, window, cx),
             DeleteTarget::PromptTemplate {
                 template_id,
                 command,

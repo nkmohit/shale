@@ -6,10 +6,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use shale_core::{
-    AppPreferences, ConversationId, ConversationKnowledgeOverride, ConversationTree, CoreEvent,
-    KnowledgeCitation, KnowledgeEmbeddingConfig, KnowledgeFileStatus, KnowledgeFolderProposal,
-    KnowledgeFolderSummary, KnowledgeIndexRun, KnowledgeIndexState, Message, MessageId,
-    NotificationLevel, OutsideText, ProviderConfig, Role, TextOrigin, WindowId, clean_outside_text,
+    ConversationId, ConversationKnowledgeOverride, ConversationTree, CoreEvent, KnowledgeCitation,
+    KnowledgeEmbeddingConfig, KnowledgeFileStatus, KnowledgeFolderProposal, KnowledgeFolderSummary,
+    KnowledgeIndexRun, KnowledgeIndexState, Message, MessageId, NotificationLevel, OutsideText,
+    ProviderConfig, Role, TextOrigin, WindowId, clean_outside_text,
 };
 use shale_providers::{
     OpenAiEmbeddingClient, ProviderError, is_loopback_base_url, resolve_embeddings_url,
@@ -583,7 +583,7 @@ async fn configured_knowledge_embedder(
 }
 
 /// Resolves the optional embedding client for a chat turn. An invalid
-/// configuration is only logged, triggering automatic lexical fallback.
+/// configuration is reported once and triggers automatic lexical fallback.
 ///
 /// A `local_only` turn (see [`ModelParams::local_only`]) also gets no client for a hosted
 /// endpoint, which would receive the text of the message.
@@ -1733,18 +1733,17 @@ pub(super) async fn retrieve_knowledge_context(
         Ok(Ok(Some(ids))) => ids,
         Ok(Ok(None)) => return Some(KnowledgeContext::without_passages(citations)),
         Ok(Err(err)) => {
-            tracing::warn!(error = %err, "could not resolve knowledge folders; continuing without citations");
+            warn_unavailable(&err);
             return Some(KnowledgeContext::without_passages(citations));
         }
         Err(err) => {
-            tracing::error!(error = %err, "knowledge folder resolution task panicked");
+            warn_unavailable(&err);
             return Some(KnowledgeContext::without_passages(citations));
         }
     };
 
-    let semantic_query: Option<(String, Vec<f32>)> = if let Some(client) =
-        resolve_knowledge_embedder(state, local_only).await
-    {
+    let embedder = resolve_knowledge_embedder(state, local_only).await;
+    let semantic_query: Option<(String, Vec<f32>)> = if let Some(client) = embedder {
         let store_sem = Arc::clone(&state.store);
         let model_id_check = client.model_id().to_owned();
         let semantic_folder_ids = folder_ids.clone();

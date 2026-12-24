@@ -532,6 +532,7 @@ async fn replies_of_custom_servers_keep_the_price_they_were_made_at() {
 
     // A short prompt, so that no background title request follows.
     let chat = |card: &ProviderConfig| AppCommand::SendMessage {
+        preset_id: shale_core::ActivePreset::None,
         conversation_id: shale_core::ConversationId::new(),
         parent_id: None,
         content: "hello".into(),
@@ -569,6 +570,7 @@ async fn replies_of_custom_servers_keep_the_price_they_were_made_at() {
     };
     handle
         .send(AppCommand::RunArena {
+            window_id: WindowId::new(),
             prompt: "Explain lifetimes.".into(),
             targets: vec![target(&local), target(&gateway)],
         })
@@ -840,11 +842,11 @@ async fn arena_run_updates_cost_summary_and_continue_winner_does_not_double_coun
             provider: ProviderKind::OpenAi,
             model_id: "gpt-4o".into(),
             model_chosen: false,
-            preset_id: None,
-            params: None,
+            params: ModelParams::default(),
             usage: None,
             latency: None,
             pricing: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .unwrap();
     let promoted_tree = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {

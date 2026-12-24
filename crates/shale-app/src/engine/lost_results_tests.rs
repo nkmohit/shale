@@ -601,7 +601,11 @@ async fn unusable_embedding_model_is_reported_once_697() {
     *fixture.state.preferences.lock().unwrap() = preferences;
 
     for _ in 0..2 {
-        assert!(resolve_knowledge_embedder(&fixture.state).await.is_none());
+        assert!(
+            resolve_knowledge_embedder(&fixture.state, false)
+                .await
+                .is_none()
+        );
     }
     let (level, message) = fixture
         .wait_for_notification("Semantic Embeddings Unavailable")

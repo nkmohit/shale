@@ -18,8 +18,8 @@ use crate::catalog::audio_model_capability;
 use crate::error::ProviderError;
 use crate::http::{
     HardenedClient, HttpClientPool, MAX_JSON_BODY_BYTES, MAX_TRANSIENT_RETRIES, METADATA_TIMEOUT,
-    ReqCtx, is_local_address, is_local_network_url, join_url, read_body_strict, send_request,
-    sensitive_header, validate_base_url,
+    ReqCtx, RetryRule, is_local_address, is_local_network_url, join_url, read_body_strict,
+    send_request, sensitive_header, validate_base_url,
 };
 use crate::updater::sha256_hex;
 
@@ -231,6 +231,7 @@ impl OpenAiAudioClient {
         let ctx = ReqCtx {
             label: LABEL,
             secret: self.api_key.as_ref(),
+            retry: RetryRule::Transient,
         };
         let response = send_request(
             || {
@@ -273,6 +274,7 @@ impl OpenAiAudioClient {
         let ctx = ReqCtx {
             label,
             secret: self.api_key.as_ref(),
+            retry: RetryRule::Transient,
         };
         // No repeat after a lost connection: the server may have done the paid work.
         let mut attempts = MAX_TRANSIENT_RETRIES;

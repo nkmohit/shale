@@ -20,9 +20,10 @@ use serde_json::json;
 
 use shale_core::{
     AppCommand, ArenaColumn, ArenaSession, Conversation, ConversationTree, CoreEvent, CostPeriod,
-    CostSummary, FolderSaveOutcome, FolderSettings, Message, MessageStatus, ModelCostBreakdown,
-    ModelParams, NotificationLevel, ProviderKind, ResponseLatency, Role, StopReason, TokenUsage,
-    ToolApprovalState, ToolCallRecord,
+    CostSummary, FolderSaveOutcome, FolderSettings, McpToolAnnotations, McpToolSpec, Message,
+    MessageStatus, ModelCostBreakdown, ModelParams, NotificationLevel, ProviderKind,
+    ResponseLatency, Role, SavePermission, StopReason, TokenUsage, ToolApprovalState,
+    ToolCallRecord,
 };
 
 use shale_ui::{
@@ -58,6 +59,8 @@ mod message_links;
 mod model_picker;
 mod over_budget;
 mod overlays;
+mod pointer_targets;
+mod preset_lifecycle;
 mod preset_routing;
 mod provider_choice;
 mod provider_setup;

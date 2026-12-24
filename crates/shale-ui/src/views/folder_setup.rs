@@ -14,7 +14,7 @@ use shale_core::{
 
 use crate::folder_setup::{FolderEditor, FolderSetupAction};
 use crate::theme::{ShalePalette, popover_shadow, text_tooltip};
-use crate::views::{ShaleRootView, keyed_focus_handle};
+use crate::views::{MIN_POINTER_TARGET, ShaleRootView, keyed_focus_handle};
 
 type ButtonClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
@@ -598,8 +598,8 @@ pub(crate) fn render_folder_row_buttons(
             .tab_index(0)
             .tab_stop(true)
             .cursor_pointer()
-            .w(px(16.))
-            .h(px(16.))
+            .w(MIN_POINTER_TARGET)
+            .h(MIN_POINTER_TARGET)
             .rounded(px(4.))
             .flex()
             .items_center()

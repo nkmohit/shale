@@ -6,13 +6,12 @@
 
 use shale_core::{
     AssistantPreset, Conversation, ConversationId, CoreEvent, FolderContext, FolderId,
-    FolderSettings, FolderSetup, ImportedSetupOffer, InstructionLayers, LOCAL_PRIVATE_PRESET_ID,
-    PresetId, ProviderId, ResolvedInstructions, folder_setup, resolve_instructions,
-    truncate_conversation_title,
+    FolderSettings, FolderSetup, ImportedSetupOffer, InstructionLayers, PresetId, ProviderId,
+    ResolvedInstructions, folder_setup, resolve_instructions, truncate_conversation_title,
 };
 
 use crate::selection::ChatSelection;
-use crate::state::{CoreEventEffect, PendingSend, ShaleUiState};
+use crate::state::{CoreEventEffect, ShaleUiState};
 
 /// Folder whose instructions and default preset are being edited.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -140,35 +139,6 @@ impl ShaleUiState {
         self.use_selection_in_this_chat(selection);
     }
 
-    /// Removes a deleted preset from the lists and from the workspace selection. Returns
-    /// whether the selection of the open chat changed.
-    pub(crate) fn forget_preset(&mut self, preset_id: PresetId) -> bool {
-        let before = self.active_selection();
-        self.presets.retain(|preset| preset.id != preset_id);
-        let next = self.presets.first().map(|preset| preset.id);
-        let is_chat_open = self.active_tree.is_some();
-        self.with_default_selection(|state| {
-            if state.active_preset_id == Some(preset_id) && !is_chat_open {
-                state.active_preset_id = next;
-            }
-        });
-        if is_chat_open && self.active_preset_id == Some(preset_id) {
-            // An open chat keeps its saved prompt but must not be relabelled as another preset.
-            self.active_preset_id = self.kept_id_of_missing_preset(preset_id);
-        }
-        self.refresh_conversation_selection();
-        self.active_selection() != before
-    }
-
-    /// The ID of a deleted preset stays on the open chat in two cases: "Local Private" can be
-    /// the only record that the chat must stay local, and without the preset from its folder
-    /// the chat must ask, see [`Self::missing_preset_reason`].
-    pub(crate) fn kept_id_of_missing_preset(&self, preset_id: PresetId) -> Option<PresetId> {
-        let is_kept =
-            preset_id == LOCAL_PRIVATE_PRESET_ID || self.chat_with_own_preset(preset_id).is_some();
-        is_kept.then_some(preset_id)
-    }
-
     /// Why the open chat must not send anything: its own preset was removed.
     ///
     /// The preset may have named a local model, so the chat must not move to the workspace
@@ -204,41 +174,28 @@ impl ShaleUiState {
         }
     }
 
-    /// Lets the first message of a chat that was just created use the preset that the chat has
-    /// from its folder. That chat need not be the open one. Returns why nothing may be sent.
-    pub(crate) fn apply_folder_preset_to_pending(
+    /// What a chat that is about to be created in `folder_id` for its first message continues
+    /// with: the choices of the window, unless the folder has a default preset. Returns why
+    /// nothing may be sent if that preset was removed.
+    pub(crate) fn selection_of_new_chat(
         &self,
-        chat: &Conversation,
-        pending: &mut PendingSend,
-    ) -> Result<(), String> {
-        let Some(id) = chat.preset_over_workspace() else {
-            return Ok(());
+        folder_id: Option<FolderId>,
+    ) -> Result<ChatSelection, String> {
+        let folder = folder_id.and_then(|id| self.folders.iter().find(|folder| folder.id == id));
+        let Some((folder, preset_id)) =
+            folder.and_then(|folder| Some((folder, folder.default_preset_id?)))
+        else {
+            return Ok(self.active_selection());
         };
-        if let Some(reason) = self.missing_preset_reason_of(chat) {
-            return Err(format!("{reason}, so nothing was sent."));
-        }
-        let Some(preset) = self.presets.iter().find(|preset| preset.id == id) else {
-            return Ok(());
+        let Some(preset) = self.preset(preset_id) else {
+            return Err(format!(
+                "The preset of folder \"{}\" was removed, so nothing was sent.",
+                folder.name
+            ));
         };
-        let selection = self.with_preset(self.default_selection(), preset);
-        pending.params = selection.params;
-        // A picture, or a draft written for another model, keeps the model it names.
-        if !pending.is_one_off {
-            pending.provider_id = selection.provider_id;
-            pending.provider = selection.provider;
-            pending.model_id = selection.model_id;
-            pending.model_chosen = false;
-        }
-        // The message was checked with another model before.
-        pending.provider_id = self
-            .card_for_request(
-                pending.provider_id,
-                pending.provider,
-                &pending.model_id,
-                pending.params.local_only,
-            )
-            .map_err(|err| format!("{}: {err}", pending.model_id))?;
-        Ok(())
+        let mut selection = self.with_preset(self.default_selection(), preset);
+        selection.model_chosen = false;
+        Ok(selection)
     }
 
     /// The instructions that apply to the next message, and where the prompt comes from.
@@ -563,7 +520,7 @@ mod tests {
         open(&mut state, &chat);
         assert_eq!(state.missing_preset_reason(), None);
 
-        assert!(state.forget_preset(removed));
+        state.remove_preset(removed);
         let line = state.folder_setup_line().unwrap();
         assert!(line.blocks_sending);
         assert!(
@@ -589,7 +546,7 @@ mod tests {
         state.bind_active_conversation();
         assert_eq!(state.missing_preset_reason(), None);
         // A preset the user picked for this chat can be removed as well.
-        state.forget_preset(picked.id);
+        state.remove_preset(picked.id);
         let reason = state.missing_preset_reason().unwrap();
         assert_eq!(reason, "The preset chosen for this chat was removed");
     }
@@ -724,33 +681,22 @@ mod tests {
         }
     }
 
-    /// A first message can arrive when another chat is open. The new chat decides, not that one.
+    /// The folder decides about the first message of a new chat, not the window.
     #[test]
     fn first_message_uses_the_preset_of_its_own_folder_chat() {
         let (mut state, chat, _) = state_with_local_folder();
-        let request_id = state.begin_create_conversation();
-        state.pending_sends.push(PendingSend {
-            request_id,
-            content: "private question".into(),
-            attachments: Vec::new(),
-            provider_id: None,
-            provider: ProviderKind::Anthropic,
-            model_id: "hosted-model".into(),
-            model_chosen: true,
-            is_one_off: false,
-            params: shale_core::ModelParams::default(),
-            use_knowledge: false,
-            knowledge_overrides: std::collections::HashMap::new(),
-        });
-        state.pending_create_request_id = None;
-        open(&mut state, &Conversation::new("other"));
-        let effect = state.apply_engine_event(CoreEvent::ConversationCreated {
-            request_id: Some(request_id),
-            tree: Box::new(ConversationTree::new(chat)),
-        });
-        let sent = effect.flush_pending_send.expect("message is sent").pending;
-        assert_eq!(sent.provider, ProviderKind::Ollama);
-        assert_eq!(sent.model_id, "local-model");
+        let folder_id = chat.folder_id;
+        let selection = state.selection_of_new_chat(folder_id).expect("selection");
+        assert_eq!(selection.provider, ProviderKind::Ollama);
+        assert_eq!(selection.model_id, "local-model");
+        assert_eq!(selection.preset_id, state.folders[0].default_preset_id);
         assert_eq!(state.active_model_id, "hosted-model");
+
+        let own = state.selection_of_new_chat(None).expect("selection");
+        assert_eq!(own.model_id, "hosted-model");
+
+        state.remove_preset(chat.preset_id.expect("preset of the folder"));
+        let reason = state.selection_of_new_chat(folder_id).unwrap_err();
+        assert!(reason.contains("so nothing was sent"), "{reason}");
     }
 }

@@ -29,11 +29,7 @@ fn unframed(tool_message: &Value) -> &str {
         .expect("frame is closed")
 }
 
-async fn recv_until<F, T>(
-    rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
-    timeout: Duration,
-    mut pred: F,
-) -> T
+async fn recv_until<F, T>(rx: &mut CoreEventReceiver, timeout: Duration, mut pred: F) -> T
 where
     F: FnMut(CoreEvent) -> Option<T>,
 {

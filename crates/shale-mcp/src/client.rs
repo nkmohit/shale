@@ -19,9 +19,9 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use shale_core::mcp_credentials::{placeholder_arg_index, url_path_is_masked};
 use shale_core::{
-    MAX_MCP_TOOL_TIMEOUT_SECS, McpCatalog, McpCompletionRef, McpListFailure, McpPromptSpec,
-    McpResourceSpec, McpResourceTemplateSpec, McpServerConfig, McpToolAnnotations, McpToolSpec,
-    McpTransport, ToolCallOutput, USER_CANCELLED_REASON,
+    ConversationId, MAX_MCP_TOOL_TIMEOUT_SECS, McpCatalog, McpCompletionRef, McpListFailure,
+    McpPromptSpec, McpResourceSpec, McpResourceTemplateSpec, McpServerConfig, McpToolAnnotations,
+    McpToolSpec, McpTransport, ToolCallOutput, USER_CANCELLED_REASON,
 };
 use tokio::sync::{Notify, watch};
 
@@ -340,18 +340,6 @@ struct ClientState {
     supports_completions: bool,
     /// A modern server that offers `list_changed` for a list to subscribers.
     subscribable: SubscribedLists,
-}
-
-/// Reads `annotations`, ignoring unknown keys and values of the wrong type.
-/// Returns `None` when nothing usable remains.
-fn parse_annotations(raw: &Value) -> Option<McpToolAnnotations> {
-    let hint = |key: &str| raw.get(key).and_then(Value::as_bool);
-    let annotations = McpToolAnnotations {
-        read_only_hint: hint("readOnlyHint"),
-        destructive_hint: hint("destructiveHint"),
-        open_world_hint: hint("openWorldHint"),
-    };
-    (annotations != McpToolAnnotations::default()).then_some(annotations)
 }
 
 /// Counts refreshes requested for the prompt and resource lists.
@@ -1501,7 +1489,9 @@ impl McpClient {
                     name: name.to_owned(),
                     description,
                     input_schema,
-                    annotations: raw.get("annotations").and_then(parse_annotations),
+                    title,
+                    annotations,
+                    output_schema: output_schema.map(|(schema, _)| schema),
                 });
                 // Over the limit, output schemas go first, the newest before the
                 // others. They must never cost the user a tool.
@@ -2717,6 +2707,6 @@ mod tests {
                 ..McpToolAnnotations::default()
             })
         );
-        assert_eq!(parse_annotations(&json!({"title": "Read"})), None);
+        assert_eq!(parse_annotations(&json!({"unknown": "Read"})), None);
     }
 }

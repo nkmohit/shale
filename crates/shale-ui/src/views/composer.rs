@@ -14,15 +14,16 @@ use gpui_kit::component::input::Textarea;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    ClickEvent, Context, Focusable as _, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, Role, SharedString, Styled as _, Window, div, prelude::*, px, relative,
+    ClickEvent, Context, FocusHandle, Focusable as _, FontWeight, InteractiveElement as _,
+    IntoElement, ParentElement as _, Role, SharedString, Styled as _, Window, div, prelude::*, px,
+    relative,
 };
 
 use shale_core::{Attachment, AttachmentId, AttachmentKind, MentionCategory, decode_base64_utf8};
 
 use crate::state::{
-    ComposerMcpStatus, MentionEntry, ModelPickerTarget, PendingSend, SendMode, ShaleUiState,
-    SlashMenuItem,
+    AppMode, ComposerMcpStatus, MentionEntry, ModelPickerTarget, PendingSend, SendMode,
+    ShaleUiState, SlashMenuItem,
 };
 use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, focus_ring_shadow, format_bytes, format_number,
@@ -31,7 +32,8 @@ use crate::theme::{
 };
 use crate::views::attachments::{PictureSize, attachment_icon, composer_picture, render_picture};
 use crate::views::provider_setup::ProviderSetupTarget;
-use crate::views::{ShaleRootView, keyed_focus_handle};
+use crate::views::rich_blocks::uuid_element_key;
+use crate::views::{MIN_POINTER_TARGET, ShaleRootView, keyed_focus_handle};
 
 /// Center pane width below which the composer toolbar uses compact pill widths.
 const COMPACT_TOOLBAR_WIDTH: f32 = 680.0;
@@ -343,7 +345,7 @@ pub(super) fn confirm_banner(
                 .min_w_0()
                 .text_size(px(11.5))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(p.danger)
+                .text_color(p.danger_on_tint)
                 .child(question),
         )
         .child(
@@ -1542,8 +1544,13 @@ impl ShaleRootView {
                         })
                         .track_focus(&chip_focus)
                         .cursor_pointer()
+                        .tab_index(0)
+                        .shale_focus_ring(p)
                         .h(px(if thumbnail.is_some() { 48. } else { 24. }))
-                        .px(px(8.))
+                        .pl(px(8.))
+                        // The remove button is as tall as the chip and sits flush with its right
+                        // edge, so no strip of "open preview" is left around it.
+                        .pr(px(0.))
                         .gap(px(6.))
                         .rounded(px(6.))
                         .bg(if is_unsupported {
@@ -1775,6 +1782,7 @@ impl ShaleRootView {
                 let view = cx.entity();
                 composer_picture(&self.attachment_cache, att, PictureSize::Preview, &view, cx)
             });
+            let close_focus = keyed_focus_handle("focus-composer-att-preview-close", window, cx);
             card = card.child(
                 v_flex()
                     .id("composer-att-preview")

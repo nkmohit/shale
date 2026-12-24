@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use shale_core::{
-    ConversationId, CoreEvent, CostPeriod, HtmlExportOptions, NotificationLevel, ProviderId,
+    ConversationId, CoreEvent, CostPeriod, HtmlExportOptions, NoticeScope, ProviderId,
     ProviderKind, SearchIndexStatus, WindowId,
 };
 use tokio::sync::{Notify, oneshot};

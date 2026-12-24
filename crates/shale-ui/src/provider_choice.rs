@@ -979,7 +979,9 @@ mod tests {
                 provider_id,
                 ..ArenaColumn::new(COMPATIBLE, "same-name", ModelParams::default())
             };
+            let window_id = state.window_id;
             let started = |ids: [Option<ProviderId>; 2]| CoreEvent::ArenaStarted {
+                window_id,
                 session: Box::new(
                     ArenaSession::new("prompt", ids.map(column).to_vec()).expect("session"),
                 ),

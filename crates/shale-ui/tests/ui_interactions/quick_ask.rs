@@ -2568,7 +2568,11 @@ fn a_promoted_quick_ask_answer_keeps_the_preset_prompt_and_model_that_wrote_it(
             .expect("the answer is promoted");
         assert_eq!(
             promoted,
-            ("answering-model", Some(presets[0].id), Some(sent))
+            (
+                "answering-model",
+                shale_core::ActivePreset::Id(presets[0].id),
+                sent
+            )
         );
     })
     .unwrap();

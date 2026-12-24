@@ -12,14 +12,27 @@ use gpui_kit::component::{
     ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex, v_virtual_list,
 };
 use gpui_kit::{
-    Context, FontWeight, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
-    Pixels, SharedString, Size, Styled as _, Window, div, prelude::*, px, size,
+    App, Context, FocusHandle, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
+    MouseDownEvent, ParentElement as _, Pixels, SharedString, Size, Styled as _, Window, div,
+    prelude::*, px, size,
 };
 use shale_core::{
     AppCommand, ProviderId, ProviderKind, Role, SNIPPET_CLOSE, SNIPPET_OPEN, SearchHit,
     ShaleThemeTokens, ThemeAppearance,
 };
 
+use crate::actions::{
+    About, ActionBuilder, ApprovePendingTool, AttachFile, BringAllToFront, CompactActiveBranch,
+    CopyActiveArtifact, CycleArtifactViewMode, CyclePaneNext, CyclePanePrev, DenyPendingTool,
+    EditAndBranch, FocusSearch, Hide, HideOthers, Minimize, NewChat, NewWindow,
+    NextArtifactVersion, NextDiffHunk, OpenDocumentation, OpenGlobalSearch, OpenSettings, PasteRaw,
+    PrevArtifactVersion, PrevDiffHunk, Quit, RegenerateConversationTitle, SHORTCUTS,
+    ShortcutSection, ShowAll, StopGeneration, ToggleArenaMode, ToggleArtifactPane,
+    ToggleContextBudget, ToggleDictation, ToggleInspector, ToggleKeyboardCheatSheet,
+    TogglePerfChip, ToggleQuickAsk, ToggleSidebar, ToggleSystemPromptEditor, ToggleTheme, ZoomIn,
+    ZoomOut, ZoomReset, ZoomWindow, build, needs_explicit_choice, platform_keystroke_label,
+    shortcut_label,
+};
 use crate::model_picker::{ModelPickerMatches, ModelPickerRow};
 use crate::state::{
     AppMode, ModelPickerOption, ModelPickerTarget, SendMode, SettingsTab, ShaleUiState,
@@ -94,8 +107,8 @@ impl PaletteAction {
             (Self::OpenInNewWindow(a), Self::OpenInNewWindow(b))
             | (Self::SelectConversation(a), Self::SelectConversation(b)) => a == b,
             (Self::ApplyTheme(a), Self::ApplyTheme(b)) => a == b,
-            (Self::SelectModel(a_kind, a_id), Self::SelectModel(b_kind, b_id)) => {
-                a_kind == b_kind && a_id == b_id
+            (Self::SelectModel(a_card, a_kind, a_id), Self::SelectModel(b_card, b_kind, b_id)) => {
+                a_card == b_card && a_kind == b_kind && a_id == b_id
             }
             (Self::SelectPreset(a), Self::SelectPreset(b)) => a == b,
             // The remaining variants carry no data.
@@ -772,6 +785,73 @@ impl ShaleRootView {
         }
     }
 
+    /// The pending tool call that the palette's approve and deny entries stand for.
+    ///
+    /// They only stand for the call that was waiting when the palette opened. `None` when there was
+    /// none, or when it is no longer the first one waiting: the user has not read its successor.
+    fn palette_tool_call(&self) -> Option<&shale_core::ToolCallRecord> {
+        let (_, message_id, tool_call_id) = self.state.first_pending_tool_call()?;
+        if self.palette_opened_for_tool_call != Some(tool_call_id) {
+            return None;
+        }
+        self.state
+            .active_tree
+            .as_ref()?
+            .get(message_id)?
+            .tool_calls
+            .iter()
+            .find(|tool_call| tool_call.id == tool_call_id)
+    }
+
+    /// Hides entries whose handler would do nothing in the current state.
+    fn palette_command_available(&self, command: &PaletteCommand) -> bool {
+        let Some(build) = command.gpui_action else {
+            return true;
+        };
+        let action = build();
+        let action_name = action.name();
+        let action = action.as_any();
+        let in_chat = self.state.mode == AppMode::Chat && !self.state.quick_ask_open;
+        if action.is::<ApprovePendingTool>() || action.is::<DenyPendingTool>() {
+            // `has_active_pending_approval` is always false while the palette covers the card.
+            in_chat && self.palette_tool_call().is_some()
+        } else if action.is::<CycleArtifactViewMode>()
+            || action.is::<PrevArtifactVersion>()
+            || action.is::<NextArtifactVersion>()
+            || action.is::<PrevDiffHunk>()
+            || action.is::<NextDiffHunk>()
+            || action.is::<CopyActiveArtifact>()
+        {
+            in_chat && self.state.artifact_pane.open
+        } else if action.is::<PasteRaw>()
+            || action.is::<AttachFile>()
+            || action.is::<CyclePaneNext>()
+            || action.is::<CyclePanePrev>()
+        {
+            // These act on the chat composer and thread, which must be there to receive them.
+            in_chat
+        } else if action.is::<EditAndBranch>() {
+            in_chat && self.state.active_message_count() > 0
+        } else if action.is::<StopGeneration>() {
+            self.can_stop_generation()
+        } else if action.is::<ToggleInspector>()
+            || action.is::<ToggleArtifactPane>()
+            || action.is::<ToggleContextBudget>()
+        {
+            // Only Chat renders these. Elsewhere they would silently change hidden state.
+            self.state.mode == AppMode::Chat
+        } else if SHORTCUTS
+            .iter()
+            .filter(|shortcut| shortcut.section == ShortcutSection::MacApp)
+            .any(|shortcut| shortcut.contains(action_name))
+        {
+            // Their handlers are installed with the menu bar, which only macOS has.
+            cfg!(target_os = "macos")
+        } else {
+            true
+        }
+    }
+
     pub(crate) fn filtered_palette_entries(&self, cx: &Context<Self>) -> Vec<PaletteEntry> {
         let query_str = self
             .palette_input
@@ -784,133 +864,57 @@ impl ShaleRootView {
 
         let mut matched: Vec<(u8, PaletteEntry)> = Vec::new();
 
-        let static_entries = [
-            (
-                "SUGGESTED",
-                IconName::Plus,
-                "New chat",
-                Some("Start a fresh branched conversation"),
-                Some(platform_shortcut("⌘N", "Ctrl+N")),
-                PaletteAction::NewChat,
-            ),
-            (
-                "SUGGESTED",
-                IconName::LayoutDashboard,
-                "Open 4-Model Arena",
-                Some("Compare Claude, GPT, Gemini, and Ollama side-by-side"),
-                Some(platform_shortcut("⌘⇧A", "Ctrl+Shift+A")),
-                PaletteAction::OpenArena,
-            ),
-            (
-                "SUGGESTED",
-                IconName::Search,
-                "Search conversations",
-                Some("Instant full-text search across all chats"),
-                None,
-                PaletteAction::OpenGlobalSearch,
-            ),
-            (
-                "ACTIONS",
-                IconName::SquareTerminal,
-                "Open Quick Ask",
-                Some("Spotlight floating prompt"),
-                Some(platform_shortcut("⌘⇧Space", "Ctrl+Shift+Space")),
-                PaletteAction::OpenQuickAsk,
-            ),
-            (
-                "ACTIONS",
-                IconName::Info,
-                "Keyboard Shortcuts",
-                Some("Show two-column shortcut reference"),
-                Some(platform_shortcut("⌘/", "Ctrl+/")),
-                PaletteAction::OpenKeyboardCheatSheet,
-            ),
-            (
-                "ACTIONS",
-                IconName::PanelLeft,
-                "Toggle Sidebar",
-                None,
-                Some(platform_shortcut("⌘B", "Ctrl+B")),
-                PaletteAction::ToggleSidebar,
-            ),
-            (
-                "ACTIONS",
-                IconName::Cpu,
-                "Toggle Performance Chip",
-                Some("Show or hide live memory and frame rate in title bar"),
-                Some(platform_shortcut("⌘⇧P", "Ctrl+Shift+P")),
-                PaletteAction::TogglePerfChip,
-            ),
-            (
-                "ACTIONS",
-                IconName::Plus,
-                "New Workspace Window",
-                Some("Open an independent Shale window sharing the same engine"),
-                Some(platform_shortcut("⌘⇧N", "Ctrl+Shift+N")),
-                PaletteAction::NewWindow,
-            ),
-            (
-                "ACTIONS",
-                IconName::Eye,
-                "Toggle Reduced Motion",
-                Some("Disable streaming fade, sparkline animation, and panel springs"),
-                None,
-                PaletteAction::ToggleReducedMotion,
-            ),
-            (
-                "ACTIONS",
-                IconName::SquareTerminal,
-                "Toggle Send-Key Mode",
-                Some("Switch between Enter sends and Cmd/Ctrl+Enter sends"),
-                None,
-                PaletteAction::ToggleSendMode,
-            ),
-            (
-                "ACTIONS",
-                IconName::Settings,
-                "Usage & Cost Analytics",
-                Some("Per-model token breakdown & spend"),
-                // `⌘,` / `Ctrl+,` opens Settings on the tab used last, not on this one.
-                None,
-                PaletteAction::OpenSettings(SettingsTab::UsageCost),
-            ),
-            (
-                "ACTIONS",
-                IconName::Undo2,
-                "Compact & Summarize Branch",
-                Some("Summarize active branch into a clean continuation branch"),
-                Some(platform_shortcut("⌘⇧M", "Ctrl+Shift+M")),
-                PaletteAction::CompactBranch,
-            ),
-            (
-                "ACTIONS",
-                IconName::RefreshCw,
-                "Regenerate Title",
-                Some("Generate a concise semantic title for this conversation"),
-                Some(platform_shortcut("⌘⇧R", "Ctrl+Shift+R")),
-                PaletteAction::RegenerateTitle,
-            ),
-            (
-                "ACTIONS",
-                IconName::Info,
-                "Toggle Context Budget Breakdown",
-                Some("Inspect system, history, attachment, and draft token usage"),
-                Some(platform_shortcut("⌘⇧B", "Ctrl+Shift+B")),
-                PaletteAction::ToggleContextBudget,
-            ),
-        ];
-
-        for (group, icon, label, subtitle, shortcut, action) in static_entries {
-            if let Some(score) = palette_match_score(group, label, subtitle, &[], &query) {
+        for command in PALETTE_COMMANDS {
+            if !self.palette_command_available(command) {
+                continue;
+            }
+            if let Some(score) =
+                palette_match_score(command.group, command.label, command.subtitle, &[], &query)
+            {
                 matched.push((
                     score,
                     PaletteEntry {
-                        group,
-                        icon,
-                        label: label.into(),
-                        subtitle: subtitle.map(str::to_owned),
-                        shortcut: shortcut.filter(|_| self.palette_key_matches_entry(&action)),
-                        action,
+                        group: command.group,
+                        icon: command.icon.clone(),
+                        label: command.label.into(),
+                        subtitle: self
+                            .tool_call_subtitle(&command.action)
+                            .or_else(|| command.subtitle.map(str::to_owned)),
+                        shortcut: match command.action {
+                            // The user can change this one.
+                            PaletteAction::OpenQuickAsk => {
+                                Some(self.state.quick_ask_shortcut_label())
+                            }
+                            _ => command
+                                .gpui_action
+                                .and_then(|build| shortcut_label(build().as_ref())),
+                        }
+                        .filter(|_| self.palette_key_matches_entry(&command.action)),
+                        needs_explicit_choice: command
+                            .gpui_action
+                            .is_some_and(|build| needs_explicit_choice(build().as_ref())),
+                        action: command.action.clone(),
+                    },
+                ));
+            }
+        }
+
+        for &tab in SettingsTab::ALL {
+            let label = format!("Settings: {}", tab.label());
+            let subtitle = settings_tab_palette_subtitle(tab);
+            if let Some(score) =
+                palette_match_score("ACTIONS", &label, Some(subtitle), &[tab.label()], &query)
+            {
+                matched.push((
+                    score,
+                    PaletteEntry {
+                        group: "ACTIONS",
+                        icon: settings_tab_icon(tab),
+                        label,
+                        subtitle: Some(subtitle.into()),
+                        shortcut: None,
+                        needs_explicit_choice: false,
+                        action: PaletteAction::OpenSettings(tab),
                     },
                 ));
             }
@@ -956,6 +960,7 @@ impl ShaleRootView {
                         label: label.into(),
                         subtitle: Some(subtitle),
                         shortcut: None,
+                        needs_explicit_choice: false,
                         action: PaletteAction::UnloadActiveModel,
                     },
                 ));
@@ -2860,9 +2865,9 @@ fn render_model_picker_group(
 ) -> impl IntoElement {
     let p = ShalePalette::from_app(cx);
     let (badge_color, badge_text) = if opt.is_configured {
-        (p.success, p.success)
+        (p.success, p.success_on_tint)
     } else if opt.provider.is_local() {
-        (p.tertiary, p.tertiary)
+        (p.tertiary, p.muted_foreground)
     } else {
         (p.warning, p.warning_on_tint)
     };
@@ -3030,6 +3035,43 @@ fn render_model_picker_option(
     div().w_full().h_full().px(px(8.)).child(option)
 }
 
+/// Returns the `(label, keys)` rows that the cheat sheet and Settings list for `section`, which
+/// can be empty on platforms where nothing in it has a shortcut.
+///
+/// Rows come from [`SHORTCUTS`]. The composer section also covers the keys that the text input
+/// handles itself, which depend on the send mode of `state`.
+pub(crate) fn shortcut_reference_rows(
+    section: ShortcutSection,
+    state: &ShaleUiState,
+) -> Vec<(&'static str, String)> {
+    let is_mac = cfg!(target_os = "macos");
+    let mut rows: Vec<(&'static str, String)> = Vec::new();
+    for shortcut in SHORTCUTS.iter().filter(|s| s.section == section) {
+        if shortcut.label == "Quick Ask" {
+            // The user can change the system-wide one.
+            rows.extend(state.quick_ask_shortcut_rows());
+        } else if let Some(keys) = shortcut.keys_label(is_mac) {
+            rows.push((shortcut.label, keys));
+        }
+    }
+    if section == ShortcutSection::Composer {
+        let enter = platform_keystroke_label("enter", "enter");
+        let newline = match state.send_mode {
+            SendMode::EnterSends => {
+                // Plain Enter sends in addition to the `SendPrompt` binding, which is listed first.
+                if let Some((_, keys)) = rows.first_mut() {
+                    *keys = format!("{enter} / {keys}");
+                }
+                platform_keystroke_label("shift-enter", "shift-enter")
+            }
+            SendMode::ModEnterSends => enter,
+        };
+        rows.insert(1, ("Insert Newline", newline));
+        rows.push(("Slash Commands & Prompt Library", "/".to_owned()));
+    }
+    rows
+}
+
 /// Parses a search snippet into `(text, is_highlighted)` segments.
 ///
 /// Splits on the [`SNIPPET_OPEN`] and [`SNIPPET_CLOSE`] markers that full-text search puts
@@ -3136,6 +3178,31 @@ mod tests {
     use gpui_kit::base::Root;
     use gpui_kit::test::TestWindowExt as _;
     use gpui_kit::{App, Entity, TestAppContext};
+
+    #[gpui_kit::test]
+    fn palette_names_the_configured_quick_ask_shortcut(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let mut state = crate::state::ShaleUiState::default();
+        let mut preferences = state.to_preferences();
+        preferences.global_quick_ask_shortcut = "Ctrl+Super+K".into();
+        state.apply_core_event(shale_core::CoreEvent::PreferencesLoaded { preferences });
+        let expected = crate::state::format_global_shortcut_display("Ctrl+Super+K");
+
+        let mut view = None;
+        cx.open_window(gpui_kit::size(px(1200.), px(800.)), |window, cx| {
+            let root = cx.new(|cx| ShaleRootView::with_state(state, Arc::new(|_| {}), window, cx));
+            view = Some(root.clone());
+            Root::new(root, window, cx)
+        });
+        view.expect("view mounted").update(cx, |view, cx| {
+            let entry = view
+                .filtered_palette_entries(cx)
+                .into_iter()
+                .find(|entry| matches!(entry.action, PaletteAction::OpenQuickAsk))
+                .expect("Quick Ask entry");
+            assert_eq!(entry.shortcut.as_deref(), Some(expected.as_str()));
+        });
+    }
 
     fn dummy_entry(group: &'static str, label: &str) -> PaletteEntry {
         PaletteEntry {
@@ -3433,8 +3500,11 @@ mod tests {
                     view.ensure_palette_input(window, cx)
                         .update(cx, |input, cx| input.set_value(query, window, cx));
                     for entry in view.filtered_palette_entries(cx) {
-                        if let Some(badge) = entry.shortcut {
-                            found.push((entry.label, badge.to_string(), entry.action));
+                        // The other entries run the very action that their key is bound to.
+                        if let Some(badge) = entry.shortcut
+                            && !matches!(entry.action, PaletteAction::Dispatch(_))
+                        {
+                            found.push((entry.label, badge, entry.action));
                         }
                     }
                 });
@@ -3451,14 +3521,14 @@ mod tests {
         });
         type Setup = fn(&mut ShaleRootView, &mut Window, &mut Context<ShaleRootView>);
         let situations: [(&str, usize, Setup); 4] = [
-            ("Chat", 10, |_, _, _| {}),
+            ("Chat", 11, |_, _, _| {}),
             ("Arena", 9, |view, window, cx| {
                 view.set_mode(AppMode::Arena, window, cx);
             }),
             ("Settings", 10, |view, window, cx| {
                 view.set_mode(AppMode::Settings, window, cx);
             }),
-            ("Quick Ask", 8, |view, window, cx| {
+            ("Quick Ask", 9, |view, window, cx| {
                 view.open_quick_ask(window, cx)
             }),
         ];

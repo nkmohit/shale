@@ -28,7 +28,11 @@ const NO_REPLY_EXPLANATION: &str = ". No reply had arrived yet.";
 /// or the error text.
 pub fn check_stream(kind: ProviderKind, events: &[SseEvent]) -> Result<Vec<StreamPart>, String> {
     let direct = fuzz_decode_stream(kind, events)
-        .map(normalize_synthetic_ids)
+        .map(|mut parts| {
+            // The driver passes these on only while nothing else arrives.
+            parts.retain(|part| !matches!(part, StreamPart::Progress));
+            normalize_synthetic_ids(parts)
+        })
         .map_err(|e| e.to_string());
 
     // The same events must decode identically whether each one arrives in its
@@ -151,6 +155,7 @@ fn check_parts(kind: ProviderKind, parts: &[StreamPart]) {
                 }
             }
             StreamPart::Image(_) => panic!("{kind:?}: unexpected image"),
+            StreamPart::Progress => {}
             StreamPart::WebResults | StreamPart::WebCitation(_) => {
                 assert_eq!(kind, ProviderKind::Anthropic, "unexpected web result");
             }

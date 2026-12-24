@@ -3,16 +3,20 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use shale_core::{
-    AppPreferences, AssistantPreset, CoreEvent, ModelPricing, NotificationLevel, PresetId,
-    PromptImportMode, PromptLibrary, PromptTemplate, ProviderPrice, SpendGuardrail, SpendScope,
-    StoredData, UpdateCheckStatus, import_zed_theme_json,
+    AppPreferences, AssistantPreset, CoreEvent, ImportedZedTheme, ModelPricing, NotificationLevel,
+    PresetId, PromptImportMode, PromptLibrary, PromptTemplate, ProviderPrice, SpendGuardrail,
+    SpendScope, StoredData, UpdateCheckStatus, import_zed_themes,
 };
 use shale_providers::{LinuxPackageFormat, UpdateChecker, UpdateError, UpdateStatus};
 
 use crate::cli::{APP_VERSION, acknowledge_startup_notice};
 use crate::hotkey::{HotkeyCommand, HotkeyReply};
 
-use super::costs::stored_preferences;
+use super::preferences::{
+    edit_stored_preferences, ensure_preferences_loaded, read_preferences,
+    reject_change_based_on_defaults, write_preferences,
+};
+use super::tool_scope::remember_server_limit;
 use super::*;
 
 pub(super) async fn handle_select_preset(state: &Arc<EngineState>, preset_id: PresetId) {
@@ -167,10 +171,12 @@ pub(super) async fn handle_check_for_updates(state: &Arc<EngineState>) {
 /// would wipe the stored settings, so the stored ones are (re)loaded instead.
 pub(super) async fn handle_save_preferences_snapshot(
     state: &Arc<EngineState>,
-    preferences: AppPreferences,
+    mut preferences: AppPreferences,
     based_on_loaded: bool,
 ) {
     if based_on_loaded {
+        // Another window may have set a price that this one does not know yet.
+        preferences.provider_prices = state.current_preferences().provider_prices;
         handle_save_preferences(state, preferences).await;
     } else {
         reject_change_based_on_defaults(state).await;
@@ -204,7 +210,8 @@ pub(super) async fn handle_save_preferences(
     .and_then(|written| written.map_err(|err| err.to_string()));
     match result {
         Ok(embeddings_changed) => {
-            state.set_cached_preferences(&preferences);
+            // The user may have changed it again while this was being written.
+            state.cache_saved_preferences(&mut preferences);
             state.resize_ollama_catalogs();
             state.adopt_always_allow_preferences(&preferences);
             state.emit_preferences(preferences);
@@ -277,20 +284,19 @@ pub(super) async fn handle_set_provider_price(
     base_url: String,
     rates: Option<ModelPricing>,
 ) {
-    let Some(mut preferences) = stored_preferences(state).await else {
-        return;
-    };
-    preferences
-        .provider_prices
-        .retain(|price| price.provider_id != provider_id);
-    preferences
-        .provider_prices
-        .extend(rates.map(|rates| ProviderPrice {
-            provider_id,
-            base_url,
-            rates,
-        }));
-    handle_save_preferences(state, preferences).await;
+    edit_stored_preferences(state, |preferences| {
+        preferences
+            .provider_prices
+            .retain(|price| price.provider_id != provider_id);
+        preferences
+            .provider_prices
+            .extend(rates.map(|rates| ProviderPrice {
+                provider_id,
+                base_url,
+                rates,
+            }));
+    })
+    .await;
 }
 
 pub(super) async fn handle_save_preset(state: &Arc<EngineState>, preset: AssistantPreset) {
@@ -324,6 +330,7 @@ pub(super) async fn handle_delete_preset(state: &Arc<EngineState>, preset_id: Pr
     let store = Arc::clone(&state.store);
     let target_str = preset_id.to_string();
     match tokio::task::spawn_blocking(move || {
+        remember_server_limit(&store, preset_id)?;
         let deleted = store.delete_preset(preset_id)?;
         if deleted
             && store.get_setting(ACTIVE_PRESET_SETTING_KEY)?.as_deref() == Some(target_str.as_str())

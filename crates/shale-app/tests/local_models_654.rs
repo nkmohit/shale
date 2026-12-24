@@ -5,7 +5,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-use shale_app::{EngineConfig, EngineHandle, ShaleEngine};
+use shale_app::{CoreEventReceiver, EngineConfig, EngineHandle, ShaleEngine};
 use shale_core::{
     AppCommand, CoreEvent, LocalModelPullOutcome, LocalModelPullStage, ProviderConfig, ProviderId,
     ProviderKind,
@@ -13,7 +13,7 @@ use shale_core::{
 use shale_store::{MemorySecretStore, Store};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{RwLock, mpsc};
+use tokio::sync::RwLock;
 
 const TIMEOUT: Duration = Duration::from_secs(15);
 
@@ -161,7 +161,7 @@ impl MockOllama {
 }
 
 async fn next_event<T>(
-    rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
+    rx: &mut CoreEventReceiver,
     mut pick: impl FnMut(CoreEvent) -> Option<T>,
 ) -> T {
     tokio::time::timeout(TIMEOUT, async {
@@ -178,7 +178,7 @@ async fn next_event<T>(
 /// Points the Ollama provider at `base_url` and returns its ID.
 async fn use_ollama_at(
     handle: &EngineHandle,
-    rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
+    rx: &mut CoreEventReceiver,
     base_url: &str,
 ) -> ProviderId {
     let config = ProviderConfig::for_kind(ProviderKind::Ollama);
@@ -187,7 +187,7 @@ async fn use_ollama_at(
 
 async fn save_address(
     handle: &EngineHandle,
-    rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
+    rx: &mut CoreEventReceiver,
     mut config: ProviderConfig,
     base_url: &str,
 ) -> ProviderId {
@@ -205,7 +205,7 @@ async fn save_address(
     .await
 }
 
-fn start_engine() -> (EngineHandle, mpsc::UnboundedReceiver<CoreEvent>) {
+fn start_engine() -> (EngineHandle, CoreEventReceiver) {
     let secrets = Arc::new(MemorySecretStore::new());
     ShaleEngine::spawn_on(
         &tokio::runtime::Handle::current(),

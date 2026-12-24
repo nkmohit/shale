@@ -123,7 +123,7 @@ fn parse_request(raw: &[u8]) -> Option<(String, Value)> {
 /// Saves an Ollama card and waits until the engine knows it.
 async fn add_card(
     handle: &shale_app::EngineHandle,
-    rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
+    rx: &mut CoreEventReceiver,
     name: &str,
     base_url: String,
 ) -> ProviderId {
@@ -146,7 +146,7 @@ async fn add_card(
 
 struct Chat {
     handle: shale_app::EngineHandle,
-    rx: mpsc::UnboundedReceiver<CoreEvent>,
+    rx: CoreEventReceiver,
     card: ProviderId,
     conversation: ConversationId,
 }
@@ -269,6 +269,7 @@ impl Chat {
     fn send(&self, content: String) {
         self.handle
             .send(AppCommand::SendMessage {
+                preset_id: shale_core::ActivePreset::None,
                 conversation_id: self.conversation,
                 parent_id: None,
                 content,

@@ -131,7 +131,9 @@ fn delivery(event: &CoreEvent) -> Delivery {
         | CoreEvent::MessageAdded { .. }
         | CoreEvent::InactiveMessageAdded { .. }
         // `SyncWindowState` reports every run with its latest progress.
-        | CoreEvent::KnowledgeIndexProgress { .. } => Delivery::Refreshable,
+        | CoreEvent::KnowledgeIndexProgress { .. }
+        // The next progress of the download, or its end, takes the place of this one.
+        | CoreEvent::LocalModelPullProgressed { .. } => Delivery::Refreshable,
         // Progress and success messages cannot be loaded again, but a window shows only
         // the newest few of them anyway. Warnings also report failures, so they stay.
         CoreEvent::Notification { level, .. }
@@ -146,6 +148,20 @@ fn delivery(event: &CoreEvent) -> Delivery {
         | CoreEvent::ComposerDraftLoaded { .. }
         | CoreEvent::SendRejected { .. }
         | CoreEvent::EditRejected { .. }
+        | CoreEvent::ConversationSelectionNotSaved { .. }
+        | CoreEvent::FolderSaveFinished { .. }
+        | CoreEvent::MessageAttachmentAdded { .. }
+        | CoreEvent::ArenaPromptReturned { .. }
+        | CoreEvent::ArenaLeavesDevice { .. }
+        | CoreEvent::ArenaAttachmentAdded { .. }
+        | CoreEvent::McpPausedServersUpdated { .. }
+        | CoreEvent::LocalModelsListed { .. }
+        | CoreEvent::LocalModelsListFailed { .. }
+        | CoreEvent::LocalModelPullEnded { .. }
+        | CoreEvent::ProviderKeysUnreadable { .. }
+        | CoreEvent::PresetNotSaved { .. }
+        | CoreEvent::StoredDataUnreadable { .. }
+        | CoreEvent::HtmlExportReported { .. }
         | CoreEvent::ConversationBranchesCounted { .. }
         | CoreEvent::MessageDeletePending { .. }
         | CoreEvent::MessageDeleted { .. }
@@ -707,6 +723,7 @@ mod tests {
         });
         tx.send(chat_text(&tree, reply_id, "after the tool"));
         tx.send(CoreEvent::StreamFinished {
+            pricing: None,
             conversation_id,
             message_id: reply_id,
             usage: None,
@@ -724,6 +741,7 @@ mod tests {
             });
         }
         tx.send(CoreEvent::QuickAskCompleted {
+            pricing: None,
             window_id: window.window_id,
             request_id: 7,
             usage: None,

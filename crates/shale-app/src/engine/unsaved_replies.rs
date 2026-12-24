@@ -356,7 +356,7 @@ fn record_lost_usage(store: &shale_store::Store, reply: UnsavedReply) {
         message, counted, ..
     } = reply;
     let record = match counted {
-        RunUsage::Added(added) => added,
+        RunUsage::Added(added) => added.map(|record| *record),
         RunUsage::WholeMessage => whole_message_usage(&message),
     };
     if let Some(record) = record
@@ -373,6 +373,8 @@ fn whole_message_usage(message: &Message) -> Option<UsageRecord> {
         model_id: message.model_id.clone()?,
         occurred_at: message.created_at.min(chrono::Utc::now()),
         usage: message.usage?,
+        generated_images: message.generated_image_count(),
         cost_usd: message.estimated_cost_usd(),
+        pricing: message.pricing,
     })
 }

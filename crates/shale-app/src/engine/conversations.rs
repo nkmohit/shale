@@ -104,10 +104,17 @@ pub(super) async fn handle_create_conversation(
         let mut conv = conv;
         if let Some(folder_id) = conv.folder_id {
             let folders = store.list_folders()?;
-            let chosen_preset = conv.preset_id;
+            let chosen = conv.clone();
             // A folder that was deleted meanwhile leaves the chat unfiled.
             conv.join_folder(folders.iter().find(|folder| folder.id == folder_id));
-            conv.preset_id = chosen_preset.or(conv.preset_id);
+            if chosen.preset_id.is_some() {
+                conv.preset_id = chosen.preset_id;
+                conv.model_binding = chosen.model_binding;
+                conv.model_params = chosen.model_params;
+            }
+        }
+        if let Some(model) = conv.model_binding.take() {
+            conv.model_binding = Some(complete_binding(&store, model)?);
         }
         store.create_conversation(&conv)?;
         Ok::<_, shale_store::StoreError>(conv)

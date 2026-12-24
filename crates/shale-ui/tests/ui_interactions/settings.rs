@@ -585,9 +585,10 @@ fn knowledge_sources_drawer_provider_presets_update_check_and_copy_plain(cx: &mu
 fn preferences_changed_before_hydration_are_sent_as_single_changes(cx: &mut TestAppContext) {
     let mut state = demo_showcase_state();
     state.multi_window_scoped = true;
+    state.preferences_hydrated = false;
     // What the demo state itself differs in is not a change made by the user.
     state.preference_states_before_hydration = vec![state.to_preferences()];
-    let (handle, view, commands) = mount_window(cx, state);
+    let (handle, view, commands) = mount_state(cx, state, size(px(1440.), px(900.)));
     let original = shale_core::AppPreferences {
         monthly_budget_usd: 500.0,
         confirm_over_budget_send: true,

@@ -792,6 +792,8 @@ mod tests {
             let resources = coord.resources.lock().unwrap_or_else(|e| e.into_inner());
             let engine = &resources.as_ref().expect("not shut down").engine_handle;
             engine.send(AppCommand::StartConversation {
+                folder_id: None,
+                selection: None,
                 request_id: None,
                 conversation_id,
                 title: None,

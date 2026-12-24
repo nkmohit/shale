@@ -1,4 +1,4 @@
--- Frozen Shale schema version 20, as shipped by pull request #854.
+-- Frozen Shale schema version 20, as shipped by pull request #745.
 -- Never edit this file: it stands for databases that already exist on disk.
 
 CREATE TABLE schema_migrations (
@@ -52,7 +52,7 @@ CREATE TABLE messages (
     latency_json     TEXT,
     status_json      TEXT NOT NULL,
     created_at       INTEGER NOT NULL
-, status TEXT NOT NULL DEFAULT 'complete', usage_input_tokens INTEGER, usage_output_tokens INTEGER, usage_reasoning_tokens INTEGER, usage_cached_tokens INTEGER, usage_cache_creation_tokens INTEGER, usage_ledger_id INTEGER, reasoning_origin TEXT, citations_json TEXT NOT NULL DEFAULT '[]', outside_origins_json TEXT, generated_images INTEGER NOT NULL DEFAULT 0, pricing_json TEXT);
+, status TEXT NOT NULL DEFAULT 'complete', usage_input_tokens INTEGER, usage_output_tokens INTEGER, usage_reasoning_tokens INTEGER, usage_cached_tokens INTEGER, usage_cache_creation_tokens INTEGER, usage_ledger_id INTEGER, reasoning_origin TEXT, citations_json TEXT NOT NULL DEFAULT '[]', outside_origins_json TEXT, generated_images INTEGER NOT NULL DEFAULT 0);
 
 CREATE INDEX idx_messages_conversation ON messages(conversation_id, created_at, seq);
 
@@ -283,7 +283,7 @@ CREATE TABLE usage_ledger (
     cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
     cost_usd              REAL,
     request_count         INTEGER NOT NULL DEFAULT 1
-, generated_images INTEGER NOT NULL DEFAULT 0, pricing_json TEXT);
+, generated_images INTEGER NOT NULL DEFAULT 0);
 
 CREATE INDEX idx_usage_ledger_occurred ON usage_ledger(occurred_at);
 
@@ -304,6 +304,33 @@ CREATE TABLE branch_choices (
     PRIMARY KEY (conversation_id, parent_id)
 ) WITHOUT ROWID;
 
+CREATE TABLE fts_purge_queue (
+    fts_table TEXT PRIMARY KEY NOT NULL
+) WITHOUT ROWID;
+
+CREATE TRIGGER messages_fts_purge_after_delete AFTER DELETE ON messages BEGIN
+    INSERT OR IGNORE INTO fts_purge_queue(fts_table) VALUES ('messages_fts');
+END;
+
+CREATE TRIGGER messages_fts_purge_after_update AFTER UPDATE OF content, status_json ON messages
+WHEN COALESCE(json_extract(old.status_json, '$.status'), '') NOT IN ('pending', 'streaming')
+ AND (
+    new.content != old.content
+    OR COALESCE(json_extract(new.status_json, '$.status'), '') IN ('pending', 'streaming')
+ )
+BEGIN
+    INSERT OR IGNORE INTO fts_purge_queue(fts_table) VALUES ('messages_fts');
+END;
+
+CREATE TRIGGER knowledge_fts_purge_after_delete AFTER DELETE ON knowledge_chunks BEGIN
+    INSERT OR IGNORE INTO fts_purge_queue(fts_table) VALUES ('knowledge_chunks_fts');
+END;
+
+CREATE TRIGGER knowledge_fts_purge_after_update
+AFTER UPDATE OF content, relative_path ON knowledge_chunks BEGIN
+    INSERT OR IGNORE INTO fts_purge_queue(fts_table) VALUES ('knowledge_chunks_fts');
+END;
+
 INSERT INTO schema_migrations (version, name, applied_at) VALUES
     (1, 'initial_schema', 0),
     (2, 'local_knowledge_base', 0),
@@ -322,6 +349,6 @@ INSERT INTO schema_migrations (version, name, applied_at) VALUES
     (15, 'conversation_title_source', 0),
     (16, 'branch_choices', 0),
     (17, 'arena_context', 0),
-    (18, 'message_outside_origins', 0),
-    (19, 'generated_images', 0),
-    (20, 'reply_pricing', 0);
+    (18, 'fts_purge_queue', 0),
+    (19, 'message_outside_origins', 0),
+    (20, 'generated_images', 0);

@@ -107,6 +107,37 @@ impl AssistantPreset {
     }
 }
 
+impl AssistantPreset {
+    /// Whether this preset runs on a local provider, like the built-in "Local
+    /// Private". While it is active, speech and message text must not go to a
+    /// hosted audio service either.
+    #[must_use]
+    pub fn is_local_only(&self) -> bool {
+        self.default_provider.is_some_and(|kind| kind.is_local())
+    }
+
+    /// Returns whether requests made with this preset may use tools of `server_id`.
+    ///
+    /// Binding no server leaves the preset unrestricted. A bound server that was removed
+    /// still counts as a binding, so its removal never opens up the others.
+    #[must_use]
+    pub fn allows_mcp_server(&self, server_id: &str) -> bool {
+        self.enabled_mcp_servers.is_empty()
+            || self.enabled_mcp_servers.iter().any(|id| id == server_id)
+    }
+
+    /// Parameters that selecting this preset applies, including its system prompt.
+    #[must_use]
+    pub fn applied_params(&self) -> ModelParams {
+        let mut params = self.default_params.clone();
+        if params.system_prompt.is_none() && !self.system_prompt.is_empty() {
+            params.system_prompt = Some(self.system_prompt.clone());
+        }
+        params.local_only = self.stays_local();
+        params
+    }
+}
+
 /// Returns the deterministic built-in assistant presets shipped with Shale.
 #[must_use]
 pub fn builtin_presets() -> Vec<AssistantPreset> {

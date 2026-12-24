@@ -1082,6 +1082,7 @@ fn live_regions_expose_status_changes_to_the_accessibility_tree(cx: &mut TestApp
         view.update(cx, |v, cx| {
             v.apply_core_event(
                 CoreEvent::StreamFinished {
+                    pricing: None,
                     conversation_id,
                     message_id,
                     usage: None,

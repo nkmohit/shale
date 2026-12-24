@@ -303,14 +303,7 @@ fn older_preset_sends_nothing_on_any_path_until_the_user_chooses(cx: &mut TestAp
                 AppCommand::SendMessage { provider_id, .. } => ("send", *provider_id),
                 AppCommand::EditAndBranch { provider_id, .. } => ("edit", *provider_id),
                 AppCommand::RunQuickAsk { provider_id, .. } => ("quick ask", *provider_id),
-                // The first message of the new chat waits here until the engine has created it.
-                AppCommand::CreateConversation { .. } => {
-                    let pending = cx.update(|cx| {
-                        let pending = view.read(cx).state().pending_sends.last().cloned();
-                        pending.and_then(|send| send.provider_id)
-                    });
-                    ("promote", pending)
-                }
+                AppCommand::StartConversation { provider_id, .. } => ("promote", *provider_id),
                 _ => continue,
             };
             sent.insert(path, provider_id);
@@ -796,6 +789,8 @@ fn setting_changed_while_loading_does_not_replace_the_stored_local_model(cx: &mu
     };
     let (handle, view, commands) = mount_loading_window(cx);
     cx.update_window(handle.into(), |_, window, cx| {
+        // As every window of the app.
+        view.update(cx, |v, _| v.state_mut().multi_window_scoped = true);
         window.render_frame(cx);
         window.press(&mod_shortcut("b"), cx);
         window.render_frame(cx);

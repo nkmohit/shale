@@ -14,6 +14,7 @@ use shale_core::{
 use super::EngineState;
 use super::assistant_stream::{AssistantStreamParams, spawn_assistant_stream};
 use super::folder_setup::with_folder_setup;
+use super::tool_scope::PendingToolScope;
 use super::tree_cache::reconcile_tree_in_progress_messages;
 use super::turn_meter::TurnMeter;
 use super::turns::{combine_usage, resolve_cancelled_usage, resolve_partial_usage};

@@ -734,6 +734,7 @@ async fn retry_respects_a_chat_that_was_marked_local_after_the_run() {
         .unwrap();
     h.handle
         .send(AppCommand::RunArenaFromConversation {
+            window_id: WindowId::new(),
             conversation_id,
             leaf_id,
             prompt: "follow-up".into(),
@@ -765,6 +766,7 @@ async fn retry_respects_a_chat_that_was_marked_local_after_the_run() {
     .await;
     h.handle
         .send(AppCommand::RetryArenaColumn {
+            window_id: WindowId::new(),
             session_id,
             column_index: 0,
             target: hosted_target,
@@ -817,6 +819,7 @@ async fn arena_asks_before_a_chat_that_ran_locally_reaches_a_hosted_column() {
     let seeded = seed_conversation(&h.store, 1);
     let conversation_id = seeded.conversation().id;
     let run = |may_leave_device| AppCommand::RunArenaFromConversation {
+        window_id: WindowId::new(),
         conversation_id,
         leaf_id: seeded.conversation().active_leaf.unwrap(),
         prompt: "follow-up".into(),
@@ -829,7 +832,9 @@ async fn arena_asks_before_a_chat_that_ran_locally_reaches_a_hosted_column() {
     };
     async fn asked(h: &mut Harness) -> (shale_core::ArenaRequest, Vec<usize>) {
         recv_until(&mut h.rx, Duration::from_secs(5), |ev| match ev {
-            CoreEvent::ArenaLeavesDevice { request, columns } => Some((request, columns)),
+            CoreEvent::ArenaLeavesDevice {
+                request, columns, ..
+            } => Some((request, columns)),
             CoreEvent::ArenaStarted { .. } | CoreEvent::ArenaColumnRestarted { .. } => {
                 panic!("the chat was sent without a question")
             }
@@ -858,6 +863,7 @@ async fn arena_asks_before_a_chat_that_ran_locally_reaches_a_hosted_column() {
 
     // The agreement was for that run only.
     let retry = |may_leave_device| AppCommand::RetryArenaColumn {
+        window_id: WindowId::new(),
         session_id,
         column_index: 1,
         target: on_card(Some(card.id), "hosted-model"),
@@ -882,6 +888,7 @@ async fn arena_asks_before_a_chat_that_ran_locally_reaches_a_hosted_column() {
     h.store.save_tree(&tree).unwrap();
     h.handle
         .send(AppCommand::RunArenaFromConversation {
+            window_id: WindowId::new(),
             conversation_id: private_id,
             leaf_id,
             prompt: "follow-up".into(),

@@ -38,6 +38,9 @@ pub mod provider;
 pub mod provider_choice;
 pub mod reply_pricing;
 pub mod request_limits;
+pub mod save;
+pub mod session;
+pub mod shortcut;
 pub mod text;
 pub mod text_encoding;
 pub mod theme;
@@ -93,16 +96,17 @@ pub use elicitation::{
 };
 pub use error::{CoreError, CoreResult};
 pub use events::{
-    AppCommand, AppPreferences, ArenaRequest, ArenaTarget, AutoTitleMode,
+    ActivePreset, AppCommand, AppPreferences, ArenaRequest, ArenaTarget, AutoTitleMode,
     ConversationKnowledgeOverride, ConversationSummary, CoreEvent,
     DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS,
+    DEFAULT_SYSTEM_DARK_THEME, DEFAULT_SYSTEM_LIGHT_THEME, DecodedPreferences,
     DiscoveredRuntimeSummary, ExportFormat, ExternalAppKind, GlobalHotkeyState, GlobalHotkeyStatus,
     ImportSummary, IndexedFileEntry, KnowledgeCitation, KnowledgeEmbeddingConfig,
     KnowledgeFileStatus, KnowledgeFolderProposal, KnowledgeFolderSummary, KnowledgeIndexReport,
     KnowledgeIndexRun, KnowledgeIndexState, KnowledgePreviewHit, KnowledgeSkipReason,
     KnowledgeSkippedFile, MAX_RESPONSE_HEADER_TIMEOUT_SECS, MIN_RESPONSE_HEADER_TIMEOUT_SECS,
-    NotificationLevel, ReturnedPromptSource, SearchIndexStatus, SendMode, StoredData,
-    TokenMeasurement, ToolRefusal, UpdateCheckStatus,
+    Notice, NoticeScope, NotificationDuration, NotificationLevel, PreferenceChange,
+    SearchIndexStatus, SendMode, StoredData, TokenMeasurement, ToolRefusal, UpdateCheckStatus,
 };
 pub use filename::{ascii_fallback_file_name, export_filename_stem, portable_file_name};
 pub use folder_setup::{
@@ -143,8 +147,9 @@ pub use math::{
 };
 pub use mcp::{
     CANCELLED_AFTER_START_MESSAGE, DEFAULT_MCP_TOOL_TIMEOUT_SECS, MAX_MCP_TOOL_TIMEOUT_SECS,
-    MIN_MCP_TOOL_TIMEOUT_SECS, McpServerConfig, McpServerStatus, McpToolAnnotations, McpToolSpec,
-    McpTransport, ToolApprovalState, ToolCallOutput, ToolCallRecord, USER_CANCELLED_REASON,
+    MIN_MCP_TOOL_TIMEOUT_SECS, McpAuthStatus, McpOAuthIndex, McpOAuthIndexStore, McpServerAuth,
+    McpServerConfig, McpServerStatus, McpToolAnnotations, McpToolHint, McpToolSpec, McpTransport,
+    ToolApprovalState, ToolCallOutput, ToolCallRecord, USER_CANCELLED_REASON,
 };
 pub use mcp_context::{
     McpCatalog, McpCompletionRef, McpListFailure, McpPromptArgument, McpPromptSpec,
@@ -282,11 +287,11 @@ mod tests {
             provider: ProviderKind::OpenAi,
             model_id: "gpt-4.1".into(),
             model_chosen: false,
-            preset_id: None,
-            params: None,
+            params: ModelParams::default(),
             usage: None,
             latency: None,
             pricing: None,
+            preset_id: ActivePreset::None,
         };
         assert!(matches!(
             cmd,
@@ -309,11 +314,11 @@ mod tests {
             provider: ProviderKind::OpenAi,
             model_id: "gpt-4.1".into(),
             model_chosen: false,
-            preset_id: None,
-            params: None,
+            params: ModelParams::default(),
             usage: None,
             latency: None,
             pricing: None,
+            preset_id: ActivePreset::None,
         };
         assert!(matches!(
             unallocated,
@@ -1230,6 +1235,8 @@ mod tests {
                 monthly_budget_usd: 500.0,
                 always_allow_tools: vec!["s::t".into()],
                 active_model_id: "my-model".into(),
+                active_provider_id: (bad_field == "active_provider")
+                    .then_some(ProviderId::UNRESOLVED),
                 ..AppPreferences::default()
             };
             assert_eq!(decoded.preferences, expected, "bad field {bad_field}");

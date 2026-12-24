@@ -13,12 +13,13 @@ use crate::db::Store;
 use crate::error::{StoreError, StoreResult};
 use crate::knowledge::copy_conversation_knowledge_overrides_tx;
 
+use super::composer_drafts::{composer_draft_key, delete_composer_draft_tx};
 use super::folders::load_folder;
 use super::messages::{
     MESSAGE_COLUMNS, MessageRow, insert_message_tx, insert_message_without_spend_tx,
 };
 use super::presets::find_preset;
-use super::settings::{delete_setting_tx, set_setting_tx};
+use super::settings::set_setting_tx;
 use super::{
     enum_from_string, enum_to_string, expect_one, from_micros, opt_to_json, parse_id, parse_opt_id,
     parse_opt_json, to_micros, validate_message_in_conversation, validate_parent_in_conversation,

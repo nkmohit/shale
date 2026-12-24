@@ -6,8 +6,8 @@ use std::time::Instant;
 use serde_json::Value;
 use shale_core::{
     BUILTIN_WEB_SERVER_ID, ConversationId, CoreEvent, McpToolSpec, Message, MessageStatus,
-    ModelParams, NotificationLevel, ProviderId, ProviderKind, RequestLimits, Role, TextOrigin,
-    TokenUsage, ToolCallId, ToolCallRecord, ToolRefusal, clean_imported_messages,
+    ModelParams, NoticeScope, NotificationLevel, ProviderId, ProviderKind, RequestLimits, Role,
+    TextOrigin, TokenUsage, ToolCallId, ToolCallRecord, ToolRefusal, clean_imported_messages,
     clean_outside_text, hidden_images_note, move_text_to_reasoning, origins_that_suspend_grants,
 };
 use shale_mcp::{ToolOutputBudget, apply_tool_output_budget};
@@ -792,9 +792,14 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             let mut tools = Vec::new();
             if offer_tools {
                 tools = state.mcp.tools();
+                if !tools.is_empty() {
+                    tools = tool_scope.filter(&state, tools).await;
+                }
                 for tool in &mut tools {
                     mark_tool_description(tool, &state.mcp.server_label(&tool.server_id));
                 }
+                // Added after the preset filter: the built-in web tools are not an MCP server
+                // that a preset can bind, and they have their own switch.
                 if let Some(web) = &web {
                     tools.extend(web.tool_specs());
                 }
@@ -1464,6 +1469,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                 round_span,
                 chat_req: &chat_req,
                 outside_origins: &outside_origins,
+                tool_scope: &tool_scope,
                 web: web.as_ref(),
                 cancel: &cancel,
                 suppress_events: &suppress_events,

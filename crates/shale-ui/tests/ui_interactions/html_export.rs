@@ -96,11 +96,10 @@ fn html_export_sends_the_chosen_content_and_shows_the_count(cx: &mut TestAppCont
             AppCommand::ExportConversation {
                 format,
                 destination_path,
-                overwrite_existing,
                 ..
-            } => Some((*format, destination_path.as_str(), *overwrite_existing)),
+            } => Some((*format, destination_path.as_str())),
             _ => None,
         })
         .collect();
-    assert_eq!(exports, [(ExportFormat::Html(chosen), "", false)]);
+    assert_eq!(exports, [(ExportFormat::Html(chosen), "")]);
 }

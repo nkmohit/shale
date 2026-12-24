@@ -21,17 +21,20 @@ async fn budget_change_keeps_a_new_always_allow_grant() {
             config: simple_stdio_mcp_config("srv"),
         })
         .unwrap();
-    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
-        CoreEvent::McpServersUpdated { servers, .. } => servers
+    let definition = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::McpServersUpdated { servers, tools } => servers
             .iter()
             .any(|(c, s)| c.id == "srv" && matches!(s, McpServerStatus::Connected { .. }))
-            .then_some(()),
+            .then(|| tools.iter().find(|tool| tool.name == "echo_tool"))
+            .flatten()
+            .map(|tool| tool.approval_binding()),
         _ => None,
     })
     .await;
 
     handle
         .send(AppCommand::SetToolAlwaysAllow {
+            shown_definition: Some(definition),
             server_id: "srv".into(),
             tool_name: "echo_tool".into(),
             allowed: true,
@@ -89,6 +92,7 @@ async fn message_for_a_local_model_is_never_sent_to_a_hosted_instance() {
     let conversation = ConversationId::new();
     handle
         .send(AppCommand::SendMessage {
+            preset_id: shale_core::ActivePreset::None,
             conversation_id: conversation,
             parent_id: None,
             content: "private canary".into(),
@@ -100,13 +104,14 @@ async fn message_for_a_local_model_is_never_sent_to_a_hosted_instance() {
             use_knowledge: false,
         })
         .unwrap();
-    let returned = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
-        CoreEvent::PromptReturned { content, .. } => Some(content),
+    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::SendRejected { conversation_id } => {
+            (conversation_id == conversation).then_some(())
+        }
         CoreEvent::StreamFinished { .. } => panic!("the message must not be answered"),
         _ => None,
     })
     .await;
-    assert_eq!(returned, "private canary");
     let leaked = captured
         .lock()
         .unwrap()

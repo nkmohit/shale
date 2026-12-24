@@ -2,9 +2,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use shale_core::{
-    Conversation, ConversationId, CoreEvent, InstructionLayers, Message, MessageStatus,
-    ModelBinding, ModelParams, NotificationLevel, PresetId, ProviderId, ProviderKind, ReplyPricing,
-    ResponseLatency, TokenUsage, UsageRecord, UsageSource, WindowId, resolve_instructions,
+    Conversation, ConversationId, CoreEvent, Message, MessageStatus, ModelBinding, ModelParams,
+    NotificationLevel, PresetId, ProviderId, ProviderKind, ReplyPricing, ResponseLatency,
+    TokenUsage, UsageRecord, UsageSource, WindowId,
 };
 use shale_providers::{
     ChatRequest, CoalesceConfig, CoalescedEvent, PromptReuse, ProviderError, coalesce_stream,
@@ -107,36 +107,6 @@ pub(super) fn dispatch_run_quick_ask(state: &Arc<EngineState>, req: QuickAskStre
     tokio::spawn(async move {
         run_quick_ask_stream(s, req, cancel).await;
     });
-}
-
-pub(super) fn resolve_active_preset_params(
-    store: &Store,
-) -> Result<Option<ModelParams>, shale_store::StoreError> {
-    let params = store
-        .get_setting(ACTIVE_PRESET_SETTING_KEY)?
-        .and_then(|raw| raw.parse::<PresetId>().ok())
-        .and_then(|pid| {
-            store
-                .list_presets()
-                .ok()?
-                .into_iter()
-                .find(|p| p.id == pid)
-                .map(|p| {
-                    let local_only = p.stays_local();
-                    // Quick Ask belongs to no chat and no folder.
-                    let system_prompt = resolve_instructions(InstructionLayers {
-                        preset: Some(&p),
-                        ..InstructionLayers::default()
-                    })
-                    .system_prompt();
-                    ModelParams {
-                        system_prompt,
-                        local_only,
-                        ..p.default_params
-                    }
-                })
-        });
-    Ok(params)
 }
 
 pub(super) async fn run_quick_ask_stream(
@@ -379,11 +349,13 @@ pub(super) struct PromoteQuickAskRequest {
     pub(super) unsent_draft: Option<String>,
     pub(super) preset_id: Option<PresetId>,
     pub(super) model: ModelBinding,
-    /// `None` means those of the active preset.
-    pub(super) params: Option<ModelParams>,
+    /// Parameters of the answer, which the chat continues with. Also those of an answer that is
+    /// still to be streamed.
+    pub(super) params: ModelParams,
     pub(super) usage: Option<TokenUsage>,
     pub(super) latency: Option<ResponseLatency>,
     pub(super) pricing: Option<ReplyPricing>,
+    pub(super) tool_scope: PendingToolScope,
 }
 
 pub(super) async fn handle_promote_quick_ask(
@@ -403,6 +375,7 @@ pub(super) async fn handle_promote_quick_ask(
         usage,
         latency,
         pricing,
+        tool_scope,
     } = req;
     let store = Arc::clone(&state.store);
     // A stopped or failed reply can be empty and still be final, so a known status is
@@ -418,10 +391,6 @@ pub(super) async fn handle_promote_quick_ask(
         // globally active.
         let model = complete_binding(&store, model)?;
         let (provider, model_clone) = (model.provider, model.model_id.clone());
-        let params = match params {
-            Some(params) => params,
-            None => resolve_active_preset_params(&store)?.unwrap_or_default(),
-        };
         conv.preset_id = preset_id;
         conv.model_binding = Some(model);
         conv.model_params = Some(params.clone());
@@ -462,6 +431,7 @@ pub(super) async fn handle_promote_quick_ask(
         Ok(Ok((tree, stream_payload))) => {
             let promoted_id = tree.conversation().id;
             let binding = tree.conversation().model_binding.clone();
+            state.mark_conversation_shown(window_id, promoted_id);
             state.cache_tree(tree.clone());
             state.emit(CoreEvent::ConversationLoaded {
                 tree: Box::new(tree),

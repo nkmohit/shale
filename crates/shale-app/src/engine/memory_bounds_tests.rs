@@ -59,6 +59,7 @@ fn tool_call_with_output(bytes: usize) -> ToolCallRecord {
         serde_json::json!({ "path": "notes.txt", "lines": [1, 2, 3] }),
     );
     call.output = Some(ToolCallOutput {
+        parts: Vec::new(),
         content: "x".repeat(bytes),
         is_error: false,
         structured_content: None,
@@ -73,6 +74,7 @@ fn finish(state: &EngineState, reply: &Message) {
         &AtomicBool::new(false),
         reply,
         CoreEvent::StreamFinished {
+            pricing: None,
             conversation_id: reply.conversation_id,
             message_id: reply.id,
             usage: None,

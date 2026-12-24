@@ -4,9 +4,9 @@ use std::sync::{Arc, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use shale_core::{
-    ConversationId, CoreEvent, ImageTokenRule, Message, MessageId, ModelParams, NotificationLevel,
-    OUTSIDE_TEXT_SUMMARY_NOTE, ProviderId, ProviderKind, Role, TextOrigin, UsageSource,
-    build_compaction_prompt, clean_imported_messages, clean_outside_text,
+    ConversationId, CoreEvent, ImageTokenRule, Message, MessageId, ModelParams, NoticeScope,
+    NotificationLevel, OUTSIDE_TEXT_SUMMARY_NOTE, ProviderId, ProviderKind, Role, TextOrigin,
+    UsageSource, build_compaction_prompt, clean_imported_messages, clean_outside_text,
     estimate_message_tokens_for, origins_that_suspend_grants, truncate_graphemes,
 };
 use shale_mcp::apply_tool_output_budget;

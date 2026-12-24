@@ -261,6 +261,7 @@ fn arena_column_shows_its_image_and_can_win_without_text(cx: &mut TestAppContext
     let session_id = session.id;
     let image = generated_image();
     let _ = state.apply_core_event(CoreEvent::ArenaStarted {
+        window_id: state.window_id,
         session: Box::new(session),
     });
     let _ = state.apply_core_event(CoreEvent::ArenaAttachmentAdded {
@@ -362,7 +363,7 @@ fn composer_names_recipient_and_price_and_the_budget_question_uses_that_price(
         let sent = cmds.iter().any(|cmd| {
             matches!(
                 cmd,
-                AppCommand::CreateConversation { .. } | AppCommand::SendMessage { .. }
+                AppCommand::StartConversation { .. } | AppCommand::SendMessage { .. }
             )
         });
         assert!(sent, "{cmds:?}");

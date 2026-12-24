@@ -503,6 +503,7 @@ mod tests {
         status: MessageStatus,
     ) {
         let _ = state.apply_core_event(CoreEvent::StreamFinished {
+            pricing: None,
             conversation_id,
             message_id,
             usage: None,
@@ -677,6 +678,7 @@ mod tests {
 
         let mut state = started();
         let _ = state.apply_core_event(CoreEvent::QuickAskCompleted {
+            pricing: None,
             window_id: state.window_id,
             request_id: 7,
             usage: None,

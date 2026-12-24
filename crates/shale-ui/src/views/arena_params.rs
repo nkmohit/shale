@@ -98,6 +98,7 @@ impl ArenaParamForm {
             reasoning_effort: self.reasoning_effort,
             system_prompt: (!system_prompt.trim().is_empty()).then_some(system_prompt),
             tools_enabled: self.initial.tools_enabled,
+            local_only: self.initial.local_only,
         })
     }
 }

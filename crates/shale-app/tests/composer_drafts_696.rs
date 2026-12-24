@@ -25,6 +25,10 @@ impl Fixture {
     fn new() -> Self {
         let dir = tempdir().unwrap();
         let store = open(dir.path());
+        // Nothing listens there, so a reply fails after the message was saved.
+        let mut card = shale_core::ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+        card.base_url = "http://127.0.0.1:9/v1".into();
+        store.upsert_provider_config(&card).unwrap();
         let conversation = Conversation::new("Drafts");
         let prompt = Message::user(conversation.id, None, "Hello");
         store.create_conversation(&conversation).unwrap();
@@ -68,7 +72,6 @@ impl Fixture {
             content: content.into(),
             attachments,
             provider_id: None,
-            // Nothing listens there, so the reply fails after the message was saved.
             provider: ProviderKind::OpenAiCompatible,
             model_id: "none".into(),
             params: ModelParams::default(),
@@ -194,6 +197,8 @@ async fn a_first_message_that_cannot_be_saved_becomes_the_draft_of_its_chat() {
     let new_chat = ConversationId::new();
     engine
         .send(AppCommand::StartConversation {
+            folder_id: None,
+            selection: None,
             request_id: Some(1),
             conversation_id: new_chat,
             title: None,

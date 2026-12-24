@@ -56,7 +56,7 @@ async fn spawn_recording_server() -> (String, Arc<Mutex<Vec<Value>>>) {
 
 struct Fixture {
     engine: shale_app::EngineHandle,
-    events: mpsc::UnboundedReceiver<CoreEvent>,
+    events: CoreEventReceiver,
     store: Arc<Store>,
     requests: Arc<Mutex<Vec<Value>>>,
     preset_id: PresetId,
@@ -170,6 +170,7 @@ impl Fixture {
     fn send(&self, conversation_id: ConversationId, content: &str) {
         self.engine
             .send(AppCommand::SendMessage {
+                preset_id: shale_core::ActivePreset::None,
                 conversation_id,
                 parent_id: None,
                 content: content.into(),
@@ -271,6 +272,7 @@ async fn folder_chat_keeps_its_instructions_through_every_kind_of_turn() {
     fx.requests.lock().unwrap().clear();
     fx.engine
         .send(AppCommand::Regenerate {
+            preset_id: shale_core::ActivePreset::None,
             conversation_id: chat,
             assistant_message_id: leaf.unwrap(),
             provider_id: None,
@@ -285,6 +287,7 @@ async fn folder_chat_keeps_its_instructions_through_every_kind_of_turn() {
     let question = fx.store.get_message(reply).unwrap().parent_id.unwrap();
     fx.engine
         .send(AppCommand::EditAndBranch {
+            preset_id: shale_core::ActivePreset::None,
             conversation_id: chat,
             target_message_id: question,
             new_content: "edited".into(),
@@ -372,6 +375,7 @@ async fn continued_replies_and_arena_columns_get_the_folder_instructions() {
 
     fx.engine
         .send(AppCommand::ContinueReply {
+            preset_id: shale_core::ActivePreset::None,
             conversation_id,
             assistant_message_id: reply,
             provider_id: None,
@@ -385,6 +389,7 @@ async fn continued_replies_and_arena_columns_get_the_folder_instructions() {
     fx.requests.lock().unwrap().clear();
     fx.engine
         .send(AppCommand::RunArenaFromConversation {
+            window_id: WindowId::new(),
             conversation_id,
             leaf_id: reply,
             prompt: "compare".into(),
@@ -399,7 +404,7 @@ async fn continued_replies_and_arena_columns_get_the_folder_instructions() {
         .unwrap();
     let column_params = fx
         .wait(|ev| match ev {
-            CoreEvent::ArenaStarted { session } => Some(session.columns[0].params.clone()),
+            CoreEvent::ArenaStarted { session, .. } => Some(session.columns[0].params.clone()),
             _ => None,
         })
         .await;

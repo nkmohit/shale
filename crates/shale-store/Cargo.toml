@@ -20,10 +20,11 @@ system-keyring = ["dep:keyring", "dep:oo7", "dep:futures"]
 chrono.workspace = true
 dirs.workspace = true
 flate2.workspace = true
+fs4.workspace = true
 markdown.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
-serde_json.workspace = true
+serde_json = { workspace = true, features = ["raw_value"] }
 sha2.workspace = true
 shale-core.workspace = true
 syntect.workspace = true
@@ -31,6 +32,7 @@ tempfile.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 two-face.workspace = true
+unicode-segmentation.workspace = true
 uuid.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
@@ -42,6 +44,9 @@ keyring = { workspace = true, optional = true }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 rustix = { version = "1.1", features = ["fs"] }
+
+[target.'cfg(windows)'.dependencies]
+winapi-util.workspace = true
 
 [dev-dependencies]
 proptest = "1.12.0"

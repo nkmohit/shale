@@ -150,6 +150,29 @@ pub(crate) fn image_model(kind: ProviderKind, id: &str, display_name: &str) -> M
     }
 }
 
+/// Classifies speech models, which the chat filters above leave out because they
+/// only work on `/audio/transcriptions` or `/audio/speech`.
+///
+/// Returns `None` for every other model, including chat models that accept or
+/// produce audio inside `/chat/completions` or the realtime API.
+#[must_use]
+pub fn audio_model_capability(id: &str) -> Option<AudioCapability> {
+    const TRANSCRIPTION: &[&str] = &["whisper", "transcribe", "parakeet", "-asr"];
+    const SPEECH: &[&str] = &["tts", "kokoro", "orpheus", "piper"];
+
+    let lower = id.trim().to_ascii_lowercase();
+    let matches_any = |needles: &[&str]| needles.iter().any(|needle| lower.contains(needle));
+    if lower.contains("realtime") {
+        None
+    } else if matches_any(TRANSCRIPTION) {
+        Some(AudioCapability::Transcription)
+    } else if matches_any(SPEECH) {
+        Some(AudioCapability::Speech)
+    } else {
+        None
+    }
+}
+
 /// Returns `true` when `id` belongs to a model family known to emit inline
 /// `<think>…</think>` reasoning blocks in text content (e.g. DeepSeek-R1,
 /// DeepSeek-Reasoner, QwQ, Qwen3, `*-think*` models outside Claude/Gemini).

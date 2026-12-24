@@ -12,7 +12,7 @@ use shale_core::{
 };
 
 use crate::fallback::StandIn;
-use crate::state::{PendingSend, ShaleUiState, short_preset_label};
+use crate::state::{ShaleUiState, short_preset_label};
 
 /// What wrote an answer outside of a chat (Quick Ask or Arena). A chat made from the answer
 /// continues with exactly this, whatever was selected in the meantime.
@@ -44,7 +44,7 @@ pub(crate) struct ChatSelection {
 }
 
 impl ChatSelection {
-    fn binding(&self) -> ModelBinding {
+    pub(crate) fn binding(&self) -> ModelBinding {
         ModelBinding {
             provider_id: self.provider_id,
             provider: self.provider,
@@ -71,16 +71,6 @@ impl ChatSelection {
         conversation.model_binding = Some(self.binding());
         conversation.model_params = Some(self.params.clone());
     }
-}
-
-/// Resolves a preset's parameters, filling in its system prompt when they carry none.
-fn preset_params(preset: &AssistantPreset) -> ModelParams {
-    let mut params = preset.default_params.clone();
-    if params.system_prompt.is_none() && !preset.system_prompt.is_empty() {
-        params.system_prompt = Some(preset.system_prompt.clone());
-    }
-    params.local_only = preset.stays_local();
-    params
 }
 
 fn names_a_card(provider_id: Option<ProviderId>) -> bool {
@@ -110,7 +100,7 @@ fn is_preset_in_force(
     fn is_kept<T: PartialEq>(wanted: Option<T>, actual: Option<T>) -> bool {
         wanted.is_none() || wanted == actual
     }
-    let wanted = preset_params(preset);
+    let wanted = preset.applied_params();
     let prompt = |params: &ModelParams| {
         let prompt = params.system_prompt.as_deref().unwrap_or_default().trim();
         (!prompt.is_empty()).then(|| prompt.to_owned())
@@ -152,7 +142,7 @@ impl ShaleUiState {
         self.sync_quick_ask_model();
     }
 
-    fn put_selection(&mut self, selection: ChatSelection) {
+    pub(crate) fn put_selection(&mut self, selection: ChatSelection) {
         self.active_preset_id = selection.preset_id;
         self.put_back_card(
             selection.provider_id,
@@ -220,16 +210,10 @@ impl ShaleUiState {
         }
     }
 
-    /// Lets a chat that this window just created start with what the window shows, or with the
-    /// model of the message it was created for. The next bind saves that, so a later change of
-    /// the default does not reach the chat.
-    ///
-    /// `pending` is that message. A model that is for this one message only stays out of the chat.
-    pub(crate) fn adopt_selection_of_new_chat(
-        &mut self,
-        created_here: bool,
-        pending: Option<&PendingSend>,
-    ) {
+    /// Lets an empty chat that this window just created start with what the window shows. The next
+    /// bind saves that, so a later change of the default does not reach the chat. A chat created
+    /// for a message has its model from the start.
+    pub(crate) fn adopt_selection_of_new_chat(&mut self, created_here: bool) {
         let picked_before_loading = self
             .workspace_selection
             .as_mut()
@@ -244,20 +228,7 @@ impl ShaleUiState {
         if !is_new || self.is_folder_preset_chat() {
             return;
         }
-        if let Some(pending) = pending.filter(|pending| !pending.is_one_off) {
-            // The preset was sent with the command that created the chat.
-            self.put_back_card(
-                pending.provider_id,
-                true,
-                names_a_card(pending.provider_id),
-                None,
-            );
-            self.active_scanned_url = None;
-            self.active_provider = pending.provider;
-            self.active_model_id.clone_from(&pending.model_id);
-            self.active_model_chosen = pending.model_chosen;
-            self.model_params = pending.params.clone();
-        } else if created_here && self.preferences_hydrated {
+        if created_here && self.preferences_hydrated {
             if let Some(shown) = self.workspace_selection.clone() {
                 self.set_active_selection(shown);
             }
@@ -289,14 +260,10 @@ impl ShaleUiState {
     ) -> ChatSelection {
         let conversation = tree.conversation();
         let preset = conversation.preset_id.and_then(|id| self.preset(id));
-        // The ID of "Local Private" stays even if the preset was deleted, because it can be the
-        // only record that the chat must stay local.
-        let preset_id = conversation.preset_id.filter(|id| {
-            preset.is_some()
-                    || *id == LOCAL_PRIVATE_PRESET_ID
-                    // The chat asks for another preset, see `missing_preset_reason`.
-                    || conversation.preset_over_workspace() == Some(*id)
-        });
+        // The ID stays even if the preset was deleted: the engine keeps the MCP servers of the chat
+        // limited by it, and that of "Local Private" can be the only record that the chat must stay
+        // local.
+        let preset_id = conversation.preset_id;
         let is_local_preset = preset.map_or(
             preset_id == Some(LOCAL_PRIVATE_PRESET_ID),
             AssistantPreset::stays_local,
@@ -338,7 +305,8 @@ impl ShaleUiState {
         // The snapshot stays valid even when its preset has since been edited or deleted. Older
         // and imported chats have none. They never borrow the prompt of the default.
         let params = conversation.model_params.clone().unwrap_or_else(|| {
-            let mut params = preset.map_or_else(ModelParams::default, preset_params);
+            let mut params =
+                preset.map_or_else(ModelParams::default, AssistantPreset::applied_params);
             // An older chat may have moved on to another model than that of "Local Private".
             params.local_only = is_local_preset
                 && endpoint != Some(EndpointClass::Hosted)
@@ -362,7 +330,7 @@ impl ShaleUiState {
         }
     }
 
-    fn preset(&self, id: PresetId) -> Option<&AssistantPreset> {
+    pub(crate) fn preset(&self, id: PresetId) -> Option<&AssistantPreset> {
         self.presets.iter().find(|p| p.id == id)
     }
 
@@ -374,7 +342,7 @@ impl ShaleUiState {
     ) -> ChatSelection {
         let mut selection = base;
         selection.preset_id = Some(preset.id);
-        selection.params = preset_params(preset);
+        selection.params = preset.applied_params();
         if !names_a_model(preset) {
             return selection;
         }
@@ -470,7 +438,7 @@ impl ShaleUiState {
     /// Returns what answers a Quick Ask question that is sent to the card `provider_id` now.
     pub(crate) fn quick_ask_source(&self, provider_id: Option<ProviderId>) -> AnswerSource {
         let chat = self.selection_outside_chats();
-        let mut params = chat.params;
+        let mut params = self.inherited_arena_params();
         if params.local_only && !self.quick_ask_uses_chat_model() {
             // The model was picked for Quick Ask and may be hosted. The prompt belongs to a chat
             // that must stay local.
@@ -594,6 +562,7 @@ impl ShaleUiState {
     /// Makes the active model the default for new chats, by the choice of the user.
     fn copy_model_to_default(&mut self) {
         self.default_stand_in = StandIn::No;
+        self.note_default_was_chosen();
         if let Some(workspace) = &mut self.workspace_selection {
             workspace.provider_id = self.active_provider_id;
             workspace.scanned_url.clone_from(&self.active_scanned_url);
@@ -628,6 +597,8 @@ impl ShaleUiState {
         selection.model_chosen |= names_a_model;
         self.set_active_selection(selection);
         self.selection_follows_conversation = false;
+        self.forget_unsaved_param_edits();
+        self.note_default_was_chosen();
         if let Some(workspace) = &mut self.workspace_selection {
             workspace.preset_id = self.active_preset_id;
             workspace.params = self.model_params.clone();
@@ -687,6 +658,9 @@ impl ShaleUiState {
     /// for this chat.
     pub(crate) fn commit_sampling_choice(&mut self) {
         self.selection_follows_conversation = false;
+        if self.workspace_selection.is_none() || !self.is_folder_preset_chat() {
+            self.note_default_was_chosen();
+        }
         if !self.is_folder_preset_chat()
             && let Some(workspace) = &mut self.workspace_selection
         {
@@ -872,7 +846,7 @@ mod tests {
         let conversation = tree.conversation_mut();
         conversation.preset_id = Some(preset.id);
         conversation.model_binding = Some(model);
-        conversation.model_params = Some(preset_params(preset));
+        conversation.model_params = Some(preset.applied_params());
         tree
     }
 
@@ -957,7 +931,7 @@ mod tests {
         let preferences = shale_core::AppPreferences {
             active_provider: ProviderKind::OpenAi,
             active_model_id: "cloud-default".into(),
-            model_params: preset_params(&writer),
+            model_params: writer.applied_params(),
             ..shale_core::AppPreferences::default()
         };
         state.apply_core_event(CoreEvent::PreferencesLoaded {
@@ -993,14 +967,16 @@ mod tests {
             &mut state,
             &bound_chat(&gone, model(ProviderKind::Ollama, "local-model")),
         );
-        assert_eq!(state.active_preset_id, None);
+        // The ID stays, because the chat must not get more tool servers than its preset had.
+        assert_eq!(state.active_preset_id, Some(gone.id));
+        assert_eq!(state.active_preset(), None);
         assert_eq!(prompt(&state), Some("You are Gone."));
         assert_eq!(state.active_provider, ProviderKind::Ollama);
 
         let mut unbound = unbound_chat(ProviderKind::Ollama, "local-model");
         unbound.conversation_mut().preset_id = Some(gone.id);
         open(&mut state, &unbound);
-        assert_eq!(state.active_preset_id, None);
+        assert_eq!(state.active_preset_id, Some(gone.id));
         assert_eq!(prompt(&state), None);
     }
 
@@ -1517,7 +1493,7 @@ mod tests {
                     active_model_id: model_id.into(),
                     model_params: ModelParams {
                         local_only: false,
-                        ..preset_params(&private)
+                        ..private.applied_params()
                     },
                     ..shale_core::AppPreferences::default()
                 },
@@ -1543,7 +1519,7 @@ mod tests {
         let plain = state.arena_answer_source(&column(ModelParams::default()));
         assert_eq!(plain.preset_id, None);
         assert_eq!(plain.params, ModelParams::default());
-        let same = state.arena_answer_source(&column(preset_params(&reviewer)));
+        let same = state.arena_answer_source(&column(reviewer.applied_params()));
         assert_eq!(same.preset_id, Some(reviewer.id));
     }
 }

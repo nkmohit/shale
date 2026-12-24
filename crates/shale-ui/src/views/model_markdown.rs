@@ -674,6 +674,12 @@ mod tests {
         const THIS_FILE: &str = "shale-ui/src/views/model_markdown.rs";
         // The error window opens the folder with the user's own data, which is not an address.
         const ERROR_WINDOW: &str = "shale-app/src/startup_error_window.rs";
+        // The card of a server's request shows the whole vetted address and is the question itself.
+        const SERVER_REQUEST: &str = "shale-ui/src/views/elicitation.rs";
+        const EXCEPTIONS: [(&str, &str); 2] = [
+            ("open_with_system", ERROR_WINDOW),
+            ("open_url", SERVER_REQUEST),
+        ];
         // GPUI and gpui-kit functions that hand something to the system.
         const OPENERS: [&str; 7] = [
             "open_url",
@@ -699,7 +705,10 @@ mod tests {
                 }
                 for (index, line) in content.lines().enumerate() {
                     for opener in OPENERS.iter().filter(|opener| line.contains(**opener)) {
-                        if *opener != "open_with_system" || !path.ends_with(ERROR_WINDOW) {
+                        let is_known = EXCEPTIONS
+                            .iter()
+                            .any(|(known, file)| known == opener && path.ends_with(file));
+                        if !is_known {
                             offenders.push(format!("{}:{}: {opener}", path.display(), index + 1));
                         }
                     }

@@ -31,6 +31,32 @@ pub(super) enum ToolScope {
     Unreadable,
 }
 
+/// The servers that deleted presets were bound to, for the chats that still name these presets.
+/// Nothing else of a deleted preset is kept.
+const DELETED_SERVER_LIMITS_KEY: &str = "presets.deleted_server_limits.v1";
+
+fn deleted_server_limits(store: &Store) -> StoreResult<HashMap<PresetId, Vec<String>>> {
+    Ok(store
+        .get_setting_json(DELETED_SERVER_LIMITS_KEY)?
+        .unwrap_or_default())
+}
+
+/// Keeps the server limit of a preset that is about to be deleted. Chats that use the preset keep
+/// its prompt, so they must not get more servers either.
+pub(super) fn remember_server_limit(store: &Store, preset_id: PresetId) -> StoreResult<()> {
+    let preset = match store.get_preset(preset_id) {
+        Ok(preset) => preset,
+        Err(StoreError::NotFound { .. }) => return Ok(()),
+        Err(err) => return Err(err),
+    };
+    if preset.enabled_mcp_servers.is_empty() {
+        return Ok(());
+    }
+    let mut limits = deleted_server_limits(store)?;
+    limits.insert(preset_id, preset.enabled_mcp_servers);
+    store.set_setting_json(DELETED_SERVER_LIMITS_KEY, &limits)
+}
+
 impl ToolScope {
     fn load(store: &Store, active: ActivePreset) -> StoreResult<Self> {
         let preset_id = match active {
@@ -51,7 +77,24 @@ impl ToolScope {
         };
         match store.get_preset(preset_id) {
             Ok(preset) => Ok(Self::Preset(Box::new(preset))),
-            Err(StoreError::NotFound { .. }) => Ok(Self::NoPreset),
+            // Chats go on with the prompt of a deleted preset, so its limit stays as well.
+            Err(StoreError::NotFound { .. }) => Ok(deleted_server_limits(store)?
+                .remove(&preset_id)
+                .map_or(Self::NoPreset, |servers| {
+                    Self::Preset(Box::new(AssistantPreset {
+                        id: preset_id,
+                        name: "Deleted preset".to_owned(),
+                        description: String::new(),
+                        icon: String::new(),
+                        system_prompt: String::new(),
+                        default_provider: None,
+                        default_instance: None,
+                        default_model: None,
+                        default_params: ModelParams::default(),
+                        enabled_mcp_servers: servers,
+                        hotkey_slot: None,
+                    }))
+                })),
             Err(err) => Err(err),
         }
     }
