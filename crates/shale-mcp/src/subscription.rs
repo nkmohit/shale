@@ -117,6 +117,7 @@ fn is_id(value: Option<&Value>, id: u64) -> bool {
 }
 
 impl ToolSubscription {
+    #[allow(clippy::too_many_arguments)]
     pub fn start(
         server_id: String,
         transport: Arc<dyn Transport>,

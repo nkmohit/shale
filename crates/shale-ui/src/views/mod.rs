@@ -1399,10 +1399,10 @@ impl ShaleRootView {
                 input.update(cx, |s, cx| s.set_value(url, window, cx));
             }
         }
-        if effect.sync_voice {
-            if let Some(inputs) = &self.voice_inputs {
-                inputs.sync(&self.state.voice, window, cx);
-            }
+        if effect.sync_voice
+            && let Some(inputs) = &self.voice_inputs
+        {
+            inputs.sync(&self.state.voice, window, cx);
         }
         if let Some(transcript) = effect.insert_dictation {
             self.insert_dictation(&transcript, window, cx);
