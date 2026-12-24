@@ -615,13 +615,7 @@ impl ReadPool {
 
     fn shrink_memory(&self) -> StoreResult<()> {
         for conn in &self.conns {
-            match conn.try_lock() {
-                Ok(guard) => {
-                    guard.execute_batch("PRAGMA shrink_memory;")?;
-                }
-                Err(TryLockError::WouldBlock) => {}
-                Err(TryLockError::Poisoned(_)) => return Err(StoreError::LockPoisoned),
-            }
+            shrink_connection_memory(conn)?;
         }
         Ok(())
     }
@@ -631,6 +625,17 @@ fn lock_connection(connection: &Mutex<Connection>) -> StoreResult<MutexGuard<'_,
     connection
         .lock()
         .or_else(|poisoned| recover_connection(connection, poisoned))
+}
+
+/// Releases clean cached pages of a connection, unless it is busy.
+fn shrink_connection_memory(connection: &Mutex<Connection>) -> StoreResult<()> {
+    let guard = match connection.try_lock() {
+        Ok(guard) => guard,
+        Err(TryLockError::WouldBlock) => return Ok(()),
+        Err(TryLockError::Poisoned(poisoned)) => recover_connection(connection, poisoned)?,
+    };
+    guard.execute_batch("PRAGMA shrink_memory;")?;
+    Ok(())
 }
 
 /// Makes a connection usable again after a panic while it was locked.
@@ -878,13 +883,7 @@ impl Store {
     /// connection and every currently idle read-pool connection via
     /// `PRAGMA shrink_memory`. Busy connections are skipped without blocking.
     pub fn shrink_memory(&self) -> StoreResult<()> {
-        match self.conn.try_lock() {
-            Ok(guard) => {
-                guard.execute_batch("PRAGMA shrink_memory;")?;
-            }
-            Err(TryLockError::WouldBlock) => {}
-            Err(TryLockError::Poisoned(_)) => return Err(StoreError::LockPoisoned),
-        }
+        shrink_connection_memory(&self.conn)?;
         if let Some(pool) = &self.read_pool {
             pool.shrink_memory()?;
         }
