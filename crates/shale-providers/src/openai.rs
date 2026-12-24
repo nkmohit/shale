@@ -1219,6 +1219,8 @@ struct ChunkDelta {
     #[serde(default)]
     content: Option<String>,
     #[serde(default)]
+    refusal: Option<String>,
+    #[serde(default)]
     reasoning_content: Option<String>,
     #[serde(default)]
     reasoning: Option<String>,
@@ -1582,6 +1584,8 @@ struct OpenAiSseDecoder {
     think: Option<ThinkTagSplitter>,
     /// Whether the request offered tools. Without them, callers ignore tool calls.
     offers_tools: bool,
+    /// Refusal text sent so far. Text that turns out to be reasoning must not hide it.
+    sent_refusal: String,
     tool_calls: ToolCallAccumulator,
     reasoning: ReasoningCapture,
     last_usage: Option<TokenUsage>,
@@ -1602,6 +1606,7 @@ impl OpenAiSseDecoder {
             secret,
             think: enable_inline_think.then(ThinkTagSplitter::new),
             offers_tools,
+            sent_refusal: String::new(),
             tool_calls: ToolCallAccumulator::default(),
             reasoning: ReasoningCapture::default(),
             last_usage: None,
@@ -1611,14 +1616,21 @@ impl OpenAiSseDecoder {
         }
     }
 
-    fn emit_think_segments(segs: Vec<ThinkSegment>, out: &mut VecDeque<StreamPart>) {
+    fn emit_think_segments(&mut self, segs: Vec<ThinkSegment>, out: &mut VecDeque<StreamPart>) {
         for seg in segs {
             match seg {
                 ThinkSegment::Text(t) if !t.is_empty() => out.push_back(StreamPart::Text(t)),
                 ThinkSegment::Reasoning(r) if !r.is_empty() => {
                     out.push_back(StreamPart::Reasoning(r));
                 }
-                ThinkSegment::TextWasReasoning => out.push_back(StreamPart::TextWasReasoning),
+                ThinkSegment::TextWasReasoning => {
+                    out.push_back(StreamPart::TextWasReasoning);
+                    // That moves all visible text, so send the refusal once more.
+                    if !self.sent_refusal.is_empty() {
+                        let refusal = std::mem::take(&mut self.sent_refusal);
+                        out.push_back(StreamPart::Refusal(refusal));
+                    }
+                }
                 _ => {}
             }
         }
@@ -1628,7 +1640,7 @@ impl OpenAiSseDecoder {
         if let Some(mut think) = self.think.take() {
             let mut tail = Vec::new();
             think.finish(&mut tail);
-            Self::emit_think_segments(tail, out);
+            self.emit_think_segments(tail, out);
         }
     }
 
@@ -1643,7 +1655,7 @@ impl OpenAiSseDecoder {
         {
             let mut tail = Vec::new();
             think.finish_before_tool_call(&mut tail);
-            Self::emit_think_segments(tail, out);
+            self.emit_think_segments(tail, out);
         }
         self.finish_inline_think(out);
 
@@ -1772,10 +1784,20 @@ impl SseDecoder for OpenAiSseDecoder {
                     if let Some(think) = self.think.as_mut() {
                         let mut segs = Vec::new();
                         think.push(&content, &mut segs);
-                        Self::emit_think_segments(segs, out);
+                        self.emit_think_segments(segs, out);
                     } else {
                         out.push_back(StreamPart::Text(content));
                     }
+                }
+                if let Some(refusal) = delta.refusal
+                    && !refusal.is_empty()
+                {
+                    // Refusals travel outside `content`, so they must not end or
+                    // flush inline `<think>` splitting: the block (or a tag split
+                    // across chunks) may resume in the next `content` delta, and
+                    // flushing here would show that reasoning as the answer.
+                    self.sent_refusal.push_str(&refusal);
+                    out.push_back(StreamPart::Refusal(refusal));
                 }
                 if let Some(calls) = delta.tool_calls {
                     for tc in calls {
@@ -1823,7 +1845,7 @@ impl SseDecoder for OpenAiSseDecoder {
 /// Whether a raw chunk carries model output or billed output tokens.
 ///
 /// Reads the raw JSON instead of [`ChunkDelta`] so that fields Shale does not
-/// display, such as `refusal` or encrypted reasoning, also count as output.
+/// display, such as encrypted reasoning, also count as output.
 fn chunk_has_output(data: &str) -> bool {
     let Ok(chunk) = serde_json::from_str::<Value>(data) else {
         return false;
@@ -2550,6 +2572,188 @@ mod tests {
                 "OpenRouter must allow inline <think> for {model}"
             );
         }
+    }
+
+    fn decode_events(split_think: bool, payloads: &[&str]) -> Vec<StreamPart> {
+        let mut decoder = OpenAiSseDecoder::new("OpenAI", None, split_think, false);
+        let mut out = VecDeque::new();
+        for payload in payloads {
+            let event = SseEvent {
+                event: None,
+                data: (*payload).to_owned(),
+                id: None,
+            };
+            let flow = decoder.on_event(event, &mut out).expect("decode SSE event");
+            if matches!(flow, crate::http::Flow::Done) {
+                break;
+            }
+        }
+        out.into_iter().collect()
+    }
+
+    #[test]
+    fn decoder_preserves_mixed_content_and_refusal_order_with_split_tag_prefix() {
+        let parts = decode_events(
+            true,
+            &[
+                r#"{"choices":[{"index":0,"delta":{"content":"<th"}}]}"#,
+                r#"{"choices":[{"index":0,"delta":{"content":"is is text. ","refusal":"I can’t continue."},"finish_reason":"stop"}]}"#,
+                r#"{"choices":[],"usage":{"prompt_tokens":11,"completion_tokens":9}}"#,
+                "[DONE]",
+            ],
+        );
+
+        let text: String = parts
+            .iter()
+            .filter_map(|p| match p {
+                StreamPart::Text(t) | StreamPart::Refusal(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(text, "<this is text. I can’t continue.");
+        assert!(matches!(
+            parts.iter().find(|p| matches!(p, StreamPart::Usage(_))),
+            Some(StreamPart::Usage(u)) if u.input_tokens == 11 && u.output_tokens == 9
+        ));
+        assert_eq!(parts.last(), Some(&StreamPart::Finish(FinishReason::Stop)));
+    }
+
+    #[test]
+    fn decoder_keeps_inline_reasoning_private_around_a_refusal() {
+        let reasoning = |s: &str| StreamPart::Reasoning(s.to_owned());
+        let text = |s: &str| StreamPart::Text(s.to_owned());
+        let refused = |s: &str| StreamPart::Refusal(s.to_owned());
+        let content = |s: &str| serde_json::json!({ "content": s });
+        let refusal = || serde_json::json!({ "refusal": "No" });
+
+        let cases = [
+            (
+                "inside an open think block",
+                vec![
+                    content("<think>private "),
+                    refusal(),
+                    content("more private</think>Answer"),
+                ],
+                vec![
+                    reasoning("private "),
+                    refused("No"),
+                    reasoning("more private"),
+                    text("Answer"),
+                ],
+            ),
+            (
+                "between the halves of a closing tag",
+                vec![
+                    content("<think>private</thi"),
+                    refusal(),
+                    content("nk>Answer"),
+                ],
+                vec![reasoning("private"), refused("No"), text("Answer")],
+            ),
+            (
+                "between the halves of an opening tag",
+                vec![
+                    content("<thi"),
+                    refusal(),
+                    content("nk>private</think>Answer"),
+                ],
+                vec![refused("No"), reasoning("private"), text("Answer")],
+            ),
+            (
+                "before the think block",
+                vec![refusal(), content("<think>private</think>Answer")],
+                vec![refused("No"), reasoning("private"), text("Answer")],
+            ),
+            (
+                "after a partial tag that never completes",
+                vec![content("<thi"), refusal()],
+                vec![refused("No"), text("<thi")],
+            ),
+        ];
+
+        for (name, deltas, mut expected) in cases {
+            let mut payloads: Vec<String> = deltas
+                .iter()
+                .map(|delta| {
+                    serde_json::json!({ "choices": [{ "index": 0, "delta": delta }] }).to_string()
+                })
+                .collect();
+            payloads
+                .push(r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#.to_owned());
+            payloads.push("[DONE]".to_owned());
+            let payloads: Vec<&str> = payloads.iter().map(String::as_str).collect();
+
+            expected.push(StreamPart::Finish(FinishReason::Stop));
+            let parts = decode_events(true, &payloads);
+            assert_eq!(parts, expected, "refusal {name}");
+        }
+    }
+
+    #[test]
+    fn decoder_sends_a_refusal_again_when_the_text_before_it_was_reasoning() {
+        let first = r#"{"choices":[{"index":0,"delta":{"content":"Partial answer."}}]}"#;
+        let refusal = r#"{"choices":[{"index":0,"delta":{"refusal":"I can’t "}}]}"#;
+        let refusal_end =
+            r#"{"choices":[{"index":0,"delta":{"refusal":"continue."},"finish_reason":"stop"}]}"#;
+        let finished = StreamPart::Finish(FinishReason::Stop);
+
+        // Without a closing tag the text was the answer.
+        assert_eq!(
+            decode_events(true, &[first, refusal, refusal_end, "[DONE]"]),
+            [
+                StreamPart::Text("Partial answer.".into()),
+                StreamPart::Refusal("I can’t ".into()),
+                StreamPart::Refusal("continue.".into()),
+                finished.clone(),
+            ]
+        );
+
+        // A closing tag moves all visible text to the reasoning, but the refusal must stay visible.
+        let close = r#"{"choices":[{"index":0,"delta":{"content":"</think>\nAnswer"}}]}"#;
+        assert_eq!(
+            decode_events(true, &[first, refusal, close, refusal_end, "[DONE]"]),
+            [
+                StreamPart::Text("Partial answer.".into()),
+                StreamPart::Refusal("I can’t ".into()),
+                StreamPart::TextWasReasoning,
+                StreamPart::Refusal("I can’t ".into()),
+                StreamPart::Text("Answer".into()),
+                StreamPart::Refusal("continue.".into()),
+                finished,
+            ]
+        );
+    }
+
+    #[test]
+    fn decoder_handles_refusal_split_chunks_and_ignores_empty_refusal() {
+        let parts = decode_events(
+            false,
+            &[
+                r#"{"choices":[{"index":0,"delta":{"role":"assistant","content":null,"refusal":""},"finish_reason":null}]}"#,
+                r#"{"choices":[{"index":0,"delta":{"refusal":"I can’t "},"finish_reason":null}]}"#,
+                r#"{"choices":[{"index":0,"delta":{"refusal":"help with that."},"finish_reason":"stop"}]}"#,
+                r#"{"choices":[],"usage":{"prompt_tokens":14,"completion_tokens":6}}"#,
+                "[DONE]",
+            ],
+        );
+
+        let refusal_parts: Vec<&str> = parts
+            .iter()
+            .filter_map(|p| match p {
+                StreamPart::Refusal(t) => Some(t.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(refusal_parts, vec!["I can’t ", "help with that."]);
+        assert_eq!(
+            parts.iter().find(|p| matches!(p, StreamPart::Usage(_))),
+            Some(&StreamPart::Usage(TokenUsage {
+                input_tokens: 14,
+                output_tokens: 6,
+                ..TokenUsage::default()
+            }))
+        );
+        assert_eq!(parts.last(), Some(&StreamPart::Finish(FinishReason::Stop)));
     }
 
     #[test]

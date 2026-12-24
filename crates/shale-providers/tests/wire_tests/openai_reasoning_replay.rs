@@ -101,6 +101,7 @@ async fn run_round(
             }
             StreamPart::Usage(_)
             | StreamPart::Finish(_)
+            | StreamPart::Refusal(_)
             | StreamPart::WebCitation(_)
             | StreamPart::ReplayState { .. } => {}
         }
