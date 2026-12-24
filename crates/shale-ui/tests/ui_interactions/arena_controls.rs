@@ -652,7 +652,8 @@ fn reopening_an_arena_run_restores_its_prompt_only_in_the_window_that_asked(
                     window: &mut gpui_kit::Window,
                     cx: &mut gpui_kit::App| {
             view.update(cx, |v, cx| {
-                // A refused request can stay pending, so ask for the run either way.
+                // Also when another window asks: a refused request of this window can still be
+                // pending for the same run.
                 v.state_mut().arena_history.pending_reopen = Some(session.id);
                 let window_id = if asked {
                     v.state().window_id

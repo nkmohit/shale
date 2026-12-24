@@ -105,9 +105,9 @@ impl NoticeRouter {
     }
 
     fn remember(&self, window: WindowId, toast_id: u64, notice: Notice) {
-        let mut shown_once = self.shown_once.borrow_mut();
         // A window shows at most a few toasts, so older entries are long gone from it.
         const KEPT: usize = 16;
+        let mut shown_once = self.shown_once.borrow_mut();
         shown_once.retain(|shown| (shown.window, shown.toast_id) != (window, toast_id));
         if shown_once.len() >= KEPT {
             shown_once.remove(0);
@@ -122,7 +122,7 @@ impl NoticeRouter {
     /// Moves the notices that only the closed `window` still showed to another window.
     fn hand_over_from(&self, window: WindowId, cx: &mut App) {
         let mut lost = Vec::new();
-        self.shown_once.borrow_mut().retain_mut(|shown| {
+        self.shown_once.borrow_mut().retain(|shown| {
             if shown.window != window {
                 return true;
             }

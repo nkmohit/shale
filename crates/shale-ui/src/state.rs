@@ -4554,8 +4554,8 @@ impl ShaleUiState {
         if lower_needle.is_empty() {
             return;
         }
-        // Lowercasing can shorten a character, so count the longest possible source text.
-        let longest_match = lower_needle.chars().count() * char::MAX_LEN_UTF8;
+        // Lowercasing can shorten a character, so assume the longest UTF-8 form of each.
+        let longest_match = lower_needle.chars().count() * 4;
 
         for (field, added) in [
             (InChatFindField::Reasoning, reasoning_added),
