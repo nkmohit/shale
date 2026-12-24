@@ -4,6 +4,8 @@ use std::path::PathBuf;
 
 use thiserror::Error;
 
+use crate::importers::ImportReport;
+
 /// Storage layer errors.
 ///
 /// Error messages never contain secret values: secret-store failures carry only
@@ -57,6 +59,14 @@ pub enum StoreError {
     #[error("import error: {0}")]
     Import(String),
 
+    /// An import stopped after some of its conversations were already saved.
+    #[error("{source}{}", kept_conversations_note(.report))]
+    ImportInterrupted {
+        source: Box<StoreError>,
+        /// What was saved or skipped before the error.
+        report: Box<ImportReport>,
+    },
+
     /// A JSON export would be larger than the importer accepts.
     #[error(
         "the JSON export would be {bytes} bytes, but Shale can import at most {limit} bytes; \
@@ -75,6 +85,14 @@ pub enum StoreError {
     /// be rolled back.
     #[error("database connection lock poisoned")]
     LockPoisoned,
+}
+
+fn kept_conversations_note(report: &ImportReport) -> String {
+    match report.conversations_imported {
+        0 => String::new(),
+        1 => " (1 conversation imported before the error was kept)".to_owned(),
+        kept => format!(" ({kept} conversations imported before the error were kept)"),
+    }
 }
 
 /// Result alias for `shale-store`.

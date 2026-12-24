@@ -3,6 +3,7 @@ use std::io::Read as _;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::{Duration, Instant};
 
 use shale_core::{
     ConversationId, CoreEvent, ExportFormat, ExternalAppKind, ImportSummary, McpServerConfig,
@@ -331,12 +332,18 @@ pub(super) async fn handle_import_auto(
         return;
     }
     let store = Arc::clone(&state.store);
+    let progress_state = Arc::clone(state);
     let path = PathBuf::from(&source_path);
     let cancel_flag = cancel.flag();
     let bridge_cancel = cancel.clone();
     let bridge = tokio::spawn(async move {
         bridge_cancel.cancelled().await;
     });
+    // Large exports report every few conversations; limit how often that updates the
+    // progress toast, which the UI replaces in place.
+    const PROGRESS_NOTIFY_INTERVAL: Duration = Duration::from_secs(2);
+    let mut last_notified: Option<Instant> = None;
+
     let res = tokio::task::spawn_blocking(move || {
         if cancel_flag.load(Ordering::Acquire) {
             return Ok(None);
@@ -355,50 +362,110 @@ pub(super) async fn handle_import_auto(
             return Ok(None);
         }
         store
-            .import_auto_path(&path, ImportOptions::default())
+            .import_auto_path_with_progress_cancellable(
+                &path,
+                ImportOptions::default(),
+                &cancel_flag,
+                |report| {
+                    if last_notified.is_some_and(|at| at.elapsed() < PROGRESS_NOTIFY_INTERVAL) {
+                        return;
+                    }
+                    last_notified = Some(Instant::now());
+                    progress_state.notify(
+                        NotificationLevel::Info,
+                        format!("Importing {} Export", report.format),
+                        report.summary(),
+                    );
+                },
+            )
             .map(Some)
     })
     .await;
 
     bridge.abort();
 
-    if cancel.is_cancelled() {
-        return;
-    }
     match res {
+        Ok(Ok(Some(report))) if report.cancelled => {
+            state.clear_tree_cache();
+            state.notify(
+                NotificationLevel::Warning,
+                "Import Cancelled",
+                format!(
+                    "Import cancelled before completion (partially imported): {}",
+                    report.summary()
+                ),
+            );
+            state.clear_deletion_marks_of_stored_conversations().await;
+            if !state.shutdown.is_cancelled() {
+                state.emit_conversations_loaded().await;
+                state.emit_cost_summary().await;
+            }
+            emit_partial_import(state, report, "the import was cancelled before the end");
+        }
         Ok(Ok(Some(report))) => {
             state.clear_tree_cache();
             state.clear_deletion_marks_of_stored_conversations().await;
             let mut summary_text = report.summary();
-            let summary = ImportSummary {
-                format: report.format.display_name().to_owned(),
-                conversations_imported: report.conversations_imported,
-                messages_imported: report.messages_imported,
-                merged_conversations: report.merged_conversations,
-                messages_merged: report.messages_merged,
-                skipped: report.skipped,
-                warnings: report.warnings,
-            };
+            let summary = import_summary(report);
             if let Some(details) = summary.details() {
                 summary_text.push('\n');
                 summary_text.push_str(&details);
             }
-            state.emit_conversations_loaded().await;
-            state.emit_cost_summary().await;
+            if !state.shutdown.is_cancelled() {
+                state.emit_conversations_loaded().await;
+                state.emit_cost_summary().await;
+            }
             state.emit(CoreEvent::ImportCompleted { summary });
             state.notify(NotificationLevel::Success, "Import Complete", summary_text);
         }
         Ok(Ok(None)) => {}
         Ok(Err(err)) => {
-            // Large imports are saved in batches, so earlier ones can be stored already.
+            // Large imports are saved in batches or one conversation at a time, so
+            // earlier ones can be stored already.
             state.clear_tree_cache();
             state.clear_deletion_marks_of_stored_conversations().await;
-            state.emit_conversations_loaded().await;
-            state.emit_cost_summary().await;
-            state.notify(NotificationLevel::Error, "Import Failed", format!("{err}"));
+            if !state.shutdown.is_cancelled() {
+                state.emit_conversations_loaded().await;
+                state.emit_cost_summary().await;
+            }
+            let message = err.to_string();
+            if let shale_store::StoreError::ImportInterrupted { source, report } = err {
+                emit_partial_import(
+                    state,
+                    *report,
+                    &format!("the import stopped early: {source}"),
+                );
+            }
+            state.notify(NotificationLevel::Error, "Import Failed", message);
         }
         Err(err) => tracing::error!(error = %err, "import_auto task panicked"),
     }
+}
+
+fn import_summary(report: shale_store::UniversalImportReport) -> ImportSummary {
+    ImportSummary {
+        format: report.format.display_name().to_owned(),
+        conversations_imported: report.conversations_imported,
+        messages_imported: report.messages_imported,
+        merged_conversations: report.merged_conversations,
+        messages_merged: report.messages_merged,
+        skipped: report.skipped,
+        warnings: report.warnings,
+    }
+}
+
+/// Shows what an import saved before it ended early.
+///
+/// The next run skips the conversations that are saved, so this is the only time their
+/// warnings can be shown.
+fn emit_partial_import(
+    state: &Arc<EngineState>,
+    report: shale_store::UniversalImportReport,
+    reason: &str,
+) {
+    let mut summary = import_summary(report);
+    summary.warnings.insert(0, reason.to_owned());
+    state.emit(CoreEvent::ImportCompleted { summary });
 }
 
 /// Imports `app`'s config from its default location, resolved through the `env` lookup.

@@ -54,7 +54,7 @@ impl PersistNotes {
 }
 
 /// Conversation title for a warning, shortened because a file can hold any length.
-pub(super) fn quoted_title(full_title: &str) -> String {
+pub(crate) fn quoted_title(full_title: &str) -> String {
     const MAX_TITLE_CHARS: usize = 60;
     let mut title: String = full_title.chars().take(MAX_TITLE_CHARS).collect();
     if full_title.chars().nth(MAX_TITLE_CHARS).is_some() {
