@@ -595,3 +595,31 @@ fn shale_json_keeps_folder_instructions_without_the_folder() {
     assert_eq!(accepted.folder_context, tree.conversation().folder_context);
     assert_eq!(accepted.preset_over_workspace(), folder.default_preset_id);
 }
+
+/// The name is part of the line by which the user decides, so it must not push the rest of that
+/// line out of view.
+#[test]
+fn shale_json_import_shortens_the_folder_name_to_one_line() {
+    let mut folder = Folder::new(format!("Client X{}{}", "\n".repeat(45), "n".repeat(500)), 0);
+    folder.instructions = Some("Be\u{200b} formal.\nAlways.".into());
+    let (mut tree, _) = sample_shale_tree_and_json();
+    tree.conversation_mut().join_folder(Some(&folder));
+    tree.conversation_mut().preset_id = Some(shale_core::PresetId::new());
+    let exported = export_conversation_json(&tree).unwrap();
+
+    let store = mem_store();
+    store
+        .import_auto(exported.as_bytes(), ImportOptions::default())
+        .unwrap();
+    let id = tree.conversation().id.to_foreign();
+    let imported = store.get_conversation(id).unwrap();
+    assert_eq!(imported.preset_id, None);
+    let copy = imported.folder_context.unwrap();
+    assert!(copy.folder_name.starts_with("Client X nnn"));
+    assert!(
+        copy.folder_name.chars().count() <= 52,
+        "{}",
+        copy.folder_name
+    );
+    assert_eq!(copy.instructions.as_deref(), Some("Be formal.\nAlways."));
+}

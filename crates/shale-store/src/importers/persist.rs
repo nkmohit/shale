@@ -137,6 +137,15 @@ pub(super) fn persist_tree_tx(
     // hosted model, so neither is used until the user accepts them in the chat.
     if let Some(context) = &mut conv.folder_context {
         context.imported = true;
+        // The name is part of the line by which the user decides.
+        let name = shale_core::strip_invisible_chars(&context.folder_name).0;
+        let name = name.split_whitespace().collect::<Vec<_>>().join(" ");
+        context.folder_name = shale_core::truncate_conversation_title(&name);
+        if let Some(text) = &mut context.instructions {
+            *text = shale_core::strip_invisible_chars(text).0;
+        }
+        // Only "Use them" may give the chat a preset, and it takes the one of the copy.
+        conv.preset_id = None;
         let parts = match (&context.instructions, context.preset_id) {
             (Some(_), Some(_)) => "instructions and a preset",
             (Some(_), None) => "instructions",
