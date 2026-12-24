@@ -918,6 +918,7 @@ impl ShaleRootView {
                                             {
                                                 slot.base_url = new_url;
                                             }
+                                            this.state.invalidate_model_picker_catalog();
                                             this.save_provider_price(
                                                 &cfg_for_save,
                                                 &updated.base_url,

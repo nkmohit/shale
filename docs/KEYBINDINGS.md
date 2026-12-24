@@ -115,12 +115,9 @@ Built-in presets map to `hotkey_slot` slots `1`–`5`, and custom presets can bi
 
 | Action | macOS | Windows / Linux | Context |
 | --- | --- | --- | --- |
-| Move selection up / down | `↑` / `↓` | `Up` / `Down` | Command Palette, Global Search, and focused Sidebar list (threads and folders; choosing a chat focuses the composer; from there `F6` moves to the list, or to the Inspector first if that is open) |
-| Confirm selection | `↵` | `Enter` | Runs highlighted palette command, jumps to search hit, or opens focused sidebar thread or toggles focused sidebar folder |
-| Close / open folder | `←` / `→` | `Left` / `Right` | Focused Sidebar row. `Left` on a thread goes to its folder, `Right` on an open folder goes to its first thread |
-| Rename thread or folder | `F2` | `F2` | Focused Sidebar row |
-| Delete thread | `⌫` | `Delete` or `Backspace` | Focused Sidebar thread. Asks first |
-| Open thread actions | `⇧F10` | `Shift+F10` or `Menu` | Focused Sidebar thread. `Tab` goes to the actions |
+| Move selection up / down | `↑` / `↓` | `Up` / `Down` | Command Palette, model picker, Global Search, and focused Sidebar thread list |
+| Move by a page, or to the first / last model | `Page Up` / `Page Down`, `Home` / `End` | `Page Up` / `Page Down`, `Home` / `End` | Model picker |
+| Confirm selection | `↵` | `Enter` | Runs highlighted palette command, picks the highlighted model, jumps to search hit, or opens focused sidebar thread |
 | Next / previous find match | `↵` / `⇧↵` | `Enter` / `Shift+Enter` | In-chat find bar (`⌘F` / `Ctrl+F`) |
 | Move between controls | `⇥` / `⇧⇥` | `Tab` / `Shift+Tab` | Whole window. While the Command Palette, model picker, Global Search, Keyboard Cheat-Sheet, or Quick Ask is open, focus stays inside it and `F6` / `Shift+F6` do nothing |
 | Activate focused control | `↵` / `Space` | `Enter` / `Space` | Buttons, chips, cards, and Global Search filters |
