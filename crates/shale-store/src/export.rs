@@ -4,8 +4,8 @@
 //! MCP secrets (those never enter the database), and Markdown omits attachment
 //! payloads, listing attachment names only. JSON includes attachment payloads
 //! but never where a file was stored locally, and only the host of a fetched
-//! URL. Local Knowledge sources are named by folder and path below that folder;
-//! only JSON includes their short excerpts.
+//! URL. Local Knowledge sources are named by folder and path below that folder,
+//! web sources by title and host; only JSON includes their short excerpts.
 
 use std::borrow::Cow;
 use std::collections::BTreeSet;
@@ -123,23 +123,21 @@ struct JsonExportRef<'a> {
     messages: Vec<PortableMessage<'a>>,
 }
 
-/// Returns `message` with the source of every attachment and Local Knowledge
-/// citation made safe to share.
+/// Returns `message` with the source of every attachment and citation made safe to
+/// share, and without the search services of its tool calls.
 ///
 /// Conversations saved by older versions, and the exports they wrote, can still
 /// hold absolute file paths and secret URLs, so neither an export nor an import
-/// can rely on ingestion having removed them.
-pub(crate) fn redact_attachment_sources(message: &Message) -> Cow<'_, Message> {
-    let citations_are_portable = message.citations.len() <= KnowledgeCitation::MAX_PER_MESSAGE
-        && message
-            .citations
-            .iter()
-            .all(|cite| has_displayable_index(cite) && cite.is_portable());
-    if citations_are_portable
+/// can rely on ingestion having removed them. A search service can name the host
+/// of the user's own SearXNG instance, and only a waiting call needs it.
+pub(crate) fn redact_private_details(message: &Message) -> Cow<'_, Message> {
+    let citations = KnowledgeCitation::portable_list(&message.citations);
+    if citations == message.citations
         && message
             .attachments
             .iter()
             .all(Attachment::is_source_redacted)
+        && message.tool_calls.iter().all(|c| c.destination.is_none())
     {
         return Cow::Borrowed(message);
     }
@@ -148,39 +146,32 @@ pub(crate) fn redact_attachment_sources(message: &Message) -> Cow<'_, Message> {
     for attachment in &mut message.attachments {
         attachment.redact_source();
     }
-    message.citations.retain(has_displayable_index);
-    message
-        .citations
-        .truncate(KnowledgeCitation::MAX_PER_MESSAGE);
-    for citation in &mut message.citations {
-        citation.make_portable();
+    message.citations = citations;
+    for call in &mut message.tool_calls {
+        call.destination = None;
     }
     Cow::Owned(message)
 }
 
-/// Whether the citation number is one that Shale can have given to a passage.
-fn has_displayable_index(citation: &KnowledgeCitation) -> bool {
-    (1..=KnowledgeCitation::MAX_PER_MESSAGE).contains(&citation.citation_index)
-}
-
-/// Lists the Local Knowledge passages of a reply, for example
-/// ``- [1] `docs/guide/setup.md:12-48` ``. Excerpts are left out, as attachment
+/// Lists the sources of a reply: a Local Knowledge passage as
+/// ``- [1] `docs/guide/setup.md:12-48` ``, a web page as
+/// ``- [2] `Title` <https://example.com>``. Excerpts are left out, as attachment
 /// contents are.
 fn markdown_sources(message: &Message) -> Option<String> {
-    let message = redact_attachment_sources(message);
-    if message.citations.is_empty() {
+    let citations = KnowledgeCitation::portable_list(&message.citations);
+    if citations.is_empty() {
         return None;
     }
     let mut list = String::from("**Sources**\n");
-    for cite in &message.citations {
+    for cite in &citations {
+        let index = cite.citation_index;
+        if let Some(url) = &cite.url {
+            let title = cite.relative_path.replace('`', "'");
+            let _ = write!(list, "\n- [{index}] `{title}` <{url}>");
+            continue;
+        }
         let file = format!("{}/{}", cite.folder_name, cite.relative_path).replace('`', "'");
-        let _ = write!(
-            list,
-            "\n- [{}] `{}:{}",
-            cite.citation_index,
-            sanitize_markdown_heading(&file),
-            cite.start_line
-        );
+        let _ = write!(list, "\n- [{index}] `{file}:{}", cite.start_line);
         if cite.end_line != cite.start_line {
             let _ = write!(list, "-{}", cite.end_line);
         }
@@ -189,13 +180,13 @@ fn markdown_sources(message: &Message) -> Option<String> {
     Some(list)
 }
 
-/// Serializes a message through [`redact_attachment_sources`], so that a copy
+/// Serializes a message through [`redact_private_details`], so that a copy
 /// lives only while this one message is written.
 struct PortableMessage<'a>(&'a Message);
 
 impl Serialize for PortableMessage<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        redact_attachment_sources(self.0).serialize(serializer)
+        redact_private_details(self.0).serialize(serializer)
     }
 }
 
@@ -216,7 +207,8 @@ fn sorted_messages(tree: &ConversationTree) -> Vec<&Message> {
 /// Exports the full tree (every branch) as pretty-printed JSON.
 ///
 /// The output round-trips through [`parse_conversation_json`], except that local
-/// attachment paths are left out and attachment URLs are reduced to their host.
+/// attachment paths are left out and the URLs of attachments and web sources are
+/// reduced to their host.
 pub fn export_conversation_json(tree: &ConversationTree) -> StoreResult<String> {
     let export = JsonExportRef {
         format: EXPORT_FORMAT,

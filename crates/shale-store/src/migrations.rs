@@ -513,7 +513,7 @@ WHERE id IN (SELECT session_id FROM usage_ledger_arena_seed);
 DROP TABLE usage_ledger_arena_seed;
 "#;
 
-/// Schema version 11: the Local Knowledge passages each reply was based on, as a
+/// Schema version 11: the sources each reply was based on, as a
 /// JSON array of `shale_core::KnowledgeCitation`. Older replies keep an empty
 /// list, because their sources were never saved.
 const V11_MESSAGE_CITATIONS: &str = r#"

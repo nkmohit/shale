@@ -3,6 +3,8 @@
 //! The UI sends [`AppCommand`] messages to the background engine and renders state
 //! updates driven exclusively by incoming [`CoreEvent`] notifications.
 
+use std::collections::{BTreeMap, HashSet};
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -22,7 +24,10 @@ use crate::provider::{
     SecretKey, TokenUsage,
 };
 use crate::theme::ShaleThemeTokens;
-use crate::tree::{Attachment, Conversation, ConversationTree, Folder, Message, MessageStatus};
+use crate::tree::{
+    Attachment, Conversation, ConversationTree, Folder, Message, MessageStatus, web_origin,
+};
+use crate::web_search::{BUILTIN_WEB_SERVER_ID, WebSearchBackend, WebSearchConfig};
 
 /// Supported conversation export file formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -30,6 +35,31 @@ use crate::tree::{Attachment, Conversation, ConversationTree, Folder, Message, M
 pub enum ExportFormat {
     Markdown,
     Json,
+}
+
+/// External desktop app or IDE configuration format supported for import.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalAppKind {
+    ClaudeDesktop,
+    Cursor,
+    VsCode,
+    Zed,
+    Continue,
+}
+
+impl ExternalAppKind {
+    /// Human-readable application name.
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::ClaudeDesktop => "Claude Desktop",
+            Self::Cursor => "Cursor",
+            Self::VsCode => "VS Code",
+            Self::Zed => "Zed",
+            Self::Continue => "Continue",
+        }
+    }
 }
 
 /// Severity level for transient UI toast notifications.
@@ -227,9 +257,20 @@ pub struct AppPreferences {
     pub response_header_timeout_secs: u32,
     #[serde(default)]
     pub knowledge_embeddings: KnowledgeEmbeddingConfig,
+    /// Built-in web search toggle and backend selection (never contains API keys).
+    pub web_search: WebSearchConfig,
     /// Canonical server-scoped `"{server_id}::{tool_name}"` allowlist keys.
     /// Bare tool names without a server scope are rejected by [`Self::sanitize`].
     pub always_allow_tools: Vec<String>,
+    /// SHA-256 fingerprint of what the user approved, per
+    /// [`Self::always_allow_tools`] key: the tool input schema and the server
+    /// transport, as in [`crate::McpToolSpec::saved_grant_binding`].
+    ///
+    /// Owned by the engine, which ignores the value in
+    /// [`AppCommand::SavePreferences`]. A key without a fingerprint (saved by an
+    /// older version, for example) never grants auto-approval.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub always_allow_schema_fingerprints: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_provider_id: Option<ProviderId>,
     pub active_provider: ProviderKind,
@@ -262,7 +303,9 @@ impl Default for AppPreferences {
             keep_in_tray: false,
             response_header_timeout_secs: DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS,
             knowledge_embeddings: KnowledgeEmbeddingConfig::default(),
+            web_search: WebSearchConfig::default(),
             always_allow_tools: Vec::new(),
+            always_allow_schema_fingerprints: BTreeMap::new(),
             active_provider_id: None,
             active_provider: ProviderKind::Anthropic,
             active_model_id: DEFAULT_MODEL_ID.into(),
@@ -273,7 +316,8 @@ impl Default for AppPreferences {
 
 impl AppPreferences {
     /// Clamps numeric fields to safe ranges and strips any unscoped or duplicate
-    /// entries from [`Self::always_allow_tools`].
+    /// entries from [`Self::always_allow_tools`], along with fingerprints that
+    /// no longer belong to a listed tool.
     pub fn sanitize(&mut self) {
         if !self.ui_font_scale.is_finite() {
             self.ui_font_scale = 1.0;
@@ -328,6 +372,7 @@ impl AppPreferences {
             MAX_RESPONSE_HEADER_TIMEOUT_SECS,
         );
         self.knowledge_embeddings.sanitize();
+        self.web_search.sanitize();
 
         let mut deduped = Vec::with_capacity(self.always_allow_tools.len());
         for raw in std::mem::take(&mut self.always_allow_tools) {
@@ -339,6 +384,9 @@ impl AppPreferences {
             }
         }
         self.always_allow_tools = deduped;
+        let listed_tools = &self.always_allow_tools;
+        self.always_allow_schema_fingerprints
+            .retain(|key, _| listed_tools.contains(key));
     }
 }
 
@@ -370,7 +418,7 @@ pub enum KnowledgeFileStatus {
     FolderRemoved,
 }
 
-/// Single retrieved knowledge passage citation attached to an assistant turn.
+/// Single knowledge passage or web page citation attached to an assistant turn.
 ///
 /// Saved with the reply in [`crate::Message::citations`]. The saved copy has the
 /// plain name of the folder and a shortened excerpt.
@@ -380,10 +428,11 @@ pub struct KnowledgeCitation {
     pub citation_index: usize,
     /// Owning knowledge folder identifier.
     pub folder_id: String,
-    /// Display name of the owning knowledge folder.
+    /// Display name of the owning knowledge folder, or `Web` for web citations.
     #[serde(default)]
     pub folder_name: String,
-    /// Forward-slash-normalized path relative to the knowledge folder root.
+    /// Forward-slash-normalized path relative to the knowledge folder root, or
+    /// the page title for web citations.
     pub relative_path: String,
     /// 1-indexed inclusive starting line number.
     pub start_line: usize,
@@ -393,6 +442,9 @@ pub struct KnowledgeCitation {
     pub excerpt: String,
     /// Combined hybrid retrieval score (higher is more relevant).
     pub score: f32,
+    /// Source page for web citations; `None` for local knowledge passages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
     /// Content hash of the whole file when it was indexed for this reply.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub file_hash: Option<String>,
@@ -407,55 +459,167 @@ impl KnowledgeCitation {
     /// after its file has changed, without keeping a second copy of the file.
     pub const MAX_SAVED_EXCERPT_CHARS: usize = 500;
 
-    /// Most citations accepted for one message of an imported file.
-    pub const MAX_PER_MESSAGE: usize = 31;
+    /// Highest citation number. Numbers continue after the web sources of earlier
+    /// messages, so they can be far above the number of sources of one reply.
+    pub const MAX_INDEX: usize = 1023;
+
+    /// Longest folder name, path, or page title in an export or import.
+    const MAX_PORTABLE_NAME_CHARS: usize = 1024;
+
+    /// Longest folder id or file hash in an export or import. Shale's own ones are
+    /// shorter than 40 characters.
+    const MAX_PORTABLE_ID_CHARS: usize = 128;
 
     /// Cuts `excerpt` to [`Self::MAX_SAVED_EXCERPT_CHARS`], ending it with `…`.
     pub fn shorten_excerpt(&mut self) {
-        let max = Self::MAX_SAVED_EXCERPT_CHARS;
-        if self.excerpt.chars().nth(max).is_some() {
-            self.excerpt = self.excerpt.chars().take(max - 1).chain(['…']).collect();
-        }
+        shorten(&mut self.excerpt, Self::MAX_SAVED_EXCERPT_CHARS);
     }
 
-    /// Whether [`Self::make_portable`] would leave this unchanged.
+    /// The citations of one message that can be written to a file for others, or
+    /// accepted from one, each made safe by [`Self::into_portable`].
+    ///
+    /// Numbers that Shale cannot have given are left out, and so is every repeated
+    /// number, because the number identifies a source within its reply. This also
+    /// limits a message to [`Self::MAX_INDEX`] citations.
     #[must_use]
-    pub fn is_portable(&self) -> bool {
-        let mut portable = self.clone();
-        portable.make_portable();
-        portable == *self
+    pub fn portable_list(citations: &[Self]) -> Vec<Self> {
+        let mut used = HashSet::new();
+        citations
+            .iter()
+            .filter(|cite| (1..=Self::MAX_INDEX).contains(&cite.citation_index))
+            .cloned()
+            .filter_map(Self::into_portable)
+            .filter(|cite| used.insert(cite.citation_index))
+            .collect()
     }
 
-    /// Makes the citation safe to write to a file for others, or to accept from
-    /// one: no path outside the folder, no long excerpt, and no score that JSON
-    /// cannot represent.
-    pub fn make_portable(&mut self) {
-        if !is_path_below_folder(&self.relative_path) {
-            self.relative_path = last_path_part(&self.relative_path);
+    /// Removes what must not leave this computer, or must not be trusted when it comes
+    /// from another one: paths outside the folder, all of a web address but its scheme
+    /// and host (the rest can be a secret link, see [`crate::Attachment::redacted_path`]),
+    /// invisible characters that can make one name look like another, overlong text,
+    /// and a score that JSON cannot represent.
+    ///
+    /// Returns `None` for a web page whose address is not a valid `http(s)` one.
+    /// Applying this twice gives the same result as once.
+    fn into_portable(mut self) -> Option<Self> {
+        // Characters are removed first, because they could hide a `..` from the path rule.
+        let name = single_line(&self.relative_path);
+        if let Some(url) = &self.url {
+            let origin = web_origin(&single_line(url)).filter(|origin| is_plain_origin(origin))?;
+            self.relative_path = title_without_address(&name, &origin);
+            self.url = Some(origin);
+            self.folder_id = BUILTIN_WEB_SERVER_ID.to_owned();
+            self.folder_name = "Web".to_owned();
+            self.file_hash = None;
+        } else {
+            self.relative_path = if is_path_below_folder(&name) {
+                name
+            } else {
+                last_path_part(&name)
+            };
+            self.folder_name = last_path_part(&single_line(&self.folder_name));
+            self.folder_id = single_line(&self.folder_id);
+            shorten(&mut self.folder_id, Self::MAX_PORTABLE_ID_CHARS);
+            self.file_hash = self.file_hash.filter(|hash| {
+                hash.len() <= Self::MAX_PORTABLE_ID_CHARS
+                    && hash.bytes().all(|byte| byte.is_ascii_hexdigit())
+            });
         }
-        self.folder_name = last_path_part(&self.folder_name);
+        shorten(&mut self.relative_path, Self::MAX_PORTABLE_NAME_CHARS);
+        shorten(&mut self.folder_name, Self::MAX_PORTABLE_NAME_CHARS);
+        self.excerpt
+            .retain(|c| matches!(c, '\n' | '\t') || !is_control_or_direction(c));
         self.shorten_excerpt();
         if !self.score.is_finite() {
             self.score = 0.0;
         }
+        Some(self)
     }
+}
+
+/// Cuts `text` to `max` characters, ending it with `…`.
+fn shorten(text: &mut String, max: usize) {
+    if text.chars().nth(max).is_some() {
+        *text = text.chars().take(max - 1).chain(['…']).collect();
+    }
+}
+
+/// Whether `c` is a control character, a line separator, or an invisible character that
+/// changes the direction of text, so that a name can look like another one.
+fn is_control_or_direction(c: char) -> bool {
+    c.is_control()
+        || matches!(
+            c,
+            '\u{061C}'
+                | '\u{200E}'
+                | '\u{200F}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202A}'..='\u{202E}'
+                | '\u{2066}'..='\u{2069}'
+        )
+}
+
+fn single_line(text: &str) -> String {
+    text.chars()
+        .filter(|c| !is_control_or_direction(*c))
+        .collect()
+}
+
+/// Whether `origin`, a `scheme://host[:port]`, has only characters that a host can have.
+fn is_plain_origin(origin: &str) -> bool {
+    // A DNS name has at most 253 characters.
+    origin.len() <= 300
+        && origin.split_once("://").is_some_and(|(_, host)| {
+            host.chars()
+                .all(|c| c.is_alphanumeric() || matches!(c, '.' | '-' | '_' | ':' | '[' | ']'))
+        })
+}
+
+/// Returns `title` without the rest of an address. A page without a title is named by its
+/// whole address, and a fetched page by its host and path.
+fn title_without_address(title: &str, origin: &str) -> String {
+    if title.trim().is_empty() {
+        return origin.to_owned();
+    }
+    if let Some(title_origin) = web_origin(title) {
+        return title_origin;
+    }
+    let authority = origin.split_once("://").map_or(origin, |(_, rest)| rest);
+    let host = match authority.rsplit_once(':') {
+        Some((host, port)) if port.bytes().all(|byte| byte.is_ascii_digit()) => host,
+        _ => authority,
+    };
+    match title.split_once('/') {
+        Some((start, _)) if start.eq_ignore_ascii_case(host) => format!("{start}/…"),
+        _ => title.to_owned(),
+    }
+}
+
+/// Removes `C:` from the start of a path part. On Windows, joining such a part replaces
+/// the whole path before it.
+fn without_drive(mut part: &str) -> &str {
+    while let [letter, b':', ..] = part.as_bytes()
+        && letter.is_ascii_alphabetic()
+    {
+        part = &part[2..];
+    }
+    part
 }
 
 /// Whether `path` is a plain `dir/file` path, in the form that indexing stores.
 /// Checked as text, because a file may come from another operating system.
 fn is_path_below_folder(path: &str) -> bool {
-    let is_drive = |part: &str| {
-        let bytes = part.as_bytes();
-        bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
-    };
     !path.contains('\\')
         && !path.starts_with("~/")
-        && !is_drive(path)
-        && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
+        && path
+            .split('/')
+            .all(|part| !matches!(part, "" | "." | "..") && without_drive(part) == part)
 }
 
 fn last_path_part(path: &str) -> String {
     path.split(['/', '\\'])
+        .map(without_drive)
         .rfind(|part| !matches!(*part, "" | "." | ".."))
         .unwrap_or_default()
         .to_owned()
@@ -643,6 +807,7 @@ pub enum AppCommand {
     },
     /// Streams an ephemeral Quick Ask response in place inside the Quick Ask overlay.
     RunQuickAsk {
+        window_id: WindowId,
         request_id: u64,
         prompt: String,
         provider_id: Option<ProviderId>,
@@ -650,10 +815,17 @@ pub enum AppCommand {
         model_id: String,
         params: ModelParams,
     },
-    /// Cancels the active in-place Quick Ask stream, if any.
-    CancelQuickAsk { request_id: Option<u64> },
+    /// Cancels `window_id`'s active in-place Quick Ask stream, if any. Other windows'
+    /// streams are never affected, even when `request_id` is `None`.
+    CancelQuickAsk {
+        window_id: WindowId,
+        request_id: Option<u64>,
+    },
     /// Promotes a Quick Ask (or Arena) exchange into a full persisted conversation.
+    ///
+    /// Also cancels `window_id`'s own in-flight Quick Ask stream, if any.
     PromoteQuickAsk {
+        window_id: WindowId,
         /// Optional pre-allocated conversation ID so the initiating window can
         /// correlate the resulting `ConversationLoaded` event without hijacking
         /// other open windows.
@@ -764,6 +936,13 @@ pub enum AppCommand {
         provider: ProviderKind,
         account: String,
     },
+    /// Stores a web search backend API key in the secret store (OS keychain, or memory for this session when it is unavailable).
+    SaveWebSearchKey {
+        backend: WebSearchBackend,
+        api_key: SecretKey,
+    },
+    /// Removes a web search backend API key from the OS keychain.
+    DeleteWebSearchKey { backend: WebSearchBackend },
     /// Exports a conversation to Markdown or JSON on disk.
     ExportConversation {
         conversation_id: ConversationId,
@@ -786,6 +965,10 @@ pub enum AppCommand {
     ImportAuto { source_path: String },
     /// Imports MCP servers and/or provider configs from an external app/IDE JSON file.
     ImportExternalConfig { source_path: String },
+    /// Imports an external app's config from its default location on this platform.
+    ///
+    /// The engine resolves the path because it depends on environment variables.
+    ImportDefaultExternalConfig { app: ExternalAppKind },
     /// Concurrently probes local loopback inference runtimes (Ollama, LM Studio, vLLM, etc.).
     DiscoverLocalRuntimes,
     /// Registers and indexes a local folder into the offline knowledge base.
@@ -817,6 +1000,9 @@ pub enum AppCommand {
     CheckForUpdates,
     /// Persists user workspace preferences under `ui.preferences.v1`.
     SavePreferences { preferences: AppPreferences },
+    /// Records that the user dismissed the startup notice `id`, so that it is not
+    /// shown again.
+    AcknowledgeStartupNotice { id: String },
     /// Activates an assistant preset for the current workspace context.
     SelectPreset { preset_id: PresetId },
     /// Creates or updates a custom assistant preset.
@@ -946,19 +1132,25 @@ pub enum CoreEvent {
     },
     /// Incremental streamed text delta for an in-place Quick Ask request.
     QuickAskDelta {
+        window_id: WindowId,
         request_id: u64,
         text_delta: String,
         reasoning_delta: Option<String>,
     },
     /// An in-place Quick Ask stream finished (completed or cancelled).
     QuickAskCompleted {
+        window_id: WindowId,
         request_id: u64,
         usage: Option<TokenUsage>,
         latency: Option<ResponseLatency>,
         status: MessageStatus,
     },
     /// An in-place Quick Ask stream failed with an actionable, secret-free error message.
-    QuickAskError { request_id: u64, error: String },
+    QuickAskError {
+        window_id: WindowId,
+        request_id: u64,
+        error: String,
+    },
     /// A global hotkey or external trigger requested opening and focusing Quick Ask.
     QuickAskTriggered,
     /// An MCP tool call requires explicit user approval before execution.
@@ -1029,7 +1221,10 @@ pub enum CoreEvent {
         chunks_indexed: usize,
         elapsed_ms: u64,
     },
-    /// Retrieved local knowledge citations attached to an assistant message.
+    /// Search backends that currently have a stored API key.
+    WebSearchKeysUpdated { configured: Vec<WebSearchBackend> },
+    /// Complete list of knowledge and web citations for an assistant message,
+    /// replacing any list sent earlier for the same message.
     KnowledgeCitationsLoaded {
         conversation_id: ConversationId,
         message_id: MessageId,
@@ -1115,4 +1310,120 @@ pub enum CoreEvent {
         title: String,
         message: String,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn portable(citation: KnowledgeCitation) -> Option<KnowledgeCitation> {
+        let once = citation.into_portable()?;
+        assert_eq!(once.clone().into_portable().as_ref(), Some(&once));
+        Some(once)
+    }
+
+    fn portable_path(path: &str) -> String {
+        portable(KnowledgeCitation {
+            relative_path: path.into(),
+            ..KnowledgeCitation::default()
+        })
+        .unwrap()
+        .relative_path
+    }
+
+    fn web(title: &str, url: &str) -> Option<(String, String)> {
+        let page = portable(KnowledgeCitation {
+            relative_path: title.into(),
+            url: Some(url.into()),
+            ..KnowledgeCitation::default()
+        })?;
+        Some((page.relative_path, page.url.unwrap()))
+    }
+
+    #[test]
+    fn portable_paths_stay_below_their_folder() {
+        assert_eq!(portable_path("docs/a b.md"), "docs/a b.md");
+        for (path, expected) in [
+            ("/etc/passwd", "passwd"),
+            ("a/../../b.md", "b.md"),
+            ("a/.\u{200E}./b.md", "b.md"),
+            (r"C:\Users\sam\b.md", "b.md"),
+            ("a/C:/b.md", "b.md"),
+            ("a/C:b.md", "b.md"),
+            ("a/C:D:", "a"),
+            ("..", ""),
+        ] {
+            assert_eq!(portable_path(path), expected, "{path}");
+        }
+    }
+
+    #[test]
+    fn portable_text_is_short_and_has_no_invisible_direction_changes() {
+        let long = "x".repeat(5_000);
+        let cleaned = portable(KnowledgeCitation {
+            folder_id: long.clone(),
+            folder_name: format!("do\u{202E}cs\n{long}"),
+            relative_path: format!("a\u{2066}\r\n.md{long}"),
+            excerpt: "one\n\ttwo\u{202E}\u{0}".into(),
+            file_hash: Some(long.replace('x', "0")),
+            ..KnowledgeCitation::default()
+        })
+        .unwrap();
+        assert!(cleaned.folder_name.starts_with("docsx"));
+        assert!(cleaned.relative_path.starts_with("a.mdx"));
+        assert_eq!(cleaned.excerpt, "one\n\ttwo");
+        assert_eq!(cleaned.folder_id.chars().count(), 128);
+        assert_eq!(cleaned.folder_name.chars().count(), 1024);
+        assert_eq!(cleaned.relative_path.chars().count(), 1024);
+        assert_eq!(cleaned.file_hash, None);
+    }
+
+    #[test]
+    fn portable_web_pages_keep_their_title_and_only_the_host() {
+        let origin = "https://example.com";
+        for (title, expected) in [
+            ("AC/DC: a history", "AC/DC: a history"),
+            (" ", origin),
+            ("https://example.com/s/token", origin),
+            ("example.com/s/token", "example.com/…"),
+        ] {
+            assert_eq!(
+                web(title, "https://me:pw@example.com/s/token?key=1#x"),
+                Some((expected.into(), origin.into()))
+            );
+        }
+        assert_eq!(
+            web("localhost/a", "http://localhost:8080/a").unwrap(),
+            ("localhost/…".into(), "http://localhost:8080".into())
+        );
+        for url in [
+            "file:///etc/passwd",
+            "javascript:alert(1)",
+            "https://a>b/",
+            "",
+        ] {
+            assert_eq!(web("Title", url), None, "{url}");
+        }
+    }
+
+    #[test]
+    fn portable_lists_allow_high_numbers_but_no_repeated_or_impossible_ones() {
+        let numbers = |numbers: &[usize]| -> Vec<usize> {
+            let citations: Vec<_> = numbers
+                .iter()
+                .map(|&citation_index| KnowledgeCitation {
+                    citation_index,
+                    relative_path: "a.md".into(),
+                    ..KnowledgeCitation::default()
+                })
+                .collect();
+            KnowledgeCitation::portable_list(&citations)
+                .iter()
+                .map(|cite| cite.citation_index)
+                .collect()
+        };
+        assert_eq!(numbers(&[27, 32, 27, 0, 1023, 1024]), [27, 32, 1023]);
+        let many: Vec<usize> = (1..=100).collect();
+        assert_eq!(numbers(&many), many);
+    }
 }

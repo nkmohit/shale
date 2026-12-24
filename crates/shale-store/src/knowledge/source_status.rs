@@ -27,7 +27,7 @@ enum FileNow {
 }
 
 impl Store {
-    /// Sets [`KnowledgeCitation::file_status`] of each citation. Every file is
+    /// Sets [`KnowledgeCitation::file_status`] of each citation of a file. Every file is
     /// looked at once, however many citations name it, and is read only when its
     /// size or time differs from the index.
     ///
@@ -44,6 +44,10 @@ impl Store {
             .collect();
         let mut files: HashMap<(String, String), FileNow> = HashMap::new();
         for citation in citations {
+            if citation.url.is_some() {
+                // A web page, not a file.
+                continue;
+            }
             let Some(root) = roots.get(&citation.folder_id) else {
                 citation.file_status = KnowledgeFileStatus::FolderRemoved;
                 continue;
@@ -77,7 +81,13 @@ impl Store {
         let mut path = root.to_path_buf();
         for part in Path::new(relative_path).components() {
             match part {
-                Component::Normal(name) => path.push(name),
+                // Joining a drive such as `C:` would replace the whole path. No Windows
+                // file name contains a colon.
+                Component::Normal(name)
+                    if !(cfg!(windows) && name.to_string_lossy().contains(':')) =>
+                {
+                    path.push(name);
+                }
                 _ => return Ok(FileNow::Missing),
             }
         }

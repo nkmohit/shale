@@ -128,6 +128,9 @@ fn cited_files_are_reported_as_unchanged_changed_missing_or_unregistered() {
     citations.push(extra("other", "same.md", Some("00")));
     citations.push(extra(&folder_id, "../outside.md", Some("00")));
     citations.push(extra(&folder_id, "same.md", None));
+    let mut page = extra("shale_web", "Page title", None);
+    page.url = Some("https://example.com/a".into());
+    citations.push(page);
 
     fs::write(kb.join("sub/edited.md"), "zirconium notes, rewritten\n").unwrap();
     fs::write(kb.join("emptied.md"), "").unwrap();
@@ -141,6 +144,7 @@ fn cited_files_are_reported_as_unchanged_changed_missing_or_unregistered() {
         store.check_citation_files(&mut citations).unwrap();
         for citation in &citations {
             let expected = match (citation.relative_path.as_str(), &citation.file_hash) {
+                _ if citation.url.is_some() => KnowledgeFileStatus::Unknown,
                 _ if citation.folder_id == "other" => KnowledgeFileStatus::FolderRemoved,
                 ("same.md", Some(_)) => KnowledgeFileStatus::Unchanged,
                 ("same.md", None) => KnowledgeFileStatus::Unknown,
@@ -229,4 +233,59 @@ fn importing_an_export_keeps_its_sources_and_cleans_a_forged_one() {
         imported.get(reply).unwrap().citations[0].relative_path,
         "passwd"
     );
+}
+
+/// Numbers continue after the web sources of earlier messages in a chat.
+#[test]
+fn exports_keep_sources_with_high_numbers_and_web_pages() {
+    let mut page = citation(33, "AC/DC `live`");
+    page.folder_id = "shale_web".into();
+    page.folder_name = "Web".into();
+    page.file_hash = None;
+    page.url = Some("https://example.com/s/secret-token?key=1".into());
+    let (tree, reply) = cited_tree(vec![citation(32, "guide/setup.md"), page.clone()]);
+
+    let markdown = export_conversation_markdown(&tree);
+    assert!(
+        markdown.contains(
+            "**Sources**\n\n- [32] `docs/guide/setup.md:3-9`\n- [33] `AC/DC 'live'` <https://example.com>\n"
+        ),
+        "{markdown}"
+    );
+    let json = export_conversation_json(&tree).unwrap();
+    assert!(!json.contains("secret-token"));
+
+    let dir = tempdir().unwrap();
+    let file = dir.path().join("chat.json");
+    let import = |json: &str| {
+        fs::write(&file, json).unwrap();
+        let store = mem_store();
+        import_auto_file(&store, &file, ImportOptions::default()).unwrap();
+        let tree = store.load_tree(tree.conversation().id).unwrap();
+        tree.get(reply).unwrap().citations.clone()
+    };
+    page.url = Some("https://example.com".into());
+    assert_eq!(import(&json), [citation(32, "guide/setup.md"), page]);
+    let forged = json.replace("https://example.com", "file:///etc/passwd");
+    assert_ne!(forged, json);
+    assert_eq!(import(&forged), [citation(32, "guide/setup.md")]);
+}
+
+#[test]
+fn a_conversation_with_damaged_sources_still_opens() {
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("shale.db");
+    let store = Store::open(&path, Arc::new(MemorySecretStore::new())).unwrap();
+    let (tree, reply) = cited_tree(vec![citation(1, "guide/setup.md")]);
+    store.save_tree(&tree).unwrap();
+    for damaged in ["[{", "{}", r#"[{"citation_index":"one"}]"#] {
+        rusqlite::Connection::open(&path)
+            .unwrap()
+            .execute("UPDATE messages SET citations_json = ?1", [damaged])
+            .unwrap();
+        let loaded = store.load_tree(tree.conversation().id).unwrap();
+        let message = loaded.get(reply).unwrap();
+        assert_eq!(message.content, "42 bytes [1].");
+        assert!(message.citations.is_empty(), "{damaged}");
+    }
 }

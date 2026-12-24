@@ -14,6 +14,7 @@ use tokio::runtime::Handle as RuntimeHandle;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
+use super::web_tools::last_web_source_number;
 use super::*;
 
 pub(super) fn knowledge_folder_to_summary(
@@ -134,6 +135,7 @@ fn cited_passage_to_citation(
         score: p.score,
         file_hash: Some(p.content_hash),
         file_status: KnowledgeFileStatus::Unknown,
+        url: None,
     }
 }
 
@@ -158,9 +160,9 @@ fn saved_folder_name(folder: shale_store::KnowledgeFolder, home: Option<&Path>) 
     if is_home { "~".into() } else { folder.name }
 }
 
-/// Saves the citations of a reply before it is generated, so that they survive a crash
-/// or a restart during the reply.
-async fn save_message_citations(
+/// Saves the citations of a reply before the text that uses them is generated, so that
+/// they survive a crash or a restart during the reply.
+pub(super) async fn save_message_citations(
     state: &Arc<EngineState>,
     message: &Message,
     suppress_events: &AtomicBool,
@@ -184,16 +186,21 @@ async fn save_message_citations(
             state.update_cached_message_citations(conversation_id, message_id, &message.citations);
         }
         Ok(Err(shale_store::StoreError::NotFound { .. })) if is_discarded() => {}
-        Ok(Err(err)) => state.report_persistence_error("Failed to save knowledge sources", err),
-        Err(err) => state.report_persistence_error("Saving knowledge sources failed", err),
+        Ok(Err(err)) => {
+            state.report_persistence_error("Failed to save the sources of a reply", err)
+        }
+        Err(err) => state.report_persistence_error("Saving the sources of a reply failed", err),
     }
 }
 
-/// Citations of every reply in `tree` that has some, oldest reply first.
+/// Citations of every finished reply in `tree` that has some, oldest reply first.
+///
+/// A reply that is still being written can get more web sources while its files are
+/// compared, so the result would replace the newer list with an old one.
 pub(super) fn cited_messages(tree: &ConversationTree) -> Vec<(MessageId, Vec<KnowledgeCitation>)> {
     let mut cited: Vec<&Message> = tree
         .all_messages()
-        .filter(|message| !message.citations.is_empty())
+        .filter(|message| !message.citations.is_empty() && !message.status.is_in_progress())
         .collect();
     cited.sort_by_key(|message| (message.created_at, message.id));
     cited
@@ -652,9 +659,9 @@ impl EngineState {
 /// Performs optional Local Knowledge RAG retrieval for a streaming turn.
 ///
 /// Injects prompt-injection-hardened `<retrieved_document>` citations into
-/// `params.system_prompt`, saves them with `assistant_msg`, and emits
-/// `KnowledgeCitationsLoaded`. Returns `false` if `cancel` fired while waiting for
-/// semantic query embeddings.
+/// `params.system_prompt`, saves them with `assistant_msg`, emits
+/// `KnowledgeCitationsLoaded`, and returns those citations. Returns `None` if `cancel`
+/// fired while waiting for semantic query embeddings.
 pub(super) async fn inject_knowledge_context(
     state: &Arc<EngineState>,
     assistant_msg: &mut Message,
@@ -663,7 +670,7 @@ pub(super) async fn inject_knowledge_context(
     cancel: &CancellationToken,
     suppress_events: &AtomicBool,
     persist_lock: &AsyncMutex<()>,
-) -> bool {
+) -> Option<Vec<KnowledgeCitation>> {
     let (conversation_id, message_id) = (assistant_msg.conversation_id, assistant_msg.id);
     let Some(query_text) = history
         .iter()
@@ -671,10 +678,10 @@ pub(super) async fn inject_knowledge_context(
         .find(|m| m.role == Role::User)
         .map(|m| m.content.clone())
     else {
-        return true;
+        return Some(Vec::new());
     };
     if query_text.trim().is_empty() {
-        return true;
+        return Some(Vec::new());
     }
 
     let store_check = Arc::clone(&state.store);
@@ -686,7 +693,7 @@ pub(super) async fn inject_knowledge_context(
             .unwrap_or(false);
 
     if !has_enabled_chunks {
-        return true;
+        return Some(Vec::new());
     }
 
     let semantic_query: Option<(String, Vec<f32>)> = if let Some(client) =
@@ -710,7 +717,7 @@ pub(super) async fn inject_knowledge_context(
                 res = client.embed(&query_slice) => Some(res),
             };
             if cancel.is_cancelled() {
-                return false;
+                return None;
             }
             match embed_outcome {
                 Some(Ok(mut vecs)) if vecs.len() == 1 => {
@@ -740,17 +747,23 @@ pub(super) async fn inject_knowledge_context(
         None
     };
 
+    // Web sources of earlier messages are sent again with their numbers, so this
+    // message's passages continue after them.
+    let numbers_in_use = last_web_source_number(history);
     let store = Arc::clone(&state.store);
     match tokio::task::spawn_blocking(move || {
         let sem_ref = semantic_query
             .as_ref()
             .map(|(model, vec)| (model.as_str(), vec.as_slice()));
-        let search_res = store.query_knowledge_with_semantic_vector(
+        let mut search_res = store.query_knowledge_with_semantic_vector(
             None,
             &query_text,
             DEFAULT_KNOWLEDGE_TOP_K,
             sem_ref,
         )?;
+        for passage in &mut search_res.passages {
+            passage.citation_index += numbers_in_use;
+        }
         let cited = format_cited_context(&search_res.passages, DEFAULT_KNOWLEDGE_CONTEXT_CHARS);
         let folder_names = if cited.passages.is_empty() {
             HashMap::new()
@@ -789,9 +802,10 @@ pub(super) async fn inject_knowledge_context(
                 state.emit(CoreEvent::KnowledgeCitationsLoaded {
                     conversation_id,
                     message_id,
-                    citations,
+                    citations: citations.clone(),
                 });
             }
+            return Some(citations);
         }
         Ok(Ok(_)) => {}
         Ok(Err(err)) => {
@@ -802,7 +816,7 @@ pub(super) async fn inject_knowledge_context(
         }
     }
 
-    true
+    Some(Vec::new())
 }
 
 #[cfg(test)]

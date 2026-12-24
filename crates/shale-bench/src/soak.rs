@@ -922,7 +922,12 @@ async fn run_single_soak_stream(
                         cancel.cancel();
                     }
                 }
-                Ok(CoalescedEvent::OutputStarted | CoalescedEvent::ToolCall { .. }) => {}
+                Ok(
+                    CoalescedEvent::OutputStarted
+                    | CoalescedEvent::ToolCall { .. }
+                    | CoalescedEvent::WebCitation(_)
+                    | CoalescedEvent::ReplayState { .. },
+                ) => {}
                 Ok(CoalescedEvent::Usage(u)) => {
                     usage = Some(u);
                 }
@@ -1090,7 +1095,12 @@ async fn run_arena_soak_session(
                             cancel_clone.cancel();
                         }
                     }
-                    Ok(CoalescedEvent::OutputStarted | CoalescedEvent::ToolCall { .. }) => {}
+                    Ok(
+                        CoalescedEvent::OutputStarted
+                        | CoalescedEvent::ToolCall { .. }
+                        | CoalescedEvent::WebCitation(_)
+                        | CoalescedEvent::ReplayState { .. },
+                    ) => {}
                     Ok(CoalescedEvent::Usage(u)) => usage = Some(u),
                     Ok(CoalescedEvent::Finished(s)) => {
                         terminal_outcome = ObservedStreamOutcome::Completed;

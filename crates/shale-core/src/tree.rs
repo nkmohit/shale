@@ -206,7 +206,7 @@ impl Attachment {
 }
 
 /// Returns `scheme://host[:port]` of an `http(s)` URL, or `None` for anything else.
-fn web_origin(url: &str) -> Option<String> {
+pub(crate) fn web_origin(url: &str) -> Option<String> {
     let (scheme, rest) = url.trim().split_once("://")?;
     let scheme = scheme.to_ascii_lowercase();
     if scheme != "http" && scheme != "https" {
@@ -330,7 +330,7 @@ pub struct Message {
     pub attachments: Vec<Attachment>,
     #[serde(default)]
     pub tool_calls: Vec<ToolCallRecord>,
-    /// Local Knowledge passages that were in the prompt of this reply.
+    /// Local Knowledge passages in the prompt of this reply, and web pages found for it.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub citations: Vec<KnowledgeCitation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

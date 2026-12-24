@@ -413,9 +413,12 @@ pub struct LateProbeReport {
     pub status: SecretBackendStatus,
     /// Number of credentials entered during the wait and now saved in the keychain.
     pub saved_keys: usize,
-    /// Account names (never values), sorted, whose session changes the keychain
-    /// rejected. Those changes stay in effect for this session only.
+    /// Account names (never values), sorted, whose new secrets the keychain
+    /// rejected. Those secrets stay in effect for this session only.
     pub unsaved_accounts: Vec<String>,
+    /// Account names, sorted, whose removal the keychain rejected. The session
+    /// treats those secrets as removed, but they are still in the keychain.
+    pub unremoved_accounts: Vec<String>,
 }
 
 type LateProbeObserver = Box<dyn FnOnce(LateProbeReport) + Send>;
@@ -508,6 +511,7 @@ impl ProbeInner {
                     status,
                     saved_keys: 0,
                     unsaved_accounts: Vec::new(),
+                    unremoved_accounts: Vec::new(),
                 }
             }
         };
@@ -534,6 +538,7 @@ impl ProbeInner {
         let mut applied = Vec::new();
         let mut saved_keys = 0;
         let mut unsaved_accounts = Vec::new();
+        let mut unremoved_accounts = Vec::new();
         for (account, change) in changes {
             let result = match &change {
                 Some(secret) => keychain.set(&account, secret),
@@ -550,11 +555,16 @@ impl ProbeInner {
                         error = %err,
                         "failed to move a session credential change to the OS keychain"
                     );
-                    unsaved_accounts.push(account);
+                    if change.is_some() {
+                        unsaved_accounts.push(account);
+                    } else {
+                        unremoved_accounts.push(account);
+                    }
                 }
             }
         }
         unsaved_accounts.sort();
+        unremoved_accounts.sort();
 
         // Switch backends before dropping the replayed changes: `get` looks at the
         // changes first, so every key stays readable throughout.
@@ -566,12 +576,14 @@ impl ProbeInner {
         tracing::info!(
             saved_keys,
             unsaved = unsaved_accounts.len(),
+            unremoved = unremoved_accounts.len(),
             "OS keychain became available after the probe timeout"
         );
         LateProbeReport {
             status: SecretBackendStatus::Keychain,
             saved_keys,
             unsaved_accounts,
+            unremoved_accounts,
         }
     }
 }
@@ -752,7 +764,7 @@ impl DeferredSecretStore {
 
     fn settle_timeout_locked(&self, guard: &mut ProbeState) -> SecretBackendStatus {
         let reason = format!(
-            "OS keychain probe timed out after {} ms; Shale will switch to the keychain if it responds later",
+            "OS keychain probe timed out after {} ms; if it responds later, Shale will switch to it, and changes made until then will replace what is stored there",
             self.inner.timeout.as_millis()
         );
         tracing::warn!(reason = %reason, "using volatile in-memory secret store");
@@ -869,6 +881,13 @@ impl SecretStore for DeferredSecretStore {
         }
         lock_ignoring_poison(&self.inner.session_changes).remove(account);
         Ok(())
+    }
+
+    fn is_session_only(&self, account: &str) -> bool {
+        matches!(
+            lock_ignoring_poison(&self.inner.session_changes).get(account),
+            Some(Some(_))
+        )
     }
 
     fn begin_transaction(&self) -> Option<Box<dyn SecretTransaction + '_>> {
