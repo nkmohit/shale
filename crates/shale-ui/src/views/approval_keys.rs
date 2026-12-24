@@ -76,6 +76,11 @@ pub(super) struct ApprovalKeyGuard {
     used_since_modifier_press: bool,
     /// Whether the key press being handled may not answer a call.
     press_is_repeat: bool,
+    /// Whether the key press being handled comes from an approve or deny key that is still held
+    /// down from an earlier press.
+    press_is_held: bool,
+    /// Whether Enter has done its work and does nothing more until it was released.
+    ignores_held_enter: bool,
 }
 
 impl gpui_kit::Global for ApprovalKeyGuard {}
@@ -120,6 +125,15 @@ impl ApprovalKeyGuard {
             self.set_modifier(false);
         }
         self.press_is_repeat = false;
+        self.press_is_held = false;
+        if keystroke.key != "enter" && !keystroke.is_modifier_key() {
+            // Pressing another key ends the key repeat of Enter.
+            self.ignores_held_enter = false;
+        }
+        if let Some(down) = self.down.entry(&keystroke.key) {
+            self.press_is_held = platform_repeat.unwrap_or(*down);
+            self.ignores_held_enter &= self.press_is_held;
+        }
         let mut held_before = if self.modifier_down {
             self.down_before_modifier
         } else {
@@ -154,6 +168,31 @@ impl ApprovalKeyGuard {
     /// one.
     pub(super) fn press_is_repeat(&self) -> bool {
         self.press_is_repeat
+    }
+
+    /// Whether the key press being handled comes from a key that was not released since an earlier
+    /// press.
+    pub(super) fn press_is_held(&self) -> bool {
+        self.press_is_held
+    }
+
+    /// Treats the rest of the key press being handled like a held key, because the press has done
+    /// its work.
+    pub(super) fn use_up_press(&mut self) {
+        self.press_is_held = true;
+    }
+
+    /// Makes the current press of Enter the last one that counts until the key is released. For
+    /// presses that put something new under the focus, such as running a Command Palette entry.
+    pub(super) fn ignore_enter_until_release(&mut self) {
+        self.ignores_held_enter = true;
+    }
+
+    /// Whether the key press being handled must do nothing at all, see
+    /// [`Self::ignore_enter_until_release`]. Enter that is still held would otherwise act on
+    /// whatever came into its place, for example send the message that "Edit & Branch" loaded.
+    pub(super) fn press_is_swallowed(&self) -> bool {
+        self.press_is_held && self.ignores_held_enter
     }
 
     /// Whether pressing an approve or deny key now, after the modifier unless that is already
@@ -305,6 +344,30 @@ mod tests {
             ]),
             [false, true]
         );
+    }
+
+    #[test]
+    fn enter_held_after_a_palette_entry_is_swallowed_until_it_is_released() {
+        let mut guard = ApprovalKeyGuard::default();
+        guard.set_modifier(true);
+        guard.press(&key("enter"), true, None);
+        guard.ignore_enter_until_release();
+        assert!(!guard.press_is_swallowed());
+        // The repeats go on with and without the modifier.
+        for with_modifier in [true, false, true] {
+            guard.set_modifier(with_modifier);
+            guard.press(&key("enter"), with_modifier, None);
+            assert!(guard.press_is_swallowed());
+        }
+        guard.release(&key("enter"));
+        guard.press(&key("enter"), false, None);
+        assert!(!guard.press_is_swallowed());
+
+        // A release that nobody heard does not block Enter once the user types something else.
+        guard.ignore_enter_until_release();
+        guard.press(&key("a"), false, None);
+        guard.press(&key("enter"), false, None);
+        assert!(!guard.press_is_swallowed());
     }
 
     #[test]

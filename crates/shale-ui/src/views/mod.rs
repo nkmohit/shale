@@ -176,6 +176,16 @@ pub struct ShaleRootView {
     standalone_save: Option<ConversationId>,
     /// That save failed, so the answer on screen is the only copy and edits must not clear it.
     standalone_save_failed: bool,
+    /// Focus held when the Command Palette opened, for entries that act relative to it.
+    palette_previous_focus: Option<FocusHandle>,
+    /// Palette entry the user moved to with the arrow keys, or `None` while the default applies.
+    palette_choice: Option<overlays::PaletteAction>,
+    /// The tool call that was waiting for approval when the Command Palette opened. Its approve and
+    /// deny entries act on this call only.
+    palette_opened_for_tool_call: Option<ToolCallId>,
+    palette_scroll_handle: ScrollHandle,
+    /// Selected child and height of the palette list when it last scrolled to the selection.
+    palette_scrolled_to: Option<(Option<usize>, Pixels)>,
     pub(crate) sidebar_list_focus: FocusHandle,
     pub(crate) thread_focus: FocusHandle,
     pub(crate) inspector_focus: FocusHandle,
@@ -668,6 +678,11 @@ impl ShaleRootView {
             delete_confirm_previous_focus: None,
             standalone_save: None,
             standalone_save_failed: false,
+            palette_previous_focus: None,
+            palette_choice: None,
+            palette_opened_for_tool_call: None,
+            palette_scroll_handle: ScrollHandle::new(),
+            palette_scrolled_to: None,
             sidebar_list_focus,
             thread_focus,
             inspector_focus,
@@ -4590,12 +4605,16 @@ impl ShaleRootView {
 
     /// Opens the Command Palette overlay with a cleared query and focuses its search input.
     pub fn open_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.state.command_palette_open {
+            self.palette_previous_focus = window.focused(cx);
+        }
         self.close_model_picker(window, cx);
         self.state.global_search_open = false;
         self.state.keyboard_cheatsheet_open = false;
         self.state.command_palette_open = true;
+        self.palette_opened_for_tool_call = self.state.first_pending_tool_call_id();
         self.state.command_palette_query.clear();
-        self.state.command_palette_selected = 0;
+        self.reset_palette_selection();
         self.state.command_palette_no_match_feedback = false;
         self.palette_model_rows.take();
         let palette_input = self.ensure_palette_input(window, cx);
@@ -4613,7 +4632,7 @@ impl ShaleRootView {
         self.state.command_palette_open = false;
         self.palette_model_rows.take();
         self.state.command_palette_query.clear();
-        self.state.command_palette_selected = 0;
+        self.reset_palette_selection();
         self.state.command_palette_no_match_feedback = false;
         if let Some(palette_input) = &self.palette_input {
             palette_input.update(cx, |input, cx| {
@@ -5170,6 +5189,11 @@ impl ShaleRootView {
         cx: &mut Context<Self>,
     ) {
         let ks = &event.keystroke;
+        if ApprovalKeyGuard::current(cx).press_is_swallowed() {
+            // The keystroke interceptor stops this key, but GPUI still shows it to one listener.
+            cx.stop_propagation();
+            return;
+        }
         let plain = !ks.modifiers.control
             && !ks.modifiers.platform
             && !ks.modifiers.alt
@@ -6527,6 +6551,23 @@ impl ShaleRootView {
         cx.notify();
     }
 
+    /// Whether [`Self::stop_generation`] has a response, a paused tool call or a compaction to cancel.
+    pub(crate) fn can_stop_generation(&self) -> bool {
+        if self.state.quick_ask_open {
+            return self.state.quick_ask.is_streaming
+                || self.state.quick_ask.active_request_id.is_some();
+        }
+        match self.state.mode {
+            AppMode::Chat => {
+                self.state.is_streaming()
+                    || self.state.first_pending_tool_call().is_some()
+                    || self.state.compaction_in_progress
+            }
+            AppMode::Arena => self.state.is_arena_streaming(),
+            AppMode::Settings => false,
+        }
+    }
+
     pub(crate) fn stop_generation(&mut self, cx: &mut Context<Self>) {
         if self.state.quick_ask_open {
             self.cancel_quick_ask(cx);
@@ -6740,6 +6781,9 @@ impl ShaleRootView {
         ApprovalKeyGuard::update(cx, |guard| {
             guard.press(keystroke, with_modifier, platform_repeat);
         });
+        if ApprovalKeyGuard::current(cx).press_is_swallowed() {
+            cx.stop_propagation();
+        }
     }
 
     fn handle_capture_key_up(
