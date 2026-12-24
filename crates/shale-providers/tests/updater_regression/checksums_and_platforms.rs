@@ -538,3 +538,107 @@ async fn linux_updater_matches_short_arch_appimage_and_never_selects_zsync_only(
         ".zsync sidecar must never be selected as a downloadable release asset"
     );
 }
+
+#[tokio::test]
+async fn updater_offers_the_installed_package_format_for_the_matching_arch() {
+    // GitHub lists assets alphabetically, so the packages come before the tarball.
+    let suffixes = ["deb", "flatpak", "rpm", "tar.gz"];
+    let names: Vec<String> = [TARGET_LINUX_ARM64, TARGET_LINUX_X86_64]
+        .iter()
+        .flat_map(|target| suffixes.map(|suffix| format!("shale-0.4.0-{target}.{suffix}")))
+        .collect();
+    let signer = ReleaseSigner::new();
+    let base_holder: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
+    let mut app = Router::new();
+    // Each release carries its own signed manifest, because the checker refuses to
+    // report any release without one.
+    for (path, names) in [
+        ("all", names),
+        (
+            "tarball",
+            vec![format!("shale-0.4.0-{TARGET_LINUX_X86_64}.tar.gz")],
+        ),
+    ] {
+        let sums: String = names
+            .iter()
+            .map(|name| format!("{}  {name}\n", sha256_hex(name.as_bytes())))
+            .collect();
+        let signature = signer.sign(&sums, "v0.4.0");
+        let base_srv = Arc::clone(&base_holder);
+        app = app
+            .route(
+                &format!("/{path}/SHA256SUMS.txt"),
+                get(move || async move { sums }),
+            )
+            .route(
+                &format!("/{path}/SHA256SUMS.txt.minisig"),
+                get(move || async move { signature }),
+            )
+            .route(
+                &format!("/{path}"),
+                get(move || async move {
+                    let base = base_srv.lock().await.clone();
+                    let assets: Vec<_> = names
+                        .iter()
+                        .map(String::as_str)
+                        .chain(["SHA256SUMS.txt", "SHA256SUMS.txt.minisig"])
+                        .map(|name| {
+                            json!({
+                                "name": name,
+                                "browser_download_url": format!("{base}/{path}/{name}")
+                            })
+                        })
+                        .collect();
+                    axum::Json(json!({
+                        "tag_name": "v0.4.0",
+                        "html_url": format!("{base}/releases/tag/v0.4.0"),
+                        "assets": assets
+                    }))
+                }),
+            );
+    }
+    let base = spawn_mock(app).await;
+    *base_holder.lock().await = base.clone();
+
+    let selected = async |path: &str, target: &str, format: Option<LinuxPackageFormat>| {
+        let status = UpdateChecker::with_endpoint(format!("{base}/{path}"))
+            .expect("checker")
+            .with_release_public_key(&signer.public_key())
+            .expect("release key")
+            .with_target(target)
+            .with_package_format(format)
+            .check_latest_release("0.1.0")
+            .await
+            .expect("update check");
+        let UpdateStatus::UpdateAvailable(info) = status else {
+            panic!("expected UpdateAvailable");
+        };
+        info.asset_name
+    };
+
+    for target in [TARGET_LINUX_ARM64, TARGET_LINUX_X86_64] {
+        for (format, suffix) in [
+            (Some(LinuxPackageFormat::Deb), "deb"),
+            (Some(LinuxPackageFormat::Rpm), "rpm"),
+            (Some(LinuxPackageFormat::Flatpak), "flatpak"),
+            // An unpackaged installation must not be offered a package.
+            (None, "tar.gz"),
+        ] {
+            assert_eq!(
+                selected("all", target, format).await,
+                Some(format!("shale-0.4.0-{target}.{suffix}"))
+            );
+        }
+    }
+
+    // A release without the installed format offers no asset rather than another format.
+    assert_eq!(
+        selected(
+            "tarball",
+            TARGET_LINUX_X86_64,
+            Some(LinuxPackageFormat::Deb)
+        )
+        .await,
+        None
+    );
+}

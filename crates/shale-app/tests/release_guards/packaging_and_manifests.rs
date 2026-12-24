@@ -322,12 +322,22 @@ fn render_manifests_generates_multifile_winget_synced_for_prerelease_and_final()
 fn linux_release_builds_on_older_glibc_with_appstream_and_zsync() {
     let linux = job_block(RELEASE_WORKFLOW, "build-linux");
 
-    // Must target Ubuntu 22.04 (glibc 2.35) rather than ubuntu-latest (24.04 / glibc 2.39).
+    // Both architectures must target Ubuntu 22.04 (glibc 2.35) rather than
+    // ubuntu-latest (24.04 / glibc 2.39).
     assert!(
         linux
             .lines()
-            .any(|line| line.trim() == "runs-on: ubuntu-22.04"),
-        "build-linux must run on ubuntu-22.04 for older glibc compatibility:\n{linux}"
+            .any(|line| line.trim() == "runs-on: ${{ matrix.runner }}"),
+        "build-linux must run on the matrix runner:\n{linux}"
+    );
+    assert_eq!(
+        matrix_values(&linux, "target"),
+        ["x86_64-unknown-linux-gnu", "aarch64-unknown-linux-gnu"]
+    );
+    assert_eq!(
+        matrix_values(&linux, "runner"),
+        ["ubuntu-22.04", "ubuntu-22.04-arm"],
+        "build-linux must run on ubuntu-22.04 for older glibc compatibility"
     );
     assert!(
         !linux
@@ -358,7 +368,7 @@ fn linux_release_builds_on_older_glibc_with_appstream_and_zsync() {
         "build-linux must not reference legacy shale.desktop:\n{linux}"
     );
     assert!(
-        linux.contains("shale-${VERSION}-x86_64-unknown-linux-gnu.AppImage"),
+        linux.contains("shale-${VERSION}-${RUST_TARGET}.AppImage"),
         "build-linux must include the target triple in the AppImage filename:\n{linux}"
     );
     assert!(
@@ -445,6 +455,200 @@ fn linux_desktop_and_appstream_metadata_ids_match_and_ci_validates_them() {
         ci.contains("desktop-file-validate packaging/linux/dev.shale.app.desktop"),
         "CI must validate packaging/linux/dev.shale.app.desktop"
     );
+}
+
+/// Values of `key` in the `matrix.include` entries of a job, in order.
+fn matrix_values(job: &str, key: &str) -> Vec<String> {
+    let steps = job.find("    steps:").expect("job has no steps");
+    let prefix = format!("{key}: ");
+    job[..steps]
+        .lines()
+        .filter_map(|line| {
+            let trimmed = line.trim();
+            let entry = trimmed.strip_prefix("- ").unwrap_or(trimmed);
+            entry.strip_prefix(&prefix).map(str::to_owned)
+        })
+        .collect()
+}
+
+#[test]
+fn windows_release_builds_x86_64_and_arm64_natively() {
+    let windows = job_block(RELEASE_WORKFLOW, "build-windows");
+    assert_eq!(
+        matrix_values(&windows, "target"),
+        ["x86_64-pc-windows-msvc", "aarch64-pc-windows-msvc"]
+    );
+    assert_eq!(
+        matrix_values(&windows, "runner"),
+        ["windows-latest", "windows-11-arm"]
+    );
+    assert_eq!(matrix_values(&windows, "wix_arch"), ["x64", "arm64"]);
+}
+
+#[test]
+fn linux_packages_are_built_and_smoke_tested_before_upload() {
+    let linux = job_block(RELEASE_WORKFLOW, "build-linux");
+    let position = |needle: &str| {
+        linux
+            .find(needle)
+            .unwrap_or_else(|| panic!("build-linux must contain `{needle}`"))
+    };
+    let build = position("packaging/linux/build-packages.sh");
+    let smoke = position("packaging/linux/smoke-packages.sh");
+    let upload = position("actions/upload-artifact@");
+    assert!(build < smoke && smoke < upload);
+    for tool in ["cargo-deb", "cargo-generate-rpm"] {
+        assert!(
+            linux.lines().any(|line| line
+                .trim()
+                .starts_with(&format!("cargo install --locked {tool} --version "))),
+            "build-linux must install a pinned {tool}"
+        );
+    }
+
+    let smoke_script = read_repo_normalized("packaging/linux/smoke-packages.sh");
+    for format in ["deb", "rpm", "flatpak"] {
+        assert!(
+            smoke_script
+                .lines()
+                .any(|line| line.starts_with("smoke ") && line.contains(&format!(" {format} "))),
+            "smoke-packages.sh must install the {format} package"
+        );
+    }
+}
+
+#[test]
+fn flatpak_manifest_reuses_metainfo_and_requests_the_secret_service() {
+    let manifest = read_repo_normalized("packaging/linux/flatpak/dev.shale.app.yml");
+    assert_eq!(extract_yaml_scalar(&manifest, "id"), "dev.shale.app");
+    assert!(manifest.contains("- --talk-name=org.freedesktop.secrets\n"));
+    assert!(manifest.contains("usr/share/metainfo/dev.shale.app.metainfo.xml"));
+
+    // The workflow must install the runtime that the manifest names.
+    let runtime_version = extract_yaml_scalar(&manifest, "runtime-version");
+    let linux = job_block(RELEASE_WORKFLOW, "build-linux");
+    for runtime in ["org.freedesktop.Platform", "org.freedesktop.Sdk"] {
+        assert!(linux.contains(&format!("{runtime}//{runtime_version}")));
+    }
+}
+
+#[test]
+fn deb_and_rpm_install_the_same_files() {
+    let manifest = read_repo_normalized("crates/shale-app/Cargo.toml");
+    let installed = |table: &str| -> Vec<String> {
+        let start = manifest
+            .find(&format!("[{table}]"))
+            .unwrap_or_else(|| panic!("missing [{table}]"));
+        let assets = &manifest[start..];
+        let assets = &assets[assets.find("assets = [").expect("missing assets")..];
+        assets
+            .lines()
+            .skip(1)
+            .take_while(|line| *line != "]")
+            .map(|line| {
+                let source = line.split('"').nth(1).expect("quoted source path");
+                let (_, staged) = source
+                    .split_once("target/linux-package/")
+                    .expect("source must come from the staged tree");
+                staged.to_owned()
+            })
+            .collect()
+    };
+    let deb = installed("package.metadata.deb");
+    assert_eq!(deb, installed("package.metadata.generate-rpm"));
+    assert!(
+        deb.iter()
+            .any(|path| path == "usr/share/shale/package-format")
+    );
+}
+
+/// Shale starts these programs for voice on Linux. A package must bring in each of them, and the
+/// Flatpak, which cannot, must say so.
+#[test]
+fn linux_packages_recommend_the_programs_that_voice_starts() {
+    let backend = read_repo_normalized("crates/shale-app/src/voice/linux.rs");
+    let manifest = read_repo_normalized("crates/shale-app/Cargo.toml");
+    let deb = manifest
+        .lines()
+        .find(|line| line.starts_with("recommends = "))
+        .expect("deb recommendations");
+    let (_, rpm) = manifest
+        .split_once("[package.metadata.generate-rpm.recommends]")
+        .expect("rpm recommendations");
+    for (program, deb_package) in [
+        ("parecord", "pulseaudio-utils"),
+        ("paplay", "pulseaudio-utils"),
+        ("spd-say", "speech-dispatcher"),
+    ] {
+        assert!(backend.contains(&format!("\"{program}\"")), "{program}");
+        assert!(deb.contains(deb_package), "{deb_package}");
+        assert!(
+            rpm.contains(&format!("\"/usr/bin/{program}\" = \"*\"")),
+            "{program}"
+        );
+    }
+    // The fallbacks, for a system with ALSA only.
+    assert!(backend.contains("\"arecord\"") && backend.contains("\"aplay\""));
+    assert!(deb.contains("pulseaudio-utils | alsa-utils"));
+
+    let flatpak = read_repo_normalized("packaging/linux/flatpak/dev.shale.app.yml");
+    assert!(!flatpak.contains("- --socket=pulseaudio"));
+    assert!(read_repo_normalized("docs/VOICE.md").contains("not available in the Flatpak"));
+}
+
+/// The MSI and the ZIP hold only `shale.exe`, so it must not need the Visual C++ Redistributable.
+#[test]
+fn windows_release_links_the_c_runtime_statically() {
+    let windows = job_block(RELEASE_WORKFLOW, "build-windows");
+    assert!(windows.contains("RUSTFLAGS: \"-C target-feature=+crt-static\""));
+    assert!(windows.contains("(vcruntime|msvcp)140"));
+}
+
+#[test]
+fn publish_requires_every_artifact_before_writing_checksums() {
+    let publish = job_block(RELEASE_WORKFLOW, "publish");
+    let verify = publish
+        .find("release_guards.sh verify-artifacts")
+        .expect("publish must verify the artifact set");
+    let checksums = publish
+        .find("sha256sum -- *")
+        .expect("publish must write SHA256SUMS.txt");
+    assert!(verify < checksums);
+
+    let version = "0.2.0-rc.1";
+    let mut names = Vec::new();
+    for arch in ["aarch64", "x86_64"] {
+        for suffix in [
+            "-apple-darwin.app.tar.gz",
+            "-apple-darwin.dmg",
+            "-unknown-linux-gnu.tar.gz",
+            "-unknown-linux-gnu.AppImage",
+            "-unknown-linux-gnu.AppImage.zsync",
+            "-unknown-linux-gnu.deb",
+            "-unknown-linux-gnu.rpm",
+            "-unknown-linux-gnu.flatpak",
+            "-pc-windows-msvc.zip",
+            ".msi",
+        ] {
+            names.push(format!("shale-{version}-{arch}{suffix}"));
+        }
+    }
+    names.push(format!("shale-{version}-sbom.cdx.json"));
+    let dir = tempfile::tempdir().expect("create tempdir");
+    for name in &names {
+        fs::write(dir.path().join(name), "x").expect("write artifact");
+    }
+    let directory = dir.path().to_str().expect("UTF-8 tempdir");
+    assert_ok(&run(&["verify-artifacts", version, directory], &[]));
+
+    for name in &names {
+        let path = dir.path().join(name);
+        fs::write(&path, "").expect("truncate artifact");
+        let output = run(&["verify-artifacts", version, directory], &[]);
+        assert_failed(&output);
+        assert!(stderr(&output).contains(name.as_str()), "{name}");
+        fs::write(&path, "x").expect("restore artifact");
+    }
 }
 
 #[test]

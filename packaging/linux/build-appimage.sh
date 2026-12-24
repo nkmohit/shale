@@ -1,30 +1,45 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Build a Linux x86_64 AppImage for Shale.
+# Build a Linux AppImage for Shale on an x86_64 or aarch64 host.
 #
 # Usage:
 #   packaging/linux/build-appimage.sh [BINARY_PATH] [OUTPUT_PATH] [VERSION]
 #
 # Environment variables:
 #   APPIMAGETOOL         Path to an existing appimagetool binary.
-#   FETCH_APPIMAGETOOL   Set to 1 to download a pinned appimagetool-x86_64.AppImage when not on PATH.
+#   FETCH_APPIMAGETOOL   Set to 1 to download a pinned appimagetool for the host when not on PATH.
 #   APPIMAGETOOL_VERSION Pinned AppImage/appimagetool release tag (default: 1.9.1).
 #   APPIMAGETOOL_URL     Optional override download URL (requires explicit APPIMAGETOOL_SHA256).
 #   APPIMAGETOOL_SHA256  SHA-256 digest to verify the downloaded appimagetool binary
-#                        (defaults to the verified 1.9.1 release digest).
+#                        (defaults to the verified 1.9.1 release digest for the host).
 #   APPIMAGE_UPDATE_INFO Override AppImageUpdate update information string
-#                        (default: gh-releases-zsync|nkmohit|shale|latest|shale-*-x86_64-unknown-linux-gnu.AppImage.zsync).
+#                        (default: gh-releases-zsync|nkmohit|shale|latest|shale-*-<target triple>.AppImage.zsync).
 #   THIRD_PARTY_LICENSES Path to the cargo-about notice file. Defaults to
 #                        THIRD_PARTY_LICENSES at the repository root.
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 
+# The AppImage bundles libraries from the host, so it is always built for the
+# host architecture.
 DEFAULT_APPIMAGETOOL_VERSION="1.9.1"
-DEFAULT_APPIMAGETOOL_URL="https://github.com/AppImage/appimagetool/releases/download/${DEFAULT_APPIMAGETOOL_VERSION}/appimagetool-x86_64.AppImage"
-DEFAULT_APPIMAGETOOL_SHA256="ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"
-TARGET_TRIPLE="x86_64-unknown-linux-gnu"
+case "$(uname -m)" in
+  x86_64)
+    APPIMAGE_ARCH="x86_64"
+    DEFAULT_APPIMAGETOOL_SHA256="ed4ce84f0d9caff66f50bcca6ff6f35aae54ce8135408b3fa33abfc3cb384eb0"
+    ;;
+  aarch64 | arm64)
+    APPIMAGE_ARCH="aarch64"
+    DEFAULT_APPIMAGETOOL_SHA256="f0837e7448a0c1e4e650a93bb3e85802546e60654ef287576f46c71c126a9158"
+    ;;
+  *)
+    echo "error: unsupported architecture '$(uname -m)'" >&2
+    exit 1
+    ;;
+esac
+DEFAULT_APPIMAGETOOL_URL="https://github.com/AppImage/appimagetool/releases/download/${DEFAULT_APPIMAGETOOL_VERSION}/appimagetool-${APPIMAGE_ARCH}.AppImage"
+TARGET_TRIPLE="${APPIMAGE_ARCH}-unknown-linux-gnu"
 DEFAULT_UPDATE_INFO="gh-releases-zsync|nkmohit|shale|latest|shale-*-${TARGET_TRIPLE}.AppImage.zsync"
 
 BINARY_PATH="${1:-${REPO_ROOT}/target/release/shale}"
@@ -223,7 +238,7 @@ if [ -z "${TOOL}" ]; then
       DOWNLOAD_URL="${DEFAULT_APPIMAGETOOL_URL}"
       EXPECTED_SHA256="${APPIMAGETOOL_SHA256:-${DEFAULT_APPIMAGETOOL_SHA256}}"
     else
-      DOWNLOAD_URL="https://github.com/AppImage/appimagetool/releases/download/${TOOL_VERSION}/appimagetool-x86_64.AppImage"
+      DOWNLOAD_URL="https://github.com/AppImage/appimagetool/releases/download/${TOOL_VERSION}/appimagetool-${APPIMAGE_ARCH}.AppImage"
       EXPECTED_SHA256="${APPIMAGETOOL_SHA256:-}"
     fi
 
@@ -232,7 +247,7 @@ if [ -z "${TOOL}" ]; then
       exit 1
     fi
 
-    TOOL="${WORK_DIR}/appimagetool-x86_64.AppImage"
+    TOOL="${WORK_DIR}/appimagetool-${APPIMAGE_ARCH}.AppImage"
     curl -fsSL --retry 3 "${DOWNLOAD_URL}" -o "${TOOL}"
     echo "${EXPECTED_SHA256}  ${TOOL}" | sha256sum -c -
     chmod 0755 "${TOOL}"
@@ -253,7 +268,7 @@ rm -f "${ZSYNC_PATH}"
 # ${OUTPUT_ABS}.zsync alongside the AppImage.
 (
   cd "${OUTPUT_ABS_DIR}"
-  ARCH=x86_64 APPIMAGE_EXTRACT_AND_RUN=1 "${TOOL}" \
+  ARCH="${APPIMAGE_ARCH}" APPIMAGE_EXTRACT_AND_RUN=1 "${TOOL}" \
     -u "${UPDATE_INFO}" \
     "${APPDIR}" \
     "${OUTPUT_ABS}"

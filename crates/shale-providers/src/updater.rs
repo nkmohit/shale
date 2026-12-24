@@ -776,6 +776,42 @@ pub enum UpdateStatus {
     UpdateAvailable(ReleaseUpdateInfo),
 }
 
+/// Linux package that installed the running binary.
+///
+/// Such an installation must be updated with the same kind of package, so the
+/// checker offers it that file instead of the default AppImage or tarball.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LinuxPackageFormat {
+    /// Debian package (`.deb`).
+    Deb,
+    /// RPM package (`.rpm`).
+    Rpm,
+    /// Flatpak bundle (`.flatpak`).
+    Flatpak,
+}
+
+impl LinuxPackageFormat {
+    const ALL: [Self; 3] = [Self::Deb, Self::Rpm, Self::Flatpak];
+
+    /// Parses the `share/shale/package-format` marker that
+    /// `packaging/linux/build-packages.sh` writes into every package.
+    #[must_use]
+    pub fn from_marker(marker: &str) -> Option<Self> {
+        let marker = marker.trim();
+        Self::ALL
+            .into_iter()
+            .find(|format| &format.file_suffix()[1..] == marker)
+    }
+
+    const fn file_suffix(self) -> &'static str {
+        match self {
+            Self::Deb => ".deb",
+            Self::Rpm => ".rpm",
+            Self::Flatpak => ".flatpak",
+        }
+    }
+}
+
 /// Maps a Rust `target_os` and `target_arch` pair (as exposed by
 /// [`std::env::consts::OS`] and [`std::env::consts::ARCH`]) to the canonical
 /// Shale release target triple, or [`TARGET_UNKNOWN`] if unsupported.
@@ -1048,6 +1084,7 @@ pub struct UpdateChecker {
     allow_loopback_assets: bool,
     include_prereleases: bool,
     target: String,
+    package_format: Option<LinuxPackageFormat>,
     /// `None` when this build has no pinned release key; manifests are then
     /// rejected rather than trusted.
     release_key: Option<ReleaseKey>,
@@ -1152,6 +1189,7 @@ impl UpdateChecker {
             allow_loopback_assets: validated.is_loopback,
             include_prereleases: false,
             target: current_platform_target().to_owned(),
+            package_format: None,
             release_key: ReleaseKey::pinned()?,
             client,
         })
@@ -1162,6 +1200,14 @@ impl UpdateChecker {
     #[must_use]
     pub fn with_target(mut self, target: impl Into<String>) -> Self {
         self.target = target.into();
+        self
+    }
+
+    /// Restricts the selected asset to the package format that installed this
+    /// binary. `None` keeps the default choice: the AppImage or archive.
+    #[must_use]
+    pub fn with_package_format(mut self, format: Option<LinuxPackageFormat>) -> Self {
+        self.package_format = format;
         self
     }
 
@@ -1226,7 +1272,8 @@ impl UpdateChecker {
 
         let release_url = validate_endpoint_url(&payload.html_url, self.allow_loopback_assets)?.url;
 
-        let selected_asset = select_platform_asset(&payload.assets, &self.target);
+        let selected_asset =
+            select_platform_asset(&payload.assets, &self.target, self.package_format);
         let (asset_name, asset_url) = match selected_asset {
             Some(asset) => {
                 let valid_url =
@@ -1468,6 +1515,13 @@ fn is_sidecar_asset(name_lower: &str) -> bool {
         || name_lower.ends_with(".zsync")
 }
 
+/// Packages are only offered to installations that came from the same format.
+fn is_linux_package(name_lower: &str) -> bool {
+    LinuxPackageFormat::ALL
+        .iter()
+        .any(|format| name_lower.ends_with(format.file_suffix()))
+}
+
 fn linux_appimage_arch(target_lower: &str) -> Option<&'static str> {
     if target_lower == TARGET_LINUX_X86_64 {
         Some("x86_64")
@@ -1490,10 +1544,19 @@ fn matches_linux_appimage(name_lower: &str, target_lower: &str, arch: &str) -> b
 fn select_platform_asset<'a>(
     assets: &'a [GitHubReleaseAsset],
     target: &str,
+    package_format: Option<LinuxPackageFormat>,
 ) -> Option<&'a GitHubReleaseAsset> {
     let target_lower = target.trim().to_ascii_lowercase();
     if target_lower.is_empty() || target_lower == TARGET_UNKNOWN {
         return None;
+    }
+    if let Some(format) = package_format {
+        // No fallback to another format: an AppImage or tarball next to an
+        // installed package would leave two copies of Shale on the system.
+        return assets.iter().find(|asset| {
+            let name_lower = asset.name.to_ascii_lowercase();
+            name_lower.contains(&target_lower) && name_lower.ends_with(format.file_suffix())
+        });
     }
     if let Some(arch) = linux_appimage_arch(&target_lower)
         && let Some(appimage) = assets.iter().find(|asset| {
@@ -1506,7 +1569,9 @@ fn select_platform_asset<'a>(
     }
     assets.iter().find(|asset| {
         let name_lower = asset.name.to_ascii_lowercase();
-        !is_sidecar_asset(&name_lower) && name_lower.contains(&target_lower)
+        !is_sidecar_asset(&name_lower)
+            && !is_linux_package(&name_lower)
+            && name_lower.contains(&target_lower)
     })
 }
 

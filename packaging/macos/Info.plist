@@ -28,6 +28,12 @@
     <string>11.0</string>
     <key>NSHighResolutionCapable</key>
     <true/>
+    <key>NSDesktopFolderUsageDescription</key>
+    <string>Shale reads files and knowledge folders that you add from your Desktop, and saves exports there if you choose it.</string>
+    <key>NSDocumentsFolderUsageDescription</key>
+    <string>Shale reads files and knowledge folders that you add from your Documents folder, and saves exports there if you choose it.</string>
+    <key>NSDownloadsFolderUsageDescription</key>
+    <string>Shale saves exported conversations and artifacts to your Downloads folder, and reads files that you add from it.</string>
     <key>NSHumanReadableCopyright</key>
     <string>Copyright © Shale Contributors. Licensed under Apache-2.0.</string>
     <key>NSMicrophoneUsageDescription</key>

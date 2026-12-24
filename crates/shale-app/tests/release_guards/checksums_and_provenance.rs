@@ -97,12 +97,13 @@ fn publish_signs_the_manifest_then_attests_every_asset_before_releasing() {
             .find(needle)
             .unwrap_or_else(|| panic!("publish job is missing `{needle}`"))
     };
-    let checksums = position("sha256sum > SHA256SUMS.txt");
+    let checksums = position("mv \"${RUNNER_TEMP}/SHA256SUMS.txt\" release-assets/SHA256SUMS.txt");
     let sign = position("sign_checksums.sh release-assets/SHA256SUMS.txt");
     let render = position("render_manifests.py");
     let attest = position("actions/attest-build-provenance@");
     let release = position("softprops/action-gh-release@");
-    assert!(checksums < sign && sign < render && render < attest && attest < release);
+    // The rendered manifests are published too, so they must be in the signed list.
+    assert!(render < checksums && checksums < sign && sign < attest && attest < release);
 
     assert!(publish.contains("id-token: write"));
     assert!(publish.contains("attestations: write"));

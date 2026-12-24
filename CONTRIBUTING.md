@@ -32,10 +32,12 @@ sudo apt-get install -y \
 
 For running headless UI rendering or benchmark tests on a machine without a physical GPU or display server, also install `xvfb` and run with `xvfb-run -a`. For `shale-bench ci --app-gates`, use `xvfb-run -a -s "-screen 0 1280x1024x24 -noreset"`: without `-noreset`, Xvfb resets whenever its last client disconnects and can drop an app that is still connecting.
 
+To build the `.deb`, `.rpm`, and Flatpak packages, install `cargo-deb`, `cargo-generate-rpm`, `flatpak-builder`, `appstream`, and `desktop-file-utils`, then run `packaging/linux/build-packages.sh <binary> <output dir> <version>`. Set `PACKAGE_FORMATS="deb rpm"` to skip the Flatpak. `packaging/linux/smoke-packages.sh` installs the results in clean Docker containers and runs `shale --version`. The release workflow does both for `x86_64` and `aarch64`.
+
 ### Windows
 
-- Install the **Visual Studio Build Tools** (Desktop development with C++ workload, MSVC `x64` toolchain, Windows 10/11 SDK).
-- Install the Rust `x86_64-pc-windows-msvc` target (default via `rustup`).
+- Install the **Visual Studio Build Tools** (Desktop development with C++ workload, MSVC `x64` or `ARM64` toolchain, Windows 10/11 SDK). ARM64 builds also need LLVM `clang` on `PATH`.
+- Install the Rust `x86_64-pc-windows-msvc` or `aarch64-pc-windows-msvc` target (default via `rustup`).
 - Optional: install WiX Toolset (`dotnet tool install --global wix --version 5.0.2`, the version pinned in `packaging/scripts/install-pinned-wix.ps1`) if you want to build the `.msi` installer locally using `packaging/windows/shale.wxs`.
 - `crates/shale-app/build.rs` embeds `packaging/windows/shale.ico` and the version information into `shale.exe` with the Windows SDK resource compiler. After changing the mark in `packaging/scripts/generate_icons.py`, regenerate the icon with `python packaging/scripts/generate_icons.py --ico packaging/windows/shale.ico`.
 
@@ -135,11 +137,11 @@ ci: add cross-platform release packaging workflow
 
 ## Release Signing
 
-Tagged releases publish `SHA256SUMS.txt` with a minisign signature that the in-app update checker verifies. Release tags fail before any build starts until the maintainer has done this once:
+Tagged releases publish `SHA256SUMS.txt` with a minisign signature that the in-app update checker verifies. A release tag cannot be published until the maintainer has done this once. Without the public key it fails before any build starts, and without the secrets it fails in `publish`:
 
 1. Install [minisign](https://jedisct1.github.io/minisign/) 2.0 or newer and create a password-protected Ed25519 key pair outside the repository: `minisign -G -E -p minisign.pub -s minisign.key`. Keep an offline backup of the secret key.
 2. Commit the public key: replace `crates/shale-providers/release-signing.pub` with `minisign.pub`.
-3. Create a GitHub environment named exactly `release` (**Settings → Environments**), turn on **Required reviewers**, and add the maintainer. Do this before pushing a tag: GitHub creates a missing environment by itself when a job names it, and that one has no reviewer.
+3. Create a GitHub environment named exactly `release` (**Settings → Environments**), turn on **Required reviewers**, and add the maintainer. Under **Deployment branches and tags**, allow only tags that match `v*`. Do this before pushing a tag: GitHub creates a missing environment by itself when a job names it, and that one has no reviewer.
 4. Add both secrets to that environment: `MINISIGN_SECRET_KEY` (the full contents of `minisign.key`) and `MINISIGN_PASSWORD`. If either already exists as a repository or organization secret, delete it there. Any workflow run on a pushed tag or branch can read those copies.
 
 Only the `publish` job, which signs the manifest, uses the `release` environment. On a tag push it waits until the reviewer approves it, so a pushed tag alone cannot reach the key. Before approving, check that the tag points at a reviewed commit on `main`, because the tagged commit supplies the workflow and scripts that receive the key.
@@ -155,4 +157,4 @@ Shale is licensed under the **Apache License, Version 2.0** ([LICENSE](LICENSE))
 - By submitting a pull request, you agree that your contribution is licensed under Apache-2.0.
 - **Clean-room rule:** Never copy, paste, or adapt code from copyleft (`GPL`, `AGPL`, `SSPL`) or proprietary / unlicensed projects into Shale. All implementations must be original or derived solely from permissive, Apache-2.0-compatible sources with proper attribution.
 - **Dependency license hygiene:** Before adding a new Cargo dependency, verify its license is compatible with Apache-2.0 (e.g. `Apache-2.0`, `MIT`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `BSL-1.0`, or unmodified `MPL-2.0`). Dependencies that are solely `GPL`, `AGPL`, or `SSPL` are not permitted.
-- **Automated enforcement:** CI runs `cargo deny check -D advisory-not-detected licenses advisories bans sources` (`deny.toml`). An advisory exemption that no longer matches a locked crate fails the check, so remove it from `deny.toml`. GPL, AGPL, and SSPL are rejected because they are absent from the allow list. Release archives, the macOS bundle, the Windows MSI and zip, and the AppImage include a `THIRD_PARTY_LICENSES` notice generated by `cargo-about`. The AppImage also ships license files for the shared libraries it bundles.
+- **Automated enforcement:** CI runs `cargo deny check -D advisory-not-detected licenses advisories bans sources` (`deny.toml`). An advisory exemption that no longer matches a locked crate fails the check, so remove it from `deny.toml`. GPL, AGPL, and SSPL are rejected because they are absent from the allow list. Release archives, the macOS bundle, the Windows MSI and zip, the AppImage, and the `.deb`, `.rpm`, and Flatpak packages include a `THIRD_PARTY_LICENSES` notice generated by `cargo-about`. The AppImage also ships license files for the shared libraries it bundles.

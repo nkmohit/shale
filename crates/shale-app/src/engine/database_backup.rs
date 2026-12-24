@@ -7,7 +7,7 @@ use shale_core::{CoreEvent, NotificationLevel};
 use shale_store::{StoreResult, cancel_pending_restore, prepare_restore};
 
 use super::EngineState;
-use super::import_export::default_export_dir;
+use super::import_export::{default_export_dir, sandbox_refusal};
 
 pub(super) async fn handle_backup_database(state: &Arc<EngineState>) {
     let store = Arc::clone(&state.store);
@@ -16,7 +16,16 @@ pub(super) async fn handle_backup_database(state: &Arc<EngineState>) {
         chrono::Local::now().format("%Y-%m-%d-%H%M%S")
     );
     let destination = default_export_dir(state.config.export_dir_override.as_deref()).join(name);
-    let result = tokio::task::spawn_blocking(move || store.backup_to_path(&destination)).await;
+    let flatpak_sandbox = state.config.flatpak_sandbox;
+    let result = tokio::task::spawn_blocking(move || {
+        if flatpak_sandbox {
+            return Err(sandbox_refusal(
+                "the Flatpak version of Shale cannot reach your Downloads folder",
+            ));
+        }
+        store.backup_to_path(&destination)
+    })
+    .await;
     match result {
         Ok(Ok(report)) => state.notify(
             NotificationLevel::Success,
