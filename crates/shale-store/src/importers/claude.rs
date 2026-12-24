@@ -16,33 +16,31 @@ use super::common::{
     extract_content_and_reasoning, extract_content_blocks, extract_model_name, extract_str,
     infer_provider, parse_role, parse_timestamp,
 };
+use super::raw_json::{list_items, object_fields, parse_part, parse_root};
 use super::types::ImportReport;
 
 pub(super) fn parse_claude(
     text: &str,
     report: &mut ImportReport,
 ) -> StoreResult<Vec<ParsedConversation>> {
-    let root: Value = serde_json::from_str(text)
-        .map_err(|e| StoreError::Import(format!("invalid Claude export JSON: {e}")))?;
-
-    let items: Vec<&Value> = match &root {
-        Value::Array(arr) => arr.iter().collect(),
-        Value::Object(obj) => {
-            if let Some(arr) = obj.get("conversations").and_then(Value::as_array) {
-                arr.iter().collect()
-            } else {
-                vec![&root]
-            }
+    let format = report.format;
+    let root = parse_root(text, format)?;
+    let items = if let Some(items) = list_items(root, format)? {
+        items
+    } else if let Some(fields) = object_fields(root, format)? {
+        match fields.get("conversations") {
+            Some(list) => list_items(list, format)?.unwrap_or_else(|| vec![root]),
+            None => vec![root],
         }
-        _ => {
-            return Err(StoreError::Import(
-                "Claude export must be a JSON array or conversation object".to_owned(),
-            ));
-        }
+    } else {
+        return Err(StoreError::Import(
+            "Claude export must be a JSON array or conversation object".to_owned(),
+        ));
     };
 
     let mut out = Vec::with_capacity(items.len());
     for item in items {
+        let item = parse_part(item, format)?;
         let Some(obj) = item.as_object() else {
             report.skipped += 1;
             report.push_warning("skipped non-object entry in Claude export");
