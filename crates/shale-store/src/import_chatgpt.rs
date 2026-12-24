@@ -742,11 +742,12 @@ fn stream_conversations(
         json: Vec::new(),
     };
     let mut position = 0;
-    let is_empty_array = is_array && skip_bom_and_whitespace(&mut values.reader)? == Some(b']');
-    if is_empty_array {
+    let mut has_next = true;
+    if is_array && skip_bom_and_whitespace(&mut values.reader)? == Some(b']') {
         values.reader.consume(1);
+        has_next = false;
     }
-    while !is_empty_array {
+    while has_next {
         position += 1;
         let entry = match values.read_value()? {
             Scanned::Cancelled => return Ok(true),
@@ -770,7 +771,7 @@ fn stream_conversations(
             }
             Some(b']') => {
                 values.reader.consume(1);
-                break;
+                has_next = false;
             }
             _ => return Err(invalid("`,` or `]` after a conversation")),
         }
