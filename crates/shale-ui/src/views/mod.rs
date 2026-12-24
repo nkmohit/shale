@@ -2330,20 +2330,35 @@ impl ShaleRootView {
     }
 
     /// Restores built-in presets to their shipped defaults without removing custom presets.
+    ///
+    /// The bound MCP servers and shortcuts of existing presets stay. The defaults bind no
+    /// server and use slots 1 to 5, so restoring them would lift limits the user relies on
+    /// and take shortcuts from other presets.
     pub(crate) fn reset_builtin_presets(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let builtins = builtin_presets();
-        for builtin in &builtins {
+        let restored_count = builtins.len();
+        for mut builtin in builtins {
+            let presets = &self.state.presets;
+            if let Some(current) = presets.iter().find(|p| p.id == builtin.id) {
+                builtin
+                    .enabled_mcp_servers
+                    .clone_from(&current.enabled_mcp_servers);
+                builtin.hotkey_slot = current.hotkey_slot;
+            } else if presets.iter().any(|p| p.hotkey_slot == builtin.hotkey_slot) {
+                // A deleted built-in returns without its shortcut if that is in use now.
+                builtin.hotkey_slot = None;
+            }
             self.state.store_preset(builtin.clone());
-            self.emit_command(AppCommand::SavePreset {
-                preset: builtin.clone(),
-            });
+            self.emit_command(AppCommand::SavePreset { preset: builtin });
         }
         self.sync_model_param_widgets(window, cx);
         self.persist_preferences();
         self.state.push_notification(
             NotificationLevel::Success,
             "Built-in presets restored",
-            format!("Restored {} default presets.", builtins.len()),
+            format!(
+                "Restored {restored_count} default presets. Bound MCP servers and shortcuts were not changed."
+            ),
         );
         cx.notify();
     }

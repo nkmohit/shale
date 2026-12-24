@@ -2935,7 +2935,8 @@ impl ShaleUiState {
     }
 
     /// Removes a preset. If it was active, no preset is active afterwards, and its prompt and
-    /// parameters are no longer sent.
+    /// parameters are no longer sent. A notice tells the user when that also ends a limit on
+    /// MCP servers.
     pub fn remove_preset(&mut self, preset_id: PresetId) {
         let Some(index) = self.presets.iter().position(|p| p.id == preset_id) else {
             return;
@@ -2944,6 +2945,16 @@ impl ShaleUiState {
         if self.active_preset_id == Some(preset_id) {
             self.active_preset_id = None;
             self.replace_preset_params(&removed.applied_params(), &ModelParams::default());
+            if !removed.enabled_mcp_servers.is_empty() {
+                self.push_notification(
+                    NotificationLevel::Warning,
+                    "MCP server limit ended",
+                    format!(
+                        "The deleted preset \"{}\" limited which MCP servers chats could use. New messages can now use every enabled server. To limit them again, select a preset with bound servers.",
+                        removed.name
+                    ),
+                );
+            }
         }
     }
 

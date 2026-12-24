@@ -107,7 +107,7 @@ An [Assistant Preset](KEYBINDINGS.md#assistant-presets) can limit which servers 
 - **One or more servers selected**: the model gets only the tools of those servers. Shale checks again after a call is approved and before it is sent, so a server that you unbind while a reply is running is not called, even if the tool has an **Always allow** grant.
 - **A selected server that you later delete** still counts. The preset does not fall back to the other servers until you unbind the deleted one.
 
-The preset that is active when you send the message applies to the whole reply. With no active preset, every enabled server is available. Arena and Quick Ask answers do not use MCP tools. A Quick Ask prompt that continues as a chat follows the active preset.
+The preset that is active when you send the message applies to the whole reply. With no active preset, every enabled server is available, and Shale shows a notice when deleting the active preset ends a limit. All windows share the active preset, so selecting another one in a second window also changes the limit in the first. **Reset Built-ins** keeps the bound servers and shortcuts of your presets. The built-in web tools are not part of a binding and follow the web search switch. Arena and Quick Ask answers do not use MCP tools. A Quick Ask prompt that continues as a chat follows the active preset.
 
 ---
 

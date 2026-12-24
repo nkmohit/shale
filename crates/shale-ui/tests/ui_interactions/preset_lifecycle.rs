@@ -85,6 +85,83 @@ fn deleting_the_active_preset_stops_using_its_prompt(cx: &mut TestAppContext) {
     );
 }
 
+/// The limit on MCP servers must not end without a word, in any window.
+#[test]
+fn deleting_the_active_preset_says_that_its_server_limit_ended() {
+    let limit_notices = |state: &ShaleUiState| {
+        state
+            .notifications
+            .iter()
+            .filter(|toast| toast.title == "MCP server limit ended")
+            .map(|toast| toast.count)
+            .sum::<usize>()
+    };
+    let unlimited = french_preset();
+    let mut limited = unlimited.clone();
+    limited.enabled_mcp_servers = vec!["files".into()];
+    for (preset, expected) in [(&unlimited, 0), (&limited, 1)] {
+        let deleted_event = || CoreEvent::PresetsUpdated {
+            presets: Vec::new(),
+            active_preset_id: None,
+        };
+
+        let mut this_window = presets_page_state(preset);
+        this_window.remove_preset(preset.id);
+        let _ = this_window.apply_core_event(deleted_event());
+        assert_eq!(limit_notices(&this_window), expected);
+
+        let mut other_window = presets_page_state(preset);
+        let _ = other_window.apply_core_event(CoreEvent::PresetsUpdated {
+            presets: vec![preset.clone()],
+            active_preset_id: Some(preset.id),
+        });
+        let _ = other_window.apply_core_event(deleted_event());
+        assert_eq!(limit_notices(&other_window), expected);
+    }
+}
+
+#[gpui_kit::test]
+fn resetting_builtins_keeps_server_limits_and_shortcuts(cx: &mut TestAppContext) {
+    let mut custom = french_preset();
+    custom.hotkey_slot = Some(2);
+    let mut state = presets_page_state(&custom);
+    let builtins = shale_core::builtin_presets();
+    // The first built-in is edited, and the second was deleted before its slot was reused.
+    state.presets.retain(|p| p.id != builtins[1].id);
+    let edited = state
+        .presets
+        .iter_mut()
+        .find(|p| p.id == builtins[0].id)
+        .unwrap();
+    edited.system_prompt = "Edited".into();
+    edited.enabled_mcp_servers = vec!["files".into()];
+    edited.hotkey_slot = Some(9);
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("settings-reset-builtin-presets-btn", cx);
+        window.render_frame(cx);
+        let presets = &view.read(cx).state().presets;
+        let find = |id: PresetId| presets.iter().find(|p| p.id == id).unwrap();
+        assert_eq!(find(custom.id).hotkey_slot, Some(2));
+        assert_eq!(find(builtins[1].id).hotkey_slot, None);
+    })
+    .unwrap();
+
+    let commands = commands.lock().unwrap();
+    let saved = commands
+        .iter()
+        .find_map(|c| match c {
+            AppCommand::SavePreset { preset } if preset.id == builtins[0].id => Some(preset),
+            _ => None,
+        })
+        .unwrap();
+    assert_eq!(saved.system_prompt, builtins[0].system_prompt);
+    assert_eq!(saved.enabled_mcp_servers, ["files"]);
+    assert_eq!(saved.hotkey_slot, Some(9));
+}
+
 /// Another window learns about the change only through `PresetsUpdated`.
 #[test]
 fn preset_changes_from_another_window_apply_without_replacing_overrides() {
