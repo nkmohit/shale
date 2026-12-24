@@ -15,6 +15,8 @@ pub mod config_import;
 mod convert;
 pub mod embeddings;
 pub mod error;
+#[doc(hidden)]
+pub mod fuzzing;
 pub mod gemini;
 mod html_text;
 mod http;

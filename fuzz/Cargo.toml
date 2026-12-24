@@ -20,6 +20,7 @@ libfuzzer = ["dep:libfuzzer-sys"]
 
 [dependencies]
 libfuzzer-sys = { version = "0.4", optional = true }
+serde_json = "1"
 shale-core = { path = "../crates/shale-core" }
 shale-mcp = { path = "../crates/shale-mcp" }
 shale-providers = { path = "../crates/shale-providers" }
@@ -29,6 +30,14 @@ tokio = { version = "1", features = ["io-util"] }
 [[bin]]
 name = "fuzz_sse"
 path = "fuzz_targets/fuzz_sse.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer"]
+
+[[bin]]
+name = "fuzz_provider_stream"
+path = "fuzz_targets/fuzz_provider_stream.rs"
 test = false
 doc = false
 bench = false

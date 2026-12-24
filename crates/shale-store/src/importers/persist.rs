@@ -9,6 +9,7 @@ use shale_core::{ConversationId, ConversationTree, Message, MessageId, MessageSt
 use crate::embedded_document::conversation_warning;
 use crate::error::StoreResult;
 use crate::export::redact_private_details;
+use crate::import_chatgpt::extend_active_path_to_leaf;
 use crate::repo::{
     advance_conversation_tx, conversation_exists_tx, extend_active_branch_tx,
     insert_branch_choices_tx, insert_conversation_tx, insert_message_without_spend_tx,
@@ -80,8 +81,7 @@ pub(super) fn persist_tree_tx(
     notes: &mut PersistNotes,
 ) -> StoreResult<()> {
     let cancelled = cancel_in_progress_messages(&mut tree);
-    // Before the merge into an existing chat, which returns early below.
-    tree.clamp_future_timestamps(Utc::now());
+    extend_active_path_to_leaf(&mut tree)?;
     let orig_conv_id = tree.conversation().id;
     let exists = conversation_exists_tx(tx, orig_conv_id)?;
     let needs_remap = if exists {

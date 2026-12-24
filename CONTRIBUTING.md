@@ -98,15 +98,15 @@ cargo test --release --locked -p shale-store --test search_fts5 -- --ignored --n
 
 ### Parser Fuzzing (`fuzz/`)
 
-Shale maintains a standalone `cargo-fuzz` harness in `fuzz/` (excluded from default workspace builds so stable Rust checks stay unaffected) covering all ten untrusted input parsers: SSE framing, Markdown, LaTeX math, Mermaid, PDF extraction, chat history importers, external config importers, Zed theme JSON, MCP JSON-RPC framing, and `@url` page extraction.
+Shale maintains a standalone `cargo-fuzz` harness in `fuzz/` (excluded from default workspace builds so stable Rust checks stay unaffected) covering all eleven untrusted input parsers: SSE framing, provider stream decoding, Markdown, LaTeX math, Mermaid, PDF extraction, chat history importers, external config importers, Zed theme JSON, MCP JSON-RPC framing, and `@url` page extraction.
 
 ```bash
 # Replay all committed seed corpora + deterministic mutation smoke pass on stable Rust
-cargo test --manifest-path fuzz/Cargo.toml --no-default-features
+cargo test --manifest-path fuzz/Cargo.toml --locked --no-default-features
 
 # Coverage-guided libFuzzer runs (requires nightly toolchain + cargo-fuzz)
 rustup toolchain install nightly
-cargo install cargo-fuzz
+cargo install cargo-fuzz --version 0.13.2 --locked
 cargo +nightly fuzz build
 cargo +nightly fuzz run fuzz_sse -- -max_total_time=60 -rss_limit_mb=2048
 ```

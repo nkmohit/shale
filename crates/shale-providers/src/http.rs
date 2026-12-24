@@ -1787,14 +1787,15 @@ enum Step {
     Chunk(Option<Result<Bytes, ProviderError>>),
 }
 
-impl<D: SseDecoder> DriveState<D> {
-    fn new(
-        resp: reqwest::Response,
-        request: StreamRequest,
-        new_decoder: Box<dyn Fn() -> D + Send>,
-        cancel: CancellationToken,
-        idle: Duration,
-    ) -> Self {
+/// The parts of a response that the stream driver reads.
+pub(crate) struct ResponseBody {
+    pub bytes: ByteStream,
+    /// Media type of the response, lowercase and without parameters.
+    pub media_type: Option<String>,
+}
+
+impl ResponseBody {
+    fn from_response(resp: reqwest::Response, request: &StreamRequest) -> Self {
         let media_type = resp
             .headers()
             .get(CONTENT_TYPE)
@@ -1804,12 +1805,27 @@ impl<D: SseDecoder> DriveState<D> {
             .filter(|v| !v.is_empty());
         Self {
             bytes: byte_stream(resp, request.label, request.secret.clone()),
+            media_type,
+        }
+    }
+}
+
+impl<D: SseDecoder> DriveState<D> {
+    fn new(
+        body: ResponseBody,
+        request: StreamRequest,
+        new_decoder: Box<dyn Fn() -> D + Send>,
+        cancel: CancellationToken,
+        idle: Duration,
+    ) -> Self {
+        Self {
+            bytes: body.bytes,
+            media_type: body.media_type,
             decoder: new_decoder(),
             done: false,
             pending_err: None,
             request,
             new_decoder,
-            media_type,
             undecoded: Vec::new(),
             saw_event: false,
             replayable: true,
@@ -2016,7 +2032,19 @@ pub(crate) fn drive_sse<D: SseDecoder>(
     cancel: CancellationToken,
     idle: Duration,
 ) -> PartStream {
-    let state = DriveState::new(resp, request, Box::new(new_decoder), cancel, idle);
+    let body = ResponseBody::from_response(resp, &request);
+    drive_body(body, request, new_decoder, cancel, idle)
+}
+
+/// Like [`drive_sse`], for a response whose body is already a byte stream.
+pub(crate) fn drive_body<D: SseDecoder>(
+    body: ResponseBody,
+    request: StreamRequest,
+    new_decoder: impl Fn() -> D + Send + 'static,
+    cancel: CancellationToken,
+    idle: Duration,
+) -> PartStream {
+    let state = DriveState::new(body, request, Box::new(new_decoder), cancel, idle);
     Box::pin(futures::stream::unfold(state, |mut st| async move {
         loop {
             if let Some(part) = st.next_part(Instant::now()) {
@@ -2043,7 +2071,8 @@ pub(crate) fn drive_sse<D: SseDecoder>(
                 st.bytes = Box::pin(futures::stream::empty());
                 match st.request.resend(wait, &st.cancel).await {
                     Ok(resp) => {
-                        st = DriveState::new(resp, st.request, st.new_decoder, st.cancel, st.idle);
+                        let body = ResponseBody::from_response(resp, &st.request);
+                        st = DriveState::new(body, st.request, st.new_decoder, st.cancel, st.idle);
                         continue;
                     }
                     Err(err) => return Some((Err(err), st)),

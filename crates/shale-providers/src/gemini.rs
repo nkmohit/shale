@@ -1304,6 +1304,11 @@ fn gemini_tool_arguments(args: Option<Value>, truncated: bool) -> Value {
     }
 }
 
+/// Builds the production decoder for [`crate::fuzzing`].
+pub(crate) fn sse_decoder_for_fuzzing() -> impl SseDecoder {
+    GeminiSseDecoder::new(None)
+}
+
 struct GeminiSseDecoder {
     secret: Option<SecretKey>,
     last_usage: Option<TokenUsage>,

@@ -1,0 +1,10 @@
+data: {"choices":[{"index":0,"delta":{"content":"The user greets me."}}]}
+
+data: {"choices":[{"index":0,"delta":{"content":" I greet back.</th"}}]}
+
+data: {"choices":[{"index":0,"delta":{"content":"ink>\n\nHello!"}}]}
+
+data: {"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}
+
+data: [DONE]
+

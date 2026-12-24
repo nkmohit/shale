@@ -1631,6 +1631,21 @@ fn should_split_inline_think(kind: ProviderKind, model: &str) -> bool {
     emits_inline_think(model)
 }
 
+/// Builds the production decoder for [`crate::fuzzing`].
+///
+/// The empty model id is deliberate: it leaves the per-kind default of
+/// [`should_split_inline_think`] in charge, so `OpenAi` runs without inline
+/// `<think>` splitting and local or self-hosted kinds run with it. The streams
+/// contain tool calls, so the decoder runs as if the request had offered tools.
+pub(crate) fn sse_decoder_for_fuzzing(kind: ProviderKind) -> impl SseDecoder {
+    OpenAiSseDecoder::new(
+        kind.display_name(),
+        None,
+        should_split_inline_think(kind, ""),
+        true,
+    )
+}
+
 struct OpenAiSseDecoder {
     label: &'static str,
     secret: Option<SecretKey>,
