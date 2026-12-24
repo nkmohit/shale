@@ -14,6 +14,7 @@ use super::image_metadata::clean_message_images;
 use super::images::fit_new_attachments;
 use super::resume::{RunUsage, TurnProgress};
 use super::titles::derive_conversation_title;
+use super::tool_scope::PendingToolScope;
 use super::tree_cache::reconcile_tree_in_progress_messages;
 use super::unsaved_replies::save_finished_reply;
 use super::*;
@@ -28,6 +29,7 @@ pub(super) struct SendMessageParams {
     pub(super) model_id: String,
     pub(super) params: ModelParams,
     pub(super) use_knowledge: bool,
+    pub(super) tool_scope: PendingToolScope,
 }
 
 pub(super) struct EditAndBranchParams {
@@ -40,6 +42,7 @@ pub(super) struct EditAndBranchParams {
     pub(super) model_id: String,
     pub(super) params: ModelParams,
     pub(super) use_knowledge: bool,
+    pub(super) tool_scope: PendingToolScope,
 }
 
 pub(super) struct RegenerateParams {
@@ -50,6 +53,7 @@ pub(super) struct RegenerateParams {
     pub(super) model_id: String,
     pub(super) params: ModelParams,
     pub(super) use_knowledge: bool,
+    pub(super) tool_scope: PendingToolScope,
 }
 
 pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessageParams) {
@@ -63,6 +67,7 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
         model_id,
         params,
         use_knowledge,
+        tool_scope,
     } = req;
     state
         .cancel_and_drain_conversation_stream(
@@ -203,6 +208,7 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
             params,
             use_knowledge,
             resumed: None,
+            tool_scope,
         },
     );
 
@@ -224,6 +230,7 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
         model_id,
         params,
         use_knowledge,
+        tool_scope,
     } = req;
     state
         .cancel_and_drain_conversation_stream(
@@ -308,6 +315,7 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
             params,
             use_knowledge,
             resumed: None,
+            tool_scope,
         },
     );
 }
@@ -321,6 +329,7 @@ pub(super) async fn handle_regenerate(state: &Arc<EngineState>, req: RegenerateP
         model_id,
         params,
         use_knowledge,
+        tool_scope,
     } = req;
     state
         .cancel_and_drain_conversation_stream(
@@ -406,6 +415,7 @@ pub(super) async fn handle_regenerate(state: &Arc<EngineState>, req: RegenerateP
             params,
             use_knowledge,
             resumed: None,
+            tool_scope,
         },
     );
 }

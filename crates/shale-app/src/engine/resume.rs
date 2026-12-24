@@ -10,6 +10,7 @@ use shale_core::{
 
 use super::EngineState;
 use super::assistant_stream::{AssistantStreamParams, spawn_assistant_stream};
+use super::tool_scope::PendingToolScope;
 use super::tree_cache::reconcile_tree_in_progress_messages;
 use super::turn_meter::TurnMeter;
 use super::turns::{combine_usage, resolve_cancelled_usage, resolve_partial_usage};
@@ -286,6 +287,7 @@ pub(super) struct ContinueReplyParams {
     pub(super) provider_id: Option<ProviderId>,
     pub(super) params: ModelParams,
     pub(super) use_knowledge: bool,
+    pub(super) tool_scope: PendingToolScope,
 }
 
 pub(super) async fn handle_continue_reply(state: &Arc<EngineState>, req: ContinueReplyParams) {
@@ -295,6 +297,7 @@ pub(super) async fn handle_continue_reply(state: &Arc<EngineState>, req: Continu
         provider_id,
         params,
         use_knowledge,
+        tool_scope,
     } = req;
     // A double click must not stop and restart the run that the first click began.
     if state.is_message_streaming(conversation_id, assistant_message_id) {
@@ -440,6 +443,7 @@ pub(super) async fn handle_continue_reply(state: &Arc<EngineState>, req: Continu
             model_id,
             params,
             use_knowledge,
+            tool_scope,
             resumed: Some(resumed),
         },
     );

@@ -21,6 +21,7 @@ use tokio_util::sync::CancellationToken;
 use super::knowledge::save_message_citations;
 use super::preferences::{ensure_preferences_loaded, read_preferences, write_preferences};
 use super::secret_upgrade::SessionOnly;
+use super::tool_scope::ToolScope;
 use super::web_tools::WebTurn;
 use super::web_tools::builtin_web_tool_specs;
 use super::*;
@@ -226,6 +227,7 @@ pub(super) struct ToolRoundContext<'a> {
     pub(super) message_id: MessageId,
     pub(super) round_span: (u32, usize, usize),
     pub(super) chat_req: &'a ChatRequest,
+    pub(super) tool_scope: &'a ToolScope,
     /// Built-in web tools for this turn, when the web search toggle is on.
     pub(super) web: Option<&'a WebTurn>,
     pub(super) cancel: &'a CancellationToken,
@@ -239,6 +241,7 @@ async fn await_and_execute_tool(
     state: &EngineState,
     ctx: &ToolRoundContext<'_>,
     tool_call_id: ToolCallId,
+    server_id: &str,
     builtin_web: Option<&WebTurn>,
 ) -> Result<ToolCallRecord, ApprovalError> {
     match builtin_web {
@@ -251,9 +254,12 @@ async fn await_and_execute_tool(
                 .await
         }
         None => {
+            // Approval can take minutes, and the preset may have been edited since the
+            // tools were offered, so its bindings are checked again once approved.
+            let scope_check = ctx.tool_scope.check_call(state, server_id);
             state
                 .mcp
-                .await_and_execute(tool_call_id, DEFAULT_CALL_TIMEOUT)
+                .await_and_execute_if(tool_call_id, DEFAULT_CALL_TIMEOUT, scope_check)
                 .await
         }
     }
@@ -433,7 +439,7 @@ pub(super) async fn execute_round_tool_calls(
                                 generation_stopped_record(&assistant_msg.tool_calls[idx])
                             }
                         }
-                        res = await_and_execute_tool(state, ctx, tc_id, builtin_web) => {
+                        res = await_and_execute_tool(state, ctx, tc_id, &tool_ref.server_id, builtin_web) => {
                             match res {
                                 Ok(finished) => finished,
                                 // The user turned "Always allow" off during the

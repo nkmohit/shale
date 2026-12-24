@@ -769,6 +769,21 @@ impl ApprovalGate {
         self.finish(id, denied_output(&reason))
     }
 
+    /// Finalizes an approved call that policy refused before it was dispatched.
+    pub(crate) fn finish_refused(&self, id: ToolCallId, reason: &str) -> Option<ToolCallRecord> {
+        let mut entry = self.state().entries.remove(&id)?;
+        entry.record.approval = ToolApprovalState::Denied {
+            reason: reason.to_owned(),
+        };
+        entry.record.output = Some(ToolCallOutput {
+            content: format!("Tool call not run: {reason}"),
+            is_error: true,
+            structured_content: None,
+        });
+        entry.record.finished_at = Some(Utc::now());
+        Some(entry.record)
+    }
+
     /// Drops a call that has not been dispatched, without producing output.
     pub(crate) fn discard(&self, id: ToolCallId) {
         self.state().entries.remove(&id);

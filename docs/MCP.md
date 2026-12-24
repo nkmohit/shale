@@ -13,7 +13,7 @@ Shale includes a native Rust MCP client (`shale-mcp`) supporting both **stdio** 
 
 ## Configuring MCP Servers
 
-Manage servers from **Settings → MCP Servers** or toggle enabled servers per session from the right **Inspector** (`⌘I` / `Ctrl+I`). You can also import existing MCP server configurations directly in **Settings → MCP Servers** via one-click buttons for **Claude Desktop**, **Cursor**, **VS Code**, and **Zed**, or by entering the path of a JSON file or a Continue YAML file (**Import file** / **Settings → Data → Import External IDE / App Config**). Servers can also be bound to an [Assistant Preset](KEYBINDINGS.md#assistant-presets) via `AssistantPreset.enabled_mcp_servers`.
+Manage servers from **Settings → MCP Servers** or toggle enabled servers per session from the right **Inspector** (`⌘I` / `Ctrl+I`). You can also import existing MCP server configurations directly in **Settings → MCP Servers** via one-click buttons for **Claude Desktop**, **Cursor**, **VS Code**, and **Zed**, or by entering the path of a JSON file or a Continue YAML file (**Import file** / **Settings → Data → Import External IDE / App Config**).
 
 An import reads each entry on its own and ends with a notification that lists what needs your attention:
 
@@ -188,6 +188,18 @@ Shale does not subscribe to resource updates; an attachment is a snapshot taken 
 Tool definitions are sent with every message and can fill much of a small context window. To leave them out while the servers stay connected, turn off **Send tools to the model** under **MCP Servers** in the Inspector, or set **Tools** to **Off** in an assistant preset. Activating a preset applies its setting. The composer shows how many tools are not sent. The built-in [web search](WEB_SEARCH.md) tools are left out as well, and a notification says so.
 
 Tools are also left out for [models that cannot use them](PROVIDERS.md#model-capabilities-of-local-runtimes).
+
+---
+
+## Binding Servers to a Preset
+
+An [Assistant Preset](KEYBINDINGS.md#assistant-presets) can limit which servers a chat may use. Select them under **Settings → Presets → Bound MCP servers** (`AssistantPreset.enabled_mcp_servers`):
+
+- **No server selected** (every built-in preset): the preset sets no limit, and the model gets the tools of every enabled server.
+- **One or more servers selected**: the model gets only the tools of those servers. Shale checks again after a call is approved and before it is sent, so a server that you unbind while a reply is running is not called, even if the tool has an **Always allow** grant.
+- **A selected server that you later delete** still counts. The preset does not fall back to the other servers until you unbind the deleted one.
+
+The limit covers tools only: prompts and resources are sent only when you pick them, from any enabled server. The preset that is active when you send the message applies to the whole reply. With no active preset, every enabled server is available, and Shale shows a notice when deleting the active preset ends a limit. All windows share the active preset, so selecting another one in a second window also changes the limit in the first. **Reset Built-ins** keeps the bound servers and shortcuts of your presets. The built-in web tools are not part of a binding and follow the web search switch. Arena and Quick Ask answers do not use MCP tools. A Quick Ask prompt that continues as a chat follows the active preset.
 
 ---
 

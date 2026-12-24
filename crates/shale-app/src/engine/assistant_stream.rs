@@ -29,6 +29,7 @@ use super::resume::{
 };
 use super::streaming::{ActiveStreamGuard, next_stream_event};
 use super::titles::maybe_spawn_background_auto_title;
+use super::tool_scope::{PendingToolScope, ToolScope};
 use super::turns::{
     chat_status_for_finish, combine_usage, finalize_cancelled, persist_and_emit_stream_error,
     record_discarded_usage,
@@ -50,6 +51,8 @@ pub(super) struct AssistantStreamParams {
     pub(super) use_knowledge: bool,
     /// Set when the run extends `assistant_msg` instead of filling a new one.
     pub(super) resumed: Option<ResumedReply>,
+    /// Preset lookup that limits this turn's MCP tools.
+    pub(super) tool_scope: PendingToolScope,
 }
 
 /// Replaces every image that would be sent with `history` by a short text note and returns how
@@ -225,6 +228,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
         mut params,
         use_knowledge,
         resumed,
+        tool_scope,
     } = req;
     let message_id = assistant_msg.id;
     let cancel = state.shutdown.child_token();
@@ -470,6 +474,12 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
         let mut replay_state: HashMap<String, Value> = HashMap::new();
         let mut last_persist = Instant::now();
         let max_rounds = state.config.max_tool_rounds.max(1);
+        let tool_scope = tokio::select! {
+            biased;
+            // The cancelled turn is finalized below, before any tool is offered.
+            _ = cancel.cancelled() => ToolScope::Unreadable,
+            scope = tool_scope.resolve() => scope,
+        };
         let tool_output_budget = state.config.tool_output_budget.unwrap_or_else(|| {
             ToolOutputBudget::for_context_window(state.cached_context_window(
                 effective_provider_id,
@@ -511,6 +521,11 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             let mut tools = Vec::new();
             if offer_tools {
                 tools = state.mcp.tools();
+                if !tools.is_empty() {
+                    tools = tool_scope.filter(&state, tools).await;
+                }
+                // Added after the preset filter: the built-in web tools are not an MCP server
+                // that a preset can bind, and they have their own switch.
                 if let Some(web) = &web {
                     tools.extend(web.tool_specs());
                 }
@@ -1075,6 +1090,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                 message_id,
                 round_span,
                 chat_req: &chat_req,
+                tool_scope: &tool_scope,
                 web: web.as_ref(),
                 cancel: &cancel,
                 suppress_events: &suppress_events,
