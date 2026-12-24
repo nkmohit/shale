@@ -143,12 +143,17 @@ Type `/` in the chat composer to pick a prompt template, or type `/command text`
 
 | Action | macOS | Windows / Linux | Behavior |
 | --- | --- | --- | --- |
-| Run the template | `↵` | `Enter` | Sends the filled-in prompt if your text was all it needed. Otherwise opens its fields. Clipboard text is always shown in a field first |
-| Send the line as typed | `Esc`, then `↵` | `Esc`, then `Enter` | `Esc` closes the menu or the line above the composer, and your message stays plain text until you change it |
+| Run `/command text` | `↵` or `⌘↵` | `Enter` or `Ctrl+Enter` | Sends the filled-in prompt if your text was all it needed. Otherwise opens its fields. A template that uses the clipboard always opens its fields first |
+| Run `/command` alone | `↵` or `⌘↵` | `Enter` or `Ctrl+Enter` | Opens the fields, or puts the prompt into the composer if it has none. Clipboard text is part of that prompt. Nothing is sent yet |
+| Send the line as typed | `Esc`, then the send key | `Esc`, then the send key | `Esc` closes the menu or the line above the composer, and your message stays plain text until you change it |
 | Next / previous field | `⇥` / `⇧⇥` | `Tab` / `Shift+Tab` | Moves between the fields of the open template |
 | New line in a field | `⇧↵` | `Shift+Enter` | Adds a line. Fields keep the line breaks of pasted text |
 | Insert the prompt | `↵` | `Enter` | Puts the filled-in prompt into the composer, where you can check it before you send it |
 | Cancel | `Esc` | `Esc` | Closes the fields and puts back the line you typed |
+
+If **Settings → General** is set to send with `⌘↵` / `Ctrl+Enter`, `/command text` runs only with that key, and `Enter` adds a line.
+
+Holding a key does one step only. Release it before you insert or send what it opened.
 
 Open fields stay as they are when you switch to another chat, Arena, or Settings.
 

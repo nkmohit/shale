@@ -159,6 +159,16 @@ fn argument_field(asked: &[PromptVariable]) -> Option<&PromptVariable> {
         .or(asked.first())
 }
 
+/// Picks the field that takes the text of a `/command text` line. `asked` are the variables that
+/// need the user when the clipboard has text, so that the choice does not depend on the clipboard
+/// and [`ShaleRootView::template_draft_hint`] can name it.
+fn typed_text_field(template: &PromptTemplate, asked: &[PromptVariable]) -> Option<PromptVariable> {
+    argument_field(asked).cloned().or_else(|| {
+        let mut variables = template.variables().into_iter();
+        variables.find(|v| v.name == "clipboard")
+    })
+}
+
 fn uses_clipboard(template: &PromptTemplate) -> bool {
     template.variables().iter().any(|v| v.name == "clipboard")
 }
@@ -658,10 +668,11 @@ impl ShaleRootView {
                         this.apply_selected_mention(window, cx);
                         return;
                     }
-                    let should_send = match this.state.send_mode {
-                        SendMode::EnterSends => *secondary || !*shift,
-                        SendMode::ModEnterSends => *secondary,
-                    };
+                    // Cmd/Ctrl+Enter also runs the `SendPrompt` action, which has already sent the
+                    // composer. Sending here as well would post the draft that comes back when
+                    // an edit is submitted.
+                    let should_send =
+                        this.state.send_mode == SendMode::EnterSends && !*secondary && !*shift;
                     if should_send {
                         this.submit_composer(window, cx);
                     }
@@ -929,6 +940,18 @@ impl ShaleRootView {
             ),
         );
 
+        // Interceptors see every key press before any handler, including presses that a text input
+        // or an overlay consumes. This one comes first, because the next one asks the guard.
+        let root_view = cx.weak_entity();
+        let root_window = window.window_handle();
+        subscriptions.push(cx.intercept_keystrokes(move |event, window, cx| {
+            if window.window_handle() == root_window {
+                let _ = root_view.update(cx, |this, cx| {
+                    this.track_approval_key_press(&event.keystroke, cx);
+                });
+            }
+        }));
+
         // Intercept Up/Down/Tab/Enter/Esc before Textarea keybindings whenever the Slash Command picker is open
         let weak_self = cx.weak_entity();
         subscriptions.push(cx.intercept_keystrokes(move |event, window, cx| {
@@ -942,6 +965,10 @@ impl ShaleRootView {
                 return;
             }
             let shift = ks.modifiers.shift;
+            // GPUI calls every interceptor, even after another one stopped the key.
+            if ApprovalKeyGuard::current(cx).press_is_swallowed() {
+                return;
+            }
             let _ = weak_self.update(cx, |this, cx| {
                 if this.is_prompt_var_input_focused(window, cx) {
                     if this.state.mode == AppMode::Chat && !this.has_modal_overlay_open() {
@@ -1042,17 +1069,6 @@ impl ShaleRootView {
             cx.notify();
         }));
 
-        // Interceptors see every key press before any handler, including presses that a text input
-        // or an overlay consumes.
-        let root_view = cx.weak_entity();
-        let root_window = window.window_handle();
-        subscriptions.push(cx.intercept_keystrokes(move |event, window, cx| {
-            if window.window_handle() == root_window {
-                let _ = root_view.update(cx, |this, cx| {
-                    this.track_approval_key_press(&event.keystroke, cx);
-                });
-            }
-        }));
         // The modifier can be released while another application is active, which no Shale window
         // hears about.
         subscriptions.push(cx.observe_window_activation(window, |_, window, cx| {
@@ -3505,6 +3521,8 @@ impl ShaleRootView {
             );
         }
         self.plain_text_draft = Some(rendered.text.trim().to_owned());
+        // Holding the key must not send the prompt before the user could read it.
+        ApprovalKeyGuard::update(cx, ApprovalKeyGuard::ignore_enter_until_release);
         self.composer_input.update(cx, |s, cx| {
             s.set_value(rendered.text, window, cx);
             s.focus(window, cx);
@@ -3534,23 +3552,27 @@ impl ShaleRootView {
             ..self.prompt_builtins_without_clipboard()
         };
         let asked = template.variables_to_ask(&builtins);
-        if asked.is_empty() && !argument.is_empty() && !uses_clipboard(template) {
+        let field = typed_text_field(template, &asked).filter(|_| !argument.is_empty());
+        if field.is_none() && !argument.is_empty() {
             return Some(format!(
                 "{command} has no field for your text. Esc keeps your line as text."
             ));
         }
-        let field = argument_field(&asked).filter(|_| !argument.is_empty());
         let mut verb = "opens";
         let mut details = String::new();
         if let Some(field) = field {
-            let others = || asked.iter().filter(|v| v.name != field.name);
+            let mut others = asked.iter().filter(|v| v.name != field.name);
             if field.default_value.is_none()
-                && others().all(|v| v.default_value.is_some())
+                && others.all(|v| v.default_value.is_some())
                 && !uses_clipboard(template)
             {
                 verb = "sends";
             }
-            let defaults = others().filter_map(|v| {
+            // Includes built-ins that have no value, such as `{{selection|none}}`.
+            let defaults = template.variables().into_iter().filter_map(|v| {
+                if v.name == field.name || (v.is_builtin && builtins.get(&v.name).is_some()) {
+                    return None;
+                }
                 let default = v.default_value.as_deref()?;
                 Some(format!(", {}: {}", v.name, shorten_for_hint(default)))
             });
@@ -3603,7 +3625,8 @@ impl ShaleRootView {
     ///
     /// The text fills the first field without a default, and the prompt is sent if that was the
     /// only one. Otherwise the strip opens so the user can check or complete the fields. It also
-    /// opens when the prompt contains clipboard text, which the user has not seen yet.
+    /// opens when the template uses the clipboard, whose text the user has not seen yet. That does
+    /// not depend on what was copied, so that [`Self::template_draft_hint`] is always right.
     fn resolve_slash_submission(
         &mut self,
         content: &str,
@@ -3626,8 +3649,11 @@ impl ShaleRootView {
         }
 
         let mut builtins = self.build_prompt_builtin_context(&template, cx);
+        // As a value instead of a built-in, the clipboard text gets a field of its own.
+        let copied = builtins.clipboard.replace(String::new());
         let asked = template.variables_to_ask(&builtins);
-        let Some(field) = argument_field(&asked) else {
+        builtins.clipboard = None;
+        let Some(field) = typed_text_field(&template, &asked) else {
             self.state.push_notification(
                 NotificationLevel::Warning,
                 "Message not sent",
@@ -3637,12 +3663,16 @@ impl ShaleRootView {
             return SlashSubmission::Handled;
         };
         let mut values = BTreeMap::from([(field.name.clone(), argument.to_owned())]);
-        // As a value instead of a built-in, the clipboard text gets a field of its own.
-        let clipboard = builtins.clipboard.take();
-        let has_clipboard_text = clipboard.is_some();
-        values.extend(clipboard.map(|text| ("clipboard".to_owned(), text)));
+        let clipboard = template
+            .variables()
+            .into_iter()
+            .find(|v| v.name == "clipboard");
+        let uses_clipboard = clipboard.is_some();
+        if let Some(text) = clipboard.and_then(|v| copied.or(v.default_value)) {
+            values.entry("clipboard".to_owned()).or_insert(text);
+        }
         let rendered = template.render_with_context(&values, &builtins);
-        if field.default_value.is_none() && !has_clipboard_text && rendered.is_complete() {
+        if field.default_value.is_none() && !uses_clipboard && rendered.is_complete() {
             return SlashSubmission::Expanded {
                 command,
                 text: rendered.text.trim().to_owned(),
@@ -3719,6 +3749,8 @@ impl ShaleRootView {
 
         self.composer_input
             .update(cx, |s, cx| s.set_value("", window, cx));
+        // Holding the key must not insert the fields before the user could check them.
+        ApprovalKeyGuard::update(cx, ApprovalKeyGuard::ignore_enter_until_release);
         self.active_prompt_vars = Some(ActivePromptVarFill {
             template,
             variables,
@@ -3804,7 +3836,8 @@ impl ShaleRootView {
     }
 
     /// Cancels the inline template variable fill strip and refocuses `composer_input`, putting
-    /// back the `/command text` line that opened it unless the user typed something else.
+    /// back the `/command text` line that opened it. Text typed into the composer meanwhile stays
+    /// below that line. A command alone is not worth putting in front of it.
     pub(crate) fn cancel_prompt_var_fill(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let typed_line = self
             .active_prompt_vars
@@ -3812,8 +3845,13 @@ impl ShaleRootView {
             .map(|active| active.typed_line)
             .unwrap_or_default();
         self.composer_input.update(cx, |s, cx| {
-            if !typed_line.is_empty() && s.value().is_empty() {
-                s.set_value(typed_line, window, cx);
+            let draft = s.value();
+            if draft.trim().is_empty() {
+                if !typed_line.is_empty() {
+                    s.set_value(typed_line, window, cx);
+                }
+            } else if typed_line.trim().contains(char::is_whitespace) {
+                s.set_value(format!("{typed_line}\n\n{draft}"), window, cx);
             }
             s.focus(window, cx);
         });
@@ -3984,6 +4022,8 @@ impl ShaleRootView {
         let entry = entries[idx].clone();
         let val = self.composer_input.read(cx).value().to_string();
         let trigger = self.state.mention_trigger.clone();
+        // Holding the key must not send the message that it just changed.
+        ApprovalKeyGuard::update(cx, ApprovalKeyGuard::ignore_enter_until_release);
 
         match entry {
             MentionEntry::SelectCategory(cat) => {
@@ -5780,8 +5820,21 @@ impl ShaleRootView {
         cx: &mut Context<Self>,
     ) {
         let mut content = self.composer_input.read(cx).value().trim().to_owned();
-        if content.is_empty() && self.state.composer_attachments.is_empty() {
-            return;
+        if content.is_empty() {
+            if self.state.composer_attachments.is_empty() {
+                return;
+            }
+            // The attachments belong to the prompt that is still being filled in.
+            if let Some(active) = &self.active_prompt_vars {
+                let command = &active.template.command;
+                self.state.push_notification(
+                    NotificationLevel::Warning,
+                    "Message not sent",
+                    format!("Insert or cancel {command} before you send the attachments."),
+                );
+                cx.notify();
+                return;
+            }
         }
         // Before the budget check, which must not ask about a line that only opens the strip.
         let used_template = match self.resolve_slash_submission(&content, window, cx) {
@@ -5826,6 +5879,8 @@ impl ShaleRootView {
         // The edit is consumed by this send, so hand the composer back to the draft it replaced.
         let editing_target = self.state.editing_message_id;
         self.cancel_edit_and_branch(window, cx);
+        // Holding the key must not send that draft as well.
+        ApprovalKeyGuard::update(cx, ApprovalKeyGuard::ignore_enter_until_release);
 
         if let Some(target_id) = editing_target
             && let Some(conv_id) = self.state.active_tree.as_mut().map(|tree| {
