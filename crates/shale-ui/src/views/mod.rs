@@ -928,6 +928,10 @@ impl ShaleRootView {
         // Intercept Up/Down/Tab/Enter/Esc before Textarea keybindings whenever the Slash Command picker is open
         let weak_self = cx.weak_entity();
         subscriptions.push(cx.intercept_keystrokes(move |event, window, cx| {
+            // GPUI also calls the interceptors after the one that stopped the key.
+            if ApprovalKeyGuard::current(cx).press_is_swallowed() {
+                return;
+            }
             let ks = &event.keystroke;
             let no_mods = !ks.modifiers.control && !ks.modifiers.platform && !ks.modifiers.alt;
             if !no_mods {
@@ -3631,6 +3635,9 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        // Enter may have closed the overlay and still be held. Its repeats must not press the
+        // control that gets the focus back, for example Send or Approve.
+        ApprovalKeyGuard::update(cx, ApprovalKeyGuard::ignore_enter_until_release);
         match self.dialog_overlay_origin.take() {
             Some((mode, origin)) if mode == self.state.mode => origin.focus(window, cx),
             _ if self.state.quick_ask_open => self
@@ -4315,6 +4322,8 @@ impl ShaleRootView {
             self.emit_promote_to_chat(prompt, response, provider, model_id, usage, latency);
         }
 
+        // Cmd/Ctrl+Enter may still be held, and must not send the draft in the chat composer too.
+        ApprovalKeyGuard::update(cx, ApprovalKeyGuard::ignore_enter_until_release);
         if self.state.standalone_quick_ask {
             window.remove_window();
         } else {
