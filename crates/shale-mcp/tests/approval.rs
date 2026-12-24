@@ -702,3 +702,76 @@ async fn cancel_pending_for_conversation_leaves_other_conversations_pending() {
 
     manager.shutdown().await;
 }
+
+#[tokio::test]
+async fn builtin_tool_runs_only_after_approval_and_reserves_its_server_id() {
+    let fx = StdioFixture::new();
+    let spec = shale_core::McpToolSpec {
+        server_id: "host_tools".into(),
+        name: "lookup".into(),
+        description: String::new(),
+        input_schema: json!({ "type": "object" }),
+    };
+    let manager = McpManager::with_builtin_tools(vec![spec]);
+    let runs = std::sync::atomic::AtomicUsize::new(0);
+    let timeout = Duration::from_secs(5);
+    let run = |id| {
+        manager.await_and_execute_builtin(id, timeout, |record| {
+            runs.fetch_add(1, Ordering::SeqCst);
+            async move {
+                shale_core::ToolCallOutput {
+                    content: format!("ran {}", record.tool_name),
+                    is_error: false,
+                    structured_content: None,
+                }
+            }
+        })
+    };
+    let request = || {
+        let record = ToolCallRecord::pending("host_tools", "lookup", json!({}));
+        manager.request_approval(record).unwrap()
+    };
+
+    let pending = request();
+    let waited = tokio::time::timeout(Duration::from_millis(50), run(pending)).await;
+    assert!(waited.is_err(), "a pending call must keep waiting");
+    assert_eq!(runs.load(Ordering::SeqCst), 0);
+
+    let denied = request();
+    manager.deny(denied, "no").unwrap();
+    let record = run(denied).await.unwrap();
+    assert!(matches!(record.approval, ToolApprovalState::Denied { .. }));
+    assert_eq!(runs.load(Ordering::SeqCst), 0);
+
+    let approved = request();
+    manager.approve_and_always_allow(approved).unwrap();
+    let record = run(approved).await.unwrap();
+    assert_eq!(record.output.unwrap().content, "ran lookup");
+    assert!(manager.is_always_allowed("host_tools", "lookup"));
+
+    // Withdrawn before it was sent: the call is asked about, not run.
+    let withdrawn = request();
+    manager.revoke_always_allow("host_tools", "lookup");
+    assert!(matches!(
+        run(withdrawn).await,
+        Err(shale_mcp::ApprovalError::GrantWithdrawn(_))
+    ));
+    assert_eq!(runs.load(Ordering::SeqCst), 1);
+
+    // A saved grant is restored without a server, but only for the same tool.
+    let saved = manager.grant_always_allow("host_tools", "lookup").unwrap();
+    manager.revoke_always_allow("host_tools", "lookup");
+    let restore = |approved: &serde_json::Value| {
+        manager.restore_always_allow("host_tools", "lookup", |live| live == approved)
+    };
+    assert_eq!(restore(&saved), Ok(true));
+    assert!(manager.is_always_allowed("host_tools", "lookup"));
+    assert_eq!(restore(&json!({})), Ok(false));
+    assert!(!manager.is_always_allowed("host_tools", "lookup"));
+
+    // An MCP server must not be able to take over the reserved id.
+    manager.upsert_server(fx.config("host_tools", &[])).await;
+    let err = manager.connect("host_tools").await.unwrap_err();
+    assert!(err.to_string().contains("reserved"), "{err}");
+    assert!(manager.tools().is_empty());
+}

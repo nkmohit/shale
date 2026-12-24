@@ -9,7 +9,7 @@
 ///
 /// This does nothing on other platforms, in debug builds (which already own a
 /// console), and when the parent process has no console.
-pub(crate) fn attach_parent_console() {
+pub fn attach_parent_console() {
     #[cfg(windows)]
     win32::attach_parent_console();
 }
