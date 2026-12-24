@@ -85,7 +85,7 @@ Cherry Studio users rely on multi-provider routing, local knowledge folders, MCP
 
 ## 5. Migrating from Open WebUI
 
-If you run Open WebUI locally for Ollama, vLLM, or LiteLLM and want a single native binary (a ~21 MB download, 49 MB on disk) with zero Docker containers, Python virtualenvs, or browser tabs:
+If you run Open WebUI locally for Ollama, vLLM, or LiteLLM and want a single native binary (a ~24 MB download, 56 MB on disk) with zero Docker containers, Python virtualenvs, or browser tabs:
 
 1. **Import Chat History**: Export your Open WebUI conversations as JSON (preserving branching trees) or Markdown, open **Settings → Data → Universal Chat Import (8 Formats)**, enter the file path, and click **Import** (`AppCommand::ImportAuto`).
 2. **Connect Directly to Your Existing Local Runtime**:
@@ -94,18 +94,18 @@ If you run Open WebUI locally for Ollama, vLLM, or LiteLLM and want a single nat
    - **LiteLLM, or a runtime on a non-default port**: Enter its endpoint (e.g., `http://127.0.0.1:4000/v1`) in the **OpenAI-Compatible** card in **Settings → Providers**.
 3. **Replace Open WebUI Documents / RAG Collections**:
    - Register the underlying local directories in **Settings → Data → Local Knowledge Base (RAG)** (see [Local Folder Knowledge Base](KNOWLEDGE.md)). Incremental 128-bit FNV-1a hashing re-indexes only modified files, and hybrid BM25 + 256-dim `i8` RRF search runs directly in SQLite WAL.
-4. **Modelfile System Prompts → Assistant Presets**: Copy workspace prompts and sampling parameters (`temperature`, `top_p`, `max_tokens`) into `AssistantPreset` profiles; use `⌘5` / `Ctrl+5` (**Local Private**) for instant 100% offline Ollama sessions.
+4. **Modelfile System Prompts → Assistant Presets**: Copy workspace prompts and sampling parameters (`temperature`, `top_p`, `max_tokens`) into `AssistantPreset` profiles; use `⌘5` / `Ctrl+5` (**Local Private**) for instant local Ollama sessions (web search, `@url`, and MCP servers can still go online).
 5. **Keep Credentials Out of `.env` Files**: Move cloud API keys from Open WebUI's Docker environment variables into Shale's OS Keychain (`Settings → Providers`).
 
 ---
 
 ## 6. Migrating from Claude Desktop
 
-Claude Desktop's biggest workflow investment is usually its `claude_desktop_config.json` MCP server definitions (located at `~/Library/Application Support/Claude/claude_desktop_config.json` on macOS, `~/.config/Claude/claude_desktop_config.json` on Linux, or `%APPDATA%\Claude\claude_desktop_config.json` on Windows).
+Claude Desktop's biggest workflow investment is usually its `claude_desktop_config.json` MCP server definitions (located at `~/Library/Application Support/Claude/claude_desktop_config.json` on macOS, `$XDG_CONFIG_HOME/Claude/claude_desktop_config.json` on Linux (`~/.config` when `XDG_CONFIG_HOME` is unset), or `%APPDATA%\Claude\claude_desktop_config.json` on Windows).
 
 ### Importing Directly in the UI
 
-- **One-click platform import**: Open **Settings → MCP Servers** (`⌘,` / `Ctrl+,` → **MCP Servers**) and click **Claude Desktop** to import directly from your OS's default `claude_desktop_config.json` location (`AppCommand::ImportExternalConfig`).
+- **One-click platform import**: Open **Settings → MCP Servers** (`⌘,` / `Ctrl+,` → **MCP Servers**) and click **Claude Desktop** to import directly from your OS's default `claude_desktop_config.json` location (`AppCommand::ImportDefaultExternalConfig`).
 - **Custom path**: Enter any file path in **Settings → MCP Servers → Import file** or **Settings → Data → Import External IDE / App Config → Import config**.
 
 ### How `claude_desktop_config.json` Maps to Shale `McpServerConfig`
@@ -201,7 +201,7 @@ Shale is built on GPUI (`gpui = "=0.3.0"` via `gpui-kit`), so Zed users will fee
    - Open **Settings → Appearance** (`⌘,` / `Ctrl+,` → **Appearance**), paste the JSON into **Import Zed Theme JSON**, and click **Apply Zed Theme** (`shale_core::theme::import_zed_theme_json`).
    - Prefer a popular built-in? **Catppuccin Mocha**, **Gruvbox Dark**, **Tokyo Night**, and **Rosé Pine Dawn** already ship built into Shale alongside **Shale Dark**, **Shale Light**, **Shale High-Contrast Dark**, and **Shale High-Contrast Light** (see [Themes Guide](THEMES.md)).
 2. **Import Zed `context_servers` & Providers (`~/.config/zed/settings.json`)**:
-   - Open **Settings → MCP Servers** and click **Zed** for one-click import from `~/.config/zed/settings.json`, or enter a custom path in **Settings → Data → Import External IDE / App Config → Import config** (`AppCommand::ImportExternalConfig`). Shale imports both `"context_servers"` (MCP stdio servers) and supported provider/model definitions automatically.
+   - Open **Settings → MCP Servers** and click **Zed** for one-click import from `~/.config/zed/settings.json` (`$XDG_CONFIG_HOME/zed/settings.json` on Linux when set, `%APPDATA%\Zed\settings.json` on Windows), or enter a custom path in **Settings → Data → Import External IDE / App Config → Import config** (`AppCommand::ImportExternalConfig`). Shale imports both `"context_servers"` (MCP stdio servers) and supported provider/model definitions automatically.
    ```json
    // Zed settings.json
    "context_servers": {
@@ -240,4 +240,4 @@ After moving your keys, history, MCP servers, and folders into Shale, run throug
 4. **Test an MCP approval card**: Enable one server in **Settings → MCP Servers**, ask a question that triggers a tool call, and verify the inline **Pending** approval card displays the full JSON arguments before execution.
 5. **Confirm portable backups**: Open **Settings → Data → Export Active Thread** to export any thread as clean **Markdown** (**Export Markdown**, active branch with branch labels; hidden `<!-- shale:… -->` comments mark where each message starts and ends, so keep them if you plan to import the file again) or lossless **JSON** (**Export JSON**, `shale.conversation` v1 preserving the entire branch tree; local attachment paths are left out and `@url` addresses are reduced to their host), with an optional custom destination path.
    To carry a thread between two profiles or machines, export it as JSON and import the file under **Universal Chat Import**. Importing a newer export of the same thread adds the messages that are missing and keeps everything already there, including your local title. A JSON export can be up to 1 GiB, with attachments embedded; larger threads are refused at export time. A reply that was still being generated when the file was exported is imported as cancelled, and it keeps its partial text even if you later import an export with the finished reply. The import summary says how many replies were cut off this way and gives the first reasons why threads were skipped.
-6. **Optional isolated profiles**: Launch Shale against a separate database file at any time with `shale --db /path/to/work.db` (or `shale --db :memory:` for ephemeral testing).
+6. **Optional isolated profiles**: Launch Shale against a separate database file at any time with `shale --db /path/to/work.db` (or `shale --db :memory:` for ephemeral testing). On macOS and Linux Shale gives the database files mode `0600`, so other users cannot read them unless, on macOS, the folder passes on access control list (ACL) entries that allow it. Shale does not change the permissions of an existing folder that you choose. Choose a folder that only you can write to: anyone else who can write there could delete or replace the database, and Shale warns you at startup if the folder's mode allows that.
