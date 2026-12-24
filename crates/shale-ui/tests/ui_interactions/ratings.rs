@@ -79,10 +79,7 @@ fn chat_thumbs_rate_change_and_take_back_with_an_optional_note(cx: &mut TestAppC
 
         window.click("msg-rate-3-up", cx);
         let up = ReplyRating::new(Thumb::Up, None);
-        assert_eq!(
-            confirm(&view, &commands, window, cx),
-            [(reply, Some(up.clone()))]
-        );
+        assert_eq!(confirm(&view, &commands, window, cx), [(reply, Some(up))]);
         assert!(window.try_find("rating-note-input").is_none());
         assert!(window.try_find("msg-rate-3-note").is_some());
 

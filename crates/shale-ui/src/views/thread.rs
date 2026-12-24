@@ -1598,7 +1598,16 @@ fn render_message_row(
         conversation_id: conv_id,
         message_id: msg_id,
     };
-    if view.read(cx).state.rating(rated_reply).is_none() {
+    let state = &view.read(cx).state;
+    // Rows without thumbs, such as a reply that is still being written, have no control that
+    // could take the focus.
+    let has_only_thumbs = state.rating(rated_reply).is_none()
+        && state
+            .active_tree
+            .as_ref()
+            .and_then(|tree| tree.get(msg_id))
+            .is_some_and(|msg| msg.can_be_rated());
+    if has_only_thumbs {
         rating_focus.leave_note_button(window, cx);
     }
     let rating_note = render_rating_note(view, view.read(cx), rated_reply);
