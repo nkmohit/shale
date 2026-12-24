@@ -630,7 +630,7 @@ impl EngineState {
     /// The cached provider list is empty after every provider or key change until it
     /// is read again. That says nothing about this provider, so its list is kept, and
     /// [`Self::prune_deleted_provider_models`] removes it if the provider is gone.
-    fn store_refreshed_models(&self, provider_id: ProviderId, models: &[ModelInfo]) {
+    pub(super) fn store_refreshed_models(&self, provider_id: ProviderId, models: &[ModelInfo]) {
         // Held until after the insert, so that a prune cannot run between the two.
         let cache = self
             .provider_cache
@@ -890,9 +890,10 @@ mod tests {
     use shale_core::{ModelPricing, ProviderConfig, ProviderId, ProviderKind};
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
-    use super::super::providers::handle_delete_provider_config;
+    use super::super::providers::{handle_delete_provider_config, handle_save_provider_config};
+    use super::super::scheduler::BackgroundTaskKey;
     use super::super::tests::test_engine_state;
-    use super::{BackgroundTaskCancel, EngineState, handle_refresh_models, listed_rates_at};
+    use super::{EngineState, handle_refresh_models, listed_rates_at};
 
     #[test]
     fn listing_loaded_before_a_price_change_does_not_keep_the_old_rates() {
@@ -932,8 +933,20 @@ mod tests {
             .upsert_provider_config(&config)
             .expect("save provider");
 
-        let cancel = BackgroundTaskCancel::new(&state.shutdown);
-        let refresh = handle_refresh_models(&state, Some(config.id), config.kind, cancel);
+        // Registered as the command does it, because a change can cancel it.
+        let (done, finished) = tokio::sync::oneshot::channel();
+        let key = BackgroundTaskKey::RefreshModels {
+            provider_id: Some(config.id),
+            provider: config.kind,
+        };
+        let task_state = Arc::clone(&state);
+        let (id, kind) = (config.id, config.kind);
+        assert!(
+            state.try_spawn_background_task(key, move |cancel| async move {
+                handle_refresh_models(&task_state, Some(id), kind, cancel).await;
+                let _ = done.send(());
+            })
+        );
         let endpoint = async {
             let (mut socket, _) = listener.accept().await.expect("model list request");
             let mut request = Vec::new();
@@ -947,13 +960,12 @@ mod tests {
                 "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
                 body.len()
             );
-            socket
-                .write_all(response.as_bytes())
-                .await
-                .expect("send model list");
+            // Fails if the change cancelled the request.
+            let _ = socket.write_all(response.as_bytes()).await;
         };
         tokio::time::timeout(std::time::Duration::from_secs(20), async {
-            tokio::join!(refresh, endpoint)
+            // The sender is dropped if the change cancelled the refresh.
+            let (_, ()) = tokio::join!(finished, endpoint);
         })
         .await
         .expect("refresh finished");
@@ -1011,5 +1023,38 @@ mod tests {
         .await;
         provider.state.emit_providers_updated().await;
         assert!(!provider.has_models());
+    }
+
+    #[tokio::test]
+    async fn refresh_does_not_store_the_models_of_an_address_that_was_replaced() {
+        let provider = refresh_during(|state, id| async move {
+            let mut config = ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+            config.id = id;
+            config.base_url = "http://127.0.0.1:9/v1".into();
+            handle_save_provider_config(&state, config, false).await;
+        })
+        .await;
+        assert!(!provider.has_models());
+    }
+
+    #[tokio::test]
+    async fn a_scan_does_not_bring_back_the_models_of_a_deleted_card() {
+        let (state, _events) = test_engine_state();
+        let card = ProviderConfig::for_kind(ProviderKind::Ollama);
+        state
+            .store
+            .upsert_provider_config(&card)
+            .expect("save provider");
+        let has_list = |state: &EngineState| {
+            let lists = state.model_catalog_by_provider.lock();
+            lists.expect("lock model lists").contains_key(&card.id)
+        };
+        state.emit_providers_updated().await;
+        state.publish_card_models(&card, Vec::new());
+        assert!(has_list(&state));
+
+        handle_delete_provider_config(&state, card.id).await;
+        state.publish_card_models(&card, Vec::new());
+        assert!(!has_list(&state));
     }
 }
