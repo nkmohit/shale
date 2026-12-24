@@ -18,6 +18,7 @@ use crate::error::{CoreError, CoreResult};
 use crate::ids::{AttachmentId, ConversationId, FolderId, MessageId, PresetId};
 use crate::mcp::ToolCallRecord;
 use crate::provider::{ProviderKind, ResponseLatency, TokenUsage};
+use crate::reply_pricing::{ReplyPricing, reply_cost_usd};
 
 /// Non-cryptographic per-map randomly-seeded hasher for 16-byte UUID keys (`MessageId`).
 ///
@@ -333,6 +334,10 @@ pub struct Message {
     pub usage: Option<TokenUsage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latency: Option<ResponseLatency>,
+    /// Price decided when the request was sent. `None` means that the usual price of the
+    /// model applies, as for hosted providers and for replies of older versions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pricing: Option<ReplyPricing>,
     pub created_at: DateTime<Utc>,
     pub status: MessageStatus,
 }
@@ -358,6 +363,7 @@ impl Message {
             tool_calls: Vec::new(),
             usage: None,
             latency: None,
+            pricing: None,
             created_at: Utc::now(),
             status: MessageStatus::Complete,
         }
@@ -386,6 +392,7 @@ impl Message {
             tool_calls: Vec::new(),
             usage: None,
             latency: None,
+            pricing: None,
             created_at: Utc::now(),
             status,
         }
@@ -411,6 +418,7 @@ impl Message {
             tool_calls: Vec::new(),
             usage: None,
             latency: None,
+            pricing: None,
             created_at: Utc::now(),
             status: MessageStatus::Complete,
         }
@@ -436,13 +444,15 @@ impl Message {
             tool_calls: Vec::new(),
             usage: None,
             latency: None,
+            pricing: None,
             created_at: Utc::now(),
             status: MessageStatus::Complete,
         }
     }
 
     /// Estimates the USD cost for this message using its own recorded
-    /// `provider_id`, `model_id`, and `usage`, at the rates in effect when it was created.
+    /// `provider_id`, `model_id`, `usage` and `pricing`. Without a recorded price, the rates
+    /// in effect when it was created apply.
     ///
     /// Returns `None` when token usage, provider/model metadata, or model
     /// pricing is unavailable.
@@ -451,7 +461,7 @@ impl Message {
         let usage = self.usage.as_ref()?;
         let provider = self.provider_id?;
         let model_id = self.model_id.as_deref()?;
-        crate::provider::estimate_cost_for_model_at(provider, model_id, usage, self.created_at)
+        reply_cost_usd(self.pricing, provider, model_id, usage, self.created_at)
     }
 }
 
@@ -848,6 +858,7 @@ impl ConversationTree {
             tool_calls: Vec::new(),
             usage: None,
             latency: None,
+            pricing: None,
             created_at: Utc::now(),
             status: MessageStatus::Complete,
         };
@@ -1182,6 +1193,16 @@ impl ConversationTree {
             cursor = msg.parent_id;
         }
         (usage, cost_usd)
+    }
+
+    /// Counts the replies on the active branch whose cost is unknown and therefore missing
+    /// from [`Self::active_path_usage_and_cost`].
+    #[must_use]
+    pub fn active_path_unknown_costs(&self) -> usize {
+        self.current_active_path()
+            .iter()
+            .filter(|msg| msg.usage.is_some() && msg.estimated_cost_usd().is_none())
+            .count()
     }
 
     /// Aggregates token usage across the currently active branch.

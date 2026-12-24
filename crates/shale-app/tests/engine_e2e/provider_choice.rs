@@ -113,6 +113,7 @@ fn all_requests(
         (
             "quick ask",
             AppCommand::RunQuickAsk {
+                window_id: shale_core::WindowId::new(),
                 request_id: 7,
                 prompt: "secret".into(),
                 provider_id,

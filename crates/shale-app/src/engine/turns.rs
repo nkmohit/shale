@@ -557,6 +557,7 @@ pub(super) async fn finalize_cancelled(
             message_id,
             usage: resolved_usage,
             latency,
+            pricing: assistant_msg.pricing,
             status: MessageStatus::Cancelled,
         },
     );

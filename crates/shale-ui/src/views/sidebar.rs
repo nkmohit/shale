@@ -18,7 +18,8 @@ use crate::actions::NewChat;
 use crate::motion::{SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_EXPANDED_WIDTH, panel_spring};
 use crate::state::{AppMode, SettingsTab, SidebarDisplayRow, SidebarEmptyState};
 use crate::theme::{
-    ShaleFocusRingExt as _, ShalePalette, focus_ring_shadow, format_usd, tabular_mono_features,
+    ShaleFocusRingExt as _, ShalePalette, focus_ring_shadow, format_known_usd, format_usd,
+    tabular_mono_features,
 };
 use crate::views::{ShaleRootView, SidebarListSyncKey, keyed_focus_handle};
 
@@ -193,13 +194,17 @@ impl ShaleRootView {
             shale_core::SpendStatus::SoftLimitReached => (p.warning, "warning"),
             shale_core::SpendStatus::HardLimitReached => (p.danger, "over-budget"),
         };
-        let spend_aria = format!(
+        let unknown_costs = self.state.monthly_unknown_costs();
+        let mut spend_aria = format!(
             "Monthly spend: {} / {} ({:.0}%, {})",
             format_usd(spend),
             format_usd(budget),
             spend_pct,
             spend_status_label
         );
+        if let Some(note) = shale_core::unknown_cost_note(unknown_costs) {
+            spend_aria = format!("{spend_aria}. {note}");
+        }
 
         v_flex()
             .id("shale-sidebar")
@@ -372,7 +377,7 @@ impl ShaleRootView {
                                                 },
                                             )
                                             .whitespace_nowrap()
-                                            .child(format_usd(spend)),
+                                            .child(format_known_usd(spend, unknown_costs)),
                                     ),
                             )
                             .child(

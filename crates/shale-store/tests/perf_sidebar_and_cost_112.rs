@@ -261,7 +261,7 @@ fn delete_conversation_returning_usage_matches_sql_cost_summary_delta() {
     assert_eq!(removed[0].2, "claude-opus-4-7");
     assert_eq!(removed[0].3, u_b);
 
-    for (_, kind, model, usage) in &removed {
+    for (_, kind, model, usage, _) in &removed {
         let cost = estimate_cost_for_model(*kind, model, usage);
         cached.remove_entry(*kind, model, *usage, cost);
     }

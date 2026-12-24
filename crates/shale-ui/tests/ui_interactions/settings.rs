@@ -53,6 +53,101 @@ fn settings_tab_switching_and_masked_api_key_save_clears_plaintext(cx: &mut Test
     )));
 }
 
+/// Issue #568: a server whose cost is unknown says so, and the user can set a price. The price
+/// does not follow the card to another address.
+#[gpui_kit::test]
+fn price_of_a_gateway_can_be_set_and_is_dropped_with_its_address(cx: &mut TestAppContext) {
+    let gateway = shale_core::ProviderConfig {
+        display_name: "Gateway".into(),
+        base_url: "http://127.0.0.1:4000/v1".into(),
+        keychain_account: "provider:litellm".into(),
+        ..shale_core::ProviderConfig::for_kind(ProviderKind::OpenAiCompatible)
+    };
+    let mut state = shale_ui::ShaleUiState::default();
+    let index = state.providers.len();
+    state.providers.push(gateway.clone());
+    let (handle, view, commands) = mount_window_with_size(cx, state, size(px(1440.), px(3000.)));
+    let id = |part: &str| gpui_kit::SharedString::from(format!("provider-{part}-Gateway-{index}"));
+    let sent_prices = || -> Vec<(String, Option<shale_core::ModelPricing>)> {
+        let mut commands = commands.lock().unwrap();
+        commands
+            .drain(..)
+            .filter_map(|command| match command {
+                AppCommand::SetProviderPrice {
+                    provider_id,
+                    base_url,
+                    rates,
+                } if provider_id == gateway.id => Some((base_url, rates)),
+                _ => None,
+            })
+            .collect()
+    };
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("sidebar-settings", cx);
+        window.click("settings-nav-Providers", cx);
+        window.render_frame(cx);
+        assert!(
+            window
+                .find(id("cost"))
+                .label()
+                .is_some_and(|text| text.starts_with("Cost unknown"))
+        );
+        // Saving without a price sends none.
+        window.click(id("save"), cx);
+        assert!(sent_prices().is_empty());
+
+        let [input, output] = view
+            .read(cx)
+            .provider_price_inputs_by_id(gateway.id)
+            .expect("price inputs")
+            .clone();
+        input.update(cx, |s, cx| s.set_value("1.5", window, cx));
+        window.render_frame(cx);
+        window.click(id("save"), cx);
+        assert!(sent_prices().is_empty(), "half a price is not saved");
+
+        output.update(cx, |s, cx| s.set_value("6", window, cx));
+        window.render_frame(cx);
+        window.click(id("save"), cx);
+        let rates = shale_core::ModelPricing::new(1.5, 6.0);
+        assert_eq!(sent_prices(), [(gateway.base_url.clone(), Some(rates))]);
+
+        let price = shale_core::ProviderPrice {
+            provider_id: gateway.id,
+            base_url: gateway.base_url.clone(),
+            rates,
+        };
+        view.update(cx, |view, cx| {
+            let preferences = shale_core::AppPreferences {
+                provider_prices: vec![price],
+                ..view.state().to_preferences()
+            };
+            view.apply_core_event(CoreEvent::PreferencesLoaded { preferences }, window, cx);
+        });
+        window.render_frame(cx);
+        assert!(
+            window
+                .find(id("cost"))
+                .label()
+                .is_some_and(|text| text.starts_with("Your price"))
+        );
+
+        let url = view
+            .read(cx)
+            .provider_url_input_by_id(gateway.id)
+            .expect("URL input")
+            .clone();
+        let new_url = "https://openrouter.ai/api/v1";
+        url.update(cx, |s, cx| s.set_value(new_url, window, cx));
+        window.render_frame(cx);
+        window.click(id("save"), cx);
+        assert_eq!(sent_prices(), [(new_url.to_owned(), None)]);
+    })
+    .unwrap();
+}
+
 #[gpui_kit::test]
 fn second_card_of_a_built_in_kind_saves_its_own_key_and_can_be_removed(cx: &mut TestAppContext) {
     for kind in [

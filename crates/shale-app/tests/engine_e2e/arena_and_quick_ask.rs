@@ -152,6 +152,7 @@ async fn promote_quick_ask_and_import_zed_theme_work_end_to_end() {
             model_id: "gpt-4.1".into(),
             usage: None,
             latency: None,
+            pricing: None,
         })
         .unwrap();
 
@@ -710,6 +711,7 @@ async fn quick_ask_streams_in_place_cancels_cleanly_and_promotes_without_re_stre
             model_id: model,
             usage: Some(expected_usage),
             latency: Some(expected_latency),
+            pricing: None,
         })
         .unwrap();
 
@@ -827,6 +829,7 @@ async fn quick_asks_in_two_windows_run_independently() {
                         model_id: MOCK_ARENA_MODELS[0].0.to_owned(),
                         usage: None,
                         latency: None,
+                        pricing: None,
                     },
                     _ => continue,
                 };
@@ -1134,6 +1137,7 @@ async fn promote_quick_ask_and_arena_continue_switch_initiating_window_and_persi
             model_id: "gpt-4.1".into(),
             usage: None,
             latency: None,
+            pricing: None,
         })
         .expect("send Arena PromoteQuickAsk");
 
@@ -1202,6 +1206,7 @@ async fn promote_quick_ask_and_arena_continue_switch_initiating_window_and_persi
             model_id: "claude-sonnet-4-20250514".into(),
             usage: None,
             latency: None,
+            pricing: None,
         })
         .expect("send Quick Ask PromoteQuickAsk");
 

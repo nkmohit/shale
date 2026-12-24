@@ -275,6 +275,8 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             .map_or(0, |prompt| prompt.len());
 
         let effective_provider_id = Some(resolved_cfg.id);
+        // Fixed here, so that later changes to the card or its price do not touch this reply.
+        assistant_msg.pricing = state.reply_pricing(&resolved_cfg, &model_id);
         let web = WebTurn::prepare(
             &state,
             client.as_ref(),
@@ -402,7 +404,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
 
             let coalesce_cfg = CoalesceConfig::new(provider_kind, &model_id)
                 .with_window(state.config.coalesce_window)
-                .with_pricing(state.cached_pricing(effective_provider_id, provider_kind, &model_id))
+                .with_pricing(state.cached_pricing(&resolved_cfg, provider_kind, &model_id))
                 .with_started_at(round_started);
             let mut stream = coalesce_stream(part_stream, coalesce_cfg);
 
@@ -688,6 +690,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                         message_id,
                         usage: total_usage,
                         latency: Some(latency),
+                        pricing: assistant_msg.pricing,
                         status: MessageStatus::Complete,
                     },
                 );

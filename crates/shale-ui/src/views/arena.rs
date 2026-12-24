@@ -398,7 +398,7 @@ impl ShaleRootView {
                                         let provider = col.provider_kind;
                                         let model_id = col.model_id.clone();
                                         this.emit_promote_to_chat(
-                                            prompt, response, provider, model_id, None, None,
+                                            prompt, response, provider, model_id, None, None, None,
                                         );
                                         this.set_mode(AppMode::Chat, window, cx);
                                     }
@@ -731,7 +731,11 @@ impl ShaleRootView {
                     .usage
                     .map(|u| format!("{} tok", format_number(u.total_tokens())))
                     .unwrap_or_else(|| "—".into());
-                let cost_str = col.cost_usd.map(format_usd).unwrap_or_else(|| "—".into());
+                let cost_str = match col.cost_usd {
+                    Some(usd) => format_usd(usd),
+                    None if col.usage.is_some() => "cost unknown".into(),
+                    None => "—".into(),
+                };
 
                 let col_el = v_flex()
                     .id(SharedString::from(format!("arena-col-{idx}")))
@@ -1377,6 +1381,7 @@ impl ShaleRootView {
                                             let model_id = c.model_id.clone();
                                             this.emit_promote_to_chat(
                                                 prompt, response, provider, model_id, None, None,
+                                                None,
                                             );
                                             this.set_mode(AppMode::Chat, window, cx);
                                         }

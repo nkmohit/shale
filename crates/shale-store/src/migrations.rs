@@ -435,6 +435,13 @@ FROM messages
 HAVING MAX(seq) IS NOT NULL;
 "#;
 
+/// Schema version 10: the price that was decided when a reply was made
+/// ([`shale_core::ReplyPricing`]). Existing replies keep NULL and are priced by model name,
+/// because nothing tells which server they came from.
+const V10_REPLY_PRICING: &str = r#"
+ALTER TABLE messages ADD COLUMN pricing_json TEXT;
+"#;
+
 /// All migrations in ascending version order.
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -481,6 +488,11 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 9,
         name: "fts_unspaced_scripts",
         sql: V9_FTS_UNSPACED_SCRIPTS,
+    },
+    Migration {
+        version: 10,
+        name: "reply_pricing",
+        sql: V10_REPLY_PRICING,
     },
 ];
 

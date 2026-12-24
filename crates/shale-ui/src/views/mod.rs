@@ -40,7 +40,7 @@ use shale_core::{
     MAX_ARENA_COLUMNS, MAX_MCP_TOOL_TIMEOUT_SECS, MIN_MCP_TOOL_TIMEOUT_SECS, McpServerConfig,
     McpTransport, MentionCategory, Message, MessageId, ModelParams, NotificationLevel, PresetId,
     PromptBuiltinContext, PromptCategory, PromptImportMode, PromptTemplate, PromptVariable,
-    ProviderChoiceError, ProviderConfig, ProviderId, ProviderKind, ReasoningEffort,
+    ProviderChoiceError, ProviderConfig, ProviderId, ProviderKind, ProviderPrice, ReasoningEffort,
     ReturnedPromptSource, ShaleThemeTokens, ThemeAppearance, ToolApprovalState, ToolCallId,
     builtin_presets, decode_base64_utf8, encode_base64, parse_mention_trigger,
     strip_mention_trigger,
@@ -168,6 +168,8 @@ pub struct ShaleRootView {
     pub(crate) top_p_slider: Entity<SliderState>,
     pub(crate) provider_key_inputs: HashMap<ProviderId, Entity<InputState>>,
     pub(crate) provider_url_inputs: HashMap<ProviderId, Entity<InputState>>,
+    /// Input and output price per million tokens, for cards whose cost the user can set.
+    pub(crate) provider_price_inputs: HashMap<ProviderId, [Entity<InputState>; 2]>,
     pub(crate) knowledge_folder_input: Entity<InputState>,
     pub(crate) knowledge_embed_endpoint_input: Entity<InputState>,
     pub(crate) knowledge_embed_model_input: Entity<InputState>,
@@ -386,6 +388,7 @@ impl ShaleRootView {
 
         let mut provider_key_inputs = HashMap::new();
         let mut provider_url_inputs = HashMap::new();
+        let mut provider_price_inputs = HashMap::new();
         let key_placeholder = state.provider_api_key_placeholder();
         for cfg in &state.providers {
             let key_input = cx.new(|cx| {
@@ -402,6 +405,16 @@ impl ShaleRootView {
                     .default_value(url_default)
             });
             provider_url_inputs.insert(cfg.id, url_input);
+            provider_price_inputs.insert(
+                cfg.id,
+                state.provider_price_texts(cfg).map(|text| {
+                    cx.new(|cx| {
+                        InputState::new(window, cx)
+                            .placeholder("Not set")
+                            .default_value(text)
+                    })
+                }),
+            );
         }
 
         let new_folder_input =
@@ -997,6 +1010,7 @@ impl ShaleRootView {
             top_p_slider,
             provider_key_inputs,
             provider_url_inputs,
+            provider_price_inputs,
             knowledge_folder_input,
             knowledge_embed_endpoint_input,
             knowledge_embed_model_input,
@@ -1197,6 +1211,9 @@ impl ShaleRootView {
         }
         if effect.sync_provider_urls {
             self.sync_provider_url_widgets(window, cx);
+        }
+        if effect.sync_provider_prices {
+            self.sync_provider_price_inputs(window, cx);
         }
         if effect.sync_secret_store_placeholders {
             self.sync_secret_store_placeholders(window, cx);
@@ -1836,6 +1853,8 @@ impl ShaleRootView {
             .retain(|id, _| active_ids.contains(id));
         self.provider_url_inputs
             .retain(|id, _| active_ids.contains(id));
+        self.provider_price_inputs
+            .retain(|id, _| active_ids.contains(id));
 
         let key_placeholder = self.state.provider_api_key_placeholder();
         for cfg in &self.state.providers {
@@ -1869,7 +1888,101 @@ impl ShaleRootView {
                 });
                 self.provider_url_inputs.insert(cfg.id, url_input);
             }
+
+            if !self.provider_price_inputs.contains_key(&cfg.id) {
+                let inputs = self.state.provider_price_texts(cfg).map(|text| {
+                    cx.new(|cx| {
+                        InputState::new(window, cx)
+                            .placeholder("Not set")
+                            .default_value(text)
+                    })
+                });
+                self.provider_price_inputs.insert(cfg.id, inputs);
+            }
         }
+    }
+
+    /// Shows the saved price of every card.
+    pub(crate) fn sync_provider_price_inputs(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        for cfg in &self.state.providers {
+            let Some(inputs) = self.provider_price_inputs.get(&cfg.id) else {
+                continue;
+            };
+            for (input, text) in inputs.iter().zip(self.state.provider_price_texts(cfg)) {
+                if input.read(cx).value().as_ref() != text.as_str() {
+                    input.update(cx, |input, cx| input.set_value(text, window, cx));
+                }
+            }
+        }
+    }
+
+    /// Saves the price typed into the card, which now points to `base_url`.
+    ///
+    /// A price belongs to one server. If the user changes the address but not the price, the
+    /// price is removed and has to be entered again.
+    pub(crate) fn save_provider_price(
+        &mut self,
+        card: &ProviderConfig,
+        base_url: &str,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(inputs) = self.provider_price_inputs.get(&card.id) else {
+            return;
+        };
+        let texts = [0, 1].map(|i| inputs[i].read(cx).value().trim().to_owned());
+        let updated = ProviderConfig {
+            base_url: base_url.to_owned(),
+            ..card.clone()
+        };
+        let saved_texts = self.state.provider_price_texts(card);
+        let is_other_server = !self
+            .state
+            .provider_prices
+            .iter()
+            .any(|p| p.applies_to(card) && p.applies_to(&updated));
+        if texts == saved_texts && !is_other_server {
+            return;
+        }
+        let rates = if texts == saved_texts || texts.iter().all(String::is_empty) {
+            None
+        } else {
+            let price = match (texts[0].parse(), texts[1].parse()) {
+                (Ok(input), Ok(output)) => Some(ProviderPrice {
+                    provider_id: card.id,
+                    base_url: base_url.to_owned(),
+                    rates: shale_core::ModelPricing::new(input, output),
+                }),
+                _ => None,
+            };
+            let Some(price) = price.filter(ProviderPrice::is_valid) else {
+                self.state.push_notification(
+                    NotificationLevel::Warning,
+                    "Price Not Saved",
+                    "Enter both prices in USD per million tokens, for example 0 and 0 for a server that costs nothing.",
+                );
+                self.ensure_toast_timer(cx);
+                return;
+            };
+            Some(price.rates)
+        };
+        if rates.is_none()
+            && !self
+                .state
+                .provider_prices
+                .iter()
+                .any(|p| p.provider_id == card.id)
+        {
+            return;
+        }
+        self.emit_command(AppCommand::SetProviderPrice {
+            provider_id: card.id,
+            base_url: base_url.to_owned(),
+            rates,
+        });
     }
 
     /// Synchronizes credential input placeholders across Providers and MCP forms whenever the
@@ -4203,6 +4316,11 @@ impl ShaleRootView {
         } else {
             None
         };
+        let pricing = if can_promote_answer {
+            self.state.quick_ask.pricing
+        } else {
+            None
+        };
         let provider = self.state.quick_ask.provider;
         let model_id = self.state.quick_ask.model_id.clone();
 
@@ -4232,7 +4350,9 @@ impl ShaleRootView {
                 preset_id: self.state.active_preset_id,
             });
         } else {
-            self.emit_promote_to_chat(prompt, response, provider, model_id, usage, latency);
+            self.emit_promote_to_chat(
+                prompt, response, provider, model_id, usage, latency, pricing,
+            );
         }
 
         if self.state.standalone_quick_ask {
@@ -4248,6 +4368,7 @@ impl ShaleRootView {
     /// registers it in `pending_conversation_id` on the initiating window so the
     /// multi-window `ConversationLoaded` filter switches this window directly to
     /// the promoted thread while leaving other windows on their own selections.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn emit_promote_to_chat(
         &mut self,
         prompt: String,
@@ -4256,6 +4377,7 @@ impl ShaleRootView {
         model_id: String,
         usage: Option<shale_core::TokenUsage>,
         latency: Option<shale_core::ResponseLatency>,
+        pricing: Option<shale_core::ReplyPricing>,
     ) -> ConversationId {
         let conversation_id = ConversationId::new();
         if !self.state.standalone_quick_ask {
@@ -4272,6 +4394,7 @@ impl ShaleRootView {
             model_id,
             usage,
             latency,
+            pricing,
         });
         conversation_id
     }
@@ -5222,6 +5345,12 @@ impl ShaleRootView {
         self.provider_url_inputs.get(&id)
     }
 
+    /// Returns the input and output price [`InputState`] entities for a specific [`ProviderId`].
+    #[must_use]
+    pub fn provider_price_inputs_by_id(&self, id: ProviderId) -> Option<&[Entity<InputState>; 2]> {
+        self.provider_price_inputs.get(&id)
+    }
+
     /// Returns the Sidebar filter [`InputState`] entity.
     #[must_use]
     pub fn sidebar_search_input(&self) -> &Entity<InputState> {
@@ -5522,7 +5651,11 @@ impl ShaleRootView {
         }
         if !bypass_budget_confirm
             && self.state.confirm_over_budget_send
-            && !self.state.active_provider.is_local()
+            && !self.state.is_free_request(
+                self.state.active_provider_id,
+                self.state.active_provider,
+                &self.state.active_model_id,
+            )
             && self.state.monthly_spend_status() == shale_core::SpendStatus::HardLimitReached
         {
             self.state.pending_over_budget_confirm = true;
@@ -5721,10 +5854,14 @@ impl ShaleRootView {
         if targets.is_empty() {
             return;
         }
-        let has_remote_target = targets.iter().any(|t| !t.provider_kind.is_local());
+        let may_cost_money = targets.iter().any(|t| {
+            !self
+                .state
+                .is_free_request(t.provider_id, t.provider_kind, &t.model_id)
+        });
         if !bypass_budget_confirm
             && self.state.confirm_over_budget_send
-            && has_remote_target
+            && may_cost_money
             && self.state.monthly_spend_status() == shale_core::SpendStatus::HardLimitReached
         {
             self.state.pending_arena_over_budget_confirm = true;

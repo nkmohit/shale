@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use chrono::{DateTime, Utc};
 use rusqlite::{Row, params};
 use shale_core::{
-    ArenaColumn, CostPeriod, CostSummary, ModelCostBreakdown, ProviderKind, TokenUsage,
-    estimate_cost_for_model_at, pricing_change_instants,
+    ArenaColumn, CostPeriod, CostSummary, ModelCostBreakdown, ProviderKind, ReplyPricing,
+    TokenUsage, pricing_change_instants, reply_cost_usd,
 };
 
 use crate::db::Store;
@@ -19,11 +19,11 @@ impl Store {
     /// Aggregates request counts, token usage, and USD cost per provider/model
     /// from the usage recorded on stored messages and arena session columns.
     ///
-    /// Messages are priced with [`shale_core::estimate_cost_for_model_at`] at the rates in
-    /// effect when they were created. Arena columns use their recorded `cost_usd` when
-    /// finite and non-negative, falling back to the rates at session creation. Models without
-    /// known pricing contribute tokens and increment `unpriced_requests` instead
-    /// of silently counting as `$0.00`.
+    /// Messages are priced with [`shale_core::reply_cost_usd`]: by the price stored with them,
+    /// or at the rates in effect when they were created. Arena columns use their recorded
+    /// `cost_usd` when finite and non-negative, and otherwise the same rule. Requests of unknown
+    /// cost contribute tokens and increment `unpriced_requests` instead of silently counting
+    /// as `$0.00`.
     pub fn compute_cost_summary(&self) -> StoreResult<CostSummary> {
         self.compute_cost_summary_since(None)
     }
@@ -77,7 +77,8 @@ impl Store {
                         .checked_sub(1)
                         .and_then(|index| price_changes.get(index).copied())
                         .unwrap_or(DateTime::<Utc>::MIN_UTC);
-                    let cost = estimate_cost_for_model_at(kind, &model, &usage, priced_at);
+                    let pricing = stored_pricing(row.get(9)?);
+                    let cost = reply_cost_usd(pricing, kind, &model, &usage, priced_at);
                     record_cost_group(acc, kind, model, count, usage, cost);
                     Ok(())
                 };
@@ -103,7 +104,8 @@ impl Store {
                             .cost_usd
                             .filter(|usd| usd.is_finite() && *usd >= 0.0)
                             .or_else(|| {
-                                estimate_cost_for_model_at(
+                                reply_cost_usd(
+                                    col.pricing,
                                     col.provider_kind,
                                     &col.model_id,
                                     &usage,
@@ -124,13 +126,14 @@ impl Store {
                             COALESCE(SUM(usage_reasoning_tokens), 0),
                             COALESCE(SUM(usage_cached_tokens), 0),
                             COALESCE(SUM(usage_cache_creation_tokens), 0),
-                            {price_period} AS price_period
+                            {price_period} AS price_period,
+                            pricing_json
                      FROM messages
                      WHERE usage_input_tokens IS NOT NULL
                        AND provider_id IS NOT NULL
                        AND model_id IS NOT NULL
                        AND created_at >= ?1
-                     GROUP BY provider_id, model_id, price_period",
+                     GROUP BY provider_id, model_id, price_period, pricing_json",
                 ))?;
                 let mut msg_rows = msg_stmt.query(params![cutoff_micros])?;
                 while let Some(row) = msg_rows.next()? {
@@ -152,12 +155,13 @@ impl Store {
                             COALESCE(SUM(usage_reasoning_tokens), 0),
                             COALESCE(SUM(usage_cached_tokens), 0),
                             COALESCE(SUM(usage_cache_creation_tokens), 0),
-                            {price_period} AS price_period
+                            {price_period} AS price_period,
+                            pricing_json
                      FROM messages
                      WHERE usage_input_tokens IS NOT NULL
                        AND provider_id IS NOT NULL
                        AND model_id IS NOT NULL
-                     GROUP BY provider_id, model_id, price_period",
+                     GROUP BY provider_id, model_id, price_period, pricing_json",
                 ))?;
                 let mut msg_rows = msg_stmt.query([])?;
                 while let Some(row) = msg_rows.next()? {
@@ -205,6 +209,12 @@ fn price_period_sql(price_changes: &[DateTime<Utc>]) -> String {
         .map(|&change| format!("(created_at >= {})", to_micros(change)))
         .collect::<Vec<_>>()
         .join(" + ")
+}
+
+/// Reads the price stored with a message. One that cannot be read counts as unknown, because
+/// the price of the model name would be a guess.
+pub(super) fn stored_pricing(json: Option<String>) -> Option<ReplyPricing> {
+    json.map(|json| serde_json::from_str(&json).unwrap_or(ReplyPricing::Unknown))
 }
 
 fn record_cost_group(

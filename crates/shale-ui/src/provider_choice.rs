@@ -7,7 +7,8 @@
 
 use shale_core::{
     DiscoveredRuntimeSummary, EndpointClass, LOCAL_PRIVATE_PRESET_ID, ProviderChoiceError,
-    ProviderConfig, ProviderId, ProviderKind, only_card_of_kind, resolve_provider_card,
+    ProviderConfig, ProviderId, ProviderKind, ReplyPricing, only_card_of_kind,
+    resolve_provider_card,
 };
 
 use crate::state::ShaleUiState;
@@ -314,6 +315,52 @@ impl ShaleUiState {
             return Err(ProviderChoiceError::Unclear(kind));
         }
         Ok(Some(card.id))
+    }
+
+    /// Returns the price of a request on the card it would go to, or `None` if the usual price
+    /// of the model applies.
+    pub(crate) fn request_pricing(
+        &self,
+        provider_id: Option<ProviderId>,
+        kind: ProviderKind,
+        model_id: &str,
+    ) -> Option<ReplyPricing> {
+        match self.request_provider_id(provider_id, kind, model_id) {
+            Ok(id) => match id.and_then(|id| self.providers.iter().find(|c| c.id == id)) {
+                Some(card) => card.reply_pricing(model_id, &self.provider_prices),
+                // Without a card, the request goes to the default address of the kind.
+                None => ProviderConfig::for_kind(kind).reply_pricing(model_id, &[]),
+            },
+            // Nobody knows yet which server will answer.
+            Err(_) if ProviderConfig::for_kind(kind).accepts_user_price() => {
+                Some(ReplyPricing::Unknown)
+            }
+            Err(_) => None,
+        }
+    }
+
+    /// Returns the input and output price of `card` as text for its form, empty if none is set.
+    pub(crate) fn provider_price_texts(&self, card: &ProviderConfig) -> [String; 2] {
+        self.provider_prices
+            .iter()
+            .find(|price| price.applies_to(card))
+            .map_or_else(Default::default, |price| {
+                [
+                    price.rates.input_per_million_usd.to_string(),
+                    price.rates.output_per_million_usd.to_string(),
+                ]
+            })
+    }
+
+    /// Whether a request is known to cost nothing, so that the budget does not matter for it.
+    pub(crate) fn is_free_request(
+        &self,
+        provider_id: Option<ProviderId>,
+        kind: ProviderKind,
+        model_id: &str,
+    ) -> bool {
+        self.request_pricing(provider_id, kind, model_id)
+            .is_some_and(|pricing| pricing.is_free())
     }
 
     /// [`Self::request_provider_id`] for the model selected in Chat.

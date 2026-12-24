@@ -493,15 +493,31 @@ async fn last_round_tool_calls_are_recorded_denied_and_not_marked_complete() {
     mock_task.abort();
 }
 
-/// Issue #568: a loopback OpenAI-compatible server (llama.cpp, vLLM) costs
-/// nothing, even when its model id matches a hosted model in the price table.
+/// Issue #568: the server decides what a chat or an Arena column costs, at the moment of the
+/// request. A local runtime is free, a gateway costs an unknown amount until the user sets a
+/// price, and later changes do not touch earlier replies.
 #[tokio::test]
-async fn arena_run_on_local_openai_compatible_server_costs_zero() {
+async fn replies_of_custom_servers_keep_the_price_they_were_made_at() {
+    const KIND: ProviderKind = ProviderKind::OpenAiCompatible;
+    // Priced as hosted DeepSeek R1 by the table.
+    const MODEL: &str = "DeepSeek-R1-Distill-Qwen-7B";
+
     let mock = spawn_mock_server(MockServerConfig::ephemeral(400.0, 5, 24))
         .await
         .expect("spawn mock server");
+    let card = |account: &str| ProviderConfig {
+        base_url: mock.base_url_v1(),
+        keychain_account: account.into(),
+        display_name: account.into(),
+        ..ProviderConfig::for_kind(KIND)
+    };
+    let local = card("provider:vllm");
+    let gateway = card("provider:litellm");
     let secrets = Arc::new(MemorySecretStore::new());
     let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    for card in [&local, &gateway] {
+        store.upsert_provider_config(card).unwrap();
+    }
     let (handle, mut rx) = ShaleEngine::spawn_on(
         &tokio::runtime::Handle::current(),
         store.clone(),
@@ -509,46 +525,120 @@ async fn arena_run_on_local_openai_compatible_server_costs_zero() {
         test_engine_config(),
     );
     wait_bootstrap(&mut rx).await;
-    configure_openai_compat_provider(
-        &handle,
-        &mut rx,
-        mock.base_url_v1(),
-        ProviderKind::OpenAiCompatible,
-    )
-    .await;
 
-    let target = |model_id: &str| ArenaTarget {
-        provider_id: None,
-        provider_kind: ProviderKind::OpenAiCompatible,
-        model_id: model_id.into(),
+    // A short prompt, so that no background title request follows.
+    let chat = |card: &ProviderConfig| AppCommand::SendMessage {
+        conversation_id: shale_core::ConversationId::new(),
+        parent_id: None,
+        content: "hello".into(),
+        attachments: Vec::new(),
+        provider_id: Some(card.id),
+        provider: KIND,
+        model_id: MODEL.into(),
+        params: ModelParams::default(),
+        use_knowledge: false,
+    };
+    let is_finished = |ev| matches!(ev, CoreEvent::StreamFinished { .. }).then_some(());
+    // (requests, requests of unknown cost, cost in USD)
+    let totals = || {
+        let summary = store.compute_cost_summary().unwrap();
+        (
+            summary.total_requests,
+            summary.unpriced_requests,
+            summary.total_cost_usd,
+        )
+    };
+
+    handle.send(chat(&local)).unwrap();
+    recv_until(&mut rx, Duration::from_secs(10), is_finished).await;
+    assert_eq!(totals(), (1, 0, 0.0), "chat on a local runtime");
+
+    handle.send(chat(&gateway)).unwrap();
+    recv_until(&mut rx, Duration::from_secs(10), is_finished).await;
+    assert_eq!(totals(), (2, 1, 0.0), "chat on a gateway");
+
+    let target = |card: &ProviderConfig| ArenaTarget {
+        provider_id: Some(card.id),
+        provider_kind: KIND,
+        model_id: MODEL.into(),
         params: ModelParams::default(),
     };
     handle
         .send(AppCommand::RunArena {
             prompt: "Explain lifetimes.".into(),
-            targets: vec![
-                // Priced as hosted DeepSeek R1 by the table, and unknown to it.
-                target("DeepSeek-R1-Distill-Qwen-7B"),
-                target("llama-3.1-8b-instruct"),
-            ],
+            targets: vec![target(&local), target(&gateway)],
         })
         .unwrap();
     for _ in 0..2 {
-        let (usage, cost_usd) = recv_until(&mut rx, Duration::from_secs(10), |ev| match ev {
-            CoreEvent::ArenaColumnFinished {
-                usage, cost_usd, ..
-            } => Some((usage, cost_usd)),
-            _ => None,
-        })
-        .await;
-        assert!(usage.is_some_and(|u| u.output_tokens > 0));
-        assert_eq!(cost_usd, Some(0.0));
+        let (column_index, cost_usd) =
+            recv_until(&mut rx, Duration::from_secs(10), |ev| match ev {
+                CoreEvent::ArenaColumnFinished {
+                    column_index,
+                    cost_usd,
+                    ..
+                } => Some((column_index, cost_usd)),
+                _ => None,
+            })
+            .await;
+        assert_eq!(cost_usd, [Some(0.0), None][column_index]);
     }
+    assert_eq!(totals(), (4, 2, 0.0), "Arena");
 
-    let stored = store.compute_cost_summary().unwrap();
-    assert_eq!(stored.total_requests, 2);
-    assert_eq!(stored.unpriced_requests, 0);
-    assert!(stored.total_cost_usd.abs() < 1e-12);
+    // A price applies to later replies only, and a window that does not know it yet cannot
+    // remove it by saving its own preferences.
+    handle
+        .send(AppCommand::SetProviderPrice {
+            provider_id: gateway.id,
+            base_url: gateway.base_url.clone(),
+            rates: Some(shale_core::ModelPricing::new(0.0, 1_000_000.0)),
+        })
+        .unwrap();
+    handle
+        .send(AppCommand::SavePreferences {
+            preferences: shale_core::AppPreferences {
+                compact_density: true,
+                ..shale_core::AppPreferences::default()
+            },
+        })
+        .unwrap();
+    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::PreferencesLoaded { preferences } if preferences.compact_density => {
+            assert_eq!(preferences.provider_prices.len(), 1);
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+    handle.send(chat(&gateway)).unwrap();
+    let usage = recv_until(&mut rx, Duration::from_secs(10), |ev| match ev {
+        CoreEvent::StreamFinished { usage, .. } => usage,
+        _ => None,
+    })
+    .await;
+    // One dollar per output token.
+    assert_eq!(totals(), (5, 2, usage.output_tokens as f64), "own price");
+
+    // The same card now points to a hosted API. The stored replies stay as they are.
+    handle
+        .send(AppCommand::SaveProviderConfig {
+            config: ProviderConfig {
+                base_url: "https://llm.example.com/v1".into(),
+                ..local.clone()
+            },
+        })
+        .unwrap();
+    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::ProvidersUpdated { providers, .. } => providers
+            .iter()
+            .any(|p| p.id == local.id && p.base_url.contains("example"))
+            .then_some(()),
+        _ => None,
+    })
+    .await;
+    assert_eq!(totals(), (5, 2, usage.output_tokens as f64), "after a move");
+
+    handle.shutdown();
+    mock.shutdown().await;
 }
 
 /// Issue #110: Arena runs must be included in `Store::compute_cost_summary` /
@@ -742,6 +832,7 @@ async fn arena_run_updates_cost_summary_and_continue_winner_does_not_double_coun
             model_id: "gpt-4o".into(),
             usage: None,
             latency: None,
+            pricing: None,
         })
         .unwrap();
     let promoted_tree = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {

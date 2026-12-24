@@ -1516,6 +1516,7 @@ fn convert(
             tool_calls: Vec::new(),
             usage: None,
             latency: None,
+            pricing: None,
             created_at: micros_to_dt(times[key]),
             status: MessageStatus::Complete,
         });

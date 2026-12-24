@@ -4,9 +4,11 @@ use std::sync::atomic::Ordering;
 
 use chrono::{DateTime, Datelike, Utc};
 use shale_core::{
-    CoreEvent, CostPeriod, CostSummary, Message, NotificationLevel, ProviderKind, SpendGuardrail,
-    SpendScope, SpendStatus, TokenUsage, estimate_cost_for_model_at,
+    CoreEvent, CostPeriod, CostSummary, Message, NotificationLevel, ProviderKind, ReplyPricing,
+    SpendGuardrail, SpendScope, SpendStatus, TokenUsage, reply_cost_usd,
 };
+
+use shale_store::repo::DeletedUsageEntry;
 
 use super::scheduler::{
     BackgroundTaskCancel, BackgroundTaskGuard, BackgroundTaskKey, TrackedBackgroundTask,
@@ -28,6 +30,29 @@ impl Default for BudgetAlertState {
             month_key: (now.year(), now.month()),
             last_notified_status: SpendStatus::Ok,
         }
+    }
+}
+
+/// Spend of the last 30 days as the budget sees it.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct MonthlySpend {
+    known_usd: f64,
+    /// Requests that cost an unknown amount and are therefore missing from `known_usd`.
+    unknown_requests: u64,
+}
+
+impl MonthlySpend {
+    fn of(summary: &CostSummary) -> Self {
+        Self {
+            known_usd: summary.total_cost_usd,
+            unknown_requests: summary.unpriced_requests,
+        }
+    }
+
+    /// Sentence to append to a budget alert, empty if every cost is known.
+    fn unknown_note(self) -> String {
+        shale_core::unknown_cost_note(self.unknown_requests)
+            .map_or_else(String::new, |note| format!(" {note}"))
     }
 }
 
@@ -219,13 +244,13 @@ impl EngineState {
                     .map(|reg| reg.pending_cost_period.is_some())
                     .unwrap_or(false);
                 if !superseded {
-                    let monthly_spend = monthly_summary.total_cost_usd;
+                    let monthly = MonthlySpend::of(&monthly_summary);
                     self.emit(CoreEvent::CostSummaryUpdated {
                         period,
                         summary,
                         monthly_summary: Some(monthly_summary),
                     });
-                    self.evaluate_monthly_spend_guardrail(monthly_spend);
+                    self.evaluate_monthly_spend_guardrail(monthly);
                 }
             }
             Ok(Ok(None)) => {}
@@ -241,7 +266,9 @@ impl EngineState {
     /// Evaluates current monthly spend against configured guardrail thresholds and
     /// emits a single [`CoreEvent::BudgetThresholdCrossed`] (plus notification toast)
     /// per upward threshold crossing (`warning_pct` / `100%`) per calendar month.
-    pub(super) fn evaluate_monthly_spend_guardrail(&self, current_monthly_spend_usd: f64) {
+    pub(super) fn evaluate_monthly_spend_guardrail(&self, monthly: MonthlySpend) {
+        let current_monthly_spend_usd = monthly.known_usd;
+        let unknown = monthly.unknown_note();
         let prefs = self.current_preferences();
         if prefs.monthly_budget_usd <= 0.0 || !prefs.monthly_budget_usd.is_finite() {
             return;
@@ -278,7 +305,7 @@ impl EngineState {
                     NotificationLevel::Warning,
                     format!("Monthly Spend Reached {threshold_pct}%"),
                     format!(
-                        "${current_monthly_spend_usd:.2} of ${:.2} monthly budget used.",
+                        "${current_monthly_spend_usd:.2} of ${:.2} monthly budget used.{unknown}",
                         prefs.monthly_budget_usd
                     ),
                 );
@@ -294,7 +321,7 @@ impl EngineState {
                     NotificationLevel::Error,
                     "Monthly Spend Cap Reached",
                     format!(
-                        "${current_monthly_spend_usd:.2} reached your ${:.2} monthly budget.",
+                        "${current_monthly_spend_usd:.2} reached your ${:.2} monthly budget.{unknown}",
                         prefs.monthly_budget_usd
                     ),
                 );
@@ -308,7 +335,7 @@ impl EngineState {
             guard
                 .as_ref()
                 .and_then(|cache| cache.summaries.get(&CostPeriod::Last30Days))
-                .map(|s| s.total_cost_usd)
+                .map(MonthlySpend::of)
         });
         if let Some(spend) = cached_monthly_spend {
             self.evaluate_monthly_spend_guardrail(spend);
@@ -317,14 +344,15 @@ impl EngineState {
 
     /// Incrementally applies a single newly finished request's usage to the
     /// in-memory [`CostSummaryCache`] and emits [`CoreEvent::CostSummaryUpdated`]
-    /// without acquiring the SQLite store lock. `requested_at` selects the rates when
-    /// `explicit_cost_usd` is absent.
+    /// without acquiring the SQLite store lock. If `explicit_cost_usd` is absent, `pricing`
+    /// decides the cost, and without that the rates at `requested_at`.
     pub(super) async fn record_incremental_cost(
         self: &Arc<Self>,
         provider_kind: ProviderKind,
         model_id: &str,
         usage: TokenUsage,
         explicit_cost_usd: Option<f64>,
+        pricing: Option<ReplyPricing>,
         requested_at: DateTime<Utc>,
     ) {
         if model_id.is_empty() {
@@ -337,7 +365,7 @@ impl EngineState {
             .unwrap_or_default();
         let resolved_cost = explicit_cost_usd
             .filter(|usd| usd.is_finite() && *usd >= 0.0)
-            .or_else(|| estimate_cost_for_model_at(provider_kind, model_id, &usage, requested_at));
+            .or_else(|| reply_cost_usd(pricing, provider_kind, model_id, &usage, requested_at));
 
         let cached_event = self.cost_cache.lock().ok().and_then(|mut guard| {
             let cache = guard.as_mut()?;
@@ -355,13 +383,13 @@ impl EngineState {
         });
 
         if let Some((summary, monthly_summary)) = cached_event {
-            let monthly_spend = monthly_summary.total_cost_usd;
+            let monthly = MonthlySpend::of(&monthly_summary);
             self.emit(CoreEvent::CostSummaryUpdated {
                 period: active_period,
                 summary,
                 monthly_summary: Some(monthly_summary),
             });
-            self.evaluate_monthly_spend_guardrail(monthly_spend);
+            self.evaluate_monthly_spend_guardrail(monthly);
         } else {
             self.emit_cost_summary_for_period(active_period).await;
         }
@@ -375,18 +403,22 @@ impl EngineState {
             message.provider_id,
             message.model_id.as_deref(),
         ) {
-            self.record_incremental_cost(provider_kind, model_id, usage, None, message.created_at)
-                .await;
+            self.record_incremental_cost(
+                provider_kind,
+                model_id,
+                usage,
+                None,
+                message.pricing,
+                message.created_at,
+            )
+            .await;
         }
     }
 
     /// Incrementally subtracts usage entries belonging to a deleted
     /// conversation from the in-memory [`CostSummaryCache`] without rescanning
     /// the `messages` table. No-ops when the deleted conversation had no usage.
-    pub(super) async fn remove_incremental_cost(
-        self: &Arc<Self>,
-        removed: &[(DateTime<Utc>, ProviderKind, String, TokenUsage)],
-    ) {
+    pub(super) async fn remove_incremental_cost(self: &Arc<Self>, removed: &[DeletedUsageEntry]) {
         if removed.is_empty() {
             return;
         }
@@ -406,9 +438,9 @@ impl EngineState {
             let as_of = cache.as_of;
             for (&period, summary) in &mut cache.summaries {
                 let cutoff = period.since(as_of);
-                for (created_at, kind, model, usage) in removed {
+                for (created_at, kind, model, usage, pricing) in removed {
                     if cutoff.is_none_or(|c| *created_at >= c) {
-                        let cost = estimate_cost_for_model_at(*kind, model, usage, *created_at);
+                        let cost = reply_cost_usd(*pricing, *kind, model, usage, *created_at);
                         summary.remove_entry(*kind, model, *usage, cost);
                     }
                 }

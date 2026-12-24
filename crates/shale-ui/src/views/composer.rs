@@ -1682,7 +1682,7 @@ impl ShaleRootView {
                         let cost_suffix = match next_turn_cost {
                             Some(usd) if usd <= 0.0 => " · Local ($0.00)".to_owned(),
                             Some(usd) => format!(" · ~{}", format_usd(usd)),
-                            None => String::new(),
+                            None => " · cost unknown".to_owned(),
                         };
                         let gauge_tooltip = format!(
                             "System {} + History {} + Attachments {} + Draft {} = {} / {}{}",

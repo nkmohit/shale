@@ -22,6 +22,7 @@ pub mod prompts;
 pub mod provider;
 pub mod provider_choice;
 pub mod proxy_env;
+pub mod reply_pricing;
 pub mod text;
 pub mod theme;
 pub mod tokens;
@@ -110,6 +111,9 @@ pub use provider::{
 pub use provider_choice::{
     EndpointClass, ProviderChoiceError, endpoint_class, only_card_of_kind, resolve_provider_card,
 };
+pub use reply_pricing::{
+    LOCAL_RUNTIME_ACCOUNTS, ProviderPrice, ReplyPricing, reply_cost_usd, unknown_cost_note,
+};
 pub use text::{fold_for_match, grapheme_count, normalize_lowercase_char, truncate_graphemes};
 pub use theme::{
     LayoutTokens, RgbaColor, ShaleThemeTokens, SyntaxColors, ThemeAppearance, TypographyTokens,
@@ -178,6 +182,7 @@ mod tests {
             model_id: "gpt-4.1".into(),
             usage: None,
             latency: None,
+            pricing: None,
         };
         assert!(matches!(
             cmd,
@@ -198,6 +203,7 @@ mod tests {
             model_id: "gpt-4.1".into(),
             usage: None,
             latency: None,
+            pricing: None,
         };
         assert!(matches!(
             unallocated,

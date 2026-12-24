@@ -3,9 +3,9 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use shale_core::{
-    AppPreferences, AssistantPreset, CoreEvent, CostPeriod, NotificationLevel, PresetId,
-    PromptImportMode, PromptLibrary, PromptTemplate, SpendGuardrail, SpendScope, UpdateCheckStatus,
-    import_zed_theme_json,
+    AppPreferences, AssistantPreset, CoreEvent, CostPeriod, ModelPricing, NotificationLevel,
+    PresetId, PromptImportMode, PromptLibrary, PromptTemplate, ProviderPrice, SpendGuardrail,
+    SpendScope, UpdateCheckStatus, import_zed_theme_json,
 };
 use shale_providers::{UpdateChecker, UpdateStatus};
 
@@ -129,6 +129,27 @@ pub(super) async fn handle_save_preferences(
             }
         }
     }
+}
+
+/// Sets or removes the price of one card. Replies that were already made keep theirs.
+pub(super) async fn handle_set_provider_price(
+    state: &Arc<EngineState>,
+    provider_id: ProviderId,
+    base_url: String,
+    rates: Option<ModelPricing>,
+) {
+    let mut preferences = state.preferences_with_saved_always_allow();
+    preferences
+        .provider_prices
+        .retain(|price| price.provider_id != provider_id);
+    preferences
+        .provider_prices
+        .extend(rates.map(|rates| ProviderPrice {
+            provider_id,
+            base_url,
+            rates,
+        }));
+    handle_save_preferences(state, preferences).await;
 }
 
 pub(super) async fn handle_save_preset(state: &Arc<EngineState>, preset: AssistantPreset) {

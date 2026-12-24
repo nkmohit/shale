@@ -2,7 +2,7 @@
 
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::{Input, Textarea};
+use gpui_kit::component::input::{Input, InputState, Textarea};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tag::Tag;
@@ -11,14 +11,15 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    ClickEvent, Context, FontWeight, Hsla, InteractiveElement as _, IntoElement,
+    ClickEvent, Context, Entity, FontWeight, Hsla, InteractiveElement as _, IntoElement,
     ParentElement as _, Pixels, SharedString, Styled as _, Window, div, prelude::*, px, relative,
 };
 use shale_core::{
     AppCommand, CostPeriod, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, ExportFormat, ExternalAppKind,
     GlobalHotkeyState, McpServerStatus, McpTransport, NotificationLevel, PromptCategory,
-    PromptImportMode, ProviderKind, ReasoningEffort, SecretKey, ShaleThemeTokens, ThemeAppearance,
-    UpdateCheckStatus, builtin_presets, discover_template_variables,
+    PromptImportMode, ProviderConfig, ProviderKind, ProviderPrice, ReasoningEffort, ReplyPricing,
+    SecretKey, ShaleThemeTokens, ThemeAppearance, UpdateCheckStatus, builtin_presets,
+    discover_template_variables,
 };
 
 use crate::state::{
@@ -27,10 +28,24 @@ use crate::state::{
 };
 use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, apply_zed_theme_json, builtin_all_themes,
-    core_rgba_to_hsla, format_number, format_usd, kbd_chip, platform_shortcut, provider_dot,
-    provider_dot_color, tabular_mono_features,
+    core_rgba_to_hsla, format_known_usd, format_number, format_usd, kbd_chip, platform_shortcut,
+    provider_dot, provider_dot_color, tabular_mono_features,
 };
 use crate::views::{McpFormTransport, REASONING_LEVEL_HINT, ShaleRootView, keyed_focus_handle};
+
+/// Says how replies of a provider card are priced. A single paid model on it can differ.
+fn provider_cost_text(card: &ProviderConfig, prices: &[ProviderPrice]) -> &'static str {
+    match card.reply_pricing("", prices) {
+        Some(_) if prices.iter().any(|price| price.applies_to(card)) => {
+            "Your price. It applies to new replies of every model on this server."
+        }
+        Some(ReplyPricing::Rates(_)) => "Free: runs on your own hardware.",
+        Some(ReplyPricing::Unknown) => {
+            "Cost unknown: this server may forward to a paid service. Set a price, or 0 if it is free."
+        }
+        None => "Priced by model name. Set a price to replace that.",
+    }
+}
 
 impl ShaleRootView {
     pub(crate) fn render_settings(
@@ -488,6 +503,11 @@ impl ShaleRootView {
                 let keychain_account_del = cfg.keychain_account.clone();
                 let key_input = self.provider_key_inputs.get(&provider_id).cloned();
                 let url_input = self.provider_url_inputs.get(&provider_id).cloned();
+                let price_inputs = cfg
+                    .accepts_user_price()
+                    .then(|| self.provider_price_inputs.get(&provider_id).cloned())
+                    .flatten();
+                let cost_text = provider_cost_text(cfg, &self.state.provider_prices);
                 let cfg_clone = cfg.clone();
                 // An import can add a second provider of a built-in kind. Its ids must differ from
                 // those of the first one, because GPUI keeps the pressed state of a button per id
@@ -632,6 +652,46 @@ impl ShaleRootView {
                             )
                         },
                     )
+                    .when_some(price_inputs, |this, [input, output]| {
+                        let price_input = |state: &Entity<InputState>, side: &str| {
+                            div().flex_1().min_w_0().child(
+                                Input::new(state)
+                                    .id(SharedString::from(format!(
+                                        "provider-price-{side}-{id_slug}"
+                                    )))
+                                    .small()
+                                    .aria_label(format!(
+                                        "{} {side} price in USD per million tokens",
+                                        cfg.display_name
+                                    )),
+                            )
+                        };
+                        this.child(
+                            v_flex()
+                                .gap(px(5.))
+                                .child(
+                                    div()
+                                        .text_size(px(11.5))
+                                        .text_color(p.muted_foreground)
+                                        .child("Price per 1M tokens (USD): input, output"),
+                                )
+                                .child(
+                                    h_flex()
+                                        .gap(px(6.))
+                                        .child(price_input(&input, "input"))
+                                        .child(price_input(&output, "output")),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!("provider-cost-{id_slug}")))
+                                        .test_support()
+                                        .aria_label(cost_text)
+                                        .text_size(px(11.))
+                                        .text_color(p.tertiary)
+                                        .child(cost_text),
+                                ),
+                        )
+                    })
                     .child(
                         h_flex()
                             .items_center()
@@ -776,6 +836,11 @@ impl ShaleRootView {
                                             {
                                                 slot.base_url = new_url;
                                             }
+                                            this.save_provider_price(
+                                                &cfg_for_save,
+                                                &updated.base_url,
+                                                cx,
+                                            );
                                             this.emit_command(AppCommand::SaveProviderConfig {
                                                 config: updated,
                                             });
@@ -2176,8 +2241,12 @@ impl ShaleRootView {
         let summary = self.state.displayed_cost_summary();
         let total_cost = summary.total_cost_usd;
         let total_tokens = summary.total_usage.total_tokens();
-        let avg_per_req = if summary.total_requests > 0 {
-            total_cost / summary.total_requests as f64
+        // An average over requests of unknown cost would be too low.
+        let priced_requests = summary
+            .total_requests
+            .saturating_sub(summary.unpriced_requests);
+        let avg_per_req = if priced_requests > 0 {
+            total_cost / priced_requests as f64
         } else {
             0.0
         };
@@ -2415,12 +2484,12 @@ impl ShaleRootView {
                             .font_features(tabular_mono_features())
                             .font_weight(FontWeight::MEDIUM)
                             .whitespace_nowrap()
-                            .text_color(if row.cost_usd == 0.0 {
+                            .text_color(if row.cost_usd == 0.0 && row.unpriced_requests == 0 {
                                 p.success
                             } else {
                                 p.foreground
                             })
-                            .child(format_usd(row.cost_usd)),
+                            .child(format_known_usd(row.cost_usd, row.unpriced_requests)),
                     )
                     .child(
                         h_flex()
@@ -2507,7 +2576,7 @@ impl ShaleRootView {
                         .font_family(mono.clone())
                         .font_features(tabular_mono_features())
                         .whitespace_nowrap()
-                        .child(format_usd(total_cost)),
+                        .child(format_known_usd(total_cost, summary.unpriced_requests)),
                 )
                 .child(
                     div()
@@ -2575,7 +2644,7 @@ impl ShaleRootView {
                     .child(stat_tile(
                         "cost-total-value",
                         period_heading,
-                        format_usd(total_cost),
+                        format_known_usd(total_cost, summary.unpriced_requests),
                         format!("Budget: {}/mo", format_usd(self.state.monthly_budget_usd)),
                     ))
                     .child(stat_tile(
@@ -2640,6 +2709,22 @@ impl ShaleRootView {
                                             .child(
                                                 "Drives the sidebar spend meter and 80%/100% threshold alerts.",
                                             ),
+                                    )
+                                    .when_some(
+                                        shale_core::unknown_cost_note(
+                                            self.state.monthly_unknown_costs(),
+                                        ),
+                                        |this, note| {
+                                            this.child(
+                                                div()
+                                                    .id("cost-budget-unknown-note")
+                                                    .test_support()
+                                                    .aria_label(note.clone())
+                                                    .text_size(px(11.5))
+                                                    .text_color(p.warning)
+                                                    .child(note),
+                                            )
+                                        },
                                     ),
                             )
                             .child(

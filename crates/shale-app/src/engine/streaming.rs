@@ -69,6 +69,7 @@ impl StreamRegistry {
             msg.tool_calls.clone_from(&term.message.tool_calls);
             msg.usage = term.message.usage;
             msg.latency = term.message.latency;
+            msg.pricing = term.message.pricing;
             msg.status = term.message.status.clone();
         }
     }
@@ -577,6 +578,7 @@ impl EngineState {
             msg.tool_calls.clone_from(&term.message.tool_calls);
             msg.usage = term.message.usage;
             msg.latency = term.message.latency;
+            msg.pricing = term.message.pricing;
             msg.status = term.message.status.clone();
         }
 

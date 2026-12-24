@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{CoreError, CoreResult};
 use crate::ids::{ArenaSessionId, ProviderId};
 use crate::provider::{ModelParams, ProviderKind, ResponseLatency, TokenUsage};
+use crate::reply_pricing::ReplyPricing;
 use crate::tree::MessageStatus;
 
 /// Maximum number of concurrent model columns in an arena comparison.
@@ -30,6 +31,9 @@ pub struct ArenaColumn {
     pub latency: Option<ResponseLatency>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cost_usd: Option<f64>,
+    /// Price of the server the column ran on, see [`crate::Message::pricing`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pricing: Option<ReplyPricing>,
 }
 
 impl ArenaColumn {
@@ -51,6 +55,7 @@ impl ArenaColumn {
             usage: None,
             latency: None,
             cost_usd: None,
+            pricing: None,
         }
     }
 }

@@ -327,7 +327,7 @@ pub(super) async fn reconcile_orphaned_streaming_messages(
             if settle_in_progress_message(&task_state, &mut tree, mid)?
                 && let Some(msg) = tree.get(mid)
             {
-                updated.push((msg.id, msg.usage, msg.latency));
+                updated.push((msg.id, msg.usage, msg.latency, msg.pricing));
             }
         }
         Ok::<_, shale_store::StoreError>((Some(tree), updated))
@@ -338,12 +338,13 @@ pub(super) async fn reconcile_orphaned_streaming_messages(
             if let Some(tree) = maybe_tree {
                 state.cache_loaded_tree_if_fresh(tree, stamp);
             }
-            for (mid, usage, latency) in reconciled {
+            for (mid, usage, latency, pricing) in reconciled {
                 state.emit(CoreEvent::StreamFinished {
                     conversation_id,
                     message_id: mid,
                     usage,
                     latency,
+                    pricing,
                     status: MessageStatus::Cancelled,
                 });
             }

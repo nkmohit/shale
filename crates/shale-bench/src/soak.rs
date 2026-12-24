@@ -556,6 +556,7 @@ async fn run_soak_with_provider(
             message_id: assistant_id,
             usage: assistant_msg.usage,
             latency: assistant_msg.latency,
+            pricing: assistant_msg.pricing,
             status: assistant_msg.status.clone(),
         });
 

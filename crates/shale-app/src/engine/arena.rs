@@ -6,7 +6,7 @@ use futures::StreamExt as _;
 use shale_core::{
     ArenaColumn, ArenaSession, ArenaSessionId, ArenaTarget, ConversationId, CoreEvent,
     MAX_ARENA_COLUMNS, Message, MessageStatus, ModelPricing, NotificationLevel, ProviderId,
-    ResponseLatency, ReturnedPromptSource, TokenUsage, estimate_cost_for_model,
+    ReplyPricing, ResponseLatency, ReturnedPromptSource, TokenUsage, estimate_cost_for_model,
 };
 use shale_providers::{
     ChatRequest, CoalesceConfig, CoalescedEvent, PromptReuse, ProviderError, coalesce_stream,
@@ -84,6 +84,7 @@ impl Drop for ArenaColumnGuard {
                     latency: None,
                     cost_usd: None,
                     pricing: None,
+                    reply_pricing: None,
                     status: MessageStatus::Error(STREAM_PANIC_ERROR.to_owned()),
                 };
                 finish_arena_column(&state, completion, &mut guard).await;
@@ -228,6 +229,7 @@ pub(super) async fn run_arena_column(
                 latency: None,
                 cost_usd: None,
                 pricing: None,
+                reply_pricing: None,
                 status: MessageStatus::Cancelled,
             },
             &mut guard,
@@ -256,6 +258,7 @@ pub(super) async fn run_arena_column(
                     latency: None,
                     cost_usd: None,
                     pricing: None,
+                    reply_pricing: None,
                     status,
                 },
                 &mut guard,
@@ -275,6 +278,7 @@ pub(super) async fn run_arena_column(
                 latency: None,
                 cost_usd: None,
                 pricing: None,
+                reply_pricing: None,
                 status: MessageStatus::Cancelled,
             },
             &mut guard,
@@ -307,6 +311,7 @@ pub(super) async fn run_arena_column(
                     latency: None,
                     cost_usd: None,
                     pricing: None,
+                    reply_pricing: None,
                     status: MessageStatus::Cancelled,
                 },
                 &mut guard,
@@ -329,6 +334,7 @@ pub(super) async fn run_arena_column(
                     latency: None,
                     cost_usd: None,
                     pricing: None,
+                    reply_pricing: None,
                     status,
                 },
                 &mut guard,
@@ -338,11 +344,8 @@ pub(super) async fn run_arena_column(
         }
     };
 
-    let pricing = state.cached_pricing(
-        Some(resolved_cfg.id),
-        target.provider_kind,
-        &target.model_id,
-    );
+    let pricing = state.cached_pricing(&resolved_cfg, target.provider_kind, &target.model_id);
+    let reply_pricing = state.reply_pricing(&resolved_cfg, &target.model_id);
     let coalesce_cfg = CoalesceConfig::new(target.provider_kind, &target.model_id)
         .with_window(state.config.coalesce_window)
         .with_pricing(pricing)
@@ -430,6 +433,7 @@ pub(super) async fn run_arena_column(
             latency,
             cost_usd: final_cost,
             pricing,
+            reply_pricing,
             status,
         },
         &mut guard,
@@ -446,6 +450,8 @@ struct ArenaColumnCompletion {
     /// Discovered pricing for the column's model, if any. `None` falls back to
     /// the built-in price table.
     pricing: Option<ModelPricing>,
+    /// Price of the server the column ran on, if that and not the model decides it.
+    reply_pricing: Option<ReplyPricing>,
     status: MessageStatus,
 }
 
@@ -472,7 +478,9 @@ impl ArenaColumnCompletion {
                     .map(|l| ResponseLatency::from_metrics(l.ttft_ms, l.total_ms, output_tokens));
             }
         }
-        if self.cost_usd.is_none()
+        if let Some(pricing) = self.reply_pricing {
+            self.cost_usd = self.usage.and_then(|usage| pricing.cost_usd(&usage));
+        } else if self.cost_usd.is_none()
             && let Some(usage) = self.usage
         {
             self.cost_usd = match self.pricing {
@@ -508,6 +516,7 @@ async fn finish_arena_column(
                     col.usage = completion.usage;
                     col.latency = completion.latency;
                     col.cost_usd = completion.cost_usd;
+                    col.pricing = completion.reply_pricing;
                     col.status = completion.status.clone();
                 }
                 run.remaining_columns = run.remaining_columns.saturating_sub(1);
@@ -523,6 +532,7 @@ async fn finish_arena_column(
         usage,
         latency,
         cost_usd,
+        reply_pricing,
         status,
         ..
     } = completion;
@@ -573,7 +583,14 @@ async fn finish_arena_column(
             (usage, col_cost_meta)
         {
             state
-                .record_incremental_cost(provider_kind, &model_id, col_usage, cost_usd, created_at)
+                .record_incremental_cost(
+                    provider_kind,
+                    &model_id,
+                    col_usage,
+                    cost_usd,
+                    reply_pricing,
+                    created_at,
+                )
                 .await;
         } else if is_last_column && session_has_usage {
             state.emit_cost_summary().await;
@@ -708,6 +725,7 @@ mod tests {
             latency: Some(ResponseLatency::from_metrics(100, 1_100, 0)),
             cost_usd: None,
             pricing: None,
+            reply_pricing: None,
             status,
         }
     }

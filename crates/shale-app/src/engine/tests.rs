@@ -269,6 +269,50 @@ fn test_engine_state_with_store(
 }
 
 #[test]
+fn cached_pricing_forgets_the_free_price_when_the_card_moves_to_another_server() {
+    let (state, _event_rx) = test_engine_state();
+    let compat = ProviderKind::OpenAiCompatible;
+    let model_id = "DeepSeek-R1-Distill-Qwen-7B";
+    let mut card = shale_core::ProviderConfig::for_kind(compat);
+    card.base_url = "http://127.0.0.1:8080/v1".into();
+    card.keychain_account = "provider:llamacpp".into();
+
+    // Free before any model refresh, when no catalog lists the model.
+    let free = Some(shale_core::ModelPricing::free());
+    assert_eq!(state.cached_pricing(&card, compat, model_id), free);
+
+    // A refresh and a scan list the model as free.
+    let mut listed = shale_core::builtin_model_catalog().remove(0);
+    listed.id = model_id.into();
+    listed.provider_kind = compat;
+    listed.pricing = free;
+    let models = vec![listed];
+    state
+        .model_catalog_by_provider
+        .lock()
+        .expect("lock catalog")
+        .insert(card.id, models.clone());
+    state
+        .model_catalog
+        .lock()
+        .expect("lock catalog")
+        .insert(compat, models);
+
+    for base_url in [
+        "http://127.0.0.1:4000/v1",
+        "https://openrouter.ai/api/v1",
+        "https://llm.example.com/v1",
+    ] {
+        card.base_url = base_url.into();
+        assert_eq!(
+            state.cached_pricing(&card, compat, model_id),
+            None,
+            "{base_url}"
+        );
+    }
+}
+
+#[test]
 fn finalize_stream_and_emit_updates_cache_before_clearing_active_and_emitting() {
     let (state, mut event_rx) = test_engine_state();
     let conv = Conversation::new("Stream Race Test");
@@ -323,6 +367,7 @@ fn finalize_stream_and_emit_updates_cache_before_clearing_active_and_emitting() 
                 status: MessageStatus::Complete,
                 usage: None,
                 latency: None,
+                pricing: None,
             },
         )
     });
@@ -412,6 +457,7 @@ fn finalize_stream_and_emit_updates_cache_before_clearing_active_and_emitting() 
             status: MessageStatus::Complete,
             usage: None,
             latency: None,
+            pricing: None,
         },
     );
     assert!(!sup_emitted);
@@ -1653,6 +1699,7 @@ impl StreamingReply {
                 message_id: finished.id,
                 usage: None,
                 latency: None,
+                pricing: None,
                 status: MessageStatus::Complete,
             },
         ));

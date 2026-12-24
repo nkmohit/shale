@@ -102,6 +102,7 @@ pub(super) fn materialize_conversation(
                     tool_calls: Vec::new(),
                     usage: None,
                     latency: None,
+                    pricing: None,
                     created_at: micros_to_dt(t),
                     status: MessageStatus::Complete,
                 });
@@ -380,6 +381,7 @@ fn materialize_graph_conversation(
             tool_calls: Vec::new(),
             usage: None,
             latency: None,
+            pricing: None,
             created_at: micros_to_dt(t),
             status: MessageStatus::Complete,
         });

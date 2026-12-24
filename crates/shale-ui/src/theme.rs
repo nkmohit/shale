@@ -1384,6 +1384,16 @@ pub fn format_number(n: u64) -> String {
     out
 }
 
+/// [`format_usd`] for a total that leaves out `unknown_costs` requests of unknown cost.
+#[must_use]
+pub fn format_known_usd(cost: f64, unknown_costs: u64) -> String {
+    if unknown_costs == 0 {
+        format_usd(cost)
+    } else {
+        format!("{} + unknown", format_usd(cost))
+    }
+}
+
 /// Formats USD currency concisely (`$4.82`, `$0.0041`, `$0.00`).
 #[must_use]
 pub fn format_usd(cost: f64) -> String {

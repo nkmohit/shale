@@ -23,11 +23,11 @@ use shale_core::{
     KnowledgePreviewHit, MAX_ARENA_COLUMNS, McpServerConfig, McpServerStatus, McpToolSpec,
     McpTransport, MentionCategory, MentionTrigger, Message, MessageId, MessageStatus,
     ModelCostBreakdown, ModelInfo, ModelParams, NotificationLevel, PresetId, PromptLibrary,
-    PromptTemplate, ProviderChoiceError, ProviderConfig, ProviderId, ProviderKind, ReasoningEffort,
-    ResponseLatency, ReturnedPromptSource, Role, SearchHit, SearchIndexStatus, ShaleThemeTokens,
-    SpendGuardrail, SpendScope, SpendStatus, TokenEstimator, TokenUsage, ToolCallId,
-    ToolCallRecord, UpdateCheckStatus, WindowId, builtin_model_catalog, builtin_presets,
-    calculate_context_budget_from_history_tokens, estimate_attachment_tokens,
+    PromptTemplate, ProviderChoiceError, ProviderConfig, ProviderId, ProviderKind, ProviderPrice,
+    ReasoningEffort, ReplyPricing, ResponseLatency, ReturnedPromptSource, Role, SearchHit,
+    SearchIndexStatus, ShaleThemeTokens, SpendGuardrail, SpendScope, SpendStatus, TokenEstimator,
+    TokenUsage, ToolCallId, ToolCallRecord, UpdateCheckStatus, WindowId, builtin_model_catalog,
+    builtin_presets, calculate_context_budget_from_history_tokens, estimate_attachment_tokens,
     estimate_cost_for_model, estimate_message_tokens, estimate_tokens, estimate_turn_cost_usd,
     extract_tree_artifacts, fold_for_match, normalize_lowercase_char,
 };
@@ -664,6 +664,8 @@ pub struct QuickAskState {
     pub is_streaming: bool,
     pub latency: Option<ResponseLatency>,
     pub usage: Option<TokenUsage>,
+    /// Price of the answer, stored with it when it becomes a chat.
+    pub pricing: Option<ReplyPricing>,
     pub response_status: Option<MessageStatus>,
     /// Request this window is waiting on. Unique only together with
     /// [`ShaleUiState::window_id`], because every window counts from 1.
@@ -680,6 +682,7 @@ impl QuickAskState {
         self.error = None;
         self.latency = None;
         self.usage = None;
+        self.pricing = None;
         self.response_status = None;
     }
 
@@ -711,6 +714,7 @@ impl Default for QuickAskState {
             is_streaming: false,
             latency: None,
             usage: None,
+            pricing: None,
             response_status: None,
             active_request_id: None,
             next_request_id: 1,
@@ -785,6 +789,7 @@ pub struct CoreEventEffect {
     pub sync_knowledge_embeddings: bool,
     pub sync_web_search: bool,
     pub sync_provider_urls: bool,
+    pub sync_provider_prices: bool,
     pub sync_secret_store_placeholders: bool,
     pub sync_model_params: bool,
     pub flush_pending_send: Option<ConversationId>,
@@ -916,6 +921,7 @@ struct ActivePathCache {
     first_pending_tool_call: Option<(MessageId, ToolCallId)>,
     active_usage: TokenUsage,
     active_cost_usd: f64,
+    active_unknown_costs: usize,
     history_tokens: usize,
     /// Message last known to be generating anywhere in the tree, on or off the active path.
     /// Readers must re-check its status, which changes in place without a rebuild.
@@ -1055,6 +1061,7 @@ impl ActivePathCache {
         self.first_pending_tool_call = None;
         self.active_usage = TokenUsage::default();
         self.active_cost_usd = 0.0;
+        self.active_unknown_costs = 0;
         self.history_tokens = 0;
         self.generating_message_id = None;
         self.generating_branch_row = None;
@@ -1074,6 +1081,7 @@ impl ActivePathCache {
                 let (usage, cost_usd) = t.active_path_usage_and_cost();
                 self.active_usage = usage;
                 self.active_cost_usd = cost_usd;
+                self.active_unknown_costs = t.active_path_unknown_costs();
 
                 let path = t.current_active_path();
                 self.nodes.reserve(path.len());
@@ -1982,6 +1990,8 @@ pub struct ShaleUiState {
     /// Seconds a chat request may wait for response headers before it fails.
     pub response_header_timeout_secs: u32,
     pub confirm_over_budget_send: bool,
+    /// Prices the user has set, see [`AppPreferences::provider_prices`].
+    pub provider_prices: Vec<ProviderPrice>,
     pub context_budget_popover_open: bool,
     pub pending_over_budget_confirm: bool,
     pub pending_arena_over_budget_confirm: bool,
@@ -2152,6 +2162,7 @@ impl Default for ShaleUiState {
             budget_warning_pct: 80.0,
             response_header_timeout_secs: shale_core::DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS,
             confirm_over_budget_send: false,
+            provider_prices: Vec::new(),
             context_budget_popover_open: false,
             pending_over_budget_confirm: false,
             pending_arena_over_budget_confirm: false,
@@ -2470,6 +2481,15 @@ impl ShaleUiState {
         self.ensure_active_path_cache();
         let cache = self.active_path_cache.borrow();
         (cache.active_usage, cache.active_cost_usd)
+    }
+
+    /// Counts the replies of the active branch that its session cost leaves out, because their
+    /// cost is unknown.
+    #[must_use]
+    pub fn active_path_unknown_costs(&self) -> usize {
+        self.ensure_active_path_cache();
+        let cache = self.active_path_cache.borrow();
+        cache.active_unknown_costs
     }
 
     /// Returns the cached estimated history tokens along the active branch in `O(1)` time.
@@ -3240,6 +3260,7 @@ impl ShaleUiState {
                 message_id,
                 usage,
                 latency,
+                pricing,
                 status,
             } => {
                 if let Some(lat) = latency
@@ -3257,6 +3278,7 @@ impl ShaleUiState {
                         let before = estimate_message_tokens(msg);
                         msg.usage = usage;
                         msg.latency = latency;
+                        msg.pricing = pricing;
                         msg.status = status;
                         let after = estimate_message_tokens(msg);
                         token_delta = Some((before, after));
@@ -3266,9 +3288,11 @@ impl ShaleUiState {
                 if matched_active {
                     if let Some(tree) = self.active_tree.as_ref() {
                         let (active_usage, active_cost_usd) = tree.active_path_usage_and_cost();
+                        let active_unknown_costs = tree.active_path_unknown_costs();
                         let cache = self.active_path_cache.get_mut();
                         cache.active_usage = active_usage;
                         cache.active_cost_usd = active_cost_usd;
+                        cache.active_unknown_costs = active_unknown_costs;
                     }
                     self.invalidate_branch_map_cache();
                     if let Some(ix) = self.active_row_index(message_id) {
@@ -3446,6 +3470,7 @@ impl ShaleUiState {
                 request_id,
                 usage,
                 latency,
+                pricing,
                 status,
             } => {
                 if self.owns_quick_ask_request(window_id, request_id) {
@@ -3458,6 +3483,7 @@ impl ShaleUiState {
                     if latency.is_some() {
                         self.quick_ask.latency = latency;
                     }
+                    self.quick_ask.pricing = pricing;
                     if let MessageStatus::Error(err) = status {
                         self.quick_ask.error = Some(err);
                     }
@@ -3644,6 +3670,8 @@ impl ShaleUiState {
                 self.budget_warning_pct = preferences.budget_warning_pct;
                 self.response_header_timeout_secs = preferences.response_header_timeout_secs;
                 self.confirm_over_budget_send = preferences.confirm_over_budget_send;
+                effect.sync_provider_prices = self.provider_prices != preferences.provider_prices;
+                self.provider_prices = preferences.provider_prices;
                 self.auto_title_mode = preferences.auto_title_mode;
                 self.auto_title_conversations = preferences.auto_title_mode != AutoTitleMode::Off;
                 self.knowledge_rag_enabled = preferences.knowledge_rag_enabled;
@@ -4814,6 +4842,8 @@ impl ShaleUiState {
             budget_warning_pct: self.budget_warning_pct,
             response_header_timeout_secs: self.response_header_timeout_secs,
             confirm_over_budget_send: self.confirm_over_budget_send,
+            // Owned by the engine, which keeps its own copy when saving.
+            provider_prices: self.provider_prices.clone(),
             auto_title_mode: self.auto_title_mode,
             knowledge_rag_enabled: self.knowledge_rag_enabled,
             global_quick_ask_shortcut: self.global_quick_ask_shortcut.clone(),
@@ -4868,12 +4898,24 @@ impl ShaleUiState {
     #[must_use]
     pub fn estimated_next_turn_cost_usd(&self, estimated_input_tokens: usize) -> Option<f64> {
         let max_out = self.model_params.max_tokens.unwrap_or(1024);
-        estimate_turn_cost_usd(
+        let pricing = self.request_pricing(
+            self.active_provider_id,
             self.active_provider,
             &self.active_model_id,
-            estimated_input_tokens,
-            max_out,
-        )
+        );
+        match pricing {
+            Some(pricing) => pricing.cost_usd(&TokenUsage {
+                input_tokens: u64::try_from(estimated_input_tokens).unwrap_or(u64::MAX),
+                output_tokens: u64::from(max_out),
+                ..TokenUsage::default()
+            }),
+            None => estimate_turn_cost_usd(
+                self.active_provider,
+                &self.active_model_id,
+                estimated_input_tokens,
+                max_out,
+            ),
+        }
     }
 
     /// Evaluates the current rolling-30-day monthly spend against `monthly_budget_usd`
@@ -4892,6 +4934,13 @@ impl ShaleUiState {
                 0.0,
             )
             .status
+    }
+
+    /// Counts the requests of the last 30 days that the spend meter and the budget leave out,
+    /// because their cost is unknown.
+    #[must_use]
+    pub fn monthly_unknown_costs(&self) -> u64 {
+        self.monthly_cost_summary().unpriced_requests
     }
 
     /// Returns a human-readable budget health label (`"healthy"`, `"warning"`, or `"critical"`).
@@ -7398,6 +7447,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
         is_streaming: false,
         latency: Some(ResponseLatency::from_metrics(114, 1_420, 126)),
         usage: None,
+        pricing: None,
         response_status: Some(MessageStatus::Complete),
         active_request_id: None,
         next_request_id: 1,
@@ -7917,6 +7967,42 @@ mod tests {
             state.provider_status_badge(&custom_cfg),
             "Keychain · 1 model"
         );
+    }
+
+    #[test]
+    fn next_turn_estimate_follows_the_card_and_the_price_of_the_user() {
+        let model_id = "DeepSeek-R1-Distill-Qwen-7B";
+        let card = |base_url: &str, account: &str| ProviderConfig {
+            base_url: base_url.into(),
+            keychain_account: account.into(),
+            ..ProviderConfig::for_kind(ProviderKind::OpenAiCompatible)
+        };
+        let local = card("http://127.0.0.1:8080/v1", "provider:llamacpp");
+        let gateway = card("http://127.0.0.1:4000/v1", "provider:litellm");
+        let cloud = card("https://llm.example.com/v1", "provider:custom");
+        // No model list is loaded, as after a restart.
+        let mut state = ShaleUiState {
+            providers: vec![local.clone(), gateway.clone(), cloud.clone()],
+            providers_loaded: true,
+            active_provider: ProviderKind::OpenAiCompatible,
+            active_model_id: model_id.into(),
+            ..ShaleUiState::default()
+        };
+        let mut estimate = |card: &ProviderConfig, prices: Vec<ProviderPrice>| {
+            state.active_provider_id = Some(card.id);
+            state.provider_prices = prices;
+            state.estimated_next_turn_cost_usd(1_000)
+        };
+        assert_eq!(estimate(&local, Vec::new()), Some(0.0));
+        assert_eq!(estimate(&gateway, Vec::new()), None);
+        assert!(estimate(&cloud, Vec::new()).is_some_and(|usd| usd > 0.0));
+
+        let price = ProviderPrice {
+            provider_id: gateway.id,
+            base_url: gateway.base_url.clone(),
+            rates: shale_core::ModelPricing::new(1_000.0, 0.0),
+        };
+        assert_eq!(estimate(&gateway, vec![price]), Some(1.0));
     }
 
     #[test]
@@ -9335,6 +9421,7 @@ mod tests {
             message_id: live_id,
             usage: None,
             latency: None,
+            pricing: None,
             status: MessageStatus::Complete,
         });
         assert_eq!(generating(&state), None);
@@ -9438,6 +9525,7 @@ mod tests {
             message_id: a2_id,
             usage: None,
             latency: None,
+            pricing: None,
             status: MessageStatus::Complete,
         });
         assert_eq!(fin_eff.remeasure_row, Some(1));
@@ -9927,6 +10015,7 @@ mod tests {
                 ..TokenUsage::default()
             }),
             latency: None,
+            pricing: None,
             status: MessageStatus::Complete,
         });
         let (usage, cost) = state.active_path_usage_and_cost();
@@ -10683,6 +10772,7 @@ mod tests {
             message_id: a1_id,
             usage: None,
             latency: None,
+            pricing: None,
             status: MessageStatus::Complete,
         });
         let after_stream = state.next_turn_context_budget("");
@@ -10799,6 +10889,7 @@ mod tests {
             message_id: reply_id,
             usage: None,
             latency: None,
+            pricing: None,
             status: MessageStatus::Complete,
         });
         assert_eq!(

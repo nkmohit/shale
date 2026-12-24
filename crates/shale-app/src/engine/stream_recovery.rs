@@ -85,6 +85,7 @@ pub(super) async fn recover_panicked_stream(
             message_id,
             usage: message.usage,
             latency: message.latency,
+            pricing: message.pricing,
             status: status.clone(),
         },
     };

@@ -44,6 +44,7 @@ use super::settings::{
     handle_delete_preset, handle_delete_prompt_template, handle_import_prompt_templates,
     handle_import_zed_theme, handle_record_prompt_template_use, handle_save_preferences,
     handle_save_preset, handle_save_prompt_template, handle_select_preset,
+    handle_set_provider_price,
 };
 use super::streaming::dispatch_stop_generation;
 use super::titles::handle_regenerate_title;
@@ -209,6 +210,7 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             model_id,
             usage,
             latency,
+            pricing,
         } => {
             // Stop this window's in-flight ephemeral Quick Ask stream before promoting to a persisted thread.
             // Arena's "Continue →" reuses PromoteQuickAsk; Arena and Quick Ask modes are mutually exclusive
@@ -228,6 +230,7 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
                         model_id,
                         usage,
                         latency,
+                        pricing,
                     },
                 )
                 .await;
@@ -585,12 +588,14 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
                 handle_set_web_search_key(&s, backend, None).await;
             });
         }
-        AppCommand::SavePreferences { preferences } => {
+        AppCommand::SavePreferences { mut preferences } => {
             // Applied before the save is queued so a message sent right after
             // flipping the web search toggle already sees the new value.
             state.apply_web_search_preference(&preferences);
             let s = Arc::clone(state);
             state.enqueue_lane(LaneKey::Preferences, async move {
+                // Another window may have set a price that this one does not know yet.
+                preferences.provider_prices = s.current_preferences().provider_prices;
                 handle_save_preferences(&s, preferences).await;
             });
         }
@@ -709,6 +714,16 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             let s = Arc::clone(state);
             state.enqueue_lane(LaneKey::Conversation(conversation_id), async move {
                 handle_regenerate_title(&s, conversation_id, provider_id, provider, model_id).await;
+            });
+        }
+        AppCommand::SetProviderPrice {
+            provider_id,
+            base_url,
+            rates,
+        } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Preferences, async move {
+                handle_set_provider_price(&s, provider_id, base_url, rates).await;
             });
         }
         AppCommand::UpdateMonthlyBudget {

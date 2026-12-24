@@ -742,6 +742,7 @@ fn make_message(
             tool_calls: Vec::new(),
             usage: None,
             latency: None,
+            pricing: None,
             created_at,
             status: MessageStatus::Complete,
         }
@@ -791,6 +792,7 @@ fn make_message(
                 total_ms,
                 output_tokens,
             )),
+            pricing: None,
             created_at,
             status: MessageStatus::Complete,
         }

@@ -137,7 +137,13 @@ A key in the OS keychain takes precedence over the environment variable.
 
 Local providers report `ModelPricing::free()` (`$0.00` cost) and require no API key.
 
-An **OpenAI-Compatible** endpoint is also priced at zero when its base URL is a loopback or private address (private IP, `.local`, `.lan`, or a hostname without a dot), or when it was installed from a [local preset](#local-presets). Gateways that forward to paid APIs keep their normal prices: LiteLLM on its default loopback port or installed from its preset, and any cloud preset pointed at a local proxy. Shale cannot recognize other gateways on a private address and prices them at zero. The zero price currently applies to model lists, Arena columns, and the composer estimate. The cost shown on a chat reply, the inspector, and **Usage & Cost** still price chat replies from the built-in table by model name ([#568](https://github.com/nkmohit/shale/issues/568)).
+Shale shows `$0.00` only for a server that it recognizes as a local runtime on a loopback or private address (private IP, `.local`, `.lan`, or a hostname without a dot). That means an Ollama or LM Studio provider, or one installed from a [local preset](#local-presets) such as llama.cpp or vLLM. A port alone does not prove what listens there.
+
+- **Cost unknown**: Any other **OpenAI-Compatible** server on such an address, for example LiteLLM, may forward requests to a paid API. Its replies are shown as "cost unknown" and never as `$0.00`. The same goes for LiteLLM at any address, an Ollama or LM Studio provider with a hosted address, port `4000` (the LiteLLM default), and models that exist only as a paid service (such as `gpt-6.2-sol`, `claude-*`, `gemini-*`, or an Ollama `:cloud` tag).
+- **Your own price**: Under **Settings → Providers**, set the input and output price per 1M tokens for the provider, or `0` and `0` if the server costs nothing. The price applies to every model of that provider, and only while the provider keeps its address.
+- **Hosted OpenAI-compatible APIs** are priced by model name, unless you set a price.
+- **Monthly budget**: Requests of unknown cost cannot be counted. The spend meter shows "+ unknown", and **Settings → Usage & Cost** and the budget alerts say how many requests are missing.
+- **Earlier replies**: The price is stored with each reply when it is made. Changing the price or the address later does not change it. Replies from before this version have no stored price and are still priced by model name.
 
 ### Startup Auto-Detection
 
