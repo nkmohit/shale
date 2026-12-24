@@ -14,8 +14,8 @@ use std::sync::Arc;
 
 use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, AppContext as _, Entity, FontWeight, ObjectFit, RenderImage, SharedString,
-    TestSupportExt as _, Window, div, img, prelude::*, px,
+    AnyElement, App, AppContext as _, Entity, FontWeight, ObjectFit, RenderImage, Role,
+    SharedString, TestSupportExt as _, Window, div, img, prelude::*, px,
 };
 use image::metadata::Orientation;
 use image::{DynamicImage, Frame, ImageDecoder as _, ImageFormat, ImageReader, Limits};
@@ -242,7 +242,7 @@ fn decode_picture(data_base64: &str, size: PictureSize) -> Option<RenderImage> {
     image.apply_orientation(orientation);
     let mut pixels = image.into_rgba8();
     // GPUI textures are BGRA.
-    for pixel in pixels.chunks_exact_mut(4) {
+    for pixel in pixels.as_chunks_mut::<4>().0 {
         pixel.swap(0, 2);
     }
     Some(RenderImage::new(vec![Frame::new(pixels)]))
@@ -289,9 +289,20 @@ pub(crate) fn attachment_icon(att: &Attachment) -> IconName {
     }
 }
 
-/// Draws a picture that fills its parent, or an icon while there is none.
-pub(crate) fn render_picture(picture: Picture, p: ShalePalette) -> AnyElement {
-    match picture {
+/// Draws a picture that fills its parent, or an icon while there is none. Screen readers
+/// announce it as an image called after the attachment `name`.
+pub(crate) fn render_picture(
+    id: String,
+    name: &str,
+    picture: Picture,
+    p: ShalePalette,
+) -> AnyElement {
+    let label = match picture {
+        Picture::Ready(_) => format!("Picture of {name}"),
+        Picture::Loading => format!("Picture of {name}, loading"),
+        Picture::Unavailable => format!("Picture of {name}, not available"),
+    };
+    let content = match picture {
         Picture::Ready(image) => img(image)
             .size_full()
             .object_fit(ObjectFit::Contain)
@@ -307,7 +318,15 @@ pub(crate) fn render_picture(picture: Picture, p: ShalePalette) -> AnyElement {
                     .text_color(p.muted_foreground),
             )
             .into_any_element(),
-    }
+    };
+    div()
+        .id(SharedString::from(id))
+        .test_support()
+        .role(Role::Image)
+        .aria_label(label)
+        .size_full()
+        .child(content)
+        .into_any_element()
 }
 
 /// What the attachment strip of a message shows, gathered while the message is borrowed.
@@ -458,6 +477,7 @@ pub(crate) fn render_attachment_strip(
         );
         let view = view.clone();
         let label = format!("{}, {}", chip.name, chip.details);
+        let name = chip.name.clone();
         let caption = h_flex()
             .min_w_0()
             .gap(px(6.))
@@ -490,6 +510,7 @@ pub(crate) fn render_attachment_strip(
         let base = div()
             .id(SharedString::from(format!("msg-att-{row_ix}-{index}")))
             .test_support()
+            .role(Role::Button)
             .aria_label(label)
             .aria_expanded(is_open)
             .track_focus(&focus)
@@ -536,7 +557,12 @@ pub(crate) fn render_attachment_strip(
                         .overflow_hidden()
                         .rounded(px(4.))
                         .bg(p.muted)
-                        .child(render_picture(picture, p)),
+                        .child(render_picture(
+                            format!("msg-att-picture-{row_ix}-{index}"),
+                            &name,
+                            picture,
+                            p,
+                        )),
                 )
                 .child(caption)
                 .child(details),
@@ -563,6 +589,7 @@ pub(crate) fn render_attachment_strip(
                 v_flex()
                     .id(SharedString::from(format!("msg-att-preview-{row_ix}")))
                     .test_support()
+                    .role(Role::Group)
                     .aria_label(format!("Preview of {}", opened.name))
                     .w_full()
                     .min_w_0()
@@ -577,16 +604,17 @@ pub(crate) fn render_attachment_strip(
                             .text_size(px(11.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.muted_foreground)
-                            .child(opened.name),
+                            .child(opened.name.clone()),
                     )
                     .when_some(opened.picture, |this, picture| {
-                        this.child(
-                            div()
-                                .w_full()
-                                .h(px(360.))
-                                .overflow_hidden()
-                                .child(render_picture(picture, p)),
-                        )
+                        this.child(div().w_full().h(px(360.)).overflow_hidden().child(
+                            render_picture(
+                                format!("msg-att-preview-picture-{row_ix}"),
+                                &opened.name,
+                                picture,
+                                p,
+                            ),
+                        ))
                     })
                     .child(
                         div()

@@ -6296,6 +6296,9 @@ pub fn filtered_slash_commands(draft: &str) -> Vec<&'static SlashCommand> {
         .collect()
 }
 
+/// Least source text that a branch-map preview is made from.
+const MIN_PREVIEW_SOURCE_BYTES: usize = 4 * 1024;
+
 /// Formats a single-line plain-text branch-map preview by stripping Markdown syntax
 /// (headings, blockquotes, list markers, emphasis, inline code, images, links) and
 /// collapsing whitespace, truncated cleanly to `max_chars` characters.
@@ -6304,7 +6307,9 @@ pub fn format_branch_preview(raw: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
     }
-    let plain = strip_markdown_plain(raw);
+    // The start of a long message fills the preview. Parsing all of it would delay a frame.
+    let head = raw.floor_char_boundary(max_chars.saturating_mul(16).max(MIN_PREVIEW_SOURCE_BYTES));
+    let plain = strip_markdown_plain(raw.get(..head).unwrap_or(raw));
     let unlinked = strip_inline_markdown_links(&plain);
     let cleaned = unlinked.replace("~~", "").replace(['*', '_'], "");
 
@@ -6318,7 +6323,7 @@ pub fn format_branch_preview(raw: &str, max_chars: usize) -> String {
 
     let mut chars = collapsed.chars();
     let truncated: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
+    if chars.next().is_some() || head < raw.len() {
         let trimmed = truncated.trim_end();
         format!("{trimmed}…")
     } else {

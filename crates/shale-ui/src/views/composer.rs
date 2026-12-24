@@ -15,7 +15,7 @@ use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     Context, Focusable as _, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    SharedString, Styled as _, Window, div, prelude::*, px, relative,
+    Role, SharedString, Styled as _, Window, div, prelude::*, px, relative,
 };
 
 use shale_core::{
@@ -1031,6 +1031,7 @@ impl ShaleRootView {
                     h_flex()
                         .id(SharedString::from(format!("composer-att-{idx}")))
                         .test_support()
+                        .role(Role::Button)
                         .aria_label(name.clone())
                         .cursor_pointer()
                         .h(px(if thumbnail.is_some() { 48. } else { 24. }))
@@ -1065,7 +1066,12 @@ impl ShaleRootView {
                                 .h(px(40.))
                                 .overflow_hidden()
                                 .rounded(px(3.))
-                                .child(render_picture(picture, p))
+                                .child(render_picture(
+                                    format!("composer-att-picture-{idx}"),
+                                    &name,
+                                    picture,
+                                    p,
+                                ))
                                 .into_any_element(),
                             None => Icon::new(kind_icon)
                                 .xsmall()
@@ -1164,6 +1170,8 @@ impl ShaleRootView {
                 v_flex()
                     .id("composer-att-preview")
                     .test_support()
+                    .role(Role::Group)
+                    .aria_label(format!("Preview of {}", att.name))
                     .mx(px(12.))
                     .mt(px(8.))
                     .p(px(8.))
@@ -1198,13 +1206,14 @@ impl ShaleRootView {
                             ),
                     )
                     .when_some(preview_picture, |this, picture| {
-                        this.child(
-                            div()
-                                .w_full()
-                                .h(px(200.))
-                                .overflow_hidden()
-                                .child(render_picture(picture, p)),
-                        )
+                        this.child(div().w_full().h(px(200.)).overflow_hidden().child(
+                            render_picture(
+                                "composer-att-preview-picture".to_owned(),
+                                &att.name,
+                                picture,
+                                p,
+                            ),
+                        ))
                     })
                     .child(
                         div()

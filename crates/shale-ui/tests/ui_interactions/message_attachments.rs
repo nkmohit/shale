@@ -57,6 +57,18 @@ fn sent_message_shows_attachment_names_thumbnail_and_previews(cx: &mut TestAppCo
             let label = chip.label().expect("chip has a label").to_owned();
             assert!(label.starts_with(&format!("{name}, ")), "{label}");
             assert!(label.contains(" tok"), "{label}");
+            assert_eq!(chip.role(), Some(gpui_kit::Role::Button));
+            // Only images have a picture.
+            let picture = window.try_find(SharedString::from(format!("msg-att-picture-0-{index}")));
+            assert_eq!(picture.is_some(), *name != "notes.md");
+            if let Some(picture) = picture {
+                assert_eq!(picture.role(), Some(gpui_kit::Role::Image));
+                assert!(
+                    picture
+                        .label()
+                        .is_some_and(|label| label.starts_with(&format!("Picture of {name}")))
+                );
+            }
         }
         assert_eq!(
             view.read(cx).decoded_attachment_picture_count(),
@@ -81,6 +93,7 @@ fn sent_message_shows_attachment_names_thumbnail_and_previews(cx: &mut TestAppCo
             window.render_frame(cx);
             let preview = window.find(SharedString::from("msg-att-preview-0"));
             assert_eq!(preview.label(), Some("Preview of notes.md"));
+            assert_eq!(preview.role(), Some(gpui_kit::Role::Group));
             closed
         })
         .unwrap();
@@ -122,6 +135,13 @@ fn composer_image_chip_shows_a_thumbnail_and_a_larger_preview(cx: &mut TestAppCo
     cx.run_until_parked();
     cx.update_window(handle.into(), |_, window, cx| {
         assert_eq!(view.read(cx).decoded_attachment_picture_count(), 1);
+        assert_eq!(
+            window.find("composer-att-0").role(),
+            Some(gpui_kit::Role::Button)
+        );
+        let picture = window.find(SharedString::from("composer-att-picture-0"));
+        assert_eq!(picture.role(), Some(gpui_kit::Role::Image));
+        assert_eq!(picture.label(), Some("Picture of shot.png"));
         window.click("composer-att-0", cx);
         window.render_frame(cx);
         assert!(window.try_find("composer-att-preview").is_some());

@@ -33,7 +33,7 @@ pub use artifact::{
     ArtifactHistory, ArtifactRevision, DEFAULT_DIFF_CONTEXT_LINES, MIN_REVISION_SIMILARITY_PERCENT,
     MIN_STRUCTURED_BLOCK_LINES, MIN_SUBSTANTIAL_CODE_LINES, extract_branch_artifacts,
     extract_message_artifacts, extract_tree_artifacts, format_line_quote,
-    sanitize_artifact_filename,
+    has_versions_on_other_branches, sanitize_artifact_filename,
 };
 pub use context_budget::{
     BudgetStatus, BudgetThresholds, CombinedSpendEvaluation, CompactionConfig, CompactionPlan,

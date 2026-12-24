@@ -215,6 +215,8 @@ pub struct ShaleRootView {
     composer_attachment_preview_cache: RefCell<composer::ComposerAttachmentPreviewCache>,
     /// Bounded cache of decoded attachment pictures and attachment token estimates.
     attachment_cache: RefCell<attachments::AttachmentCache>,
+    /// Whether another branch holds versions of the artifact in the pane, and for what.
+    other_branch_versions: Option<(artifact_pane::OtherBranchKey, bool)>,
     /// Rolling GPUI frame-interval tracker driving the titlebar perf chip when enabled.
     frame_timing: FrameTimingTracker,
     /// Whether an `on_next_frame` sampling chain is currently active.
@@ -1040,6 +1042,7 @@ impl ShaleRootView {
             arena_diff_cache: RefCell::default(),
             composer_attachment_preview_cache: RefCell::default(),
             attachment_cache: RefCell::default(),
+            other_branch_versions: None,
             frame_timing: FrameTimingTracker::new(),
             frame_sampler_scheduled: false,
             frame_sampler_generation: 0,

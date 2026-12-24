@@ -23,13 +23,13 @@ use gpui_kit::component::{
 };
 use gpui_kit::{
     AnyElement, App, ClickEvent, ClipboardItem, Context, FontWeight, HighlightStyle, Hsla,
-    IntoElement, MouseButton, MouseDownEvent, ParentElement as _, SharedString, Styled as _,
+    IntoElement, MouseButton, MouseDownEvent, ParentElement as _, Role, SharedString, Styled as _,
     StyledText, Window, div, prelude::*, px,
 };
 use shale_core::{
-    AppCommand, ArtifactHistory, ArtifactKind, ArtifactRevision, DEFAULT_DIFF_CONTEXT_LINES,
-    DiffLine, NotificationLevel, SideCell, SideCellKind, build_side_by_side_hunks,
-    format_line_quote,
+    AppCommand, ArtifactHistory, ArtifactKind, ArtifactRevision, ConversationId,
+    DEFAULT_DIFF_CONTEXT_LINES, DiffLine, MessageId, NotificationLevel, SideCell, SideCellKind,
+    build_side_by_side_hunks, format_line_quote, has_versions_on_other_branches,
 };
 
 use crate::state::{ArtifactPaneState, ArtifactViewMode};
@@ -37,6 +37,23 @@ use crate::theme::{ShalePalette, TintedRowColors, tabular_mono_features};
 use crate::views::ShaleRootView;
 use crate::views::rich_blocks::{BoundedGenCache, render_mermaid_diagram_card_with_id_suffix};
 use crate::views::thread::{build_blockquote_style, build_markdown_style, code_block_copy_actions};
+
+/// Shown when another branch holds versions of the opened artifact.
+const OTHER_BRANCH_VERSIONS: &str =
+    "Versions on this branch. Another branch has other versions of this artifact.";
+
+/// What the search for versions on other branches depends on.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OtherBranchKey {
+    conversation_id: ConversationId,
+    active_leaf: Option<MessageId>,
+    message_count: usize,
+    /// A reply on a branch in the background counts once it ends.
+    is_generating_elsewhere: bool,
+    artifact_id: String,
+    version_count: usize,
+    latest_len: usize,
+}
 
 /// Maximum lines rendered eagerly in a single frame in Code/Diff views to keep
 /// frame pacing well under 8.3 ms even for very large pasted files.
@@ -352,6 +369,28 @@ impl ShaleRootView {
             cx,
         ));
 
+        // Versions stay with their branch. Without this line, a regenerated reply that starts
+        // again at v1 looks as if the earlier versions were lost.
+        if let Some((history, _)) = &active_pair
+            && self.has_other_branch_versions(history)
+        {
+            inner = inner.child(
+                div()
+                    .id("artifact-pane-other-branch-versions")
+                    .test_support()
+                    .role(Role::Note)
+                    .aria_label(OTHER_BRANCH_VERSIONS)
+                    .w_full()
+                    .px(px(10.))
+                    .py(px(4.))
+                    .border_b_1()
+                    .border_color(p.border)
+                    .text_size(px(11.))
+                    .text_color(p.muted_foreground)
+                    .child(OTHER_BRANCH_VERSIONS),
+            );
+        }
+
         // Optional Artifact selector dropdown list
         if dropdown_open {
             inner = inner.child(self.render_artifact_dropdown(
@@ -465,6 +504,31 @@ impl ShaleRootView {
 
         pane = pane.child(drag_handle).child(inner);
         pane
+    }
+
+    /// Tells whether a branch that is not shown holds a version of `history`. The answer is
+    /// kept, because finding it reads the messages of all other branches.
+    fn has_other_branch_versions(&mut self, history: &ArtifactHistory) -> bool {
+        let Some(tree) = self.state.active_tree.as_ref() else {
+            return false;
+        };
+        let key = OtherBranchKey {
+            conversation_id: tree.conversation().id,
+            active_leaf: tree.conversation().active_leaf,
+            message_count: tree.len(),
+            is_generating_elsewhere: self.state.generating_branch().is_some(),
+            artifact_id: history.id.clone(),
+            version_count: history.version_count(),
+            latest_len: history.latest().map_or(0, |rev| rev.byte_len),
+        };
+        if let Some((known, answer)) = &self.other_branch_versions
+            && *known == key
+        {
+            return *answer;
+        }
+        let answer = has_versions_on_other_branches(tree, history);
+        self.other_branch_versions = Some((key, answer));
+        answer
     }
 
     fn render_artifact_header(

@@ -37,11 +37,23 @@ pub const DEFAULT_DIFF_CONTEXT_LINES: usize = 3;
 ///
 /// Boilerplate such as imports is normally a smaller share of a block. A block that falls
 /// short starts a new artifact, because a missing link between two versions is easier to
-/// live with than a diff between unrelated programs.
-pub const MIN_REVISION_SIMILARITY_PERCENT: usize = 60;
+/// live with than a diff between unrelated programs. A block that only grew or shrank is a
+/// revision too, although its share of common lines can be small.
+pub const MIN_REVISION_SIMILARITY_PERCENT: usize = 70;
 
-/// Fewest common lines that count as similarity, unless the two texts are equal.
-const MIN_COMMON_REVISION_LINES: usize = 3;
+/// Share of the lines of the shorter block, in percent, that the longer one must contain for
+/// the two to be revisions of each other at any length.
+const MIN_CONTAINED_LINES_PERCENT: usize = 90;
+
+/// Shortest block that can be recognized as a part of a longer one.
+const MIN_CONTAINED_LINES: usize = 8;
+
+/// Fewest common lines or words that count as similarity, unless the two texts are equal.
+const MIN_COMMON_REVISION_PARTS: usize = 3;
+
+/// Blocks with fewer lines are compared by words. One edited line is a large share of a small
+/// diagram, and all of an SVG that is written on one line.
+const MIN_LINES_TO_COMPARE_LINES: usize = 6;
 
 /// Unnamed artifacts of the same language that a block is compared with, newest first. The
 /// artifact list is rebuilt while the pane renders, so the work per block must be bounded.
@@ -270,6 +282,52 @@ pub fn extract_tree_artifacts(tree: &ConversationTree) -> Vec<ArtifactHistory> {
     extract_branch_artifacts(&active)
 }
 
+/// Tells whether a branch that is not shown holds a version of `history`, for example the reply
+/// that a regenerated one replaced. Such versions are never part of `history` itself.
+///
+/// This reads the messages of all other branches, so callers that render should cache it.
+#[must_use]
+pub fn has_versions_on_other_branches(tree: &ConversationTree, history: &ArtifactHistory) -> bool {
+    let shown: HashSet<MessageId> = tree
+        .current_active_path()
+        .iter()
+        .map(|msg| msg.id)
+        .collect();
+    if shown.len() == tree.len() {
+        return false;
+    }
+    let file_key = artifact_file_key(history.filename.as_deref());
+    let versions: Vec<LineFingerprint> = if file_key.is_some() {
+        Vec::new()
+    } else {
+        history
+            .revisions
+            .iter()
+            .rev()
+            .take(MAX_REVISION_CANDIDATES)
+            .map(|revision| LineFingerprint::new(&revision.content))
+            .collect()
+    };
+    let bucket = unnamed_bucket(history.language.as_deref(), history.kind);
+    tree.all_messages()
+        .filter(|msg| !shown.contains(&msg.id) && !msg.status.is_in_progress())
+        .flat_map(|msg| extract_fenced_artifacts(&msg.content))
+        .filter(is_extractable_artifact)
+        .any(|block| {
+            let block_key = artifact_file_key(block.filename.as_deref());
+            if file_key.is_some() || block_key.is_some() {
+                return file_key == block_key;
+            }
+            if unnamed_bucket(block.language.as_deref(), block.kind) != bucket {
+                return false;
+            }
+            let lines = LineFingerprint::new(&block.content);
+            versions
+                .iter()
+                .any(|version| version.revision_similarity(&lines).is_some())
+        })
+}
+
 /// Extracts and groups artifacts across an ordered slice of active-branch messages.
 ///
 /// Blocks with the same file name are revisions of one artifact. An unnamed block becomes a
@@ -293,7 +351,7 @@ pub fn extract_branch_artifacts(messages: &[&Message]) -> Vec<ArtifactHistory> {
             .filter(|(_, block)| artifact_file_key(block.filename.as_deref()).is_none())
             .map(|(block_index, block)| UnnamedBlock {
                 block_index: *block_index,
-                bucket: unnamed_bucket(block),
+                bucket: unnamed_bucket(block.language.as_deref(), block.kind),
                 lines: LineFingerprint::new(&block.content),
             })
             .collect();
@@ -463,13 +521,14 @@ fn match_unnamed_blocks(
     matches
 }
 
-/// Sorted hashes of the lines of a block, for a comparison in linear time.
+/// Sorted hashes of the lines and words of a block, for a comparison in linear time.
 ///
 /// Indentation and lines without a letter or digit (`}`, `---`) are left out, because they say
 /// nothing about what a block contains.
 struct LineFingerprint {
     text: u64,
     lines: Vec<u64>,
+    words: Vec<u64>,
 }
 
 impl LineFingerprint {
@@ -481,40 +540,70 @@ impl LineFingerprint {
             .map(hash_text)
             .collect();
         lines.sort_unstable();
+        let mut words: Vec<u64> = without_svg_root_tag(content)
+            .split(|ch: char| !ch.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .map(hash_text)
+            .collect();
+        words.sort_unstable();
         Self {
             text: hash_text(content.trim()),
             lines,
+            words,
         }
     }
 
-    /// Returns the share of common lines in per mille if it is high enough for `other` to be
-    /// a revision of `self`.
+    /// Returns the share of common lines, or of common words for small blocks, in per mille if
+    /// `other` is similar enough to be a revision of `self`.
     fn revision_similarity(&self, other: &Self) -> Option<usize> {
         if self.text == other.text {
             return Some(1000);
         }
-        let (mut left, mut right) = (self.lines.iter().peekable(), other.lines.iter().peekable());
-        let mut common = 0usize;
-        while let (Some(a), Some(b)) = (left.peek(), right.peek()) {
-            match a.cmp(b) {
-                std::cmp::Ordering::Less => {
-                    left.next();
-                }
-                std::cmp::Ordering::Greater => {
-                    right.next();
-                }
-                std::cmp::Ordering::Equal => {
-                    common += 1;
-                    left.next();
-                    right.next();
-                }
+        let shorter = self.lines.len().min(other.lines.len());
+        let (left, right) = if shorter < MIN_LINES_TO_COMPARE_LINES {
+            (&self.words, &other.words)
+        } else {
+            (&self.lines, &other.lines)
+        };
+        let common = count_common(left, right);
+        let total = left.len() + right.len();
+        let is_similar = common >= MIN_COMMON_REVISION_PARTS
+            && 2 * common * 100 >= total * MIN_REVISION_SIMILARITY_PERCENT;
+        let is_contained =
+            shorter >= MIN_CONTAINED_LINES && common * 100 >= shorter * MIN_CONTAINED_LINES_PERCENT;
+        (is_similar || is_contained).then(|| 2 * common * 1000 / total)
+    }
+}
+
+/// Skips `<svg …>` at the start: its namespace and size are the same in unrelated pictures.
+fn without_svg_root_tag(content: &str) -> &str {
+    let content = content.trim_start();
+    content
+        .strip_prefix("<svg")
+        .and_then(|rest| rest.split_once('>'))
+        .map_or(content, |(_, rest)| rest)
+}
+
+/// Counts the values that two sorted lists have in common.
+fn count_common(left: &[u64], right: &[u64]) -> usize {
+    let (mut left, mut right) = (left.iter().peekable(), right.iter().peekable());
+    let mut common = 0usize;
+    while let (Some(a), Some(b)) = (left.peek(), right.peek()) {
+        match a.cmp(b) {
+            std::cmp::Ordering::Less => {
+                left.next();
+            }
+            std::cmp::Ordering::Greater => {
+                right.next();
+            }
+            std::cmp::Ordering::Equal => {
+                common += 1;
+                left.next();
+                right.next();
             }
         }
-        let total = self.lines.len() + other.lines.len();
-        (common >= MIN_COMMON_REVISION_LINES
-            && 2 * common * 100 >= total * MIN_REVISION_SIMILARITY_PERCENT)
-            .then(|| 2 * common * 1000 / total)
     }
+    common
 }
 
 fn hash_text(text: &str) -> u64 {
@@ -687,9 +776,9 @@ fn unnamed_artifact_id(message_id: MessageId, block_index: usize) -> String {
 
 /// Groups unnamed blocks that can be revisions of each other. Tags of one language, such as
 /// `py` and `python`, share a bucket.
-fn unnamed_bucket(block: &DetectedArtifact) -> String {
-    let extension = default_extension(block.language.as_deref(), block.kind);
-    match block.language.as_deref() {
+fn unnamed_bucket(language: Option<&str>, kind: ArtifactKind) -> String {
+    let extension = default_extension(language, kind);
+    match language {
         Some(lang) if extension == "txt" && !matches!(lang, "text" | "txt" | "plaintext") => {
             format!("lang:{lang}")
         }
@@ -1008,9 +1097,86 @@ mod tests {
                 make_long_code(20 - kept.len(), "b")
             )
         };
-        for (kept, expected) in [(12, 1), (11, 2)] {
+        for (kept, expected) in [(14, 1), (13, 2)] {
             let tree = branch(&[fence("rust", &old), fence("rust", &with_kept(kept))]);
             assert_eq!(extract_tree_artifacts(&tree).len(), expected, "{kept} kept");
+        }
+    }
+
+    #[test]
+    fn a_block_that_only_grew_or_shrank_is_a_revision() {
+        let small = make_long_code(15, "a");
+        let grown = format!("{small}\n{}", make_long_code(30, "b"));
+        // 14 of 15 lines are above the limit of 90 percent, and 13 are below it.
+        let edited = grown.replacen("a_3 ", "c_3 ", 1);
+        let edited_twice = edited.replacen("a_5 ", "c_5 ", 1);
+        for (first, second, expected) in [
+            (&small, &grown, 1),
+            (&grown, &small, 1),
+            (&small, &edited, 1),
+            (&small, &edited_twice, 2),
+        ] {
+            let tree = branch(&[fence("rust", first), fence("rust", second)]);
+            assert_eq!(extract_tree_artifacts(&tree).len(), expected);
+        }
+    }
+
+    #[test]
+    fn small_diagrams_keep_their_versions_and_unrelated_ones_stay_apart() {
+        let icon = |shape: &str| {
+            format!(
+                "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\">{shape}</svg>"
+            )
+        };
+        let circle = icon("<circle cx=\"5\" cy=\"5\" r=\"4\" fill=\"red\"/>");
+        let cases = [
+            (
+                "mermaid",
+                "graph TD\n  A-->B\n  B-->C".to_owned(),
+                "graph TD\n  A-->B\n  B-->D".to_owned(),
+                1,
+            ),
+            (
+                "mermaid",
+                "graph TD\n  A[Login]-->B[Home]\n  B-->C[Logout]".to_owned(),
+                "graph TD\n  A[Cart]-->B[Pay]\n  B-->C[Ship]".to_owned(),
+                2,
+            ),
+            ("svg", circle.clone(), circle.replace("red", "blue"), 1),
+            ("svg", circle, icon("<path d=\"M12 5v14\"/>"), 2),
+        ];
+        for (lang, first, second, expected) in cases {
+            let tree = branch(&[fence(lang, &first), fence(lang, &second)]);
+            assert_eq!(
+                extract_tree_artifacts(&tree).len(),
+                expected,
+                "{first} / {second}"
+            );
+        }
+    }
+
+    #[test]
+    fn versions_on_other_branches_are_reported_but_not_mixed_in() {
+        for (info, other, expected) in [
+            ("python", CSV_PARSER, true),
+            ("python", HTTP_ROUTE, false),
+            ("python:a.py", HTTP_ROUTE, true),
+        ] {
+            let mut tree = branch(&[fence(info, other)]);
+            let first = tree.conversation().active_leaf.expect("reply");
+            let histories = extract_tree_artifacts(&tree);
+            assert!(!has_versions_on_other_branches(&tree, &histories[0]));
+
+            let user = tree.get(first).expect("reply").parent_id;
+            push_assistant(&mut tree, user, fence(info, CSV_PARSER));
+            let histories = extract_tree_artifacts(&tree);
+            assert_eq!(histories.len(), 1);
+            assert_eq!(contents(&histories[0]), [CSV_PARSER]);
+            assert_eq!(
+                has_versions_on_other_branches(&tree, &histories[0]),
+                expected,
+                "{info}"
+            );
         }
     }
 
