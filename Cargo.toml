@@ -96,7 +96,7 @@ flate2 = "1"
 # versions with the same features, so they add no second copy.
 markdown = "1.0.0"
 syntect = { version = "5.3.0", default-features = false, features = ["parsing", "regex-fancy"] }
-two-face = { version = "0.4.5", default-features = false, features = ["syntect-fancy"] }
+two-face = { version = "0.5.3", default-features = false, features = ["syntect-fancy"] }
 # Reads the file ID on Windows, which the standard library does not offer yet
 winapi-util = "0.1"
 # Verifies the minisign signature on release checksum manifests (no dependencies)
