@@ -22,12 +22,12 @@ use crate::mock_server::{MOCK_ARENA_MODELS, MockServerHandle, expected_response_
 use crate::seed::{DEFAULT_FTS5_BENCH_QUERIES, DeterministicRng};
 
 use super::evaluate::{
-    bytes_to_mib, capture_sample, evaluate_soak_budgets, linear_regression_slope,
-    optional_file_len, sidecar_path,
+    SampleParams, SoakMeasurements, bytes_to_mib, capture_sample, evaluate_soak_budgets,
+    linear_regression_slope, optional_file_len, sidecar_path,
 };
 use super::workloads::{
-    ObservedStreamOutcome, create_seeded_branching_conversation, run_arena_soak_session,
-    run_single_soak_stream,
+    ObservedStreamOutcome, SoakStreamParams, create_seeded_branching_conversation,
+    run_arena_soak_session, run_single_soak_stream,
 };
 use super::{MIB, SoakConfig, SoakReport, SoakWorkloadStats};
 
@@ -103,14 +103,16 @@ pub(super) async fn run_soak_with_provider(
     let mut window_peak_wal_bytes = peak_wal_bytes;
 
     trajectory.push(capture_sample(
-        0,
-        run_start.elapsed(),
-        &db_path,
-        &wal_path,
         &store,
         &ui_state,
-        window_peak_wal_bytes,
-        false,
+        SampleParams {
+            cycle: 0,
+            elapsed: run_start.elapsed(),
+            db_path: &db_path,
+            wal_path: &wal_path,
+            peak_wal_since_prev_bytes: window_peak_wal_bytes,
+            is_warmup_anchor: false,
+        },
     )?);
     window_peak_wal_bytes = 0;
 
@@ -196,13 +198,15 @@ pub(super) async fn run_soak_with_provider(
         };
         let stream_outcome = run_single_soak_stream(
             Arc::clone(&provider),
-            conv_id,
-            assistant_id,
-            model_id,
-            config.tokens_per_stream,
-            stream_coalesce_window,
-            is_cancel_cycle,
             &mut ui_state,
+            SoakStreamParams {
+                conv_id,
+                message_id: assistant_id,
+                model_id,
+                max_tokens: config.tokens_per_stream,
+                coalesce_window: stream_coalesce_window,
+                cancel_mid_stream: is_cancel_cycle,
+            },
         )
         .await
         .with_context(|| format!("soak cycle {cycle}: SSE stream failed"))?;
@@ -419,14 +423,16 @@ pub(super) async fn run_soak_with_provider(
         // Sample RSS & WAL trajectory at warmup, final, and every `sample_interval` cycles.
         if is_warmup || is_final || cycle % sample_interval == 0 {
             let sample = capture_sample(
-                cycle,
-                run_start.elapsed(),
-                &db_path,
-                &wal_path,
                 &store,
                 &ui_state,
-                window_peak_wal_bytes,
-                is_warmup,
+                SampleParams {
+                    cycle,
+                    elapsed: run_start.elapsed(),
+                    db_path: &db_path,
+                    wal_path: &wal_path,
+                    peak_wal_since_prev_bytes: window_peak_wal_bytes,
+                    is_warmup_anchor: is_warmup,
+                },
             )?;
             window_peak_wal_bytes = 0;
 
@@ -479,13 +485,15 @@ pub(super) async fn run_soak_with_provider(
 
     let evaluation = evaluate_soak_budgets(
         config,
-        rss_growth_mib,
-        rss_growth_pct,
-        peak_wal_mib,
-        final_wal_mib,
-        workload.dropped_tokens,
-        workload.missed_cancellations,
-        final_ui_citations_cached,
+        SoakMeasurements {
+            rss_growth_mib,
+            rss_growth_pct,
+            peak_wal_mib,
+            final_wal_mib,
+            dropped_tokens: workload.dropped_tokens,
+            missed_cancellations: workload.missed_cancellations,
+            final_ui_citations_cached,
+        },
     );
 
     Ok(SoakReport {

@@ -140,17 +140,17 @@ pub fn run_comparison(config: &CompareConfig) -> Result<CompareReport> {
                     CacheDropOutcome::NotApplicable
                 };
 
-                let row = execute_single_app_run(
-                    &hardware,
-                    &app_info,
+                let row = execute_single_app_run(SingleAppRunParams {
+                    hardware: &hardware,
+                    app: &app_info,
                     phase,
-                    run_idx,
-                    &launch,
-                    &staged,
+                    run_index: run_idx,
+                    launch: &launch,
+                    staged: &staged,
                     cache_drop,
-                    config.settle_ms,
-                    config.startup_timeout_ms,
-                )?;
+                    settle_ms: config.settle_ms,
+                    startup_timeout_ms: config.startup_timeout_ms,
+                })?;
 
                 if let Some(ms) = row.startup_ms {
                     phase_startup.push(ms);
@@ -255,18 +255,31 @@ pub(super) enum TimedCommandOutcome {
     SpawnFailed,
 }
 
-#[allow(clippy::too_many_arguments)]
-fn execute_single_app_run(
-    hardware: &HardwareInfo,
-    app: &ResolvedAppInfo,
+/// What one launch of an app needs.
+struct SingleAppRunParams<'a> {
+    hardware: &'a HardwareInfo,
+    app: &'a ResolvedAppInfo,
     phase: LaunchPhase,
     run_index: usize,
-    launch: &IsolatedLaunchSpec,
-    staged: &StagedProfileFiles,
+    launch: &'a IsolatedLaunchSpec,
+    staged: &'a StagedProfileFiles,
     cache_drop: CacheDropOutcome,
     settle_ms: u64,
     startup_timeout_ms: u64,
-) -> Result<CompareRunRow> {
+}
+
+fn execute_single_app_run(params: SingleAppRunParams<'_>) -> Result<CompareRunRow> {
+    let SingleAppRunParams {
+        hardware,
+        app,
+        phase,
+        run_index,
+        launch,
+        staged,
+        cache_drop,
+        settle_ms,
+        startup_timeout_ms,
+    } = params;
     ensure_profile_dirs(launch);
     let _ = fs::remove_file(&launch.ready_file);
 
@@ -313,16 +326,18 @@ fn execute_single_app_run(
         startup_ms,
         readiness_signal,
     } = wait_for_startup_readiness(
-        app,
-        phase,
-        run_index,
         &mut child,
-        &launch.ready_file,
-        t0,
-        timeout,
-        window_probe_enabled,
-        window_probe_interval,
         check_native_window_mapped,
+        StartupWaitParams {
+            app,
+            phase,
+            run_index,
+            ready_file: &launch.ready_file,
+            t0,
+            timeout,
+            window_probe_enabled,
+            window_probe_interval,
+        },
     )?;
 
     // Wait for idle settle so child/renderer/GPU helper processes reach steady-state RSS.
@@ -384,22 +399,36 @@ fn execute_single_app_run(
     })
 }
 
-#[allow(clippy::too_many_arguments)]
+/// How long and in which way to wait for the first window of an app.
+pub(super) struct StartupWaitParams<'a> {
+    pub(super) app: &'a ResolvedAppInfo,
+    pub(super) phase: LaunchPhase,
+    pub(super) run_index: usize,
+    pub(super) ready_file: &'a Path,
+    pub(super) t0: Instant,
+    pub(super) timeout: Duration,
+    pub(super) window_probe_enabled: bool,
+    pub(super) window_probe_interval: Duration,
+}
+
 pub(super) fn wait_for_startup_readiness<F>(
-    app: &ResolvedAppInfo,
-    phase: LaunchPhase,
-    run_index: usize,
     child: &mut Child,
-    ready_file: &Path,
-    t0: Instant,
-    timeout: Duration,
-    mut window_probe_enabled: bool,
-    window_probe_interval: Duration,
     mut probe_window: F,
+    params: StartupWaitParams<'_>,
 ) -> Result<StartupWaitResult>
 where
     F: FnMut(u32, Instant, &mut dyn FnMut() -> bool) -> WindowProbeOutcome,
 {
+    let StartupWaitParams {
+        app,
+        phase,
+        run_index,
+        ready_file,
+        t0,
+        timeout,
+        mut window_probe_enabled,
+        window_probe_interval,
+    } = params;
     let root_pid = child.id();
     let deadline = t0 + timeout;
     let mut next_window_probe = t0 + window_probe_interval;
