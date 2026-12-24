@@ -180,8 +180,12 @@ Built-in presets map to `hotkey_slot` slots `1`–`5`, and custom presets can bi
 
 | Action | macOS | Windows / Linux | Context |
 | --- | --- | --- | --- |
-| Move selection up / down | `↑` / `↓` | `Up` / `Down` | Command Palette, Global Search, and focused Sidebar thread list |
-| Confirm selection | `↵` | `Enter` | Runs highlighted palette command, jumps to search hit, or opens focused sidebar thread |
+| Move selection up / down | `↑` / `↓` | `Up` / `Down` | Command Palette, Global Search, and focused Sidebar list (threads and folders) |
+| Confirm selection | `↵` | `Enter` | Runs highlighted palette command, jumps to search hit, or opens focused sidebar thread or toggles focused sidebar folder |
+| Close / open folder | `←` / `→` | `Left` / `Right` | Focused Sidebar row. `Left` on a thread goes to its folder, `Right` on an open folder goes to its first thread |
+| Rename thread or folder | `F2` | `F2` | Focused Sidebar row |
+| Delete thread | `⌫` | `Delete` or `Backspace` | Focused Sidebar thread. Asks first |
+| Open thread actions | `⇧F10` | `Shift+F10` or `Menu` | Focused Sidebar thread. `Tab` goes to the actions |
 | Next / previous find match | `↵` / `⇧↵` | `Enter` / `Shift+Enter` | In-chat find bar (`⌘F` / `Ctrl+F`) |
 | Move between controls | `⇥` / `⇧⇥` | `Tab` / `Shift+Tab` | Whole window. While the Command Palette, model picker, Global Search, Keyboard Cheat-Sheet, or Quick Ask is open, focus stays inside it and `F6` / `Shift+F6` do nothing |
 | Activate focused control | `↵` / `Space` | `Enter` / `Space` | Buttons, chips, cards, and Global Search filters |
@@ -217,6 +221,6 @@ Actions are declared with `gpui_kit::actions!` in `crates/shale-ui/src/actions.r
 - **`"ShaleComposer"`**: wraps the chat composer's text input. The approve and deny keys are also bound at its depth, so their handler runs before the input's own editing keys. With a draft, it passes the key on to the editing or send command. Other text inputs are not matched. They handle the key first, and the workspace handler then declines it.
 - **macOS menu bar (`register_app_menus`)**: `crates/shale-ui/src/menus.rs` binds menu items to the same actions. GPUI reads the key equivalents from the keymap, so it runs after `register_keybindings`.
 - **Input subscriptions (`InputEvent::PressEnter`)**: the composer, Arena composer, Quick Ask, Command Palette, Global Search, and In-Chat Find fields handle `Enter`, `Shift+Enter`, and `Cmd/Ctrl+Enter`.
-- **Capture-phase keys (`handle_capture_key_down`)**: plain `Up`, `Down`, `Enter`, and `Esc` inside the Command Palette, Global Search, Quick Ask, In-Chat Find, Edit & Branch mode, and Sidebar thread list.
+- **Capture-phase keys (`handle_capture_key_down`)**: plain `Up`, `Down`, `Enter`, and `Esc` inside the Command Palette, Global Search, Quick Ask, In-Chat Find, Edit & Branch mode, and the Sidebar list, which also handles `Left`, `Right`, `F2`, `Delete`, `Backspace`, `Shift+F10`, and `Menu`.
 
 `register_keybindings` binds the `mac` keys on macOS and the `other` keys on Windows and Linux, so shortcuts follow each platform's conventions. Every new action must be added to `SHORTCUTS` and to the Command Palette (or to the allow-list in its test); tests enforce both. Set `needs_explicit_choice` in `SHORTCUTS` for an action that approves, allows, denies, stops, deletes, clears, or quits something, so that the palette never preselects it.
