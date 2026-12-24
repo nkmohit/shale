@@ -296,6 +296,13 @@ pub trait LlmProvider: Send + Sync {
     /// Provider family implemented by this client.
     fn kind(&self) -> ProviderKind;
 
+    /// Names of the settings in `params` that the last accepted request to
+    /// `model` left out because the server does not take them. Each one is
+    /// returned once per model, so that the user can be told once.
+    fn take_ignored_params(&self, _model: &str, _params: &ModelParams) -> Vec<&'static str> {
+        Vec::new()
+    }
+
     /// Whether this endpoint can run its own web search for `model`.
     fn supports_native_web_search(&self, _model: &str) -> bool {
         false
