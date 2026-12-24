@@ -51,6 +51,13 @@ pub enum ProviderChoiceError {
         .0.display_name()
     )]
     NotLocal(ProviderKind),
+    /// The chat ran on this computer or the local network, and the user has not chosen a hosted
+    /// model for it.
+    #[error(
+        "This chat ran on this computer or your local network, but the {} provider is hosted, so nothing was sent. To send the whole chat there, choose the model again in the model picker.",
+        .0.display_name()
+    )]
+    WouldLeaveDevice(ProviderKind),
     /// The stored cards have not arrived yet, so nobody can tell where the request would go.
     #[error("Your providers are still loading, so nothing was sent. Try again in a moment.")]
     StillLoading,
@@ -130,6 +137,15 @@ fn only<T>(mut items: impl Iterator<Item = T>) -> Option<T> {
     items.next().is_none().then_some(first)
 }
 
+impl ProviderKind {
+    /// Whether models of this kind can run on this computer: Ollama, LM Studio and
+    /// OpenAI-compatible servers.
+    #[must_use]
+    pub fn can_run_locally(self) -> bool {
+        self.is_local() || self == Self::OpenAiCompatible
+    }
+}
+
 impl ProviderConfig {
     /// The URL requests go to: the configured one, or the default of the kind if it is blank.
     #[must_use]
@@ -158,8 +174,7 @@ impl ProviderConfig {
     /// nobody knows whether such a model did, so a hosted card must be named.
     #[must_use]
     pub fn accepts_unnamed_requests(&self) -> bool {
-        let can_run_locally = self.kind.is_local() || self.kind == ProviderKind::OpenAiCompatible;
-        !can_run_locally || self.endpoint_class() == EndpointClass::Local
+        !self.kind.can_run_locally() || self.endpoint_class() == EndpointClass::Local
     }
 }
 
@@ -233,6 +248,35 @@ mod tests {
     const COMPATIBLE: ProviderKind = ProviderKind::OpenAiCompatible;
     const LOCAL_URL: &str = "http://127.0.0.1:8000/v1";
     const HOSTED_URL: &str = "https://api.example.com/v1";
+
+    #[test]
+    fn a_chat_that_may_have_run_locally_asks_before_it_moves_to_a_hosted_card() {
+        let local = card(COMPATIBLE, LOCAL_URL);
+        let hosted = card(COMPATIBLE, HOSTED_URL);
+        let binding = |provider_id, endpoint, chosen_by_user| crate::tree::ModelBinding {
+            provider_id,
+            provider: COMPATIBLE,
+            model_id: "m".into(),
+            endpoint,
+            scanned_url: None,
+            chosen_by_user,
+        };
+        let ran_local = Some(EndpointClass::Local);
+        let ran_hosted = Some(EndpointClass::Hosted);
+        for (bound, may_move) in [
+            (binding(Some(local.id), ran_local, false), false),
+            (binding(Some(local.id), ran_local, true), false),
+            (binding(None, None, false), false),
+            (binding(Some(ProviderId::UNRESOLVED), None, true), false),
+            // The address of the card was edited since.
+            (binding(Some(hosted.id), ran_local, false), false),
+            (binding(Some(hosted.id), ran_local, true), true),
+            (binding(Some(hosted.id), ran_hosted, false), true),
+        ] {
+            assert_eq!(bound.may_continue_on(&hosted), may_move, "{bound:?}");
+            assert!(bound.may_continue_on(&local), "{bound:?}");
+        }
+    }
 
     #[test]
     fn two_cards_of_a_kind_are_told_apart_only_by_id_in_either_order() {

@@ -1,8 +1,8 @@
 use std::sync::Arc;
 
 use shale_core::{
-    Conversation, ConversationId, ConversationTree, CoreEvent, Folder, FolderId, MessageId,
-    MessageStatus, ModelBinding, ModelParams, NotificationLevel, PresetId,
+    Conversation, ConversationId, ConversationTree, CoreEvent, EndpointClass, Folder, FolderId,
+    MessageId, MessageStatus, ModelBinding, ModelParams, NotificationLevel, PresetId,
 };
 use shale_store::repo::TitleOrigin;
 
@@ -146,7 +146,18 @@ pub(super) async fn handle_set_conversation_selection(
     };
     let store = Arc::clone(&state.store);
     match tokio::task::spawn_blocking(move || {
-        let model = complete_binding(&store, model)?;
+        let mut model = complete_binding(&store, model)?;
+        // A window that has not yet heard of a local turn repeats the old address when the user
+        // only changes a parameter. That is no choice of a hosted model.
+        let stored = store.get_conversation(conversation_id)?.model_binding;
+        if !model.chosen_by_user
+            && stored.is_some_and(|stored| {
+                stored.endpoint == Some(EndpointClass::Local)
+                    && stored.provider_id == model.provider_id
+            })
+        {
+            model.endpoint = Some(EndpointClass::Local);
+        }
         store.set_conversation_selection(conversation_id, preset_id, &model, &params)?;
         store.get_conversation(conversation_id)
     })

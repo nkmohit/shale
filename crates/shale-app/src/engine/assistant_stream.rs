@@ -1356,8 +1356,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                         maybe_spawn_background_auto_title(
                             Arc::clone(&state),
                             conversation_id,
-                            // The card that answered, not a new choice.
-                            effective_provider_id,
+                            (resolved_cfg.clone(), Arc::clone(&client)),
                             provider_kind,
                             model_id.clone(),
                             (&prompt, &assistant_msg),

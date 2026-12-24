@@ -21,7 +21,8 @@ use gpui_kit::{
 use shale_core::{Attachment, AttachmentId, AttachmentKind, MentionCategory, decode_base64_utf8};
 
 use crate::state::{
-    ComposerMcpStatus, MentionEntry, PendingSend, SendMode, ShaleUiState, SlashMenuItem,
+    ComposerMcpStatus, MentionEntry, ModelPickerTarget, PendingSend, SendMode, ShaleUiState,
+    SlashMenuItem,
 };
 use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, focus_ring_shadow, format_bytes, format_number,
@@ -29,6 +30,7 @@ use crate::theme::{
     text_tooltip,
 };
 use crate::views::attachments::{PictureSize, attachment_icon, composer_picture, render_picture};
+use crate::views::provider_setup::ProviderSetupTarget;
 use crate::views::{ShaleRootView, keyed_focus_handle};
 
 /// Center pane width below which the composer toolbar uses compact pill widths.
@@ -1163,6 +1165,25 @@ impl ShaleRootView {
                             })),
                     ),
             );
+        }
+
+        // A restored draft with its own model goes there, and says so itself.
+        if self.state.composer_draft_model_notice().is_some() {
+            // Shown below.
+        } else if let Some(message) = self.state.active_provider_setup_notice() {
+            card = card.child(self.render_provider_setup_notice(
+                "composer",
+                message,
+                ProviderSetupTarget {
+                    provider_id: self.state.active_provider_id,
+                    provider: self.state.active_provider,
+                    picker: ModelPickerTarget::ActiveChat,
+                    offer_rescan: self.state.active_provider.is_local(),
+                },
+                cx,
+            ));
+        } else if let Some(target) = self.state.model_to_return_to() {
+            card = card.child(self.render_stand_in_notice(target, cx));
         }
 
         let held_command = self.state.active_pending_paid_command();

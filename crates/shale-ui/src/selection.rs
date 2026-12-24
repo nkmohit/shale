@@ -8,9 +8,10 @@
 use shale_core::{
     AppCommand, ArenaColumn, AssistantPreset, Conversation, ConversationId, ConversationTree,
     EndpointClass, LOCAL_PRIVATE_PRESET_ID, ModelBinding, ModelParams, PresetId, ProviderId,
-    ProviderKind, Role,
+    ProviderKind,
 };
 
+use crate::fallback::StandIn;
 use crate::state::{PendingSend, ShaleUiState, short_preset_label};
 
 /// What wrote an answer outside of a chat (Quick Ask or Arena). A chat made from the answer
@@ -125,31 +126,11 @@ fn is_preset_in_force(
 }
 
 impl ShaleUiState {
-    /// Returns the model that wrote the latest assistant message on the active branch. A picture
-    /// was one turn with another model, so the chat does not go on with that.
-    fn last_answering_model(&self, tree: &ConversationTree) -> Option<ModelBinding> {
-        let mut cursor = tree.conversation().active_leaf;
-        while let Some(message) = cursor.and_then(|id| tree.get(id)) {
-            if message.role == Role::Assistant
-                && let (Some(provider), Some(model_id)) = (message.provider_id, &message.model_id)
-                && !model_id.trim().is_empty()
-                && !self.is_image_model(provider, model_id)
-            {
-                return Some(ModelBinding {
-                    provider_id: None,
-                    provider,
-                    model_id: model_id.clone(),
-                    endpoint: None,
-                    scanned_url: None,
-                    chosen_by_user: false,
-                });
-            }
-            cursor = message.parent_id;
-        }
-        None
+    pub(crate) fn active_binding(&self) -> ModelBinding {
+        self.active_selection().binding()
     }
 
-    fn active_selection(&self) -> ChatSelection {
+    pub(crate) fn active_selection(&self) -> ChatSelection {
         ChatSelection {
             preset_id: self.active_preset_id,
             provider_id: self.active_provider_id,
@@ -314,11 +295,7 @@ impl ShaleUiState {
             .filter(|id| preset.is_some() || *id == LOCAL_PRIVATE_PRESET_ID);
         let is_local_preset = preset.map_or(preset_id.is_some(), AssistantPreset::stays_local);
 
-        let Some(mut binding) = conversation
-            .model_binding
-            .clone()
-            .or_else(|| self.last_answering_model(tree))
-        else {
+        let Some(mut binding) = tree.bound_model() else {
             // Nothing says which model the chat used. Its preset decides, and only what that
             // leaves open comes from the default.
             let without_preset = ChatSelection {
@@ -593,7 +570,9 @@ impl ShaleUiState {
         }
     }
 
+    /// Makes the active model the default for new chats, by the choice of the user.
     fn copy_model_to_default(&mut self) {
+        self.default_stand_in = StandIn::No;
         if let Some(workspace) = &mut self.workspace_selection {
             workspace.provider_id = self.active_provider_id;
             workspace.scanned_url.clone_from(&self.active_scanned_url);

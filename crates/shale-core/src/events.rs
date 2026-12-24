@@ -426,6 +426,10 @@ pub struct AppPreferences {
     pub active_scanned_url: Option<String>,
     pub active_provider: ProviderKind,
     pub active_model_id: String,
+    /// `true` if Shale chose the model because the untouched default of a new installation could
+    /// not be used, and the user has not picked one since.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub active_model_is_stand_in: bool,
     pub model_params: ModelParams,
 }
 
@@ -475,6 +479,7 @@ impl Default for AppPreferences {
             active_scanned_url: None,
             active_provider: ProviderKind::Anthropic,
             active_model_id: DEFAULT_MODEL_ID.into(),
+            active_model_is_stand_in: false,
             model_params: ModelParams::default(),
         }
     }
@@ -2582,6 +2587,10 @@ pub enum CoreEvent {
         #[serde(default)]
         session_only_provider_ids: Vec<ProviderId>,
     },
+    /// Providers without a known key whose saved key could not be read, for example because the OS
+    /// keychain is locked or has not answered. Sent right before each [`Self::ProvidersUpdated`],
+    /// which does not list them as configured.
+    ProviderKeysUnreadable { provider_ids: Vec<ProviderId> },
     /// Assistant presets updated.
     PresetsUpdated {
         presets: Vec<AssistantPreset>,

@@ -310,6 +310,13 @@ Some chat templates inject the opening tag, so a server without a reasoning pars
 
 ---
 
+## When a Provider Is Missing or Has No Key
+
+- **A chosen provider is never replaced with another one**, with or without a key. The composer says what is missing and offers **Add API key**, **Rescan** or **Switch model**. A provider that was removed counts as no match: nothing is sent, and the text stays in the composer.
+- **Only the untouched default model of a new installation gives way** to a provider that can answer. Each chat records the model it uses. Once your default model has a key, or a hosted provider is ready while a local model stands in, the composer offers to switch with one click, or to keep the current model. The offer ends for all chats once you accept it, keep the current model, or pick a model anywhere. Other chats then stay on the model they use, and you can change it with the model button.
+- **A key that cannot be read is not a missing key.** If the OS keychain is locked, slow or not available, the default model stays, and the composer says that the key could not be read.
+- **A chat that ran on this computer or your local network stays there** until you pick a hosted model for it. Adding a key, restarting or opening another window does not change that. The same holds if a chat ran on a provider whose address was local for a while: once the address is hosted again, Shale asks. Only for a model that you picked by hand in that chat, the new address of its provider counts without a question.
+
 ## Custom OpenAI-Compatible Endpoints
 
 First check whether a [preset](#installing-a-preset) covers your server: Fireworks AI has a one-click card, and vLLM and llama.cpp (`llama-server`) can be installed through local runtime discovery when they run on their default ports. For any other server that implements the OpenAI Chat Completions SSE API, such as LiteLLM, a runtime on a non-default port, or an internal corporate gateway, fill in the **OpenAI-Compatible** card in **Settings → Providers** (`ProviderKind::OpenAiCompatible`) and click **Save**:

@@ -6,6 +6,7 @@ use shale_core::{
     Message, MessageId, ModelParams, NotificationLevel, ProviderConfig, ProviderId, ProviderKind,
     ReasoningEffort, Role, TokenUsage, UsageRecord, UsageSource, truncate_conversation_title,
 };
+use shale_providers::LlmProvider;
 use shale_store::repo::TitleOrigin;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
@@ -209,6 +210,8 @@ pub(super) struct CompletionRequest {
     /// Feature that the usage is recorded for.
     pub(super) source: UsageSource,
     pub(super) provider_id: Option<ProviderId>,
+    /// The card and its client, if both are known already. Otherwise they are looked up.
+    pub(super) client: Option<(ProviderConfig, Arc<dyn LlmProvider>)>,
     pub(super) provider: ProviderKind,
     pub(super) model_id: String,
     pub(super) prompt: String,
@@ -246,6 +249,7 @@ pub(super) async fn collect_provider_completion(
     let CompletionRequest {
         source,
         provider_id,
+        client,
         provider,
         model_id,
         prompt,
@@ -258,12 +262,15 @@ pub(super) async fn collect_provider_completion(
     let mut resolved_card: Option<ProviderConfig> = None;
     let mut reported: Vec<TokenUsage> = Vec::new();
     let fut = async {
-        let (cfg, client) = tokio::time::timeout(
-            timeout,
-            state.resolve_provider_client(provider_id, provider, local_only),
-        )
-        .await
-        .map_err(|_| "the API key could not be read in time".to_owned())??;
+        let (cfg, client) = match client {
+            Some(known) => known,
+            None => tokio::time::timeout(
+                timeout,
+                state.resolve_provider_client(provider_id, provider, local_only),
+            )
+            .await
+            .map_err(|_| "the API key could not be read in time".to_owned())??,
+        };
         // An image model would answer a title or summary prompt with a billed image.
         if state.is_image_output_model(Some(cfg.id), provider, &model_id) {
             return Err("the selected model only makes images".to_owned());
@@ -337,11 +344,14 @@ fn is_auto_title_eligible(title: &str, first_user_content: &str) -> bool {
 /// after its first completed assistant turn. Never blocks streaming and never
 /// overwrites titles manually set via [`AppCommand::RenameConversation`]. Returns the
 /// task so that tests can wait for it, or `None` when no refinement is needed.
+///
+/// `client` is the one that answered. Looking up the card again could reach another address,
+/// because the user may have edited it while the answer was still streaming.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn maybe_spawn_background_auto_title(
     state: Arc<EngineState>,
     conversation_id: ConversationId,
-    provider_id: Option<ProviderId>,
+    (card, client): (ProviderConfig, Arc<dyn LlmProvider>),
     provider: ProviderKind,
     model_id: String,
     (first_user, first_assistant): (&Message, &Message),
@@ -424,7 +434,8 @@ pub(super) fn maybe_spawn_background_auto_title(
             &state,
             CompletionRequest {
                 source: UsageSource::Title,
-                provider_id,
+                provider_id: Some(card.id),
+                client: Some((card, client)),
                 provider,
                 model_id: target_model,
                 prompt,
@@ -657,10 +668,10 @@ async fn run_title_regeneration(
         return;
     };
     let provider_id = match state
-        .choose_provider(provider_id, provider, local_only)
+        .choose_chat_provider(conversation_id, provider_id, provider, local_only)
         .await
     {
-        Ok(id) => id,
+        Ok((id, _)) => id,
         Err(reason) => {
             state.ask_for_provider(format!("{model_id}: {reason}"));
             return;
@@ -693,6 +704,7 @@ async fn run_title_regeneration(
         CompletionRequest {
             source: UsageSource::Title,
             provider_id,
+            client: None,
             provider,
             model_id: target_model.to_owned(),
             prompt,
