@@ -3,9 +3,12 @@
 //! The field follows the GPUI `input` example (flat inset, border chrome). Send uses the
 //! gpui.rs counter's inverted button. Shortcut text lives in tooltips.
 
-use std::cell::{Cell, RefCell};
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
+mod attachment_preview;
+mod banners;
+#[cfg(test)]
+mod tests;
+
+use std::cell::Cell;
 
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::base::Disableable as _;
@@ -14,20 +17,20 @@ use gpui_kit::component::input::Textarea;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, Size, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, Bounds, ClickEvent, Context, FocusHandle, Focusable as _, FontWeight,
+    AnyElement, App, Bounds, Context, FocusHandle, Focusable as _, FontWeight,
     InteractiveElement as _, IntoElement, ParentElement as _, Pixels, ScrollHandle, SharedString,
     Styled as _, Window, div, prelude::*, px, relative,
 };
 
-use shale_core::{Attachment, AttachmentId, AttachmentKind, MentionCategory, decode_base64_utf8};
+use shale_core::{AttachmentKind, MentionCategory};
 
 use crate::state::{
-    AppMode, ComposerMcpStatus, MentionEntry, ModelPickerTarget, PendingSend, SendMode,
-    ShaleUiState, SlashMenuItem,
+    AppMode, ComposerMcpStatus, MentionEntry, ModelPickerTarget, SendMode, ShaleUiState,
+    SlashMenuItem,
 };
 use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, UiFontScale, focus_ring_shadow, format_bytes,
-    format_number, format_usd, kbd_chip, platform_shortcut, popover_shadow, provider_dot,
+    format_number, kbd_chip, platform_shortcut, popover_shadow, provider_dot,
     tabular_mono_features, text_tooltip,
 };
 use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
@@ -35,6 +38,14 @@ use crate::views::attachments::{PictureSize, attachment_icon, composer_picture, 
 use crate::views::provider_setup::ProviderSetupTarget;
 use crate::views::rich_blocks::uuid_element_key;
 use crate::views::{MIN_POINTER_TARGET, ShaleRootView, keyed_focus_handle};
+
+pub(crate) use attachment_preview::{
+    AttachmentPreviewFingerprint, ComposerAttachmentPreviewCache, cached_attachment_preview_body,
+};
+pub(super) use banners::confirm_banner;
+use banners::{
+    failed_send_summary, image_over_budget_question, next_cost_label, slash_group_header,
+};
 
 /// Center pane width below which the composer toolbar uses compact pill widths.
 const COMPACT_TOOLBAR_WIDTH: f32 = 680.0;
@@ -269,27 +280,6 @@ pub(crate) fn composer_preset_pill_max_width(center_w: f32) -> f32 {
     }
 }
 
-fn folder_proposal_message(
-    proposal: &shale_core::KnowledgeFolderProposal,
-    embedding_host: Option<&str>,
-) -> String {
-    let count = format_number(u64::try_from(proposal.file_count).unwrap_or(u64::MAX));
-    let scope = if proposal.file_limit_reached {
-        format!("This folder is very large. Only the first {count} files")
-    } else if proposal.file_count == 1 {
-        "1 file".to_owned()
-    } else {
-        format!("Up to {count} files")
-    };
-    let upload = embedding_host
-        .map(|host| format!(" and sent to {host} for embeddings"))
-        .unwrap_or_default();
-    format!(
-        "Add \"{}\" as a knowledge source for all chats? {scope} will be indexed{upload}.",
-        proposal.name
-    )
-}
-
 /// Name of an MCP resource, cut so that it leaves room for its description.
 fn short_mcp_label(title: Option<&str>, name: &str) -> String {
     const MAX_CHARS: usize = 40;
@@ -316,295 +306,6 @@ fn format_compact_tokens(tokens: usize) -> String {
     }
 }
 
-/// Maximum number of decoded composer attachment preview snippets kept in cache.
-const ATTACHMENT_PREVIEW_CACHE_CAP: usize = 32;
-/// Base64 payloads up to this byte length are hashed in full; larger payloads use an O(1)
-/// length + head/mid/tail fingerprint whose head slice still covers the full 4-line / 280-char
-/// preview prefix.
-const ATTACHMENT_PREVIEW_FULL_HASH_BYTES: usize = 2048;
-const ATTACHMENT_PREVIEW_HEAD_HASH_BYTES: usize = 1536;
-const ATTACHMENT_PREVIEW_SAMPLE_BYTES: usize = 256;
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub(crate) struct AttachmentPreviewFingerprint {
-    data_len: Option<usize>,
-    hash: u64,
-}
-
-impl AttachmentPreviewFingerprint {
-    #[must_use]
-    pub(crate) fn compute(att: &Attachment) -> Self {
-        let mut hasher = DefaultHasher::new();
-        std::mem::discriminant(&att.kind).hash(&mut hasher);
-        att.name.hash(&mut hasher);
-        att.mime_type.hash(&mut hasher);
-        att.size_bytes.hash(&mut hasher);
-        let data_len = att.data_base64.as_deref().map(|raw| {
-            let bytes = raw.as_bytes();
-            let len = bytes.len();
-            len.hash(&mut hasher);
-            if len <= ATTACHMENT_PREVIEW_FULL_HASH_BYTES {
-                bytes.hash(&mut hasher);
-            } else {
-                bytes[..ATTACHMENT_PREVIEW_HEAD_HASH_BYTES].hash(&mut hasher);
-                let mid_start = (len / 2).saturating_sub(ATTACHMENT_PREVIEW_SAMPLE_BYTES / 2);
-                let mid_end = (mid_start + ATTACHMENT_PREVIEW_SAMPLE_BYTES).min(len);
-                bytes[mid_start..mid_end].hash(&mut hasher);
-                let tail_start = len.saturating_sub(ATTACHMENT_PREVIEW_SAMPLE_BYTES);
-                bytes[tail_start..].hash(&mut hasher);
-            }
-            len
-        });
-        Self {
-            data_len,
-            hash: hasher.finish(),
-        }
-    }
-}
-
-#[derive(Debug)]
-struct AttachmentPreviewCacheEntry {
-    id: AttachmentId,
-    fingerprint: AttachmentPreviewFingerprint,
-    preview: SharedString,
-}
-
-/// Bounded UI-thread cache of decoded composer attachment preview snippets (`SharedString`).
-///
-/// Keyed by `(AttachmentId, fingerprint)` so expanding an attachment preview chip
-/// performs zero `decode_base64_utf8` calls on subsequent keystrokes and paint frames.
-#[derive(Debug, Default)]
-pub(crate) struct ComposerAttachmentPreviewCache {
-    entries: Vec<AttachmentPreviewCacheEntry>,
-    computations: u64,
-}
-
-impl ComposerAttachmentPreviewCache {
-    pub(crate) const CAP: usize = ATTACHMENT_PREVIEW_CACHE_CAP;
-
-    /// Returns a cached preview snippet or decodes and caches it on a miss.
-    #[must_use]
-    pub(crate) fn get_or_compute(&mut self, att: &Attachment) -> SharedString {
-        let fingerprint = AttachmentPreviewFingerprint::compute(att);
-        if let Some(pos) = self
-            .entries
-            .iter()
-            .rposition(|entry| entry.id == att.id && entry.fingerprint == fingerprint)
-        {
-            let last = self.entries.len() - 1;
-            if pos != last {
-                let entry = self.entries.remove(pos);
-                self.entries.push(entry);
-            }
-            return self.entries[last].preview.clone();
-        }
-
-        let preview = build_attachment_preview_body(att);
-        self.computations = self.computations.saturating_add(1);
-        self.entries.retain(|entry| entry.id != att.id);
-        if self.entries.len() >= Self::CAP {
-            self.entries.remove(0);
-        }
-        self.entries.push(AttachmentPreviewCacheEntry {
-            id: att.id,
-            fingerprint,
-            preview: preview.clone(),
-        });
-        preview
-    }
-
-    pub(crate) fn remove(&mut self, id: AttachmentId) {
-        self.entries.retain(|entry| entry.id != id);
-    }
-
-    pub(crate) fn clear(&mut self) {
-        self.entries.clear();
-    }
-
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    #[cfg(test)]
-    #[must_use]
-    pub(crate) fn computations(&self) -> u64 {
-        self.computations
-    }
-}
-
-/// Builds the 4-line / 280-char decoded preview body for a composer attachment.
-#[must_use]
-fn build_attachment_preview_body(att: &Attachment) -> SharedString {
-    let body = match att.kind {
-        AttachmentKind::Image => format!(
-            "Image attachment ({}) · {}",
-            att.mime_type,
-            format_bytes(att.size_bytes),
-        ),
-        AttachmentKind::File | AttachmentKind::TextSnippet => att
-            .data_base64
-            .as_deref()
-            .and_then(decode_base64_utf8)
-            .map(|text| {
-                let snippet: String = text.lines().take(4).collect::<Vec<_>>().join("\n");
-                if snippet.chars().count() > 280 {
-                    let head: String = snippet.chars().take(279).collect();
-                    format!("{head}…")
-                } else {
-                    snippet
-                }
-            })
-            .unwrap_or_else(|| format!("{} ({})", att.name, format_bytes(att.size_bytes))),
-    };
-    SharedString::from(body)
-}
-
-/// Returns a cached attachment preview snippet backed by `cache` (O(1) refcount clone on hit).
-#[must_use]
-pub(crate) fn cached_attachment_preview_body(
-    cache: &RefCell<ComposerAttachmentPreviewCache>,
-    att: &Attachment,
-) -> SharedString {
-    if let Ok(mut cache) = cache.try_borrow_mut() {
-        return cache.get_or_compute(att);
-    }
-    build_attachment_preview_body(att)
-}
-
-/// Text for the estimated cost of the next message. Pictures get a third decimal, because
-/// most cost a few cents.
-fn next_cost_label(cost_usd: Option<f64>, makes_image: bool) -> String {
-    match cost_usd {
-        Some(usd) if usd <= 0.0 => "Local ($0.00)".to_owned(),
-        Some(usd) if makes_image => format!("~${usd:.3} per image"),
-        Some(usd) => format!("~{}", format_usd(usd)),
-        None => "Unknown".to_owned(),
-    }
-}
-
-/// The over-budget question for a draft that asks for a picture.
-fn image_over_budget_question(
-    spend: f64,
-    limit: f64,
-    cost_usd: Option<f64>,
-    confirm_label: &str,
-) -> String {
-    let (spend_text, limit_text) = (format_usd(spend), format_usd(limit));
-    let price = match cost_usd {
-        Some(_) => format!("This image: {}.", next_cost_label(cost_usd, true)),
-        None => "The price of this image is unknown.".to_owned(),
-    };
-    if spend < limit {
-        format!(
-            "{price} With it, monthly spend ({spend_text}) reaches your {limit_text} budget. {confirm_label}?"
-        )
-    } else {
-        format!(
-            "Monthly spend ({spend_text}) reached your {limit_text} budget. {price} {confirm_label}?"
-        )
-    }
-}
-
-/// Banner with `question` and the buttons to confirm or cancel. The element ids are
-/// `{prefix}-{banner,question,confirm,cancel}`.
-pub(super) fn confirm_banner(
-    prefix: &str,
-    confirm_label: &'static str,
-    question: String,
-    on_confirm: fn(&mut ShaleRootView, &mut Window, &mut Context<ShaleRootView>),
-    p: ShalePalette,
-    cx: &mut Context<ShaleRootView>,
-) -> impl IntoElement + use<> {
-    let ui = UiFontScale::from_app(cx);
-    h_flex()
-        .id(SharedString::from(format!("{prefix}-banner")))
-        .role(AccessRole::Group)
-        .test_support()
-        .aria_label("Confirm the cost")
-        .w_full()
-        .px(px(12.))
-        .py(px(6.))
-        .bg(p.danger.opacity(0.10))
-        .border_b_1()
-        .border_color(p.danger.opacity(0.35))
-        .items_center()
-        .justify_between()
-        // In a narrow column the buttons go below the text.
-        .flex_wrap()
-        .gap(px(8.))
-        .child(
-            // Wraps instead of truncating: the model name is at the end of the question.
-            div()
-                .id(SharedString::from(format!("{prefix}-question")))
-                .test_support()
-                .a11y_static_text(question.clone())
-                .flex_1()
-                .min_w(ui.px(BANNER_TEXT_MIN_WIDTH))
-                .text_size(ui.px(11.5))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(p.danger_on_tint)
-                .child(question),
-        )
-        .child(
-            h_flex()
-                .ml_auto()
-                .gap(px(6.))
-                .items_center()
-                .max_w_full()
-                .flex_wrap()
-                .justify_end()
-                .child(
-                    Button::new(SharedString::from(format!("{prefix}-confirm")))
-                        .outline()
-                        .xsmall()
-                        .label(confirm_label)
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            on_confirm(this, window, cx);
-                        })),
-                )
-                .child(
-                    Button::new(SharedString::from(format!("{prefix}-cancel")))
-                        .ghost()
-                        .xsmall()
-                        .label("Cancel")
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.state.clear_over_budget_confirms();
-                            cx.notify();
-                        })),
-                ),
-        )
-}
-
-/// Heading of the group in the `/` menu that `item` belongs to.
-fn slash_group_header(item: &SlashMenuItem) -> String {
-    match item {
-        SlashMenuItem::Prompt(_) => "PROMPTS".to_owned(),
-        SlashMenuItem::McpPrompt(item) => format!("MCP · {}", item.server_name.to_uppercase()),
-        SlashMenuItem::Action(_) => "COMMANDS".to_owned(),
-    }
-}
-
-/// One-line description of a failed first message: its opening text, else its attachment names.
-fn failed_send_summary(failed: &PendingSend) -> String {
-    const MAX_CHARS: usize = 120;
-    let first_line = failed
-        .content
-        .lines()
-        .map(str::trim)
-        .find(|line| !line.is_empty());
-    match first_line {
-        Some(line) => line.chars().take(MAX_CHARS).collect(),
-        None => failed
-            .attachments
-            .iter()
-            .map(|attachment| attachment.name.as_str())
-            .collect::<Vec<_>>()
-            .join(", "),
-    }
-}
-
 impl ShaleRootView {
     /// Returns the listener for the column that holds the message area and the composer. It works
     /// out how many rows of the text field fit, and asks for one more frame when that changed.
@@ -627,119 +328,6 @@ impl ShaleRootView {
                 window.request_animation_frame();
             }
         }
-    }
-
-    /// Consent prompt for a dropped folder: what would be indexed, that every chat
-    /// can use it, and where its text would be sent.
-    fn render_folder_proposal(
-        &self,
-        proposal: &shale_core::KnowledgeFolderProposal,
-        p: ShalePalette,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement {
-        let ui = UiFontScale::from_app(cx);
-        let message = folder_proposal_message(
-            proposal,
-            // Read when rendering: the endpoint can change while the prompt is open.
-            self.state.knowledge_embeddings.endpoint_host(),
-        );
-        let confirm_path = proposal.path.clone();
-        let cancel_path = proposal.path.clone();
-        h_flex()
-            .id("composer-folder-proposal")
-            .test_support()
-            .role(AccessRole::Group)
-            .aria_label("Add knowledge folder")
-            .px(px(12.))
-            .py(px(6.))
-            .bg(p.primary.opacity(0.10))
-            .border_b_1()
-            .border_color(p.border_subtle)
-            .items_center()
-            .justify_between()
-            // In a narrow column the buttons go below the text.
-            .flex_wrap()
-            .gap(px(8.))
-            .child(
-                v_flex()
-                    .flex_1()
-                    .min_w(ui.px(BANNER_TEXT_MIN_WIDTH))
-                    .gap(px(2.))
-                    .child(
-                        // Wraps instead of truncating: the endpoint must stay visible.
-                        div()
-                            .id("composer-folder-proposal-question")
-                            .test_support()
-                            .a11y_static_text(message.clone())
-                            .text_size(ui.px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.foreground)
-                            .child(message),
-                    )
-                    .child(
-                        div()
-                            .text_size(ui.px(11.))
-                            .text_color(p.muted_foreground)
-                            .truncate()
-                            .child(proposal.path.clone()),
-                    ),
-            )
-            .child(
-                h_flex()
-                    .ml_auto()
-                    .gap(px(6.))
-                    .items_center()
-                    .max_w_full()
-                    .flex_wrap()
-                    .justify_end()
-                    .child(
-                        Button::new("composer-folder-proposal-confirm")
-                            .outline()
-                            .xsmall()
-                            .label("Add and index")
-                            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
-                                // The next folder's prompt takes this one's place, so the
-                                // second half of a double-click must not confirm it.
-                                if event.click_count() <= 1 {
-                                    this.resolve_folder_proposal(&confirm_path, true, cx);
-                                }
-                            })),
-                    )
-                    .child(
-                        Button::new("composer-folder-proposal-cancel")
-                            .ghost()
-                            .xsmall()
-                            .label("Cancel")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                this.resolve_folder_proposal(&cancel_path, false, cx);
-                            })),
-                    ),
-            )
-    }
-
-    /// Renders the over-budget confirmation strip shared by the composer, Arena, and Quick Ask.
-    /// Element ids are `{surface}-over-budget-{banner,question,confirm,cancel}`. `model_id` names the
-    /// model that will be billed, for a held command that is not sent from the visible input.
-    pub(crate) fn render_over_budget_banner(
-        &self,
-        surface: &'static str,
-        confirm_label: &'static str,
-        model_id: Option<&str>,
-        on_confirm: fn(&mut Self, &mut Window, &mut Context<Self>),
-        p: ShalePalette,
-        cx: &mut Context<Self>,
-    ) -> impl IntoElement + use<> {
-        let spend = self.state.monthly_cost_summary().total_cost_usd;
-        let limit = self.state.monthly_budget_usd;
-        // The full id, because a shortened one can stand for models with different prices.
-        let with_model = model_id.map(|id| format!(" with {id}")).unwrap_or_default();
-        let question = format!(
-            "Monthly spend ({}) reached your {} budget. {confirm_label}{with_model}?",
-            format_usd(spend),
-            format_usd(limit),
-        );
-        let prefix = format!("{surface}-over-budget");
-        confirm_banner(&prefix, confirm_label, question, on_confirm, p, cx)
     }
 
     /// Closes the attachment preview and returns the focus handle of the chip that opened it.
@@ -3551,188 +3139,5 @@ impl ShaleRootView {
             .child(card)
             .into_any_element();
         (composer, floating)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn composer_fit_gives_the_field_the_rows_that_are_left() {
-        let sizes = ComposerSizes {
-            column: px(566.),
-            max_share: 0.75,
-            solid: px(165.),
-            extras_min: px(46.),
-            field_padding: px(44.),
-            field_line: px(35.),
-            ..ComposerSizes::default()
-        };
-        // 424.5 - 165 - 46 - 44 = 169.5, which is less than five rows of 35.
-        assert_eq!(
-            sizes.fit(),
-            ComposerFit {
-                field_rows: 4,
-                ..ComposerFit::default()
-            }
-        );
-        let roomy = ComposerSizes {
-            column: px(1_000.),
-            ..sizes
-        };
-        assert_eq!(roomy.fit(), ComposerFit::default());
-        // Fixed parts that need more than the share raise the limit, but never past the column.
-        let crowded = ComposerSizes {
-            solid: px(400.),
-            ..sizes
-        };
-        assert_eq!(
-            crowded.fit(),
-            ComposerFit {
-                field_rows: 1,
-                raised_max_height: Some(px(525.)),
-                keeps_chips: true,
-            }
-        );
-        let overfull = ComposerSizes {
-            solid: px(600.),
-            ..sizes
-        };
-        assert_eq!(overfull.fit().raised_max_height, Some(px(566.)));
-        assert_eq!(overfull.fit().field_rows, 1);
-        assert!(!overfull.fit().keeps_chips);
-    }
-
-    #[test]
-    fn composer_model_pill_width_steps_monotonically_with_center_width() {
-        let ultra = composer_model_pill_width(480.0);
-        let compact = composer_model_pill_width(600.0);
-        let standard = composer_model_pill_width(760.0);
-
-        assert!(ultra < compact);
-        assert!(compact < standard);
-        assert!(ultra >= 120.0);
-        assert!(standard <= 220.0);
-    }
-
-    #[test]
-    fn composer_preset_pill_max_width_is_bounded() {
-        let ultra = composer_preset_pill_max_width(480.0);
-        let standard = composer_preset_pill_max_width(760.0);
-
-        assert!(ultra < standard);
-        assert!(ultra >= 72.0);
-        assert!(standard <= 140.0);
-    }
-
-    fn make_text_attachment(id: AttachmentId, name: &str, text: &str) -> Attachment {
-        Attachment {
-            id,
-            name: name.to_owned(),
-            mime_type: "text/plain".to_owned(),
-            kind: AttachmentKind::TextSnippet,
-            size_bytes: text.len() as u64,
-            path: None,
-            data_base64: Some(shale_core::encode_base64(text.as_bytes())),
-        }
-    }
-
-    #[test]
-    fn attachment_preview_cache_hits_on_repeated_renders_including_large_payloads() {
-        let cache = RefCell::new(ComposerAttachmentPreviewCache::default());
-        // Multi-megabyte text attachment (>2 MiB raw, >2.6 MiB base64).
-        let mut big_text = String::from("line 1\nline 2\nline 3\nline 4\nline 5\n");
-        big_text.push_str(&"payload line for stress test\n".repeat(80_000));
-        let att = make_text_attachment(AttachmentId::new(), "huge.log", &big_text);
-
-        let first = cached_attachment_preview_body(&cache, &att);
-        let second = cached_attachment_preview_body(&cache, &att);
-        let third = cached_attachment_preview_body(&cache, &att);
-
-        assert_eq!(first.as_ref(), "line 1\nline 2\nline 3\nline 4");
-        // Identical Arc<str> pointer proves O(1) reuse without re-decoding base64.
-        assert_eq!(first.as_ptr(), second.as_ptr());
-        assert_eq!(first.as_ptr(), third.as_ptr());
-        assert_eq!(cache.borrow().computations(), 1);
-        assert_eq!(cache.borrow().len(), 1);
-    }
-
-    #[test]
-    fn attachment_preview_cache_truncates_over_280_chars_and_invalidates_on_change() {
-        let cache = RefCell::new(ComposerAttachmentPreviewCache::default());
-        let id = AttachmentId::new();
-        let long_line = "a".repeat(320);
-        let mut att = make_text_attachment(id, "long.txt", &long_line);
-
-        let first = cached_attachment_preview_body(&cache, &att);
-        assert_eq!(first.chars().count(), 280);
-        assert!(first.ends_with('…'));
-        assert_eq!(cache.borrow().computations(), 1);
-
-        // Mutating attachment payload with the same id invalidates and recomputes.
-        let updated_text = "updated first line\nsecond line";
-        att.data_base64 = Some(shale_core::encode_base64(updated_text.as_bytes()));
-        att.size_bytes = updated_text.len() as u64;
-        let second = cached_attachment_preview_body(&cache, &att);
-        assert_eq!(second.as_ref(), updated_text);
-        assert_ne!(first.as_ptr(), second.as_ptr());
-        assert_eq!(cache.borrow().computations(), 2);
-        assert_eq!(cache.borrow().len(), 1);
-
-        // Explicit removal evicts the cached entry so a subsequent lookup recomputes.
-        cache.borrow_mut().remove(id);
-        assert_eq!(cache.borrow().len(), 0);
-        let third = cached_attachment_preview_body(&cache, &att);
-        assert_eq!(third.as_ref(), updated_text);
-        assert_eq!(cache.borrow().computations(), 3);
-    }
-
-    #[test]
-    fn attachment_preview_cache_handles_images_invalid_base64_and_enforces_cap() {
-        let cache = RefCell::new(ComposerAttachmentPreviewCache::default());
-
-        let image = Attachment {
-            id: AttachmentId::new(),
-            name: "shot.png".to_owned(),
-            mime_type: "image/png".to_owned(),
-            kind: AttachmentKind::Image,
-            size_bytes: 2048,
-            path: None,
-            data_base64: None,
-        };
-        let img_a = cached_attachment_preview_body(&cache, &image);
-        let img_b = cached_attachment_preview_body(&cache, &image);
-        assert!(img_a.starts_with("Image attachment (image/png)"));
-        assert_eq!(img_a, img_b);
-        assert_eq!(cache.borrow().computations(), 1);
-
-        let invalid = Attachment {
-            id: AttachmentId::new(),
-            name: "broken.bin".to_owned(),
-            mime_type: "application/octet-stream".to_owned(),
-            kind: AttachmentKind::File,
-            size_bytes: 512,
-            path: None,
-            data_base64: Some("!!!not-valid-base64!!!".to_owned()),
-        };
-        let fallback_a = cached_attachment_preview_body(&cache, &invalid);
-        let fallback_b = cached_attachment_preview_body(&cache, &invalid);
-        assert_eq!(fallback_a.as_ref(), "broken.bin (512 B)");
-        assert_eq!(fallback_a, fallback_b);
-        assert_eq!(cache.borrow().computations(), 2);
-
-        for i in 0..(ComposerAttachmentPreviewCache::CAP + 12) {
-            let att = make_text_attachment(
-                AttachmentId::new(),
-                &format!("file-{i}.txt"),
-                &format!("content {i}"),
-            );
-            let _ = cached_attachment_preview_body(&cache, &att);
-        }
-        assert_eq!(cache.borrow().len(), ComposerAttachmentPreviewCache::CAP);
-
-        cache.borrow_mut().clear();
-        assert_eq!(cache.borrow().len(), 0);
     }
 }
