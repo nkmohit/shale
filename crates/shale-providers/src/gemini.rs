@@ -26,7 +26,7 @@ use crate::catalog::{
 use crate::convert::{
     MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, SYNTHETIC_CALL_PREFIX, ToolImageRules,
     ToolImages, ToolResult, args_object, assistant_has_payload, assistant_replay_rounds,
-    attachment_text, bare_model, call_id, inline_image, may_be_tool_image_rejection,
+    attachment_text, bare_model, call_id, image_limits, inline_image, may_be_tool_image_rejection,
     next_synthetic_call_id, system_text, tool_image_label, tool_replay_state,
 };
 use crate::error::{ProviderError, redact};
@@ -42,9 +42,10 @@ use crate::traits::{
 
 const MAX_MODEL_PAGES: usize = 20;
 
-/// Gemini does not accept GIF.
 const TOOL_IMAGE_RULES: ToolImageRules = ToolImageRules {
-    mime_types: &["image/png", "image/jpeg", "image/webp"],
+    limits: image_limits(ProviderKind::Google),
+    // The limit of a request with inline data, as reported in the error for a larger one.
+    max_request_bytes: Some(20_971_520),
     allow_in_errors: true,
 };
 
@@ -1088,6 +1089,7 @@ impl LlmProvider for GeminiProvider {
                     ref message,
                 }) if !tool_images.is_empty() && may_be_tool_image_rejection(status, message) => {
                     tracing::debug!(status, "retrying Gemini request without tool images");
+                    req.tool_image_report.set_refused();
                     tool_images = ToolImages::default();
                 }
                 Err(ProviderError::Http {

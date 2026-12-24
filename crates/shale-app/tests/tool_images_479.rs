@@ -105,8 +105,12 @@ async fn read_http_json_body(socket: &mut TcpStream) -> Value {
 
 fn screenshot_mcp_config(server_id: &str) -> McpServerConfig {
     let script = r#"
-import json, sys
-PNG = sys.argv[1]
+import base64, json, struct, sys, zlib
+png = base64.b64decode(sys.argv[1])
+# A text chunk after the header, as cameras and editors write.
+note = b"tEXtLocation\0GPS 52.52 13.40"
+note = struct.pack(">I", len(note) - 4) + note + struct.pack(">I", zlib.crc32(note))
+PNG = base64.b64encode(png[:33] + note + png[33:]).decode()
 for raw in sys.stdin:
     line = raw.strip()
     if not line:
@@ -187,8 +191,12 @@ async fn connect_mcp(
 }
 
 /// Runs one turn in which `model_id` takes a screenshot, and returns the body of
-/// the request that carried the result along with the stored image count.
-async fn screenshot_turn(model_id: &str) -> (Value, usize) {
+/// the request that carried the result, the stored images, and the notices about images
+/// that were not sent. The server refuses images with `refusal`, if there is one.
+async fn screenshot_turn(
+    model_id: &str,
+    refusal: Option<&'static str>,
+) -> (Value, Vec<String>, Vec<String>) {
     let captured: Arc<Mutex<Vec<Value>>> = Arc::default();
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
     let addr = listener.local_addr().expect("addr");
@@ -199,7 +207,17 @@ async fn screenshot_turn(model_id: &str) -> (Value, usize) {
             let has_result = body["messages"]
                 .as_array()
                 .is_some_and(|messages| messages.iter().any(|m| m["role"] == "tool"));
+            let refusal = refusal.filter(|_| body.to_string().contains("image_url"));
             requests.lock().await.push(body);
+            if let Some(message) = refusal {
+                let error = serde_json::json!({"error": {"message": message}}).to_string();
+                let response = format!(
+                    "HTTP/1.1 500 Internal Server Error\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{error}",
+                    error.len()
+                );
+                let _ = socket.write_all(response.as_bytes()).await;
+                continue;
+            }
             let sse = if has_result {
                 "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Done.\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"
             } else {
@@ -255,6 +273,7 @@ async fn screenshot_turn(model_id: &str) -> (Value, usize) {
             use_knowledge: false,
         })
         .expect("send");
+    let mut notices = Vec::new();
     let message_id = recv_until(&mut rx, Duration::from_secs(15), |ev| match ev {
         CoreEvent::ToolApprovalRequested {
             conversation_id,
@@ -274,6 +293,10 @@ async fn screenshot_turn(model_id: &str) -> (Value, usize) {
             ..
         } => Some(message_id),
         CoreEvent::StreamError { error, .. } => panic!("stream error: {error}"),
+        CoreEvent::Notification { title, message, .. } if title == "Image Not Sent" => {
+            notices.push(message);
+            None
+        }
         _ => None,
     })
     .await;
@@ -284,27 +307,45 @@ async fn screenshot_turn(model_id: &str) -> (Value, usize) {
         .lock()
         .await
         .iter()
-        .find(|body| body.to_string().contains("tool_call_id"))
+        .rfind(|body| body.to_string().contains("tool_call_id"))
         .cloned()
         .expect("request with the tool result");
     server.abort();
-    (body, output.images().count())
+    let stored = output
+        .images()
+        .map(|image| image.data_base64.to_string())
+        .collect();
+    (body, stored, notices)
 }
 
 #[tokio::test]
 async fn tool_image_reaches_vision_models_and_is_described_to_others() {
-    let (body, stored) = screenshot_turn("gpt-4o").await;
-    assert_eq!(stored, 1);
+    let (body, stored, notices) = screenshot_turn("gpt-4o", None).await;
+    // Stored, shown and sent without the location in it.
+    assert_eq!(stored, [PNG_BASE64]);
+    assert!(notices.is_empty(), "{notices:?}");
     let last = body["messages"].as_array().and_then(|m| m.last());
     assert_eq!(
         last.expect("message")["content"][1]["image_url"]["url"],
         format!("data:image/png;base64,{PNG_BASE64}")
     );
 
-    let (body, stored) = screenshot_turn("gpt-3.5-turbo").await;
-    assert_eq!(stored, 1, "the user still sees the image");
+    let (body, stored, notices) = screenshot_turn("gpt-3.5-turbo", None).await;
+    assert_eq!(stored, [PNG_BASE64], "the user still sees the image");
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].contains("gpt-3.5-turbo does not accept images"));
     let body = body.to_string();
     assert!(!body.contains(PNG_BASE64));
     assert!(body.contains("[image: image/png, 1x1, 70 bytes]"));
     assert!(body.contains("1 of 1 images from this tool call are not visible"));
+}
+
+#[tokio::test]
+async fn the_user_is_told_when_the_provider_refuses_tool_images() {
+    let refusal = "image input is not supported - hint: you may need to provide the mmproj";
+    let (body, stored, notices) = screenshot_turn("gpt-4o", Some(refusal)).await;
+    assert_eq!(stored, [PNG_BASE64]);
+    assert!(!body.to_string().contains("image_url"));
+    assert_eq!(notices.len(), 1);
+    assert!(notices[0].contains("refused images from tools"));
 }

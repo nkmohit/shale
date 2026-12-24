@@ -1450,6 +1450,11 @@ fn render_message_row(
     // Inline MCP Tool Approval Cards
     let has_tool_calls = !tool_calls_info.is_empty();
     let mut tool_cards = v_flex().w_full().gap(px(10.));
+    let image_counts: Vec<usize> = tool_calls_info
+        .iter()
+        .map(|(tc, ..)| tc.output.as_ref().map_or(0, |out| out.images().count()))
+        .collect();
+    let shown_image_counts = tool_images::shown_image_counts(&image_counts);
     for (tc_idx, (tc, is_primary_pending, output_open, allowed)) in
         tool_calls_info.iter().enumerate()
     {
@@ -1463,6 +1468,7 @@ fn render_message_row(
             *is_primary_pending,
             *output_open,
             *allowed,
+            shown_image_counts[tc_idx],
             window,
             cx,
         ));
@@ -1552,6 +1558,7 @@ fn render_tool_call_card(
     is_primary_pending: bool,
     output_open: bool,
     always_allow: bool,
+    shown_images: usize,
     window: &mut Window,
     cx: &mut App,
 ) -> impl IntoElement {
@@ -1952,11 +1959,13 @@ fn render_tool_call_card(
             // the image is the result.
             let image_tiles: Vec<_> = output
                 .images()
+                .take(shown_images)
                 .enumerate()
                 .map(|(image_ix, image)| {
                     tool_images::render_tool_image(view, (tc_id, image_ix), image, p, cx)
                 })
                 .collect();
+            let hidden_images = output.images().count() - image_tiles.len();
             this.child(
                 v_flex()
                     .px(px(12.))
@@ -2011,6 +2020,19 @@ fn render_tool_call_card(
                                 .flex_wrap()
                                 .gap(px(8.))
                                 .children(image_tiles),
+                        )
+                    })
+                    .when(hidden_images > 0, |el| {
+                        let note =
+                            format!("More images in this result, not shown: {hidden_images}");
+                        el.child(
+                            div()
+                                .id(("mcp-out-hidden-images", row_ix * 16 + tc_idx))
+                                .test_support()
+                                .aria_label(note.clone())
+                                .text_size(px(11.5))
+                                .text_color(p.muted_foreground)
+                                .child(note),
                         )
                     })
                     .when_some(expanded_preview, |el, preview| {

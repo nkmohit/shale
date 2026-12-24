@@ -14,6 +14,7 @@ use shale_core::provider::{ModelInfo, ModelParams, ProviderKind, TokenUsage};
 use shale_core::tree::Message;
 use tokio_util::sync::CancellationToken;
 
+use crate::convert::ToolImageReport;
 use crate::error::ProviderError;
 use crate::tool_names::{ToolNameMap, ToolRef};
 
@@ -151,6 +152,9 @@ pub struct ChatRequest {
     /// Whether the model accepts images. When `false` (the default), images
     /// returned by tools are described in text instead of being sent.
     pub supports_vision: bool,
+    /// Filled in while the request is sent, for telling the user which images
+    /// returned by tools the model did not get.
+    pub tool_image_report: ToolImageReport,
     /// How much of this prompt later requests can repeat.
     pub prompt_reuse: PromptReuse,
     /// Longest wait for response headers on each HTTP attempt. Separate from
@@ -171,6 +175,7 @@ impl ChatRequest {
             replay_state: HashMap::new(),
             discovered_max_output_tokens: None,
             supports_vision: false,
+            tool_image_report: ToolImageReport::default(),
             prompt_reuse: PromptReuse::default(),
             response_header_timeout: Duration::from_secs(u64::from(
                 DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS,

@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
@@ -7,7 +7,8 @@ use futures::StreamExt as _;
 use serde_json::Value;
 use shale_core::{
     ConversationId, CoreEvent, Message, MessageStatus, ModelParams, NotificationLevel, ProviderId,
-    ProviderKind, ResponseLatency, Role, TokenUsage,
+    ProviderKind, ResponseLatency, Role, TokenUsage, ToolCallId, ToolCallRecord,
+    hidden_images_note,
 };
 use shale_mcp::{ToolOutputBudget, apply_tool_output_budget};
 use shale_providers::{
@@ -17,7 +18,7 @@ use shale_providers::{
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
 use super::image_metadata::clean_history_images;
-use super::images::{fit_history_images, omitted_images_warning};
+use super::images::{fit_history_images, omitted_images_warning, prepare_history_tool_images};
 use super::knowledge::inject_knowledge_context;
 use super::mcp::{
     PendingWireToolCall, RefusedToolCallParams, ToolRoundContext, execute_round_tool_calls,
@@ -37,6 +38,54 @@ pub(super) struct AssistantStreamParams {
     pub(super) model_id: String,
     pub(super) params: ModelParams,
     pub(super) use_knowledge: bool,
+}
+
+/// Replaces the images of all tool results with a note for the model.
+fn remove_tool_images(history: &mut [Message]) {
+    let outputs = history
+        .iter_mut()
+        .flat_map(|msg| &mut msg.tool_calls)
+        .filter_map(|call| call.output.as_mut());
+    for output in outputs {
+        let removed = output.remove_images();
+        if removed > 0 {
+            output.content.push('\n');
+            output
+                .content
+                .push_str(&hidden_images_note(removed, removed));
+        }
+    }
+}
+
+/// Whether the model did not get an image that a tool returned in this turn.
+///
+/// Images of earlier turns leave the request over time, which is not worth a notice.
+fn has_unsent_tool_images(turn: &Message, req: &ChatRequest, were_refused: bool) -> bool {
+    let image_counts = |calls: &[ToolCallRecord]| -> HashMap<ToolCallId, usize> {
+        calls
+            .iter()
+            .filter_map(|call| Some((call.id, call.output.as_ref()?.images().count())))
+            .filter(|(_, count)| *count > 0)
+            .collect()
+    };
+    let returned = image_counts(&turn.tool_calls);
+    if returned.is_empty() {
+        return false;
+    }
+    let requested: HashMap<ToolCallId, usize> = req
+        .messages
+        .iter()
+        .flat_map(|msg| image_counts(&msg.tool_calls))
+        .collect();
+    let over_limit: HashSet<ToolCallId> = req
+        .tool_image_report
+        .calls_with_unsent_images()
+        .into_iter()
+        .collect();
+    were_refused
+        || returned
+            .iter()
+            .any(|(id, count)| requested.get(id) != Some(count) || over_limit.contains(id))
 }
 
 async fn checkpoint_stream_progress(
@@ -230,9 +279,20 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             return;
         }
 
+        let effective_provider_id = Some(resolved_cfg.id);
+        let supports_vision =
+            state.model_supports_vision(effective_provider_id, provider_kind, &model_id);
+        // Images from tools are only sent to models that see.
+        let sends_tool_images = supports_vision
+            && history
+                .iter()
+                .flat_map(|msg| &msg.tool_calls)
+                .filter_map(|call| call.output.as_ref())
+                .any(|output| output.images().next().is_some());
+
         // Images are replayed on every turn, and this turn may use another provider than
         // the one they were attached for. Fit them once, before the tool rounds.
-        if history.iter().any(|msg| !msg.attachments.is_empty()) {
+        if sends_tool_images || history.iter().any(|msg| !msg.attachments.is_empty()) {
             let limits = shale_providers::image_limits(resolved_cfg.kind);
             let fit_cancel = cancel.clone();
             let task_state = Arc::clone(&state);
@@ -242,6 +302,13 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                 // Fitted pictures must not go in here, their limits belong to one provider.
                 task_state.cache_cleaned_images(conversation_id, &history);
                 omitted.extend(fit_history_images(&mut history, limits, &fit_cancel));
+                if sends_tool_images {
+                    omitted.extend(prepare_history_tool_images(
+                        &mut history,
+                        limits,
+                        &fit_cancel,
+                    ));
+                }
                 (history, omitted)
             });
             // Stop ends the turn at once. The task sees the same token and ends soon after.
@@ -294,7 +361,8 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             .filter(|prompt| !prompt.trim().is_empty())
             .map_or(0, |prompt| prompt.len());
 
-        let effective_provider_id = Some(resolved_cfg.id);
+        let mut are_tool_images_refused = false;
+        let mut has_unsent_image_notice = false;
         let mut replay_state: HashMap<String, Value> = HashMap::new();
         let mut last_persist = Instant::now();
         let max_rounds = state.config.max_tool_rounds.max(1);
@@ -322,6 +390,11 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             }
 
             let mut req_history = history.clone();
+            let sees_tool_images = supports_vision && !are_tool_images_refused;
+            if !sees_tool_images {
+                // Before the budget, so that images that are not sent take nothing from it.
+                remove_tool_images(&mut req_history);
+            }
             let budget_report = apply_tool_output_budget(&mut req_history, tool_output_budget);
             if budget_report.outputs_truncated > 0 || budget_report.outputs_omitted > 0 {
                 tracing::debug!(
@@ -351,11 +424,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             let chat_req = ChatRequest::new(model_id.clone(), req_history, params.clone())
                 .with_tools(tools)
                 .with_replay_state(replay_state.clone())
-                .with_vision(state.model_supports_vision(
-                    effective_provider_id,
-                    provider_kind,
-                    &model_id,
-                ))
+                .with_vision(sees_tool_images)
                 .with_prompt_reuse(prompt_reuse)
                 .with_response_header_timeout(state.response_header_timeout())
                 .with_discovered_max_output_tokens(state.cached_max_output_tokens(
@@ -405,6 +474,37 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                     return;
                 }
             };
+
+            // One refusal is enough: later rounds of this turn send descriptions at once.
+            are_tool_images_refused |= chat_req.tool_image_report.was_refused();
+            if !has_unsent_image_notice
+                && !suppress_events.load(Ordering::SeqCst)
+                && has_unsent_tool_images(&assistant_msg, &chat_req, are_tool_images_refused)
+            {
+                has_unsent_image_notice = true;
+                let (level, text) = if !supports_vision {
+                    (
+                        NotificationLevel::Warning,
+                        format!(
+                            "{model_id} does not accept images. It got a description of the images from tools instead."
+                        ),
+                    )
+                } else if are_tool_images_refused {
+                    (
+                        NotificationLevel::Warning,
+                        format!(
+                            "The provider refused images from tools for {model_id}. The request was sent again with descriptions instead."
+                        ),
+                    )
+                } else {
+                    (
+                        NotificationLevel::Info,
+                        "Some images from tools were left out because of the limits of the provider or the context window."
+                            .to_owned(),
+                    )
+                };
+                state.notify(level, "Image Not Sent", text);
+            }
 
             let coalesce_cfg = CoalesceConfig::new(provider_kind, &model_id)
                 .with_window(state.config.coalesce_window)

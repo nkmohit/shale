@@ -8,8 +8,9 @@ use axum::http::StatusCode;
 use axum::response::IntoResponse;
 use serde_json::{Value, json};
 use shale_core::{
-    ConversationId, Message, MessageStatus, ModelParams, ProviderConfig, ProviderKind, SecretKey,
-    ToolApprovalState, ToolCallOutput, ToolCallRecord, ToolImage, ToolOutputPart, encode_base64,
+    Attachment, AttachmentId, AttachmentKind, ConversationId, Message, MessageStatus, ModelParams,
+    ProviderConfig, ProviderKind, SecretKey, ToolApprovalState, ToolCallOutput, ToolCallRecord,
+    ToolImage, ToolOutputPart, encode_base64,
 };
 use shale_providers::{ChatRequest, MAX_TOOL_IMAGES_PER_REQUEST, build_provider};
 use tokio_util::sync::CancellationToken;
@@ -73,17 +74,19 @@ async fn bodies_sent(
 ) -> Vec<Value> {
     let bodies: Arc<Mutex<Vec<Value>>> = Arc::default();
     let captured = Arc::clone(&bodies);
-    let app = Router::new().fallback(move |body: String| {
-        let captured = Arc::clone(&captured);
-        let replies = replies.clone();
-        async move {
-            let mut captured = captured.lock().expect("lock");
-            let (status, message) = replies.get(captured.len()).copied().unwrap_or((200, ""));
-            captured.push(serde_json::from_str(&body).expect("json body"));
-            let status = StatusCode::from_u16(status).expect("status");
-            (status, json!({"error": {"message": message}}).to_string()).into_response()
-        }
-    });
+    let app = Router::new()
+        .fallback(move |body: String| {
+            let captured = Arc::clone(&captured);
+            let replies = replies.clone();
+            async move {
+                let mut captured = captured.lock().expect("lock");
+                let (status, message) = replies.get(captured.len()).copied().unwrap_or((200, ""));
+                captured.push(serde_json::from_str(&body).expect("json body"));
+                let status = StatusCode::from_u16(status).expect("status");
+                (status, json!({"error": {"message": message}}).to_string()).into_response()
+            }
+        })
+        .layer(axum::extract::DefaultBodyLimit::disable());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind");
@@ -273,18 +276,94 @@ async fn altered_oversized_and_excess_images_are_not_sent() {
 
 #[tokio::test]
 async fn a_rejected_image_is_retried_as_text() {
+    let refusals = [
+        (400, "Could not process image"),
+        (
+            400,
+            "Request payload size exceeds the limit: 20971520 bytes",
+        ),
+        // llama.cpp, for a model that was loaded without its vision part.
+        (
+            500,
+            "image input is not supported - hint: if this is unexpected, you may need to provide the mmproj",
+        ),
+        (501, "Multimodal input is not implemented"),
+    ];
     for (kind, model) in FAMILIES {
-        let image = png(10, 20);
-        let req = request(
-            kind,
-            model,
-            true,
-            vec![screenshot_call("call_a", vec![image.clone()])],
-        );
-        let bodies = bodies_sent(kind, req, vec![(400, "Could not process image")]).await;
-        assert_eq!(bodies.len(), 2, "{kind:?}");
-        assert!(bodies[0].to_string().contains(&*image.data_base64));
-        assert!(!bodies[1].to_string().contains(&*image.data_base64));
-        assert!(bodies[1].to_string().contains("1 of 1 images"));
+        for refusal in refusals {
+            let image = png(10, 20);
+            let req = request(
+                kind,
+                model,
+                true,
+                vec![screenshot_call("call_a", vec![image.clone()])],
+            );
+            let report = req.tool_image_report.clone();
+            // A refusal that comes back without the images is an ordinary error.
+            let bodies = bodies_sent(kind, req, vec![refusal; 2]).await;
+            assert_eq!(bodies.len(), 2, "{kind:?} {refusal:?}");
+            assert!(bodies[0].to_string().contains(&*image.data_base64));
+            assert!(!bodies[1].to_string().contains(&*image.data_base64));
+            assert!(bodies[1].to_string().contains("1 of 1 images"));
+            assert!(report.was_refused());
+        }
+    }
+}
+
+#[tokio::test]
+async fn an_unrelated_server_error_keeps_the_images() {
+    let image = png(10, 20);
+    let req = request(
+        ProviderKind::OpenAi,
+        "gpt-4o",
+        true,
+        vec![screenshot_call("call_a", vec![image.clone()])],
+    );
+    let report = req.tool_image_report.clone();
+    let bodies = bodies_sent(ProviderKind::OpenAi, req, vec![(500, "out of memory")]).await;
+    assert_eq!(bodies.len(), 2);
+    assert!(bodies[1].to_string().contains(&*image.data_base64));
+    assert!(!report.was_refused());
+}
+
+#[tokio::test]
+async fn attached_photos_leave_less_room_for_tool_images() {
+    // Two results of 3 MiB fit next to a small photo, but not next to one of 10 MB:
+    // Gemini refuses a request over 20 MiB.
+    let padded_png = |width: u32| {
+        let mut bytes = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+        bytes.extend(width.to_be_bytes());
+        bytes.extend(20u32.to_be_bytes());
+        bytes.resize(3 * 1024 * 1024, 0);
+        ToolImage::from_base64(&encode_base64(&bytes)).expect("png")
+    };
+    let images = [padded_png(10), padded_png(11)];
+    for (photo_bytes, expected_sent) in [(1_000, 2), (10_000_000, 1)] {
+        let calls = images
+            .iter()
+            .enumerate()
+            .map(|(i, image)| screenshot_call(&format!("call_{i}"), vec![image.clone()]))
+            .collect();
+        let mut req = request(ProviderKind::Google, "gemini-2.5-flash", true, calls);
+        let mut photo = b"\x89PNG\r\n\x1a\n".to_vec();
+        photo.resize(photo_bytes, 0);
+        req.messages[0].attachments.push(Attachment {
+            id: AttachmentId::new(),
+            name: "photo.png".into(),
+            mime_type: "image/png".into(),
+            size_bytes: photo_bytes as u64,
+            path: None,
+            data_base64: Some(encode_base64(&photo)),
+            kind: AttachmentKind::Image,
+        });
+        let report = req.tool_image_report.clone();
+        let body = body_sent(ProviderKind::Google, req).await.to_string();
+        let sent = images
+            .iter()
+            .filter(|image| body.contains(&*image.data_base64))
+            .count();
+        assert_eq!(sent, expected_sent, "photo of {photo_bytes} bytes");
+        assert_eq!(report.calls_with_unsent_images().len(), 2 - expected_sent);
+        assert!(body.len() < 20 * 1024 * 1024);
     }
 }

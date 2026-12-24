@@ -2,10 +2,11 @@
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
 
 use base64::Engine as _;
 use serde_json::{Map, Value, json};
+use shale_core::hidden_images_note;
 use shale_core::ids::ToolCallId;
 use shale_core::mcp::{CANCELLED_AFTER_START_MESSAGE, ToolApprovalState, ToolCallRecord};
 use shale_core::provider::{ModelParams, ProviderKind};
@@ -58,7 +59,8 @@ pub const MAX_TOOL_IMAGES_PER_REQUEST: usize = 16;
 
 /// Maximum combined base64 length of tool-result images in one request (12 MiB).
 ///
-/// Keeps history that is resent on every round inside Gemini's 20 MB request limit.
+/// It is lower when a provider limits the whole request and the rest of the
+/// conversation, such as attached photos, already uses much of that.
 pub const MAX_TOOL_IMAGE_BASE64_PER_REQUEST: usize = 12 * 1024 * 1024;
 
 /// Longest side of a tool-result image that is sent to a model.
@@ -193,7 +195,10 @@ pub(crate) fn call_id(record: &ToolCallRecord) -> String {
 /// What a provider accepts for images returned by tools.
 #[derive(Clone, Copy)]
 pub(crate) struct ToolImageRules {
-    pub mime_types: &'static [&'static str],
+    /// Limits for one image, the same as for an attached one.
+    pub limits: ImageLimits,
+    /// Largest request body the provider accepts, when it documents one.
+    pub max_request_bytes: Option<usize>,
     /// Whether results flagged as errors may carry images.
     pub allow_in_errors: bool,
 }
@@ -217,6 +222,67 @@ pub(crate) struct ToolImages {
     by_call: HashMap<ToolCallId, Vec<InlineToolImage>>,
 }
 
+/// Tells the caller of a request which tool images the model did not get.
+///
+/// Clones share their content, so the caller keeps one while the request is sent.
+#[derive(Debug, Clone, Default)]
+pub struct ToolImageReport(Arc<Mutex<ToolImageReportState>>);
+
+#[derive(Debug, Default)]
+struct ToolImageReportState {
+    calls_with_unsent_images: Vec<ToolCallId>,
+    was_refused: bool,
+}
+
+impl ToolImageReport {
+    fn state(&self) -> MutexGuard<'_, ToolImageReportState> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Tool calls with images that were left out because of a limit.
+    #[must_use]
+    pub fn calls_with_unsent_images(&self) -> Vec<ToolCallId> {
+        self.state().calls_with_unsent_images.clone()
+    }
+
+    /// Whether the provider refused the request until all tool images were removed.
+    #[must_use]
+    pub fn was_refused(&self) -> bool {
+        self.state().was_refused
+    }
+
+    pub(crate) fn set_refused(&self) {
+        self.state().was_refused = true;
+    }
+}
+
+/// Approximate size of a request without its tool images. Attached images make up
+/// most of it, in conversations where the size matters.
+fn request_bytes_without_tool_images(req: &ChatRequest) -> usize {
+    /// Room for the system prompt, tool descriptions and JSON syntax.
+    const OVERHEAD_BYTES: usize = 1024 * 1024;
+    let messages: usize = req
+        .messages
+        .iter()
+        .map(|msg| {
+            let attachments: usize = msg
+                .attachments
+                .iter()
+                .filter_map(|attachment| attachment.data_base64.as_ref())
+                .map(String::len)
+                .sum();
+            let outputs: usize = msg
+                .tool_calls
+                .iter()
+                .filter_map(|call| call.output.as_ref())
+                .map(|output| output.content.len())
+                .sum();
+            msg.content.len() + attachments + outputs
+        })
+        .sum();
+    messages + OVERHEAD_BYTES
+}
+
 impl ToolImages {
     /// Selects images from the newest tool calls first, within the per-request
     /// limits. Selects none if the model has no vision support.
@@ -228,6 +294,13 @@ impl ToolImages {
         if !req.supports_vision {
             return selected;
         }
+        let max_base64_bytes =
+            rules
+                .max_request_bytes
+                .map_or(MAX_TOOL_IMAGE_BASE64_PER_REQUEST, |max| {
+                    max.saturating_sub(request_bytes_without_tool_images(req))
+                        .min(MAX_TOOL_IMAGE_BASE64_PER_REQUEST)
+                });
         let mut count = 0;
         let mut base64_bytes = 0;
         let calls = req
@@ -248,14 +321,17 @@ impl ToolImages {
                     break;
                 }
                 let total = base64_bytes + image.data_base64.len();
-                if total > MAX_TOOL_IMAGE_BASE64_PER_REQUEST {
+                if total > max_base64_bytes {
                     continue;
                 }
-                let Ok((_, info)) = image.verify() else {
+                let Ok((bytes, info)) = image.verify() else {
                     continue;
                 };
-                if info.width.max(info.height) > MAX_TOOL_IMAGE_SIDE
-                    || !rules.mime_types.contains(&info.mime_type)
+                let max_side = rules.limits.max_dimension.unwrap_or(MAX_TOOL_IMAGE_SIDE);
+                if bytes.len() > rules.limits.max_bytes
+                    || info.width.max(info.height) > max_side
+                    || !rules.limits.allows_dimensions(info.width, info.height)
+                    || !rules.limits.mime_types.contains(&info.mime_type)
                 {
                     continue;
                 }
@@ -273,6 +349,17 @@ impl ToolImages {
                 break;
             }
         }
+        req.tool_image_report.state().calls_with_unsent_images = req
+            .messages
+            .iter()
+            .flat_map(|msg| &msg.tool_calls)
+            .filter(|call| {
+                let sent = selected.by_call.get(&call.id).map_or(0, Vec::len);
+                let available = call.output.as_ref().map_or(0, |out| out.images().count());
+                available > sent
+            })
+            .map(|call| call.id)
+            .collect();
         selected
     }
 
@@ -290,10 +377,8 @@ impl ToolImages {
             .as_ref()
             .map_or(0, |output| output.images().count());
         if available > images.len() {
-            text.push_str(&format!(
-                "\n[{} of {available} images from this tool call are not visible to you; only the descriptions above are available]",
-                available - images.len()
-            ));
+            text.push('\n');
+            text.push_str(&hidden_images_note(available - images.len(), available));
         }
         ToolResult {
             text,
@@ -313,16 +398,25 @@ pub(crate) fn tool_image_label(wire_name: &str, count: usize) -> String {
 
 /// Whether a failed request may succeed once tool images are left out.
 ///
-/// Image headers are validated before sending, but a server can still return
-/// damaged pixel data, and catalogs can wrongly list a model as having vision.
-/// Without a retry, such an image would fail every later turn.
+/// Catalogs can wrongly list a model as having vision, and local servers can run
+/// one without the part that reads images. Without a retry, one image would fail
+/// every later turn. llama.cpp answers that case with status 500.
 pub(crate) fn may_be_tool_image_rejection(status: u16, message: &str) -> bool {
     let lower = message.to_ascii_lowercase();
     match status {
         413 => true,
-        400 | 404 | 415 | 422 => ["image", "vision", "multimodal", "inline_data", "inlinedata"]
-            .iter()
-            .any(|word| lower.contains(word)),
+        400 | 404 | 415 | 422 | 500 | 501 => [
+            "image",
+            "vision",
+            "multimodal",
+            "mmproj",
+            "inline_data",
+            "inlinedata",
+            // Gemini reports a request over its size limit with status 400.
+            "payload size",
+        ]
+        .iter()
+        .any(|word| lower.contains(word)),
         _ => false,
     }
 }

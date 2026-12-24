@@ -120,7 +120,7 @@ pub use tokens::{
 pub use tool_media::{
     ImageInfo, MAX_IMAGE_PIXELS, MAX_TOOL_IMAGE_BYTES_PER_MESSAGE, MAX_TOOL_IMAGES_PER_CALL,
     MAX_TOOL_OUTPUT_PARTS, ToolImage, ToolImageError, ToolOutputPart, decode_untrusted_base64,
-    inspect_image, sniff_audio_mime, trim_tool_images,
+    hidden_images_note, inspect_image, sniff_audio_mime, trim_tool_images,
 };
 pub use tree::{
     Attachment, AttachmentKind, Conversation, ConversationTree, Folder, InChatMatch, Message,

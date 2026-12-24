@@ -139,6 +139,27 @@ impl ToolImage {
             self.mime_type, self.width, self.height, self.size_bytes
         )
     }
+
+    /// Rough number of tokens a model spends on this image, for prompt budgets.
+    ///
+    /// Providers count differently. This is Anthropic's published formula with its
+    /// cap, which is on the high side for the others.
+    #[must_use]
+    pub fn estimated_tokens(&self) -> usize {
+        const PIXELS_PER_TOKEN: u64 = 750;
+        const MAX_TOKENS: u64 = 1_600;
+        let pixels = u64::from(self.width) * u64::from(self.height);
+        pixels.div_ceil(PIXELS_PER_TOKEN).clamp(1, MAX_TOKENS) as usize
+    }
+}
+
+/// Tells the model that `hidden` of the `total` images of a tool result were not
+/// sent, so that it does not claim to have seen them.
+#[must_use]
+pub fn hidden_images_note(hidden: usize, total: usize) -> String {
+    format!(
+        "[{hidden} of {total} images from this tool call are not visible to you; only the descriptions are available]"
+    )
 }
 
 fn decode_and_inspect(raw: &str) -> Result<(Vec<u8>, ImageInfo), ToolImageError> {
@@ -179,16 +200,6 @@ pub struct ImageInfo {
     /// Largest height of any frame.
     pub height: u32,
     pub frame_count: u32,
-}
-
-impl ImageInfo {
-    /// Pixels held in memory once every frame is decoded.
-    #[must_use]
-    pub const fn decoded_pixels(&self) -> u64 {
-        (self.width as u64)
-            .saturating_mul(self.height as u64)
-            .saturating_mul(self.frame_count as u64)
-    }
 }
 
 /// Reads the format, dimensions, and frame count of a PNG, JPEG, WebP, or GIF
@@ -429,9 +440,7 @@ pub fn trim_tool_images(calls: &mut [ToolCallRecord], max_bytes: u64) -> Vec<usi
             kept_bytes += call_bytes;
             continue;
         }
-        output
-            .parts
-            .retain(|part| !matches!(part, ToolOutputPart::Image(_)));
+        output.remove_images();
         output
             .content
             .push_str("\n[images removed: this message reached its image storage limit]");

@@ -19,10 +19,10 @@ use crate::catalog::{
     anthropic_max_output, anthropic_model, anthropic_supports_thinking,
 };
 use crate::convert::{
-    ALLOWED_IMAGE_MIMES, MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, ToolImageRules,
-    ToolImages, args_object, assistant_has_payload, assistant_replay_rounds, attachment_text,
-    bare_model, call_id, inline_image, may_be_tool_image_rejection, next_synthetic_call_id,
-    object_schema, parse_tool_arguments, system_text, tool_replay_state,
+    MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, ToolImageRules, ToolImages, args_object,
+    assistant_has_payload, assistant_replay_rounds, attachment_text, bare_model, call_id,
+    image_limits, inline_image, may_be_tool_image_rejection, next_synthetic_call_id, object_schema,
+    parse_tool_arguments, system_text, tool_replay_state,
 };
 use crate::error::{ProviderError, redact};
 use crate::http::{
@@ -44,7 +44,9 @@ const MAX_ACTIVE_BLOCKS: usize = 256;
 
 /// Anthropic rejects a `tool_result` that has `is_error: true` and non-text content.
 const TOOL_IMAGE_RULES: ToolImageRules = ToolImageRules {
-    mime_types: ALLOWED_IMAGE_MIMES,
+    limits: image_limits(ProviderKind::Anthropic),
+    // https://platform.claude.com/docs/en/api/overview#request-size-limits
+    max_request_bytes: Some(32_000_000),
     allow_in_errors: false,
 };
 
@@ -892,6 +894,7 @@ impl LlmProvider for AnthropicProvider {
                     ref message,
                 }) if built.sent_tool_images && may_be_tool_image_rejection(status, message) => {
                     tracing::debug!(status, "retrying Anthropic request without tool images");
+                    req.tool_image_report.set_refused();
                     opts.allow_tool_images = false;
                 }
                 Err(ProviderError::Http {

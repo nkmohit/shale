@@ -312,6 +312,15 @@ impl ToolCallOutput {
             _ => None,
         })
     }
+
+    /// Removes every image and returns how many there were. The placeholders in
+    /// `content` stay.
+    pub fn remove_images(&mut self) -> usize {
+        let before = self.parts.len();
+        self.parts
+            .retain(|part| !matches!(part, ToolOutputPart::Image(_)));
+        before - self.parts.len()
+    }
 }
 
 /// Full audit record of a model-initiated tool invocation.

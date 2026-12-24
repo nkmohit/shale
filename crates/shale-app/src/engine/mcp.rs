@@ -16,6 +16,7 @@ use shale_providers::ChatRequest;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
+use super::images::prepare_tool_output_images;
 use super::*;
 
 pub(super) fn upsert_tool_call_record(list: &mut Vec<ToolCallRecord>, record: ToolCallRecord) {
@@ -163,6 +164,54 @@ pub(super) struct ToolRoundContext<'a> {
     pub(super) cancel: &'a CancellationToken,
     pub(super) suppress_events: &'a AtomicBool,
     pub(super) persist_lock: &'a AsyncMutex<()>,
+}
+
+/// Cleans, checks and shrinks the images of a finished call, and tells the user about
+/// those that cannot be used.
+async fn prepare_result_images(
+    state: &Arc<EngineState>,
+    record: &mut ToolCallRecord,
+    ctx: &ToolRoundContext<'_>,
+) {
+    let Some(output) = record
+        .output
+        .as_mut()
+        .filter(|output| output.images().next().is_some())
+    else {
+        return;
+    };
+    let mut task_output = output.clone();
+    let cancel = ctx.cancel.clone();
+    let prepared = tokio::task::spawn_blocking(move || {
+        // A conversation can change provider, so stored images have to fit all of them.
+        let limits = shale_providers::PORTABLE_IMAGE_LIMITS;
+        let omitted = prepare_tool_output_images(&mut task_output, limits, &cancel);
+        (task_output, omitted)
+    })
+    .await;
+    let omitted = match prepared {
+        Ok((prepared_output, omitted)) => {
+            *output = prepared_output;
+            omitted
+        }
+        Err(err) => {
+            // An image that was not cleaned must be neither stored nor sent.
+            tracing::error!(error = %err, "preparing tool images failed");
+            let reason = "it could not be processed".to_owned();
+            output.remove_images();
+            output
+                .content
+                .push_str(&format!("\n[images removed: {reason}]"));
+            vec![reason]
+        }
+    };
+    if !ctx.cancel.is_cancelled() && !ctx.suppress_events.load(Ordering::SeqCst) {
+        let omitted: Vec<String> = omitted
+            .into_iter()
+            .map(|reason| format!("Image from `{}` was not kept: {reason}", record.tool_name))
+            .collect();
+        state.notify_images_not_sent(&omitted);
+    }
 }
 
 /// Executes requested MCP tool calls for one assistant round behind the
@@ -316,7 +365,7 @@ pub(super) async fn execute_round_tool_calls(
                     break;
                 }
 
-                let completed = tokio::select! {
+                let mut completed = tokio::select! {
                     _ = ctx.cancel.cancelled() => {
                         // Dropping `await_and_execute` already ran. If
                         // `tools/call` was in flight, that drop notified
@@ -349,6 +398,8 @@ pub(super) async fn execute_round_tool_calls(
                     }
                 };
 
+                // Before the record is stored, shown or sent.
+                prepare_result_images(state, &mut completed, ctx).await;
                 assistant_msg.tool_calls[idx] = completed.clone();
                 let trimmed = trim_tool_images(
                     &mut assistant_msg.tool_calls,

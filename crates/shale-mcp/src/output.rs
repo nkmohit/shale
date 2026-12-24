@@ -3,7 +3,7 @@
 use serde_json::Value;
 use shale_core::{
     MAX_TOOL_IMAGES_PER_CALL, MAX_TOOL_OUTPUT_PARTS, Message, ToolCallOutput, ToolImage,
-    ToolOutputPart, decode_untrusted_base64, sniff_audio_mime,
+    ToolOutputPart, decode_untrusted_base64, hidden_images_note, sniff_audio_mime,
 };
 
 /// Maximum size of `ToolCallOutput.content` stored for audit/display.
@@ -29,6 +29,7 @@ const MAX_RESOURCE_URI_BYTES: usize = 2 * 1024;
 
 /// Longest server-declared MIME type repeated in a placeholder.
 const MAX_DECLARED_MIME_CHARS: usize = 64;
+
 /// Rough bytes per token used to turn token counts into byte budgets.
 const ESTIMATED_BYTES_PER_TOKEN: usize = 4;
 
@@ -64,6 +65,7 @@ pub struct ToolOutputBudget {
     /// Maximum UTF-8 bytes allowed for any single tool call output.
     pub per_call_bytes: usize,
     /// Maximum cumulative UTF-8 bytes allowed across all tool outputs sent to the model.
+    /// Images count with their estimated tokens, at four bytes each.
     pub total_bytes: usize,
 }
 
@@ -132,7 +134,8 @@ pub struct ToolOutputBudgetReport {
     pub outputs_omitted: usize,
     /// Total UTF-8 bytes across all tool outputs before budgeting.
     pub original_bytes: usize,
-    /// Total UTF-8 bytes across all tool outputs after budgeting (excluding omission notices).
+    /// Total bytes across all tool outputs after budgeting, with the estimate for images
+    /// and without omission notices.
     pub kept_bytes: usize,
 }
 
@@ -210,6 +213,8 @@ struct BudgetedOutput<'a> {
     /// Leading bytes of `output.content` that are still the tool's own text
     /// rather than a truncation notice.
     text_bytes: usize,
+    /// Share of the budget that the images of this output take.
+    image_bytes: usize,
     fit: OutputFit,
 }
 
@@ -244,6 +249,10 @@ fn tool_output_rounds(messages: &mut [Message]) -> Vec<BudgetRound<'_>> {
                 .map(|output| BudgetedOutput {
                     original_bytes: output.content.len(),
                     text_bytes: output.content.len(),
+                    image_bytes: output
+                        .images()
+                        .map(|image| image.estimated_tokens() * ESTIMATED_BYTES_PER_TOKEN)
+                        .sum(),
                     output,
                     fit: OutputFit::Kept,
                 })
@@ -263,9 +272,11 @@ impl BudgetRound<'_> {
         let mut remaining = budget.total_bytes;
 
         for entry in &mut self.outputs {
+            entry.drop_images_over(remaining);
+            remaining -= entry.image_bytes;
             let allowed = effective_per_call.min(remaining);
-            if remaining > 0 && entry.original_bytes <= allowed {
-                remaining -= entry.original_bytes;
+            if remaining > 0 && entry.output.content.len() <= allowed {
+                remaining -= entry.output.content.len();
                 continue;
             }
 
@@ -275,7 +286,7 @@ impl BudgetRound<'_> {
                 format_per_call_truncation_notice(effective_per_call, entry.original_bytes)
             };
             if entry.shorten(allowed, &notice) {
-                remaining -= entry.kept_bytes();
+                remaining -= entry.output.content.len();
             } else {
                 remaining = 0;
                 entry.omit(budget);
@@ -293,11 +304,31 @@ impl BudgetedOutput<'_> {
     fn kept_bytes(&self) -> usize {
         match self.fit {
             OutputFit::Omitted => 0,
-            OutputFit::Kept | OutputFit::Truncated => self.output.content.len(),
+            OutputFit::Kept | OutputFit::Truncated => self.output.content.len() + self.image_bytes,
         }
     }
 
-    /// Cuts this output to at most `max_bytes` including `notice`. Returns `false`,
+    /// Removes the images when they would not leave enough of `max_bytes` for the text.
+    fn drop_images_over(&mut self, max_bytes: usize) {
+        let text_share = self
+            .output
+            .content
+            .len()
+            .min(MIN_SHORTENED_OUTPUT_BYTES)
+            .min(max_bytes / 2);
+        if self.image_bytes == 0 || self.image_bytes + text_share <= max_bytes {
+            return;
+        }
+        let dropped = self.output.remove_images();
+        self.image_bytes = 0;
+        // In front, so that it survives when the text is shortened too.
+        let note = hidden_images_note(dropped, dropped);
+        self.output.content = format!("{note}\n{}", self.output.content);
+        self.text_bytes += note.len() + 1;
+        self.fit = OutputFit::Truncated;
+    }
+
+    /// Cuts the text of this output to at most `max_bytes` including `notice`. Returns `false`,
     /// changing nothing, when not even one character would fit.
     fn shorten(&mut self, max_bytes: usize, notice: &str) -> bool {
         let text = &self.output.content[..self.text_bytes];
@@ -315,6 +346,7 @@ impl BudgetedOutput<'_> {
         self.output.content = format_omitted_notice(budget.total_bytes, self.original_bytes);
         self.output.structured_content = None;
         self.output.parts.clear();
+        self.image_bytes = 0;
         self.text_bytes = 0;
         self.fit = OutputFit::Omitted;
     }
@@ -359,9 +391,14 @@ fn shrink_older_rounds(
         if max_bytes >= min_shortened_bytes {
             for entry in &mut kept {
                 if entry.kept_bytes() > max_bytes {
+                    entry.drop_images_over(max_bytes);
+                    let max_text_bytes = max_bytes - entry.image_bytes;
+                    if entry.output.content.len() <= max_text_bytes {
+                        continue;
+                    }
                     let notice =
                         format_total_truncation_notice(budget.total_bytes, entry.original_bytes);
-                    if !entry.shorten(max_bytes, &notice) {
+                    if !entry.shorten(max_text_bytes, &notice) {
                         entry.omit(budget);
                     }
                 }
@@ -402,7 +439,8 @@ fn older_rounds_target(newest_bytes: usize, total_bytes: usize) -> usize {
 /// with an omission notice. Rounds are then added oldest to newest. When the next
 /// one would exceed `budget.total_bytes`, the largest older outputs are shortened to
 /// make room, so the newest round is never starved by older ones and a small new
-/// result does not cost the model a whole earlier round.
+/// result does not cost the model a whole earlier round. Images count too, and an
+/// output loses its images before its text is shortened below a useful size.
 ///
 /// Providers cache prompts by exact prefix, so rewriting an early output makes
 /// everything after it uncached. Each shrink therefore leaves room for further
@@ -750,6 +788,50 @@ mod tests {
         };
         assert_eq!(images(&msgs[0]), 0);
         assert_eq!(images(&msgs[1]), 1);
+    }
+
+    #[test]
+    fn images_count_in_the_budget() {
+        // A header is enough: 1200x1000 pixels are estimated at 1,600 tokens.
+        let mut header = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+        header.extend(1200u32.to_be_bytes());
+        header.extend(1000u32.to_be_bytes());
+        header.extend([8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        let image = ToolImage::from_base64(&shale_core::encode_base64(&header)).expect("png");
+        let image_bytes = 1_600 * ESTIMATED_BYTES_PER_TOKEN;
+
+        let screenshots = |rounds: usize, total_bytes: usize| {
+            let mut msgs: Vec<Message> = (0..rounds)
+                .map(|_| {
+                    let mut msg = assistant_msg_with_outputs(vec![image.placeholder()]);
+                    let output = msg.tool_calls[0].output.as_mut().expect("output");
+                    output.parts.push(ToolOutputPart::Image(image.clone()));
+                    msg
+                })
+                .collect();
+            let budget = ToolOutputBudget::new(total_bytes, total_bytes);
+            let report = apply_tool_output_budget(&mut msgs, budget);
+            assert!(report.kept_bytes <= total_bytes, "{report:?}");
+            let outputs: Vec<ToolCallOutput> = msgs
+                .into_iter()
+                .filter_map(|msg| msg.tool_calls[0].output.clone())
+                .collect();
+            outputs
+        };
+
+        // The newest screenshot stays, older ones make room and say so.
+        let outputs = screenshots(6, 3 * image_bytes);
+        let last = outputs.last().expect("output");
+        assert_eq!(last.images().count(), 1);
+        assert_eq!(last.content, image.placeholder());
+        assert_eq!(outputs[0].images().count(), 0);
+        assert!(outputs[0].content.starts_with("[1 of 1 images"));
+        assert!(outputs[0].content.ends_with(&image.placeholder()));
+
+        // One that alone exceeds the budget is described only.
+        let outputs = screenshots(1, image_bytes);
+        assert_eq!(outputs[0].images().count(), 0);
+        assert!(outputs[0].content.ends_with(&image.placeholder()));
     }
 
     #[test]

@@ -25,8 +25,8 @@ use crate::catalog::{
     is_openai_reasoning_model, local_model, openai_meta, uses_implicit_open_think,
 };
 use crate::convert::{
-    ALLOWED_IMAGE_MIMES, MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, ToolImageRules,
-    ToolImages, assistant_has_payload, assistant_replay_rounds, attachment_text, call_id,
+    MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, ToolImageRules, ToolImages,
+    assistant_has_payload, assistant_replay_rounds, attachment_text, call_id, image_limits,
     inline_image, may_be_tool_image_rejection, next_synthetic_call_id, object_schema,
     parse_tool_arguments, system_text, tool_image_label,
 };
@@ -42,10 +42,14 @@ use crate::traits::{
     ChatRequest, FinishReason, LlmProvider, PartStream, StreamPart, finish_reason_for_turn,
 };
 
-const TOOL_IMAGE_RULES: ToolImageRules = ToolImageRules {
-    mime_types: ALLOWED_IMAGE_MIMES,
-    allow_in_errors: true,
-};
+/// Rules for tool images of one of the OpenAI-compatible providers.
+const fn tool_image_rules(kind: ProviderKind) -> ToolImageRules {
+    ToolImageRules {
+        limits: image_limits(kind),
+        max_request_bytes: None,
+        allow_in_errors: true,
+    }
+}
 
 /// Client for OpenAI, OpenRouter, Ollama, LM Studio, and custom OpenAI-compatible servers.
 pub struct OpenAiProvider {
@@ -512,7 +516,7 @@ impl LlmProvider for OpenAiProvider {
         };
 
         let mut opts = OpenAiRequestOptions::default();
-        let mut tool_images = ToolImages::select(&req, TOOL_IMAGE_RULES);
+        let mut tool_images = ToolImages::select(&req, tool_image_rules(self.kind));
         let resp = loop {
             let body = self.build_request_body(&req, opts, &tool_images)?;
             let sent_stream_options = body.get("stream_options").is_some();
@@ -543,6 +547,7 @@ impl LlmProvider for OpenAiProvider {
                         status,
                         "retrying OpenAI-compatible request without tool images"
                     );
+                    req.tool_image_report.set_refused();
                     tool_images = ToolImages::default();
                 }
                 Err(ProviderError::Http {

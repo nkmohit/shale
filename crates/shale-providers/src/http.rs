@@ -1151,6 +1151,14 @@ fn is_transient_status(status: u16) -> bool {
     matches!(status, 429 | 500 | 502 | 503 | 504 | 529)
 }
 
+/// Whether a server error says that the model cannot read images at all.
+fn says_images_unsupported(body: &str) -> bool {
+    let lower = body.to_ascii_lowercase();
+    let contains = |words: &[&str]| words.iter().any(|word| lower.contains(word));
+    contains(&["image", "vision", "multimodal"])
+        && contains(&["not supported", "unsupported", "not support"])
+}
+
 /// Returns a uniform pseudo-random value in `[0.0, 1.0)` for retry jitter.
 fn jitter_unit() -> f64 {
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -1326,7 +1334,19 @@ where
         let retry_after_dur = retry_after_duration(resp.headers());
         let retry_after = retry_after_dur.map(duration_to_ceil_secs);
 
-        if attempt < MAX_TRANSIENT_RETRIES && is_transient_status(status_code) {
+        // llama.cpp answers images that the model cannot read with 500. Asking again
+        // gives the same answer, so look at the reason before waiting for a retry.
+        let (resp, early_body) = if status_code == 500 {
+            let body =
+                read_error_body_capped(resp, MAX_ERROR_BODY_BYTES, ERROR_BODY_TIMEOUT, cancel)
+                    .await?;
+            (None, Some(body))
+        } else {
+            (Some(resp), None)
+        };
+        let is_final = early_body.as_deref().is_some_and(says_images_unsupported);
+
+        if !is_final && attempt < MAX_TRANSIENT_RETRIES && is_transient_status(status_code) {
             let wait = match retry_after_dur {
                 Some(d) if d <= max_auto_wait => Some(d),
                 Some(_) => None,
@@ -1355,8 +1375,14 @@ where
             }
         }
 
-        let body =
-            read_error_body_capped(resp, MAX_ERROR_BODY_BYTES, ERROR_BODY_TIMEOUT, cancel).await?;
+        let body = match (early_body, resp) {
+            (Some(body), _) => body,
+            (None, Some(resp)) => {
+                read_error_body_capped(resp, MAX_ERROR_BODY_BYTES, ERROR_BODY_TIMEOUT, cancel)
+                    .await?
+            }
+            (None, None) => String::new(),
+        };
         return Err(status_error(
             ctx.label,
             status_code,
