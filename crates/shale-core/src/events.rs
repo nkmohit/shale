@@ -1340,6 +1340,8 @@ impl ArenaTarget {
 }
 
 /// Commands emitted by the UI thread and handled asynchronously off-thread.
+// Commands are few and short-lived, so the size of the largest one does not matter.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Clone)]
 pub enum AppCommand {
     /// Appends a user message and initiates streaming assistant generation.
