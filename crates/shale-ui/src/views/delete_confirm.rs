@@ -202,16 +202,8 @@ impl ShaleRootView {
                 self.emit_command(AppCommand::DeleteProviderConfig { provider_id });
             }
             DeleteTarget::Preset { preset_id } => {
-                self.state.presets.retain(|pr| pr.id != preset_id);
-                if self.state.active_preset_id == Some(preset_id) {
-                    // An open chat keeps its saved prompt but must not be relabelled as another
-                    // preset.
-                    self.state.active_preset_id = if self.state.active_tree.is_some() {
-                        // Keeps the check of "Local Private".
-                        (preset_id == shale_core::LOCAL_PRIVATE_PRESET_ID).then_some(preset_id)
-                    } else {
-                        self.state.presets.first().map(|pr| pr.id)
-                    };
+                if self.state.forget_preset(preset_id) {
+                    self.sync_model_param_widgets(window, cx);
                 }
                 if self.editing_preset_id == Some(preset_id) {
                     self.editing_preset_id = None;
@@ -266,6 +258,9 @@ impl ShaleRootView {
         {
             self.discard_dictation_when_leaving_chat(None);
             self.state.active_tree = None;
+            // The next chat must not start with a preset that this one had from its folder.
+            self.state.restore_workspace_selection();
+            self.sync_model_param_widgets(window, cx);
             self.state.invalidate_active_path_cache();
             self.cancel_edit_and_branch(window, cx);
             self.leave_chat_draft(window, cx);

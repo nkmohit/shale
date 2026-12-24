@@ -21,11 +21,8 @@ use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, focus_ring_shadow, format_known_usd, format_usd,
     tabular_mono_features,
 };
-use crate::theme::{
-    ShaleFocusRingExt as _, ShalePalette, focus_ring_inset_shadow, format_usd,
-    tabular_mono_features,
-};
-use crate::views::{MIN_POINTER_TARGET, ShaleRootView, SidebarListSyncKey, keyed_focus_handle};
+use crate::views::folder_setup::render_folder_row_buttons;
+use crate::views::{ShaleRootView, SidebarListSyncKey, keyed_focus_handle};
 
 impl ShaleRootView {
     pub(crate) fn sync_sidebar_list_state(&mut self, row_count: usize) {
@@ -694,7 +691,15 @@ fn render_sidebar_row(
             let rename_focus =
                 keyed_focus_handle(sidebar_focus_id("folder-rename", folder_id), window, cx);
             let delete_focus =
-                keyed_focus_handle(sidebar_focus_id("folder-delete", folder_id), window, cx);
+                keyed_focus_handle(("focus-sidebar-folder-delete", f_idx), window, cx);
+            let folder_row_buttons = render_folder_row_buttons(
+                view,
+                f_idx,
+                (folder_id, folder_name.as_str()),
+                &folder_group,
+                window,
+                cx,
+            );
             let view_toggle = view.clone();
             let view_rename = view.clone();
             let view_delete = view.clone();
@@ -768,6 +773,7 @@ fn render_sidebar_row(
                         .gap(px(4.))
                         .items_center()
                         .flex_shrink_0()
+                        .children(folder_row_buttons)
                         .child(
                             div()
                                 .id(SharedString::from(format!("sidebar-folder-rename-{f_idx}")))

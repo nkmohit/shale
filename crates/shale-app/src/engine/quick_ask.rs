@@ -2,9 +2,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use shale_core::{
-    Conversation, ConversationId, CoreEvent, Message, MessageStatus, ModelBinding, ModelParams,
-    NotificationLevel, PresetId, ProviderId, ProviderKind, ReplyPricing, ResponseLatency,
-    TokenUsage, UsageRecord, UsageSource, WindowId,
+    Conversation, ConversationId, CoreEvent, InstructionLayers, Message, MessageStatus,
+    ModelBinding, ModelParams, NotificationLevel, PresetId, ProviderId, ProviderKind, ReplyPricing,
+    ResponseLatency, TokenUsage, UsageRecord, UsageSource, WindowId, resolve_instructions,
 };
 use shale_providers::{
     ChatRequest, CoalesceConfig, CoalescedEvent, PromptReuse, ProviderError, coalesce_stream,
@@ -123,12 +123,17 @@ pub(super) fn resolve_active_preset_params(
                 .find(|p| p.id == pid)
                 .map(|p| {
                     let local_only = p.stays_local();
-                    let mut params = p.default_params;
-                    params.local_only = local_only;
-                    if params.system_prompt.is_none() && !p.system_prompt.trim().is_empty() {
-                        params.system_prompt = Some(p.system_prompt);
+                    // Quick Ask belongs to no chat and no folder.
+                    let system_prompt = resolve_instructions(InstructionLayers {
+                        preset: Some(&p),
+                        ..InstructionLayers::default()
+                    })
+                    .system_prompt();
+                    ModelParams {
+                        system_prompt,
+                        local_only,
+                        ..p.default_params
                     }
-                    params
                 })
         });
     Ok(params)

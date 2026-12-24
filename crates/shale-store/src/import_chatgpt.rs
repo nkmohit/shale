@@ -2087,6 +2087,7 @@ fn convert(
         id: conv_id,
         title,
         folder_id: None,
+        folder_context: None,
         pinned: false,
         preset_id: None,
         model_binding: None,

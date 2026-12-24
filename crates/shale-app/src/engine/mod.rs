@@ -17,6 +17,7 @@ mod costs;
 mod database_backup;
 mod diagnostics;
 mod dispatch;
+mod folder_setup;
 mod foreign_image;
 mod image_metadata;
 mod images;

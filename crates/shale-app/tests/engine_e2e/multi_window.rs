@@ -367,7 +367,9 @@ async fn concurrent_create_conversation_correlates_request_ids_across_windows_in
 async fn failed_create_conversation_emits_correlated_failure_and_unrelated_load_never_flushes_draft()
  {
     let secrets: Arc<dyn shale_core::SecretStore> = Arc::new(MemorySecretStore::new());
-    let store = Arc::new(Store::open_in_memory(Arc::clone(&secrets)).unwrap());
+    let dir = tempfile::tempdir().unwrap();
+    let db_path = dir.path().join("shale.db");
+    let store = Arc::new(Store::open(&db_path, Arc::clone(&secrets)).unwrap());
 
     let existing = shale_core::Conversation::new("Existing Thread");
     let existing_id = existing.id;
@@ -412,11 +414,18 @@ async fn failed_create_conversation_emits_correlated_failure_and_unrelated_load_
         knowledge_overrides: std::collections::HashMap::new(),
     }];
 
-    // Referencing a nonexistent FolderId triggers a real SQLite foreign-key failure.
+    // A real SQLite failure. A missing folder is none: the chat is then created outside of it.
+    let database = rusqlite::Connection::open(&db_path).unwrap();
+    database
+        .execute_batch(
+            "CREATE TRIGGER refuse_chats BEFORE INSERT ON conversations
+             BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+        )
+        .unwrap();
     handle
         .send(AppCommand::CreateConversation {
             title: Some("Will Fail".into()),
-            folder_id: Some(shale_core::FolderId::new()),
+            folder_id: None,
             preset_id: None,
             request_id: Some(req_fail),
         })
@@ -429,11 +438,16 @@ async fn failed_create_conversation_emits_correlated_failure_and_unrelated_load_
             Some(ev)
         }
         CoreEvent::ConversationCreated { request_id, .. } if request_id == Some(req_fail) => {
-            panic!("invalid folder_id create unexpectedly succeeded");
+            panic!("refused create unexpectedly succeeded");
         }
         _ => None,
     })
     .await;
+
+    database
+        .execute_batch("DROP TRIGGER refuse_chats;")
+        .unwrap();
+    drop(database);
 
     let fail_effect = ui.apply_core_event(failure_event);
     assert_eq!(fail_effect.restore_failed_send, Some(req_fail));

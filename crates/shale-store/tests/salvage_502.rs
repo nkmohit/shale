@@ -124,6 +124,8 @@ impl Library {
             id: shale_core::FolderId::new(),
             name: "Work".to_owned(),
             sort_order: 0,
+            instructions: None,
+            default_preset_id: None,
         };
         store.create_folder(&folder).expect("folder");
         let mut conversations = Vec::new();

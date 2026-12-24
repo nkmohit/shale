@@ -29,7 +29,7 @@ mod arena_and_quick_ask;
 mod arena_branching;
 mod cancellation;
 mod chat_and_branching;
-mod elicitation;
+mod folder_setup;
 mod helpers;
 mod image_generation;
 mod local_models;

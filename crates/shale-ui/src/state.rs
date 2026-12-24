@@ -30,11 +30,11 @@ use shale_core::{
     FolderId, GlobalHotkeyState, GlobalHotkeyStatus, HtmlExportOptions, HtmlExportReport,
     ImageSize, ImageTokenRule, ImageUsage, ImportSummary, IndexedFileEntry, InstalledLocalModel,
     KnowledgeFileStatus, KnowledgeIndexReport, KnowledgeIndexState, KnowledgePreviewHit,
-    LOCAL_PRIVATE_PRESET_ID, MAX_ARENA_COLUMNS, McpCatalog, McpPromptSpec, McpRequestId,
-    McpResourceSpec, McpResourceTemplateSpec, McpServerConfig, McpServerStatus, McpToolSpec,
-    McpTransport, MentionCategory, MentionTrigger, Message, MessageId, MessageStatus,
-    ModelCostBreakdown, ModelInfo, ModelParams, NotificationLevel, PresetId, PresetInstance,
-    PromptLibrary, PromptTemplate, ProviderChoiceError, ProviderConfig, ProviderId, ProviderKind,
+    MAX_ARENA_COLUMNS, McpCatalog, McpPromptSpec, McpRequestId, McpResourceSpec,
+    McpResourceTemplateSpec, McpServerConfig, McpServerStatus, McpToolSpec, McpTransport,
+    MentionCategory, MentionTrigger, Message, MessageId, MessageStatus, ModelCostBreakdown,
+    ModelInfo, ModelParams, NotificationLevel, PresetId, PresetInstance, PromptLibrary,
+    PromptSource, PromptTemplate, ProviderChoiceError, ProviderConfig, ProviderId, ProviderKind,
     ProviderPrice, ReasoningEffort, ReplyPricing, RequestLimits, ResponseLatency,
     ReturnedPromptSource, Role, SearchHit, SearchIndexStatus, ShaleThemeTokens, SpendGuardrail,
     SpendScope, SpendStatus, StoredData, TokenEstimator, TokenMeasurement, TokenUsage, ToolCallId,
@@ -49,6 +49,7 @@ use shale_core::{
 use crate::actions::global_shortcut_rules;
 use crate::context_gauge::{ContextGauge, NextRequest, NextTurnEstimate};
 use crate::distinct_names::distinct_names;
+use crate::folder_setup::FolderUiState;
 use crate::local_models::LocalModelsPanel;
 use crate::model_picker::ModelPickerCache;
 
@@ -2744,6 +2745,7 @@ pub struct ShaleUiState {
     pub global_shortcut_conflict: Option<String>,
     pub conversations: Vec<ConversationSummary>,
     pub folders: Vec<Folder>,
+    pub folder_ui: FolderUiState,
     pub collapsed_folders: HashSet<FolderId>,
     pub creating_folder: bool,
     pub renaming_folder_id: Option<FolderId>,
@@ -3120,6 +3122,7 @@ impl Default for ShaleUiState {
             collapsed_folders: HashSet::new(),
             creating_folder: false,
             renaming_folder_id: None,
+            folder_ui: FolderUiState::default(),
             active_thread_menu_id: None,
             pending_delete_message_id: None,
             deleting_messages: HashSet::new(),
@@ -4352,7 +4355,7 @@ impl ShaleUiState {
             && !self.global_search_open
             && !self.keyboard_cheatsheet_open
             && self.pending_delete.is_none()
-            && !self.notification_history_open
+            && self.folder_ui.editor.is_none()
             && self.model_picker_target.is_none()
             && self.first_pending_tool_call().is_some()
     }
@@ -4898,7 +4901,7 @@ impl ShaleUiState {
             .iter()
             .find(|p| p.hotkey_slot == Some(slot))
             .cloned()?;
-        self.apply_preset(&preset);
+        self.pick_preset(&preset);
         Some(preset.id)
     }
 
@@ -5526,6 +5529,7 @@ impl ShaleUiState {
                     self.pending_create_request_id = None;
                 }
                 let parent_id = tree.conversation().active_leaf;
+                let conversation = tree.conversation().clone();
                 // A superseded create still delivers its message below, but leaves the window on
                 // whatever the user opened since.
                 if is_current_create || accepts_uncorrelated {
@@ -5536,12 +5540,27 @@ impl ShaleUiState {
                         &mut effect,
                     );
                 }
-                if let Some(pending) = pending {
-                    effect.flush_pending_send = Some(PendingSendDispatch {
-                        conversation_id: loaded_id,
-                        parent_id,
-                        pending,
-                    });
+                if let Some(mut pending) = pending {
+                    match self.apply_folder_preset_to_pending(&conversation, &mut pending) {
+                        Ok(()) => {
+                            effect.flush_pending_send = Some(PendingSendDispatch {
+                                conversation_id: loaded_id,
+                                parent_id,
+                                pending,
+                            });
+                        }
+                        Err(reason) => {
+                            if is_current_create && self.composer_attachments.is_empty() {
+                                effect.restore_failed_send = Some(pending.request_id);
+                            }
+                            self.failed_sends.push(pending);
+                            self.push_notification(
+                                NotificationLevel::Warning,
+                                "Message Not Sent",
+                                reason,
+                            );
+                        }
+                    }
                 }
             }
             CoreEvent::ConversationCreateFailed { request_id, error } => {
@@ -5577,6 +5596,12 @@ impl ShaleUiState {
                     && tree.conversation().id == conversation.id
                 {
                     leaf_changed = tree.conversation().active_leaf != conversation.active_leaf;
+                    // The chat was moved, or a preset was picked for it in another window.
+                    if tree.conversation().preset_over_workspace()
+                        != conversation.preset_over_workspace()
+                    {
+                        self.selection_follows_conversation = true;
+                    }
                     tree.set_conversation(conversation.clone());
                 }
                 if leaf_changed {
@@ -5633,6 +5658,8 @@ impl ShaleUiState {
                 sort_conversation_summaries(&mut self.conversations);
                 self.bump_sidebar_generation();
             }
+            // Handled by the root view, which owns the text of the dialog.
+            CoreEvent::FolderSaveFinished { .. } => {}
             CoreEvent::ConversationDeleted { conversation_id } => {
                 self.prune_conversation_citations(conversation_id);
                 // Another window may delete the thread while this one still asks about it.
@@ -6660,9 +6687,9 @@ impl ShaleUiState {
                 // The ID of "Local Private" stays, see `resolve_conversation_selection`.
                 if self.workspace_selection.is_some()
                     && self.active_preset().is_none()
-                    && self.active_preset_id != Some(LOCAL_PRIVATE_PRESET_ID)
+                    && let Some(id) = self.active_preset_id
                 {
-                    self.active_preset_id = None;
+                    self.active_preset_id = self.kept_id_of_missing_preset(id);
                 }
                 self.sync_active_model();
                 self.sync_default_arena_slots();
@@ -8813,7 +8840,7 @@ impl ShaleUiState {
     }
 
     /// Computes the live next-turn [`ContextWindowBudget`] across the active thread's
-    /// system prompt (`model_params.system_prompt` with fallback to the active preset),
+    /// instructions ([`Self::next_turn_instructions`], which include those of its folder),
     /// the `O(1)` cached active conversation path token sum, staged draft attachments,
     /// current composer `draft_text`, MCP tool definitions, and knowledge passages, measured
     /// against the context window minus the output the request reserves, or against the
@@ -8827,16 +8854,7 @@ impl ShaleUiState {
 
     /// Every token count that the composer and the inspector show for the next request.
     pub(crate) fn next_turn_estimate(&self, draft_text: &str) -> Arc<NextTurnEstimate> {
-        let system_prompt = self
-            .model_params
-            .system_prompt
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .or_else(|| {
-                self.active_preset()
-                    .map(|p| p.system_prompt.as_str())
-                    .filter(|s| !s.trim().is_empty())
-            });
+        let system_prompt = self.next_turn_instructions().system_prompt();
         let model = self.composer_model();
         let info = self.model_info(model.provider, &model.model_id);
         self.ensure_active_path_cache();
@@ -8854,7 +8872,7 @@ impl ShaleUiState {
                 self.model_params.max_tokens,
                 info.map_or(0, |m| m.max_output_tokens),
             ),
-            system_prompt,
+            system_prompt: system_prompt.as_deref(),
             history_text_tokens: path_cache.history_tokens,
             history_images: &path_cache.history_images,
             draft_text,
@@ -9270,12 +9288,19 @@ impl ShaleUiState {
             )
     }
 
-    /// Returns `active_provider_id` only when its configured [`ProviderKind`] matches `active_provider`.
+    /// [`Self::matching_provider_id`] of the active selection.
     #[must_use]
     fn matching_active_provider_id(&self) -> Option<ProviderId> {
-        let pid = self.active_provider_id?;
+        self.matching_provider_id(&self.active_selection())
+    }
+
+    /// Returns the selection's provider ID only when its configured [`ProviderKind`] matches
+    /// the selected one.
+    #[must_use]
+    fn matching_provider_id(&self, selection: &ChatSelection) -> Option<ProviderId> {
+        let pid = selection.provider_id?;
         match self.providers.iter().find(|c| c.id == pid) {
-            Some(cfg) if cfg.kind == self.active_provider => Some(pid),
+            Some(cfg) if cfg.kind == selection.provider => Some(pid),
             Some(_) => None,
             None => Some(pid),
         }
@@ -9376,7 +9401,12 @@ impl ShaleUiState {
     /// once the active Quick Ask provider is ready.
     pub fn sync_quick_ask_model(&mut self) {
         if !self.quick_ask.custom_model_selected || self.quick_ask.model_id.trim().is_empty() {
-            let (provider_id, provider, model_id) = self.resolve_quick_ask_default_model();
+            // The model of an open folder chat belongs to that chat and is not used.
+            let (provider_id, provider, model_id) = if self.is_folder_preset_chat() {
+                self.with_default_selection(|state| state.resolve_quick_ask_default_model())
+            } else {
+                self.resolve_quick_ask_default_model()
+            };
             self.quick_ask.provider_id = provider_id;
             self.quick_ask.provider = provider;
             self.quick_ask.model_id = model_id;
@@ -9784,25 +9814,30 @@ impl ShaleUiState {
         // Pass 3: no configured/online providers yet -> pick MIN_ARENA_COLUMNS catalog models
         // starting with the active Chat model so the user has 2 selectable slots.
         if targets.is_empty() {
-            let active_is_usable = matches!(
-                self.active_request_provider_id(),
-                Ok(_) | Err(ProviderChoiceError::StillLoading)
-            );
-            if !self.active_model_id.trim().is_empty() && active_is_usable {
-                let active_pid = self.matching_active_provider_id().or_else(|| {
-                    self.card_for_model(self.active_provider, &self.active_model_id)
+            // Arena belongs to no chat, so the model of an open folder chat is not used.
+            let selection = self.selection_outside_chats();
+            let choice = if self.is_folder_preset_chat() {
+                self.card_for_request(
+                    selection.provider_id,
+                    selection.provider,
+                    &selection.model_id,
+                    selection.params.local_only,
+                )
+            } else {
+                self.active_request_provider_id()
+            };
+            let is_usable = matches!(choice, Ok(_) | Err(ProviderChoiceError::StillLoading));
+            if !selection.model_id.trim().is_empty() && is_usable {
+                let active_pid = self.matching_provider_id(&selection).or_else(|| {
+                    self.card_for_model(selection.provider, &selection.model_id)
                         .map(|c| c.id)
                 });
-                used_models.insert((
-                    active_pid,
-                    self.active_provider,
-                    self.active_model_id.clone(),
-                ));
+                used_models.insert((active_pid, selection.provider, selection.model_id.clone()));
                 targets.push(ArenaTarget {
                     provider_id: active_pid,
-                    provider_kind: self.active_provider,
-                    model_id: self.active_model_id.clone(),
-                    params: params.clone(),
+                    provider_kind: selection.provider,
+                    model_id: selection.model_id,
+                    params: ModelParams::default(),
                 });
             }
             for opt in chat_options() {
@@ -10050,11 +10085,12 @@ impl ShaleUiState {
                 params: self.inherited_arena_params(),
             }
         } else {
+            let selection = self.selection_outside_chats();
             ArenaTarget {
-                provider_id: self.matching_active_provider_id(),
-                provider_kind: self.active_provider,
-                model_id: self.active_model_id.clone(),
-                params: self.inherited_arena_params(),
+                provider_id: self.matching_provider_id(&selection),
+                provider_kind: selection.provider,
+                model_id: selection.model_id,
+                params: ModelParams::default(),
             }
         }
     }
@@ -10760,6 +10796,11 @@ impl ShaleUiState {
             .as_deref()
             .unwrap_or("")
             .trim();
+        if self.next_turn_instructions().source == PromptSource::Folder
+            && let Some(preset) = self.active_preset()
+        {
+            return (format!("{} from the folder", preset.name), false);
+        }
         if let Some(preset) = self.nameable_preset() {
             let preset_prompt = preset.system_prompt.trim();
             if active_prompt.is_empty() || active_prompt == preset_prompt {

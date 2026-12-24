@@ -6,10 +6,10 @@ use rusqlite::Connection;
 
 use shale_core::{
     ArenaColumn, ArenaSession, AssistantPreset, Attachment, AttachmentId, AttachmentKind,
-    Conversation, ConversationId, ConversationTree, Folder, Message, MessageId, MessageStatus,
-    ModelParams, PresetId, ProviderConfig, ProviderId, ProviderKind, ReasoningEffort,
-    ResponseLatency, Role, TokenUsage, ToolApprovalState, ToolCallOutput, ToolCallRecord,
-    builtin_presets, estimate_cost_for_model,
+    Conversation, ConversationId, ConversationTree, Folder, FolderSettings, Message, MessageId,
+    MessageStatus, ModelParams, PresetId, ProviderConfig, ProviderId, ProviderKind,
+    ReasoningEffort, ResponseLatency, Role, TokenUsage, ToolApprovalState, ToolCallOutput,
+    ToolCallRecord, builtin_presets, estimate_cost_for_model,
 };
 
 use shale_store::{MemorySecretStore, Store, StoreError};

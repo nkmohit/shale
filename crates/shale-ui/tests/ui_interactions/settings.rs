@@ -990,13 +990,20 @@ fn knowledge_rag_universal_import_external_config_and_sanitized_export(cx: &mut 
         "shale-thread.json"
     );
 
-    let (handle, view, commands) = mount_window(cx, demo_showcase_state());
+    let mut state = demo_showcase_state();
+    let mut folder = shale_core::Folder::new("Client X", 0);
+    folder.instructions = Some("Private rules.".into());
+    let tree = state.active_tree.as_mut().unwrap();
+    tree.conversation_mut().join_folder(Some(&folder));
+    let (handle, view, commands) = mount_window(cx, state);
 
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
         window.click("sidebar-settings", cx);
         window.click("settings-nav-Data", cx);
         assert!(window.try_find("settings-data-view").is_some());
+        // The JSON export contains the folder's text, and the card says so beforehand.
+        assert!(window.try_find("settings-export-folder-notice").is_some());
 
         // 1. Knowledge RAG CRUD: Add, Reindex, Remove
         let kf_input = view.read(cx).knowledge_folder_input().clone();
@@ -1024,7 +1031,7 @@ fn knowledge_rag_universal_import_external_config_and_sanitized_export(cx: &mut 
                         merged_conversations: vec![],
                         messages_merged: 0,
                         skipped: 0,
-                        warnings: vec![],
+                        warnings: vec!["The chat \"A\" came with instructions.".into()],
                     },
                 },
                 window,
@@ -1033,6 +1040,7 @@ fn knowledge_rag_universal_import_external_config_and_sanitized_export(cx: &mut 
         });
         window.render_frame(cx);
         assert!(window.try_find("settings-import-summary").is_some());
+        assert!(window.try_find("settings-import-warnings").is_some());
 
         // 3. External IDE / App Config Import
         let ext_input = view.read(cx).external_config_path_input().clone();
@@ -1058,6 +1066,14 @@ fn knowledge_rag_universal_import_external_config_and_sanitized_export(cx: &mut 
                 .try_find("settings-external-config-summary")
                 .is_some()
         );
+
+        // The notice about the folder pushes the buttons below the visible part.
+        window.scroll(
+            "settings-external-config-card",
+            gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-5000.))),
+            cx,
+        );
+        window.render_frame(cx);
 
         // 4. Safe title-derived sanitized exports (never bare "conversation.md" / "conversation.json")
         // A double click must export once, because a second export would leave a numbered copy.

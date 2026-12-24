@@ -5,19 +5,20 @@ use std::collections::HashMap;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use shale_core::branch_choice::{BranchChoices, before_active_leaf_moves, before_message_is_added};
 use shale_core::{
-    Conversation, ConversationId, ConversationSummary, ConversationTree, FolderId, Message,
-    MessageId, ModelBinding, ModelParams, PresetId,
+    Conversation, ConversationId, ConversationSummary, ConversationTree, FolderId,
+    ImportedSetupOffer, Message, MessageId, ModelBinding, ModelParams, PresetId,
 };
 
 use crate::db::Store;
 use crate::error::{StoreError, StoreResult};
 use crate::knowledge::copy_conversation_knowledge_overrides_tx;
 
-use super::composer_drafts::{composer_draft_key, delete_composer_draft_tx};
+use super::folders::load_folder;
 use super::messages::{
     MESSAGE_COLUMNS, MessageRow, insert_message_tx, insert_message_without_spend_tx,
 };
-use super::settings::set_setting_tx;
+use super::presets::find_preset;
+use super::settings::{delete_setting_tx, set_setting_tx};
 use super::{
     enum_from_string, enum_to_string, expect_one, from_micros, opt_to_json, parse_id, parse_opt_id,
     parse_opt_json, to_micros, validate_message_in_conversation, validate_parent_in_conversation,
@@ -25,7 +26,8 @@ use super::{
 
 pub(super) const CONVERSATION_COLUMNS: &str =
     "id, title, folder_id, pinned, preset_id, created_at, updated_at, active_leaf,
-     provider_id, provider_kind, model_id, endpoint_class, scanned_url, model_chosen, params_json";
+     provider_id, provider_kind, model_id, endpoint_class, scanned_url, model_chosen, params_json,
+     folder_context_json";
 
 pub(super) struct ConversationRow {
     id: String,
@@ -43,6 +45,7 @@ pub(super) struct ConversationRow {
     scanned_url: Option<String>,
     model_chosen: bool,
     params_json: Option<String>,
+    folder_context_json: Option<String>,
 }
 
 impl ConversationRow {
@@ -63,6 +66,7 @@ impl ConversationRow {
             scanned_url: r.get(12)?,
             model_chosen: r.get(13)?,
             params_json: r.get(14)?,
+            folder_context_json: r.get(15)?,
         })
     }
 
@@ -85,6 +89,7 @@ impl ConversationRow {
             id: parse_id("conversation id", &self.id)?,
             title: self.title,
             folder_id: parse_opt_id("conversation folder", self.folder_id)?,
+            folder_context: parse_opt_json("conversation folder setup", self.folder_context_json)?,
             pinned: self.pinned,
             preset_id: parse_opt_id("conversation preset", self.preset_id)?,
             model_binding,
@@ -141,13 +146,18 @@ pub(crate) fn imported_conversation_exists_tx(
     Ok(conversation_exists_tx(conn, own)? || conversation_exists_tx(conn, imported)?)
 }
 
+fn folder_context_json(conversation: &Conversation) -> StoreResult<Option<String>> {
+    let context = conversation.folder_context.as_ref();
+    Ok(context.map(serde_json::to_string).transpose()?)
+}
+
 pub(crate) fn insert_conversation_tx(conn: &Connection, c: &Conversation) -> StoreResult<()> {
     let model = c.model_binding.as_ref();
     conn.prepare_cached(
         "INSERT INTO conversations (id, title, folder_id, pinned, preset_id, created_at, updated_at, active_leaf,
                                     provider_id, provider_kind, model_id, endpoint_class,
-                                    scanned_url, model_chosen, params_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)",
+                                    scanned_url, model_chosen, params_json, folder_context_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)",
     )?
     .execute(params![
         c.id.to_string(),
@@ -165,7 +175,20 @@ pub(crate) fn insert_conversation_tx(conn: &Connection, c: &Conversation) -> Sto
         model.and_then(|m| m.scanned_url.as_deref()),
         model.is_some_and(|m| m.chosen_by_user),
         opt_to_json(&c.model_params)?,
+        folder_context_json(c)?,
     ])?;
+    Ok(())
+}
+
+/// Forgets the model and parameters of a chat, so that its preset decides again.
+fn clear_selection_tx(conn: &Connection, id: ConversationId) -> StoreResult<()> {
+    conn.execute(
+        "UPDATE conversations
+         SET provider_id = NULL, provider_kind = NULL, model_id = NULL, endpoint_class = NULL,
+             scanned_url = NULL, model_chosen = 0, params_json = NULL
+         WHERE id = ?1",
+        params![id.to_string()],
+    )?;
     Ok(())
 }
 
@@ -674,18 +697,63 @@ impl Store {
         })
     }
 
-    /// Moves a conversation into `folder` (`None` removes it from any folder).
+    /// Moves a conversation into `folder` (`None` removes it from any folder) and
+    /// replaces its copy of the folder setup, see [`Conversation::join_folder`].
     pub fn move_conversation_to_folder(
         &self,
         id: ConversationId,
         folder: Option<FolderId>,
     ) -> StoreResult<()> {
-        self.with_conn(|conn| {
-            let n = conn.execute(
-                "UPDATE conversations SET folder_id = ?2 WHERE id = ?1",
-                params![id.to_string(), folder.map(|f| f.to_string())],
+        self.with_tx(|tx| {
+            let folder = folder.map(|id| load_folder(tx, id)).transpose()?;
+            let mut conversation = load_conversation(tx, id)?;
+            conversation.join_folder(folder.as_ref());
+            let n = tx.execute(
+                "UPDATE conversations
+                 SET folder_id = ?2, preset_id = ?3, folder_context_json = ?4
+                 WHERE id = ?1",
+                params![
+                    id.to_string(),
+                    conversation.folder_id.map(|f| f.to_string()),
+                    conversation.preset_id.map(|p| p.to_string()),
+                    folder_context_json(&conversation)?,
+                ],
             )?;
+            if conversation.model_binding.is_none() && conversation.model_params.is_none() {
+                clear_selection_tx(tx, id)?;
+            }
             expect_one(n, "conversation", id)
+        })
+    }
+
+    /// Lets a conversation use the folder setup it was imported with. Returns `false`, and
+    /// changes nothing, if that setup or its preset is no longer what the user was `shown`.
+    pub fn accept_imported_folder_setup(
+        &self,
+        id: ConversationId,
+        shown: ImportedSetupOffer,
+    ) -> StoreResult<bool> {
+        self.with_tx(|tx| {
+            let mut conversation = load_conversation(tx, id)?;
+            let context = conversation.folder_context.as_ref();
+            let preset_id = context.and_then(|context| context.preset_id);
+            let preset = preset_id.map(|id| find_preset(tx, id)).transpose()?;
+            if !conversation.accept_imported_setup(shown, preset.flatten().as_ref()) {
+                return Ok(false);
+            }
+            let n = tx.execute(
+                "UPDATE conversations SET preset_id = ?2, folder_context_json = ?3 WHERE id = ?1",
+                params![
+                    id.to_string(),
+                    conversation.preset_id.map(|p| p.to_string()),
+                    folder_context_json(&conversation)?,
+                ],
+            )?;
+            if conversation.model_binding.is_none() && conversation.model_params.is_none() {
+                clear_selection_tx(tx, id)?;
+            }
+            expect_one(n, "conversation", id)?;
+            Ok(true)
         })
     }
 

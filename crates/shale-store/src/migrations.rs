@@ -662,6 +662,17 @@ ALTER TABLE conversations ADD COLUMN model_chosen INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE conversations ADD COLUMN params_json TEXT;
 "#;
 
+/// Schema version 22: instructions and default preset of a folder, and the copy that
+/// each chat keeps of them.
+///
+/// `default_preset_id` has no foreign key, like `conversations.preset_id`: a preset that
+/// no longer exists is skipped when the instructions are resolved.
+const V22_FOLDER_INSTRUCTIONS: &str = r#"
+ALTER TABLE folders ADD COLUMN instructions TEXT;
+ALTER TABLE folders ADD COLUMN default_preset_id TEXT;
+ALTER TABLE conversations ADD COLUMN folder_context_json TEXT;
+"#;
+
 /// All migrations in ascending version order.
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -768,6 +779,11 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 21,
         name: "conversation_model_binding",
         sql: V21_CONVERSATION_MODEL_BINDING,
+    },
+    Migration {
+        version: 22,
+        name: "folder_instructions",
+        sql: V22_FOLDER_INSTRUCTIONS,
     },
 ];
 

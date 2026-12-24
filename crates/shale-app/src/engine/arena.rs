@@ -18,6 +18,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
 use super::assistant_stream::{omit_images_for_text_only_model, remove_tool_images};
+use super::folder_setup::with_folder_setup;
 use super::image_metadata::clean_history_images;
 use super::images::{
     OmittedImage, SmallerImage, fit_history_images, fit_request, omit_oldest_images, sent_images,
@@ -150,6 +151,27 @@ async fn is_local_only_chat(state: &Arc<EngineState>, conversation_id: Conversat
         .and_then(Result::ok)
         .and_then(|conversation| conversation.model_params)
         .is_some_and(|params| params.local_only)
+}
+
+/// Adds what the chat that `session` continues has from its folder to the request of a column.
+/// The stored column keeps its own parameters.
+async fn add_folder_setup(
+    state: &Arc<EngineState>,
+    session: &ArenaSession,
+    target: &mut ArenaTarget,
+) -> Result<(), String> {
+    let Some(context) = session.context else {
+        return Ok(());
+    };
+    let store = Arc::clone(&state.store);
+    let conversation =
+        tokio::task::spawn_blocking(move || store.get_conversation(context.conversation_id))
+            .await
+            .map_err(|err| err.to_string())?
+            .map_err(|err| err.to_string())?;
+    target.params =
+        with_folder_setup(state, &conversation, std::mem::take(&mut target.params)).await;
+    Ok(())
 }
 
 /// Loads the messages every column of `session` is asked to answer, ending with its prompt.
@@ -298,6 +320,13 @@ pub(super) async fn handle_run_arena(
         }
     };
 
+    for target in &mut targets {
+        if let Err(err) = add_folder_setup(state, &session, target).await {
+            state.notify(NotificationLevel::Error, "Arena Error", err);
+            return;
+        }
+    }
+
     let session_id = session.id;
     let cancel = state.shutdown.child_token();
     let column_cancels: Vec<CancellationToken> =
@@ -421,6 +450,11 @@ pub(super) async fn handle_retry_arena_column(
             return;
         }
     };
+    let mut request_target = target.clone();
+    if let Err(err) = add_folder_setup(state, &stored, &mut request_target).await {
+        state.notify(NotificationLevel::Error, "Arena Retry", err);
+        return;
+    }
 
     let restarted = {
         let Ok(mut arenas) = state.active_arenas.lock() else {
@@ -486,7 +520,7 @@ pub(super) async fn handle_retry_arena_column(
         }
     };
 
-    let request = ArenaColumnRequest::new(&session, column_index, &history, target);
+    let request = ArenaColumnRequest::new(&session, column_index, &history, request_target);
     let store = Arc::clone(&state.store);
     match tokio::task::spawn_blocking(move || store.save_arena_session(&session)).await {
         Ok(Ok(())) => {}

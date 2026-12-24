@@ -2123,6 +2123,7 @@ impl ShaleRootView {
         }
 
         card = card
+            .children(self.render_folder_setup_line("composer-folder-setup", cx))
             .child(
                 div()
                     .id("composer-input-wrap")

@@ -5,8 +5,8 @@
 
 use rusqlite::Row;
 use shale_core::{
-    AssistantPreset, ConversationId, FolderId, McpTransport, MessageId, ProviderId, ProviderKind,
-    UsageSource,
+    AssistantPreset, ConversationId, FolderId, McpTransport, MessageId, PresetId, ProviderId,
+    ProviderKind, UsageSource,
 };
 
 use crate::error::{StoreError, StoreResult};
@@ -15,7 +15,7 @@ use super::arena::{arena_from_row, arena_row};
 use super::conversations::{CONVERSATION_COLUMNS, ConversationRow};
 use super::messages::{MESSAGE_COLUMNS, MessageRow};
 use super::prompts::decode_prompt_template_row;
-use super::{enum_from_string, parse_id, parse_json};
+use super::{enum_from_string, parse_id, parse_json, parse_opt_id};
 
 /// How to read and decode every row of one table.
 pub(crate) struct RowCheck {
@@ -28,11 +28,13 @@ pub(crate) struct RowCheck {
 pub(crate) const ROW_CHECKS: &[RowCheck] = &[
     RowCheck {
         table: "folders",
-        columns: "id, name, sort_order",
+        columns: "id, name, sort_order, instructions, default_preset_id",
         decode: |r| {
             parse_id::<FolderId>("folder id", &r.get::<_, String>(0)?)?;
             r.get::<_, String>(1)?;
             r.get::<_, i32>(2)?;
+            r.get::<_, Option<String>>(3)?;
+            parse_opt_id::<PresetId>("folder preset", r.get(4)?)?;
             Ok(())
         },
     },

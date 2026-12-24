@@ -6457,6 +6457,17 @@ impl ShaleRootView {
                         "Writes clean Markdown or lossless branched JSON into Downloads ({default_md_name}). JSON also contains short excerpts of the Local Knowledge files and web pages used in replies."
                     )),
             )
+            .when_some(self.state.folder_export_notice(), |this, notice| {
+                this.child(
+                    div()
+                        .id("settings-export-folder-notice")
+                        .test_support()
+                        .aria_label(notice.clone())
+                        .text_size(px(12.))
+                        .text_color(p.foreground)
+                        .child(notice),
+                )
+            })
             .child(
                 h_flex()
                     .w_full()
