@@ -889,6 +889,7 @@ async fn run_knowledge_index(job: KnowledgeIndexJob, kind: IndexRunKind) {
     // Also after a stop: the next run skips these files as unchanged.
     if let Ok(stats) = &result {
         notify_doubtful_files(&state, &stats.doubtful_files);
+        notify_unreadable_pdfs(&state, stats.pdfs_unreadable);
     }
     // A run that was stopped has no outcome to report, whatever it returned.
     if job.finish(result.as_ref().err()) {
@@ -947,6 +948,25 @@ pub(super) fn dispatch_cancel_knowledge_index(state: &Arc<EngineState>, folder_i
             folder_id: folder_id.to_owned(),
         });
     }
+}
+
+/// Warns when PDFs are missing from the index, wholly or partly, after a run.
+fn notify_unreadable_pdfs(state: &EngineState, pdfs_unreadable: usize) {
+    if pdfs_unreadable == 0 {
+        return;
+    }
+    let subject = if pdfs_unreadable == 1 {
+        "1 PDF".to_owned()
+    } else {
+        format!("{pdfs_unreadable} PDFs")
+    };
+    state.notify(
+        NotificationLevel::Warning,
+        "Some PDF Text Not Indexed",
+        format!(
+            "{subject} could not be fully read: encrypted, using embedded font encodings Shale can't decode, or too large when unpacked."
+        ),
+    );
 }
 
 pub(super) async fn handle_remove_knowledge_folder(state: &Arc<EngineState>, folder_id: String) {

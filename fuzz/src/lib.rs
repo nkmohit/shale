@@ -268,6 +268,8 @@ pub fn fuzz_pdf(data: &[u8]) {
     if let Some(extracted) = extract_pdf_text(data) {
         assert!(!extracted.is_empty());
         assert!(extracted.chars().any(char::is_alphanumeric));
+        // Mapping targets for glyphs without a meaning must never leak through.
+        assert!(!extracted.contains('\0'));
     }
 }
 
@@ -512,7 +514,7 @@ mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
-    use shale_store::ImportSourceFormat;
+    use shale_store::{ImportSourceFormat, PdfTextError, read_pdf_text};
 
     use super::*;
 
@@ -892,6 +894,31 @@ mod tests {
             extract_pdf_text(&read_seed("fuzz_pdf", "malformed_flate.pdf")).is_none(),
             "malformed_flate.pdf should cleanly yield None"
         );
+        for (file, expected) in [
+            (
+                "type0_to_unicode.pdf",
+                "Quarterly office \u{65E5}\u{672C}\u{8A9E}",
+            ),
+            ("mac_roman_differences.pdf", "Caf\u{e9} \u{416}"),
+            ("object_stream_type1c.pdf", "A\u{e1}\u{416}"),
+        ] {
+            assert_eq!(
+                extract_pdf_text(&read_seed("fuzz_pdf", file)).as_deref(),
+                Some(expected),
+                "{file}"
+            );
+        }
+        for (file, expected) in [
+            ("identity_h_undecodable.pdf", PdfTextError::UndecodableFonts),
+            ("cmap_hostile.pdf", PdfTextError::UndecodableFonts),
+            ("encrypted.pdf", PdfTextError::Encrypted),
+        ] {
+            assert_eq!(
+                read_pdf_text(&read_seed("fuzz_pdf", file)),
+                Err(expected),
+                "{file}"
+            );
+        }
 
         // fuzz_config_import
         let claude_cfg = read_seed_str("fuzz_config_import", "claude_desktop.json");
