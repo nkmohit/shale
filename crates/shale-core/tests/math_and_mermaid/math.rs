@@ -460,6 +460,55 @@ fn math_paren_delimiters_render_like_inline_dollars() {
 }
 
 #[test]
+fn math_escaped_parens_after_names_and_in_addresses_are_not_math() {
+    for literal in [
+        r"[CreateFile](https://msdn.microsoft.com/en-us/library/windows/desktop/aa363858\(v=vs.85\).aspx)",
+        r"[Template](https://en.wikipedia.org/wiki/Template_\(C%2B%2B\))",
+        r"call f\(x\) and g\(a, b\)",
+        // The address is skipped even if its content has LaTeX syntax or follows a separator.
+        r"[a](https://example.com/-\(x_1\)) and ![b](../img/\(2\).png 'title')",
+        r"[a](<my docs/\(x^2\).md>)",
+        r"[a](x_(b)/\(c\))",
+        r"See https://example.com/-\(x^2\) and <https://example.com/\[a_1\]>",
+        "[a]: https://example.com/-\\(v=1\\)",
+        r"**f**\(x\), `g`\(x\), h_\(x\), v\[0\]\(x\), f\(x\)\(y\)",
+    ] {
+        assert_eq!(find_math_spans(literal), Vec::new(), "{literal}");
+        assert_eq!(render_inline_math_unicode(literal), literal);
+    }
+
+    for (source, expected) in [
+        (r"where\(x^2\) is", "wherex² is"),
+        (r"\(x\)\(y\)", "xy"),
+        (r"a [link](/a\(b\)) and \(y\)", r"a [link](/a\(b\)) and y"),
+        (r"[\(x\)](/a\(b\))", r"[x](/a\(b\))"),
+        // Not a link: an address has no spaces.
+        (r"[0, 1](\( x + y \))", "[0, 1](x + y)"),
+        (r"https://example.com \(x\)", "https://example.com x"),
+    ] {
+        assert_eq!(render_inline_math_unicode(source), expected, "{source}");
+    }
+}
+
+#[test]
+fn math_in_html_blocks_uses_html_escapes() {
+    for (source, expected) in [
+        (
+            r#"<p align="center">$|x| \le 1$</p>"#,
+            r#"<p align="center">|x| ≤ 1</p>"#,
+        ),
+        (
+            r"<DIV>costs \$5, $a < b$</DIV>",
+            "<DIV>costs $5, a &lt; b</DIV>",
+        ),
+        // An inline tag begins a paragraph, whose Markdown is parsed.
+        (r"<b>x</b> $|x|$", r"<b>x</b> \|x\|"),
+    ] {
+        assert_eq!(render_inline_math_unicode(source), expected, "{source}");
+    }
+}
+
+#[test]
 fn math_escaped_brackets_in_prose_are_not_display_math() {
     for literal in [
         r"See \[1\]",
@@ -490,6 +539,8 @@ fn math_escaped_brackets_in_prose_are_not_display_math() {
         r"so \[x_i\] holds",
         "1. \\[\n   a + b\n   \\]",
         "- item:\n     \\[\n     a + b\n     \\]\n  end",
+        r"> \[n + 1\]",
+        r"> > \[n + 1\]",
     ] {
         let spans = find_math_spans(math);
         assert_eq!(spans.len(), 1, "{math}");
@@ -499,9 +550,21 @@ fn math_escaped_brackets_in_prose_are_not_display_math() {
 
 #[test]
 fn math_scan_of_unmatched_delimiters_is_linear() {
-    for unit in [r"\[a ", r"\(a ", r"\[a \(b ", "$$a ` ", "$a ` "] {
+    for unit in [
+        r"\[a ",
+        r"\(a ",
+        r"\[a \(b ",
+        "$$a ` ",
+        "$a ` ",
+        "~",
+        "](",
+        "](<",
+        "://",
+        "*",
+    ] {
         let scan = |bytes: usize| {
-            let input = unit.repeat(bytes / unit.len());
+            // The first letter keeps a run of `~` from opening a code fence.
+            let input = format!("x{}", unit.repeat(bytes / unit.len()));
             (0..5)
                 .map(|_| {
                     let start = std::time::Instant::now();

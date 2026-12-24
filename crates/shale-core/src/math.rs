@@ -218,8 +218,9 @@ pub enum MathSegment {
 ///
 /// `\[` and `\(` are also CommonMark escapes for literal brackets. A `\[...\]` pair counts as
 /// math only when it stands alone on its line(s) or its content looks like LaTeX, and a
-/// `\(...\)` pair counts unless its content reads as ordinary words. A display delimiter whose
-/// partner is in another list item or behind a code fence is text.
+/// `\(...\)` pair counts unless its content reads as ordinary words, or follows a name as in
+/// `f\(x\)`. Neither is math in a web address. A display delimiter whose partner is in another
+/// list item or behind a code fence is text.
 #[must_use]
 pub fn find_math_spans(text: &str) -> Vec<MathSpan> {
     scan_math_and_code(text).math
@@ -239,6 +240,8 @@ fn scan_math_and_code(text: &str) -> ProseScan {
     let mut spans = Vec::new();
     let mut code = Vec::new();
     let mut i = 0usize;
+    // End of the last web address in the text, whose `\(` and `\[` are always escapes.
+    let mut address_end = 0usize;
 
     while i < n {
         // Skip fenced code nested in a list or blockquote (top-level fences are separate blocks).
@@ -266,7 +269,9 @@ fn scan_math_and_code(text: &str) -> ProseScan {
         // Handle backslash escapes, `\[...\]` display math, and `\(...\)` inline math.
         // Escapes are consumed in pairs, so a backslash seen here is never itself escaped.
         if bytes[i] == b'\\' {
-            if let Some(span) = match_backslash_math(text, i)
+            let follows_math = spans.last().is_some_and(|span: &MathSpan| span.end == i);
+            if i >= address_end
+                && let Some(span) = match_backslash_math(text, i, follows_math)
                 && inline_math_limit(text, i, span.content_end).is_none()
             {
                 i = span.end;
@@ -279,6 +284,20 @@ fn scan_math_and_code(text: &str) -> ProseScan {
                 i += 1;
             }
             continue;
+        }
+
+        // The address of a link holds no math, whatever its characters look like.
+        if bytes[i] == b']'
+            && let Some(end) = link_address_end(bytes, i + 1)
+        {
+            i = end;
+            continue;
+        }
+        if bytes[i] == b':' && i >= address_end && bytes[i..].starts_with(b"://") {
+            address_end = i + bytes[i..]
+                .iter()
+                .take_while(|&&b| b.is_ascii_graphic() && !matches!(b, b'<' | b'>' | b'`' | b'|'))
+                .count();
         }
 
         // Handle `$$...$$` display math or `$...$` inline math.
@@ -393,9 +412,13 @@ pub fn split_inline_math(text: &str) -> Vec<MathSegment> {
 /// When math output needed an escape, literal dollars in the surrounding prose are written as
 /// `\$` instead. Otherwise two prices around the formula could pair up as a dollar math span
 /// in the Markdown parser, which does not process the escapes inside such a span.
+///
+/// Text that starts with a block-level HTML tag goes to an HTML parser instead, so there the math
+/// output is written with HTML entities.
 #[must_use]
 pub fn render_inline_math_unicode(text: &str) -> String {
     let scan = scan_math_and_code(text);
+    let is_html = starts_html_block(text);
     let mut any_escaped = false;
     let rendered: Vec<String> = scan
         .math
@@ -403,6 +426,9 @@ pub fn render_inline_math_unicode(text: &str) -> String {
         .map(|span| {
             let plain =
                 parse_latex(&math_source_without_quote_markers(text, span)).render_unicode();
+            if is_html {
+                return escape_html(&plain);
+            }
             let escaped = escape_markdown(&plain);
             any_escaped |= escaped.len() != plain.len();
             escaped
@@ -424,7 +450,7 @@ pub fn render_inline_math_unicode(text: &str) -> String {
 
     for (span, math) in scan.math.iter().zip(&rendered) {
         copy_text(&mut out, cursor, span.start);
-        if starts_markdown_construct(&out, math) {
+        if !is_html && starts_markdown_construct(&out, math) {
             out.push('\\');
         }
         out.push_str(math);
@@ -1175,11 +1201,13 @@ fn has_only_container_prefix(bytes: &[u8], idx: usize) -> bool {
 fn fenced_code_end(text: &str, start: usize) -> Option<usize> {
     let bytes = text.as_bytes();
     let fence = bytes[start];
-    let fence_len = byte_run_len(bytes, start);
-    if fence_len < 3 {
+    // Checked before the run is counted, so that a long run of `~` in a line is not counted again
+    // from each of its characters.
+    if !has_only_container_prefix(bytes, start) {
         return None;
     }
-    if !has_only_container_prefix(bytes, start) {
+    let fence_len = byte_run_len(bytes, start);
+    if fence_len < 3 {
         return None;
     }
     let mut lines = text[start + fence_len..].split_inclusive('\n');
@@ -1202,8 +1230,61 @@ fn fenced_code_end(text: &str, start: usize) -> Option<usize> {
     Some(end)
 }
 
-/// Matches `\[...\]` or `\(...\)` math opening at the backslash at `start`.
-fn match_backslash_math(text: &str, start: usize) -> Option<MathSpan> {
+/// If `start` is right behind the `]` of an inline link or image, returns the end of its address.
+fn link_address_end(bytes: &[u8], start: usize) -> Option<usize> {
+    // The Markdown parser allows this many nested parentheses. The limit also keeps the scan
+    // linear for many `](` without an end.
+    const MAX_NESTED_PARENS: usize = 32;
+
+    let is_space = |b: &&u8| matches!(b, b' ' | b'\t' | b'\r' | b'\n');
+    if bytes.get(start) != Some(&b'(') {
+        return None;
+    }
+    let mut i = start + 1;
+    i += bytes[i..].iter().take_while(is_space).count();
+    let address_start = i;
+    let in_angle_brackets = bytes.get(i) == Some(&b'<');
+    if in_angle_brackets {
+        i += 1;
+    }
+    let mut nested_parens = 0usize;
+    loop {
+        match *bytes.get(i)? {
+            b'\\' if bytes.get(i + 1).is_some_and(u8::is_ascii_punctuation) => i += 1,
+            b'\n' | b'<' if in_angle_brackets => return None,
+            b'>' if in_angle_brackets => {
+                i += 1;
+                break;
+            }
+            _ if in_angle_brackets => {}
+            b'(' if nested_parens == MAX_NESTED_PARENS => return None,
+            b'(' => nested_parens += 1,
+            b')' if nested_parens == 0 => break,
+            b')' => nested_parens -= 1,
+            b if b.is_ascii_whitespace() => break,
+            _ => {}
+        }
+        i += 1;
+    }
+    // Only a title can stand between the address and the closing parenthesis.
+    let next = bytes[i..].iter().find(|b| !is_space(b))?;
+    let has_title = bytes[i].is_ascii_whitespace() && matches!(next, b'"' | b'\'' | b'(');
+    (i > address_start && nested_parens == 0 && (*next == b')' || has_title)).then_some(i)
+}
+
+/// Returns `true` if the text before `start` ends in a name, code, or another pair of brackets,
+/// so that a parenthesis at `start` holds arguments, as in `f(x)`. Emphasis is looked through.
+fn follows_name(bytes: &[u8], start: usize) -> bool {
+    bytes[..start]
+        .iter()
+        .rev()
+        .find(|b| **b != b'*')
+        .is_some_and(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'`' | b')' | b']'))
+}
+
+/// Matches `\[...\]` or `\(...\)` math opening at the backslash at `start`. `follows_math` tells
+/// that another expression ends there.
+fn match_backslash_math(text: &str, start: usize, follows_math: bool) -> Option<MathSpan> {
     let bytes = text.as_bytes();
     let (display, close) = match bytes.get(start + 1) {
         Some(b'[') => (true, b']'),
@@ -1222,7 +1303,9 @@ fn match_backslash_math(text: &str, start: usize) -> Option<MathSpan> {
             || has_latex_syntax(content)
             || (content.contains('=') && !has_prose_word(content))
     } else {
-        has_latex_syntax(content) || content.contains('=') || !has_prose_word(content)
+        has_latex_syntax(content)
+            || ((content.contains('=') || !has_prose_word(content))
+                && (follows_math || !follows_name(bytes, start)))
     };
     is_math.then_some(MathSpan {
         display,
@@ -1262,11 +1345,15 @@ fn find_closing_backslash_delimiter(bytes: &[u8], start: usize, close: u8) -> Op
 }
 
 /// Returns `true` if `start..end` is a block of its own: nothing but whitespace shares its
-/// first and last line. A block of several lines may also begin right after a list marker,
-/// whereas a single line there is more likely an escaped checkbox (`- \[x\]`).
+/// first and last line, except for the markers of a quote. A block of several lines may also begin
+/// right after a list marker, whereas a single line there is more likely an escaped checkbox
+/// (`- \[x\]`).
 fn stands_alone(bytes: &[u8], start: usize, end: usize) -> bool {
     let is_inline_space = |b: &&u8| matches!(b, b' ' | b'\t' | b'\r');
-    let before = bytes[..start].iter().rev().find(|b| !is_inline_space(b));
+    let before = bytes[..start]
+        .iter()
+        .rev()
+        .find(|b| !is_inline_space(b) && **b != b'>');
     let after = bytes[end..].iter().find(|b| !is_inline_space(b));
     let opens_block = matches!(before, None | Some(b'\n'))
         || (bytes[start..end].contains(&b'\n') && has_only_container_prefix(bytes, start));
@@ -1480,6 +1567,39 @@ fn escape_markdown(plain: &str) -> String {
         out.push(ch);
     }
     out
+}
+
+/// Escapes the characters that an HTML parser would read as a tag or an entity.
+fn escape_html(plain: &str) -> String {
+    plain
+        .replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+/// Returns `true` if `text` starts with one of the tags that begin an HTML block in CommonMark,
+/// where Markdown is not parsed.
+fn starts_html_block(text: &str) -> bool {
+    const BLOCK_TAGS: &str = " address article aside base basefont blockquote body caption center \
+        col colgroup dd details dialog dir div dl dt fieldset figcaption figure footer form frame \
+        frameset h1 h2 h3 h4 h5 h6 head header hr html iframe legend li link main menu menuitem \
+        nav noframes ol optgroup option p param pre script search section style summary table \
+        tbody td textarea tfoot th thead title tr track ul ";
+
+    let Some(tag) = text.trim_start().strip_prefix('<') else {
+        return false;
+    };
+    let tag = tag.strip_prefix('/').unwrap_or(tag);
+    let name_len = tag.bytes().take_while(u8::is_ascii_alphanumeric).count();
+    let (name, rest) = tag.split_at(name_len);
+    let ends_name = matches!(
+        rest.bytes().next(),
+        None | Some(b' ' | b'\t' | b'\r' | b'\n' | b'>' | b'/')
+    );
+    ends_name
+        && BLOCK_TAGS
+            .split_ascii_whitespace()
+            .any(|block_tag| block_tag.eq_ignore_ascii_case(name))
 }
 
 /// Returns `true` if appending `math` to `out` would form Markdown from a character that is
