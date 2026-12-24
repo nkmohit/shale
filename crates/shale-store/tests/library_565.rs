@@ -237,7 +237,11 @@ fn filled() -> (Profile, ConversationId) {
         vec![ArenaColumn::new(
             ProviderKind::OpenAi,
             "gpt-4o",
-            ModelParams::default(),
+            ModelParams {
+                system_prompt: Some("SECRETPROMPT".into()),
+                local_only: true,
+                ..ModelParams::default()
+            },
         )],
     )
     .unwrap();
@@ -322,6 +326,7 @@ fn round_trip_into_a_new_profile_keeps_everything_and_leaks_nothing() {
     let mut expected = arena_runs(&source.store);
     expected[0].id = expected[0].id.to_foreign();
     expected[0].columns[0].citations[0].url = Some("https://page.example".into());
+    expected[0].columns[0].params.system_prompt = None;
     assert_eq!(runs, expected);
 
     // Servers and providers are off, and the preset refers to the server under its new id.
@@ -1366,6 +1371,25 @@ fn a_retry_of_an_imported_arena_run_counts_only_the_new_attempt() {
     run.columns[0].usage = Some(usage);
     target.store.save_arena_session(&run).unwrap();
     assert_eq!(requests(), (1, 7));
+}
+
+/// A file that somebody edited must not choose the system prompt of a retry.
+#[test]
+fn a_file_cannot_set_the_system_prompt_of_an_arena_run() {
+    let (source, _) = filled();
+    let path = source.export();
+    let mut lines = lines_of(&path);
+    let run = lines
+        .iter_mut()
+        .find(|line| line["type"] == "arena_run")
+        .unwrap();
+    run["data"]["columns"][0]["params"]["system_prompt"] = json!("planted");
+    write_lines(&path, &lines);
+
+    let target = Profile::new();
+    target.import(&path, NO).unwrap();
+    let run = arena_runs(&target.store).remove(0);
+    assert_eq!(run.columns[0].params.system_prompt, None);
 }
 
 /// What a file adds to a chat of the user must still count as text from outside, and so must
