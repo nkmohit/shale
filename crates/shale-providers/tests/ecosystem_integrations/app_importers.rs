@@ -800,6 +800,22 @@ fn import_with_no_usable_entry_fails_with_the_reasons() {
 }
 
 #[test]
+fn a_long_value_does_not_make_the_error_of_a_failed_import_long() {
+    let entries: Vec<String> = (0..7)
+        .map(|i| {
+            let kind = "x".repeat(100_000);
+            format!(r#""bad{i}": {{"type": "{kind}", "command": "uvx"}}"#)
+        })
+        .collect();
+    let raw = format!(r#"{{ "mcpServers": {{ {} }} }}"#, entries.join(","));
+    let err = import_cursor_mcp_json(&raw)
+        .expect_err("nothing importable")
+        .to_string();
+    assert!(err.contains("`bad4`"), "{}", err.len());
+    assert!(err.chars().count() < 6_000, "{}", err.len());
+}
+
+#[test]
 fn unresolved_placeholders_are_never_stored_and_dropped_fields_are_reported() {
     let raw = r#"{
         "inputs": [{ "type": "promptString", "id": "pplx", "password": true }],
