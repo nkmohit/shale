@@ -14,6 +14,7 @@ use shale_mcp::{ToolOutputBudget, apply_tool_output_budget};
 use shale_providers::{
     ChatRequest, CoalesceConfig, CoalescedEvent, PromptReuse, ProviderError, coalesce_stream,
 };
+use shale_store::StoreError;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
@@ -145,16 +146,30 @@ pub(super) fn dispatch_stop_arena_column(
 /// Whether the chat may only be sent to this computer or the local network.
 async fn is_local_only_chat(state: &Arc<EngineState>, conversation_id: ConversationId) -> bool {
     let store = Arc::clone(&state.store);
-    // If the chat cannot be read, `load_arena_history` reports it and nothing is sent.
-    tokio::task::spawn_blocking(move || store.get_conversation(conversation_id))
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .is_some_and(|conversation| match &conversation.model_params {
-            Some(params) => params.local_only,
-            // An imported chat has only this mark until its first turn.
-            None => conversation.preset_id == Some(LOCAL_PRIVATE_PRESET_ID),
-        })
+    tokio::task::spawn_blocking(move || {
+        // If the chat cannot be read, `load_arena_history` reports it and nothing is sent.
+        let Ok(conversation) = store.get_conversation(conversation_id) else {
+            return false;
+        };
+        if let Some(params) = conversation.model_params {
+            return params.local_only;
+        }
+        // After an import or a move into a folder, the chat has only its preset until the next
+        // turn.
+        let Some(preset_id) = conversation.preset_id else {
+            return false;
+        };
+        match store.get_preset(preset_id) {
+            Ok(preset) => preset.stays_local(),
+            Err(StoreError::NotFound { .. }) => preset_id == LOCAL_PRIVATE_PRESET_ID,
+            Err(err) => {
+                tracing::warn!(error = %err, "could not read the preset of a chat, so it stays local");
+                true
+            }
+        }
+    })
+    .await
+    .unwrap_or(true)
 }
 
 /// Decides which card a column goes to. The second value says whether the user has to agree
