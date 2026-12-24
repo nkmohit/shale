@@ -5,8 +5,8 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use shale_core::{
     AttachmentKind, Conversation, ConversationId, ConversationTree, CoreEvent, FolderId,
-    KnowledgeCitation, LOCAL_PRIVATE_PRESET_ID, Message, MessageId, MessageStatus, ModelBinding,
-    PresetId, ReplyRating, TextOrigin, ToolCallRecord,
+    KnowledgeCitation, Message, MessageId, MessageStatus, ModelBinding, ReplyRating, TextOrigin,
+    ToolCallRecord,
 };
 
 use super::*;

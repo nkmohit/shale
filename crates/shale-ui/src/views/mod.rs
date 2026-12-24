@@ -9985,7 +9985,7 @@ impl Render for ShaleRootView {
                     this.close_rating_note(window, cx);
                     return;
                 }
-                if this.state.folder_ui.editor.is_some() {
+                if this.is_folder_editor_on_top() {
                     this.dismiss_folder_editor(window, cx);
                     return;
                 }

@@ -102,7 +102,7 @@ fn an_edit_of_the_default_preset_is_saved_while_another_chat_is_open(cx: &mut Te
 
     assert!(commands.lock().unwrap().iter().any(|c| matches!(
         c,
-        AppCommand::SavePreferences { preferences }
+        AppCommand::SavePreferences { preferences, .. }
             if preferences.model_params.system_prompt.as_deref() == Some("Answer in German")
     )));
 }
