@@ -21,6 +21,9 @@
 //! byte bound, so they are delegated to the streaming importer in
 //! [`crate::import_chatgpt`], which bounds and commits each conversation
 //! separately instead of buffering the whole archive.
+//!
+//! The JSON of other apps is held as text and parsed one entry at a time (see `raw_json`),
+//! because a parsed [`serde_json::Value`] takes several times the memory of its text.
 
 mod attachments;
 mod chatbox;
@@ -33,6 +36,7 @@ mod markdown;
 mod materialize;
 mod openwebui;
 mod persist;
+mod raw_json;
 mod reasoning;
 mod shale;
 mod types;
@@ -121,7 +125,7 @@ impl Store {
     /// processed is [`StoreError::ImportInterrupted`], which says how much was kept.
     /// When cancelled they
     /// return `Ok` with [`ImportReport::cancelled`] set, and every conversation
-    /// committed so far is kept. Other formats are parsed as a whole: `cancel`
+    /// committed so far is kept. Other formats are parsed before anything is saved: `cancel`
     /// is only checked before parsing starts, and `progress` is not called.
     pub fn import_auto_path_with_progress_cancellable(
         &self,

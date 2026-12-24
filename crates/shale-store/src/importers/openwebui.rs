@@ -12,6 +12,7 @@ use super::common::{
     ParsedBody, ParsedConversation, ParsedGraphNode, ParsedMessage, extract_content_and_reasoning,
     extract_model_name, extract_str, infer_provider, parse_role, parse_timestamp,
 };
+use super::raw_json::{list_items, parse_part, parse_root};
 use super::reasoning::separate_inline_reasoning;
 use super::types::ImportReport;
 
@@ -19,13 +20,12 @@ pub(super) fn parse_open_webui(
     text: &str,
     report: &mut ImportReport,
 ) -> StoreResult<Vec<ParsedConversation>> {
-    let root: Value = serde_json::from_str(text)
-        .map_err(|e| StoreError::Import(format!("invalid Open WebUI export JSON: {e}")))?;
-
-    let entries: Vec<&Value> = match &root {
-        Value::Array(arr) => arr.iter().collect(),
-        Value::Object(_) => vec![&root],
-        _ => {
+    let format = report.format;
+    let root = parse_root(text, format)?;
+    let entries = match list_items(root, format)? {
+        Some(entries) => entries,
+        None if root.get().starts_with('{') => vec![root],
+        None => {
             return Err(StoreError::Import(
                 "Open WebUI export must be a JSON array or object".to_owned(),
             ));
@@ -34,6 +34,7 @@ pub(super) fn parse_open_webui(
 
     let mut out = Vec::with_capacity(entries.len());
     for entry in entries {
+        let entry = parse_part(entry, format)?;
         let Some(eobj) = entry.as_object() else {
             report.skipped += 1;
             report.push_warning("skipped non-object entry in Open WebUI export");

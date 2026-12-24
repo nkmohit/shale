@@ -1,8 +1,10 @@
 //! Parser for Cherry Studio `indexedDB` backups and flat `topics`/`conversations` exports.
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 
 use serde_json::Value;
+use serde_json::value::RawValue;
 use shale_core::Role;
 
 use crate::error::{StoreError, StoreResult};
@@ -14,47 +16,54 @@ use super::common::{
     ParsedBody, ParsedConversation, ParsedMessage, extract_content_and_reasoning,
     extract_model_name, extract_str, infer_provider, parse_role, parse_timestamp,
 };
+use super::raw_json::{RawFields, list_items, object_fields, parse_part, parse_root};
 use super::reasoning::separate_inline_reasoning;
-use super::types::ImportReport;
+use super::types::{ImportReport, ImportSourceFormat};
+
+/// Rows of the `message_blocks` table. They stay text until a message refers to them.
+#[derive(Default)]
+struct BlockIndex<'a> {
+    by_id: HashMap<String, &'a RawValue>,
+    by_message: HashMap<String, Vec<&'a RawValue>>,
+}
 
 pub(super) fn parse_cherry_studio(
     text: &str,
     report: &mut ImportReport,
 ) -> StoreResult<Vec<ParsedConversation>> {
-    let root: Value = serde_json::from_str(text)
-        .map_err(|e| StoreError::Import(format!("invalid Cherry Studio export JSON: {e}")))?;
-    let Some(root_obj) = root.as_object() else {
+    let format = report.format;
+    let root = parse_root(text, format)?;
+    let Some(root) = object_fields(root, format)? else {
         return Err(StoreError::Import(
             "Cherry Studio export must be a JSON object".to_owned(),
         ));
     };
 
     // Optional topic titles recovered from localStorage redux snapshot (best-effort).
-    let ls_topic_names = extract_cherry_localstorage_topic_names(root_obj);
+    let ls_topic_names = extract_cherry_localstorage_topic_names(&root, format)?;
 
-    if let Some(idb) = root_obj
-        .get("indexedDB")
-        .or_else(|| root_obj.get("indexeddb"))
-        .and_then(Value::as_object)
+    if let Some(idb) = root.get("indexedDB").or_else(|| root.get("indexeddb"))
+        && let Some(tables) = object_fields(idb, format)?
     {
-        return parse_cherry_indexeddb(idb, &ls_topic_names, report);
+        return parse_cherry_indexeddb(&tables, &ls_topic_names, report);
     }
 
-    let list = root_obj
-        .get("topics")
-        .or_else(|| root_obj.get("conversations"))
-        .and_then(Value::as_array)
-        .ok_or_else(|| {
-            StoreError::Import(
-                "Cherry Studio export missing `indexedDB`, `topics`, or `conversations`".to_owned(),
-            )
-        })?;
+    let list = match root.get("topics").or_else(|| root.get("conversations")) {
+        Some(list) => list_items(list, format)?,
+        None => None,
+    };
+    let list = list.ok_or_else(|| {
+        StoreError::Import(
+            "Cherry Studio export missing `indexedDB`, `topics`, or `conversations`".to_owned(),
+        )
+    })?;
 
-    let empty_blocks: HashMap<String, &Value> = HashMap::new();
+    let no_blocks = BlockIndex::default();
     let mut out = Vec::with_capacity(list.len());
     for item in list {
+        let item = parse_part(item, format)?;
         if let Some(conv) =
-            parse_cherry_topic_entry(item, None, &empty_blocks, &ls_topic_names, report)
+            parse_cherry_topic_entry(&item, None, &no_blocks, &ls_topic_names, report)?
         {
             out.push(conv);
         } else {
@@ -64,87 +73,87 @@ pub(super) fn parse_cherry_studio(
     Ok(out)
 }
 
+/// Indexes the optional `message_blocks` table by block ID and by `messageId`.
+fn index_cherry_blocks<'a>(
+    table: &'a RawValue,
+    format: ImportSourceFormat,
+) -> StoreResult<BlockIndex<'a>> {
+    let mut index = BlockIndex::default();
+    let message_id = |block: &Value| {
+        block
+            .as_object()
+            .and_then(|fields| extract_str(fields, &["messageId", "message_id"]))
+    };
+    if let Some(blocks) = list_items(table, format)? {
+        for raw in blocks {
+            let block = parse_part(raw, format)?;
+            if let Some(id) = block.as_object().and_then(|b| extract_str(b, &["id"])) {
+                index.by_id.insert(id, raw);
+            }
+            if let Some(id) = message_id(&block) {
+                index.by_message.entry(id).or_default().push(raw);
+            }
+        }
+    } else if let Some(blocks) = object_fields(table, format)? {
+        for (key, raw) in blocks.iter() {
+            index.by_id.insert(key.to_owned(), raw);
+            if let Some(id) = message_id(&parse_part(raw, format)?) {
+                index.by_message.entry(id).or_default().push(raw);
+            }
+        }
+    }
+    Ok(index)
+}
+
 fn parse_cherry_indexeddb(
-    idb: &serde_json::Map<String, Value>,
+    tables: &RawFields<'_>,
     ls_topic_names: &HashMap<String, String>,
     report: &mut ImportReport,
 ) -> StoreResult<Vec<ParsedConversation>> {
-    // Index optional message_blocks by block id and by messageId.
-    let mut blocks_by_id: HashMap<String, &Value> = HashMap::new();
-    let mut blocks_by_msg: HashMap<String, Vec<&Value>> = HashMap::new();
-    if let Some(raw_blocks) = idb.get("message_blocks") {
-        match raw_blocks {
-            Value::Array(arr) => {
-                for b in arr {
-                    if let Some(bo) = b.as_object() {
-                        if let Some(id) = extract_str(bo, &["id"]) {
-                            blocks_by_id.insert(id, b);
-                        }
-                        if let Some(mid) = extract_str(bo, &["messageId", "message_id"]) {
-                            blocks_by_msg.entry(mid).or_default().push(b);
-                        }
-                    }
-                }
-            }
-            Value::Object(map) => {
-                for (k, b) in map {
-                    blocks_by_id.insert(k.clone(), b);
-                    if let Some(mid) = b
-                        .as_object()
-                        .and_then(|bo| extract_str(bo, &["messageId", "message_id"]))
-                    {
-                        blocks_by_msg.entry(mid).or_default().push(b);
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
+    let format = report.format;
+    let blocks = match tables.get("message_blocks") {
+        Some(table) => index_cherry_blocks(table, format)?,
+        None => BlockIndex::default(),
+    };
 
     // Group separate `indexedDB.messages` records by topicId if present.
-    let mut messages_by_topic: HashMap<String, Vec<&Value>> = HashMap::new();
+    let mut messages_by_topic: HashMap<String, Vec<&RawValue>> = HashMap::new();
     let mut topic_order_from_messages: Vec<String> = Vec::new();
-    if let Some(raw_msgs) = idb.get("messages") {
-        match raw_msgs {
-            Value::Array(arr) => {
-                for m in arr {
-                    if let Some(mo) = m.as_object() {
-                        let tid = extract_str(mo, &["topicId", "topic_id", "conversationId"])
-                            .unwrap_or_else(|| "default-topic".to_owned());
-                        if !messages_by_topic.contains_key(&tid) {
-                            topic_order_from_messages.push(tid.clone());
-                        }
-                        messages_by_topic.entry(tid).or_default().push(m);
+    if let Some(table) = tables.get("messages") {
+        if let Some(messages) = list_items(table, format)? {
+            for raw in messages {
+                if let Some(message) = parse_part(raw, format)?.as_object() {
+                    let tid = extract_str(message, &["topicId", "topic_id", "conversationId"])
+                        .unwrap_or_else(|| "default-topic".to_owned());
+                    if !messages_by_topic.contains_key(&tid) {
+                        topic_order_from_messages.push(tid.clone());
                     }
+                    messages_by_topic.entry(tid).or_default().push(raw);
                 }
             }
-            Value::Object(map) => {
-                for (tid, val) in map {
-                    if let Some(arr) = val.as_array() {
-                        if !messages_by_topic.contains_key(tid) {
-                            topic_order_from_messages.push(tid.clone());
-                        }
-                        let entry = messages_by_topic.entry(tid.clone()).or_default();
-                        for m in arr {
-                            entry.push(m);
-                        }
-                    }
+        } else if let Some(topics) = object_fields(table, format)? {
+            for (tid, list) in topics.iter() {
+                if let Some(messages) = list_items(list, format)? {
+                    topic_order_from_messages.push(tid.to_owned());
+                    messages_by_topic.insert(tid.to_owned(), messages);
                 }
             }
-            _ => {}
         }
     }
 
     let mut out = Vec::new();
     let mut handled_topics: HashSet<String> = HashSet::new();
 
-    if let Some(raw_topics) = idb.get("topics") {
-        let topic_items: Vec<&Value> = match raw_topics {
-            Value::Array(arr) => arr.iter().collect(),
-            Value::Object(map) => map.values().collect(),
-            _ => Vec::new(),
+    if let Some(table) = tables.get("topics") {
+        let topic_items: Vec<&RawValue> = if let Some(items) = list_items(table, format)? {
+            items
+        } else if let Some(topics) = object_fields(table, format)? {
+            topics.iter().map(|(_, raw)| raw).collect()
+        } else {
+            Vec::new()
         };
         for item in topic_items {
+            let item = parse_part(item, format)?;
             let tid = item
                 .as_object()
                 .and_then(|o| extract_str(o, &["id", "topicId"]));
@@ -155,14 +164,9 @@ fn parse_cherry_indexeddb(
             if let Some(ref id) = tid {
                 handled_topics.insert(id.clone());
             }
-            if let Some(conv) = parse_cherry_topic_entry_with_block_index(
-                item,
-                extra_msgs,
-                &blocks_by_id,
-                &blocks_by_msg,
-                ls_topic_names,
-                report,
-            ) {
+            if let Some(conv) =
+                parse_cherry_topic_entry(&item, extra_msgs, &blocks, ls_topic_names, report)?
+            {
                 out.push(conv);
             } else {
                 report.skipped += 1;
@@ -176,7 +180,11 @@ fn parse_cherry_indexeddb(
             continue;
         }
         if let Some(msgs) = messages_by_topic.get(&tid) {
-            let parsed_msgs = parse_cherry_messages(msgs, &blocks_by_id, &blocks_by_msg, report);
+            let mut parsed_msgs = Vec::with_capacity(msgs.len());
+            for raw in msgs {
+                let message = parse_part(raw, format)?;
+                parsed_msgs.extend(parse_cherry_message(&message, &blocks, report)?);
+            }
             let title = ls_topic_names.get(&tid).cloned();
             out.push(ParsedConversation {
                 source_id: Some(tid),
@@ -194,33 +202,14 @@ fn parse_cherry_indexeddb(
 
 fn parse_cherry_topic_entry(
     item: &Value,
-    extra_msgs: Option<&[&Value]>,
-    blocks_by_id: &HashMap<String, &Value>,
+    extra_msgs: Option<&[&RawValue]>,
+    blocks: &BlockIndex<'_>,
     ls_topic_names: &HashMap<String, String>,
     report: &mut ImportReport,
-) -> Option<ParsedConversation> {
-    let empty_msg_blocks: HashMap<String, Vec<&Value>> = HashMap::new();
-    parse_cherry_topic_entry_with_block_index(
-        item,
-        extra_msgs,
-        blocks_by_id,
-        &empty_msg_blocks,
-        ls_topic_names,
-        report,
-    )
-}
-
-fn parse_cherry_topic_entry_with_block_index(
-    item: &Value,
-    extra_msgs: Option<&[&Value]>,
-    blocks_by_id: &HashMap<String, &Value>,
-    blocks_by_msg: &HashMap<String, Vec<&Value>>,
-    ls_topic_names: &HashMap<String, String>,
-    report: &mut ImportReport,
-) -> Option<ParsedConversation> {
+) -> StoreResult<Option<ParsedConversation>> {
     let Some(obj) = item.as_object() else {
         report.push_warning("skipped malformed Cherry Studio topic entry");
-        return None;
+        return Ok(None);
     };
     let source_id = extract_str(obj, &["id", "topicId", "uuid"]);
     let title = extract_str(obj, &["name", "title"]).or_else(|| {
@@ -231,145 +220,161 @@ fn parse_cherry_topic_entry_with_block_index(
     let created_at = parse_timestamp(obj.get("createdAt").or_else(|| obj.get("created_at")));
     let updated_at = parse_timestamp(obj.get("updatedAt").or_else(|| obj.get("updated_at")));
 
-    let embedded: Vec<&Value> = obj
+    let embedded = obj
         .get("messages")
         .and_then(Value::as_array)
-        .map(|a| a.iter().collect())
+        .map(Vec::as_slice)
         .unwrap_or_default();
 
-    let combined: Vec<&Value> = if !embedded.is_empty() {
-        embedded
-    } else if let Some(ext) = extra_msgs {
-        ext.to_vec()
+    let mut parsed_msgs = Vec::new();
+    if embedded.is_empty() {
+        for raw in extra_msgs.unwrap_or_default() {
+            let message = parse_part(raw, report.format)?;
+            parsed_msgs.extend(parse_cherry_message(&message, blocks, report)?);
+        }
     } else {
-        Vec::new()
-    };
-
-    let parsed_msgs = parse_cherry_messages(&combined, blocks_by_id, blocks_by_msg, report);
-    Some(ParsedConversation {
+        for message in embedded {
+            parsed_msgs.extend(parse_cherry_message(message, blocks, report)?);
+        }
+    }
+    Ok(Some(ParsedConversation {
         source_id,
         title,
         created_at,
         updated_at,
         body: ParsedBody::Linear(parsed_msgs),
         warnings: Vec::new(),
-    })
+    }))
 }
 
-fn parse_cherry_messages(
-    raw_msgs: &[&Value],
-    blocks_by_id: &HashMap<String, &Value>,
-    blocks_by_msg: &HashMap<String, Vec<&Value>>,
+fn parse_cherry_message(
+    raw: &Value,
+    blocks: &BlockIndex<'_>,
     report: &mut ImportReport,
-) -> Vec<ParsedMessage> {
-    let mut out = Vec::with_capacity(raw_msgs.len());
-    for rm in raw_msgs {
-        let Some(mobj) = rm.as_object() else {
-            report.push_warning("skipped malformed Cherry Studio message");
-            continue;
-        };
-        let role_raw = mobj.get("role").and_then(Value::as_str).unwrap_or("");
-        let Some(role) = parse_role(role_raw) else {
-            report.push_warning(format!(
-                "skipped Cherry Studio message with unknown role {role_raw:?}"
-            ));
-            continue;
-        };
+) -> StoreResult<Option<ParsedMessage>> {
+    let Some(mobj) = raw.as_object() else {
+        report.push_warning("skipped malformed Cherry Studio message");
+        return Ok(None);
+    };
+    let role_raw = mobj.get("role").and_then(Value::as_str).unwrap_or("");
+    let Some(role) = parse_role(role_raw) else {
+        report.push_warning(format!(
+            "skipped Cherry Studio message with unknown role {role_raw:?}"
+        ));
+        return Ok(None);
+    };
 
-        let msg_id = extract_str(mobj, &["id", "uuid"]);
-        let (text_parts, mut media) = split_media_parts(mobj.get("content"));
-        let (mut content, mut reasoning) = extract_content_and_reasoning(text_parts.as_deref());
+    let msg_id = extract_str(mobj, &["id", "uuid"]);
+    let (text_parts, mut media) = split_media_parts(mobj.get("content"));
+    let (mut content, mut reasoning) = extract_content_and_reasoning(text_parts.as_deref());
 
-        if let Some(explicit_reasoning) = extract_str(
-            mobj,
-            &["reasoning_content", "reasoningContent", "reasoning"],
-        ) && reasoning.is_none()
-        {
-            reasoning = Some(explicit_reasoning);
-        }
-
-        // Resolve Cherry Studio v1.2+ message blocks, embedded or linked by ID.
-        let mut block_values: Vec<&Value> = Vec::new();
-        if let Some(block_refs) = mobj.get("blocks").and_then(Value::as_array) {
-            for br in block_refs {
-                match br {
-                    Value::String(bid) => {
-                        if let Some(&bv) = blocks_by_id.get(bid) {
-                            block_values.push(bv);
-                        }
-                    }
-                    Value::Object(_) => block_values.push(br),
-                    _ => {}
-                }
-            }
-        }
-        if block_values.is_empty()
-            && let Some(mid) = msg_id.as_deref()
-            && let Some(bvs) = blocks_by_msg.get(mid)
-        {
-            block_values.extend(bvs.iter().copied());
-        }
-        let (media_blocks, text_blocks): (Vec<&Value>, Vec<&Value>) =
-            block_values.into_iter().partition(|b| is_media_part(b));
-        media.extend(media_blocks);
-        media.extend(listed_media(mobj, &["files", "images"]));
-
-        // Text blocks only fill in for messages without inline content.
-        if content.trim().is_empty() && !text_blocks.is_empty() {
-            let arr = Value::Array(text_blocks.into_iter().cloned().collect());
-            let (b_text, b_reasoning) = extract_content_and_reasoning(Some(&arr));
-            if !b_text.trim().is_empty() {
-                content = b_text;
-            }
-            if reasoning.is_none() {
-                reasoning = b_reasoning;
-            }
-        }
-        let (content, reasoning) = separate_inline_reasoning(role, content, reasoning);
-        let attachments = media_attachments(
-            "cherrystudio",
-            msg_id.as_deref().unwrap_or(&content),
-            &media,
-        );
-
-        let model_id = if role == Role::Assistant {
-            extract_model_name(mobj.get("model"))
-                .or_else(|| extract_str(mobj, &["modelId", "model_id"]))
-        } else {
-            None
-        };
-        let provider_id = infer_provider(role, model_id.as_deref(), None);
-        let created_at = parse_timestamp(
-            mobj.get("createdAt")
-                .or_else(|| mobj.get("created_at"))
-                .or_else(|| mobj.get("timestamp")),
-        );
-
-        out.push(ParsedMessage {
-            source_id: msg_id,
-            role,
-            content: placeholder_if_empty(content, &attachments),
-            reasoning,
-            model_id,
-            provider_id,
-            created_at,
-            attachments,
-        });
+    if let Some(explicit_reasoning) = extract_str(
+        mobj,
+        &["reasoning_content", "reasoningContent", "reasoning"],
+    ) && reasoning.is_none()
+    {
+        reasoning = Some(explicit_reasoning);
     }
-    out
+
+    // Resolve Cherry Studio v1.2+ message blocks, embedded or linked by ID.
+    let mut linked_blocks: Vec<Cow<'_, Value>> = Vec::new();
+    if let Some(block_refs) = mobj.get("blocks").and_then(Value::as_array) {
+        // Every linked block is copied, so a prepared file could fill the memory by naming
+        // one large block many times.
+        let mut linked_ids = HashSet::new();
+        for br in block_refs {
+            match br {
+                Value::String(id) => {
+                    if let Some(raw) = blocks.by_id.get(id)
+                        && linked_ids.insert(id.as_str())
+                    {
+                        linked_blocks.push(Cow::Owned(parse_part(raw, report.format)?));
+                    }
+                }
+                Value::Object(_) => linked_blocks.push(Cow::Borrowed(br)),
+                _ => {}
+            }
+        }
+    }
+    if linked_blocks.is_empty()
+        && let Some(id) = msg_id.as_deref()
+        && let Some(rows) = blocks.by_message.get(id)
+    {
+        for raw in rows {
+            linked_blocks.push(Cow::Owned(parse_part(raw, report.format)?));
+        }
+    }
+    let (media_blocks, text_blocks): (Vec<&Value>, Vec<&Value>) = linked_blocks
+        .iter()
+        .map(Cow::as_ref)
+        .partition(|b| is_media_part(b));
+    media.extend(media_blocks);
+    media.extend(listed_media(mobj, &["files", "images"]));
+
+    // Text blocks only fill in for messages without inline content.
+    if content.trim().is_empty() && !text_blocks.is_empty() {
+        let arr = Value::Array(text_blocks.into_iter().cloned().collect());
+        let (b_text, b_reasoning) = extract_content_and_reasoning(Some(&arr));
+        if !b_text.trim().is_empty() {
+            content = b_text;
+        }
+        if reasoning.is_none() {
+            reasoning = b_reasoning;
+        }
+    }
+    let (content, reasoning) = separate_inline_reasoning(role, content, reasoning);
+    let attachments = media_attachments(
+        "cherrystudio",
+        msg_id.as_deref().unwrap_or(&content),
+        &media,
+    );
+
+    let model_id = if role == Role::Assistant {
+        extract_model_name(mobj.get("model"))
+            .or_else(|| extract_str(mobj, &["modelId", "model_id"]))
+    } else {
+        None
+    };
+    let provider_id = infer_provider(role, model_id.as_deref(), None);
+    let created_at = parse_timestamp(
+        mobj.get("createdAt")
+            .or_else(|| mobj.get("created_at"))
+            .or_else(|| mobj.get("timestamp")),
+    );
+
+    Ok(Some(ParsedMessage {
+        source_id: msg_id,
+        role,
+        content: placeholder_if_empty(content, &attachments),
+        reasoning,
+        model_id,
+        provider_id,
+        created_at,
+        attachments,
+    }))
 }
 
 fn extract_cherry_localstorage_topic_names(
-    root: &serde_json::Map<String, Value>,
-) -> HashMap<String, String> {
+    root: &RawFields<'_>,
+    format: ImportSourceFormat,
+) -> StoreResult<HashMap<String, String>> {
+    let storage = match root.get("localStorage") {
+        Some(storage) => object_fields(storage, format)?,
+        None => None,
+    };
+    let snapshot = match storage.and_then(|fields| fields.get("persist:cherry-studio")) {
+        Some(snapshot) => parse_part(snapshot, format)?,
+        None => Value::Null,
+    };
+    Ok(snapshot
+        .as_str()
+        .map(topic_names_from_snapshot)
+        .unwrap_or_default())
+}
+
+fn topic_names_from_snapshot(snapshot: &str) -> HashMap<String, String> {
     let mut names = HashMap::new();
-    let Some(ls) = root.get("localStorage").and_then(Value::as_object) else {
-        return names;
-    };
-    let Some(persist_raw) = ls.get("persist:cherry-studio").and_then(Value::as_str) else {
-        return names;
-    };
-    let Ok(Value::Object(persist)) = serde_json::from_str::<Value>(persist_raw) else {
+    let Ok(Value::Object(persist)) = serde_json::from_str::<Value>(snapshot) else {
         return names;
     };
     let Some(assistants_raw) = persist.get("assistants").and_then(Value::as_str) else {
