@@ -384,10 +384,9 @@ pub(super) async fn handle_add_knowledge_folder(state: &Arc<EngineState>, path: 
 
 pub(super) async fn handle_remove_knowledge_folder(state: &Arc<EngineState>, folder_id: String) {
     let store = Arc::clone(&state.store);
-    match tokio::task::spawn_blocking(move || store.remove_knowledge_folder(&folder_id)).await {
-        Ok(Ok(_)) => {
-            state.emit_knowledge_folders_updated().await;
-        }
+    let fid = folder_id.clone();
+    match tokio::task::spawn_blocking(move || store.remove_knowledge_folder(&fid)).await {
+        Ok(Ok(_)) => {}
         Ok(Err(err)) => {
             state.notify(
                 NotificationLevel::Error,
@@ -397,6 +396,12 @@ pub(super) async fn handle_remove_knowledge_folder(state: &Arc<EngineState>, fol
         }
         Err(err) => tracing::error!(error = %err, "remove_knowledge_folder panicked"),
     }
+    // Also after a failure: the folder still exists, so it must be shown again
+    // before it can be searched again.
+    state.emit_knowledge_folders_updated().await;
+    state
+        .lock_knowledge_folders_being_removed()
+        .remove(&folder_id);
 }
 
 pub(super) async fn handle_toggle_knowledge_folder(
@@ -645,8 +650,22 @@ impl EngineState {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Keeps a folder out of every search until its queued removal has run.
+    pub(super) fn exclude_knowledge_folder_being_removed(&self, folder_id: &str) {
+        self.lock_knowledge_folders_being_removed()
+            .insert(folder_id.to_owned());
+    }
+
+    fn lock_knowledge_folders_being_removed(&self) -> std::sync::MutexGuard<'_, HashSet<String>> {
+        // A poisoned set is still valid, as for the unsaved exclusions.
+        self.knowledge_folders_being_removed
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// Folders the conversation retrieves from, without those it turned off but
-    /// could not save. Reads SQLite, so call it on a blocking thread.
+    /// could not save and those being removed. Reads SQLite, so call it on a
+    /// blocking thread.
     pub(super) fn selected_knowledge_folder_ids_blocking(
         &self,
         conversation_id: ConversationId,
@@ -658,12 +677,16 @@ impl EngineState {
         if !exclusions.is_empty() {
             ids.retain(|id| !exclusions.contains(&(conversation_id, id.clone())));
         }
+        drop(exclusions);
+        let being_removed = self.lock_knowledge_folders_being_removed();
+        ids.retain(|id| !being_removed.contains(id));
         Ok(ids)
     }
 
     /// Tells the user that knowledge excerpts are about to be sent to a provider
     /// outside this device, on every such turn until they have closed the notice.
-    /// Does nothing for loopback providers.
+    /// Does nothing for loopback base URLs, although a gateway there can still
+    /// pass the excerpts on: only the address is known.
     async fn disclose_remote_knowledge_use(self: &Arc<Self>, provider: &ProviderConfig) {
         if is_loopback_base_url(provider.kind, &provider.base_url) {
             return;
@@ -746,7 +769,8 @@ pub(super) async fn inject_knowledge_context(
         return true;
     }
 
-    // Resolve the selection once so every query below uses the same folders.
+    // The queries below search at most these folders. The selection is read again
+    // before the search, because embedding the query can take long.
     let state_check = Arc::clone(state);
     let selected = tokio::task::spawn_blocking(move || {
         let ids = state_check.selected_knowledge_folder_ids_blocking(conversation_id)?;
@@ -754,7 +778,7 @@ pub(super) async fn inject_knowledge_context(
         Ok::<_, shale_store::StoreError>(has_chunks.then_some(ids))
     })
     .await;
-    let folder_ids = match selected {
+    let mut folder_ids = match selected {
         Ok(Ok(Some(ids))) => ids,
         Ok(Ok(None)) => return true,
         Ok(Err(err)) => {
@@ -819,8 +843,14 @@ pub(super) async fn inject_knowledge_context(
         None
     };
 
-    let store = Arc::clone(&state.store);
+    let state_search = Arc::clone(state);
     match tokio::task::spawn_blocking(move || {
+        let store = &state_search.store;
+        // Leave out a folder that was turned off or removed during the embedding.
+        // One turned on meanwhile counts from the next message.
+        let still_selected =
+            state_search.selected_knowledge_folder_ids_blocking(conversation_id)?;
+        folder_ids.retain(|id| still_selected.contains(id));
         let sem_ref = semantic_query
             .as_ref()
             .map(|(model, vec)| (model.as_str(), vec.as_slice()));
@@ -834,7 +864,7 @@ pub(super) async fn inject_knowledge_context(
         let folder_names = if cited.passages.is_empty() {
             HashMap::new()
         } else {
-            knowledge_folder_names(&store)
+            knowledge_folder_names(store)
         };
         Ok::<_, shale_store::StoreError>((cited, folder_names))
     })

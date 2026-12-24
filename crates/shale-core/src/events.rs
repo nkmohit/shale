@@ -966,7 +966,8 @@ pub enum CoreEvent {
     ConversationKnowledgeOverridesUpdated {
         overrides: Vec<ConversationKnowledgeOverride>,
     },
-    /// Knowledge excerpts are about to be sent to a provider outside this device.
+    /// Knowledge excerpts are about to be sent to a provider whose base URL is not
+    /// on loopback. A loopback program that passes them on cannot be recognized.
     /// Repeated for each such turn until [`AppCommand::AcknowledgeKnowledgeDisclosure`]
     /// is saved.
     KnowledgeDisclosureRequired { provider_name: String },

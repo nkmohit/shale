@@ -503,6 +503,9 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             });
         }
         AppCommand::RemoveKnowledgeFolder { folder_id } => {
+            // The removal waits for a running index, but no message sent from now
+            // on may search the folder, which is already gone from the interface.
+            state.exclude_knowledge_folder_being_removed(&folder_id);
             let s = Arc::clone(state);
             state.enqueue_lane(LaneKey::Knowledge, async move {
                 handle_remove_knowledge_folder(&s, folder_id).await;

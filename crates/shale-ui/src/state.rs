@@ -3571,7 +3571,7 @@ impl ShaleUiState {
                     NotificationLevel::Warning,
                     "Knowledge Excerpts Leave This Device",
                     format!(
-                        "Matching excerpts from the knowledge folders enabled in this chat are sent to {provider_name} with your messages. Turn folders off in the composer, or turn off Knowledge RAG, to stop this."
+                        "Matching excerpts from the knowledge folders that are on in a chat are sent to {provider_name} with your messages. To stop this in every chat, turn off Knowledge RAG. The composer changes folders only for the open chat. Settings > Data sets the default for all chats."
                     ),
                     None,
                 );

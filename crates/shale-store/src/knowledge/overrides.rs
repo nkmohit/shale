@@ -1,6 +1,6 @@
 //! Per-conversation knowledge folder selection layered over the folder defaults.
 
-use rusqlite::{OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, params};
 use shale_core::{ConversationId, ConversationKnowledgeOverride};
 
 use crate::db::Store;
@@ -101,23 +101,21 @@ impl Store {
                 .collect()
         })
     }
+}
 
-    /// Copies one conversation's folder overrides to another, so a fork keeps
-    /// the same knowledge scope as its source.
-    pub fn copy_conversation_knowledge_overrides(
-        &self,
-        source: ConversationId,
-        target: ConversationId,
-    ) -> StoreResult<()> {
-        self.with_conn(|conn| {
-            conn.execute(
-                "INSERT OR REPLACE INTO conversation_knowledge_folders (conversation_id, folder_id, enabled)
-                 SELECT ?2, folder_id, enabled
-                 FROM conversation_knowledge_folders
-                 WHERE conversation_id = ?1",
-                params![source.to_string(), target.to_string()],
-            )?;
-            Ok(())
-        })
-    }
+/// Copies one conversation's folder overrides to another, so a fork keeps the
+/// same knowledge scope as its source.
+pub(crate) fn copy_conversation_knowledge_overrides_tx(
+    conn: &Connection,
+    source: ConversationId,
+    target: ConversationId,
+) -> StoreResult<()> {
+    conn.execute(
+        "INSERT OR REPLACE INTO conversation_knowledge_folders (conversation_id, folder_id, enabled)
+         SELECT ?2, folder_id, enabled
+         FROM conversation_knowledge_folders
+         WHERE conversation_id = ?1",
+        params![source.to_string(), target.to_string()],
+    )?;
+    Ok(())
 }

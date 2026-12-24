@@ -48,6 +48,8 @@ pub use embeddings::{
 };
 pub use security::{is_sensitive_file_name, redact_secrets};
 
+pub(crate) use overrides::copy_conversation_knowledge_overrides_tx;
+
 /// Dimensionality of the built-in 256-dim lexical feature-hashed vector
 /// (signed FNV-1a token/n-gram hashing, not a learned neural embedding).
 pub const EMBEDDING_DIM: usize = 256;

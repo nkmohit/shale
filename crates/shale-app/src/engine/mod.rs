@@ -434,6 +434,8 @@ struct EngineState {
     /// Folders turned off for a conversation whose choice could not be saved.
     /// They stay excluded from its retrieval until a later choice is saved.
     unsaved_knowledge_exclusions: Mutex<HashSet<(ConversationId, String)>>,
+    /// Folders whose removal is queued or running. No conversation searches them.
+    knowledge_folders_being_removed: Mutex<HashSet<String>>,
 }
 
 /// Background application engine wiring `shale-store`, `shale-providers`, and `shale-mcp`.
@@ -520,6 +522,7 @@ impl ShaleEngine {
             rss_bytes: Arc::clone(&rss_bytes),
             knowledge_override_emit_lock: tokio::sync::Mutex::new(()),
             unsaved_knowledge_exclusions: Mutex::new(HashSet::new()),
+            knowledge_folders_being_removed: Mutex::new(HashSet::new()),
         });
 
         // Background RSS sampler task (runs off UI thread).

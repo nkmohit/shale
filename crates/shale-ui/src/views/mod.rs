@@ -3524,8 +3524,17 @@ impl ShaleRootView {
             }
             MentionEntry::AttachKnowledgeFolder { folder_id, .. } => {
                 self.strip_active_mention_from_composer(&val, trigger.as_ref(), window, cx);
-                self.state.knowledge_rag_enabled = true;
                 self.set_knowledge_folder_active(&folder_id, true, cx);
+                // Knowledge RAG is one setting for every chat, so choosing a folder
+                // for this chat must not switch it back on.
+                if !self.state.knowledge_rag_enabled {
+                    self.state.push_notification(
+                        NotificationLevel::Warning,
+                        "Knowledge RAG Is Off",
+                        "This folder is not searched until you turn on Knowledge RAG, which applies to every chat.",
+                    );
+                    self.ensure_toast_timer(cx);
+                }
             }
             MentionEntry::AddLocalFolder => {
                 self.strip_active_mention_from_composer(&val, trigger.as_ref(), window, cx);

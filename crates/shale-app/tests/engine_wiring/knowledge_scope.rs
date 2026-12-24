@@ -78,6 +78,11 @@ impl Workspace {
     /// Sends [`QUESTION`] and returns the cited files plus the number of remote
     /// disclosure notices seen before the turn ended, successfully or not.
     async fn ask(&mut self, conversation_id: ConversationId) -> (BTreeSet<String>, usize) {
+        self.send_question(conversation_id);
+        self.answer(conversation_id).await
+    }
+
+    fn send_question(&self, conversation_id: ConversationId) {
         self.handle
             .send(AppCommand::SendMessage {
                 conversation_id,
@@ -91,6 +96,10 @@ impl Workspace {
                 use_knowledge: true,
             })
             .unwrap();
+    }
+
+    /// Waits for the end of the turn that [`Workspace::send_question`] started.
+    async fn answer(&mut self, conversation_id: ConversationId) -> (BTreeSet<String>, usize) {
         let mut cited = BTreeSet::new();
         let mut disclosures = 0;
         recv_until(&mut self.rx, Duration::from_secs(20), |ev| match ev {
@@ -118,6 +127,71 @@ impl Workspace {
         })
         .await;
         (cited, disclosures)
+    }
+}
+
+/// An embedding server that answers with equal vectors, but only while it is not
+/// held. A held request keeps a reindex or a chat turn waiting.
+struct EmbeddingServer {
+    held: tokio::sync::watch::Sender<bool>,
+    requests: mpsc::UnboundedReceiver<()>,
+    task: tokio::task::JoinHandle<()>,
+}
+
+impl EmbeddingServer {
+    /// Starts the server and selects it in the saved preferences of `store`.
+    async fn start(store: &Store, held: bool) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let preferences = AppPreferences {
+            knowledge_embeddings: shale_core::KnowledgeEmbeddingConfig {
+                enabled: true,
+                endpoint_url: format!("http://{}/v1", listener.local_addr().unwrap()),
+                model: "held-embed".into(),
+            },
+            ..AppPreferences::default()
+        };
+        store
+            .set_setting_json("ui.preferences.v1", &preferences)
+            .unwrap();
+        let (request_tx, requests) = mpsc::unbounded_channel();
+        let (held, held_rx) = tokio::sync::watch::channel(held);
+        let task = tokio::spawn(async move {
+            while let Ok((mut socket, _)) = listener.accept().await {
+                let request_tx = request_tx.clone();
+                let mut held_rx = held_rx.clone();
+                tokio::spawn(async move {
+                    let (_, _, body) = read_http_request(&mut socket).await;
+                    let _ = request_tx.send(());
+                    if held_rx.wait_for(|held| !held).await.is_err() {
+                        return;
+                    }
+                    let body: serde_json::Value = serde_json::from_str(&body).unwrap();
+                    let inputs = body["input"].as_array().map_or(1, Vec::len);
+                    let data: Vec<_> = (0..inputs)
+                        .map(|index| serde_json::json!({ "index": index, "embedding": [1.0, 0.5] }))
+                        .collect();
+                    let payload = serde_json::json!({ "data": data }).to_string();
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{payload}",
+                        payload.len(),
+                    );
+                    let _ = socket.write_all(response.as_bytes()).await;
+                    let _ = socket.shutdown().await;
+                });
+            }
+        });
+        Self {
+            held,
+            requests,
+            task,
+        }
+    }
+
+    async fn next_request(&mut self) {
+        tokio::time::timeout(Duration::from_secs(20), self.requests.recv())
+            .await
+            .expect("embeddings must be requested")
+            .unwrap();
     }
 }
 
@@ -244,42 +318,14 @@ async fn folder_choices_made_while_indexing_hold_for_the_next_send_and_afterward
     let chat = ws.new_conversation();
     let follows_defaults = ws.new_conversation();
 
-    // An embedding server that holds every request until `release` closes, which
-    // keeps the reindex of `beta` running for as long as the test needs.
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let preferences = AppPreferences {
-        knowledge_embeddings: shale_core::KnowledgeEmbeddingConfig {
-            enabled: true,
-            endpoint_url: format!("http://{}/v1", listener.local_addr().unwrap()),
-            model: "held-embed".into(),
-        },
-        ..AppPreferences::default()
-    };
-    ws.store
-        .set_setting_json("ui.preferences.v1", &preferences)
-        .unwrap();
-    let (request_tx, mut request_rx) = mpsc::unbounded_channel();
-    let (release, released) = tokio::sync::watch::channel(());
-    let embed_server = tokio::spawn(async move {
-        while let Ok((socket, _)) = listener.accept().await {
-            let _ = request_tx.send(());
-            let mut released = released.clone();
-            tokio::spawn(async move {
-                // Resolves with an error once `release` is dropped.
-                let _ = released.changed().await;
-                drop(socket);
-            });
-        }
-    });
+    // Keeps the reindex of `beta` running for as long as the test needs.
+    let mut embeddings = EmbeddingServer::start(&ws.store, true).await;
     ws.handle
         .send(AppCommand::ReindexKnowledgeFolder {
             folder_id: beta.clone(),
         })
         .unwrap();
-    tokio::time::timeout(Duration::from_secs(20), request_rx.recv())
-        .await
-        .expect("the reindex must request embeddings")
-        .unwrap();
+    embeddings.next_request().await;
 
     // Settings turns `alpha` on and `beta` off by default; this chat wants the opposite.
     for (folder_id, enabled) in [(&alpha, true), (&beta, false)] {
@@ -300,7 +346,7 @@ async fn folder_choices_made_while_indexing_hold_for_the_next_send_and_afterward
     let saved = ws.store.list_conversation_knowledge_overrides().unwrap();
     assert_eq!(saved.len(), 2, "both choices must be saved: {saved:?}");
 
-    drop(release);
+    embeddings.held.send_replace(false);
     let store = Arc::clone(&ws.store);
     wait_until("the new defaults are saved", || {
         store.get_knowledge_folder(&alpha).unwrap().enabled
@@ -311,6 +357,109 @@ async fn folder_choices_made_while_indexing_hold_for_the_next_send_and_afterward
     assert_eq!(ws.ask(follows_defaults).await.0, files(&["alpha.md"]));
 
     ws.handle.shutdown();
-    embed_server.abort();
+    embeddings.task.abort();
+    mock.abort();
+}
+
+/// Removing a folder waits for a running index, but the folder is gone from the
+/// interface at once, so messages sent in the meantime must not search it.
+#[tokio::test]
+async fn folder_removed_while_another_is_indexed_is_not_searched_anymore() {
+    let dir = tempdir().unwrap();
+    let (url, captured, mock) = spawn_capturing_openai_mock("scope-model", "ok").await;
+    let mut ws = workspace(dir.path(), url).await;
+    let (alpha, beta) = (ws.alpha.clone(), ws.beta.clone());
+    let chat = ws.new_conversation();
+    let mut embeddings = EmbeddingServer::start(&ws.store, true).await;
+    ws.handle
+        .send(AppCommand::ReindexKnowledgeFolder { folder_id: beta })
+        .unwrap();
+    embeddings.next_request().await;
+
+    ws.handle
+        .send(AppCommand::RemoveKnowledgeFolder {
+            folder_id: alpha.clone(),
+        })
+        .unwrap();
+    assert_eq!(ws.ask(chat).await.0, files(&["beta.md"]));
+    let body = captured.lock().unwrap().last().unwrap().body.clone();
+    assert!(body.contains("described by beta") && !body.contains("described by alpha"));
+    assert!(
+        ws.store.get_knowledge_folder(&alpha).is_ok(),
+        "the message must have been answered before the removal ran"
+    );
+
+    embeddings.held.send_replace(false);
+    let store = Arc::clone(&ws.store);
+    wait_until("the folder is removed", || {
+        store.get_knowledge_folder(&alpha).is_err()
+    })
+    .await;
+    assert_eq!(ws.ask(chat).await.0, files(&["beta.md"]));
+
+    ws.handle.shutdown();
+    embeddings.task.abort();
+    mock.abort();
+}
+
+/// Embedding the query can take long, so a folder that is turned off or removed
+/// in that time must stay out of the message that is waiting.
+#[tokio::test]
+async fn folder_turned_off_or_removed_during_query_embedding_is_not_sent() {
+    let dir = tempdir().unwrap();
+    let (url, captured, mock) = spawn_capturing_openai_mock("scope-model", "ok").await;
+    let mut ws = workspace(dir.path(), url).await;
+    let (alpha, beta) = (ws.alpha.clone(), ws.beta.clone());
+    let chat = ws.new_conversation();
+    let mut embeddings = EmbeddingServer::start(&ws.store, false).await;
+    for folder_id in [&alpha, &beta] {
+        ws.handle
+            .send(AppCommand::ReindexKnowledgeFolder {
+                folder_id: folder_id.clone(),
+            })
+            .unwrap();
+        recv_until(&mut ws.rx, Duration::from_secs(20), |ev| {
+            matches!(ev, CoreEvent::KnowledgeFolderIndexed { .. }).then_some(())
+        })
+        .await;
+        embeddings.next_request().await;
+    }
+
+    embeddings.held.send_replace(true);
+    ws.send_question(chat);
+    embeddings.next_request().await;
+    ws.set_folder(chat, &alpha, Some(false));
+    let store = Arc::clone(&ws.store);
+    wait_until("the choice is saved", || {
+        !store
+            .list_conversation_knowledge_overrides()
+            .unwrap()
+            .is_empty()
+    })
+    .await;
+    embeddings.held.send_replace(false);
+    assert_eq!(ws.answer(chat).await.0, files(&["beta.md"]));
+    let body = captured.lock().unwrap().last().unwrap().body.clone();
+    assert!(body.contains("described by beta") && !body.contains("described by alpha"));
+
+    embeddings.held.send_replace(true);
+    ws.send_question(chat);
+    embeddings.next_request().await;
+    ws.handle
+        .send(AppCommand::RemoveKnowledgeFolder {
+            folder_id: beta.clone(),
+        })
+        .unwrap();
+    wait_until("the folder is removed", || {
+        store.get_knowledge_folder(&beta).is_err()
+    })
+    .await;
+    embeddings.held.send_replace(false);
+    assert_eq!(ws.answer(chat).await.0, files(&[]));
+    let body = captured.lock().unwrap().last().unwrap().body.clone();
+    assert!(!body.contains("described by"));
+
+    ws.handle.shutdown();
+    embeddings.task.abort();
     mock.abort();
 }

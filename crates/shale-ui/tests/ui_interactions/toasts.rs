@@ -638,7 +638,9 @@ fn issue_460_knowledge_disclosure_stays_until_closed_and_records_it(cx: &mut Tes
             v.apply_core_event(notice("First"), window, cx);
             v.apply_core_event(notice("Second"), window, cx);
             assert_eq!(v.state().notifications.len(), 1);
-            assert!(v.state().notifications[0].message.contains("Second"));
+            let message = &v.state().notifications[0].message;
+            assert!(message.contains("Second"));
+            assert!(message.contains("only for the open chat"));
 
             // Neither time nor newer toasts remove it.
             assert!(!v.state_mut().advance_notification_timers(3_600_000));

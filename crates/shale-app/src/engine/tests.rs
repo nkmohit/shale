@@ -216,6 +216,7 @@ pub(super) fn test_engine_state() -> (Arc<EngineState>, mpsc::UnboundedReceiver<
         cost_cache: Mutex::new(None),
         knowledge_override_emit_lock: tokio::sync::Mutex::new(()),
         unsaved_knowledge_exclusions: Mutex::new(HashSet::new()),
+        knowledge_folders_being_removed: Mutex::new(HashSet::new()),
         rss_bytes: Arc::new(AtomicU64::new(0)),
     });
     (state, event_rx)

@@ -1,7 +1,7 @@
 //! Per-conversation knowledge folder selection (#460).
 
 use super::*;
-use shale_core::ConversationId;
+use shale_core::{ConversationId, ConversationTree};
 
 /// Indexes folders `alpha` and `beta`, both containing `SHARED_TOKEN`.
 fn index_two_folders(store: &Store, root: &Path) -> (String, String) {
@@ -83,11 +83,9 @@ fn overrides_are_isolated_follow_defaults_and_cascade() {
     store.toggle_knowledge_folder(&alpha, false).unwrap();
     assert!(retrieved_paths(&store, first).is_empty());
 
-    let copy = new_conversation(&store);
-    store
-        .copy_conversation_knowledge_overrides(second, copy)
-        .unwrap();
-    assert_eq!(retrieved_paths(&store, copy), ["beta.md"]);
+    let fork = ConversationTree::new(Conversation::new("Fork"));
+    store.save_fork(&fork, second).unwrap();
+    assert_eq!(retrieved_paths(&store, fork.conversation().id), ["beta.md"]);
 
     // Deleting either side removes its overrides.
     store.delete_conversation(second).unwrap();
@@ -108,6 +106,33 @@ fn overrides_are_isolated_follow_defaults_and_cascade() {
     ));
     assert!(matches!(
         store.set_conversation_knowledge_folder(first, "missing", Some(true)),
+        Err(StoreError::NotFound { .. })
+    ));
+}
+
+#[test]
+fn a_fork_is_not_saved_without_the_folder_choices_of_its_source() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("fork.db");
+    let store = Store::open(&db_path, Arc::new(MemorySecretStore::new())).unwrap();
+    let (alpha, _) = index_two_folders(&store, dir.path());
+    let source = new_conversation(&store);
+    store
+        .set_conversation_knowledge_folder(source, &alpha, Some(false))
+        .unwrap();
+    // Makes copying the choices fail after the fork itself was written.
+    Connection::open(&db_path)
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER fail_copy BEFORE INSERT ON conversation_knowledge_folders
+             BEGIN SELECT RAISE(ABORT, 'copy failed'); END;",
+        )
+        .unwrap();
+
+    let fork = ConversationTree::new(Conversation::new("Fork"));
+    assert!(store.save_fork(&fork, source).is_err());
+    assert!(matches!(
+        store.get_conversation(fork.conversation().id),
         Err(StoreError::NotFound { .. })
     ));
 }

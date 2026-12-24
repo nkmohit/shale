@@ -321,17 +321,7 @@ pub(super) async fn handle_fork_conversation(
                 msg.status = MessageStatus::Cancelled;
             }
         }
-        task_state.store.save_tree(&forked)?;
-        let forked_id = forked.conversation().id;
-        if let Err(err) = task_state
-            .store
-            .copy_conversation_knowledge_overrides(conversation_id, forked_id)
-        {
-            // A fork without its source's overrides could send excerpts from a
-            // folder that was turned off there, so do not keep it.
-            task_state.store.delete_conversation(forked_id)?;
-            return Err(err);
-        }
+        task_state.store.save_fork(&forked, conversation_id)?;
         Ok::<_, shale_store::StoreError>((source_for_cache, forked))
     })
     .await

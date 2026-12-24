@@ -1548,6 +1548,9 @@ impl ShaleRootView {
                                     ),
                             )
                             .when(!self.state.knowledge_folders.is_empty(), |this| {
+                                // With no folder on in this chat, the button still
+                                // shows the setting ("0" or "Off"), because a click
+                                // changes it for every chat.
                                 let active_rag = rag_enabled && enabled_folder_count > 0;
                                 this.child(
                                     div()
@@ -1557,6 +1560,9 @@ impl ShaleRootView {
                                             format!(
                                                 "Knowledge RAG enabled ({enabled_folder_count})"
                                             )
+                                        } else if rag_enabled {
+                                            "Knowledge RAG enabled, no folder on in this chat"
+                                                .into()
                                         } else {
                                             "Knowledge RAG disabled".into()
                                         })
@@ -1630,7 +1636,7 @@ impl ShaleRootView {
                                                     p.muted_foreground
                                                 })
                                                 .whitespace_nowrap()
-                                                .child(if active_rag {
+                                                .child(if rag_enabled {
                                                     format!("{enabled_folder_count}")
                                                 } else {
                                                     "Off".into()
