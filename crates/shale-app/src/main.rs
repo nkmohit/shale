@@ -196,9 +196,11 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
             shale_ui::register_app_menus(cx);
             apply_shale_dark(cx);
 
-            install_quit_hooks(cx, &app_shutdown);
+            let hotkey_router = HotkeyWindowRouter::default();
+
+            install_quit_hooks(cx, &app_shutdown, &hotkey_router);
             #[cfg(unix)]
-            quit_on_termination_signal(cx, &app_shutdown, termination_signal);
+            quit_on_termination_signal(cx, &app_shutdown, &hotkey_router, termination_signal);
 
             spawn_hotkey_request_loop(
                 cx,
@@ -206,8 +208,6 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
                 request_hotkey,
                 app_shutdown.ui_stop_token(),
             );
-
-            let hotkey_router = HotkeyWindowRouter::default();
 
             spawn_secondary_window_loop(
                 cx,

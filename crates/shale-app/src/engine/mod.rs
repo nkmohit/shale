@@ -31,7 +31,7 @@ mod turns;
 mod tests;
 
 pub use mcp::{clear_pause_after_tool_persist, pause_after_tool_persist};
-pub use settings::persisted_quick_ask_shortcut;
+pub use settings::{persisted_quick_ask_shortcut, save_preference_changes_after_shutdown};
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;

@@ -350,8 +350,21 @@ pub struct ArenaColumnBadges {
 #[derive(Debug, Clone)]
 pub struct UnconfirmedPreference {
     pub change: PreferenceChange,
-    /// `false` while the change waits for a pause in typing.
-    pub sent: bool,
+    pub progress: PreferenceSaveProgress,
+    /// When the user made the change, to order the changes of several windows.
+    pub changed_at: std::time::Instant,
+}
+
+/// How far an [`UnconfirmedPreference`] got on its way to the store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreferenceSaveProgress {
+    /// Waits for a pause in typing.
+    Waiting,
+    /// Sent to the engine, which has not answered yet.
+    Sent,
+    /// The engine could not save it. The window keeps showing it and sends it again with the
+    /// next change, but a value stored later by another window is newer and replaces it.
+    Failed,
 }
 
 /// Queued outgoing message awaiting a persisted conversation ID from [`CoreEvent::ConversationLoaded`].
@@ -1827,6 +1840,8 @@ pub struct ShaleUiState {
     /// Changes made here that win over `PreferencesLoaded` until one of them carries the
     /// new value. Another window's save would otherwise undo text still being typed.
     pub unconfirmed_preferences: Vec<UnconfirmedPreference>,
+    /// The stored preferences as last received, without this window's unconfirmed changes.
+    pub last_loaded_preferences: Option<Box<AppPreferences>>,
     pub pending_conversation_id: Option<ConversationId>,
     pub awaiting_new_conversation: bool,
     pub auto_title_conversations: bool,
@@ -2004,6 +2019,7 @@ impl Default for ShaleUiState {
             conversations_loaded: false,
             preferences_hydrated: false,
             unconfirmed_preferences: Vec::new(),
+            last_loaded_preferences: None,
             pending_conversation_id: None,
             awaiting_new_conversation: false,
             auto_title_conversations: true,
@@ -2848,8 +2864,15 @@ impl ShaleUiState {
         }
         self.model_params = preset.default_params.clone();
         // The preset replaces these, so an edit still waiting to be saved is void.
-        self.unconfirmed_preferences
-            .retain(|pending| matches!(pending.change, PreferenceChange::ShowTimestamps(_)));
+        self.unconfirmed_preferences.retain(|pending| {
+            !matches!(
+                pending.change,
+                PreferenceChange::SystemPrompt(_)
+                    | PreferenceChange::MaxTokens(_)
+                    | PreferenceChange::Temperature(_)
+                    | PreferenceChange::TopP(_)
+            )
+        });
         if self.model_params.system_prompt.is_none() && !preset.system_prompt.is_empty() {
             self.model_params.system_prompt = Some(preset.system_prompt.clone());
         }
@@ -2863,6 +2886,9 @@ impl ShaleUiState {
                 self.model_params.system_prompt.clone_from(prompt);
             }
             PreferenceChange::MaxTokens(limit) => self.model_params.max_tokens = *limit,
+            PreferenceChange::Temperature(temperature) => {
+                self.model_params.temperature = *temperature;
+            }
             PreferenceChange::TopP(top_p) => self.model_params.top_p = *top_p,
             PreferenceChange::ShowTimestamps(show) => self.show_timestamps = *show,
         }
@@ -2871,17 +2897,19 @@ impl ShaleUiState {
             .retain(|pending| std::mem::discriminant(&pending.change) != setting);
         self.unconfirmed_preferences.push(UnconfirmedPreference {
             change,
-            sent: false,
+            progress: PreferenceSaveProgress::Waiting,
+            changed_at: std::time::Instant::now(),
         });
     }
 
-    /// Returns the queued preference changes that were not sent yet and marks them as sent.
+    /// Returns the preference changes to send now and marks them as sent. Includes changes
+    /// that could not be saved before, so that they are saved with the next one that can.
     pub fn take_unsent_preference_changes(&mut self) -> Vec<PreferenceChange> {
         self.unconfirmed_preferences
             .iter_mut()
-            .filter(|pending| !pending.sent)
+            .filter(|pending| pending.progress != PreferenceSaveProgress::Sent)
             .map(|pending| {
-                pending.sent = true;
+                pending.progress = PreferenceSaveProgress::Sent;
                 pending.change.clone()
             })
             .collect()
@@ -3515,8 +3543,23 @@ impl ShaleUiState {
             }
             CoreEvent::PreferencesLoaded { mut preferences } => {
                 preferences.sanitize();
-                self.unconfirmed_preferences
-                    .retain(|pending| !pending.sent || !pending.change.is_applied_in(&preferences));
+                let previously_loaded = self
+                    .last_loaded_preferences
+                    .replace(Box::new(preferences.clone()));
+                self.unconfirmed_preferences.retain(|pending| {
+                    let change = &pending.change;
+                    match pending.progress {
+                        PreferenceSaveProgress::Waiting => true,
+                        PreferenceSaveProgress::Sent => !change.is_applied_in(&preferences),
+                        // Only an unchanged stored value leaves the unsaved one in place.
+                        PreferenceSaveProgress::Failed => {
+                            !change.is_applied_in(&preferences)
+                                && previously_loaded.as_deref().is_some_and(|previous| {
+                                    change.value_in(previous).is_applied_in(&preferences)
+                                })
+                        }
+                    }
+                });
                 for pending in &self.unconfirmed_preferences {
                     pending.change.apply_to(&mut preferences);
                 }
@@ -3569,6 +3612,15 @@ impl ShaleUiState {
                 effect.sync_monthly_budget = Some(self.monthly_budget_usd);
                 effect.sync_knowledge_embeddings = true;
                 effect.sync_model_params = true;
+            }
+            CoreEvent::PreferenceChangeFailed { change } => {
+                // Every window hears this, and an edit made since then has its own answer.
+                for pending in &mut self.unconfirmed_preferences {
+                    if pending.progress == PreferenceSaveProgress::Sent && pending.change == change
+                    {
+                        pending.progress = PreferenceSaveProgress::Failed;
+                    }
+                }
             }
             CoreEvent::KnowledgeFoldersUpdated { folders } => {
                 self.knowledge_folders = folders
@@ -9455,6 +9507,53 @@ mod tests {
         state.apply_core_event(loaded("French", true));
         state.apply_core_event(loaded("German", true));
         assert_eq!(shown(&state), "German");
+    }
+
+    #[test]
+    fn change_that_could_not_be_saved_gives_way_to_a_newer_stored_value() {
+        let prompt = |text: &str| PreferenceChange::SystemPrompt(Some(text.into()));
+        let loaded = |text: &str, compact_density: bool| {
+            let mut preferences = AppPreferences {
+                compact_density,
+                ..AppPreferences::default()
+            };
+            prompt(text).apply_to(&mut preferences);
+            CoreEvent::PreferencesLoaded { preferences }
+        };
+        let saved_prompt = |state: &ShaleUiState| state.to_preferences().model_params.system_prompt;
+
+        let mut state = ShaleUiState::default();
+        state.apply_core_event(loaded("old", false));
+        state.change_preference(prompt("French"));
+        assert_eq!(state.take_unsent_preference_changes(), [prompt("French")]);
+        state.apply_core_event(CoreEvent::PreferenceChangeFailed {
+            change: prompt("French"),
+        });
+
+        // Another window changes something else: the stored prompt is still the old one.
+        state.apply_core_event(loaded("old", true));
+        assert_eq!(saved_prompt(&state).as_deref(), Some("French"));
+
+        // Another window saves a newer prompt, which this window's next save must not undo.
+        state.apply_core_event(loaded("German", true));
+        assert_eq!(saved_prompt(&state).as_deref(), Some("German"));
+
+        // Without a newer value, the refused change is sent again with the next one.
+        let failed = CoreEvent::PreferenceChangeFailed {
+            change: prompt("Greek"),
+        };
+        state.change_preference(prompt("Greek"));
+        state.take_unsent_preference_changes();
+        state.apply_core_event(failed);
+        assert_eq!(state.take_unsent_preference_changes(), [prompt("Greek")]);
+
+        // A late failure does not touch an edit made since.
+        state.change_preference(prompt("Dutch"));
+        assert_eq!(state.take_unsent_preference_changes(), [prompt("Dutch")]);
+        state.apply_core_event(CoreEvent::PreferenceChangeFailed {
+            change: prompt("French"),
+        });
+        assert!(state.take_unsent_preference_changes().is_empty());
     }
 
     #[test]

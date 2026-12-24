@@ -365,10 +365,11 @@ impl AppPreferences {
 ///
 /// [`AppCommand::SavePreferences`] writes everything the sending window knows, so it can put
 /// back an older value of a setting that another window has just changed. This cannot.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum PreferenceChange {
     SystemPrompt(Option<String>),
     MaxTokens(Option<u32>),
+    Temperature(Option<f32>),
     TopP(Option<f32>),
     ShowTimestamps(bool),
 }
@@ -381,20 +382,31 @@ impl PreferenceChange {
                 preferences.model_params.system_prompt.clone_from(prompt);
             }
             Self::MaxTokens(limit) => preferences.model_params.max_tokens = *limit,
+            Self::Temperature(temperature) => {
+                preferences.model_params.temperature = *temperature;
+            }
             Self::TopP(top_p) => preferences.model_params.top_p = *top_p,
             Self::ShowTimestamps(show) => preferences.show_timestamps = *show,
+        }
+    }
+
+    /// The value that `preferences` hold for the setting this changes.
+    #[must_use]
+    pub fn value_in(&self, preferences: &AppPreferences) -> Self {
+        let params = &preferences.model_params;
+        match self {
+            Self::SystemPrompt(_) => Self::SystemPrompt(params.system_prompt.clone()),
+            Self::MaxTokens(_) => Self::MaxTokens(params.max_tokens),
+            Self::Temperature(_) => Self::Temperature(params.temperature),
+            Self::TopP(_) => Self::TopP(params.top_p),
+            Self::ShowTimestamps(_) => Self::ShowTimestamps(preferences.show_timestamps),
         }
     }
 
     /// Whether `preferences` already hold the new value.
     #[must_use]
     pub fn is_applied_in(&self, preferences: &AppPreferences) -> bool {
-        match self {
-            Self::SystemPrompt(prompt) => preferences.model_params.system_prompt == *prompt,
-            Self::MaxTokens(limit) => preferences.model_params.max_tokens == *limit,
-            Self::TopP(top_p) => preferences.model_params.top_p == *top_p,
-            Self::ShowTimestamps(show) => preferences.show_timestamps == *show,
-        }
+        self.value_in(preferences) == *self
     }
 }
 
@@ -789,7 +801,8 @@ pub enum AppCommand {
     CheckForUpdates,
     /// Persists user workspace preferences under `ui.preferences.v1`.
     SavePreferences { preferences: AppPreferences },
-    /// Persists one preference without touching the others.
+    /// Persists one preference without touching the others. Answered by
+    /// [`CoreEvent::PreferencesLoaded`], or by [`CoreEvent::PreferenceChangeFailed`].
     ChangePreference { change: PreferenceChange },
     /// Activates an assistant preset for the current workspace context.
     SelectPreset { preset_id: PresetId },
@@ -992,6 +1005,8 @@ pub enum CoreEvent {
     PromptTemplatesUpdated { templates: Vec<PromptTemplate> },
     /// Persisted user preferences loaded or updated.
     PreferencesLoaded { preferences: AppPreferences },
+    /// An [`AppCommand::ChangePreference`] could not be saved. The user is told separately.
+    PreferenceChangeFailed { change: PreferenceChange },
     /// Registered local knowledge folders list updated.
     KnowledgeFoldersUpdated {
         folders: Vec<KnowledgeFolderSummary>,

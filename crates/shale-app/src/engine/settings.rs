@@ -8,6 +8,7 @@ use shale_core::{
     import_zed_theme_json,
 };
 use shale_providers::{UpdateChecker, UpdateStatus};
+use shale_store::StoreResult;
 
 use crate::cli::APP_VERSION;
 use crate::hotkey::{HotkeyCommand, HotkeyReply};
@@ -97,10 +98,12 @@ pub(super) async fn handle_check_for_updates(state: &Arc<EngineState>) {
     }
 }
 
+/// Saves `preferences` and tells every window. Returns whether they were saved; if not, the
+/// user has been told.
 pub(super) async fn handle_save_preferences(
     state: &Arc<EngineState>,
     mut preferences: AppPreferences,
-) {
+) -> bool {
     preferences.sanitize();
     let store = Arc::clone(&state.store);
     let to_save = preferences.clone();
@@ -114,12 +117,14 @@ pub(super) async fn handle_save_preferences(
             reconcile_mcp_always_allow_from_preferences(state, &preferences.always_allow_tools);
             state.emit(CoreEvent::PreferencesLoaded { preferences });
             state.reevaluate_monthly_spend_guardrail_from_cache();
+            return true;
         }
         Ok(Err(err)) => {
             state.report_persistence_error("Failed to persist preferences", err);
         }
         Err(err) => tracing::error!(error = %err, "save_preferences panicked"),
     }
+    false
 }
 
 /// Applies one change to the stored preferences and tells every window.
@@ -130,22 +135,53 @@ pub(super) async fn handle_change_preference(
     change: shale_core::PreferenceChange,
 ) {
     let store = Arc::clone(&state.store);
-    match tokio::task::spawn_blocking(move || {
+    let saved = match tokio::task::spawn_blocking(move || {
         store.get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)
     })
     .await
     {
-        Ok(Ok(saved)) => {
-            let mut preferences = saved.unwrap_or_else(|| state.current_preferences());
+        Ok(Ok(stored)) => {
+            let mut preferences = stored.unwrap_or_else(|| state.current_preferences());
             change.apply_to(&mut preferences);
             // Saved and announced even if nothing changed: the window that sent the change
             // waits to see its value come back.
-            handle_save_preferences(state, preferences).await;
+            handle_save_preferences(state, preferences).await
         }
         // Saving now would replace every other preference with a default.
-        Ok(Err(err)) => state.report_persistence_error("Failed to read preferences", err),
-        Err(err) => tracing::error!(error = %err, "load preferences panicked"),
+        Ok(Err(err)) => {
+            state.report_persistence_error("Failed to read preferences", err);
+            false
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "load preferences panicked");
+            false
+        }
+    };
+    if !saved {
+        state.emit(CoreEvent::PreferenceChangeFailed { change });
     }
+}
+
+/// Applies `changes`, oldest first, to the stored preferences once the engine has stopped.
+///
+/// For edits made so shortly before quitting that the engine could not save them any more.
+/// Every other setting keeps its stored value. When the stored preferences cannot be read,
+/// nothing is saved, because the rest would be replaced by defaults.
+pub fn save_preference_changes_after_shutdown(
+    store: &Store,
+    changes: &[shale_core::PreferenceChange],
+) -> StoreResult<()> {
+    if changes.is_empty() {
+        return Ok(());
+    }
+    let mut preferences = store
+        .get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)?
+        .unwrap_or_default();
+    for change in changes {
+        change.apply_to(&mut preferences);
+    }
+    preferences.sanitize();
+    store.set_setting_json(PREFERENCES_SETTING_KEY, &preferences)
 }
 
 pub(super) async fn handle_save_preset(state: &Arc<EngineState>, preset: AssistantPreset) {

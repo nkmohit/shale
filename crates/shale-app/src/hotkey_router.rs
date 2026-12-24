@@ -8,7 +8,7 @@ use std::rc::Rc;
 
 use gpui_kit::{AnyWindowHandle, App, AsyncApp, Entity, WeakEntity, Window, WindowId};
 use shale_app::{HotkeyEvent, hotkey_event_to_core_event};
-use shale_core::CoreEvent;
+use shale_core::{CoreEvent, PreferenceChange};
 use shale_ui::ShaleRootView;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
@@ -49,6 +49,21 @@ impl HotkeyWindowRouter {
             })
             .detach();
         });
+    }
+
+    /// Preference changes of all windows that the engine has not confirmed as saved, oldest
+    /// first, so that the latest one wins when two windows changed the same setting.
+    ///
+    /// Includes changes that were sent, since a stopping engine drops its queued commands.
+    pub(crate) fn unsaved_preference_changes(&self, cx: &App) -> Vec<PreferenceChange> {
+        let mut unsaved = Vec::new();
+        for entry in self.windows.borrow().iter() {
+            if let Some(view) = entry.view.upgrade() {
+                unsaved.extend_from_slice(&view.read(cx).state().unconfirmed_preferences);
+            }
+        }
+        unsaved.sort_by_key(|pending| pending.changed_at);
+        unsaved.into_iter().map(|pending| pending.change).collect()
     }
 
     fn mark_most_recent(&self, window_id: WindowId) {

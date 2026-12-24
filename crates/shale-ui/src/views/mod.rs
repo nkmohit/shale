@@ -241,6 +241,8 @@ pub struct ShaleRootView {
 
 impl Drop for ShaleRootView {
     fn drop(&mut self) {
+        // Reaches the engine only while another window keeps it running. When Shale quits,
+        // the app collects `unconfirmed_preferences` before it stops the engine.
         self.send_preference_changes();
         if self.state.quick_ask.is_streaming || self.state.quick_ask.active_request_id.is_some() {
             let request_id = self.state.quick_ask.active_request_id.take();
@@ -837,13 +839,17 @@ impl ShaleRootView {
             &temp_slider,
             |this, _, event: &SliderEvent, cx| match event {
                 SliderEvent::Change(val) => {
-                    this.state.model_params.temperature = Some(val.end());
+                    this.state
+                        .change_preference(shale_core::PreferenceChange::Temperature(Some(
+                            val.end(),
+                        )));
                     cx.notify();
                 }
                 SliderEvent::Release(val) => {
-                    this.state.model_params.temperature = Some(val.end());
-                    this.persist_preferences();
-                    cx.notify();
+                    this.change_preference(
+                        shale_core::PreferenceChange::Temperature(Some(val.end())),
+                        cx,
+                    );
                 }
             },
         ));
@@ -1389,7 +1395,7 @@ impl ShaleRootView {
         self.state.change_preference(change);
         self.preference_save_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(PREFERENCE_SAVE_DELAY).await;
-            // An error means the window is gone, and it sent its changes when it closed.
+            // An error means the view is gone, and it sent its changes when it was dropped.
             let _ = this.update(cx, |view, _| view.send_preference_changes());
         }));
     }

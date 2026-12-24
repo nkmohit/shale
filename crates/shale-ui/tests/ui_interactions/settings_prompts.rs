@@ -1030,3 +1030,48 @@ fn message_timestamps_switch_is_saved_575(cx: &mut TestAppContext) {
         [PreferenceChange::ShowTimestamps(false)]
     );
 }
+
+/// Leaving the prompt editor to press the Temperature track saves the prompt first. The
+/// answer still carries the stored temperature and must not move the slider back.
+#[gpui_kit::test]
+fn temperature_press_survives_the_answer_to_an_earlier_prompt_save_573(cx: &mut TestAppContext) {
+    use gpui_kit::component::slider::SliderEvent;
+
+    let (handle, view, commands) = mount_window(cx, inspector_state());
+    let prompt = PreferenceChange::SystemPrompt(Some("Answer in French.".into()));
+    let slider = cx.read(|cx| view.read(cx).temp_slider().clone());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let input = view.read(cx).inspector_system_prompt_input().clone();
+        input.update(cx, |s, cx| s.replace_all("Answer in French.", window, cx));
+    })
+    .unwrap();
+    // The slider reports a press as a change, and a release only when the button goes up.
+    cx.update_window(handle.into(), |_, window, cx| {
+        slider.update(cx, |slider, cx| {
+            slider.set_value(1.4, window, cx);
+            let pressed = slider.value();
+            cx.emit(SliderEvent::Change(pressed));
+        });
+    })
+    .unwrap();
+    cx.update_window(handle.into(), |_, window, cx| {
+        let mut preferences = shale_core::AppPreferences::default();
+        preferences.model_params.temperature = Some(0.7);
+        prompt.apply_to(&mut preferences);
+        view.update(cx, |v, cx| {
+            v.apply_core_event(CoreEvent::PreferencesLoaded { preferences }, window, cx);
+        });
+        let released = slider.read(cx).value();
+        assert!((released.end() - 1.4).abs() < 0.01, "slider moved back");
+        slider.update(cx, |_, cx| cx.emit(SliderEvent::Release(released)));
+    })
+    .unwrap();
+
+    let state_temperature = cx.read(|cx| view.read(cx).state().model_params.temperature);
+    assert!(state_temperature.is_some_and(|value| (value - 1.4).abs() < 0.01));
+    assert_eq!(
+        preference_changes(&commands).last(),
+        Some(&PreferenceChange::Temperature(state_temperature))
+    );
+}
