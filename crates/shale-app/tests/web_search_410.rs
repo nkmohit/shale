@@ -346,6 +346,11 @@ async fn start_with(
             _ => None,
         })
         .await;
+    // The engine refuses changed preferences until it has loaded the stored ones.
+    let loaded = |ev: &CoreEvent| matches!(ev, CoreEvent::PreferencesLoaded { .. });
+    if !events.seen.iter().any(loaded) {
+        events.until(|ev| loaded(ev).then_some(())).await;
+    }
     (engine, events)
 }
 
