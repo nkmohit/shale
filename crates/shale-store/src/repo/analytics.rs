@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use chrono::{DateTime, Utc};
 use rusqlite::params;
 use shale_core::{
-    CostPeriod, CostSummary, ModelCostBreakdown, ProviderKind, TokenUsage,
-    estimate_cost_for_model_at, pricing_change_instants,
+    CostPeriod, CostSummary, ModelCostBreakdown, ModelPricing, ProviderKind, TokenUsage,
+    pricing_change_instants, pricing_for_model_at,
 };
 
 use crate::db::Store;
@@ -20,10 +20,11 @@ impl Store {
     /// from the usage ledger, which covers chats, Arena, Quick Ask, titles, and
     /// compaction, including those whose conversation has since been deleted.
     ///
-    /// Entries with a recorded `cost_usd` use it; the rest are priced with
-    /// [`shale_core::estimate_cost_for_model_at`] at the rates in effect when they
-    /// occurred. Models without known pricing contribute tokens and increment
-    /// `unpriced_requests` instead of silently counting as `$0.00`.
+    /// Entries with a recorded `cost_usd` use it; the rest are priced one by one with
+    /// [`shale_core::pricing_for_model_at`] at the rates in effect when they occurred, or at
+    /// today's rates if they are dated in the future (see
+    /// [`shale_core::Message::estimated_cost_usd`]). Models without known pricing contribute
+    /// tokens and increment `unpriced_requests` instead of silently counting as `$0.00`.
     pub fn compute_cost_summary(&self) -> StoreResult<CostSummary> {
         self.compute_cost_summary_since(None)
     }
@@ -35,7 +36,7 @@ impl Store {
         period: CostPeriod,
         now: DateTime<Utc>,
     ) -> StoreResult<CostSummary> {
-        self.compute_cost_summary_since(period.since(now))
+        self.compute_cost_summary_as_of(period.since(now), now)
     }
 
     /// Aggregates request counts, token usage, and USD cost per provider/model
@@ -45,26 +46,34 @@ impl Store {
         &self,
         since: Option<DateTime<Utc>>,
     ) -> StoreResult<CostSummary> {
-        let price_changes = pricing_change_instants();
-        let price_period = price_period_sql(&price_changes);
+        self.compute_cost_summary_as_of(since, Utc::now())
+    }
+
+    fn compute_cost_summary_as_of(
+        &self,
+        since: Option<DateTime<Utc>>,
+        now: DateTime<Utc>,
+    ) -> StoreResult<CostSummary> {
+        // Without the changes still to come, usage dated in the future gets today's rates.
+        let mut price_changes = pricing_change_instants();
+        price_changes.retain(|&change| change <= now);
         self.with_read_conn(|conn| {
             let mut acc: HashMap<(ProviderKind, String), (u64, u64, TokenUsage, f64)> =
                 HashMap::new();
-            // Rows with and without a recorded cost are grouped separately
-            // because only the latter are priced from their token counts, and
-            // each price period is summed on its own because its rates differ.
-            // `TOTAL` is used because `SUM` fails the whole query when integers
-            // overflow. It is exact up to 2^53 tokens and converts back to `u64`
-            // with saturation, so one absurd row cannot stop cost tracking.
-            let mut stmt = conn.prepare_cached(&format!(
-                "SELECT provider_id, model_id, COUNT(*),
-                        TOTAL(input_tokens), TOTAL(output_tokens), TOTAL(reasoning_tokens),
-                        TOTAL(cached_tokens), TOTAL(cache_creation_tokens), SUM(cost_usd),
-                        {price_period} AS price_period
+            // Price lookups scan a table, so each provider/model pair is resolved once per
+            // price period. The period is the number of `price_changes` already in effect.
+            let mut prices: HashMap<(ProviderKind, String, usize), Option<ModelPricing>> =
+                HashMap::new();
+            // Prompt-length tiers are decided per request, so rows without a recorded cost
+            // must be priced one by one: summing tokens in SQL first would lose which rates
+            // apply.
+            let mut stmt = conn.prepare_cached(
+                "SELECT provider_id, model_id, input_tokens, output_tokens, reasoning_tokens,
+                        cached_tokens, cache_creation_tokens, request_count, occurred_at,
+                        cost_usd
                  FROM usage_ledger
-                 WHERE occurred_at >= ?1
-                 GROUP BY provider_id, model_id, cost_usd IS NULL, price_period",
-            ))?;
+                 WHERE occurred_at >= ?1",
+            )?;
             let mut rows = stmt.query(params![since.map_or(i64::MIN, to_micros)])?;
             while let Some(row) = rows.next()? {
                 let provider: String = row.get(0)?;
@@ -73,28 +82,28 @@ impl Store {
                 else {
                     continue;
                 };
-                // Float casts saturate and turn negative totals into 0.
-                let tokens = |index: usize| -> rusqlite::Result<u64> {
-                    Ok(row.get::<_, f64>(index)? as u64)
+                let count = |index: usize| -> rusqlite::Result<u64> {
+                    Ok(u64::try_from(row.get::<_, i64>(index)?).unwrap_or(0))
                 };
-                let requests = u64::try_from(row.get::<_, i64>(2)?).unwrap_or(0);
                 let usage = TokenUsage {
-                    input_tokens: tokens(3)?,
-                    output_tokens: tokens(4)?,
-                    reasoning_tokens: tokens(5)?,
-                    cached_tokens: tokens(6)?,
-                    cache_creation_tokens: tokens(7)?,
+                    input_tokens: count(2)?,
+                    output_tokens: count(3)?,
+                    reasoning_tokens: count(4)?,
+                    cached_tokens: count(5)?,
+                    cache_creation_tokens: count(6)?,
                 };
-                // Any instant in the group's price period selects the same rates.
-                let period = usize::try_from(row.get::<_, i64>(9)?).unwrap_or(0);
-                let priced_at = period
-                    .checked_sub(1)
-                    .and_then(|index| price_changes.get(index).copied())
-                    .unwrap_or(DateTime::<Utc>::MIN_UTC);
-                let cost = row
-                    .get::<_, Option<f64>>(8)?
-                    .or_else(|| estimate_cost_for_model_at(kind, &model, &usage, priced_at));
-                record_cost_group(&mut acc, kind, model, requests, usage, cost);
+                let requests = count(7)?;
+                let at = DateTime::from_timestamp_micros(row.get(8)?)
+                    .unwrap_or(DateTime::<Utc>::MIN_UTC)
+                    .min(now);
+                let cost = row.get::<_, Option<f64>>(9)?.or_else(|| {
+                    let period = price_changes.partition_point(|change| *change <= at);
+                    prices
+                        .entry((kind, model.clone(), period))
+                        .or_insert_with(|| pricing_for_model_at(kind, &model, at))
+                        .map(|pricing| pricing.estimate_turn_cost_usd(&usage, requests))
+                });
+                record_cost_group(&mut acc, kind, model, 1, usage, cost);
             }
             let breakdowns = acc
                 .into_iter()
@@ -117,19 +126,6 @@ impl Store {
             Ok(CostSummary::from_breakdowns(breakdowns))
         })
     }
-}
-
-/// SQL expression numbering the price period of a ledger entry: 0 before the first price
-/// change, 1 from the first change on, and so forth. Only integers are interpolated.
-fn price_period_sql(price_changes: &[DateTime<Utc>]) -> String {
-    if price_changes.is_empty() {
-        return "0".to_owned();
-    }
-    price_changes
-        .iter()
-        .map(|&change| format!("(occurred_at >= {})", to_micros(change)))
-        .collect::<Vec<_>>()
-        .join(" + ")
 }
 
 fn record_cost_group(

@@ -1130,3 +1130,502 @@ fn issue_358_all_builtin_themes_satisfy_wcag_aa_contrast_on_composited_surfaces(
     })
     .unwrap();
 }
+
+fn assert_all_controls_have_distinct_names(
+    controls: &[gpui_kit::test::ElementSnapshot],
+    expected_role: gpui_kit::Role,
+    context: &str,
+) {
+    let mut seen = std::collections::HashSet::new();
+    for control in controls {
+        assert_eq!(
+            control.role(),
+            Some(expected_role),
+            "{context}: expected role {expected_role:?} for {:?}",
+            control.path()
+        );
+        let label = control
+            .label()
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+            .unwrap_or_else(|| {
+                panic!(
+                    "{context}: control {:?} with role {expected_role:?} is missing an accessible name",
+                    control.path()
+                )
+            });
+        assert!(
+            seen.insert(label.to_owned()),
+            "{context}: duplicate accessible name {label:?} on {:?}",
+            control.path()
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn issue_365_settings_switches_expose_accessible_names_and_keyboard_state(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestQueryExt as _;
+
+    let (handle, view, _) = mount_window(cx, demo_showcase_state());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // 1. Open Settings -> General and verify every rendered switch has a distinct,
+        // non-empty accessible name and exposes its current toggled state.
+        window.click("sidebar-settings", cx);
+        window.click("settings-nav-General", cx);
+        window.render_frame(cx);
+
+        let general_switches = window.find_all_by_role(gpui_kit::Role::Switch);
+        assert_eq!(
+            general_switches.len(),
+            3,
+            "expected all 3 Settings -> General switches to be observed"
+        );
+        assert_all_controls_have_distinct_names(
+            &general_switches,
+            gpui_kit::Role::Switch,
+            "Settings -> General",
+        );
+
+        let expected_general = [
+            (
+                "general-compact-density",
+                "Compact row density",
+                view.read(cx).state().compact_density,
+            ),
+            (
+                "general-perf-chip",
+                "Show live performance chip in title bar",
+                view.read(cx).state().show_perf_chip,
+            ),
+            (
+                "general-show-timestamps",
+                "Show message timestamps",
+                view.read(cx).state().show_timestamps,
+            ),
+        ];
+
+        for (id, expected_label, expected_checked) in expected_general {
+            let by_id = window.find(id);
+            assert_eq!(by_id.role(), Some(gpui_kit::Role::Switch));
+            assert_eq!(by_id.label(), Some(expected_label));
+            assert_eq!(by_id.checked(), Some(expected_checked));
+
+            let by_label = window.find_by_label(expected_label);
+            assert_eq!(by_label.path(), by_id.path());
+            assert_eq!(by_label.checked(), Some(expected_checked));
+        }
+
+        // Verify keyboard toggling updates both model state and the accessibility tree.
+        let initial_compact = view.read(cx).state().compact_density;
+        window.click("general-compact-density", cx);
+        assert_eq!(view.read(cx).state().compact_density, !initial_compact);
+        assert_eq!(
+            window.find_by_label("Compact row density").checked(),
+            Some(!initial_compact)
+        );
+        window.press("space", cx);
+        assert_eq!(view.read(cx).state().compact_density, initial_compact);
+        assert_eq!(
+            window.find_by_label("Compact row density").checked(),
+            Some(initial_compact)
+        );
+        window.press("enter", cx);
+        assert_eq!(view.read(cx).state().compact_density, !initial_compact);
+        assert_eq!(
+            window.find_by_label("Compact row density").checked(),
+            Some(!initial_compact)
+        );
+
+        // Toggle remaining General switches via keyboard and confirm accessibility state updates.
+        let initial_perf = view.read(cx).state().show_perf_chip;
+        window.click("general-perf-chip", cx);
+        assert_eq!(
+            window
+                .find_by_label("Show live performance chip in title bar")
+                .checked(),
+            Some(!initial_perf)
+        );
+        window.press("space", cx);
+        assert_eq!(view.read(cx).state().show_perf_chip, initial_perf);
+        assert_eq!(
+            window
+                .find_by_label("Show live performance chip in title bar")
+                .checked(),
+            Some(initial_perf)
+        );
+
+        let initial_timestamps = view.read(cx).state().show_timestamps;
+        window.click("general-show-timestamps", cx);
+        assert_eq!(
+            window.find_by_label("Show message timestamps").checked(),
+            Some(!initial_timestamps)
+        );
+        window.press("space", cx);
+        assert_eq!(view.read(cx).state().show_timestamps, initial_timestamps);
+        assert_eq!(
+            window.find_by_label("Show message timestamps").checked(),
+            Some(initial_timestamps)
+        );
+
+        // 2. Audit switches on every Settings tab so no unlabeled switch slips through. The match
+        // is exhaustive, so a new tab must state how many switches it is expected to show.
+        for &tab in SettingsTab::ALL {
+            let min_switches = match tab {
+                SettingsTab::General => 3,
+                SettingsTab::Appearance | SettingsTab::Data => 2,
+                SettingsTab::Mcp
+                | SettingsTab::Prompts
+                | SettingsTab::Keybindings
+                | SettingsTab::UsageCost => 1,
+                SettingsTab::Providers | SettingsTab::Presets => 0,
+            };
+            view.update(cx, |v, cx| {
+                v.state.settings_tab = tab;
+                cx.notify();
+            });
+            window.render_frame(cx);
+            let switches = window.find_all_by_role(gpui_kit::Role::Switch);
+            assert!(
+                switches.len() >= min_switches,
+                "expected at least {min_switches} switches on Settings::{tab:?}, got {}",
+                switches.len()
+            );
+            assert_all_controls_have_distinct_names(
+                &switches,
+                gpui_kit::Role::Switch,
+                &format!("Settings::{tab:?}"),
+            );
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn issue_365_inspector_sliders_and_switches_expose_accessible_names_and_keyboard_values(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::test::TestQueryExt as _;
+
+    let mut state = demo_showcase_state();
+    state.inspector_collapsed = false;
+    let (handle, view, _) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // 1. Every inspector parameter slider must expose a distinct, non-empty accessible name,
+        // Slider role, and numeric value matching its model state.
+        let sliders = window.find_all_by_role(gpui_kit::Role::Slider);
+        assert_eq!(
+            sliders.len(),
+            2,
+            "expected Temperature and Top-p sliders in inspector"
+        );
+        assert_all_controls_have_distinct_names(
+            &sliders,
+            gpui_kit::Role::Slider,
+            "Chat Inspector",
+        );
+
+        let temp_entity_id = view.read(cx).temp_slider().entity_id();
+        let top_p_entity_id = view.read(cx).top_p_slider().entity_id();
+
+        let temp_before = view.read(cx).temp_slider().read(cx).value().end() as f64;
+        let top_p_before = view.read(cx).top_p_slider().read(cx).value().end() as f64;
+
+        let temp_snap = window.find(("slider", temp_entity_id));
+        assert_eq!(temp_snap.role(), Some(gpui_kit::Role::Slider));
+        assert_eq!(temp_snap.label(), Some("Temperature"));
+        assert!(
+            (temp_snap
+                .numeric_value()
+                .expect("Temperature numeric value")
+                - temp_before)
+                .abs()
+                < 1e-4
+        );
+        assert_eq!(window.find_by_label("Temperature").path(), temp_snap.path());
+
+        let top_p_snap = window.find(("slider", top_p_entity_id));
+        assert_eq!(top_p_snap.role(), Some(gpui_kit::Role::Slider));
+        assert_eq!(top_p_snap.label(), Some("Top-p"));
+        assert!(
+            (top_p_snap.numeric_value().expect("Top-p numeric value") - top_p_before).abs() < 1e-4
+        );
+        assert_eq!(window.find_by_label("Top-p").path(), top_p_snap.path());
+
+        // 2. Tab-focus each slider and step it with arrow keys; verify both the model value and
+        // the accessibility tree's numeric value update.
+        let focus_slider_by_label = |label: &str, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
+            for _ in 0..200 {
+                window.focus_next(cx);
+                window.render_frame(cx);
+                if window.find_by_label(label).focused() == Some(true) {
+                    return;
+                }
+            }
+            panic!("could not reach slider {label:?} via keyboard focus traversal");
+        };
+
+        focus_slider_by_label("Temperature", window, cx);
+        window.press("right", cx);
+        let temp_after_inc = view.read(cx).temp_slider().read(cx).value().end() as f64;
+        assert!(
+            (temp_after_inc - (temp_before + 0.05)).abs() < 1e-3,
+            "expected Temperature to step +0.05 from {temp_before} via Right arrow, got {temp_after_inc}"
+        );
+        let temp_a11y_after_inc = window
+            .find_by_label("Temperature")
+            .numeric_value()
+            .expect("updated Temperature numeric value");
+        assert!((temp_a11y_after_inc - temp_after_inc).abs() < 1e-4);
+
+        window.press("left", cx);
+        let temp_after_dec = view.read(cx).temp_slider().read(cx).value().end() as f64;
+        assert!((temp_after_dec - temp_before).abs() < 1e-3);
+        assert!(
+            (window
+                .find_by_label("Temperature")
+                .numeric_value()
+                .expect("restored Temperature numeric value")
+                - temp_after_dec)
+                .abs()
+                < 1e-4
+        );
+
+        focus_slider_by_label("Top-p", window, cx);
+        window.press("left", cx);
+        let top_p_after_dec = view.read(cx).top_p_slider().read(cx).value().end() as f64;
+        assert!(
+            (top_p_after_dec - (top_p_before - 0.01)).abs() < 1e-3,
+            "expected Top-p to step -0.01 from {top_p_before} via Left arrow, got {top_p_after_dec}"
+        );
+        let top_p_a11y_after_dec = window
+            .find_by_label("Top-p")
+            .numeric_value()
+            .expect("updated Top-p numeric value");
+        assert!((top_p_a11y_after_dec - top_p_after_dec).abs() < 1e-4);
+
+        // 3. Every Switch rendered in the Chat + Inspector view (including knowledge folder and
+        // MCP server switches) must also have a distinct, non-empty accessible name.
+        let inspector_switches = window.find_all_by_role(gpui_kit::Role::Switch);
+        assert!(
+            !inspector_switches.is_empty(),
+            "expected inspector knowledge/MCP switches to be rendered"
+        );
+        assert_all_controls_have_distinct_names(
+            &inspector_switches,
+            gpui_kit::Role::Switch,
+            "Chat + Inspector",
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn issue_365_same_named_folders_and_servers_show_and_announce_distinct_names(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::test::TestQueryExt as _;
+
+    let mut state = demo_showcase_state();
+    state.inspector_collapsed = false;
+    let docs = state.knowledge_folders[0].clone();
+    // The engine sends canonical absolute roots, which the Inspector must not reveal.
+    for path in ["/home/alice/work/notes", "/home/alice/personal/notes"] {
+        let mut folder = docs.clone();
+        folder.id = path.into();
+        folder.name = "notes".into();
+        folder.path = path.into();
+        state.knowledge_folders.push(folder);
+    }
+    let first_server = state.mcp_servers[0].clone();
+    state.mcp_servers.truncate(1);
+    for id in ["memory", "memory-2"] {
+        let mut server = first_server.clone();
+        server.0.id = id.into();
+        server.0.name = "Memory".into();
+        state.mcp_servers.push(server);
+    }
+    let (handle, view, _) = mount_window(cx, state);
+
+    let folders = ["docs", "notes (work)", "notes (personal)"];
+    let servers = ["filesystem", "Memory (1)", "Memory (2)"];
+    cx.update_window(handle.into(), |_, window, cx| {
+        for (tab, switch_id, prefix, names) in [
+            (
+                None,
+                "inspector-knowledge-switch",
+                "Enable knowledge folder",
+                folders,
+            ),
+            (None, "inspector-mcp-switch", "Enable MCP server", servers),
+            (
+                Some(SettingsTab::Data),
+                "settings-knowledge-toggle",
+                "Enable knowledge folder",
+                folders,
+            ),
+            (
+                Some(SettingsTab::Mcp),
+                "settings-mcp-switch",
+                "Enable MCP server",
+                servers,
+            ),
+        ] {
+            window.render_frame(cx);
+            if let Some(tab) = tab {
+                if window.try_find("settings-nav-General").is_none() {
+                    window.click("sidebar-settings", cx);
+                }
+                view.update(cx, |v, cx| {
+                    v.state.settings_tab = tab;
+                    cx.notify();
+                });
+                window.render_frame(cx);
+            }
+
+            let painted: Vec<String> = gpui_kit::base::test_support::texts(window)
+                .iter()
+                .map(|text| text.text().trim_end_matches('/').to_owned())
+                .collect();
+            for (idx, name) in names.into_iter().enumerate() {
+                assert_eq!(
+                    window.find((switch_id, idx)).label(),
+                    Some(format!("{prefix} {name}").as_str()),
+                    "{switch_id} {idx}"
+                );
+                assert!(
+                    painted.iter().any(|text| text == name),
+                    "{switch_id} {idx}: {name:?} is announced but not shown in {painted:?}"
+                );
+            }
+            let switches = window.find_all_by_role(gpui_kit::Role::Switch);
+            assert_all_controls_have_distinct_names(&switches, gpui_kit::Role::Switch, switch_id);
+            for switch in &switches {
+                let label = switch.label().unwrap_or_default();
+                assert!(
+                    !label.contains("alice"),
+                    "{switch_id}: {label:?} reveals the full path"
+                );
+            }
+        }
+    })
+    .unwrap();
+}
+
+fn imported_theme_549() -> shale_core::ShaleThemeTokens {
+    let mut theme = shale_core::ShaleThemeTokens::shale_dark();
+    theme.name = "My Imported Theme".into();
+    theme.background = shale_core::RgbaColor::rgb(0x2E, 0x34, 0x40);
+    theme
+}
+
+fn themes_event_549() -> CoreEvent {
+    CoreEvent::ThemesImported {
+        themes: vec![
+            shale_core::ShaleThemeTokens::gruvbox_dark(),
+            imported_theme_549(),
+        ],
+    }
+}
+
+fn preferences_event_549(theme_name: &str, is_dark: bool) -> CoreEvent {
+    CoreEvent::PreferencesLoaded {
+        preferences: shale_core::AppPreferences {
+            active_theme_name: theme_name.into(),
+            is_dark,
+            ..Default::default()
+        },
+    }
+}
+
+#[gpui_kit::test]
+fn issue_549_imported_theme_is_restored_in_either_event_order(cx: &mut TestAppContext) {
+    let imported_bg = shale_ui::theme::core_rgba_to_hsla(imported_theme_549().background);
+    let preferences = || preferences_event_549("My Imported Theme", true);
+    for events in [
+        [preferences(), themes_event_549()],
+        [themes_event_549(), preferences()],
+    ] {
+        let (handle, view, _) = mount_window(cx, shale_ui::ShaleUiState::default());
+        cx.update_window(handle.into(), |_, window, cx| {
+            assert_ne!(cx.theme().background, imported_bg);
+            for event in events {
+                view.update(cx, |v, cx| v.apply_core_event(event, window, cx));
+            }
+            assert_eq!(cx.theme().background, imported_bg);
+            assert_eq!(
+                view.read(cx).state().effective_theme().name,
+                "My Imported Theme"
+            );
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn issue_549_unavailable_theme_falls_back_to_matching_builtin(cx: &mut TestAppContext) {
+    let (handle, view, _) = mount_window(cx, shale_ui::ShaleUiState::default());
+    cx.update_window(handle.into(), |_, window, cx| {
+        let event = preferences_event_549("Gone Theme", false);
+        view.update(cx, |v, cx| v.apply_core_event(event, window, cx));
+        assert!(!cx.theme().is_dark());
+        let state = view.read(cx).state();
+        assert_eq!(state.effective_theme().name, "Shale Light");
+        // The saved choice is kept, so it returns once the theme is readable again.
+        assert_eq!(state.active_theme_name, "Gone Theme");
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn issue_549_new_window_inherits_the_global_theme(cx: &mut TestAppContext) {
+    let (first, view, _) = mount_window(cx, shale_ui::ShaleUiState::default());
+    cx.update_window(first.into(), |_, window, cx| {
+        let event = preferences_event_549("Shale Light", false);
+        view.update(cx, |v, cx| v.apply_core_event(event, window, cx));
+        assert!(!cx.theme().is_dark());
+    })
+    .unwrap();
+
+    let mut secondary_state = shale_ui::ShaleUiState::default();
+    secondary_state.multi_window_scoped = true;
+    secondary_state.inherit_global_theme = true;
+    let (second, second_view, _) = mount_window(cx, secondary_state);
+    cx.update_window(second.into(), |_, window, cx| {
+        assert!(
+            !cx.theme().is_dark(),
+            "opening a window must not restyle the app"
+        );
+
+        // Preferences naming a theme this window has not received yet must not reset it either.
+        let event = preferences_event_549("My Imported Theme", true);
+        second_view.update(cx, |v, cx| v.apply_core_event(event, window, cx));
+        assert!(!cx.theme().is_dark());
+
+        second_view.update(cx, |v, cx| {
+            v.apply_core_event(themes_event_549(), window, cx);
+        });
+        assert_eq!(
+            cx.theme().background,
+            shale_ui::theme::core_rgba_to_hsla(imported_theme_549().background)
+        );
+    })
+    .unwrap();
+}
+
+#[test]
+fn issue_549_core_and_ui_agree_on_builtin_theme_names() {
+    for theme in shale_ui::theme::builtin_all_themes() {
+        assert!(
+            shale_core::is_builtin_theme_name(&theme.name),
+            "{}",
+            theme.name
+        );
+    }
+    assert!(!shale_core::is_builtin_theme_name("My Imported Theme"));
+}

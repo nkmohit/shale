@@ -13,6 +13,7 @@ use super::messages::{
     MESSAGE_COLUMNS, MessageRow, insert_message_tx, insert_message_without_spend_tx,
 };
 use super::ratings::conversation_ratings;
+use super::settings::{delete_setting_tx, set_setting_tx};
 use super::{
     expect_one, from_micros, parse_id, parse_opt_id, to_micros, validate_message_in_conversation,
     validate_parent_in_conversation,
@@ -20,6 +21,11 @@ use super::{
 
 const CONVERSATION_COLUMNS: &str =
     "id, title, folder_id, pinned, preset_id, created_at, updated_at, active_leaf";
+
+/// `app_settings` key of a conversation's unsent composer text.
+fn composer_draft_key(id: ConversationId) -> String {
+    format!("composer_draft:{id}")
+}
 
 struct ConversationRow {
     id: String,
@@ -187,19 +193,26 @@ impl Store {
     ///
     /// Useful for forks produced by [`ConversationTree::fork_from`].
     pub fn save_tree(&self, tree: &ConversationTree) -> StoreResult<()> {
-        self.save_tree_with(tree, insert_message_tx)
+        self.save_tree_with(tree, None, insert_message_tx)
     }
 
     /// Like [`Self::save_tree`], for a tree whose message usage is already in
     /// the usage ledger (a promoted Quick Ask answer). The usage stays visible
     /// on the messages but is not counted again.
-    pub fn save_tree_with_counted_usage(&self, tree: &ConversationTree) -> StoreResult<()> {
-        self.save_tree_with(tree, insert_message_without_spend_tx)
+    ///
+    /// Stores `draft` as the conversation's unsent composer text in the same transaction.
+    pub fn save_tree_with_counted_usage(
+        &self,
+        tree: &ConversationTree,
+        draft: Option<&str>,
+    ) -> StoreResult<()> {
+        self.save_tree_with(tree, draft, insert_message_without_spend_tx)
     }
 
     fn save_tree_with(
         &self,
         tree: &ConversationTree,
+        draft: Option<&str>,
         insert: impl Fn(&Connection, &Message) -> StoreResult<()>,
     ) -> StoreResult<()> {
         let mut messages: Vec<&Message> = tree.all_messages().collect();
@@ -218,8 +231,21 @@ impl Store {
             if let Some(leaf_id) = conv.active_leaf {
                 validate_message_in_conversation(tx, conv.id, leaf_id)?;
             }
+            if let Some(draft) = draft {
+                set_setting_tx(tx, &composer_draft_key(conv.id), draft)?;
+            }
             Ok(())
         })
+    }
+
+    /// Reads the unsent composer text stored with a conversation.
+    pub fn composer_draft(&self, id: ConversationId) -> StoreResult<Option<String>> {
+        self.get_setting(&composer_draft_key(id))
+    }
+
+    /// Forgets the unsent composer text stored with a conversation, if any.
+    pub fn clear_composer_draft(&self, id: ConversationId) -> StoreResult<bool> {
+        self.delete_setting(&composer_draft_key(id))
     }
 
     /// Lists conversations: pinned first, then most recently updated.
@@ -351,12 +377,28 @@ impl Store {
         })
     }
 
+    /// Counts the branches of a conversation, i.e. its messages without a reply, matching
+    /// [`ConversationTree::branch_count`]. Returns `0` if the conversation does not exist.
+    pub fn count_conversation_branches(&self, id: ConversationId) -> StoreResult<usize> {
+        self.with_read_conn(|conn| {
+            let count: i64 = conn
+                .prepare_cached(
+                    "SELECT COUNT(*) FROM messages m
+                     WHERE m.conversation_id = ?1
+                       AND NOT EXISTS (SELECT 1 FROM messages child WHERE child.parent_id = m.id)",
+                )?
+                .query_row(params![id.to_string()], |r| r.get(0))?;
+            Ok(usize::try_from(count).unwrap_or(0))
+        })
+    }
+
     /// Deletes a conversation; messages and their FTS rows cascade away. Spend
     /// stays in the usage ledger, which holds no link back to the conversation.
     /// Returns `false` if it did not exist.
     pub fn delete_conversation(&self, id: ConversationId) -> StoreResult<bool> {
-        self.with_conn(|conn| {
-            Ok(conn.execute(
+        self.with_tx(|tx| {
+            delete_setting_tx(tx, &composer_draft_key(id))?;
+            Ok(tx.execute(
                 "DELETE FROM conversations WHERE id = ?1",
                 params![id.to_string()],
             )? > 0)

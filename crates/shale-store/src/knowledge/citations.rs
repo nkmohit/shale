@@ -126,9 +126,23 @@ pub fn format_cited_context(passages: &[CitedPassage], max_chars: usize) -> Cite
     }
 }
 
+/// Upper bound of the characters that [`format_cited_context`] adds around one
+/// passage, not counting its path: tags, citation index and line range.
+const BLOCK_OVERHEAD_CHARS: usize = 120;
+
+/// Prompt characters that [`format_cited_context`] needs at most for `excerpt`.
+pub(super) fn cited_block_chars(relative_path: &str, excerpt: &str) -> usize {
+    let path = sanitize_citation_path(relative_path);
+    let body = xml_escape_text(&sanitize_excerpt_text(excerpt));
+    BLOCK_OVERHEAD_CHARS
+        + xml_escape_text(&path).chars().count()
+        + xml_escape_attr(&path).chars().count()
+        + body.chars().count()
+}
+
 /// Longest prefix of `text` whose [`xml_escape_text`] form has at most `max_chars`
 /// Unicode scalar values.
-fn prefix_with_escaped_len(text: &str, max_chars: usize) -> &str {
+pub(super) fn prefix_with_escaped_len(text: &str, max_chars: usize) -> &str {
     let mut used = 0usize;
     for (idx, c) in text.char_indices() {
         used += match c {

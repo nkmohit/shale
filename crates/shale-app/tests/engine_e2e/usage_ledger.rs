@@ -171,6 +171,8 @@ async fn quick_ask_is_counted_once_even_when_promoted() {
             conversation_id: None,
             prompt: "Explain Pin".into(),
             response: "Pin prevents moves.".into(),
+            response_status: None,
+            unsent_draft: None,
             provider: ProviderKind::OpenAi,
             model_id: MODEL.into(),
             usage: Some(usage),

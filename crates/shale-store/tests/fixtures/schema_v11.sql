@@ -281,7 +281,8 @@ CREATE TABLE usage_ledger (
     reasoning_tokens      INTEGER NOT NULL DEFAULT 0,
     cached_tokens         INTEGER NOT NULL DEFAULT 0,
     cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
-    cost_usd              REAL
+    cost_usd              REAL,
+    request_count         INTEGER NOT NULL DEFAULT 1
 );
 
 CREATE INDEX idx_usage_ledger_occurred ON usage_ledger(occurred_at);

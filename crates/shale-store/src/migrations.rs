@@ -454,7 +454,8 @@ CREATE TABLE usage_ledger (
     reasoning_tokens      INTEGER NOT NULL DEFAULT 0,
     cached_tokens         INTEGER NOT NULL DEFAULT 0,
     cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
-    cost_usd              REAL
+    cost_usd              REAL,
+    request_count         INTEGER NOT NULL DEFAULT 1
 );
 CREATE INDEX idx_usage_ledger_occurred ON usage_ledger(occurred_at);
 
@@ -463,10 +464,14 @@ ALTER TABLE arena_sessions ADD COLUMN usage_ledger_ids_json TEXT NOT NULL DEFAUL
 
 -- Reusing messages.seq as the ledger id links each seeded pair directly.
 INSERT INTO usage_ledger (id, source, provider_id, model_id, occurred_at, input_tokens,
-    output_tokens, reasoning_tokens, cached_tokens, cache_creation_tokens)
+    output_tokens, reasoning_tokens, cached_tokens, cache_creation_tokens, request_count)
 SELECT seq, 'chat', provider_id, model_id, created_at, usage_input_tokens,
     COALESCE(usage_output_tokens, 0), COALESCE(usage_reasoning_tokens, 0),
-    COALESCE(usage_cached_tokens, 0), COALESCE(usage_cache_creation_tokens, 0)
+    COALESCE(usage_cached_tokens, 0), COALESCE(usage_cache_creation_tokens, 0),
+    CASE WHEN json_valid(tool_calls_json) AND json_array_length(tool_calls_json) > 0
+         THEN (SELECT MAX(COALESCE(json_extract(call.value, '$.round_index'), 0))
+               FROM json_each(tool_calls_json) call) + 1 + (status = 'complete')
+         ELSE 1 END
 FROM messages
 WHERE usage_input_tokens IS NOT NULL AND provider_id IS NOT NULL AND model_id IS NOT NULL;
 

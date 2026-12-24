@@ -15,6 +15,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::assistant_stream::{AssistantStreamParams, spawn_assistant_stream};
 use super::titles::derive_conversation_title;
+use super::turns::status_for_finish;
 use super::*;
 
 pub(super) struct QuickAskRun {
@@ -241,6 +242,7 @@ pub(super) async fn run_quick_ask_stream(
 
     let mut final_usage = None;
     let mut final_latency = None;
+    let mut finish_reason = None;
 
     // `Some(error)` when the provider failed, `None` when the stream ended or
     // was cancelled. Every exit falls through to the recording step below.
@@ -270,6 +272,7 @@ pub(super) async fn run_quick_ask_stream(
                     final_usage = summary.usage;
                 }
                 final_latency = Some(summary.latency);
+                finish_reason = Some(summary.finish_reason);
             }
             Ok(
                 CoalescedEvent::ToolCall { .. }
@@ -297,7 +300,7 @@ pub(super) async fn run_quick_ask_stream(
             status: if cancelled {
                 MessageStatus::Cancelled
             } else {
-                MessageStatus::Complete
+                status_for_finish(finish_reason.as_ref())
             },
         }),
     }
@@ -321,6 +324,8 @@ pub(super) struct PromoteQuickAskRequest {
     pub(super) conversation_id: ConversationId,
     pub(super) prompt: String,
     pub(super) response: String,
+    pub(super) response_status: Option<MessageStatus>,
+    pub(super) unsent_draft: Option<String>,
     pub(super) provider: ProviderKind,
     pub(super) model_id: String,
     pub(super) usage: Option<TokenUsage>,
@@ -335,13 +340,18 @@ pub(super) async fn handle_promote_quick_ask(
         conversation_id,
         prompt,
         response,
+        response_status,
+        unsent_draft,
         provider,
         model_id,
         usage,
         latency,
     } = req;
     let store = Arc::clone(&state.store);
-    let should_stream = response.trim().is_empty();
+    // A stopped or failed reply can be empty and still be final, so a known status is
+    // kept as it is. Only a prompt without any reply is asked here.
+    let answer_status = response_status
+        .or_else(|| (!response.trim().is_empty()).then_some(MessageStatus::Complete));
     let model_clone = model_id.clone();
 
     let res = tokio::task::spawn_blocking(move || {
@@ -351,9 +361,17 @@ pub(super) async fn handle_promote_quick_ask(
         let conv_id = conv.id;
         let mut tree = shale_core::ConversationTree::new(conv);
         let user_msg = Message::user(conv_id, None, prompt);
-        let u_id = tree.insert_message(user_msg.clone())?;
+        let user_msg = tree.insert_new_message(user_msg)?;
+        let u_id = user_msg.id;
 
-        let stream_payload = if should_stream {
+        let stream_payload = if let Some(status) = answer_status {
+            let mut assistant_msg =
+                Message::assistant(conv_id, Some(u_id), provider, model_clone, response, status);
+            assistant_msg.usage = usage;
+            assistant_msg.latency = latency;
+            tree.insert_new_message(assistant_msg)?;
+            None
+        } else {
             let params = resolve_active_preset_params(&store)?.unwrap_or_default();
             let assistant_msg = Message::assistant(
                 conv_id,
@@ -363,25 +381,12 @@ pub(super) async fn handle_promote_quick_ask(
                 "",
                 MessageStatus::Streaming,
             );
-            tree.insert_message(assistant_msg.clone())?;
+            let assistant_msg = tree.insert_new_message(assistant_msg)?;
             Some((conv_id, assistant_msg, vec![user_msg], params))
-        } else {
-            let mut assistant_msg = Message::assistant(
-                conv_id,
-                Some(u_id),
-                provider,
-                model_clone,
-                response,
-                MessageStatus::Complete,
-            );
-            assistant_msg.usage = usage;
-            assistant_msg.latency = latency;
-            tree.insert_message(assistant_msg)?;
-            None
         };
 
         // The answer's usage was recorded when the Quick Ask finished.
-        store.save_tree_with_counted_usage(&tree)?;
+        store.save_tree_with_counted_usage(&tree, unsent_draft.as_deref())?;
         Ok::<_, shale_store::StoreError>((tree, stream_payload))
     })
     .await;
@@ -416,9 +421,23 @@ pub(super) async fn handle_promote_quick_ask(
                 );
             }
         }
-        Ok(Err(err)) => {
-            state.notify(NotificationLevel::Error, "Promote Failed", format!("{err}"));
+        Ok(Err(err)) => report_failed_promotion(state, conversation_id, err.to_string()),
+        Err(err) => {
+            tracing::error!(error = %err, "promote_quick_ask panicked");
+            report_failed_promotion(state, conversation_id, "Unexpected internal error".into());
         }
-        Err(err) => tracing::error!(error = %err, "promote_quick_ask panicked"),
     }
+}
+
+/// Tells the window that asked for this save, and shows a toast in the main windows.
+fn report_failed_promotion(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+    error: String,
+) {
+    state.emit(CoreEvent::QuickAskPromotionFailed {
+        conversation_id,
+        error: error.clone(),
+    });
+    state.notify(NotificationLevel::Error, "Promote Failed", error);
 }

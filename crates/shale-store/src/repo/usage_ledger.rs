@@ -7,6 +7,7 @@
 
 use std::collections::BTreeMap;
 
+use chrono::Utc;
 use rusqlite::{Connection, OptionalExtension, params};
 use shale_core::{ArenaSession, MessageId, UsageRecord, UsageSource};
 
@@ -80,7 +81,12 @@ pub(super) fn sync_message_usage_tx(conn: &Connection, id: MessageId) -> StoreRe
                      output_tokens = COALESCE(m.usage_output_tokens, 0),
                      reasoning_tokens = COALESCE(m.usage_reasoning_tokens, 0),
                      cached_tokens = COALESCE(m.usage_cached_tokens, 0),
-                     cache_creation_tokens = COALESCE(m.usage_cache_creation_tokens, 0)
+                     cache_creation_tokens = COALESCE(m.usage_cache_creation_tokens, 0),
+                     request_count = CASE WHEN json_valid(m.tool_calls_json) AND json_array_length(m.tool_calls_json) > 0
+                          THEN (SELECT MAX(COALESCE(json_extract(call.value, '$.round_index'), 0))
+                                FROM json_each(m.tool_calls_json) call)
+                               + 1 + (m.status IN ('complete', 'ended_early'))
+                          ELSE 1 END
                  FROM messages m
                  WHERE m.id = ?1 AND usage_ledger.id = m.usage_ledger_id",
             )?
@@ -91,14 +97,19 @@ pub(super) fn sync_message_usage_tx(conn: &Connection, id: MessageId) -> StoreRe
             conn.prepare_cached(
                 "INSERT INTO usage_ledger (source, provider_id, model_id, occurred_at,
                      input_tokens, output_tokens, reasoning_tokens, cached_tokens,
-                     cache_creation_tokens)
-                 SELECT 'chat', provider_id, model_id, created_at, usage_input_tokens,
+                     cache_creation_tokens, request_count)
+                 SELECT 'chat', provider_id, model_id, MIN(created_at, ?2), usage_input_tokens,
                      COALESCE(usage_output_tokens, 0), COALESCE(usage_reasoning_tokens, 0),
                      COALESCE(usage_cached_tokens, 0),
-                     COALESCE(usage_cache_creation_tokens, 0)
+                     COALESCE(usage_cache_creation_tokens, 0),
+                     CASE WHEN json_valid(tool_calls_json) AND json_array_length(tool_calls_json) > 0
+                          THEN (SELECT MAX(COALESCE(json_extract(call.value, '$.round_index'), 0))
+                                FROM json_each(tool_calls_json) call)
+                               + 1 + (status IN ('complete', 'ended_early'))
+                          ELSE 1 END
                  FROM messages WHERE id = ?1",
             )?
-            .execute(params![id])?;
+            .execute(params![id, to_micros(Utc::now())])?;
             conn.last_insert_rowid()
         }
     };

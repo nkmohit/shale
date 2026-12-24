@@ -19,6 +19,7 @@ fn settings_mcp_and_presets_crud_emits_typed_commands(cx: &mut TestAppContext) {
         window.render_frame(cx);
         window.click("settings-add-mcp-btn", cx);
         window.click("settings-mcp-delete-0", cx);
+        window.click("delete-confirm-accept", cx);
 
         // Presets Save & Delete
         window.click("settings-nav-Presets", cx);
@@ -31,6 +32,7 @@ fn settings_mcp_and_presets_crud_emits_typed_commands(cx: &mut TestAppContext) {
         window.render_frame(cx);
         window.click("settings-save-preset-btn", cx);
         window.click("settings-delete-preset-0", cx);
+        window.click("delete-confirm-accept", cx);
     })
     .unwrap();
 
@@ -278,6 +280,7 @@ fn settings_mcp_empty_state_add_edit_secrets_delete_and_import_flow(cx: &mut Tes
         window.render_frame(cx);
         assert_eq!(view.read(cx).editing_mcp_server_id(), Some("filesystem"));
         window.click("settings-mcp-delete-0", cx);
+        window.click("delete-confirm-accept", cx);
         window.render_frame(cx);
         assert_eq!(view.read(cx).editing_mcp_server_id(), None);
         assert!(view.read(cx).state().mcp_servers.is_empty());
@@ -1053,6 +1056,21 @@ fn web_search_toggle_backend_key_and_citation_flow(cx: &mut TestAppContext) {
         window.render_frame(cx);
         window.click("settings-web-search-save-btn", cx);
         assert_eq!(key_input.read(cx).value().as_ref(), "");
+
+        // Clearing the key asks first, like every other delete.
+        let cleared = || {
+            let commands = commands.lock().unwrap();
+            commands
+                .iter()
+                .filter(|c| matches!(c, AppCommand::DeleteWebSearchKey { backend } if *backend == brave))
+                .count()
+        };
+        window.click("settings-web-search-clear-key-btn", cx);
+        let message = window.find("delete-confirm-message").label().unwrap_or_default().to_string();
+        assert!(message.contains("Brave"), "{message}");
+        assert_eq!(cleared(), 0);
+        window.click("delete-confirm-accept", cx);
+        assert_eq!(cleared(), 1);
     })
     .unwrap();
 

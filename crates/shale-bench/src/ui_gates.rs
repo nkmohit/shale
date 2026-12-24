@@ -13,6 +13,7 @@ use anyhow::{Context, Result, anyhow};
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{AppContext as _, Entity, TestAppContext, WindowHandle, px, size};
+use serde::{Deserialize, Serialize};
 use shale_core::{CoreEvent, Message, MessageStatus, ProviderKind};
 use shale_ui::{
     CommandCallback, ShaleRootView, ShaleUiState, benchmark_10k_state, demo_showcase_state,
@@ -22,10 +23,12 @@ use tempfile::TempDir;
 
 use crate::budgets::{CiBudgets, DesktopBudgets, GateMeasurement, GateStatus};
 use crate::hardware::{
-    HardwareInfo, has_display_server, is_software_rasterizer_env, sample_process_tree_cpu_secs,
-    sample_process_tree_memory, terminate_process_tree,
+    HardwareInfo, has_display_server, is_software_rasterizer_env, read_self_pss_kb,
+    read_self_rss_kb, sample_process_tree_cpu_secs, sample_process_tree_memory,
+    terminate_process_tree,
 };
 use crate::runner::{CiRunConfig, resolve_release_binary_path};
+use crate::seed::open_shale_store;
 use crate::stats::SummaryStats;
 
 /// Configuration for [`bench_app_runtime_gates_with_binary`].
@@ -850,4 +853,208 @@ fn skipped_app_runtime_gates(
             notes: reason.to_owned(),
         },
     ]
+}
+
+/// Process RSS/PSS trajectory captured by [`run_chat_switch_rss_probe`] while
+/// switching chats, navigating sibling branches, scrolling, and closing the
+/// active thread inside a headless GPUI [`ShaleRootView`] backed by SQLite.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ChatSwitchRssProbeResult {
+    pub rss_before_kb: u64,
+    pub rss_after_open_kb: u64,
+    pub rss_after_first_chat_kb: u64,
+    pub rss_after_8_chats_kb: u64,
+    pub rss_cycle1_end_kb: u64,
+    pub rss_peak_kb: u64,
+    pub rss_settled_kb: u64,
+    pub rss_after_close_kb: u64,
+    pub pss_settled_kb: Option<u64>,
+    pub chats_available: usize,
+    pub total_switches: usize,
+    pub branch_switches: usize,
+}
+
+/// Opens `db_path` via [`shale_store::Store`], mounts a headless GPUI
+/// [`ShaleRootView`], and repeatedly switches across `chats_per_cycle` chats
+/// for `cycles` cycles (navigating sibling branches and scrolling mid-thread),
+/// recording peak, settled, and post-close process RSS/PSS in KiB.
+pub fn run_chat_switch_rss_probe(
+    db_path: &Path,
+    chats_per_cycle: usize,
+    cycles: usize,
+) -> Result<ChatSwitchRssProbeResult> {
+    let rss_before_kb = read_self_rss_kb().unwrap_or(0);
+    let store = open_shale_store(db_path)?;
+    let summaries = store
+        .list_conversations()
+        .context("chat-switch RSS probe failed to list conversations")?;
+    let folders = store
+        .list_folders()
+        .context("chat-switch RSS probe failed to list folders")?;
+    let chats_available = summaries.len();
+
+    let mut cx = TestAppContext::single();
+    let (handle, view) = mount_headless_window(&mut cx, ShaleUiState::default())?;
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::ConversationsLoaded {
+                    conversations: summaries.clone(),
+                    folders,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+    })
+    .map_err(|err| anyhow!("chat-switch RSS probe failed to mount sidebar: {err}"))?;
+    cx.run_until_parked();
+
+    let rss_after_open_kb = read_self_rss_kb().unwrap_or(0);
+    let mut rss_peak_kb = rss_before_kb.max(rss_after_open_kb);
+    let mut rss_after_first_chat_kb = rss_after_open_kb;
+    let mut rss_after_8_chats_kb = rss_after_open_kb;
+    let mut rss_cycle1_end_kb = rss_after_open_kb;
+
+    let per_cycle = chats_per_cycle.max(1).min(chats_available);
+    let total_cycles = cycles.max(1);
+    let mut total_switches = 0usize;
+    let mut branch_switches = 0usize;
+    let mut last_active_id = None;
+
+    for cycle in 0..total_cycles {
+        for summary in summaries.iter().take(per_cycle) {
+            let mut tree = store.load_tree(summary.id).with_context(|| {
+                format!(
+                    "chat-switch RSS probe failed to load conversation {}",
+                    summary.id
+                )
+            })?;
+            last_active_id = Some(summary.id);
+            let branch_msg = tree
+                .current_active_path()
+                .into_iter()
+                .map(|m| m.id)
+                .find(|&id| tree.siblings(id).1 > 1);
+
+            cx.update_window(handle.into(), |_, window, cx| {
+                view.update(cx, |v, cx| {
+                    v.apply_core_event(
+                        CoreEvent::ConversationLoaded {
+                            tree: Box::new(tree.clone()),
+                        },
+                        window,
+                        cx,
+                    );
+                });
+                window.render_frame(cx);
+            })
+            .map_err(|err| anyhow!("chat-switch RSS probe failed on ConversationLoaded: {err}"))?;
+            cx.run_until_parked();
+
+            if let Some(bm) = branch_msg {
+                let (sib_ix, sib_len, _) = tree.siblings(bm);
+                let delta = if sib_ix + 1 < sib_len { 1 } else { -1 };
+                if tree.switch_sibling(bm, delta).is_ok() {
+                    branch_switches += 1;
+                    cx.update_window(handle.into(), |_, window, cx| {
+                        view.update(cx, |v, cx| {
+                            v.apply_core_event(
+                                CoreEvent::ConversationLoaded {
+                                    tree: Box::new(tree),
+                                },
+                                window,
+                                cx,
+                            );
+                        });
+                        window.render_frame(cx);
+                    })
+                    .map_err(|err| {
+                        anyhow!("chat-switch RSS probe failed on branch switch: {err}")
+                    })?;
+                    cx.run_until_parked();
+                }
+            }
+
+            cx.update_window(handle.into(), |_, window, cx| {
+                let scroller = view.read(cx).scroller().clone();
+                let count = scroller.read(cx).item_count();
+                if count > 4 {
+                    scroller.update(cx, |s, cx| {
+                        let _ = s.scroll_to_item(count / 2, cx);
+                    });
+                    window.render_frame(cx);
+                }
+            })
+            .map_err(|err| anyhow!("chat-switch RSS probe failed on mid-thread scroll: {err}"))?;
+            cx.run_until_parked();
+
+            total_switches += 1;
+            let cur_rss = read_self_rss_kb().unwrap_or(0);
+            rss_peak_kb = rss_peak_kb.max(cur_rss);
+            if total_switches == 1 {
+                rss_after_first_chat_kb = cur_rss;
+            }
+            if total_switches == 8 {
+                rss_after_8_chats_kb = cur_rss;
+            }
+        }
+        if cycle == 0 {
+            rss_cycle1_end_kb = read_self_rss_kb().unwrap_or(0);
+        }
+    }
+
+    store.shrink_memory()?;
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+    })
+    .map_err(|err| anyhow!("chat-switch RSS probe failed on settle frame: {err}"))?;
+    cx.run_until_parked();
+
+    let rss_settled_kb = read_self_rss_kb().unwrap_or(0);
+    rss_peak_kb = rss_peak_kb.max(rss_settled_kb);
+    let pss_settled_kb = read_self_pss_kb();
+
+    // Simulate closing the active conversation and rendering two empty-state frames
+    // so GPUI releases all retained row/TextViewState entities.
+    if let Some(active_id) = last_active_id {
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.apply_core_event(
+                    CoreEvent::ConversationDeleted {
+                        conversation_id: active_id,
+                    },
+                    window,
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+        })
+        .map_err(|err| anyhow!("chat-switch RSS probe failed on close frame 1: {err}"))?;
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+        })
+        .map_err(|err| anyhow!("chat-switch RSS probe failed on close frame 2: {err}"))?;
+        cx.run_until_parked();
+    }
+    store.shrink_memory()?;
+    let rss_after_close_kb = read_self_rss_kb().unwrap_or(0);
+
+    Ok(ChatSwitchRssProbeResult {
+        rss_before_kb,
+        rss_after_open_kb,
+        rss_after_first_chat_kb,
+        rss_after_8_chats_kb,
+        rss_cycle1_end_kb,
+        rss_peak_kb,
+        rss_settled_kb,
+        rss_after_close_kb,
+        pss_settled_kb,
+        chats_available,
+        total_switches,
+        branch_switches,
+    })
 }

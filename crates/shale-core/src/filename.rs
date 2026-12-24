@@ -48,7 +48,7 @@ pub(crate) fn is_portable_filename_char(ch: char) -> bool {
 ///
 /// These are the characters with the Unicode property `Default_Ignorable_Code_Point`, plus
 /// the blank Braille pattern. Inside a name they can matter, for example in emoji sequences.
-fn is_invisible(ch: char) -> bool {
+pub(crate) fn is_invisible(ch: char) -> bool {
     matches!(
         ch,
         '\u{00AD}'
