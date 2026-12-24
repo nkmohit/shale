@@ -93,6 +93,42 @@ Connects to a remote or local MCP server over a single HTTP/HTTPS endpoint.
 | Address policy | Blocks metadata, link-local, CGNAT, reserved, and IPv6 transition addresses in the URL and after DNS resolution. `localhost` and `*.localhost` must resolve to loopback; any other hostname must not. Use `localhost` or a loopback IP for a server on this machine. If `HTTPS_PROXY`, `ALL_PROXY`, or the OS settings name a proxy by hostname, only that hostname may also be on loopback; the server's address is still checked before the request is sent to the proxy. Importing a config skips servers whose URL is refused and imports the rest |
 | Proxies & certificates | Same rules as providers: environment or OS proxy settings, and OS-trusted CAs. Loopback servers and servers on your own network (private IP addresses, `.local` and `.lan` names, and hostnames without a dot) are always dialed directly. A dotted name that resolves to a private address goes through the proxy unless `NO_PROXY` or the bypass list of the OS covers it. A proxy change applies when the server reconnects. See [Proxies & Certificate Trust](PROVIDERS.md#proxies--certificate-trust) |
 
+### Signing In to Remote Servers (OAuth 2.1)
+
+Many hosted servers only accept tokens issued through the [MCP Authorization](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization) flow. Add such a server with its URL and no `Authorization` header. When it answers `401`, its row in **Settings → MCP Servers** shows **Sign in**. Clicking it opens your browser; when you return, the row shows the account and the server connects.
+
+| Step | Behavior |
+| --- | --- |
+| Discovery | Reads `resource_metadata` from `WWW-Authenticate`, or else probes `/.well-known/oauth-protected-resource`. Then loads RFC 8414 or OpenID Connect metadata. The `resource` must be the server URL; only a document at the root well-known path may name the whole origin. The `issuer` must match exactly, and PKCE `S256` must be advertised |
+| Client identity | Your own **OAuth client ID** if you entered one, else a Client ID Metadata Document, else Dynamic Client Registration with `application_type: native` |
+| Authorization | Authorization code with PKCE, a random `state`, the `resource` parameter, and a listener on `http://127.0.0.1:<random port>/callback` that takes one answer and closes after five minutes at most. `iss` is checked before the code is used |
+| Refresh | Shortly before expiry and once after a `401`. Only `invalid_grant`, `invalid_client`, or `unauthorized_client` ends the sign-in; after any other error Shale keeps it and tries again on the next request |
+| More permission | A `403 insufficient_scope` fails that call and shows **Sign in** again. The new request keeps earlier scopes and adds the requested ones |
+| Sign out | Deletes the tokens from the keychain and disconnects. It does not revoke them at the provider |
+
+Shale never opens the browser on its own: a server can only make the button appear. A configured `Authorization` header always wins and turns this flow off.
+
+**Where a server may send Shale.** Every URL in this flow comes from the server. A server on the public internet cannot name a loopback or private address, and one on a private network cannot name loopback. Shale decides which kind a server is by the address that answered with `401`, and checks each address again when it connects. Behind a proxy that address is unknown, so the rule for public servers applies: signing in to a server on your own network then needs `NO_PROXY` or the bypass list of the OS. The proxy itself may be on any network.
+
+**Check where you sign in.** A server can name the sign-in page of another service, for example one where you already have an account. If that service ignores the `resource` parameter, the token it issues also works there, and the MCP server receives it. When the page is on another host, the server's row names both before the browser opens. Cancel the sign-in if you do not trust the server with that account.
+
+**Registering a client yourself.** If a provider needs a pre-registered client, create a public (native) client with the redirect URI `http://127.0.0.1:47391/callback` and enter its ID in the server form. This is the only sign-in that uses a fixed port, because providers want the URI in advance. Shale uses a random free port if it is taken. Client secrets are not supported here. The ID is tied to the first authorization server it works with.
+
+**Client ID Metadata Document.** This method needs a document hosted at a stable HTTPS URL, so it is off unless a build sets `SHALE_OAUTH_CLIENT_METADATA_URL` at compile time. The document must repeat its own URL as `client_id`:
+
+```json
+{
+  "client_id": "https://example.com/shale/client-metadata.json",
+  "client_name": "Shale",
+  "client_uri": "https://github.com/nkmohit/shale",
+  "redirect_uris": ["http://127.0.0.1/callback"],
+  "grant_types": ["authorization_code", "refresh_token"],
+  "response_types": ["code"],
+  "token_endpoint_auth_method": "none",
+  "application_type": "native"
+}
+```
+
 ### Handshake & Tool Discovery
 
 Shale enforces the strict MCP initialization sequence:
@@ -196,6 +232,7 @@ Withholding the desktop session variables would not prevent either. The session 
 Values in `McpTransport::Stdio.env` and `McpTransport::Http.headers` often hold sensitive tokens (such as GitHub PATs or bearer auth headers). Some servers also take credentials in their arguments or URL:
 
 - **OS Keychain isolation**: Before writing `McpServerConfig` to SQLite, `shale-store` strips every env value, header value, and URL query string and stores it in `SecretStore` under `mcp:<server_id>:env:<KEY>`, `mcp:<server_id>:header:<KEY>`, or `mcp:<server_id>:url:query`. Only the key names remain in SQLite metadata. A header or query entered when the server got a new host is stored under that name followed by `:<id>`, with a random `<id>` that is kept in SQLite.
+- **OAuth credentials**: Tokens and client registrations are stored only in `SecretStore`, under `mcp:<server_id>:oauth:tokens:<issuer>` and `mcp:<server_id>:oauth:client:<issuer>`; SQLite only records which of them exist, and your OAuth client ID. So a server can be deleted completely even while the keychain has not answered yet. A sign-in stored there is used as soon as it answers. They are never used with another issuer or server URL, and deleting the server deletes them.
 - **Arguments and URL paths**: Shale recognizes connection strings with a user or password (`postgresql://user:pass@host/db`, `host=db password=...`), flags, variables and JSON fields named like a credential (`--api-key VALUE`, `--token=VALUE`, `-e GITHUB_TOKEN=VALUE`, `--header "Authorization: ..."`), common vendor token formats, and token-like URL path segments (`/s/<secret>/mcp`). Package sources such as `git+https://github.com/org/repo@v1.2.0`, and references such as `Bearer ${TOKEN}`, are not credentials. The full argument goes to `mcp:<server_id>:arg:<id>` and the full URL to `mcp:<server_id>:url:path:<id>`. The random `<id>` is kept in SQLite in place of the credential, so a server never gets a credential that was saved for another argument or host. The settings screen shows a placeholder such as `postgresql://[REDACTED:2]@host/db`.
 - **Editing**: Leave a placeholder as it is to keep the stored credential. If you change its flag or the text around it, for example the host, enter the full value again.
 - **Another server**: Saved credentials are never used for another server, because that would hand them to a different recipient. If you change the scheme, host or port of a URL, Shale saves and sends nothing until you have entered the headers, the URL query and a secret in the URL path again, or removed them. The same applies to env vars and credentials in arguments when the command or an argument of a local server changes. Shale cannot know what each argument means, so it asks too often rather than too rarely. An address in an env var is not compared, see **Limits** below. Only these changes do not count:

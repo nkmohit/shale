@@ -47,6 +47,7 @@ mod panic_tests;
 #[cfg(test)]
 mod tests;
 
+pub use self::mcp::BrowserOpener;
 pub use diagnostics::EngineRegistrySnapshot;
 pub use mcp::{clear_pause_after_tool_persist, pause_after_tool_persist};
 pub use preferences::save_preference_changes_after_shutdown;
@@ -60,11 +61,11 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
 use shale_core::{
-    AppCommand, AppPreferences, ArenaSessionId, ConversationId, CoreEvent, CostPeriod, MessageId,
-    ModelInfo, ModelParams, NotificationLevel, ProviderId, ProviderKind, SecretStore, ToolRefusal,
-    WindowId,
+    AppCommand, AppPreferences, ArenaSessionId, ConversationId, CoreEvent, CostPeriod,
+    McpOAuthIndexStore, MessageId, ModelInfo, ModelParams, NotificationLevel, ProviderId,
+    ProviderKind, SecretStore, ToolRefusal, WindowId,
 };
-use shale_mcp::{McpManager, ToolOutputBudget};
+use shale_mcp::{McpManager, OAuthOptions, ToolOutputBudget};
 use shale_providers::{DEFAULT_COALESCE_WINDOW, HttpClientPool, LocalRuntimeTarget};
 use shale_store::{MemorySecretStore, Store, default_secret_store};
 use tokio::runtime::{Builder as RuntimeBuilder, Handle as RuntimeHandle, Runtime};
@@ -238,6 +239,9 @@ pub struct EngineConfig {
     /// When `None`, derived from the active model's context window (falling back
     /// to [`ToolOutputBudget::default`]).
     pub tool_output_budget: Option<ToolOutputBudget>,
+    /// Opens OAuth authorization pages for MCP sign-in. Tests replace the
+    /// system browser with a local client.
+    pub browser_opener: BrowserOpener,
     /// Optional base URL replacing the selected web search backend's endpoint
     /// (used in tests against local loopback mock servers).
     pub web_search_endpoint_override: Option<String>,
@@ -271,6 +275,7 @@ impl Default for EngineConfig {
             export_dir_override: None,
             quick_ask_mode: false,
             tool_output_budget: None,
+            browser_opener: BrowserOpener::default(),
             web_search_endpoint_override: None,
             force_native_web_search_support: false,
             audio_backend: None,
@@ -714,12 +719,16 @@ impl ShaleEngine {
             .audio_backend
             .clone()
             .unwrap_or_else(native_audio_backend);
+        let mcp = McpManager::with_oauth(
+            self::web_tools::builtin_web_tool_specs(),
+            Arc::clone(&secrets),
+            Arc::clone(&store) as Arc<dyn McpOAuthIndexStore>,
+            OAuthOptions::default(),
+        );
         let state = Arc::new(EngineState {
             store,
             secrets,
-            mcp: Arc::new(McpManager::with_builtin_tools(
-                self::web_tools::builtin_web_tool_specs(),
-            )),
+            mcp: Arc::new(mcp),
             event_tx,
             event_broadcaster: event_broadcaster.clone(),
             config,

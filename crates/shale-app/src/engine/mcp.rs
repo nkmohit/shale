@@ -12,7 +12,7 @@ use shale_core::{
     McpTransport, Message, MessageId, NotificationLevel, TokenMeasurement, ToolApprovalState,
     ToolCallId, ToolCallOutput, ToolCallRecord, estimate_tool_schema_tokens,
 };
-use shale_mcp::{ApprovalError, DEFAULT_CALL_TIMEOUT};
+use shale_mcp::{ApprovalError, BrowserLauncher, DEFAULT_CALL_TIMEOUT};
 use shale_providers::{ChatRequest, sha256_hex};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
@@ -24,6 +24,32 @@ use super::web_tools::WebTurn;
 use super::web_tools::builtin_web_tool_specs;
 use super::*;
 
+/// Opens a URL in a browser. Defaults to the system browser.
+#[derive(Clone)]
+pub struct BrowserOpener(BrowserLauncher);
+
+impl BrowserOpener {
+    /// Uses `open` instead of the system browser. It runs on a blocking thread.
+    pub fn new(open: impl Fn(&str) -> std::io::Result<()> + Send + Sync + 'static) -> Self {
+        Self(Arc::new(open))
+    }
+}
+
+impl Default for BrowserOpener {
+    fn default() -> Self {
+        // The URL has already been restricted to https (or loopback http). `open`
+        // passes it to the launcher as data, never through a shell. On Windows
+        // that needs its `shellexecute-on-windows` feature.
+        Self::new(|url| open::that_detached(url))
+    }
+}
+
+impl std::fmt::Debug for BrowserOpener {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BrowserOpener")
+    }
+}
+
 pub(super) fn upsert_tool_call_record(list: &mut Vec<ToolCallRecord>, record: ToolCallRecord) {
     if let Some(slot) = list.iter_mut().find(|existing| existing.id == record.id) {
         *slot = record;
@@ -33,6 +59,17 @@ pub(super) fn upsert_tool_call_record(list: &mut Vec<ToolCallRecord>, record: To
 }
 
 pub(super) async fn handle_delete_mcp_server(state: &Arc<EngineState>, server_id: String) {
+    // First, because deleting the server must not succeed while a refresh token
+    // stays in the keychain without anything left that names it.
+    if let Err(err) = state.mcp.forget_sign_in(&server_id).await {
+        state.emit_mcp_snapshot();
+        state.notify(
+            NotificationLevel::Error,
+            "MCP Delete Failed",
+            format!("Could not delete the sign-in of `{server_id}`: {err}"),
+        );
+        return;
+    }
     let store = Arc::clone(&state.store);
     let sid = server_id.clone();
     let result = tokio::task::spawn_blocking(move || store.delete_mcp_server(&sid)).await;
@@ -1103,8 +1140,77 @@ pub(super) async fn handle_set_mcp_server_enabled(
     }
 }
 
+/// Starts a browser sign-in. It can wait minutes for the user, so it runs
+/// outside the MCP lane, which must stay free for other server commands.
+pub(super) fn dispatch_sign_in_mcp_server(state: &Arc<EngineState>, server_id: String) {
+    let s = Arc::clone(state);
+    tokio::spawn(async move {
+        tokio::select! {
+            biased;
+            () = s.shutdown.cancelled() => {}
+            () = sign_in_and_connect(&s, &server_id) => {}
+        }
+    });
+}
+
+async fn sign_in_and_connect(state: &Arc<EngineState>, server_id: &str) {
+    let launcher = Arc::clone(&state.config.browser_opener.0);
+    let signed_in = state.mcp.sign_in(server_id, launcher).await;
+    state.emit_mcp_snapshot();
+    match signed_in {
+        Ok(true) => {}
+        Ok(false) => return,
+        Err(err) => {
+            state.notify(
+                NotificationLevel::Warning,
+                "MCP Sign-In Failed",
+                format!("Server `{server_id}`: {err}"),
+            );
+            return;
+        }
+    }
+    match state.mcp.connect(server_id).await {
+        Ok(()) => reconcile_saved_always_allow(state).await,
+        Err(err) => state.notify(
+            NotificationLevel::Warning,
+            "MCP Connection Failed",
+            format!("Signed in to `{server_id}`, but it failed to connect: {err}"),
+        ),
+    }
+    state.emit_mcp_snapshot();
+}
+
+pub(super) async fn handle_sign_out_mcp_server(state: &Arc<EngineState>, server_id: String) {
+    if let Err(err) = state.mcp.sign_out(&server_id).await {
+        state.notify(
+            NotificationLevel::Error,
+            "MCP Sign-Out Failed",
+            format!("Server `{server_id}`: {err}"),
+        );
+    }
+    state.emit_mcp_snapshot();
+}
+
+pub(super) async fn handle_set_mcp_oauth_client_id(
+    state: &Arc<EngineState>,
+    server_id: String,
+    client_id: Option<String>,
+) {
+    if let Err(err) = state.mcp.set_oauth_client_id(&server_id, client_id).await {
+        state.notify(
+            NotificationLevel::Error,
+            "MCP Save Failed",
+            format!("Could not save the OAuth client ID for `{server_id}`: {err}"),
+        );
+    }
+    state.emit_mcp_snapshot();
+}
+
 impl EngineState {
     pub(super) fn emit_mcp_snapshot(&self) {
+        self.emit(CoreEvent::McpAuthUpdated {
+            servers: self.mcp.auth_states(),
+        });
         let mut tools = self.mcp.tools();
         self.emit(CoreEvent::TokensMeasured(TokenMeasurement::ToolSchemas {
             tokens: estimate_tool_schema_tokens(&tools),

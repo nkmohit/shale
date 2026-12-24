@@ -35,6 +35,7 @@ flate2.workspace = true
 futures.workspace = true
 gpui-kit.workspace = true
 image = { workspace = true, features = ["gif", "jpeg", "webp"] }
+open.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 shale-core.workspace = true
@@ -75,9 +76,11 @@ embed-resource = "3.0"
 
 [dev-dependencies]
 axum.workspace = true
+reqwest.workspace = true
 rusqlite.workspace = true
 gpui-kit = { workspace = true, features = ["test-support"] }
 shale-bench = { path = "../shale-bench" }
+sha2.workspace = true
 minisign.workspace = true
 tempfile.workspace = true
 # The paused clock proves that idle tasks arm no timers.

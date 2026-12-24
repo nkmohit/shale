@@ -12,6 +12,9 @@
 //!   the `drop_*` tools closed early
 //! * `GET` without it → the standalone server stream when
 //!   [`ServerState::offer_server_stream`] is set, otherwise `405`
+//!
+//! [`TestHttpServer::start_oauth`] adds a mock OAuth 2.1 authorization server
+//! on the same port and requires its tokens on `/mcp`.
 
 #![allow(dead_code)]
 
@@ -26,10 +29,10 @@ use std::time::Duration;
 
 use axum::Router;
 use axum::body::{Body, Bytes};
-use axum::extract::State;
+use axum::extract::{Form, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{any, post};
+use axum::routing::{any, get, post};
 use futures::{StreamExt, stream};
 use serde_json::{Value, json};
 use tokio::sync::mpsc;
@@ -69,6 +72,64 @@ pub struct ServerState {
     server_stream: Mutex<Option<mpsc::UnboundedSender<String>>>,
     /// Name of a tool listed in addition to the fixed ones.
     pub added_tool: Mutex<Option<String>>,
+    pub oauth: Option<OAuthMock>,
+}
+
+/// Knobs and recordings of the mock authorization server. The defaults behave
+/// like a correct server; tests change one thing at a time.
+#[derive(Default)]
+pub struct OAuthMock {
+    /// `scope` in the `401` challenge.
+    pub challenge_scope: Mutex<Option<String>>,
+    /// Omit `resource_metadata` so the client must probe the well-known path.
+    pub hide_resource_metadata: AtomicBool,
+    /// Overrides for individual metadata fields; `null` removes the field.
+    pub resource_metadata: Mutex<Value>,
+    pub server_metadata: Mutex<Value>,
+    /// `iss` sent with the authorization response instead of the real issuer.
+    pub response_issuer: Mutex<Option<String>>,
+    pub omit_response_issuer: AtomicBool,
+    /// Lifetime reported for new access tokens.
+    pub expires_in: AtomicUsize,
+    /// Issue access tokens without a refresh token.
+    pub omit_refresh_token: AtomicBool,
+    /// Refuse the `refresh_token` grant with `invalid_grant`.
+    pub reject_refresh: AtomicBool,
+    /// Status of every token answer, with an HTML body like a firewall page, or 0.
+    pub token_outage: AtomicU16,
+    /// Milliseconds before a refresh is answered.
+    pub refresh_delay_ms: AtomicUsize,
+    /// Tools that answer `403 insufficient_scope` until this scope is granted.
+    pub tool_scope: Mutex<Option<String>>,
+    /// Access token to granted scope.
+    valid_tokens: Mutex<HashMap<String, String>>,
+    refresh_tokens: Mutex<HashMap<String, String>>,
+    /// Authorization code to its request parameters.
+    codes: Mutex<HashMap<String, HashMap<String, String>>>,
+    counter: AtomicUsize,
+    pub registrations: Mutex<Vec<Value>>,
+    pub authorize_requests: Mutex<Vec<HashMap<String, String>>>,
+    pub token_requests: Mutex<Vec<HashMap<String, String>>>,
+    /// `Authorization` headers seen on `/mcp`.
+    pub bearer_headers: Mutex<Vec<Option<String>>>,
+}
+
+impl OAuthMock {
+    /// Makes every issued access token invalid, as if it had been revoked.
+    pub fn revoke_access_tokens(&self) {
+        locked(&self.valid_tokens).clear();
+    }
+
+    pub fn token_grants(&self) -> Vec<String> {
+        locked(&self.token_requests)
+            .iter()
+            .map(|form| form["grant_type"].clone())
+            .collect()
+    }
+}
+
+pub fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(|p| p.into_inner())
 }
 
 impl ServerState {
@@ -96,6 +157,32 @@ pub struct TestHttpServer {
 
 impl TestHttpServer {
     pub async fn start(root: PathBuf, required_auth: Option<&str>) -> Self {
+        Self::start_with(root, required_auth, None).await
+    }
+
+    /// Starts a server that only accepts tokens from its own mock
+    /// authorization server.
+    pub async fn start_oauth(root: PathBuf) -> Self {
+        let mock = OAuthMock {
+            expires_in: AtomicUsize::new(3600),
+            ..OAuthMock::default()
+        };
+        Self::start_with(root, None, Some(mock)).await
+    }
+
+    pub fn oauth(&self) -> &OAuthMock {
+        self.state.oauth.as_ref().expect("started with start_oauth")
+    }
+
+    pub fn issuer(&self) -> String {
+        format!("http://{}", self.addr)
+    }
+
+    async fn start_with(
+        root: PathBuf,
+        required_auth: Option<&str>,
+        oauth: Option<OAuthMock>,
+    ) -> Self {
         let state = Arc::new(ServerState {
             sessions: Mutex::new(HashSet::new()),
             uninitialized: Mutex::new(HashSet::new()),
@@ -117,11 +204,23 @@ impl TestHttpServer {
             initialize_delay_ms: AtomicUsize::new(0),
             server_stream: Mutex::new(None),
             added_tool: Mutex::new(None),
+            oauth,
         });
         let app = Router::new()
             .route("/mcp", any(mcp_endpoint))
             .route("/redirect", post(redirect))
             .route("/landing", any(landing))
+            .route(
+                "/.well-known/oauth-protected-resource/mcp",
+                get(resource_metadata),
+            )
+            .route(
+                "/.well-known/oauth-authorization-server",
+                get(server_metadata),
+            )
+            .route("/register", post(register))
+            .route("/authorize", get(authorize))
+            .route("/token", post(token))
             .with_state(Arc::clone(&state));
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
@@ -361,6 +460,11 @@ async fn mcp_endpoint(
     {
         return StatusCode::UNAUTHORIZED.into_response();
     }
+    if let Some(oauth) = &state.oauth
+        && let Some(refusal) = oauth_refusal(oauth, &headers, &body)
+    {
+        return refusal;
+    }
     let session = header_str(&headers, "mcp-session-id").map(str::to_owned);
     match method {
         axum::http::Method::DELETE => {
@@ -591,4 +695,193 @@ async fn handle_request(
             &json!({"jsonrpc": "2.0", "id": id, "error": {"code": -32601, "message": "Method not found"}}),
         ),
     }
+}
+
+// ---- mock authorization server ---------------------------------------------
+
+fn base_url(headers: &HeaderMap) -> String {
+    format!("http://{}", header_str(headers, "host").unwrap_or(""))
+}
+
+/// Applies `overrides` to `document`, removing fields set to `null`.
+fn with_overrides(mut document: Value, overrides: &Value) -> Response {
+    for (key, value) in overrides.as_object().into_iter().flatten() {
+        if value.is_null() {
+            document.as_object_mut().unwrap().remove(key);
+        } else {
+            document[key] = value.clone();
+        }
+    }
+    json_response(StatusCode::OK, None, &document)
+}
+
+/// The `401` or `403` a request earns, or `None` when its token is good.
+fn oauth_refusal(oauth: &OAuthMock, headers: &HeaderMap, body: &Bytes) -> Option<Response> {
+    let authorization = header_str(headers, "authorization").map(str::to_owned);
+    locked(&oauth.bearer_headers).push(authorization.clone());
+    let metadata = format!(
+        "resource_metadata=\"{}/.well-known/oauth-protected-resource/mcp\"",
+        base_url(headers)
+    );
+    let granted = authorization
+        .as_deref()
+        .and_then(|value| value.strip_prefix("Bearer "))
+        .and_then(|token| locked(&oauth.valid_tokens).get(token).cloned());
+    let Some(granted) = granted else {
+        let mut challenge = String::from("Bearer realm=\"mcp\"");
+        if !oauth.hide_resource_metadata.load(Ordering::SeqCst) {
+            challenge.push_str(&format!(", {metadata}"));
+        }
+        if let Some(scope) = &*locked(&oauth.challenge_scope) {
+            challenge.push_str(&format!(", scope=\"{scope}\""));
+        }
+        return Some(json_response(
+            StatusCode::UNAUTHORIZED,
+            Some(("www-authenticate", challenge)),
+            &json!({}),
+        ));
+    };
+    let needed = locked(&oauth.tool_scope).clone()?;
+    let is_tool_call = String::from_utf8_lossy(body).contains("\"tools/call\"");
+    if is_tool_call && !granted.split(' ').any(|scope| scope == needed) {
+        let challenge =
+            format!("Bearer error=\"insufficient_scope\", scope=\"{needed}\", {metadata}");
+        return Some(json_response(
+            StatusCode::FORBIDDEN,
+            Some(("www-authenticate", challenge)),
+            &json!({}),
+        ));
+    }
+    None
+}
+
+async fn resource_metadata(State(state): State<Arc<ServerState>>, headers: HeaderMap) -> Response {
+    let Some(oauth) = &state.oauth else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let base = base_url(&headers);
+    let document = json!({
+        "resource": format!("{base}/mcp"),
+        "authorization_servers": [base],
+        "scopes_supported": ["mcp:basic"],
+    });
+    with_overrides(document, &locked(&oauth.resource_metadata))
+}
+
+async fn server_metadata(State(state): State<Arc<ServerState>>, headers: HeaderMap) -> Response {
+    let Some(oauth) = &state.oauth else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let base = base_url(&headers);
+    let document = json!({
+        "issuer": base,
+        "authorization_endpoint": format!("{base}/authorize"),
+        "token_endpoint": format!("{base}/token"),
+        "registration_endpoint": format!("{base}/register"),
+        "response_types_supported": ["code"],
+        "code_challenge_methods_supported": ["S256"],
+        "authorization_response_iss_parameter_supported": true,
+    });
+    with_overrides(document, &locked(&oauth.server_metadata))
+}
+
+async fn register(State(state): State<Arc<ServerState>>, body: Bytes) -> Response {
+    let oauth = state.oauth.as_ref().unwrap();
+    let request: Value = serde_json::from_slice(&body).unwrap();
+    let mut registrations = locked(&oauth.registrations);
+    registrations.push(request);
+    let client_id = format!("dcr-client-{}", registrations.len());
+    json_response(StatusCode::CREATED, None, &json!({"client_id": client_id}))
+}
+
+/// Approves every request at once, as if the user had clicked "Allow".
+async fn authorize(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Query(params): Query<HashMap<String, String>>,
+) -> Response {
+    let oauth = state.oauth.as_ref().unwrap();
+    let code = format!("code-{}", oauth.counter.fetch_add(1, Ordering::SeqCst));
+    let mut redirect = reqwest::Url::parse(&params["redirect_uri"]).unwrap();
+    redirect
+        .query_pairs_mut()
+        .append_pair("code", &code)
+        .append_pair("state", &params["state"]);
+    if !oauth.omit_response_issuer.load(Ordering::SeqCst) {
+        let issuer = locked(&oauth.response_issuer)
+            .clone()
+            .unwrap_or_else(|| base_url(&headers));
+        redirect.query_pairs_mut().append_pair("iss", &issuer);
+    }
+    locked(&oauth.authorize_requests).push(params.clone());
+    locked(&oauth.codes).insert(code, params);
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        header::LOCATION,
+        HeaderValue::from_str(redirect.as_str()).unwrap(),
+    );
+    (StatusCode::FOUND, headers).into_response()
+}
+
+async fn token(
+    State(state): State<Arc<ServerState>>,
+    Form(form): Form<HashMap<String, String>>,
+) -> Response {
+    let oauth = state.oauth.as_ref().unwrap();
+    locked(&oauth.token_requests).push(form.clone());
+    if let Ok(status) = StatusCode::from_u16(oauth.token_outage.load(Ordering::SeqCst)) {
+        return (status, "<html>blocked</html>").into_response();
+    }
+    if form["grant_type"] == "refresh_token" {
+        let delay = oauth.refresh_delay_ms.load(Ordering::SeqCst) as u64;
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+    }
+    let refuse =
+        |error: &str| json_response(StatusCode::BAD_REQUEST, None, &json!({"error": error}));
+    let scope = match form["grant_type"].as_str() {
+        "authorization_code" => {
+            let Some(request) = locked(&oauth.codes).remove(&form["code"]) else {
+                return refuse("invalid_grant");
+            };
+            let challenge = {
+                use base64::Engine as _;
+                use sha2::Digest as _;
+                base64::engine::general_purpose::URL_SAFE_NO_PAD
+                    .encode(sha2::Sha256::digest(form["code_verifier"].as_bytes()))
+            };
+            let matches = request["code_challenge"] == challenge
+                && request["code_challenge_method"] == "S256"
+                && ["client_id", "redirect_uri", "resource"]
+                    .iter()
+                    .all(|key| request.get(*key) == form.get(*key));
+            if !matches {
+                return refuse("invalid_grant");
+            }
+            request.get("scope").cloned().unwrap_or_default()
+        }
+        _ => {
+            if oauth.reject_refresh.load(Ordering::SeqCst) {
+                return refuse("invalid_grant");
+            }
+            // Refresh tokens rotate, so each works exactly once.
+            match locked(&oauth.refresh_tokens).remove(&form["refresh_token"]) {
+                Some(scope) => scope,
+                None => return refuse("invalid_grant"),
+            }
+        }
+    };
+    let n = oauth.counter.fetch_add(1, Ordering::SeqCst);
+    let (access, refresh) = (format!("access-token-{n}"), format!("refresh-token-{n}"));
+    locked(&oauth.valid_tokens).insert(access.clone(), scope.clone());
+    let mut answer = json!({
+        "access_token": access,
+        "token_type": "Bearer",
+        "expires_in": oauth.expires_in.load(Ordering::SeqCst),
+        "scope": scope,
+    });
+    if !oauth.omit_refresh_token.load(Ordering::SeqCst) {
+        locked(&oauth.refresh_tokens).insert(refresh.clone(), scope);
+        answer["refresh_token"] = json!(refresh);
+    }
+    json_response(StatusCode::OK, None, &answer)
 }

@@ -21,10 +21,10 @@ use shale_core::mcp::scoped_tool_key;
 use shale_core::usage_by_day::{CostKnowledge, UsageTotals};
 use shale_core::{
     AppCommand, CostPeriod, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, ExportFormat, ExternalAppKind,
-    GlobalHotkeyState, McpServerStatus, McpTransport, NotificationDuration, NotificationLevel,
-    PromptCategory, PromptImportMode, ProviderKind, ReasoningEffort, SecretKey, ShaleThemeTokens,
-    ThemeAppearance, UpdateCheckStatus, builtin_presets, discover_template_variables,
-    import_zed_theme_json,
+    GlobalHotkeyState, McpAuthStatus, McpServerConfig, McpServerStatus, McpTransport,
+    NotificationDuration, NotificationLevel, PromptCategory, PromptImportMode, ProviderKind,
+    ReasoningEffort, SecretKey, ShaleThemeTokens, ThemeAppearance, UpdateCheckStatus,
+    builtin_presets, discover_template_variables, import_zed_theme_json,
 };
 
 use crate::actions::ShortcutSection;
@@ -908,6 +908,79 @@ impl ShaleRootView {
             .child(rows)
     }
 
+    /// OAuth account label and sign-in buttons for one MCP server row.
+    fn render_mcp_auth_controls(
+        &self,
+        idx: usize,
+        cfg: &McpServerConfig,
+        status: McpAuthStatus,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let p = ShalePalette::from_app(cx);
+        let (account, can_sign_in, sign_out_label) = match status {
+            McpAuthStatus::SignInRequired => (None, true, None),
+            McpAuthStatus::SigningIn { .. } => (None, false, Some("Cancel sign-in")),
+            McpAuthStatus::SignedIn {
+                account,
+                issuer,
+                needs_reauthorization,
+            } => {
+                let label = match account {
+                    Some(account) => format!("Signed in as {account}"),
+                    None => {
+                        let host = issuer.split_once("://").map_or(issuer.as_str(), |(_, h)| h);
+                        format!("Signed in via {}", host.split('/').next().unwrap_or(host))
+                    }
+                };
+                (Some(label), needs_reauthorization, Some("Sign out"))
+            }
+        };
+        let (sign_in_id, sign_out_id) = (cfg.id.clone(), cfg.id.clone());
+        h_flex()
+            .gap(px(6.))
+            .items_center()
+            .when_some(account, |this, account| {
+                this.child(
+                    div()
+                        .id(SharedString::from(format!("settings-mcp-account-{idx}")))
+                        .test_support()
+                        .max_w(px(220.))
+                        .truncate()
+                        .text_size(px(11.5))
+                        .text_color(p.muted_foreground)
+                        .child(account),
+                )
+            })
+            .when(can_sign_in && cfg.enabled, |this| {
+                this.child(
+                    Button::new(SharedString::from(format!("settings-mcp-sign-in-{idx}")))
+                        .outline()
+                        .xsmall()
+                        .label("Sign in")
+                        .accessibility_label(format!("Sign in to MCP server {}", cfg.name))
+                        .on_click(cx.listener(move |this, _, _, _| {
+                            this.emit_command(AppCommand::SignInMcpServer {
+                                server_id: sign_in_id.clone(),
+                            });
+                        })),
+                )
+            })
+            .when_some(sign_out_label, |this, label| {
+                this.child(
+                    Button::new(SharedString::from(format!("settings-mcp-sign-out-{idx}")))
+                        .ghost()
+                        .xsmall()
+                        .label(label)
+                        .accessibility_label(format!("{label}: MCP server {}", cfg.name))
+                        .on_click(cx.listener(move |this, _, _, _| {
+                            this.emit_command(AppCommand::SignOutMcpServer {
+                                server_id: sign_out_id.clone(),
+                            });
+                        })),
+                )
+            })
+    }
+
     /// Lists one MCP server's tools with an "Ask / Always allow" choice each.
     fn render_mcp_tool_permissions(
         &self,
@@ -1280,7 +1353,7 @@ impl ShaleRootView {
                         ("http", shale_core::mcp::redact_url(url), badge)
                     }
                 };
-                let tool_count = match status {
+                let status_label = match status {
                     McpServerStatus::Connected { tool_count } if list_failure.is_some() => {
                         format!("{tool_count} tools · list error")
                     }
@@ -1289,6 +1362,32 @@ impl ShaleRootView {
                     McpServerStatus::Error(_) => "error".into(),
                     McpServerStatus::Disconnected => "disconnected".into(),
                 };
+                let auth_status = self
+                    .state
+                    .mcp_auth
+                    .iter()
+                    .find(|auth| auth.server_id == cfg.id)
+                    .and_then(|auth| auth.status.clone());
+                let status_label = match (&auth_status, status) {
+                    (Some(McpAuthStatus::SignInRequired), McpServerStatus::Error(_)) => {
+                        "sign-in required".to_owned()
+                    }
+                    _ => status_label,
+                };
+                let sign_in_notice = match (&auth_status, &cfg.transport) {
+                    (
+                        Some(McpAuthStatus::SigningIn {
+                            authorization_host: Some(host),
+                        }),
+                        McpTransport::Http { url, .. },
+                    ) => Some(format!(
+                        "Your browser opens {host}. Signing in there gives the MCP server at {} access. Continue only if you trust that server with this account.",
+                        shale_core::mcp::redact_url(url)
+                    )),
+                    _ => None,
+                };
+                let auth_controls =
+                    auth_status.map(|auth| self.render_mcp_auth_controls(idx, cfg, auth, cx));
                 let server_id = cfg.id.clone();
                 let server_id_edit = cfg.id.clone();
                 let server_id_del = cfg.id.clone();
@@ -1391,8 +1490,9 @@ impl ShaleRootView {
                                         .font_features(tabular_mono_features())
                                         .text_color(p.tertiary)
                                         .whitespace_nowrap()
-                                        .child(tool_count),
+                                        .child(status_label),
                                 )
+                                .children(auth_controls)
                                 .child(
                                     Button::new(SharedString::from(format!(
                                         "settings-mcp-permissions-{idx}"
@@ -1473,6 +1573,22 @@ impl ShaleRootView {
                                 ),
                         ),
                 );
+                // Both hosts in full, so that the user notices a server that asks
+                // for a sign-in to someone else's service.
+                if let Some(notice) = sign_in_notice {
+                    list = list.child(
+                        div()
+                            .id(("settings-mcp-sign-in-notice", idx))
+                            .test_support()
+                            .w_full()
+                            .pl(px(31.))
+                            .pr(px(14.))
+                            .pb(px(10.))
+                            .text_size(px(11.5))
+                            .text_color(p.muted_foreground)
+                            .child(notice),
+                    );
+                }
                 // On its own line, because the reason and the advice are too
                 // long to share a row with the controls.
                 if let McpServerStatus::Error(reason) = status {
@@ -1691,6 +1807,30 @@ impl ShaleRootView {
                         .id("settings-mcp-args-input")
                         .small()
                         .aria_label("MCP stdio arguments"),
+                )
+            })
+            .when(transport_mode == McpFormTransport::Http, |this| {
+                this.child(
+                    h_flex()
+                        .w_full()
+                        .items_center()
+                        .gap(px(8.))
+                        .child(
+                            div().w(px(180.)).child(
+                                Input::new(self.new_mcp_client_id_input())
+                                    .id("settings-mcp-client-id-input")
+                                    .small()
+                                    .aria_label("OAuth client ID"),
+                            ),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(11.))
+                                .text_color(p.tertiary)
+                                .child("Optional. Only for servers whose sign-in needs a client ID you registered yourself."),
+                        ),
                 )
             })
             .child(
