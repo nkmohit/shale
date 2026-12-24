@@ -13,10 +13,10 @@ use std::time::{Duration, Instant};
 use async_trait::async_trait;
 use futures::StreamExt;
 use reqwest::dns::Resolve;
-use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
+use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Client, RequestBuilder, Response, StatusCode, Url, redirect};
 use serde_json::Value;
-use shale_core::mcp::{redact_url, strip_redacted_query};
+use shale_core::mcp::{REDACTED_PLACEHOLDER, redact_url, strip_redacted_query};
 use shale_core::mcp_credentials::url_path_credentials;
 use shale_net::{
     DnsProxyGuard, PreflightError, ProxyCheck, SystemDnsResolver, SystemProxySnapshot,
@@ -28,6 +28,7 @@ use tokio::sync::{oneshot, watch};
 use crate::error::{McpError, McpResult};
 use crate::http_stream::ServerStreamSlot;
 use crate::jsonrpc::{self, Incoming, RequestId};
+use crate::oauth::{AuthRefusal, OAuthSession, TokenSet};
 use crate::redact::{SecretScrubber, scrubbed_preview};
 use crate::transport::{MAX_MESSAGE_BYTES, Transport, TransportEventSender};
 
@@ -83,6 +84,90 @@ fn is_reserved_header(name: &HeaderName) -> bool {
             | PROTOCOL_HEADER
             | LAST_EVENT_ID_HEADER
     )
+}
+
+/// Applies the endpoint policy shared by MCP servers and OAuth endpoints:
+/// `https://` (or loopback `http://`), no embedded credentials, and no blocked
+/// link-local, unspecified, or metadata host.
+pub(crate) fn validate_endpoint_url(raw_url: &str) -> McpResult<Url> {
+    if has_control_chars(raw_url) {
+        return Err(McpError::InvalidConfig(
+            "server URL must not contain control characters".into(),
+        ));
+    }
+    let trimmed = raw_url.trim();
+    let url = Url::parse(trimmed)
+        .map_err(|_| McpError::InvalidConfig("server URL is not a valid URL".into()))?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err(McpError::InvalidConfig(
+            "server URL must use http:// or https://".into(),
+        ));
+    }
+    if !url.username().is_empty() || url.password().is_some() || authority_has_at(trimmed) {
+        return Err(McpError::InvalidConfig(
+            "server URL must not embed credentials; use an Authorization header".into(),
+        ));
+    }
+    if url.host().is_none() {
+        return Err(McpError::InvalidConfig("server URL has no host".into()));
+    }
+    if is_blocked_host(&url) {
+        return Err(McpError::InvalidConfig(
+            "server URL points to a blocked link-local, unspecified, or metadata address".into(),
+        ));
+    }
+    if url.scheme() == "http" && !is_loopback_host(&url) {
+        return Err(McpError::InvalidConfig(
+            "plain http:// is only allowed for loopback endpoints; use https://".into(),
+        ));
+    }
+    Ok(url)
+}
+
+/// Builds a redirect-free HTTP client for requests to `url` only, and the guard
+/// that checks where they go. `policy` applies to the address that is dialed
+/// and, when a proxy resolves the name, to a lookup before the request
+/// ([`DnsProxyGuard::preflight`]). Only the proxy's own name is exempt.
+///
+/// This reads the OS proxy settings and, the first time, the OS certificate
+/// store. Both can block, so call it from a blocking thread.
+pub(crate) fn build_guarded_client(
+    url: &Url,
+    policy: DnsPolicy,
+    resolver: Arc<dyn Resolve>,
+    explicit_proxy: Option<&str>,
+    hermetic_direct: bool,
+) -> McpResult<(Client, DnsProxyGuard)> {
+    let mut builder = Client::builder()
+        .redirect(redirect::Policy::none())
+        .connect_timeout(CONNECT_TIMEOUT)
+        .user_agent(concat!("shale-mcp/", env!("CARGO_PKG_VERSION")));
+    // Plain `http://` never does a TLS handshake: redirects are off.
+    if url.scheme() == "https" {
+        builder = apply_trust_roots(builder);
+    }
+    let check = if let Some(raw_proxy) = explicit_proxy {
+        let proxy = reqwest::Proxy::all(raw_proxy)
+            .map_err(|_| McpError::InvalidConfig("proxy URL is not valid".to_owned()))?;
+        builder = builder.proxy(proxy);
+        ProxyCheck::Always {
+            proxy_host: proxy_host(raw_proxy),
+        }
+    } else if is_loopback_host(url) || is_private_network_host(url) || hermetic_direct {
+        // As for providers, servers on the user's own network are dialed
+        // directly. A proxy usually cannot reach them.
+        builder = builder.no_proxy();
+        ProxyCheck::Never
+    } else {
+        let snapshot = SystemProxySnapshot::from_env();
+        builder = apply_os_proxy(builder, &snapshot);
+        ProxyCheck::System(snapshot)
+    };
+    // When a proxy is used, only its own hostname may also resolve to an
+    // address that `policy` refuses.
+    let guard = DnsProxyGuard::new(resolver, policy, check);
+    let client = builder.dns_resolver(guard.resolver_for(url)).build()?;
+    Ok((client, guard))
 }
 
 /// Incremental parser for `text/event-stream` bodies.
@@ -283,6 +368,9 @@ pub struct HttpTransport {
     guard: DnsProxyGuard,
     pub(crate) url: Url,
     base_headers: HeaderMap,
+    /// Source of OAuth bearer tokens. `None` when the user configured their own
+    /// `Authorization` header, which always wins.
+    auth: Option<Arc<OAuthSession>>,
     state: Mutex<SessionState>,
     pub(crate) events: TransportEventSender,
     server_stream: Mutex<ServerStreamSlot>,
@@ -363,41 +451,8 @@ impl HttpTransport {
         explicit_proxy: Option<&str>,
         hermetic_direct: bool,
     ) -> McpResult<Self> {
-        if has_control_chars(raw_url) {
-            return Err(McpError::InvalidConfig(
-                "server URL must not contain control characters".into(),
-            ));
-        }
-        let trimmed = raw_url.trim();
         // A saved query that could not be read arrives as a redaction marker.
-        let trimmed = strip_redacted_query(trimmed).unwrap_or(trimmed);
-        let url = Url::parse(trimmed)
-            .map_err(|_| McpError::InvalidConfig("server URL is not a valid URL".into()))?;
-        if !matches!(url.scheme(), "http" | "https") {
-            return Err(McpError::InvalidConfig(
-                "server URL must use http:// or https://".into(),
-            ));
-        }
-        if !url.username().is_empty() || url.password().is_some() || authority_has_at(trimmed) {
-            return Err(McpError::InvalidConfig(
-                "server URL must not embed credentials; use an Authorization header".into(),
-            ));
-        }
-        if url.host().is_none() {
-            return Err(McpError::InvalidConfig("server URL has no host".into()));
-        }
-        if is_blocked_host(&url) {
-            return Err(McpError::InvalidConfig(
-                "server URL points to a blocked link-local, unspecified, or metadata address"
-                    .into(),
-            ));
-        }
-        let is_loopback = is_loopback_host(&url);
-        if url.scheme() == "http" && !is_loopback {
-            return Err(McpError::InvalidConfig(
-                "plain http:// is only allowed for loopback endpoints; use https://".into(),
-            ));
-        }
+        let url = validate_endpoint_url(strip_redacted_query(raw_url.trim()).unwrap_or(raw_url))?;
         let mut base_headers = HeaderMap::new();
         for (name, value) in headers {
             if name.is_empty() || has_control_chars(name) {
@@ -433,7 +488,7 @@ impl HttpTransport {
             headers
                 .values()
                 .cloned()
-                .chain(url_path_credentials(trimmed))
+                .chain(url_path_credentials(raw_url.trim()))
                 .chain(raw_query_values.map(str::to_owned))
                 .chain(url.query_pairs().map(|(_, value)| value.into_owned())),
         );
@@ -441,51 +496,32 @@ impl HttpTransport {
         // the loopback-only policy. Any other host may resolve to a LAN or public
         // address but not to loopback, which would let a remote name rebind to a
         // service on this machine.
-        let dns_policy = if is_loopback {
+        let policy = if is_loopback_host(&url) {
             DnsPolicy::LoopbackOnly
         } else {
             DnsPolicy::PrivateOrPublic
         };
-        let mut builder = Client::builder()
-            .redirect(redirect::Policy::none())
-            .connect_timeout(CONNECT_TIMEOUT)
-            .user_agent(concat!("shale-mcp/", env!("CARGO_PKG_VERSION")));
-        // Plain `http://` never does a TLS handshake: redirects are off.
-        if url.scheme() == "https" {
-            builder = apply_trust_roots(builder);
-        }
-        let check = if let Some(raw_proxy) = explicit_proxy {
-            let proxy = reqwest::Proxy::all(raw_proxy)
-                .map_err(|_| McpError::InvalidConfig("proxy URL is not valid".to_owned()))?;
-            builder = builder.proxy(proxy);
-            ProxyCheck::Always {
-                proxy_host: proxy_host(raw_proxy),
-            }
-        } else if is_loopback || is_private_network_host(&url) || hermetic_direct {
-            // As for providers, servers on the user's own network are dialed
-            // directly. A proxy usually cannot reach them.
-            builder = builder.no_proxy();
-            ProxyCheck::Never
-        } else {
-            let snapshot = SystemProxySnapshot::from_env();
-            builder = apply_os_proxy(builder, &snapshot);
-            ProxyCheck::System(snapshot)
-        };
-        // The policy above is for the server. When a proxy is used, only its own
-        // hostname may also resolve to an address the policy refuses.
-        let guard = DnsProxyGuard::new(resolver, dns_policy, check);
-        let client = builder.dns_resolver(guard.resolver_for(&url)).build()?;
+        let (client, guard) =
+            build_guarded_client(&url, policy, resolver, explicit_proxy, hermetic_direct)?;
         Ok(Self {
             client,
             guard,
             url,
             base_headers,
+            auth: None,
             state: Mutex::new(SessionState::default()),
             events,
             server_stream: Mutex::new(ServerStreamSlot::default()),
             closed: watch::Sender::new(false),
             scrubber,
         })
+    }
+
+    /// Attaches an OAuth session unless an `Authorization` header is configured.
+    #[must_use]
+    pub(crate) fn with_auth(mut self, auth: Option<Arc<OAuthSession>>) -> Self {
+        self.auth = auth.filter(|_| !self.base_headers.contains_key(AUTHORIZATION));
+        self
     }
 
     pub(crate) fn server_stream_slot(&self) -> MutexGuard<'_, ServerStreamSlot> {
@@ -557,7 +593,9 @@ impl HttpTransport {
             .body(body)
     }
 
-    /// Sends a POST and maps non-success statuses to errors.
+    /// Sends a POST and maps non-success statuses to errors. A `401` is retried
+    /// once if the OAuth session can supply a different token; the server did
+    /// not process the rejected request, so repeating it is safe.
     async fn post(
         &self,
         body: String,
@@ -567,20 +605,54 @@ impl HttpTransport {
         self.ensure_target_resolved(timeout.unwrap_or(CONNECT_TIMEOUT))
             .await?;
         let had_session = with_session && lock(&self.state).session_id.is_some();
-        let response = self
-            .post_builder(body, with_session, timeout)
-            .send()
-            .await
-            .map_err(|err| post_error(err, timeout))?;
-        self.require_success(response, had_session).await
+        let mut token = self.bearer().await?;
+        let mut retried = false;
+        loop {
+            let response = self
+                .authorize(
+                    self.post_builder(body.clone(), with_session, timeout),
+                    token.as_deref(),
+                )?
+                .send()
+                .await
+                .map_err(|err| post_error(err, timeout))?;
+            if response.status().is_success() {
+                return Ok(response);
+            }
+            token = Some(self.recover(response, had_session, token, retried).await?);
+            retried = true;
+        }
+    }
+
+    /// The OAuth token to send, refreshed first when it is about to expire.
+    pub(crate) async fn bearer(&self) -> McpResult<Option<Arc<TokenSet>>> {
+        match &self.auth {
+            Some(auth) => auth.bearer().await,
+            None => Ok(None),
+        }
+    }
+
+    pub(crate) fn authorize(
+        &self,
+        request: RequestBuilder,
+        token: Option<&TokenSet>,
+    ) -> McpResult<RequestBuilder> {
+        Ok(match token {
+            Some(token) => request.header(AUTHORIZATION, token.header()?),
+            None => request,
+        })
     }
 
     /// Sends `initialize` so that a session it opens is always either used or
     /// ended, even if the caller gives up or the server is turned off first.
-    async fn post_initialize(&self, body: String) -> McpResult<OpenedSession> {
+    async fn post_initialize(
+        &self,
+        body: String,
+        token: Option<&TokenSet>,
+    ) -> McpResult<OpenedSession> {
         self.ensure_target_resolved(CONNECT_TIMEOUT).await?;
-        let request = self.post_builder(body, false, None);
-        let terminator = self.session_terminator();
+        let request = self.authorize(self.post_builder(body, false, None), token)?;
+        let terminator = self.session_terminator(token);
         let (mut result_tx, result_rx) = oneshot::channel();
         tokio::spawn(async move {
             let send = request.send();
@@ -603,32 +675,91 @@ impl HttpTransport {
             .map_err(|err| post_error(err, None))
     }
 
-    fn session_terminator(&self) -> SessionTerminator {
+    fn session_terminator(&self, token: Option<&TokenSet>) -> SessionTerminator {
+        let mut headers = self.base_headers.clone();
+        if let Some(value) = token.and_then(|token| token.header().ok()) {
+            headers.insert(AUTHORIZATION, value);
+        }
         SessionTerminator {
             client: self.client.clone(),
             url: self.url.clone(),
-            headers: self.base_headers.clone(),
+            headers,
         }
     }
 
-    /// Maps non-success statuses to errors.
-    async fn require_success(&self, response: Response, had_session: bool) -> McpResult<Response> {
+    /// Maps the refusal of a request that carried `token` to an error, or
+    /// returns a new token when sending the request once more can help.
+    async fn recover(
+        &self,
+        response: Response,
+        had_session: bool,
+        token: Option<Arc<TokenSet>>,
+        retried: bool,
+    ) -> McpResult<Arc<TokenSet>> {
         let status = response.status();
-        if status.is_success() {
-            return Ok(response);
-        }
-        match status {
-            StatusCode::NOT_FOUND if had_session => Err(McpError::SessionExpired),
-            StatusCode::UNAUTHORIZED => Err(McpError::Unauthorized),
-            _ => {
-                let body = read_error_body(response).await;
-                let snippet =
-                    scrubbed_preview(&body, ERROR_BODY_SNIPPET, |text| self.scrubber.scrub(text));
-                Err(McpError::HttpStatus {
-                    status: status.as_u16(),
-                    body: snippet,
-                })
+        match (status, &self.auth) {
+            (StatusCode::NOT_FOUND, _) if had_session => return Err(McpError::SessionExpired),
+            (StatusCode::UNAUTHORIZED, Some(auth)) if !retried => {
+                let refusal = self.auth_refusal(&response);
+                return auth
+                    .recover(token.as_ref(), refusal)
+                    .await?
+                    .ok_or(McpError::Unauthorized);
             }
+            (StatusCode::UNAUTHORIZED, auth) => {
+                if let (Some(auth), Some(token)) = (auth, &token) {
+                    auth.reject(token).await;
+                }
+                return Err(McpError::Unauthorized);
+            }
+            (StatusCode::FORBIDDEN, Some(auth)) => {
+                if let Some(token) = &token {
+                    let refusal = self.auth_refusal(&response);
+                    if refusal.challenge.is_insufficient_scope() {
+                        let mut scopes = refusal.challenge.scopes.join(" ");
+                        // Server-controlled, but limited to ASCII by the parser.
+                        scopes.truncate(200);
+                        if auth.note_insufficient_scope(token, refusal) {
+                            return Err(McpError::InsufficientScope(scopes));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+        let body = read_error_body(response).await;
+        let snippet = scrubbed_preview(&body, ERROR_BODY_SNIPPET, |text| {
+            // The token that was refused may no longer be the cached one.
+            let text = self.scrub(text);
+            match &token {
+                Some(token) => scrub_token(&text, token),
+                None => text,
+            }
+        });
+        Err(McpError::HttpStatus {
+            status: status.as_u16(),
+            body: snippet,
+        })
+    }
+
+    pub(crate) fn is_proxied(&self) -> bool {
+        self.guard.is_proxied(&self.url)
+    }
+
+    fn auth_refusal(&self, response: &Response) -> AuthRefusal {
+        AuthRefusal::new(response, &self.url, self.is_proxied())
+    }
+
+    /// Handles the refusal of a `GET` that carried `token`. Returns whether there
+    /// is another token to repeat it with.
+    pub(crate) async fn renew_token(
+        &self,
+        token: Option<Arc<TokenSet>>,
+        refusal: AuthRefusal,
+    ) -> McpResult<bool> {
+        match &self.auth {
+            Some(auth) => auth.recover_stream(token.as_ref(), refusal).await,
+            None => Ok(false),
         }
     }
 
@@ -855,6 +986,11 @@ impl Drop for OpenedSession {
     }
 }
 
+/// Removes the OAuth access token, which a server may echo.
+fn scrub_token(text: &str, token: &TokenSet) -> String {
+    text.replace(token.access_token.expose(), REDACTED_PLACEHOLDER)
+}
+
 /// Reads the start of an error body. More is read than is shown so that the
 /// caller can scrub credentials before cutting the text to its final size.
 async fn read_error_body(response: Response) -> String {
@@ -873,7 +1009,11 @@ async fn read_error_body(response: Response) -> String {
 #[async_trait]
 impl Transport for HttpTransport {
     fn scrub(&self, text: &str) -> String {
-        self.scrubber.scrub(text)
+        let text = self.scrubber.scrub(text);
+        match self.auth.as_ref().and_then(|auth| auth.cached_bearer()) {
+            Some(token) => scrub_token(&text, &token),
+            None => text,
+        }
     }
 
     async fn request(&self, id: u64, method: &str, params: Option<Value>) -> McpResult<Value> {
@@ -889,10 +1029,16 @@ impl Transport for HttpTransport {
         let body = serde_json::to_string(&jsonrpc::request(id, method, params))?;
         let mut session = self.session_id();
         let response = if is_initialize {
-            let mut opened = self.post_initialize(body).await?;
-            if let Some(response) = opened.response.take_if(|r| !r.status().is_success()) {
-                self.require_success(response, false).await?;
-            }
+            let mut token = self.bearer().await?;
+            let mut retried = false;
+            let mut opened = loop {
+                let mut opened = self.post_initialize(body.clone(), token.as_deref()).await?;
+                let Some(refused) = opened.response.take_if(|r| !r.status().is_success()) else {
+                    break opened;
+                };
+                token = Some(self.recover(refused, false, token, retried).await?);
+                retried = true;
+            };
             // Only an accepted `initialize` replaces the previous session. If
             // the server is down, the old id is kept: the server answers it
             // with `404` once it is back, which starts the next attempt.
@@ -989,8 +1135,9 @@ impl Transport for HttpTransport {
             self.events.send_closed("disconnected".into());
             return;
         }
+        let token = self.auth.as_ref().and_then(|auth| auth.cached_bearer());
         let delete = self
-            .session_terminator()
+            .session_terminator(token.as_deref())
             .delete(&session, protocol_version.as_deref());
         // Servers may answer 405 when clients cannot terminate sessions.
         if let Err(err) = delete.send().await {

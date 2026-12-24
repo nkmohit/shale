@@ -40,6 +40,7 @@ pub(crate) struct McpEditorInputs {
     pub(crate) cmd: Entity<InputState>,
     pub(crate) args: Entity<InputState>,
     pub(crate) timeout: Entity<InputState>,
+    pub(crate) client_id: Entity<InputState>,
 }
 
 impl ShaleRootView {
@@ -811,6 +812,7 @@ impl ShaleRootView {
                 }),
                 timeout: cx
                     .new(|cx| InputState::new(window, cx).placeholder("Timeout (s, default 60)")),
+                client_id: cx.new(|cx| InputState::new(window, cx).placeholder("OAuth client ID")),
             });
             // Whether a blank value keeps the saved secret depends on the target.
             if let Some(inputs) = &self.mcp_editor_inputs {

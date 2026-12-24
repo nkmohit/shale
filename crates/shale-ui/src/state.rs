@@ -32,17 +32,18 @@ use shale_core::{
     GlobalHotkeyStatus, ImageSize, ImageTokenRule, ImportSummary, IndexedFileEntry,
     KnowledgeFileStatus, KnowledgeIndexReport, KnowledgeIndexState, KnowledgePreviewHit,
     MAX_ARENA_COLUMNS, McpCatalog, McpPromptSpec, McpRequestId, McpResourceSpec,
-    McpResourceTemplateSpec, McpServerConfig, McpServerStatus, McpToolAnnotations, McpToolHint,
-    McpToolSpec, McpTransport, MentionCategory, MentionTrigger, Message, MessageId, MessageStatus,
-    ModelCostBreakdown, ModelInfo, ModelParams, NotificationDuration, NotificationLevel, PresetId,
-    PromptLibrary, PromptTemplate, ProviderConfig, ProviderId, ProviderKind, ReadAloudStatus,
-    ReasoningEffort, ResponseLatency, Role, SearchHit, SearchIndexStatus, ShaleThemeTokens,
-    SpendGuardrail, SpendScope, SpendStatus, TokenEstimator, TokenMeasurement, TokenUsage,
-    ToolApprovalState, ToolCallId, ToolCallRecord, ToolRefusal, UpdateCheckStatus, VoiceConfig,
-    VoiceSessionId, WindowId, builtin_model_catalog, builtin_presets, estimate_cost_for_model,
-    estimate_message_tokens, estimate_message_tokens_without_images, estimate_tokens,
-    estimate_tool_schema_tokens, estimate_turn_cost_usd, extract_tree_artifacts, fold_for_match,
-    inline_image_data, is_builtin_theme_name, move_text_to_reasoning, normalize_lowercase_char,
+    McpResourceTemplateSpec, McpServerAuth, McpServerConfig, McpServerStatus, McpToolAnnotations,
+    McpToolHint, McpToolSpec, McpTransport, MentionCategory, MentionTrigger, Message, MessageId,
+    MessageStatus, ModelCostBreakdown, ModelInfo, ModelParams, NotificationDuration,
+    NotificationLevel, PresetId, PromptLibrary, PromptTemplate, ProviderConfig, ProviderId,
+    ProviderKind, ReadAloudStatus, ReasoningEffort, ResponseLatency, Role, SearchHit,
+    SearchIndexStatus, ShaleThemeTokens, SpendGuardrail, SpendScope, SpendStatus, TokenEstimator,
+    TokenMeasurement, TokenUsage, ToolApprovalState, ToolCallId, ToolCallRecord, ToolRefusal,
+    UpdateCheckStatus, VoiceConfig, VoiceSessionId, WindowId, builtin_model_catalog,
+    builtin_presets, estimate_cost_for_model, estimate_message_tokens,
+    estimate_message_tokens_without_images, estimate_tokens, estimate_tool_schema_tokens,
+    estimate_turn_cost_usd, extract_tree_artifacts, fold_for_match, inline_image_data,
+    is_builtin_theme_name, move_text_to_reasoning, normalize_lowercase_char,
     reserved_output_tokens,
 };
 
@@ -2669,6 +2670,8 @@ pub struct ShaleUiState {
     pub mcp_tools: Vec<McpToolSpec>,
     pub mcp_catalog: McpCatalog,
     pub pending_mcp_requests: Vec<PendingMcpRequest>,
+    /// OAuth sign-in state of remote MCP servers.
+    pub mcp_auth: Vec<McpServerAuth>,
     pub mcp_enabled_in_composer: bool,
     pub mcp_previously_enabled_servers: HashSet<String>,
     /// Tools shown as always allowed. For display only: this copy can be out of
@@ -2947,6 +2950,7 @@ impl Default for ShaleUiState {
             mcp_tools: Vec::new(),
             mcp_catalog: McpCatalog::default(),
             pending_mcp_requests: Vec::new(),
+            mcp_auth: Vec::new(),
             mcp_enabled_in_composer: true,
             mcp_previously_enabled_servers: HashSet::new(),
             always_allow_tools: HashSet::new(),
@@ -5473,6 +5477,9 @@ impl ShaleUiState {
             CoreEvent::McpContextReady { .. }
             | CoreEvent::McpContextFailed { .. }
             | CoreEvent::McpCompletionsReady { .. } => {}
+            CoreEvent::McpAuthUpdated { servers } => {
+                self.mcp_auth = servers;
+            }
             CoreEvent::SearchResults {
                 window_id,
                 request_seq,

@@ -27,6 +27,7 @@ use crate::error::{FailureKind, McpError, McpResult};
 use crate::http::HttpTransport;
 use crate::http_stream::BackgroundRetries;
 use crate::jsonrpc::{MAX_JSON_DEPTH, codes, exceeds_json_depth};
+use crate::oauth::OAuthSession;
 use crate::output::{
     error_output, format_scrubbed_tool_result, mark_schema_mismatch, truncate_utf8,
 };
@@ -252,11 +253,15 @@ impl CallHealth {
     pub(crate) fn of_error(err: &McpError) -> Self {
         let reason = err.to_string();
         match err {
+            // The connection is fine; only this request needs wider consent.
+            McpError::InsufficientScope(_) => Self::Healthy,
             McpError::Closed(_) | McpError::Unauthorized | McpError::UnsupportedVersion(_) => {
                 Self::FatalFailure(reason)
             }
             // `Http` means that no connection could be made.
+            // `Auth` means that the token could not be refreshed, so nothing was sent.
             McpError::Http(_)
+            | McpError::Auth(_)
             | McpError::HttpStatus {
                 status: 502..=504, ..
             }
@@ -357,6 +362,15 @@ impl fmt::Debug for McpClient {
 impl McpClient {
     /// Connects to the server described by `config` and completes the handshake.
     pub async fn connect(config: &McpServerConfig, options: ClientOptions) -> McpResult<Arc<Self>> {
+        Self::connect_with_auth(config, options, None).await
+    }
+
+    /// Like [`Self::connect`], taking bearer tokens for an HTTP server from `auth`.
+    pub(crate) async fn connect_with_auth(
+        config: &McpServerConfig,
+        options: ClientOptions,
+        auth: Option<Arc<OAuthSession>>,
+    ) -> McpResult<Arc<Self>> {
         reject_missing_credentials(&config.transport)?;
         let (events_tx, events_rx) = transport_event_channel(TRANSPORT_EVENT_QUEUE_CAP);
         let transport: Arc<dyn Transport> = match &config.transport {
@@ -371,7 +385,7 @@ impl McpClient {
                 })
                 .await
                 .map_err(|err| McpError::Http(format!("client setup failed: {err}")))?;
-                Arc::new(built?)
+                Arc::new(built?.with_auth(auth))
             }
         };
         Self::from_transport(config.id.clone(), transport, events_rx, options).await
@@ -417,9 +431,9 @@ impl McpClient {
             }
             client.transport.shutdown().await;
             return Err(match err {
-                McpError::UnsupportedVersion(version) => {
-                    McpError::UnsupportedVersion(client.transport.scrub(&version))
-                }
+                McpError::UnsupportedVersion(_)
+                | McpError::InsufficientScope(_)
+                | McpError::Auth(_) => err.scrubbed(|text| client.transport.scrub(text)),
                 McpError::Unauthorized => err,
                 McpError::Spawn { .. } | McpError::InvalidConfig(_) => err,
                 _ => McpError::Protocol(client.transport.scrub(&message)),
@@ -763,6 +777,8 @@ impl McpClient {
             McpError::Rpc { code, message } => McpError::Protocol(format!(
                 "the server refused to start a new MCP session ({code}): {message}"
             )),
+            // These say themselves what the user can do.
+            err @ (McpError::Auth(_) | McpError::InsufficientScope(_)) => err,
             err if FailureKind::of_error(&err) == FailureKind::Temporary => {
                 McpError::SessionUnavailable(err.to_string())
             }

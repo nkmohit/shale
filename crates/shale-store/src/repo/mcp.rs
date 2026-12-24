@@ -10,7 +10,8 @@ use shale_core::mcp_credentials::{
     mask_args, mask_url_path, placeholder_arg_index, url_path_is_masked,
 };
 use shale_core::{
-    CoreError, McpServerConfig, McpTransport, SecretKey, SecretStore, SecretTransaction,
+    CoreError, CoreResult, McpOAuthIndex, McpOAuthIndexStore, McpServerConfig, McpTransport,
+    SecretKey, SecretStore, SecretTransaction,
 };
 
 use crate::db::Store;
@@ -1255,5 +1256,34 @@ impl Store {
             tx.execute("DELETE FROM mcp_servers WHERE id = ?1", params![id])?;
             Ok(())
         })
+    }
+}
+
+/// Setting that holds the [`McpOAuthIndex`] of MCP server `server_id`.
+fn mcp_oauth_index_key(server_id: &str) -> String {
+    format!("mcp.oauth_index:{server_id}")
+}
+
+fn index_error(action: &str, err: StoreError) -> CoreError {
+    CoreError::InvalidMcpConfig(format!("could not {action} the sign-in index: {err}"))
+}
+
+/// Kept in `app_settings`, like the names of env vars and headers in
+/// `mcp_servers`: it names keychain entries and holds no secret.
+impl McpOAuthIndexStore for Store {
+    fn load_mcp_oauth_index(&self, server_id: &str) -> CoreResult<McpOAuthIndex> {
+        self.get_setting_json(&mcp_oauth_index_key(server_id))
+            .map(Option::unwrap_or_default)
+            .map_err(|err| index_error("read", err))
+    }
+
+    fn save_mcp_oauth_index(&self, server_id: &str, index: &McpOAuthIndex) -> CoreResult<()> {
+        let key = mcp_oauth_index_key(server_id);
+        let saved = if *index == McpOAuthIndex::default() {
+            self.delete_setting(&key).map(|_| ())
+        } else {
+            self.set_setting_json(&key, index)
+        };
+        saved.map_err(|err| index_error("save", err))
     }
 }

@@ -18,7 +18,8 @@ use crate::ids::{
 };
 use crate::image_tokens::ImageSize;
 use crate::mcp::{
-    McpServerConfig, McpServerStatus, McpToolSpec, ToolCallRecord, parse_scoped_tool_key,
+    McpServerAuth, McpServerConfig, McpServerStatus, McpToolSpec, ToolCallRecord,
+    parse_scoped_tool_key,
 };
 use crate::mcp_context::{McpCatalog, McpCompletionRef};
 use crate::preset::AssistantPreset;
@@ -1826,6 +1827,15 @@ pub enum AppCommand {
         /// Other arguments that already have a value.
         context: BTreeMap<String, String>,
     },
+    /// Starts an OAuth sign-in for a remote MCP server in the system browser.
+    SignInMcpServer { server_id: String },
+    /// Cancels a sign-in in progress, or else deletes the server's OAuth tokens.
+    SignOutMcpServer { server_id: String },
+    /// Sets or clears the pre-registered OAuth client ID of a remote MCP server.
+    SetMcpOAuthClientId {
+        server_id: String,
+        client_id: Option<String>,
+    },
     /// Parses and imports a Zed theme JSON document.
     ImportZedTheme { json: String },
     /// Requests a refreshed workspace cost analytics summary for the given period.
@@ -2208,6 +2218,8 @@ pub enum CoreEvent {
         request_id: McpRequestId,
         values: Vec<String>,
     },
+    /// OAuth sign-in state of every remote MCP server that supports it.
+    McpAuthUpdated { servers: Vec<McpServerAuth> },
     /// Full-text search hits returned along with server-side query latency,
     /// scoped to the originating window and request sequence.
     SearchResults {

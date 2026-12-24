@@ -7,6 +7,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::error::CoreResult;
 use crate::ids::ToolCallId;
 use crate::mcp_credentials::{mask_args, mask_path};
 
@@ -250,6 +251,68 @@ pub enum McpServerStatus {
     Connecting,
     Connected { tool_count: usize },
     Error(String),
+}
+
+/// OAuth sign-in state of a remote MCP server. Never carries a credential.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", rename_all = "snake_case")]
+pub enum McpAuthStatus {
+    /// The server rejected an anonymous request, or the user signed out.
+    SignInRequired,
+    /// Waiting for the user to finish in the browser.
+    SigningIn {
+        /// Host whose page the browser opens, when it is not the host of the
+        /// MCP server. The server chose it, so the user should see it.
+        authorization_host: Option<String>,
+    },
+    SignedIn {
+        /// Account name, when the authorization server disclosed one.
+        account: Option<String>,
+        /// Issuer identifier of the authorization server.
+        issuer: String,
+        /// The server asked for permissions the current sign-in lacks.
+        needs_reauthorization: bool,
+    },
+}
+
+/// Sign-in state reported for one remote MCP server.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpServerAuth {
+    pub server_id: String,
+    /// `None` until the server is known to use OAuth.
+    pub status: Option<McpAuthStatus>,
+    /// Client ID the user registered by hand, if any.
+    pub client_id: Option<String>,
+}
+
+/// Which OAuth credentials of one MCP server exist in the secret store.
+///
+/// It holds no secret and is kept outside the secret store on purpose. While the
+/// OS keychain is slow to answer, every entry in it looks absent. An index in
+/// there would look empty, and writing it back would lose what it named.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpOAuthIndex {
+    /// Authorization server whose tokens are in use.
+    #[serde(default)]
+    pub active_issuer: Option<String>,
+    /// Every authorization server that may have entries.
+    #[serde(default)]
+    pub issuers: Vec<String>,
+    /// Client ID the user registered by hand.
+    #[serde(default)]
+    pub client_id: Option<String>,
+    /// Issuer `client_id` was first used with. It is never sent to another one.
+    #[serde(default)]
+    pub client_id_issuer: Option<String>,
+}
+
+/// Persistent storage for [`McpOAuthIndex`]. Calls may block on disk I/O.
+pub trait McpOAuthIndexStore: Send + Sync {
+    /// Returns the index of `server_id`, which is empty if none was saved.
+    fn load_mcp_oauth_index(&self, server_id: &str) -> CoreResult<McpOAuthIndex>;
+
+    /// Replaces the index of `server_id`. An empty one leaves nothing behind.
+    fn save_mcp_oauth_index(&self, server_id: &str, index: &McpOAuthIndex) -> CoreResult<()>;
 }
 
 /// Behavior hints a server attaches to a tool (`annotations` in `tools/list`).

@@ -8,18 +8,20 @@
 //! * the standalone server stream, on which servers send messages that belong
 //!   to no request, such as `notifications/tools/list_changed`.
 
+use std::ops::Deref;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use futures::StreamExt;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderName, HeaderValue};
-use reqwest::{RequestBuilder, Response, StatusCode};
+use reqwest::{RequestBuilder, Response, StatusCode, Url};
 use serde_json::Value;
 use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::error::{FailureKind, McpError, McpResult};
 use crate::http::{CONNECT_TIMEOUT, HttpTransport, LAST_EVENT_ID_HEADER, ReplyBudget, SseParser};
+use crate::oauth::{AuthRefusal, TokenSet};
 use crate::transport::{MAX_MESSAGE_BYTES, TOOLS_LIST_CHANGED_METHOD};
 
 /// Reconnect delay used until the server sends a `retry` field.
@@ -50,6 +52,8 @@ enum StreamOpenError {
     /// `404` without a session id: the server may be down behind a proxy, or it
     /// has no `GET` route.
     NotFound(String),
+    /// `401`, which a new OAuth token may solve.
+    Unauthorized(AuthRefusal),
     /// The credentials are no longer accepted (`401` or `403`).
     Refused(String),
     /// Another answer that repeating the same `GET` does not change.
@@ -66,6 +70,7 @@ impl StreamOpenError {
             | Self::Refused(reason)
             | Self::Rejected(reason)
             | Self::NotOffered(reason) => reason,
+            Self::Unauthorized(_) => "GET returned HTTP 401".to_owned(),
             Self::SessionGone => "the MCP session expired".to_owned(),
         }
     }
@@ -131,11 +136,66 @@ fn reconnect_pause(retry: Option<Duration>, ceiling: Duration, attempt: u32) -> 
     shortest + longest.saturating_sub(shortest) / 255 * random
 }
 
-/// Sends a stream-opening `GET` and classifies the answer.
-async fn send_stream_request(
+/// A `GET` for an event stream that is ready to be sent.
+struct StreamRequest {
     request: RequestBuilder,
     had_session: bool,
-) -> Result<Response, StreamOpenError> {
+    /// The OAuth token that `request` carries.
+    token: Option<Arc<TokenSet>>,
+    /// Limits where a refusal may send Shale for a sign-in.
+    is_proxied: bool,
+    server_url: Url,
+}
+
+/// Opens an event stream for the transport that `owner` returns, and repeats the
+/// `GET` once if the server wants a newer OAuth token.
+///
+/// The transport is not held while waiting for the answer, which some servers
+/// hold back until the first event. `None` means that it is gone.
+async fn open_stream<T: Deref<Target = HttpTransport>>(
+    owner: impl Fn() -> Option<T>,
+    last_event_id: Option<HeaderValue>,
+) -> Option<Result<Response, StreamOpenError>> {
+    let mut renewed = false;
+    loop {
+        let prepared = owner()?.prepare_stream_request(last_event_id.clone()).await;
+        let request = match prepared {
+            Ok(request) => request,
+            Err(err) => return Some(Err(err)),
+        };
+        let token = request.token.clone();
+        let refusal = match send_stream_request(request).await {
+            Err(StreamOpenError::Unauthorized(refusal)) if !renewed => refusal,
+            Err(StreamOpenError::Unauthorized(_)) => {
+                return Some(Err(StreamOpenError::Refused(
+                    "GET returned HTTP 401".into(),
+                )));
+            }
+            outcome => return Some(outcome),
+        };
+        // A `POST` decides whether a fresh token is bad. Some servers offer no
+        // `GET` at all and answer it with `401`.
+        match owner()?.renew_token(token, refusal).await {
+            Ok(true) => renewed = true,
+            Ok(false) => {
+                return Some(Err(StreamOpenError::Refused(
+                    "GET returned HTTP 401".into(),
+                )));
+            }
+            Err(err) => return Some(Err(StreamOpenError::Transient(err.to_string()))),
+        }
+    }
+}
+
+/// Sends a stream-opening `GET` and classifies the answer.
+async fn send_stream_request(request: StreamRequest) -> Result<Response, StreamOpenError> {
+    let StreamRequest {
+        request,
+        had_session,
+        is_proxied,
+        server_url,
+        ..
+    } = request;
     let response = request
         .send()
         .await
@@ -162,7 +222,10 @@ async fn send_stream_request(
         StatusCode::METHOD_NOT_ALLOWED | StatusCode::NOT_IMPLEMENTED => {
             StreamOpenError::NotOffered(reason)
         }
-        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN => StreamOpenError::Refused(reason),
+        StatusCode::UNAUTHORIZED => {
+            StreamOpenError::Unauthorized(AuthRefusal::new(&response, &server_url, is_proxied))
+        }
+        StatusCode::FORBIDDEN => StreamOpenError::Refused(reason),
         _ => match FailureKind::of_status(status.as_u16()) {
             FailureKind::Temporary => StreamOpenError::Transient(reason),
             FailureKind::Final => StreamOpenError::Rejected(reason),
@@ -178,10 +241,12 @@ impl HttpTransport {
     async fn prepare_stream_request(
         &self,
         last_event_id: Option<HeaderValue>,
-    ) -> Result<(RequestBuilder, bool), StreamOpenError> {
+    ) -> Result<StreamRequest, StreamOpenError> {
+        let transient = |err: McpError| StreamOpenError::Transient(err.to_string());
         self.ensure_target_resolved(CONNECT_TIMEOUT)
             .await
-            .map_err(|err| StreamOpenError::Transient(err.to_string()))?;
+            .map_err(transient)?;
+        let token = self.bearer().await.map_err(transient)?;
         let had_session = self.session_id().is_some();
         let mut request = self
             .decorate(self.client.get(self.url.clone()), true)
@@ -189,7 +254,15 @@ impl HttpTransport {
         if let Some(id) = last_event_id {
             request = request.header(HeaderName::from_static(LAST_EVENT_ID_HEADER), id);
         }
-        Ok((request, had_session))
+        Ok(StreamRequest {
+            request: self
+                .authorize(request, token.as_deref())
+                .map_err(transient)?,
+            had_session,
+            token,
+            is_proxied: self.is_proxied(),
+            server_url: self.url.clone(),
+        })
     }
 
     /// Reads one connection until the reply to `id` arrives. `None` means the
@@ -300,9 +373,9 @@ impl HttpTransport {
                         "the MCP session was replaced".to_owned(),
                     ));
                 }
-                let (request, had_session) =
-                    self.prepare_stream_request(Some(last_event_id)).await?;
-                send_stream_request(request, had_session).await
+                open_stream(|| Some(self), Some(last_event_id))
+                    .await
+                    .unwrap_or(Err(StreamOpenError::SessionGone))
             };
             let opened = tokio::select! {
                 biased;
@@ -428,19 +501,17 @@ async fn read_server_stream(transport: Weak<HttpTransport>) {
     loop {
         let last_event_id = parser.last_event_id_header();
         let resuming = last_event_id.is_some();
-        let prepared = {
-            let Some(transport) = transport.upgrade() else {
-                return;
-            };
-            if transport.handshake_incomplete() {
-                Err(StreamOpenError::SessionGone)
-            } else {
-                transport.prepare_stream_request(last_event_id).await
-            }
+        let handshake_incomplete = match transport.upgrade() {
+            Some(transport) => transport.handshake_incomplete(),
+            None => return,
         };
-        let opened = match prepared {
-            Ok((request, had_session)) => send_stream_request(request, had_session).await,
-            Err(err) => Err(err),
+        let opened = if handshake_incomplete {
+            Err(StreamOpenError::SessionGone)
+        } else {
+            match open_stream(|| transport.upgrade(), last_event_id).await {
+                Some(opened) => opened,
+                None => return,
+            }
         };
         let error = match opened {
             Ok(response) => {
@@ -491,8 +562,8 @@ async fn read_server_stream(transport: Weak<HttpTransport>) {
                     owner.request_tool_resync();
                 }
             }
-            StreamOpenError::Refused(reason) => {
-                tracing::debug!(%reason, "mcp server stream refused");
+            error @ (StreamOpenError::Refused(_) | StreamOpenError::Unauthorized(_)) => {
+                tracing::debug!(reason = %error.into_reason(), "mcp server stream refused");
                 owner.request_tool_resync();
                 return;
             }
