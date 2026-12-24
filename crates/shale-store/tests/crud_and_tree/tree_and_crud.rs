@@ -638,3 +638,57 @@ fn conversation_selection_round_trips_and_stays_out_of_json_exports() {
             .is_err()
     );
 }
+
+#[test]
+fn folder_setup_is_copied_on_move_and_survives_folder_changes() {
+    let store = mem_store();
+    let preset_id = PresetId::new();
+    let mut folder = Folder::new("Client X", 0);
+    folder.instructions = Some("Be brief.".into());
+    store.create_folder(&folder).unwrap();
+    let initial = FolderSettings::of(&folder);
+    store
+        .set_folder_setup(
+            folder.id,
+            &initial,
+            &FolderSettings {
+                instructions: Some("  Be formal.\n".into()),
+                default_preset_id: Some(preset_id),
+            },
+        )
+        .unwrap();
+    let saved = store.list_folders().unwrap().remove(0);
+    assert_eq!(saved.instructions.as_deref(), Some("Be formal."));
+    assert_eq!(saved.default_preset_id, Some(preset_id));
+
+    let chat = Conversation::new("chat");
+    store.create_conversation(&chat).unwrap();
+    store
+        .move_conversation_to_folder(chat.id, Some(folder.id))
+        .unwrap();
+    let moved = store.get_conversation(chat.id).unwrap();
+    assert_eq!(moved.preset_id, Some(preset_id));
+    let copy = moved.folder_context.unwrap();
+    assert_eq!(copy.folder_name, "Client X");
+    assert_eq!(copy.instructions.as_deref(), Some("Be formal."));
+
+    // A window that still shows the first text must not overwrite the second one.
+    let other = FolderSettings::new(Some("Be kind."), None);
+    let refused = store.set_folder_setup(folder.id, &initial, &other).unwrap();
+    let loaded = FolderSettings::of(&saved);
+    assert_eq!(refused.as_ref(), Some(&loaded));
+    assert_eq!(store.list_folders().unwrap()[0], saved);
+
+    let blank = FolderSettings::new(Some(" "), None);
+    let refused = store.set_folder_setup(folder.id, &loaded, &blank).unwrap();
+    assert_eq!(refused, None);
+    assert_eq!(store.list_folders().unwrap()[0].instructions, None);
+    store.delete_folder(folder.id).unwrap();
+    let kept = store.load_tree(chat.id).unwrap().conversation().clone();
+    assert_eq!(kept.folder_id, None);
+    assert_eq!(kept.folder_context, Some(copy));
+
+    store.move_conversation_to_folder(chat.id, None).unwrap();
+    let cleared = store.get_conversation(chat.id).unwrap();
+    assert_eq!((cleared.folder_context, cleared.preset_id), (None, None));
+}

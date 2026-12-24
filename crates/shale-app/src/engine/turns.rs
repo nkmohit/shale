@@ -12,6 +12,7 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use super::assistant_stream::{AssistantStreamParams, spawn_assistant_stream};
 use super::conversations::handle_select_conversation;
+use super::folder_setup::with_folder_setup;
 use super::image_metadata::clean_message_images;
 use super::images::fit_new_attachments;
 use super::resume::{RunUsage, TurnProgress};
@@ -291,7 +292,8 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
     };
 
     state.clear_conversation_deleted(conversation_id);
-    let conv = tree.conversation().clone();
+    let conversation = tree.conversation().clone();
+    let params = with_folder_setup(state, &conversation, params).await;
     state.cache_loaded_tree_if_fresh(tree, stamp);
     state.emit(CoreEvent::MessageAdded {
         conversation_id,
@@ -301,7 +303,7 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
         conversation_id,
         message: Box::new(assistant_msg.clone()),
     });
-    state.emit(CoreEvent::ConversationUpdated { conversation: conv });
+    state.emit(CoreEvent::ConversationUpdated { conversation });
     state.notify_images_not_sent(&omitted_images);
     state.notify_images_made_smaller(&smaller_images);
 
@@ -461,10 +463,10 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
         }
     };
 
+    let conversation = tree.conversation().clone();
+    let params = with_folder_setup(state, &conversation, params).await;
     state.cache_loaded_tree_if_fresh(tree.clone(), stamp);
-    state.emit(CoreEvent::ConversationUpdated {
-        conversation: tree.conversation().clone(),
-    });
+    state.emit(CoreEvent::ConversationUpdated { conversation });
     state.emit(CoreEvent::ConversationLoaded {
         tree: Box::new(tree),
     });
@@ -603,10 +605,10 @@ pub(super) async fn handle_regenerate(state: &Arc<EngineState>, req: RegenerateP
         }
     };
 
+    let conversation = tree.conversation().clone();
+    let params = with_folder_setup(state, &conversation, params).await;
     state.cache_loaded_tree_if_fresh(tree.clone(), stamp);
-    state.emit(CoreEvent::ConversationUpdated {
-        conversation: tree.conversation().clone(),
-    });
+    state.emit(CoreEvent::ConversationUpdated { conversation });
     state.emit(CoreEvent::ConversationLoaded {
         tree: Box::new(tree),
     });

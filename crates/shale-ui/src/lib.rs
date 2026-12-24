@@ -11,6 +11,7 @@ pub mod bench_probe;
 mod context_gauge;
 mod distinct_names;
 mod fallback;
+pub mod folder_setup;
 pub mod local_models;
 pub mod menus;
 mod model_picker;

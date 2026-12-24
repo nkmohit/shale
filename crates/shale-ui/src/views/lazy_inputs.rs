@@ -299,6 +299,23 @@ impl ShaleRootView {
         input
     }
 
+    pub(crate) fn ensure_folder_instructions_input(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Entity<TextareaState> {
+        self.folder_instructions_input
+            .get_or_insert_with(|| {
+                cx.new(|cx| {
+                    TextareaState::new(window, cx)
+                        .placeholder("What every chat in this folder should know...")
+                        .auto_grow(4, 12)
+                        .soft_wrap(true)
+                })
+            })
+            .clone()
+    }
+
     pub(crate) fn ensure_palette_input(
         &mut self,
         window: &mut Window,

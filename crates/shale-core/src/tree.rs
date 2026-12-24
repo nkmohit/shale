@@ -18,6 +18,7 @@ use serde::{Deserialize, Serialize};
 use crate::branch_choice::{BranchChoices, before_active_leaf_moves, before_message_is_added};
 use crate::error::{CoreError, CoreResult};
 use crate::events::KnowledgeCitation;
+use crate::folder_setup::FolderContext;
 use crate::ids::{AttachmentId, ConversationId, FolderId, MessageId, PresetId, ProviderId};
 use crate::mcp::ToolCallRecord;
 use crate::outside_text::{EXTERNAL_PROMPT_LABEL, TextOrigin};
@@ -383,6 +384,12 @@ pub struct Folder {
     pub id: FolderId,
     pub name: String,
     pub sort_order: i32,
+    /// Text put in front of the system prompt of chats that start in this folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub instructions: Option<String>,
+    /// Preset that chats started in this folder use.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_preset_id: Option<PresetId>,
 }
 
 impl Folder {
@@ -393,6 +400,8 @@ impl Folder {
             id: FolderId::new(),
             name: name.into(),
             sort_order,
+            instructions: None,
+            default_preset_id: None,
         }
     }
 }
@@ -468,6 +477,9 @@ pub struct Conversation {
     pub id: ConversationId,
     pub title: String,
     pub folder_id: Option<FolderId>,
+    /// This chat's own copy of what its folder told it. It outlives the folder.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_context: Option<FolderContext>,
     pub pinned: bool,
     pub preset_id: Option<PresetId>,
     /// Model this conversation is bound to; `None` until one is recorded (new,
@@ -494,6 +506,7 @@ impl Conversation {
             id: ConversationId::new(),
             title: title.into(),
             folder_id: None,
+            folder_context: None,
             pinned: false,
             preset_id: None,
             model_binding: None,
@@ -1427,6 +1440,9 @@ impl ConversationTree {
             forked_conv.id = forked_conv.id.to_foreign();
         }
         forked_conv.folder_id = self.conversation.folder_id;
+        forked_conv
+            .folder_context
+            .clone_from(&self.conversation.folder_context);
         forked_conv.preset_id = self.conversation.preset_id;
         forked_conv
             .model_binding

@@ -14,6 +14,7 @@ pub mod elicitation;
 pub mod error;
 pub mod events;
 pub mod filename;
+pub mod folder_setup;
 pub mod hidden_text;
 pub mod html_export;
 pub mod ids;
@@ -103,6 +104,10 @@ pub use events::{
     SendMode, StoredData, TokenMeasurement, ToolRefusal, UpdateCheckStatus,
 };
 pub use filename::{ascii_fallback_file_name, export_filename_stem, portable_file_name};
+pub use folder_setup::{
+    FolderContext, FolderSaveOutcome, FolderSettings, FolderSetup, ImportedSetupOffer,
+    InstructionLayers, PromptSource, ResolvedInstructions, folder_setup, resolve_instructions,
+};
 pub use hidden_text::{
     hidden_char_chip, is_invisible_char, reveal_hidden_chars, strip_invisible_chars,
     strip_terminal_codes,

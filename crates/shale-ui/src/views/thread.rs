@@ -1346,6 +1346,9 @@ fn render_message_row(
                     .tooltip("Regenerate response")
                     .on_click(move |_, window, cx| {
                         view_regen.update(cx, |this, cx| {
+                            if this.refuse_missing_preset(cx) {
+                                return;
+                            }
                             let use_knowledge = this.state.uses_knowledge();
                             let Some(target) = this
                                 .state
@@ -1441,6 +1444,9 @@ fn render_message_row(
                         .tooltip("Continue generating from where it stopped")
                         .on_click(move |_, window, cx| {
                             view_continue.update(cx, |this, cx| {
+                                if this.refuse_missing_preset(cx) {
+                                    return;
+                                }
                                 if this.state.hold_send_during_deletion() {
                                     this.ensure_toast_timer(cx);
                                     cx.notify();

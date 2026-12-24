@@ -29,24 +29,15 @@ pub(crate) fn upsert_preset_tx(
     Ok(())
 }
 
-/// Clears `slot` from every preset except `keeper`.
-///
-/// Reads the stored rows, so only the slot of the other preset changes, whatever version of it
-/// the window that asked for the save was showing.
-fn release_hotkey_slot_tx(conn: &Connection, slot: u8, keeper: PresetId) -> StoreResult<()> {
-    let holders = conn
-        .prepare("SELECT data_json FROM presets WHERE hotkey_slot = ?1 AND id <> ?2")?
-        .query_map(params![slot, keeper.to_string()], |r| r.get::<_, String>(0))?
-        .collect::<Result<Vec<_>, _>>()?;
-    for json in holders {
-        let mut holder: AssistantPreset = parse_json("preset", &json)?;
-        holder.hotkey_slot = None;
-        conn.execute(
-            "UPDATE presets SET hotkey_slot = NULL, data_json = ?2 WHERE id = ?1",
-            params![holder.id.to_string(), serde_json::to_string(&holder)?],
-        )?;
-    }
-    Ok(())
+pub(super) fn find_preset(conn: &Connection, id: PresetId) -> StoreResult<Option<AssistantPreset>> {
+    let json: Option<String> = conn
+        .query_row(
+            "SELECT data_json FROM presets WHERE id = ?1",
+            params![id.to_string()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    json.map(|json| parse_json("preset", &json)).transpose()
 }
 
 /// Presets.
@@ -65,17 +56,8 @@ impl Store {
 
     /// Loads one preset.
     pub fn get_preset(&self, id: PresetId) -> StoreResult<AssistantPreset> {
-        self.with_read_conn(|conn| {
-            let json: String = conn
-                .query_row(
-                    "SELECT data_json FROM presets WHERE id = ?1",
-                    params![id.to_string()],
-                    |r| r.get(0),
-                )
-                .optional()?
-                .ok_or_else(|| StoreError::not_found("preset", id))?;
-            parse_json("preset", &json)
-        })
+        self.with_read_conn(|conn| find_preset(conn, id))?
+            .ok_or_else(|| StoreError::not_found("preset", id))
     }
 
     /// Inserts or updates a preset (new presets are appended to the end).

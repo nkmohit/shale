@@ -87,7 +87,7 @@ fn names_a_card(provider_id: Option<ProviderId>) -> bool {
     provider_id.is_some_and(|id| id != ProviderId::UNRESOLVED)
 }
 
-fn names_a_model(preset: &AssistantPreset) -> bool {
+pub(crate) fn names_a_model(preset: &AssistantPreset) -> bool {
     preset.default_provider.is_some() || preset.default_model.is_some()
 }
 
@@ -240,7 +240,8 @@ impl ShaleUiState {
                 && conversation.model_binding.is_none()
                 && conversation.model_params.is_none()
         });
-        if !is_new {
+        // The preset from its folder decides, not what the window shows.
+        if !is_new || self.is_folder_preset_chat() {
             return;
         }
         if let Some(pending) = pending.filter(|pending| !pending.is_one_off) {
@@ -290,12 +291,25 @@ impl ShaleUiState {
         let preset = conversation.preset_id.and_then(|id| self.preset(id));
         // The ID of "Local Private" stays even if the preset was deleted, because it can be the
         // only record that the chat must stay local.
-        let preset_id = conversation
-            .preset_id
-            .filter(|id| preset.is_some() || *id == LOCAL_PRIVATE_PRESET_ID);
-        let is_local_preset = preset.map_or(preset_id.is_some(), AssistantPreset::stays_local);
+        let preset_id = conversation.preset_id.filter(|id| {
+            preset.is_some()
+                    || *id == LOCAL_PRIVATE_PRESET_ID
+                    // The chat asks for another preset, see `missing_preset_reason`.
+                    || conversation.preset_over_workspace() == Some(*id)
+        });
+        let is_local_preset = preset.map_or(
+            preset_id == Some(LOCAL_PRIVATE_PRESET_ID),
+            AssistantPreset::stays_local,
+        );
 
-        let Some(mut binding) = tree.bound_model() else {
+        // A preset from the folder decides on the model, not the last answer, which can be from
+        // before the chat was moved.
+        let has_folder_preset = conversation.preset_over_workspace().is_some();
+        let bound = match &conversation.model_binding {
+            None if has_folder_preset => None,
+            _ => tree.bound_model(),
+        };
+        let Some(mut binding) = bound else {
             // Nothing says which model the chat used. Its preset decides, and only what that
             // leaves open comes from the default.
             let without_preset = ChatSelection {
@@ -314,6 +328,7 @@ impl ShaleUiState {
             if let Some(params) = &conversation.model_params {
                 selection.params.clone_from(params);
             }
+            self.keep_local_until_chosen(tree, &mut selection);
             return selection;
         };
         self.resolve_bound_provider(&mut binding);
@@ -352,7 +367,11 @@ impl ShaleUiState {
     }
 
     /// Returns `base` with everything that `preset` decides.
-    fn with_preset(&self, base: ChatSelection, preset: &AssistantPreset) -> ChatSelection {
+    pub(crate) fn with_preset(
+        &self,
+        base: ChatSelection,
+        preset: &AssistantPreset,
+    ) -> ChatSelection {
         let mut selection = base;
         selection.preset_id = Some(preset.id);
         selection.params = preset_params(preset);
@@ -444,13 +463,14 @@ impl ShaleUiState {
 
     /// Whether Quick Ask uses the model of the chat, and not one picked in Quick Ask.
     pub(crate) fn quick_ask_uses_chat_model(&self) -> bool {
-        self.active_provider == self.quick_ask.provider
-            && self.active_model_id == self.quick_ask.model_id
+        let chat = self.selection_outside_chats();
+        chat.provider == self.quick_ask.provider && chat.model_id == self.quick_ask.model_id
     }
 
     /// Returns what answers a Quick Ask question that is sent to the card `provider_id` now.
     pub(crate) fn quick_ask_source(&self, provider_id: Option<ProviderId>) -> AnswerSource {
-        let mut params = self.model_params.clone();
+        let chat = self.selection_outside_chats();
+        let mut params = chat.params;
         if params.local_only && !self.quick_ask_uses_chat_model() {
             // The model was picked for Quick Ask and may be hosted. The prompt belongs to a chat
             // that must stay local.
@@ -458,7 +478,7 @@ impl ShaleUiState {
             params.system_prompt = None;
         }
         AnswerSource {
-            preset_id: self.active_preset_id,
+            preset_id: chat.preset_id,
             model: ModelBinding {
                 provider_id,
                 provider: self.quick_ask.provider,
@@ -537,7 +557,8 @@ impl ShaleUiState {
     ///
     /// The preset stays only as a changed one. "Local Private" ends, unless the pick is its own
     /// model on a local card. The pick also becomes the default for new chats, but never at the
-    /// expense of the default preset: a preset that decides on a model keeps it.
+    /// expense of the default preset: a preset that decides on a model keeps it. A pick in a chat
+    /// with a preset from its folder stays in that chat.
     pub(crate) fn commit_model_choice(&mut self) {
         self.selection_follows_conversation = false;
         self.composer_draft_model = None;
@@ -565,7 +586,7 @@ impl ShaleUiState {
                 || (is_preset_kept(workspace.provider, &workspace.model_id)
                     && !is_preset_kept(self.active_provider, &self.active_model_id))
         });
-        if !breaks_default_preset {
+        if !breaks_default_preset && !self.is_folder_preset_chat() {
             self.copy_model_to_default();
         }
     }
@@ -616,11 +637,59 @@ impl ShaleUiState {
         }
     }
 
+    /// Applies `preset` on top of `base` to the open chat, and not to the default.
+    pub(crate) fn apply_preset_to_this_chat(
+        &mut self,
+        base: ChatSelection,
+        preset: &AssistantPreset,
+    ) {
+        if !self.is_everything_loaded() {
+            return;
+        }
+        if preset.default_provider.is_some() {
+            self.quick_ask.custom_model_selected = false;
+        }
+        let mut selection = self.with_preset(base, preset);
+        selection.model_chosen |= names_a_model(preset);
+        self.use_selection_in_this_chat(selection);
+    }
+
+    /// Lets the open chat go on with `selection`, which does not become the default.
+    pub(crate) fn use_selection_in_this_chat(&mut self, mut selection: ChatSelection) {
+        self.composer_draft_model = None;
+        self.pending_text_only_images_confirm = false;
+        self.folder_ui.choosing_preset = None;
+        if let Some(tree) = &self.active_tree {
+            self.keep_local_until_chosen(tree, &mut selection);
+        }
+        self.workspace_selection = Some(self.default_selection());
+        self.set_active_selection(selection);
+        self.selection_follows_conversation = false;
+    }
+
+    /// Marks `selection` as local if `tree` ran locally, the card is hosted and the user has not
+    /// picked the model. The chat then asks before it is sent there. The engine does the same.
+    fn keep_local_until_chosen(&self, tree: &ConversationTree, selection: &mut ChatSelection) {
+        let card = self
+            .providers
+            .iter()
+            .find(|card| Some(card.id) == selection.provider_id);
+        if !selection.model_chosen
+            && let Some(bound) = tree.bound_model()
+            && card.is_some_and(|card| !bound.may_continue_on(card))
+        {
+            selection.endpoint = Some(EndpointClass::Local);
+        }
+    }
+
     /// Records an explicit sampling change (temperature, top-p, max tokens, reasoning
-    /// effort) for this chat and for new chats.
+    /// effort) for this chat and for new chats. In a chat with a preset from its folder, only
+    /// for this chat.
     pub(crate) fn commit_sampling_choice(&mut self) {
         self.selection_follows_conversation = false;
-        if let Some(workspace) = &mut self.workspace_selection {
+        if !self.is_folder_preset_chat()
+            && let Some(workspace) = &mut self.workspace_selection
+        {
             workspace.params = ModelParams {
                 system_prompt: workspace.params.system_prompt.take(),
                 local_only: workspace.params.local_only,

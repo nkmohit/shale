@@ -114,7 +114,9 @@ impl ShaleUiState {
     /// Lets an open chat without messages start with the stand-in. A chat with messages keeps its
     /// model, because its content must not go to another provider without a word.
     fn move_empty_chat_to_stand_in(&mut self) {
-        let is_empty_chat = self.active_tree.as_ref().is_some_and(|t| t.is_empty());
+        // With a preset from its folder, the chat follows that preset and else the default.
+        let is_empty_chat = self.active_tree.as_ref().is_some_and(|t| t.is_empty())
+            && !self.is_folder_preset_chat();
         let active = self.active_selection();
         if !is_empty_chat
             || self.default_stand_in == StandIn::No

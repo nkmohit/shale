@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use shale_core::{
-    AppCommand, ArenaContext, Conversation, ConversationId, MessageId, ModelBinding,
+    AppCommand, ArenaContext, Conversation, ConversationId, CoreEvent, MessageId, ModelBinding,
     NotificationLevel,
 };
 
@@ -30,7 +30,7 @@ use super::costs::handle_update_monthly_budget;
 use super::database_backup::{
     handle_backup_database, handle_cancel_database_restore, handle_prepare_database_restore,
 };
-use super::drafts::{SendOutcome, end_send};
+use super::folder_setup::{handle_accept_imported_folder_setup, handle_save_folder_setup};
 use super::import_export::{
     dispatch_export_artifact, dispatch_export_usage_csv, dispatch_save_image,
     handle_count_html_export_redactions, handle_export_conversation, handle_import_auto,
@@ -511,6 +511,32 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
             let s = Arc::clone(state);
             state.enqueue_lane(LaneKey::Folders, async move {
                 handle_rename_folder(&s, folder_id, name).await;
+            });
+        }
+        AppCommand::SaveFolderSetup {
+            window_id,
+            request_id,
+            folder_id,
+            loaded,
+            settings,
+        } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Folders, async move {
+                let outcome = handle_save_folder_setup(&s, folder_id, loaded, settings).await;
+                s.emit(CoreEvent::FolderSaveFinished {
+                    window_id,
+                    request_id,
+                    outcome,
+                });
+            });
+        }
+        AppCommand::AcceptImportedFolderSetup {
+            conversation_id,
+            shown,
+        } => {
+            let s = Arc::clone(state);
+            state.enqueue_conversation_task(conversation_id, async move {
+                handle_accept_imported_folder_setup(&s, conversation_id, shown).await;
             });
         }
         AppCommand::DeleteFolder { folder_id } => {

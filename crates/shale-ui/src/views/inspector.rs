@@ -430,6 +430,8 @@ impl ShaleRootView {
                     })
             });
 
+        let params_section = params_section.children(self.render_folder_setup_details(cx));
+
         // 2. Context Budget & Session Usage
         let next_budget = self.composer_turn.estimate.budget;
         let next_ctx_pct = next_budget.utilization_pct;

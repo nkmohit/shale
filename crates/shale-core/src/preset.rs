@@ -98,6 +98,15 @@ impl AssistantPreset {
     }
 }
 
+impl AssistantPreset {
+    /// The system prompt this preset applies, or `None` if it has none.
+    #[must_use]
+    pub fn effective_prompt(&self) -> Option<&str> {
+        let prompt = self.default_params.system_prompt.as_deref();
+        Some(prompt.unwrap_or(&self.system_prompt)).filter(|text| !text.trim().is_empty())
+    }
+}
+
 /// Returns the deterministic built-in assistant presets shipped with Shale.
 #[must_use]
 pub fn builtin_presets() -> Vec<AssistantPreset> {

@@ -409,11 +409,12 @@ impl ShaleUiState {
     pub fn quick_ask_request_provider_id(&self) -> Result<Option<ProviderId>, ProviderChoiceError> {
         let quick_ask = &self.quick_ask;
         // The Chat selection helps only if it is the same model, not just the same kind.
-        let chat_id = self
-            .active_provider_id
+        let chat = self.selection_outside_chats();
+        let chat_id = chat
+            .provider_id
             .filter(|_| self.quick_ask_uses_chat_model());
         let must_stay_local = if self.quick_ask_uses_chat_model() {
-            self.model_params.local_only
+            chat.params.local_only
         } else {
             self.must_stay_local(quick_ask.provider)
         };

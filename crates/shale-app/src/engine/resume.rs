@@ -10,7 +10,7 @@ use shale_core::{
 
 use super::EngineState;
 use super::assistant_stream::{AssistantStreamParams, spawn_assistant_stream};
-use super::tool_scope::PendingToolScope;
+use super::folder_setup::with_folder_setup;
 use super::tree_cache::reconcile_tree_in_progress_messages;
 use super::turn_meter::TurnMeter;
 use super::turns::{combine_usage, resolve_cancelled_usage, resolve_partial_usage};
@@ -451,6 +451,7 @@ pub(super) async fn handle_continue_reply(state: &Arc<EngineState>, req: Continu
             return;
         }
     };
+    let params = with_folder_setup(state, tree.conversation(), params).await;
     let conversation = leaf_changed.then(|| tree.conversation().clone());
     state.cache_loaded_tree_if_fresh(tree, stamp);
     let (assistant_msg, history, provider_kind, model_id, resumed) = match outcome {

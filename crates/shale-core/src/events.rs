@@ -15,6 +15,7 @@ use crate::artifact::{
     ARTIFACT_PANE_DEFAULT_WIDTH, ARTIFACT_PANE_MAX_WIDTH, ARTIFACT_PANE_MIN_WIDTH,
 };
 use crate::context_budget::SpendScope;
+use crate::folder_setup::{FolderSaveOutcome, FolderSettings, ImportedSetupOffer};
 use crate::html_export::{HtmlExportOptions, HtmlExportReport};
 use crate::ids::{
     ArenaSessionId, AttachmentId, ConversationId, ElicitationId, FolderId, McpRequestId, MessageId,
@@ -1704,12 +1705,37 @@ pub enum AppCommand {
     CreateFolder { name: String },
     /// Renames a sidebar folder.
     RenameFolder { folder_id: FolderId, name: String },
-    /// Deletes a sidebar folder, leaving its conversations unfiled.
+    /// Saves the instructions and default preset that a folder gives to its chats.
+    ///
+    /// Chats already in the folder keep the copy they have. Nothing is saved if the folder
+    /// no longer has the settings in `loaded`, so that windows do not overwrite each other.
+    /// Always answered by [`CoreEvent::FolderSaveFinished`].
+    SaveFolderSetup {
+        window_id: WindowId,
+        request_id: u64,
+        folder_id: FolderId,
+        /// The settings from which the user started editing.
+        loaded: FolderSettings,
+        settings: FolderSettings,
+    },
+    /// Deletes a sidebar folder, leaving its conversations unfiled. They keep the
+    /// instructions and preset they had from it.
     DeleteFolder { folder_id: FolderId },
     /// Moves a conversation into a folder (or `None` to unfile it).
+    ///
+    /// From the next reply on, the chat uses the new folder's instructions and default
+    /// preset instead of the old ones. Moving it into the folder it is already in
+    /// refreshes its copy.
     MoveConversationToFolder {
         conversation_id: ConversationId,
         folder_id: Option<FolderId>,
+    },
+    /// Starts using the folder instructions and preset that came with an imported chat.
+    ///
+    /// Refused if they no longer are what the user was `shown`.
+    AcceptImportedFolderSetup {
+        conversation_id: ConversationId,
+        shown: ImportedSetupOffer,
     },
     /// Moves to a sibling branch relative to `message_id` (`-1` previous, `+1` next).
     SwitchBranch {
@@ -2260,6 +2286,13 @@ pub enum CoreEvent {
     /// [`CoreEvent::ConversationsLoaded`] after single-conversation mutations
     /// or completed turns.
     ConversationSummaryUpdated { summary: ConversationSummary },
+    /// Answers [`AppCommand::SaveFolderSetup`]. If the settings were saved, the new folder
+    /// list was sent before.
+    FolderSaveFinished {
+        window_id: WindowId,
+        request_id: u64,
+        outcome: FolderSaveOutcome,
+    },
     /// A conversation was removed from storage.
     ConversationDeleted { conversation_id: ConversationId },
     /// Answer to [`AppCommand::CountConversationBranches`].

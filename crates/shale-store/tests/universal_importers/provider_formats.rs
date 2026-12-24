@@ -550,3 +550,48 @@ fn import_shale_json_bulk_array() {
     assert_eq!(report.conversations_imported, 2);
     assert_eq!(report.messages_imported, 6);
 }
+
+#[test]
+fn shale_json_keeps_folder_instructions_without_the_folder() {
+    let mut folder = Folder::new("Client X", 0);
+    folder.instructions = Some("Be formal.".into());
+    let store = mem_store();
+    let mut preset = store.list_presets().unwrap().remove(0);
+    folder.default_preset_id = Some(preset.id);
+    let (mut tree, _) = sample_shale_tree_and_json();
+    tree.conversation_mut().join_folder(Some(&folder));
+    // The owner picked another preset in the chat, so the file names two.
+    tree.conversation_mut().preset_id = Some(shale_core::PresetId::new());
+    tree.conversation_mut().title = "t".repeat(5000);
+    let exported = export_conversation_json(&tree).unwrap();
+
+    let report = store
+        .import_auto(exported.as_bytes(), ImportOptions::default())
+        .unwrap();
+    // The text could be sent to a provider and the preset could name a hosted model, so the
+    // import has to mention both.
+    let mentions_both =
+        |w: &String| w.contains("instructions and a preset from folder \"Client X\"");
+    let warning = report.warnings.iter().find(|w| mentions_both(w)).unwrap();
+    assert!(warning.chars().count() < 300, "{warning}");
+    let id = tree.conversation().id.to_foreign();
+    let imported = store.load_tree(id).unwrap().conversation().clone();
+    assert_eq!(imported.folder_id, None);
+    let copy = imported.folder_context.clone().unwrap();
+    assert_eq!(copy.instructions.as_deref(), Some("Be formal."));
+    assert!(copy.imported);
+    assert_eq!(imported.preset_over_workspace(), None);
+
+    // The preset is edited after the user has seen it, so nothing is accepted.
+    let shown = shale_core::ImportedSetupOffer::new(&copy, Some(&preset));
+    preset.default_provider = Some(ProviderKind::OpenAi);
+    store.upsert_preset(&preset).unwrap();
+    assert!(!store.accept_imported_folder_setup(id, shown).unwrap());
+    assert_eq!(store.get_conversation(id).unwrap(), imported);
+
+    let shown = shale_core::ImportedSetupOffer::new(&copy, Some(&preset));
+    assert!(store.accept_imported_folder_setup(id, shown).unwrap());
+    let accepted = store.get_conversation(id).unwrap();
+    assert_eq!(accepted.folder_context, tree.conversation().folder_context);
+    assert_eq!(accepted.preset_over_workspace(), folder.default_preset_id);
+}

@@ -17,6 +17,7 @@ pub mod damaged_database;
 mod delete_confirm;
 mod elicitation;
 mod empty_state;
+mod folder_setup;
 mod generated_image;
 mod html_export;
 mod inspector;
@@ -398,6 +399,7 @@ pub struct ShaleRootView {
     pub(crate) zed_theme_input: Option<Entity<TextareaState>>,
     pub(crate) max_tokens_input: Option<Entity<InputState>>,
     pub(crate) inspector_system_prompt_input: Option<Entity<TextareaState>>,
+    pub(crate) folder_instructions_input: Option<Entity<TextareaState>>,
     pub(crate) temp_slider: Entity<SliderState>,
     pub(crate) top_p_slider: Entity<SliderState>,
     pub(crate) provider_key_inputs: HashMap<ProviderId, Entity<InputState>>,
@@ -1050,6 +1052,7 @@ impl ShaleRootView {
             zed_theme_input: None,
             max_tokens_input: None,
             inspector_system_prompt_input: None,
+            folder_instructions_input: None,
             temp_slider,
             top_p_slider,
             provider_key_inputs: HashMap::new(),
@@ -1288,46 +1291,17 @@ impl ShaleRootView {
         {
             self.bump_arena_entrance_generation();
         }
-        if self.redirect_late_attachment(&event) {
-            return;
-        }
-        if let CoreEvent::SaveDestinationChecked {
+        if let CoreEvent::FolderSaveFinished {
             window_id,
             request_id,
-            permission,
-        } = event
-        {
-            if window_id == self.state.window_id
-                && let Some(picked) = &mut self.picked_export
-                && picked.request_id == request_id
-            {
-                picked.permission = permission;
-            }
-            return;
-        }
-        if let CoreEvent::ExportNeedsReplaceConfirmation {
-            window_id,
-            conversation_id,
-            format,
-            destination,
-            existing,
+            outcome,
         } = event
         {
             if window_id == self.state.window_id {
-                self.export_questions.push_back(ExportQuestion {
-                    conversation_id,
-                    format,
-                    destination,
-                    existing,
-                });
-                // Otherwise the answer to the question on screen brings up this one.
-                if self.export_questions.len() == 1 {
-                    self.ask_before_replacing_export(window, cx);
-                }
+                self.finish_folder_save(request_id, outcome, window, cx);
             }
             return;
         }
-        let previous_chat = self.state.active_conversation_id();
         let was_confirming_delete = self.state.pending_delete.is_some();
         let Some(event) = self.apply_mcp_context_event(event, window, cx) else {
             return;
@@ -1357,7 +1331,7 @@ impl ShaleRootView {
             .model_picker_target
             .is_some()
             .then(|| self.model_picker_matches(cx));
-        let mut effect = self.state.apply_core_event(event);
+        let mut effect = self.state.apply_engine_event(event);
         if was_confirming_delete && self.state.pending_delete.is_none() {
             // The item is gone, and with it the focused dialog and the button that opened it.
             // Without a rendered focus target the workspace shortcuts would stop working.
@@ -2523,7 +2497,7 @@ impl ShaleRootView {
         cx.notify();
     }
 
-    /// Applies an [`AssistantPreset`], synchronizes Inspector sliders & max-tokens input (#29)
+    /// Applies an [`AssistantPreset`] that the user picked, synchronizes Inspector sliders & max-tokens input (#29)
     /// and saves the choice. Changes nothing until everything is loaded, and says so.
     pub fn apply_preset_and_sync(
         &mut self,
@@ -2534,7 +2508,7 @@ impl ShaleRootView {
         if self.refuse_choice_while_loading(cx) {
             return;
         }
-        self.state.apply_preset(preset);
+        self.state.pick_preset(preset);
         self.save_applied_preset(preset.id, window, cx);
     }
 
@@ -2546,9 +2520,7 @@ impl ShaleRootView {
         cx: &mut Context<Self>,
     ) {
         self.sync_model_param_widgets(window, cx);
-        self.bind_active_conversation();
-        self.persist_preferences();
-        self.emit_command(AppCommand::SelectPreset { preset_id });
+        self.save_preset_pick(preset_id);
         self.refuse_undecided_provider(cx);
     }
 
@@ -3602,10 +3574,9 @@ impl ShaleRootView {
         };
         let pid = preset.id;
         self.state.presets.push(preset.clone());
-        self.state.apply_preset(&preset);
+        self.state.adopt_saved_preset(&preset);
         self.emit_command(AppCommand::SavePreset { preset });
-        self.bind_active_conversation();
-        self.emit_command(AppCommand::SelectPreset { preset_id: pid });
+        self.save_preset_pick(pid);
         self.sync_model_param_widgets(window, cx);
         self.state.push_notification(
             NotificationLevel::Success,
@@ -4871,41 +4842,8 @@ impl ShaleRootView {
             || self.state.global_search_open
             || self.state.model_picker_target.is_some()
             || self.state.keyboard_cheatsheet_open
-            || self.state.notification_history_open
-    }
-
-    /// Remembers the focused control so closing the overlay about to open can return to it.
-    ///
-    /// Call this before closing any overlay that is being replaced. When one overlay replaces
-    /// another (for example the palette opening Global Search), the first origin is kept: the
-    /// replaced overlay's input is about to disappear.
-    pub(crate) fn capture_dialog_overlay_origin(&mut self, window: &Window, cx: &gpui_kit::App) {
-        if self.is_dialog_overlay_open() || self.dialog_overlay_focus.contains_focused(window, cx) {
-            return;
-        }
-        self.dialog_overlay_origin = window.focused(cx).map(|handle| (self.state.mode, handle));
-    }
-
-    /// Returns focus to the control that opened the dialog overlay.
-    ///
-    /// Falls back to Quick Ask when it is still open underneath, otherwise to the root view, when
-    /// there was no such control or the workspace mode it belonged to is no longer shown.
-    pub(crate) fn restore_dialog_overlay_origin(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        // Enter may have closed the overlay and still be held. Its repeats must not press the
-        // control that gets the focus back, for example Send or Approve.
-        ApprovalKeyGuard::update(cx, ApprovalKeyGuard::ignore_enter_until_release);
-        match self.dialog_overlay_origin.take() {
-            Some((mode, origin)) if mode == self.state.mode => origin.focus(window, cx),
-            _ if self.state.quick_ask_open => {
-                let input = self.ensure_quick_ask_input(window, cx);
-                input.update(cx, |input, cx| input.focus(window, cx));
-            }
-            _ => self.focus_handle.focus(window, cx),
-        }
+            || self.state.pending_delete.is_some()
+            || self.state.folder_ui.editor.is_some()
     }
 
     /// Returns `true` when keyboard focus is inside one of the active inline prompt-variable inputs.
@@ -7370,6 +7308,14 @@ impl ShaleRootView {
             return;
         }
 
+        if self.state.folder_ui.editor.is_some() {
+            if key == "escape" {
+                self.dismiss_folder_editor(window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+
         if self.state.keyboard_cheatsheet_open {
             if key == "escape" {
                 self.close_keyboard_cheatsheet(window, cx);
@@ -7630,7 +7576,12 @@ impl ShaleRootView {
 
     /// Shows `text` in the composer after its draft was swapped, with the caret at the end so that
     /// typing continues it. Focus does not move, because background events also swap drafts.
-    fn replace_composer_text(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+    pub(crate) fn replace_composer_text(
+        &mut self,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if let Ok(mut cache) = self.composer_attachment_preview_cache.try_borrow_mut() {
             cache.clear();
         }
@@ -8106,15 +8057,27 @@ impl ShaleRootView {
     }
 
     pub(crate) fn create_new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.create_new_chat_in(None, window, cx);
+    }
+
+    /// Starts a chat in `folder_id`, where the folder's preset applies if it has one.
+    pub(crate) fn create_new_chat_in(
+        &mut self,
+        folder_id: Option<FolderId>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.close_quick_ask_state(cx);
         self.discard_dictation_when_leaving_chat(None);
         self.show_blank_chat(window, cx);
         // First messages already queued in `pending_sends` keep waiting for their own creates.
         let request_id = self.state.begin_create_conversation();
+        self.state.folder_ui.new_chat_folder = folder_id;
+        let preset_id = self.state.preset_for_new_chat(folder_id);
         self.emit_navigation(AppCommand::CreateConversation {
             title: None,
-            folder_id: None,
-            preset_id: self.state.active_preset_id,
+            folder_id,
+            preset_id,
             request_id: Some(request_id),
         });
         self.composer_input
@@ -8241,6 +8204,11 @@ impl ShaleRootView {
     /// Replays the held command, unless what it was built from changed since it was held.
     pub(crate) fn confirm_paid_command(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.state.drop_stale_over_budget_confirms();
+        // The preset may have been deleted while the command waited.
+        if self.state.pending_paid_command.is_some() && self.refuse_missing_preset(cx) {
+            self.state.pending_paid_command = None;
+            return;
+        }
         if let Some(pending) = self.state.pending_paid_command.take() {
             self.dispatch_paid_command(pending.command, cx);
         }
@@ -8325,6 +8293,9 @@ impl ShaleRootView {
         }
         let mut content = self.composer_input.read(cx).value().trim().to_owned();
         if content.is_empty() && self.state.composer_attachments.is_empty() {
+            return;
+        }
+        if self.refuse_missing_preset(cx) {
             return;
         }
         // An edit of a message that is about to go would fail after the composer was cleared, so
@@ -8533,7 +8504,13 @@ impl ShaleRootView {
                 use_knowledge,
                 knowledge_overrides: self.state.draft_knowledge_overrides.clone(),
             });
-            self.composer_message_sent(conversation_id, cx);
+            let folder_id = self.state.folder_ui.new_chat_folder;
+            self.emit_command(AppCommand::CreateConversation {
+                title,
+                folder_id,
+                preset_id: self.state.preset_for_new_chat(folder_id),
+                request_id: Some(request_id),
+            });
         }
         cx.notify();
     }
@@ -8566,6 +8543,9 @@ impl ShaleRootView {
             return;
         };
         let conversation_id = tree.conversation().id;
+        if self.refuse_missing_preset(cx) {
+            return;
+        }
         // The palette and the shortcut reach this even while the compact buttons are disabled.
         if self.state.compaction_in_progress {
             self.state.push_notification(
@@ -8619,6 +8599,9 @@ impl ShaleRootView {
             return;
         };
         let conversation_id = tree.conversation().id;
+        if self.refuse_missing_preset(cx) {
+            return;
+        }
         let Ok(provider_id) = self.chat_request_provider(cx) else {
             return;
         };
@@ -9648,6 +9631,10 @@ impl Render for ShaleRootView {
                 }),
             )
             .on_action(cx.listener(|this, _: &DismissOverlay, window, cx| {
+                if this.state.folder_ui.editor.is_some() {
+                    this.dismiss_folder_editor(window, cx);
+                    return;
+                }
                 if this.state.quick_ask_open
                     && !this.state.command_palette_open
                     && this.state.model_picker_target.is_none()
@@ -9860,11 +9847,10 @@ impl Render for ShaleRootView {
             root = root.child(self.render_delete_confirm(pending, cx));
         }
 
-        if self.state.notification_history_open {
-            root = root.child(self.render_notification_history(cx));
+        if let Some(editor) = self.state.folder_ui.editor.clone() {
+            root = root.child(self.render_folder_editor(editor, cx));
         }
 
-        self.sync_toast_focus_handles(window, cx);
         if !self.state.notifications.is_empty() {
             self.ensure_toast_timer(cx);
             root = root.child(self.render_toast_stack(window, cx));
