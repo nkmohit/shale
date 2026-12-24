@@ -112,7 +112,8 @@ fn fits_marker(text: &str, value: &str) -> bool {
 }
 
 /// Account of a header or query with the row text `stored`. It has an id only if
-/// it was entered when the server got a new host.
+/// it was entered when the server got a new host, or was added while the keychain
+/// was out of reach.
 fn scoped_account(plain: String, stored: &str) -> String {
     match marker_id(stored) {
         Some(id) => format!("{plain}:{id}"),
@@ -349,11 +350,13 @@ fn strip_transport(
             // The entry with the plain name can hold the value for the old host: if
             // the keychain is out of reach now, or if another process that saves
             // the server at the same moment puts it back. So a value entered for a
-            // new host gets an entry of its own.
+            // new host gets an entry of its own. So does one of a new server while
+            // the keychain is out of reach: an earlier server with the same id can
+            // have left its value there.
             let is_new_host = match previous {
                 Some(McpTransport::Http { url, .. }) => !is_same_origin(split_query(url).0, base),
                 Some(McpTransport::Stdio { .. }) => true,
-                None => false,
+                None => !persistent,
             };
             let previous = match previous {
                 Some(McpTransport::Http { url, headers }) => Some((split_query(url), headers)),

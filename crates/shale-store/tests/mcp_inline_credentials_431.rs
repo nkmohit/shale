@@ -432,6 +432,45 @@ fn credentials_of_the_old_host_are_not_used_for_a_host_entered_without_the_keych
     );
 }
 
+#[test]
+fn a_server_added_again_without_the_keychain_never_gets_the_values_of_the_deleted_one() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("shale.db");
+    let keychain = Arc::new(FakeKeychain::default());
+    let config = |host: &str, value: &str| {
+        server(
+            "hook",
+            McpTransport::Http {
+                url: format!("https://{host}/mcp?key={value}"),
+                headers: BTreeMap::from([("Authorization".into(), value.into())]),
+            },
+        )
+    };
+    let store = Store::open(&db, keychain.clone()).unwrap();
+    store
+        .upsert_mcp_server(&config("old.example", "old-secret"))
+        .unwrap();
+    drop(store);
+
+    // The entries of the deleted server stay in the keychain, which is out of reach.
+    let store = Store::open(&db, FakeKeychain::unreachable()).unwrap();
+    store.delete_mcp_server("hook").unwrap();
+    let new = config("new.example", "new-secret");
+    store.upsert_mcp_server(&new).unwrap();
+    assert_eq!(store.get_mcp_server("hook").unwrap(), new);
+    drop(store);
+
+    let store = Store::open(&db, keychain).unwrap();
+    let missing = server(
+        "hook",
+        McpTransport::Http {
+            url: "https://new.example/mcp?[REDACTED]".into(),
+            headers: BTreeMap::from([("Authorization".into(), String::new())]),
+        },
+    );
+    assert_eq!(store.get_mcp_server("hook").unwrap(), missing);
+}
+
 /// The edit form asks before it saves. The store does not rely on that.
 #[test]
 fn saved_credentials_are_refused_for_another_server() {

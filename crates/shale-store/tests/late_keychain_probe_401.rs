@@ -45,7 +45,23 @@ fn value(store: &dyn SecretStore, account: &str) -> Option<String> {
         .map(|secret| secret.expose().to_owned())
 }
 
-/// Keychain that rejects writes to `rejected` until it is cleared.
+/// The value of an MCP server that was added while the keychain was out of reach. The name of
+/// its entry has an id after `account`.
+fn value_added_without_keychain(keychain: &MemorySecretStore, account: &str) -> Option<String> {
+    let accounts = keychain.accounts();
+    let mut found = accounts.iter().filter(|name| name.starts_with(account));
+    let entry = found.next()?;
+    assert_eq!(found.next(), None, "{accounts:?}");
+    assert_ne!(
+        entry, account,
+        "an earlier server could have left a value there"
+    );
+    value(keychain, entry)
+}
+
+/// Keychain that keeps its values, and rejects writes to accounts that start with
+/// one of the names in `rejected` until it is cleared.
+#[derive(Default)]
 struct RejectingKeychain {
     inner: MemorySecretStore,
     rejected: Mutex<Vec<&'static str>>,
@@ -53,7 +69,8 @@ struct RejectingKeychain {
 
 impl RejectingKeychain {
     fn check(&self, account: &str) -> CoreResult<()> {
-        if self.rejected.lock().unwrap().contains(&account) {
+        let rejected = self.rejected.lock().unwrap();
+        if rejected.iter().any(|name| account.starts_with(name)) {
             return Err(CoreError::SecretStoreUnavailable("write rejected".into()));
         }
         Ok(())
@@ -73,6 +90,10 @@ impl SecretStore for RejectingKeychain {
     fn delete(&self, account: &str) -> CoreResult<()> {
         self.check(account)?;
         self.inner.delete(account)
+    }
+
+    fn is_persistent(&self) -> bool {
+        true
     }
 }
 
@@ -232,7 +253,7 @@ fn fail_mcp_commits(db_path: &std::path::Path) {
 struct McpSession {
     _dir: tempfile::TempDir,
     db_path: std::path::PathBuf,
-    keychain: Arc<MemorySecretStore>,
+    keychain: Arc<RejectingKeychain>,
     deferred: Arc<DeferredSecretStore>,
     answer: Sender<ProbeResult>,
     store: Store,
@@ -242,7 +263,7 @@ impl McpSession {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("shale.db");
-        let keychain = Arc::new(MemorySecretStore::new());
+        let keychain = Arc::new(RejectingKeychain::default());
         Store::open(&db_path, Arc::clone(&keychain) as _)
             .unwrap()
             .upsert_mcp_server(&docs_server(&[("A", "saved-a"), ("B", "saved-b")]))
@@ -361,7 +382,7 @@ fn remote_server(url: &str) -> McpServerConfig {
 struct SavedSecretsSession {
     _dir: tempfile::TempDir,
     db_path: std::path::PathBuf,
-    keychain: Arc<MemorySecretStore>,
+    keychain: Arc<RejectingKeychain>,
     deferred: Arc<DeferredSecretStore>,
     answer: Sender<ProbeResult>,
     store: Store,
@@ -371,7 +392,7 @@ impl SavedSecretsSession {
     fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let db_path = dir.path().join("shale.db");
-        let keychain = Arc::new(MemorySecretStore::new());
+        let keychain = Arc::new(RejectingKeychain::default());
         let earlier = Store::open(&db_path, Arc::clone(&keychain) as _).unwrap();
         earlier
             .upsert_mcp_server(&remote_server("https://x.example/mcp?token=saved"))
@@ -580,7 +601,11 @@ fn saving_an_mcp_form_again_writes_the_secrets_that_the_keychain_rejected() {
     let reports = late_reports(&deferred);
     answer.send(Ok(Arc::clone(&keychain) as _)).unwrap();
     let report = reports.recv_timeout(TEST_DEADLINE).unwrap();
-    assert_eq!(report.unsaved_accounts, [header, query]);
+    let unsaved = &report.unsaved_accounts;
+    assert!(
+        unsaved.len() == 2 && unsaved[0].starts_with(header) && unsaved[1].starts_with(query),
+        "{unsaved:?}"
+    );
 
     let mut form = store.get_mcp_server("remote").unwrap().redacted_for_ui();
     assert!(matches!(
@@ -606,8 +631,10 @@ fn saving_an_mcp_form_again_writes_the_secrets_that_the_keychain_rejected() {
 
     keychain.rejected.lock().unwrap().clear();
     store.upsert_mcp_server(&form).unwrap();
-    assert_eq!(value(&*keychain, header).as_deref(), Some("saved-header"));
-    assert_eq!(value(&*keychain, query).as_deref(), Some("token=typed"));
+    for (account, typed) in [(header, "saved-header"), (query, "token=typed")] {
+        let saved = value_added_without_keychain(&keychain.inner, account);
+        assert_eq!(saved.as_deref(), Some(typed), "{account}");
+    }
     assert_eq!(store.get_mcp_server("remote").unwrap().name, "renamed");
 }
 
@@ -657,6 +684,10 @@ impl SecretStore for PromptingKeychain {
     fn delete(&self, account: &str) -> CoreResult<()> {
         self.wait_for_answer();
         self.inner.delete(account)
+    }
+
+    fn is_persistent(&self) -> bool {
+        true
     }
 }
 
@@ -726,8 +757,9 @@ fn mcp_changes_waiting_for_the_replay_do_not_block_the_database() {
         answer.send(Ok(Arc::clone(&keychain) as _)).unwrap();
         keychain.wait_until_prompted();
         assert_database_stays_writable(&store, &keychain, change);
+        let account = mcp_header_account("docs", "A");
         assert_eq!(
-            value(&*keychain, &mcp_header_account("docs", "A")).as_deref(),
+            value_added_without_keychain(&keychain.inner, &account).as_deref(),
             expected
         );
     }

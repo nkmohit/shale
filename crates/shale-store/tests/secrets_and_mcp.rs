@@ -58,6 +58,19 @@ fn memory_secret_store_crud_redaction_and_concurrency() {
     assert!(secrets.len() >= 8);
 }
 
+/// The only value of `account`. A server that is added while secrets do not survive a restart
+/// gets entries whose names have an id at the end.
+fn value_under(secrets: &MemorySecretStore, account: &str) -> String {
+    let accounts = secrets.accounts();
+    let found: Vec<&String> = accounts
+        .iter()
+        .filter(|name| name.starts_with(account))
+        .collect();
+    assert_eq!(found.len(), 1, "{accounts:?}");
+    let value = secrets.get(found[0]).unwrap().unwrap();
+    value.expose().to_owned()
+}
+
 #[test]
 fn mcp_secrets_are_stripped_from_sqlite_file_and_rehydrated_from_secret_store() {
     let dir = tempdir().unwrap();
@@ -99,7 +112,7 @@ fn mcp_secrets_are_stripped_from_sqlite_file_and_rehydrated_from_secret_store() 
     store.upsert_mcp_server(&stdio_server).unwrap();
     store.upsert_mcp_server(&http_server).unwrap();
 
-    // 1. SecretStore holds the exact account keys.
+    // 1. SecretStore holds the values under the accounts of their server.
     assert_eq!(
         secrets
             .get(&mcp_env_account("github", "GITHUB_PERSONAL_ACCESS_TOKEN"))
@@ -108,14 +121,8 @@ fn mcp_secrets_are_stripped_from_sqlite_file_and_rehydrated_from_secret_store() 
             .expose(),
         stdio_secret
     );
-    assert_eq!(
-        secrets
-            .get(&mcp_header_account("remote-docs", "Authorization"))
-            .unwrap()
-            .unwrap()
-            .expose(),
-        http_secret
-    );
+    let header_account = mcp_header_account("remote-docs", "Authorization");
+    assert_eq!(value_under(&secrets, &header_account), http_secret);
 
     // 2. Rehydration returns identical configs.
     assert_eq!(store.get_mcp_server("github").unwrap(), stdio_server);
@@ -219,12 +226,9 @@ fn mcp_http_url_rejects_userinfo_isolates_query_tokens_and_preserves_redacted_ro
     };
     store.upsert_mcp_server(&http_srv).unwrap();
 
+    let query_account = shale_store::repo::mcp_url_query_account("remote-q");
     assert_eq!(
-        secrets
-            .get(&shale_store::repo::mcp_url_query_account("remote-q"))
-            .unwrap()
-            .unwrap()
-            .expose(),
+        value_under(&secrets, &query_account),
         format!("api_key={query_canary}")
     );
 
