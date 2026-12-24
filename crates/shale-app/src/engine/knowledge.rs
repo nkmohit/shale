@@ -6,10 +6,10 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use shale_core::{
-    AppPreferences, ConversationId, ConversationKnowledgeOverride, ConversationTree, CoreEvent,
-    KnowledgeCitation, KnowledgeEmbeddingConfig, KnowledgeFileStatus, KnowledgeFolderProposal,
-    KnowledgeFolderSummary, KnowledgeIndexRun, KnowledgeIndexState, Message, MessageId,
-    ModelParams, NotificationLevel, ProviderConfig, Role, WindowId,
+    ConversationId, ConversationKnowledgeOverride, ConversationTree, CoreEvent, KnowledgeCitation,
+    KnowledgeEmbeddingConfig, KnowledgeFileStatus, KnowledgeFolderProposal, KnowledgeFolderSummary,
+    KnowledgeIndexRun, KnowledgeIndexState, Message, MessageId, ModelParams, NotificationLevel,
+    ProviderConfig, Role, WindowId,
 };
 use shale_providers::{
     OpenAiEmbeddingClient, ProviderError, is_loopback_base_url, resolve_embeddings_url,
@@ -22,6 +22,7 @@ use tokio::runtime::Handle as RuntimeHandle;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
+use super::preferences::read_preferences;
 use super::web_tools::last_web_source_number;
 use super::*;
 
@@ -557,12 +558,9 @@ async fn configured_knowledge_embedder(
     state: &Arc<EngineState>,
 ) -> Result<Option<Arc<OpenAiEmbeddingClient>>, ProviderError> {
     let store = Arc::clone(&state.store);
-    let loaded = tokio::task::spawn_blocking(move || {
-        store.get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)
-    })
-    .await;
+    let loaded = tokio::task::spawn_blocking(move || read_preferences(&store)).await;
     let mut config = match loaded {
-        Ok(Ok(Some(prefs))) => prefs.knowledge_embeddings,
+        Ok(Ok(Some(decoded))) => decoded.preferences.knowledge_embeddings,
         Ok(_) => return Ok(None),
         Err(err) => {
             tracing::error!(error = %err, "embedding preferences task panicked");
@@ -1463,14 +1461,10 @@ impl EngineState {
         match tokio::task::spawn_blocking(move || {
             let folders = store.list_knowledge_folders()?;
             // Unreadable preferences mean no embedder, as in `resolve_knowledge_embedder`.
-            let semantic_counts = match store
-                .get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)
+            let semantic_counts = match read_preferences(&store)
                 .ok()
                 .flatten()
-                .map(|mut prefs| {
-                    prefs.sanitize();
-                    prefs.knowledge_embeddings
-                })
+                .map(|decoded| decoded.preferences.knowledge_embeddings)
                 .filter(|embeddings| embeddings.is_configured())
             {
                 Some(embeddings) => Some(store.semantic_chunk_counts(&embeddings.model)?),

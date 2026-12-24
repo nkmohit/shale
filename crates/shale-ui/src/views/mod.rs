@@ -1666,10 +1666,24 @@ impl ShaleRootView {
         }));
     }
 
-    /// Emits [`AppCommand::SavePreferences`] with the current sanitized workspace preferences.
+    /// Saves the current sanitized workspace preferences, or only the change when this window
+    /// does not know the stored ones yet.
     pub(crate) fn persist_preferences(&mut self) {
-        self.emit_command(AppCommand::SavePreferences {
-            preferences: self.state.to_preferences(),
+        let command = self.state.save_preferences_command();
+        self.emit_command(command);
+    }
+
+    /// Saves the monthly budget settings after the user changed one of them.
+    pub(crate) fn persist_budget(&mut self) {
+        if self.state.awaits_stored_preferences() {
+            // The budget command would send defaults for the settings that did not change.
+            self.persist_preferences();
+            return;
+        }
+        self.emit_command(AppCommand::UpdateMonthlyBudget {
+            monthly_budget_usd: self.state.monthly_budget_usd,
+            warning_pct: Some(self.state.budget_warning_pct),
+            confirm_over_budget: Some(self.state.confirm_over_budget_send),
         });
     }
 

@@ -1,4 +1,5 @@
 use std::sync::Arc;
+use std::sync::atomic::Ordering;
 
 use shale_core::{
     AppCommand, ArenaContext, Conversation, ConversationId, MessageId, NotificationLevel,
@@ -47,6 +48,7 @@ use super::mcp_context::{
     handle_complete_mcp_argument, handle_get_mcp_prompt, handle_read_mcp_resource,
 };
 use super::models::{handle_discover_local_runtimes, handle_refresh_models};
+use super::preferences::{handle_save_preference_changes, reject_change_based_on_defaults};
 use super::providers::{
     handle_delete_api_key, handle_delete_provider_config, handle_install_provider_preset,
     handle_save_api_key, handle_save_provider_config,
@@ -60,7 +62,7 @@ use super::scheduler::{BackgroundTaskKey, LaneKey};
 use super::settings::{
     dispatch_hotkey_command, handle_acknowledge_startup_notice, handle_check_for_updates,
     handle_delete_preset, handle_delete_prompt_template, handle_import_prompt_templates,
-    handle_import_zed_theme, handle_record_prompt_template_use, handle_save_preferences,
+    handle_import_zed_theme, handle_record_prompt_template_use, handle_save_preferences_snapshot,
     handle_save_preset, handle_save_prompt_template, handle_select_preset,
 };
 use super::streaming::dispatch_stop_generation;
@@ -788,8 +790,16 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
             // flipping the web search toggle already sees the new value.
             state.apply_web_search_preference(&preferences);
             let s = Arc::clone(state);
+            // Sampled now, not in the lane: what matters is what the UI knew when it sent this.
+            let based_on_loaded = state.preferences_loaded.load(Ordering::SeqCst);
             state.enqueue_lane(LaneKey::Preferences, async move {
-                handle_save_preferences(&s, preferences).await;
+                handle_save_preferences_snapshot(&s, preferences, based_on_loaded).await;
+            });
+        }
+        AppCommand::SavePreferenceChanges { states } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Preferences, async move {
+                handle_save_preference_changes(&s, &states).await;
             });
         }
         AppCommand::AcknowledgeStartupNotice { id } => {
@@ -953,7 +963,14 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
             confirm_over_budget,
         } => {
             let s = Arc::clone(state);
+            // The command carries all three budget settings as the window shows them, so
+            // before the load it would save defaults for the two the user did not touch.
+            let based_on_loaded = state.preferences_loaded.load(Ordering::SeqCst);
             state.enqueue_lane(LaneKey::Preferences, async move {
+                if !based_on_loaded {
+                    reject_change_based_on_defaults(&s).await;
+                    return;
+                }
                 handle_update_monthly_budget(
                     &s,
                     monthly_budget_usd,

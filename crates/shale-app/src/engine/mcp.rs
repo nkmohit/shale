@@ -17,6 +17,7 @@ use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
 use super::knowledge::save_message_citations;
+use super::preferences::{ensure_preferences_loaded, read_preferences, write_preferences};
 use super::secret_upgrade::SessionOnly;
 use super::web_tools::WebTurn;
 use super::*;
@@ -583,10 +584,6 @@ impl SavedAlwaysAllow {
         }
     }
 
-    pub(super) fn into_keys(self) -> Vec<String> {
-        self.keys
-    }
-
     fn record_grant(&mut self, key: &str, fingerprint: String) {
         self.unsaved_withdrawals.remove(key);
         if !self.keys.iter().any(|saved| saved == key) {
@@ -645,8 +642,8 @@ async fn write_always_allow_change(
     let withdrawals = state.saved_always_allow().unsaved_withdrawals;
     let store = Arc::clone(&state.store);
     let preferences = tokio::task::spawn_blocking(move || {
-        let mut prefs = store
-            .get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)?
+        let mut prefs = read_preferences(&store)?
+            .map(|decoded| decoded.preferences)
             .unwrap_or_default();
         prefs
             .always_allow_tools
@@ -659,7 +656,7 @@ async fn write_always_allow_change(
         }
         // Removes duplicate keys, and fingerprints of keys no longer listed.
         prefs.sanitize();
-        store.set_setting_json(PREFERENCES_SETTING_KEY, &prefs)?;
+        write_preferences(&store, &prefs)?;
         Ok::<_, shale_store::StoreError>(prefs)
     })
     .await
@@ -698,7 +695,8 @@ async fn prune_saved_always_allow(state: &Arc<EngineState>, is_removed: impl Fn(
         Ok(preferences) => preferences,
         Err(err) => {
             state.report_persistence_error("Failed to persist always-allow removal", err);
-            state.preferences_with_saved_always_allow()
+            state.show_last_known_preferences();
+            return;
         }
     };
     state.emit(CoreEvent::PreferencesLoaded { preferences });
@@ -825,6 +823,8 @@ pub(super) async fn handle_set_tool_always_allow(
         return;
     }
 
+    // The windows are sent the stored preferences below, and take them for the loaded ones.
+    ensure_preferences_loaded(state).await;
     // Memory changes before the write. A request that arrives meanwhile then sees
     // the user's latest decision, and a tool that changes meanwhile is noticed as
     // a drifted grant.
@@ -841,9 +841,7 @@ pub(super) async fn handle_set_tool_always_allow(
         let Some(grant) = grant else {
             // The user has revoked it, or changed the server, since. That change
             // is still in line and saves the result.
-            state.emit(CoreEvent::PreferencesLoaded {
-                preferences: state.preferences_with_saved_always_allow(),
-            });
+            state.show_last_known_preferences();
             return;
         };
         match grant {
@@ -862,9 +860,7 @@ pub(super) async fn handle_set_tool_always_allow(
                 );
                 // The window already shows the tool as allowed. Put it back to what
                 // is really granted.
-                state.emit(CoreEvent::PreferencesLoaded {
-                    preferences: state.preferences_with_saved_always_allow(),
-                });
+                state.show_last_known_preferences();
                 return;
             }
         }
@@ -891,7 +887,8 @@ pub(super) async fn handle_set_tool_always_allow(
                 "Always-Allow Change Not Saved",
                 format!("\"Always allow\" for `{server_id}/{tool_name}` {outcome}: {err}"),
             );
-            state.preferences_with_saved_always_allow()
+            state.show_last_known_preferences();
+            return;
         }
     };
     state.emit(CoreEvent::PreferencesLoaded { preferences });
@@ -1086,11 +1083,16 @@ impl EngineState {
     /// Cached preferences with the current saved grants, which change more often
     /// than the cache does.
     pub(super) fn preferences_with_saved_always_allow(&self) -> AppPreferences {
-        let saved = self.saved_always_allow();
         let mut preferences = self.current_preferences();
+        self.use_saved_always_allow(&mut preferences);
+        preferences
+    }
+
+    /// Puts the grants that count now into preferences read from the stored row.
+    pub(super) fn use_saved_always_allow(&self, preferences: &mut AppPreferences) {
+        let saved = self.saved_always_allow();
         preferences.always_allow_tools = saved.keys;
         preferences.always_allow_schema_fingerprints = saved.fingerprints;
-        preferences
     }
 
     /// Returns whether a tool with a saved grant changed since it was approved.
