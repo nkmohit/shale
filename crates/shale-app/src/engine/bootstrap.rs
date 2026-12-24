@@ -595,6 +595,8 @@ pub(super) fn dispatch_sync_window_state(state: &Arc<EngineState>) {
             // The disk may still list a grant whose removal could not be saved, and
             // every window would then show that tool as allowed.
             preferences.always_allow_tools = s.saved_always_allow().into_keys();
+            // Its latest change may still be waiting to be saved.
+            s.keep_latest_web_search(&mut preferences);
             preferences.sanitize();
             s.emit(CoreEvent::ConversationsLoaded {
                 conversations,

@@ -40,7 +40,7 @@ Shale is designed as a **local-first** AI desktop client with strict credential 
 - **Off-Device Network Flows:** Shale includes no third-party analytics or background telemetry. Data leaves your machine only through features you use or turn on:
   - a configured remote LLM provider, a remote Streamable HTTP MCP server, or an optional non-loopback `/v1/embeddings` endpoint for semantic RAG. Local (`stdio`) MCP servers can also use the network themselves;
   - **web search** (off by default): `web_search` sends a query that the model writes from the chat to the selected search service (your SearXNG instance, Brave, Tavily, or Kagi). With **Provider search** on, Anthropic runs the searches on its own servers without asking you;
-  - **page fetching**: `web_fetch` (offered while web search is on) and `@url` connect from your computer (through your proxy, if one is set) to the public site in the address and to any public site it redirects to;
+  - **page fetching**: `web_fetch` (offered while web search is on) and `@url` connect from your computer (through your proxy, if one is set) to the public site in the address and to any public site it redirects to. Addresses of your computer and local network are refused, with [a few limits](docs/WEB_SEARCH.md#which-addresses-a-page-may-have), mainly when a proxy is set;
   - a manual update check, which contacts GitHub.
 
   `web_search` and `web_fetch` also work with local models. Local models (Ollama, LM Studio, llama.cpp, etc.) therefore run offline only while web search is off and no other feature above is in use. The default lexical RAG engine always runs offline. See [`docs/WEB_SEARCH.md`](docs/WEB_SEARCH.md).

@@ -5,22 +5,25 @@
 //! added here applies to both.
 //!
 //! * [`ip`]: address blocklist and the connect-time [`DnsPolicy`].
+//! * [`own_network`]: public-looking addresses of this computer and its network.
 //! * [`url_guard`]: raw URL hygiene and hostname checks.
 //! * [`resolver`]: [`ValidatingDnsResolver`], which pins validated addresses.
 //! * [`proxy`]: [`DnsProxyGuard`], which validates targets a proxy would resolve.
 //! * [`proxy_env`]: reads the proxy environment variables the way reqwest does.
 
 pub mod ip;
+pub mod own_network;
 pub mod proxy;
 pub mod proxy_env;
 pub mod resolver;
 pub mod url_guard;
 
 pub use ip::{DnsPolicy, is_blocked_ip, is_loopback_ip, is_private_ip};
+pub use own_network::is_on_own_network;
 pub use proxy::{DnsProxyGuard, PreflightError, ProxyCheck};
 pub use proxy_env::{SystemProxySnapshot, proxy_host};
 pub use resolver::{SystemDnsResolver, ValidatingDnsResolver};
 pub use url_guard::{
-    authority_has_at, has_control_chars, is_blocked_host, is_loopback_host, is_loopback_host_name,
-    is_metadata_host_name,
+    authority_has_at, has_control_chars, is_blocked_host, is_local_host_name, is_loopback_host,
+    is_loopback_host_name, is_metadata_host_name,
 };

@@ -2,6 +2,8 @@
 
 use std::net::IpAddr;
 
+use crate::own_network::is_on_own_network;
+
 /// Connect-time IP validation policy enforced by [`ValidatingDnsResolver`](crate::ValidatingDnsResolver).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DnsPolicy {
@@ -11,6 +13,12 @@ pub enum DnsPolicy {
     ///
     /// Used for cloud provider endpoints and remote release update checks.
     PublicOnly,
+    /// Like [`Self::PublicOnly`], but also refuses public addresses of this
+    /// computer and its network ([`is_on_own_network`]).
+    ///
+    /// Used for web pages, whose address a model or another page can choose. A
+    /// provider endpoint is typed in by the user, who may run it on this computer.
+    PublicSite,
     /// Allow only loopback IPs (`127.0.0.0/8`, `::1`, `::ffff:127.0.0.0/104`).
     ///
     /// Used for explicit loopback URLs (local discovery, loopback mocks,
@@ -39,6 +47,7 @@ impl DnsPolicy {
         }
         match self {
             Self::PublicOnly => !is_loopback_ip(ip) && !is_private_ip(ip),
+            Self::PublicSite => Self::PublicOnly.allows(ip) && !is_on_own_network(ip),
             Self::LoopbackOnly => is_loopback_ip(ip),
             Self::LocalNetwork => is_loopback_ip(ip) || is_private_ip(ip),
             Self::PrivateOrPublic => !is_loopback_ip(ip),
@@ -60,7 +69,8 @@ pub fn is_loopback_ip(ip: IpAddr) -> bool {
 
 /// Returns `true` if `ip` belongs to an unconditionally blocked metadata,
 /// link-local, unspecified/"this network", shared/CGNAT, multicast, reserved,
-/// broadcast, deprecated IPv4-compatible IPv6, or IPv6 transition range.
+/// broadcast, deprecated IPv4-compatible IPv6, or IPv6 transition range, or is
+/// an IPv6 address that contains an IPv4 address in another standard form.
 ///
 /// IPv6 loopback (`::1`) and IPv4-mapped loopback (`::ffff:127.0.0.1`) return
 /// `false` here so loopback-allowed clients can explicitly permit them via
@@ -98,7 +108,9 @@ pub fn is_blocked_ip(ip: IpAddr) -> bool {
             // Unspecified (`::`), link-local (`fe80::/10`), multicast (`ff00::/8`),
             // AWS EC2 IPv6 IMDS/DNS (`fd00:ec2::/32`),
             // NAT64 (`64:ff9b::/96` and `64:ff9b:1::/48`),
-            // 6to4 (`2002::/16`), Teredo (`2001:0000::/32`).
+            // 6to4 (`2002::/16`), Teredo (`2001:0000::/32`),
+            // IPv4-translated (`::ffff:0:0:0/96`), and ISATAP, which marks any
+            // prefix with the interface identifier `[02]00:5efe:a.b.c.d`.
             v6.is_unspecified()
                 || (segs[0] & 0xffc0) == 0xfe80
                 || v6.is_multicast()
@@ -112,13 +124,16 @@ pub fn is_blocked_ip(ip: IpAddr) -> bool {
                 || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001)
                 || segs[0] == 0x2002
                 || (segs[0] == 0x2001 && segs[1] == 0x0000)
+                || segs[..6] == [0, 0, 0, 0, 0xffff, 0]
+                || (matches!(segs[4], 0 | 0x0200) && segs[5] == 0x5efe)
         }
     }
 }
 
 /// Returns `true` if `ip` is a non-blocked RFC 1918 IPv4 address (direct or
-/// IPv4-mapped IPv6) or IPv6 Unique Local Address (`fc00::/7`, excluding the
-/// unconditionally blocked AWS EC2 IMDS range `fd00:ec2::/32`).
+/// IPv4-mapped IPv6), IPv6 Unique Local Address (`fc00::/7`, excluding the
+/// unconditionally blocked AWS EC2 IMDS range `fd00:ec2::/32`), or address in its
+/// deprecated predecessor, the site-local range `fec0::/10`.
 #[must_use]
 pub fn is_private_ip(ip: IpAddr) -> bool {
     if is_blocked_ip(ip) {
@@ -130,7 +145,39 @@ pub fn is_private_ip(ip: IpAddr) -> bool {
             if let Some(v4) = v6.to_ipv4_mapped() {
                 return v4.is_private();
             }
-            (v6.segments()[0] & 0xfe00) == 0xfc00
+            (v6.segments()[0] & 0xfe00) == 0xfc00 || (v6.segments()[0] & 0xffc0) == 0xfec0
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn web_pages_cannot_use_local_addresses_in_any_notation() {
+        for raw in [
+            "127.0.0.1",
+            "10.0.0.1",
+            "192.168.1.1",
+            "::1",
+            "fd12::1",
+            "fec0::1",
+            "feff::1",
+            "::ffff:192.168.1.1",
+            "::ffff:0:192.168.1.1",
+            "::192.168.1.1",
+            "64:ff9b::192.168.1.1",
+            "2002:c0a8:101::1",
+            "2606:4700::5efe:192.168.1.1",
+            "2606:4700::200:5efe:192.168.1.1",
+        ] {
+            let ip = raw.parse().unwrap();
+            assert!(!DnsPolicy::PublicSite.allows(ip), "{raw}");
+            assert!(!DnsPolicy::PublicOnly.allows(ip), "{raw}");
+        }
+        for raw in ["93.184.216.34", "2606:4700:4700::1111"] {
+            assert!(DnsPolicy::PublicSite.allows(raw.parse().unwrap()), "{raw}");
         }
     }
 }

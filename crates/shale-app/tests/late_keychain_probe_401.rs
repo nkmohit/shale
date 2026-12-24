@@ -545,7 +545,20 @@ async fn session_only_notices_announce_that_a_late_keychain_gets_the_changes() {
         &["MCP Server Saved", "MCP Server Saved (Session Only)"],
     )
     .await;
-    for (level, title, message) in [key_notice, mcp_notice] {
+    handle
+        .send(AppCommand::SaveWebSearchKey {
+            backend: WebSearchBackend::Brave,
+            api_key: SecretKey::new("typed"),
+        })
+        .unwrap();
+    let search_key_notice = next_notification(&mut events, &key_titles).await;
+    // Search keys cannot be set through the environment.
+    assert!(
+        !search_key_notice.2.contains("environment variable"),
+        "{}",
+        search_key_notice.2
+    );
+    for (level, title, message) in [key_notice, mcp_notice, search_key_notice] {
         assert_eq!(level, NotificationLevel::Warning);
         assert!(title.ends_with("(Session Only)"), "{title}");
         assert!(message.contains("lost on restart"), "{message}");

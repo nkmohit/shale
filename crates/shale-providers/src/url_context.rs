@@ -3,8 +3,9 @@
 //! Enforces:
 //! - Scheme allowlist (`https://` and `http://` only; rejects `file://`, `ftp://`, `data:`, etc.)
 //! - No embedded userinfo (`user:pass@host`)
-//! - Strict [`DnsPolicy::PublicOnly`] on both URL host literals and connect-time DNS resolution
-//!   (blocks loopback `127.0.0.0/8`/`::1`, cloud metadata `169.254.169.254`, RFC 1918, ULA, CGNAT)
+//! - Strict [`DnsPolicy::PublicSite`] on both URL host literals and connect-time DNS resolution
+//!   (blocks loopback `127.0.0.0/8`/`::1`, cloud metadata `169.254.169.254`, RFC 1918, ULA, CGNAT,
+//!   and public addresses of this computer and its network)
 //! - Manual redirect validation (every redirect target re-checked against SSRF rules)
 //! - A hard download cap of [`MAX_URL_DOWNLOAD_BYTES`] (8 MiB)
 //! - A cap of [`MAX_URL_CONTEXT_BYTES`] (512 KiB) on the extracted text
@@ -14,14 +15,17 @@
 //! download stop as soon as the text budget is used up.
 
 use std::net::IpAddr;
+use std::sync::Arc;
 use std::time::Duration;
 
 use encoding_rs::{Decoder, Encoding, UTF_8, UTF_16BE, UTF_16LE};
 use futures::StreamExt as _;
+use reqwest::dns::Resolve;
 use reqwest::header::{CONTENT_TYPE, LOCATION};
 use shale_net::{
-    DnsPolicy, authority_has_at, has_control_chars, is_blocked_host, is_loopback_host_name,
+    DnsPolicy, authority_has_at, has_control_chars, is_blocked_host, is_local_host_name,
 };
+use tokio_util::sync::CancellationToken;
 use url::{Host, Url};
 
 use crate::html_text::HtmlTextExtractor;
@@ -51,6 +55,11 @@ pub const URL_CONTEXT_TIMEOUT: Duration = Duration::from_secs(15);
 /// Maximum HTTP redirects followed while re-validating every hop against SSRF rules.
 pub const MAX_URL_REDIRECTS: usize = 5;
 
+/// Address rules for a page, each redirect, and every address their names resolve to. The
+/// connection is made to exactly the addresses that were checked, so a name cannot change in
+/// between. A proxy is the exception, because it resolves the name again itself.
+const PAGE_POLICY: DnsPolicy = DnsPolicy::PublicSite;
+
 /// Extracted plain-text context fetched from a public web URL.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FetchedUrlContext {
@@ -76,8 +85,9 @@ pub struct FetchedUrlContext {
 /// - Non-HTTP(S) schemes (`file://`, `ftp://`, `data:`, `javascript:`, etc.)
 /// - Control characters or embedded credentials (`user:pass@`)
 /// - Loopback, private LAN, link-local / IMDS (`169.254.169.254`), and special-use IPs
-/// - Cloud metadata and local-only hostnames (`localhost`, `*.localhost`, `*.local`, `*.lan`,
-///   `*.internal`, `metadata.goog`, `instance-data`, single-label hostnames)
+/// - Public addresses of this computer and its network
+/// - Cloud metadata and local-only hostnames (`localhost`, `metadata.goog`, `instance-data`, and
+///   everything in [`is_local_host_name`])
 pub fn validate_context_url(raw: &str) -> Result<Url, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -116,33 +126,25 @@ pub fn validate_context_url(raw: &str) -> Result<Url, String> {
 
     match host {
         Host::Ipv4(v4) => {
-            if !DnsPolicy::PublicOnly.allows(IpAddr::V4(v4)) {
+            if !PAGE_POLICY.allows(IpAddr::V4(v4)) {
                 return Err(format!(
                     "Blocked private, loopback, or metadata IP address: {v4}"
                 ));
             }
         }
         Host::Ipv6(v6) => {
-            if !DnsPolicy::PublicOnly.allows(IpAddr::V6(v6)) {
+            if !PAGE_POLICY.allows(IpAddr::V6(v6)) {
                 return Err(format!(
                     "Blocked private, loopback, or metadata IP address: {v6}"
                 ));
             }
         }
         Host::Domain(domain) => {
-            let lower = domain.trim_end_matches('.').to_ascii_lowercase();
-            if lower.is_empty()
-                || !lower.contains('.')
-                || is_loopback_host_name(&lower)
-                || lower.ends_with(".local")
-                || lower.ends_with(".lan")
-                || lower.ends_with(".internal")
-                || lower.ends_with(".home.arpa")
-            {
+            if is_local_host_name(domain) {
                 return Err(format!("Blocked local or internal hostname: {domain}"));
             }
-            if let Ok(ip) = lower.parse::<IpAddr>()
-                && !DnsPolicy::PublicOnly.allows(ip)
+            if let Ok(ip) = domain.trim_end_matches('.').parse::<IpAddr>()
+                && !PAGE_POLICY.allows(ip)
             {
                 return Err(format!(
                     "Blocked private, loopback, or metadata IP address: {ip}"
@@ -154,21 +156,28 @@ pub fn validate_context_url(raw: &str) -> Result<Url, String> {
     Ok(parsed)
 }
 
-/// Fetches a public URL using an SSRF-hardened [`HardenedClient`] (`DnsPolicy::PublicOnly`,
+/// Fetches a public URL using an SSRF-hardened [`HardenedClient`] (`DnsPolicy::PublicSite`,
 /// `DnsProxyGuard` preflight when system HTTP proxies are active, manual redirect validation,
 /// and streaming size caps) and returns clean plain text.
 pub async fn fetch_url_context(raw_url: &str) -> Result<FetchedUrlContext, String> {
     let initial_url = validate_context_url(raw_url)?;
-    let client = build_hardened_client(
-        ProxyMode::system(),
+    let client = page_client(ProxyMode::system(), None)?;
+    fetch_with_client(&client, initial_url).await
+}
+
+/// Builds the client for page fetches. `resolver` replaces the system resolver in tests.
+fn page_client(
+    proxy: ProxyMode,
+    resolver: Option<Arc<dyn Resolve>>,
+) -> Result<HardenedClient, String> {
+    build_hardened_client(
+        proxy,
         Some(URL_CONTEXT_TIMEOUT),
         CONNECT_TIMEOUT,
-        DnsPolicy::PublicOnly,
-        None,
+        PAGE_POLICY,
+        resolver,
     )
-    .map_err(|err| format!("Failed to build HTTP client: {err}"))?;
-
-    fetch_with_client(&client, initial_url).await
+    .map_err(|err| format!("Failed to build HTTP client: {err}"))
 }
 
 async fn fetch_with_client(
@@ -264,14 +273,22 @@ async fn read_bounded_response(
             download_cut_short = true;
             break;
         }
+        // Data that has already arrived is returned without waiting, so a fast page would
+        // otherwise keep Stop and the call timeout from being noticed.
+        tokio::task::yield_now().await;
     }
     drop(stream);
 
     // Finishing may re-read a tag that was never closed, which can be most of the page, so this
-    // is the one step that is not limited to a single chunk.
-    let extracted = tokio::task::spawn_blocking(move || converter.finish(download_cut_short))
-        .await
-        .map_err(|err| format!("Failed to extract text from URL: {err}"))??;
+    // is the one step that is not limited to a single chunk. A blocking task outlives this
+    // future, so Stop, which drops the future, has to reach the task through a token.
+    let stopped = CancellationToken::new();
+    let _stop_when_dropped = stopped.clone().drop_guard();
+    let extracted = tokio::task::spawn_blocking(move || {
+        converter.finish(download_cut_short, || stopped.is_cancelled())
+    })
+    .await
+    .map_err(|err| format!("Failed to extract text from URL: {err}"))??;
 
     let mut content = extracted.text;
     if content.is_empty() {
@@ -417,7 +434,12 @@ impl BodyConverter {
         Ok(())
     }
 
-    fn finish(mut self, download_cut_short: bool) -> Result<ExtractedText, String> {
+    /// Ends the page. The result is incomplete if `is_stopped` returned `true`.
+    fn finish(
+        mut self,
+        download_cut_short: bool,
+        is_stopped: impl Fn() -> bool,
+    ) -> Result<ExtractedText, String> {
         if self.active.is_none() {
             self.start(!download_cut_short)?;
         } else if !download_cut_short && !self.is_full() {
@@ -426,7 +448,7 @@ impl BodyConverter {
         }
         Ok(match self.active {
             Some((_, TextOutput::Html(extractor))) => {
-                let (text, text_cut_short) = extractor.finish(download_cut_short);
+                let (text, text_cut_short) = extractor.finish(download_cut_short, is_stopped);
                 ExtractedText {
                     text,
                     is_html: true,
@@ -611,7 +633,10 @@ fn build_url_label(url: &Url) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::net::SocketAddr;
+
     use axum::{Router, routing::get};
+    use reqwest::dns::{Addrs, Name, Resolving};
     use tokio::net::TcpListener;
 
     use super::*;
@@ -638,6 +663,14 @@ mod tests {
             "http://instance-data/latest/meta-data/",
             "http://router.lan/admin",
             "http://intranet/secret",
+            "http://nas.home.arpa/",
+            "http://NAS.Home./",
+            "http://wiki.corp/",
+            "http://127.1/",
+            "http://[::ffff:192.168.1.1]/",
+            "http://[::ffff:0:192.168.1.1]/",
+            "http://[64:ff9b::192.168.1.1]/",
+            "http://[fec0::1]/",
             "",
         ];
 
@@ -980,30 +1013,39 @@ mod tests {
         server.abort();
     }
 
+    /// Resolves every name to one address.
+    struct FixedResolver(IpAddr);
+
+    impl Resolve for FixedResolver {
+        fn resolve(&self, _name: Name) -> Resolving {
+            let address = SocketAddr::new(self.0, 0);
+            Box::pin(async move { Ok(Box::new(std::iter::once(address)) as Addrs) })
+        }
+    }
+
+    /// The name passes the first check, so only the check of the address that is about to be
+    /// connected to can keep the request from the local server.
+    #[tokio::test]
+    async fn name_that_leads_to_this_computer_is_never_connected_to() {
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let resolver = Arc::new(FixedResolver(IpAddr::from([127, 0, 0, 1])));
+        let client = page_client(ProxyMode::direct(), Some(resolver)).expect("client");
+
+        let url = validate_context_url(&format!("http://rebind.example.com:{port}/"))
+            .expect("the name alone looks public");
+        fetch_with_client(&client, url)
+            .await
+            .expect_err("loopback address must be refused");
+        let connection = tokio::time::timeout(Duration::from_millis(100), listener.accept()).await;
+        assert!(connection.is_err(), "the local server was contacted");
+    }
+
     #[tokio::test]
     async fn proxied_client_preflight_blocks_hostname_resolving_to_private_ip() {
-        use reqwest::dns::{Addrs, Name, Resolve, Resolving};
-        use std::net::{Ipv4Addr, SocketAddr};
-        use std::sync::Arc;
-
-        struct PrivateIpResolver;
-        impl Resolve for PrivateIpResolver {
-            fn resolve(&self, _name: Name) -> Resolving {
-                Box::pin(async move {
-                    let addrs = vec![SocketAddr::from((Ipv4Addr::new(10, 0, 0, 8), 0))];
-                    Ok(Box::new(addrs.into_iter()) as Addrs)
-                })
-            }
-        }
-
-        let client = build_hardened_client(
-            ProxyMode::explicit("http://127.0.0.1:1").expect("proxy"),
-            Some(URL_CONTEXT_TIMEOUT),
-            CONNECT_TIMEOUT,
-            DnsPolicy::PublicOnly,
-            Some(Arc::new(PrivateIpResolver)),
-        )
-        .expect("hardened proxy client");
+        let resolver = Arc::new(FixedResolver(IpAddr::from([10, 0, 0, 8])));
+        let proxy = ProxyMode::explicit("http://127.0.0.1:1").expect("proxy");
+        let client = page_client(proxy, Some(resolver)).expect("hardened proxy client");
 
         let url = validate_context_url("https://public.example.com/docs").expect("valid host");
         let err = fetch_with_client(&client, url)
