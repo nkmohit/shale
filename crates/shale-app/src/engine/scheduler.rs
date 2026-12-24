@@ -22,10 +22,11 @@ pub(super) enum LaneKey {
     Secrets,
     Presets,
     Preferences,
-    /// Quick changes to the list of knowledge folders. Never waits for an index run.
-    Knowledge,
-    /// Index runs, one at a time.
+    /// Knowledge folder index runs, which can take minutes.
     KnowledgeIndex,
+    /// Quick knowledge folder changes (register, toggle, remove) that must not
+    /// wait behind an index run.
+    KnowledgeFolders,
     Mcp,
     Themes,
     Arena,

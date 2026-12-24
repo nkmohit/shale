@@ -114,6 +114,7 @@ fn documented_importers_and_knowledge_have_ui_and_engine_wiring() {
         "AppCommand::RemoveKnowledgeFolder",
         "AppCommand::ToggleKnowledgeFolder",
         "AppCommand::ReindexKnowledgeFolder",
+        "AppCommand::CancelKnowledgeIndex",
     ] {
         assert!(
             engine_dispatch_rs.contains(cmd),

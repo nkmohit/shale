@@ -24,7 +24,11 @@ impl ShaleRootView {
         p: &ShalePalette,
         cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
-        let badge = folder.index_badge();
+        // The progress of a run says more than the state "waiting" or "indexing".
+        let shows_progress = self.state.knowledge_index_progress.contains_key(&folder.id);
+        let badge = folder
+            .index_badge()
+            .filter(|_| !(shows_progress && folder.is_being_indexed()));
         let summary = folder.index_summary();
         let problem = folder.index_problem();
         if badge.is_none() && summary.is_none() {

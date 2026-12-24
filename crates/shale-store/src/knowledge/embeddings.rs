@@ -290,11 +290,15 @@ impl EmbedRun {
         &mut self,
         emb: &dyn KnowledgeEmbedder,
         texts: &[&str],
+        is_cancelled: &dyn Fn() -> bool,
     ) -> Result<Vec<Vec<f32>>, EmbedError> {
         let started = Instant::now();
         let result = embed_exact(emb, texts);
         match &result {
             Ok(_) => self.consecutive_unavailable = 0,
+            // Embedders may abort an in-flight request on cancellation, which says
+            // nothing about the endpoint.
+            Err(_) if is_cancelled() => {}
             Err(err) => self.record_failure(err, texts.len(), started.elapsed()),
         }
         result
@@ -322,8 +326,8 @@ impl EmbedRun {
     }
 
     /// Trips the breaker if the endpoint cannot embed a short input either.
-    fn probe(&mut self, emb: &dyn KnowledgeEmbedder) {
-        if !endpoint_answers_probe(emb) {
+    fn probe(&mut self, emb: &dyn KnowledgeEmbedder, is_cancelled: &dyn Fn() -> bool) {
+        if !is_cancelled() && !endpoint_answers_probe(emb) && !is_cancelled() {
             self.unavailable = true;
         }
     }
@@ -342,11 +346,15 @@ impl EmbedRun {
 ///   skips the unavailable endpoint.
 ///
 /// `run` also trips when real chunks keep failing although probes succeed.
+///
+/// `is_cancelled` is checked before every request. Once it returns `true` the
+/// result is incomplete, and the caller must discard it.
 pub(super) fn compute_semantic_chunk_blobs(
     relative_path: &str,
     chunks: &[LineChunk],
     embedder: Option<&dyn KnowledgeEmbedder>,
     run: &mut EmbedRun,
+    is_cancelled: &dyn Fn() -> bool,
 ) -> Vec<Option<(Vec<u8>, String)>> {
     let mut results: Vec<Option<(Vec<u8>, String)>> = vec![None; chunks.len()];
     if run.unavailable {
@@ -366,16 +374,17 @@ pub(super) fn compute_semantic_chunk_blobs(
         .collect();
 
     let mut start = 0;
-    while start < formatted.len() && !run.unavailable {
+    while start < formatted.len() && !run.unavailable && !is_cancelled() {
         let end = formatted.len().min(start + run.batch_size());
         let refs: Vec<&str> = formatted[start..end].iter().map(String::as_str).collect();
         let slots = &mut results[start..end];
         start = end;
-        let batch_err = match run.embed(emb, &refs) {
+        let batch_err = match run.embed(emb, &refs, is_cancelled) {
             Ok(vectors) => {
                 store_vectors(slots, &vectors, model_id);
                 continue;
             }
+            Err(_) if is_cancelled() => break,
             Err(err) => err,
         };
         tracing::warn!(
@@ -385,10 +394,18 @@ pub(super) fn compute_semantic_chunk_blobs(
             "semantic embedding batch failed"
         );
         if !run.unavailable {
-            run.probe(emb);
+            run.probe(emb, is_cancelled);
         }
         if !run.unavailable {
-            embed_individually(emb, relative_path, &refs, slots, model_id, run);
+            embed_individually(
+                emb,
+                relative_path,
+                &refs,
+                slots,
+                model_id,
+                run,
+                is_cancelled,
+            );
         }
     }
 
@@ -413,14 +430,19 @@ fn embed_individually(
     slots: &mut [Option<(Vec<u8>, String)>],
     model_id: &str,
     run: &mut EmbedRun,
+    is_cancelled: &dyn Fn() -> bool,
 ) {
     let mut consecutive_failures = 0_usize;
     for (text, slot) in texts.iter().zip(slots.chunks_mut(1)) {
-        match run.embed(emb, &[*text]) {
+        if is_cancelled() {
+            return;
+        }
+        match run.embed(emb, &[*text], is_cancelled) {
             Ok(vectors) => {
                 store_vectors(slot, &vectors, model_id);
                 consecutive_failures = 0;
             }
+            Err(_) if is_cancelled() => return,
             Err(err) => {
                 tracing::warn!(
                     model = model_id,
@@ -430,7 +452,7 @@ fn embed_individually(
                 );
                 consecutive_failures += 1;
                 if !run.unavailable && consecutive_failures == MAX_CONSECUTIVE_EMBED_FAILURES {
-                    run.probe(emb);
+                    run.probe(emb, is_cancelled);
                     consecutive_failures = 0;
                 }
                 if run.unavailable {

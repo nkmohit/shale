@@ -5194,12 +5194,14 @@ impl ShaleRootView {
                 .enumerate()
             {
                 let fid_toggle = folder.id.clone();
-                let fid_reindex = folder.id.clone();
+                let fid_index = folder.id.clone();
                 let fid_remove = folder.id.clone();
                 let folder_name = folder.name.clone();
                 let remove_question = folder.remove_question();
                 let enabled = folder.enabled;
-                let stats = folder.stats_label();
+                let progress = self.state.knowledge_index_progress.get(&folder.id).copied();
+                let stats =
+                    progress.map_or_else(|| folder.stats_label(), |progress| progress.label());
 
                 folder_list = folder_list.child(
                     h_flex()
@@ -5266,7 +5268,22 @@ impl ShaleRootView {
                                 .gap(px(6.))
                                 .items_center()
                                 .flex_shrink_0()
-                                .child(
+                                .child(if progress.is_some() {
+                                    Button::new(SharedString::from(format!(
+                                        "settings-knowledge-cancel-{idx}"
+                                    )))
+                                    .outline()
+                                    .xsmall()
+                                    .icon(IconName::Close)
+                                    .label("Cancel")
+                                    .accessibility_label(format!("Cancel indexing {}", folder.name))
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        this.emit_command(AppCommand::CancelKnowledgeIndex {
+                                            folder_id: fid_index.clone(),
+                                        });
+                                        cx.notify();
+                                    }))
+                                } else {
                                     Button::new(SharedString::from(format!(
                                         "settings-knowledge-reindex-{idx}"
                                     )))
@@ -5277,11 +5294,11 @@ impl ShaleRootView {
                                     .disabled(folder.is_being_indexed())
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.emit_command(AppCommand::ReindexKnowledgeFolder {
-                                            folder_id: fid_reindex.clone(),
+                                            folder_id: fid_index.clone(),
                                         });
                                         cx.notify();
-                                    })),
-                                )
+                                    }))
+                                })
                                 .child(
                                     Switch::new(("settings-knowledge-toggle", idx))
                                         .small()

@@ -487,6 +487,15 @@ pub enum KnowledgeIndexState {
     Failed(String),
 }
 
+/// Progress of one queued or running knowledge folder index. `total` is `0` until
+/// the folder has been scanned.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnowledgeIndexRun {
+    pub folder_id: String,
+    pub done: usize,
+    pub total: usize,
+}
+
 /// Why an eligible file in a knowledge folder was not indexed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1090,6 +1099,9 @@ pub enum AppCommand {
     /// Indexes a folder that is marked as not reachable exactly as it is now: files that
     /// are not there lose their index, even if the folder is empty.
     IndexKnowledgeFolderAsIs { folder_id: String },
+    /// Stops the queued or running index of a knowledge folder, keeping the
+    /// files it already indexed.
+    CancelKnowledgeIndex { folder_id: String },
     /// Sends one test request to a semantic embeddings endpoint and reports the
     /// vector dimensions or the error via [`CoreEvent::Notification`].
     TestKnowledgeEmbeddings { config: KnowledgeEmbeddingConfig },
@@ -1468,6 +1480,19 @@ pub enum CoreEvent {
         window_id: WindowId,
         proposal: KnowledgeFolderProposal,
     },
+    /// Progress of a queued or running knowledge folder index, throttled by the
+    /// engine. `total` is `0` until the folder has been scanned.
+    KnowledgeIndexProgress {
+        folder_id: String,
+        done: usize,
+        total: usize,
+    },
+    /// No index is queued or running for this knowledge folder any more, whether
+    /// the last one completed, failed, or was cancelled.
+    KnowledgeIndexEnded { folder_id: String },
+    /// Every knowledge folder index queued or running right now. Sent when a window
+    /// resyncs, so it replaces whatever progress that window still shows.
+    KnowledgeIndexesRunning { indexes: Vec<KnowledgeIndexRun> },
     /// A knowledge folder finished incremental indexing.
     KnowledgeFolderIndexed {
         folder_id: String,

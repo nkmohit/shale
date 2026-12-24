@@ -249,6 +249,8 @@ fn test_engine_state_with_store(
         compactions: Mutex::new(CompactionRegistry::default()),
         background_tasks: Mutex::new(BackgroundTaskRegistry::new()),
         active_background_task_count: Arc::new(AtomicUsize::new(0)),
+        knowledge_index_jobs: Mutex::new(KnowledgeIndexJobs::default()),
+        knowledge_folders_emit: tokio::sync::Mutex::new(()),
         search: SearchCoordinator::new(),
         selection_seq: AtomicU64::new(0),
         active_arenas: Mutex::new(HashMap::new()),
@@ -271,8 +273,6 @@ fn test_engine_state_with_store(
         cost_cache: Mutex::new(None),
         cost_failure_notified: AtomicBool::new(false),
         rss_bytes: Arc::new(AtomicU64::new(0)),
-        knowledge_index_activity: Mutex::new(HashMap::new()),
-        knowledge_folders_emit_lock: tokio::sync::Mutex::new(()),
     });
     (state, event_rx)
 }
@@ -311,7 +311,7 @@ async fn cost_summary_failure_is_shown_once_until_a_summary_succeeds() {
 async fn knowledge_folder_list_is_read_when_it_is_its_turn_to_be_sent() {
     let (state, mut event_rx) = test_engine_state();
     let dir = tempfile::tempdir().expect("temp dir");
-    let turn = state.knowledge_folders_emit_lock.lock().await;
+    let turn = state.knowledge_folders_emit.lock().await;
     let waiting = Arc::clone(&state);
     let emit = tokio::spawn(async move { waiting.emit_knowledge_folders_updated().await });
     tokio::time::sleep(Duration::from_millis(50)).await;

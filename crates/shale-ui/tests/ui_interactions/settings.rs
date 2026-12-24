@@ -2119,3 +2119,89 @@ fn paths_of_skipped_files_stay_visible_in_a_narrow_window(cx: &mut TestAppContex
     })
     .unwrap();
 }
+
+#[gpui_kit::test]
+fn knowledge_index_progress_offers_cancel_until_the_index_ends(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.inspector_collapsed = false;
+    let folder_id = state.knowledge_folders[0].id.clone();
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("inspector-knowledge-cancel-0").is_none());
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::KnowledgeIndexProgress {
+                    folder_id: folder_id.clone(),
+                    done: 12,
+                    total: 300,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).state().knowledge_index_progress[&folder_id].label(),
+            "Indexing 12/300"
+        );
+        assert!(window.try_find("inspector-knowledge-reindex-0").is_none());
+        window.click("inspector-knowledge-cancel-0", cx);
+
+        window.click("sidebar-settings", cx);
+        window.click("settings-nav-Data", cx);
+        assert!(window.try_find("settings-knowledge-reindex-0").is_none());
+        window.click("settings-knowledge-cancel-0", cx);
+
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::KnowledgeIndexEnded {
+                    folder_id: folder_id.clone(),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("settings-knowledge-cancel-0").is_none());
+        assert!(window.try_find("settings-knowledge-reindex-0").is_some());
+
+        // A resync shows the runs this window missed and clears those that ended.
+        for (indexes, is_running) in [
+            (
+                vec![shale_core::KnowledgeIndexRun {
+                    folder_id: folder_id.clone(),
+                    done: 3,
+                    total: 9,
+                }],
+                true,
+            ),
+            (Vec::new(), false),
+        ] {
+            view.update(cx, |v, cx| {
+                v.apply_core_event(CoreEvent::KnowledgeIndexesRunning { indexes }, window, cx);
+            });
+            window.render_frame(cx);
+            assert_eq!(
+                window.try_find("settings-knowledge-cancel-0").is_some(),
+                is_running
+            );
+            assert_eq!(
+                window.try_find("settings-knowledge-reindex-0").is_some(),
+                !is_running
+            );
+        }
+    })
+    .unwrap();
+
+    let cancels = commands
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(
+            |c| matches!(c, AppCommand::CancelKnowledgeIndex { folder_id: id } if *id == folder_id),
+        )
+        .count();
+    assert_eq!(cancels, 2);
+}
