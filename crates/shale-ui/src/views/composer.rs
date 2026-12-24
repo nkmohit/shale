@@ -649,7 +649,7 @@ impl ShaleRootView {
             .id("composer-folder-proposal")
             .test_support()
             .role(AccessRole::Group)
-            .aria_label(message.clone())
+            .aria_label("Add knowledge folder")
             .px(px(12.))
             .py(px(6.))
             .bg(p.primary.opacity(0.10))
@@ -668,6 +668,9 @@ impl ShaleRootView {
                     .child(
                         // Wraps instead of truncating: the endpoint must stay visible.
                         div()
+                            .id("composer-folder-proposal-question")
+                            .test_support()
+                            .a11y_static_text(message.clone())
                             .text_size(ui.px(11.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.foreground)
@@ -1651,10 +1654,16 @@ impl ShaleRootView {
         if self.state.pending_text_only_images_confirm && images_unsupported {
             let has_other_content = !self.composer_input.read(cx).value().trim().is_empty()
                 || attachments.iter().any(|a| !a.has_image_data());
+            let question = format!(
+                "{} does not accept images.",
+                self.state.model_short_name(&composer_model)
+            );
             banners = banners.child(
                 h_flex()
                     .id("composer-text-only-images-banner")
                     .test_support()
+                    .role(AccessRole::Group)
+                    .aria_label("Images not supported")
                     .px(px(12.))
                     .py(px(6.))
                     .bg(p.warning.opacity(0.10))
@@ -1667,15 +1676,15 @@ impl ShaleRootView {
                     .gap(px(8.))
                     .child(
                         div()
+                            .id("composer-text-only-images-question")
+                            .test_support()
+                            .a11y_static_text(question.clone())
                             .flex_1()
                             .min_w(ui.px(BANNER_TEXT_MIN_WIDTH))
                             .text_size(ui.px(11.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.warning)
-                            .child(format!(
-                                "{} does not accept images.",
-                                self.state.model_short_name(&composer_model)
-                            )),
+                            .child(question),
                     )
                     .child(
                         h_flex()
@@ -2319,7 +2328,7 @@ impl ShaleRootView {
                 .id(SharedString::from(format!("failed-send-{idx}")))
                 .test_support()
                 .role(AccessRole::Group)
-                .aria_label(format!("Message not sent: {summary}"))
+                .aria_label("Message not sent")
                 .w_full()
                 .px(px(10.))
                 .py(px(6.))
@@ -2339,6 +2348,9 @@ impl ShaleRootView {
                 )
                 .child(
                     div()
+                        .id(SharedString::from(format!("failed-send-text-{idx}")))
+                        .test_support()
+                        .a11y_static_text(summary.clone())
                         .flex_1()
                         .min_w_0()
                         .text_size(ui.px(12.))

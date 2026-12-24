@@ -2062,8 +2062,8 @@ fn failed_create_after_opening_another_chat_keeps_the_draft_out_of_that_chat(
         assert_eq!(composer_text(&view, cx), "REPLY FOR X");
         assert!(view.read(cx).state().composer_attachments.is_empty());
         assert_eq!(
-            window.find("failed-send-0").label(),
-            Some("Message not sent: OLD PROMPT")
+            window.find("failed-send-text-0").label(),
+            Some("OLD PROMPT")
         );
 
         // Restoring never overwrites a draft in progress.
@@ -2516,10 +2516,7 @@ fn second_submit_before_first_create_resolves_keeps_both_messages(cx: &mut TestA
                 apply_event(&view, create_failed(first_request), window, cx);
                 // The window is about to switch to SECOND's chat, so FIRST stays out of the composer.
                 assert_eq!(composer_text(&view, cx), "");
-                assert_eq!(
-                    window.find("failed-send-0").label(),
-                    Some("Message not sent: FIRST")
-                );
+                assert_eq!(window.find("failed-send-text-0").label(), Some("FIRST"));
                 assert!(
                     view.read(cx)
                         .state()

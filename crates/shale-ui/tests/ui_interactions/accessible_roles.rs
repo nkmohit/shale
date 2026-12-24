@@ -525,6 +525,137 @@ fn long_text_never_becomes_the_name_of_a_control_or_group(cx: &mut TestAppContex
     .unwrap();
 }
 
+/// The questions and notices around the composer hold long texts. A screen reader reads the
+/// name of a group again whenever the focus enters it, so the text is an element of its own.
+#[gpui_kit::test]
+fn notices_have_a_short_name_and_expose_their_text(cx: &mut TestAppContext) {
+    let long_text = "unbounded text ".repeat(20).trim().to_owned();
+    let mut state = shale_ui::ShaleUiState::default();
+    state.knowledge_embeddings.enabled = true;
+    state.knowledge_embeddings.endpoint_url = "https://embed.example.com/v1".into();
+    state.knowledge_embeddings.model = "nomic-embed-text".into();
+    state.pending_folder_proposals = vec![shale_core::KnowledgeFolderProposal {
+        path: "projects/handbook".into(),
+        name: "engineering-handbook-and-decisions".into(),
+        file_count: 1_240,
+        file_limit_reached: true,
+    }];
+    state.failed_sends = vec![shale_ui::PendingSend {
+        request_id: 1,
+        content: long_text.clone(),
+        attachments: Vec::new(),
+        provider_id: None,
+        provider: ProviderKind::OpenAi,
+        model_id: "gpt-3.5-turbo".into(),
+        params: shale_core::ModelParams::default(),
+        use_knowledge: false,
+        knowledge_overrides: Default::default(),
+    }];
+    state.composer_attachments = vec![shale_core::Attachment {
+        id: shale_core::AttachmentId::new(),
+        name: "screenshot.png".into(),
+        mime_type: "image/png".into(),
+        kind: shale_core::AttachmentKind::Image,
+        size_bytes: 8,
+        path: None,
+        data_base64: Some("iVBORw0KGgo=".into()),
+    }];
+    let (handle, view, _) = mount_window(cx, state);
+    activate_accessibility(cx, handle);
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |v, _| {
+            let state = v.state_mut();
+            state.select_model(ProviderKind::OpenAi, "gpt-3.5-turbo");
+            state.pending_text_only_images_confirm = true;
+        });
+        assert_frame_is_exposed("notices", window, cx);
+        let nodes = native_nodes(window);
+        for (group, name, text_id, part) in [
+            (
+                "composer-folder-proposal",
+                "Add knowledge folder",
+                "composer-folder-proposal-question",
+                "Only the first 1,240 files",
+            ),
+            (
+                "failed-send-0",
+                "Message not sent",
+                "failed-send-text-0",
+                "unbounded text",
+            ),
+            (
+                "composer-provider-setup",
+                "Provider setup",
+                "composer-provider-setup-text",
+                "API key",
+            ),
+            (
+                "composer-text-only-images-banner",
+                "Images not supported",
+                "composer-text-only-images-question",
+                "does not accept images",
+            ),
+        ] {
+            assert_eq!(window.find(group).label(), Some(name));
+            let texts = static_text(&nodes, text_id);
+            assert!(
+                texts.len() == 1 && texts[0].contains(part),
+                "{text_id}: {texts:?}"
+            );
+        }
+    })
+    .unwrap();
+}
+
+/// `selected` of a kit button only changes its colors.
+#[gpui_kit::test]
+fn choices_made_of_kit_buttons_tell_which_one_is_chosen(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Mcp;
+    state.web_search.backend = shale_core::WebSearchBackend::Tavily;
+    let (handle, view, _) = mount_window(cx, state);
+    activate_accessibility(cx, handle);
+    let chosen = |window: &gpui_kit::Window, part: &str| -> Vec<String> {
+        let json = window
+            .debug_a11y_tree_json()
+            .expect("accessibility is active");
+        let tree: serde_json::Value = serde_json::from_str(&json).expect("valid tree JSON");
+        let nodes = tree["nodes"].as_object().expect("tree has nodes");
+        let radios: Vec<_> = nodes
+            .values()
+            .filter(|node| {
+                node["aria"]["role"] == "RadioButton"
+                    && node["element_id"]
+                        .as_str()
+                        .is_some_and(|id| id.contains(part))
+            })
+            .collect();
+        assert!(radios.len() > 1, "{part}: {radios:?}");
+        radios
+            .iter()
+            .filter(|node| node["aria"]["toggled"] == "True")
+            .filter_map(|node| Some(node["aria"]["label"].as_str()?.to_owned()))
+            .collect()
+    };
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(chosen(window, "settings-web-search-backend"), ["Tavily"]);
+
+        view.update(cx, |v, cx| v.set_mode(AppMode::Chat, window, cx));
+        window.render_frame(cx);
+        window.hover("sidebar-folder-0", cx);
+        window.click("sidebar-folder-settings-0", cx);
+        assert_frame_is_exposed("folder dialog", window, cx);
+        assert_eq!(chosen(window, "folder-editor-preset"), ["None"]);
+        window.click("folder-editor-preset-1", cx);
+        window.render_frame(cx);
+        let picked = chosen(window, "folder-editor-preset");
+        assert!(picked.len() == 1 && picked[0] != "None", "{picked:?}");
+    })
+    .unwrap();
+}
+
 #[gpui_kit::test]
 fn tool_calls_expose_their_server_and_approval_state(cx: &mut TestAppContext) {
     for (approval, expected) in [

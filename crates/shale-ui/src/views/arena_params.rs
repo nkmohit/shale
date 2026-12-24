@@ -320,6 +320,9 @@ impl ShaleRootView {
         };
 
         let mut effort_row = h_flex()
+            .id("arena-param-effort")
+            .role(AccessRole::RadioGroup)
+            .aria_label("Reasoning effort")
             .gap(px(4.))
             .items_center()
             .child(field_label("Reasoning"));
@@ -333,6 +336,8 @@ impl ShaleRootView {
                 Button::new(SharedString::from(format!("arena-param-effort-{label}")))
                     .outline()
                     .xsmall()
+                    .role(AccessRole::RadioButton)
+                    .toggled(form.reasoning_effort == effort)
                     .selected(form.reasoning_effort == effort)
                     .label(label)
                     .accessibility_label(format!("Reasoning effort {label}"))
