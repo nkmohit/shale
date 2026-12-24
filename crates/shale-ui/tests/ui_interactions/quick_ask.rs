@@ -99,7 +99,6 @@ fn quick_ask_arena_handoff_and_empty_enter_promote_transition_cleanly(cx: &mut T
     )));
 }
 
-/// "Open in Arena" clears `quick_ask_open`, but the standalone window still shows its card.
 #[gpui_kit::test]
 fn quick_ask_enter_streams_in_place_stop_and_esc_cancel_and_mod_enter_promotes(
     cx: &mut TestAppContext,
