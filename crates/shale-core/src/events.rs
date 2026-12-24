@@ -597,6 +597,24 @@ pub enum AppCommand {
         folder_id: Option<FolderId>,
         preset_id: Option<PresetId>,
     },
+    /// Creates a conversation and sends its first message.
+    ///
+    /// This is one command, so that quitting while the conversation is still
+    /// being created cannot lose the message.
+    StartConversation {
+        /// Allocated by the initiating window, which waits for the
+        /// `ConversationLoaded` event with this ID.
+        conversation_id: ConversationId,
+        title: Option<String>,
+        preset_id: Option<PresetId>,
+        content: String,
+        attachments: Vec<Attachment>,
+        provider_id: Option<ProviderId>,
+        provider: ProviderKind,
+        model_id: String,
+        params: ModelParams,
+        use_knowledge: bool,
+    },
     /// Renames a conversation.
     RenameConversation {
         conversation_id: ConversationId,

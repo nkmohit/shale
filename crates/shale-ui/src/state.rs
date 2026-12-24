@@ -344,18 +344,6 @@ pub struct ArenaColumnBadges {
     pub highest_tps: bool,
 }
 
-/// Queued outgoing message awaiting a persisted conversation ID from [`CoreEvent::ConversationLoaded`].
-#[derive(Debug, Clone)]
-pub struct PendingSend {
-    pub content: String,
-    pub attachments: Vec<Attachment>,
-    pub provider_id: Option<ProviderId>,
-    pub provider: ProviderKind,
-    pub model_id: String,
-    pub params: ModelParams,
-    pub use_knowledge: bool,
-}
-
 /// Top-level workspace mode shown in the title bar segmented switcher.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum AppMode {
@@ -773,7 +761,6 @@ pub struct CoreEventEffect {
     pub sync_provider_urls: bool,
     pub sync_model_params: bool,
     pub auto_approve_tool_call: Option<(ConversationId, MessageId, ToolCallId)>,
-    pub flush_pending_send: Option<ConversationId>,
     pub open_quick_ask: bool,
     /// Send [`ShaleUiState::repeat_global_search`], whose results can now be complete.
     pub repeat_global_search: bool,
@@ -1910,7 +1897,6 @@ pub struct ShaleUiState {
     pub standalone_quick_ask: bool,
     pub local_ollama_detected: bool,
     pub secret_store_volatile: bool,
-    pub pending_send: Option<PendingSend>,
     next_toast_id: u64,
     sidebar_generation: u64,
     branch_map_generation: u64,
@@ -2074,7 +2060,6 @@ impl Default for ShaleUiState {
             standalone_quick_ask: false,
             local_ollama_detected: false,
             secret_store_volatile: false,
-            pending_send: None,
             next_toast_id: 1,
             sidebar_generation: 1,
             branch_map_generation: 1,
@@ -2921,7 +2906,6 @@ impl ShaleUiState {
                         .is_some_and(|t| t.conversation().id == loaded_id);
                     let explicitly_requested = self.pending_conversation_id == Some(loaded_id)
                         || self.awaiting_new_conversation
-                        || self.pending_send.is_some()
                         || (self.accept_initial_conversation && self.active_tree.is_none());
                     if !active_matches && !explicitly_requested {
                         return effect;
@@ -2967,9 +2951,6 @@ impl ShaleUiState {
                 }
                 if self.in_chat_find_open {
                     self.recompute_in_chat_find_matches();
-                }
-                if self.pending_send.is_some() {
-                    effect.flush_pending_send = Some(loaded_id);
                 }
                 self.sync_compaction_in_progress();
                 effect.reset_scroller = Some(count);

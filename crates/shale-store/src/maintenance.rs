@@ -48,6 +48,12 @@ const PROGRESS_CHECK_STEPS: i32 = 1_000;
 /// Free space required beyond the estimated size of the compaction copies.
 const COMPACTION_SPACE_MARGIN: u64 = 256 * 1024 * 1024;
 
+/// Largest database that is compacted automatically. The last part of a `VACUUM`
+/// cannot be cancelled, and a message sent meanwhile has to wait for it. At this
+/// size that takes about a second on an SSD, well within the time the app has to
+/// save such a message when the user quits.
+const MAX_COMPACTION_BYTES: u64 = 256 * 1024 * 1024;
+
 /// Delay before another attempt after compaction was put off.
 const COMPACTION_RETRY_DELAY: Duration = Duration::from_secs(10 * 60);
 
@@ -69,6 +75,8 @@ pub enum CompactionOutcome {
     Interrupted,
     /// Too little free disk space, or free space could not be determined.
     InsufficientSpace,
+    /// The database is larger than the limit for a compaction in the background.
+    TooLarge,
 }
 
 /// What a maintenance pass found in the files after its work. The default value
@@ -120,6 +128,9 @@ enum CompactionSchedule {
     NotBefore(Instant),
     /// The database is known to use incremental auto-vacuum.
     Finished,
+    /// The database is too large. Without auto-vacuum it never gets smaller, so
+    /// this session does not check again.
+    TooLarge,
 }
 
 /// Decides on each periodic call whether the database needs maintenance.
@@ -138,6 +149,9 @@ pub struct StorageMaintenance {
     compaction_quiet_period: Duration,
     /// Start of the current time without writes.
     quiet_since: Option<Instant>,
+    /// Set once the log says what is left, so that it is not repeated every pass.
+    reported_leftovers: bool,
+    max_compaction_bytes: u64,
     available_space: fn(&Path) -> std::io::Result<u64>,
 }
 
@@ -157,6 +171,8 @@ impl StorageMaintenance {
             release_every_page: true,
             compaction_quiet_period: Duration::ZERO,
             quiet_since: None,
+            reported_leftovers: false,
+            max_compaction_bytes: MAX_COMPACTION_BYTES,
             available_space: |path| fs4::available_space(path),
         }
     }
@@ -220,6 +236,19 @@ impl StorageMaintenance {
                 self.compaction = CompactionSchedule::Finished;
             } else if quiet_since.elapsed() < self.compaction_quiet_period {
                 self.compaction = CompactionSchedule::NotBefore(Instant::now());
+            } else if !self.compaction_quiet_period.is_zero() && wal_bytes(path)? > 0 {
+                // Something was written since the start of this pass, for example
+                // by an import that the purge had to wait for.
+                self.quiet_since = None;
+                self.compaction = CompactionSchedule::NotBefore(Instant::now());
+            } else if database_bytes(&conn)? > self.max_compaction_bytes {
+                tracing::info!(
+                    max_bytes = self.max_compaction_bytes,
+                    "the database is too large to be compacted in the background; text deleted \
+                     with earlier versions can remain in the file, and it does not shrink"
+                );
+                report.compaction = CompactionOutcome::TooLarge;
+                self.compaction = CompactionSchedule::TooLarge;
             } else {
                 memory_map.pause()?;
                 report.compaction = self.compact(&store, path, &mut conn, cancel)?;
@@ -251,7 +280,8 @@ impl StorageMaintenance {
                 settle_files(&store, path, &mut conn, &mut memory_map)?;
             report.wal_truncated = wal_truncated;
             report.remaining = Some(remaining);
-            self.unfinished = !wal_truncated;
+            self.unfinished = !wal_truncated || remaining.index_purge_pending;
+            let has_leftovers = remaining.wal_bytes > 0 || remaining.index_purge_pending;
             if report.deleted_data_is_gone() {
                 tracing::debug!("checked the database files: nothing is left of deleted data");
             } else if remaining.excess_bytes > 0 {
@@ -260,9 +290,16 @@ impl StorageMaintenance {
                     "the database file could not be shortened, so deleted text may remain at \
                      its end; trying again after the next write or at the next launch"
                 );
+            } else if has_leftovers && !self.reported_leftovers {
+                tracing::info!(
+                    ?remaining,
+                    "deleted text may remain in the WAL file or in a search index; trying again \
+                     in the next pass"
+                );
             } else {
                 tracing::debug!(?remaining, "storage maintenance has work left for later");
             }
+            self.reported_leftovers = has_leftovers;
         }
         Ok(report)
     }
@@ -286,8 +323,8 @@ impl StorageMaintenance {
         // with SQLITE_BUSY when the busy timeout runs out. A waiting write
         // makes the progress handler abort the VACUUM, which rolls back. That
         // works only while SQLite builds the temporary copy. It does not call
-        // the handler while it copies the result back, which takes more than
-        // half of the time, so writes and quitting wait for that part.
+        // the handler while it copies the result to the WAL, so writes and
+        // quitting wait for that part. `max_compaction_bytes` keeps it short.
         let vacuum_result = store.with_conn(|_writer| {
             let waiting_writers = Arc::clone(store.waiting_writers());
             let cancel = cancel.clone();
@@ -319,9 +356,7 @@ impl StorageMaintenance {
     /// temporary directory and one in the `-wal` file. Both directories may be
     /// on the same volume, so the database volume must have room for both.
     fn has_space_for_compaction(&self, path: &Path, conn: &Connection) -> StoreResult<bool> {
-        let page_count: u64 = pragma_i64(conn, "page_count")?.try_into().unwrap_or(0);
-        let page_size: u64 = pragma_i64(conn, "page_size")?.try_into().unwrap_or(0);
-        let database_bytes = page_count.saturating_mul(page_size);
+        let database_bytes = database_bytes(conn)?;
         let temporary_bytes = database_bytes.saturating_add(COMPACTION_SPACE_MARGIN);
         let combined_bytes = temporary_bytes.saturating_add(database_bytes);
 
@@ -358,7 +393,9 @@ impl StorageMaintenance {
 
 /// Opens a separate connection so that aborting maintenance can never abort a
 /// user's statement. The short busy timeout keeps a pass from queueing behind
-/// other work, because the next pass retries anyway.
+/// other work, because the next pass retries anyway. Without auto-checkpoints,
+/// `VACUUM` does not also copy the whole WAL to the main file while writes have
+/// to wait. The pass does that at its end, without blocking them.
 fn open_maintenance_connection(path: &Path) -> StoreResult<Connection> {
     let conn = Connection::open_with_flags(
         path,
@@ -367,6 +404,7 @@ fn open_maintenance_connection(path: &Path) -> StoreResult<Connection> {
     conn.execute_batch(
         "PRAGMA busy_timeout = 250;
          PRAGMA mmap_size = 0;
+         PRAGMA wal_autocheckpoint = 0;
          PRAGMA secure_delete = ON;",
     )?;
     Ok(conn)
@@ -551,10 +589,15 @@ fn settle_files(
 
 /// Bytes of the main file beyond the last page of the database.
 fn excess_bytes(conn: &Connection, path: &Path) -> StoreResult<u64> {
+    let file_bytes = std::fs::metadata(path)?.len();
+    Ok(file_bytes.saturating_sub(database_bytes(conn)?))
+}
+
+/// Size of the database according to its header.
+fn database_bytes(conn: &Connection) -> StoreResult<u64> {
     let page_count: u64 = pragma_i64(conn, "page_count")?.try_into().unwrap_or(0);
     let page_size: u64 = pragma_i64(conn, "page_size")?.try_into().unwrap_or(0);
-    let file_bytes = std::fs::metadata(path)?.len();
-    Ok(file_bytes.saturating_sub(page_count.saturating_mul(page_size)))
+    Ok(page_count.saturating_mul(page_size))
 }
 
 /// Commits a transaction that shortens the database without changing any data,
@@ -710,6 +753,66 @@ mod tests {
             );
             assert_eq!(auto_vacuum_on_disk(&store), 0);
         }
+    }
+
+    #[test]
+    fn large_database_is_not_compacted_but_new_deletes_are_still_purged() {
+        let (_dir, store) = open_store_without_auto_vacuum();
+        let weak = Arc::downgrade(&store);
+        let cancel = IntegrityCheckCancel::new();
+        let mut maintenance = StorageMaintenance::new();
+        maintenance.available_space = |_| Ok(u64::MAX);
+        maintenance.max_compaction_bytes = 64 * 1024;
+
+        let report = maintenance.run(&weak, &cancel).expect("first pass");
+        assert_eq!(report.compaction, CompactionOutcome::TooLarge);
+        assert!(
+            report.remaining.is_some_and(|left| left.compaction_pending),
+            "old remnants may still be there: {report:?}"
+        );
+        assert_eq!(auto_vacuum_on_disk(&store), 0);
+
+        let secret = Conversation::new("Secret chat");
+        store.create_conversation(&secret).expect("create chat");
+        store
+            .insert_message(&Message::user(secret.id, None, "xsecretword".repeat(3)))
+            .expect("insert message");
+        store.delete_conversation(secret.id).expect("delete chat");
+        let report = maintenance
+            .run(&weak, &cancel)
+            .expect("pass after a delete");
+        assert_eq!(
+            report.compaction,
+            CompactionOutcome::NotNeeded,
+            "one check per session is enough"
+        );
+        assert!(report.wal_truncated);
+        assert!(!report.remaining.expect("files checked").index_purge_pending);
+        let bytes = std::fs::read(store.path().expect("path")).expect("read database");
+        assert!(
+            !bytes.windows(11).any(|window| window == b"xsecretword"),
+            "deleted text must be overwritten in a large database too"
+        );
+    }
+
+    #[test]
+    fn compaction_leaves_the_checkpoint_to_the_end_of_the_pass() {
+        let (_dir, store) = open_store_without_auto_vacuum();
+        let path = store.path().expect("file-backed store");
+        let mut conn = open_maintenance_connection(path).expect("open connection");
+        assert!(checkpoint(&conn, "TRUNCATE").expect("checkpoint"));
+        let main_file = std::fs::read(path).expect("read main file");
+        let mut maintenance = StorageMaintenance::new();
+        maintenance.available_space = |_| Ok(u64::MAX);
+        let outcome = maintenance
+            .compact(&store, path, &mut conn, &IntegrityCheckCancel::new())
+            .expect("compact");
+        assert_eq!(outcome, CompactionOutcome::Completed);
+        assert!(wal_bytes(path).expect("WAL size") > 0);
+        assert!(
+            std::fs::read(path).expect("read main file") == main_file,
+            "copying the WAL back must not happen while writes wait for the compaction"
+        );
     }
 
     #[test]

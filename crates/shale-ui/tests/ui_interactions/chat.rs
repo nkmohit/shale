@@ -130,7 +130,9 @@ fn ten_thousand_message_layout_and_scroll_stress_latency(cx: &mut TestAppContext
 }
 
 #[gpui_kit::test]
-fn empty_state_submit_avoids_phantom_conversation_id_and_flushes_on_load(cx: &mut TestAppContext) {
+fn empty_state_submit_hands_the_message_over_at_once_and_opens_its_conversation(
+    cx: &mut TestAppContext,
+) {
     let (handle, view, commands) = mount_window(cx, shale_ui::ShaleUiState::default());
 
     cx.update_window(handle.into(), |_, window, cx| {
@@ -143,27 +145,36 @@ fn empty_state_submit_avoids_phantom_conversation_id_and_flushes_on_load(cx: &mu
         });
         window.render_frame(cx);
 
-        // Clicking Send with no persisted conversation emits CreateConversation (NOT phantom SendMessage)
+        // Send with no persisted conversation creates it and sends the message in one command,
+        // so that no message waits in the UI, where quitting would lose it.
         window.click("composer-send-btn", cx);
-        {
+        let started_id = {
             let cmds = commands.lock().unwrap();
-            assert!(
-                cmds.iter()
-                    .any(|c| matches!(c, AppCommand::CreateConversation { .. }))
-            );
             assert!(
                 !cmds
                     .iter()
                     .any(|c| matches!(c, AppCommand::SendMessage { .. })),
                 "must not emit SendMessage with an unpersisted phantom ConversationId"
             );
-        }
+            cmds.iter()
+                .find_map(|c| match c {
+                    AppCommand::StartConversation {
+                        conversation_id,
+                        content,
+                        ..
+                    } if content == "Explain Rust Pin<T> invariants" => Some(*conversation_id),
+                    _ => None,
+                })
+                .expect("StartConversation with the message")
+        };
 
-        // Once engine responds with ConversationLoaded containing real persisted ID, SendMessage flushes
-        let persisted_conv = shale_core::Conversation::new("Explain Rust Pin<T> invariants");
-        let persisted_id = persisted_conv.id;
+        // The window opens the conversation, and nothing is sent a second time.
+        commands.lock().unwrap().clear();
+        let mut persisted_conv = shale_core::Conversation::new("Explain Rust Pin<T> invariants");
+        persisted_conv.id = started_id;
         let persisted_tree = shale_core::ConversationTree::new(persisted_conv);
         view.update(cx, |v, cx| {
+            v.state_mut().multi_window_scoped = true;
             v.apply_core_event(
                 CoreEvent::ConversationLoaded {
                     tree: Box::new(persisted_tree),
@@ -173,12 +184,16 @@ fn empty_state_submit_avoids_phantom_conversation_id_and_flushes_on_load(cx: &mu
             );
         });
         window.render_frame(cx);
-
-        let cmds = commands.lock().unwrap();
-        assert!(cmds.iter().any(|c| matches!(
+        let active_id = view
+            .read(cx)
+            .state()
+            .active_tree
+            .as_ref()
+            .map(|tree| tree.conversation().id);
+        assert_eq!(active_id, Some(started_id));
+        assert!(!commands.lock().unwrap().iter().any(|c| matches!(
             c,
-            AppCommand::SendMessage { conversation_id, content, .. }
-            if *conversation_id == persisted_id && content.contains("Pin<T>")
+            AppCommand::SendMessage { .. } | AppCommand::StartConversation { .. }
         )));
     })
     .unwrap();

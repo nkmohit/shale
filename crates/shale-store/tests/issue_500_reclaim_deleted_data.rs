@@ -76,7 +76,8 @@ fn secret_contents() -> impl Iterator<Item = String> {
     (0..200).map(|i| {
         format!(
             "TOPSECRETZEBRA zq{i}xsecretword note {i} {}",
-            "padding ".repeat(20)
+            // Different sizes also leave gaps inside of pages.
+            "padding ".repeat(5 + i * 37 % 60)
         )
     })
 }

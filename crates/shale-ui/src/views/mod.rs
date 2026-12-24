@@ -55,8 +55,8 @@ use crate::actions::{
 };
 use crate::state::{
     AppMode, CommandCallback, FrameTimingTracker, InChatFindField, InChatFindMatch, MentionEntry,
-    ModelPickerOption, ModelPickerTarget, PendingSend, ProviderPreset, SendMode, SettingsTab,
-    ShaleUiState, SlashMenuItem,
+    ModelPickerOption, ModelPickerTarget, ProviderPreset, SendMode, SettingsTab, ShaleUiState,
+    SlashMenuItem,
 };
 use crate::theme::{
     ShalePalette, apply_shale_dark, apply_shale_light, apply_shale_theme_with_typography,
@@ -1179,21 +1179,6 @@ impl ShaleRootView {
                 conversation_id,
                 message_id,
                 tool_call_id,
-            });
-        }
-        if let Some(persisted_conv_id) = effect.flush_pending_send
-            && let Some(pending) = self.state.pending_send.take()
-        {
-            self.emit_command(AppCommand::SendMessage {
-                conversation_id: persisted_conv_id,
-                parent_id: None,
-                content: pending.content,
-                attachments: pending.attachments,
-                provider_id: pending.provider_id,
-                provider: pending.provider,
-                model_id: pending.model_id,
-                params: pending.params,
-                use_knowledge: pending.use_knowledge,
             });
         }
         if effect.repeat_global_search {
@@ -3891,6 +3876,11 @@ impl ShaleRootView {
 
     /// Promotes Quick Ask into Chat mode (and triggers generation when no clean matching answer exists) (#29).
     pub(crate) fn promote_quick_ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Cmd/Ctrl-Enter arrives twice, as `SendPrompt` and as the input's `PressEnter`. The
+        // second call must not send the question again in another conversation.
+        if !self.state.quick_ask_open {
+            return;
+        }
         let typed = self.quick_ask_input.read(cx).value().to_string();
         let prompt = if typed.trim().is_empty() {
             self.state.quick_ask.prompt.clone()
@@ -3938,9 +3928,13 @@ impl ShaleRootView {
         self.state.quick_ask.clear_answer();
 
         if response.trim().is_empty() {
-            // Queue pending send so the engine creates a persisted conversation and immediately streams a reply
+            // The engine creates a persisted conversation and immediately streams a reply.
             let title: String = prompt.chars().take(48).collect();
-            self.state.pending_send = Some(PendingSend {
+            let conversation_id = self.expect_new_conversation();
+            self.emit_command(AppCommand::StartConversation {
+                conversation_id,
+                title: Some(title),
+                preset_id: self.state.active_preset_id,
                 content: prompt,
                 attachments: Vec::new(),
                 provider_id,
@@ -3949,22 +3943,26 @@ impl ShaleRootView {
                 params: self.state.model_params.clone(),
                 use_knowledge: false,
             });
-            self.emit_command(AppCommand::CreateConversation {
-                title: Some(title),
-                folder_id: None,
-                preset_id: self.state.active_preset_id,
-            });
         } else {
             self.emit_promote_to_chat(prompt, response, provider, model_id, usage, latency);
         }
 
         if self.state.standalone_quick_ask {
+            self.state.quick_ask_open = false;
             window.remove_window();
         } else {
             self.set_mode(AppMode::Chat, window, cx);
             self.focus_handle.focus(window, cx);
         }
         cx.notify();
+    }
+
+    /// Allocates the ID for [`AppCommand::StartConversation`] and makes this window
+    /// switch to that conversation once it is loaded.
+    fn expect_new_conversation(&mut self) -> ConversationId {
+        let conversation_id = ConversationId::new();
+        self.state.pending_conversation_id = Some(conversation_id);
+        conversation_id
     }
 
     /// Allocates a `ConversationId` for a promoted Quick Ask or Arena exchange and
@@ -5204,7 +5202,6 @@ impl ShaleRootView {
         self.state.invalidate_active_path_cache();
         self.cancel_edit_and_branch(window, cx);
         self.state.highlighted_message_id = None;
-        self.state.pending_send = None;
         self.state.awaiting_new_conversation = true;
         self.scroller.update(cx, |s, cx| s.reset(0, cx));
         self.emit_command(AppCommand::CreateConversation {
@@ -5294,8 +5291,9 @@ impl ShaleRootView {
             return;
         }
 
-        // #26: Never invent an unpersisted phantom ConversationId when active_tree is None.
-        // Emit CreateConversation first and flush the queued SendMessage once ConversationLoaded arrives.
+        // #26: Never send to a conversation that was not created when active_tree is None.
+        // StartConversation creates it and sends the message in one step, so the message is not
+        // held here, where quitting would lose it.
         if let Some(tree) = &self.state.active_tree {
             let conv_id = tree.conversation().id;
             self.emit_command(AppCommand::SendMessage {
@@ -5317,7 +5315,11 @@ impl ShaleRootView {
             } else {
                 None
             };
-            self.state.pending_send = Some(PendingSend {
+            let conversation_id = self.expect_new_conversation();
+            self.emit_command(AppCommand::StartConversation {
+                conversation_id,
+                title,
+                preset_id: self.state.active_preset_id,
                 content,
                 attachments,
                 provider_id: self.state.active_provider_id,
@@ -5325,11 +5327,6 @@ impl ShaleRootView {
                 model_id: self.state.active_model_id.clone(),
                 params: self.state.model_params.clone(),
                 use_knowledge,
-            });
-            self.emit_command(AppCommand::CreateConversation {
-                title,
-                folder_id: None,
-                preset_id: self.state.active_preset_id,
             });
         }
         cx.notify();

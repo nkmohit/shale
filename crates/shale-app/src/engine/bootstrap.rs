@@ -39,6 +39,18 @@ pub(super) async fn run_engine_loop(
     }
 
     state.shutdown.cancel();
+    // Save messages that the user sent right before quitting.
+    while let Ok(cmd) = cmd_rx.try_recv() {
+        if matches!(
+            cmd,
+            AppCommand::StartConversation { .. }
+                | AppCommand::SendMessage { .. }
+                | AppCommand::EditAndBranch { .. }
+                | AppCommand::PromoteQuickAsk { .. }
+        ) {
+            dispatch_command(&state, cmd);
+        }
+    }
     for task in bootstrap_tasks {
         task.abort();
     }

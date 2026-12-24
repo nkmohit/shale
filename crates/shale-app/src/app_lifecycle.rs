@@ -369,7 +369,7 @@ mod tests {
     use super::*;
     use shale_app::cli::open_store_with_recovery;
     use shale_app::{EngineConfig, HotkeyDaemon, ShaleEngine};
-    use shale_core::SecretStore;
+    use shale_core::{AppCommand, ConversationId, ModelParams, ProviderKind, Role, SecretStore};
     use shale_store::MemorySecretStore;
     use tokio::runtime::Builder as RuntimeBuilder;
 
@@ -716,6 +716,68 @@ mod tests {
         );
         assert!(elapsed >= DRAIN_DELAY);
         assert!(elapsed < QUIT_CALLBACK_DRAIN_TIMEOUT);
+        Ok(())
+    }
+
+    /// The last part of a database compaction makes writes wait. Quitting then
+    /// must save the first message of a new chat and the one queued behind it.
+    #[test]
+    fn messages_waiting_for_the_database_are_saved_when_quitting() -> anyhow::Result<()> {
+        let dir = tempfile::tempdir()?;
+        let db_path = dir.path().join("quit_messages.db");
+        let (coord, store) = coordinator_for_quit_test(&db_path)?;
+        drop(store);
+        let blocker = rusqlite::Connection::open(&db_path)?;
+        blocker.busy_timeout(Duration::from_secs(5))?;
+        blocker.execute_batch("BEGIN IMMEDIATE;")?;
+
+        // Let the engine loop start before the messages are sent.
+        thread::sleep(Duration::from_millis(300));
+        let conversation_id = ConversationId::new();
+        {
+            let resources = coord.resources.lock().unwrap_or_else(|e| e.into_inner());
+            let engine = &resources.as_ref().expect("not shut down").engine_handle;
+            engine.send(AppCommand::StartConversation {
+                conversation_id,
+                title: None,
+                preset_id: None,
+                content: "first message".to_owned(),
+                attachments: Vec::new(),
+                provider_id: None,
+                provider: ProviderKind::OpenAi,
+                model_id: "test-model".to_owned(),
+                params: ModelParams::default(),
+                use_knowledge: false,
+            })?;
+            engine.send(AppCommand::SendMessage {
+                conversation_id,
+                parent_id: None,
+                content: "second message".to_owned(),
+                attachments: Vec::new(),
+                provider_id: None,
+                provider: ProviderKind::OpenAi,
+                model_id: "test-model".to_owned(),
+                params: ModelParams::default(),
+                use_knowledge: false,
+            })?;
+        }
+        // The engine may not even have taken the commands from its channel yet.
+        coord.begin_shutdown();
+        thread::sleep(Duration::from_millis(500));
+        blocker.execute_batch("COMMIT;")?;
+        drop(blocker);
+        coord.wait_finished();
+
+        let reopened = Store::open(&db_path, Arc::new(MemorySecretStore::new()))?;
+        let tree = reopened.load_tree(conversation_id)?;
+        let leaf = tree.conversation().active_leaf.expect("active leaf");
+        let sent: Vec<&str> = tree
+            .active_path(leaf)
+            .into_iter()
+            .filter(|message| message.role == Role::User)
+            .map(|message| message.content.as_str())
+            .collect();
+        assert_eq!(sent, ["first message", "second message"]);
         Ok(())
     }
 

@@ -257,6 +257,48 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
                 handle_create_conversation(&s, conv).await;
             });
         }
+        AppCommand::StartConversation {
+            conversation_id,
+            title,
+            preset_id,
+            content,
+            attachments,
+            provider_id,
+            provider,
+            model_id,
+            params,
+            use_knowledge,
+        } => {
+            state.next_selection_seq();
+            let mut conv = Conversation::new(
+                title
+                    .filter(|t| !t.trim().is_empty())
+                    .unwrap_or_else(|| "New Chat".into()),
+            );
+            conv.id = conversation_id;
+            conv.preset_id = preset_id;
+            let s = Arc::clone(state);
+            state.enqueue_conversation_task(conversation_id, async move {
+                handle_create_conversation(&s, conv).await;
+                // If that failed, this tries once more to create the conversation,
+                // so that the message is not given up too early.
+                handle_send_message(
+                    &s,
+                    SendMessageParams {
+                        conversation_id,
+                        parent_id: None,
+                        content,
+                        attachments,
+                        provider_id,
+                        provider,
+                        model_id,
+                        params,
+                        use_knowledge,
+                    },
+                )
+                .await;
+            });
+        }
         AppCommand::RenameConversation {
             conversation_id,
             title,
