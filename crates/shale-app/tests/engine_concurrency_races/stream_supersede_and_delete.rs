@@ -95,7 +95,7 @@ async fn concurrent_send_edit_and_regenerate_drain_superseded_stream_first_but_s
             model_id: "gpt-4.1".into(),
             params: ModelParams::default(),
             use_knowledge: false,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .expect("send 1");
 
@@ -133,7 +133,7 @@ async fn concurrent_send_edit_and_regenerate_drain_superseded_stream_first_but_s
             model_id: "gpt-4.1".into(),
             params: ModelParams::default(),
             use_knowledge: false,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .expect("send 2");
 
@@ -204,7 +204,7 @@ async fn concurrent_send_edit_and_regenerate_drain_superseded_stream_first_but_s
             model_id: "gpt-4.1".into(),
             params: ModelParams::default(),
             use_knowledge: false,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .expect("edit and branch");
 
@@ -265,7 +265,7 @@ async fn concurrent_send_edit_and_regenerate_drain_superseded_stream_first_but_s
             model_id: "gpt-4.1".into(),
             params: ModelParams::default(),
             use_knowledge: false,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .expect("regenerate");
 
@@ -438,7 +438,7 @@ async fn delete_conversation_mid_stream_drains_and_suppresses_post_delete_events
             model_id: "gpt-4.1".into(),
             params: ModelParams::default(),
             use_knowledge: false,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .expect("send");
 

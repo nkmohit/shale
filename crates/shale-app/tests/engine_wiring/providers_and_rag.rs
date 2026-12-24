@@ -163,7 +163,7 @@ async fn multi_instance_provider_routing_presets_and_delete() {
             model_id: "alpha-1".into(),
             params: ModelParams::default(),
             use_knowledge: false,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .unwrap();
     let mut text_a = String::new();
@@ -198,7 +198,7 @@ async fn multi_instance_provider_routing_presets_and_delete() {
             model_id: "beta-2".into(),
             params: ModelParams::default(),
             use_knowledge: false,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .unwrap();
     let mut text_b = String::new();
@@ -338,7 +338,7 @@ async fn retrieved_passages_stay_outside_the_anthropic_prompt_cache() {
                     ..ModelParams::default()
                 },
                 use_knowledge,
-                preset_id: None,
+                preset_id: shale_core::ActivePreset::None,
             })
             .unwrap();
         recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
@@ -449,7 +449,7 @@ async fn knowledge_citations_event_lists_only_passages_in_the_prompt() {
             model_id: "rag-model".into(),
             params: ModelParams::default(),
             use_knowledge: true,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .unwrap();
     let mut citations = Vec::new();
@@ -576,7 +576,7 @@ async fn local_knowledge_rag_indexes_injects_cited_context_and_respects_toggles(
                 ..ModelParams::default()
             },
             use_knowledge: true,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .unwrap();
 
@@ -644,7 +644,7 @@ async fn local_knowledge_rag_indexes_injects_cited_context_and_respects_toggles(
             model_id: "rag-model".into(),
             params: ModelParams::default(),
             use_knowledge: true,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .unwrap();
     let mut saw_citations_when_disabled = false;

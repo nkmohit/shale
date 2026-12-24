@@ -42,7 +42,7 @@ async fn stop_generation_on_conversation_a_leaves_conversation_b_pending_mcp_app
                 model_id: "gpt-4.1".into(),
                 params: ModelParams::default(),
                 use_knowledge: false,
-                preset_id: None,
+                preset_id: shale_core::ActivePreset::None,
             })
             .unwrap();
     }
@@ -188,7 +188,7 @@ async fn cancelling_during_multi_tool_loop_halts_immediately_without_further_app
             model_id: "gpt-4.1".into(),
             params: ModelParams::default(),
             use_knowledge: false,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .unwrap();
 
@@ -283,7 +283,7 @@ async fn stop_during_executing_tool_call_records_cancelled_after_start_not_denie
             model_id: "gpt-4.1".into(),
             params: ModelParams::default(),
             use_knowledge: false,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .unwrap();
 
@@ -481,7 +481,7 @@ async fn unsent_auto_approved_call() -> UnsentAutoApprovedCall {
             model_id: "gpt-4.1".into(),
             params: ModelParams::default(),
             use_knowledge: false,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .unwrap();
 
@@ -704,7 +704,7 @@ async fn branch_navigation_keeps_pending_mcp_approval_on_streaming_branch() {
             model_id: "gpt-4.1".into(),
             params: ModelParams::default(),
             use_knowledge: false,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .unwrap();
     let (new_id, call_id) = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {

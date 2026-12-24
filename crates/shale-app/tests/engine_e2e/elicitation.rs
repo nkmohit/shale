@@ -81,7 +81,7 @@ async fn elicitation_reaches_the_ui_and_the_answer_reaches_the_server() {
             model_id: "gpt-4.1".into(),
             params: ModelParams::default(),
             use_knowledge: false,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .unwrap();
     let approve = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {

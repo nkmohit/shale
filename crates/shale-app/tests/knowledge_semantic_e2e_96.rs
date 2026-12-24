@@ -549,7 +549,7 @@ async fn stream_skips_embeddings_http_when_no_enabled_or_matching_semantic_chunk
             model_id: "mock-chat".into(),
             params: ModelParams::default(),
             use_knowledge: true,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .expect("send msg 1");
     recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
@@ -590,7 +590,7 @@ async fn stream_skips_embeddings_http_when_no_enabled_or_matching_semantic_chunk
             model_id: "mock-chat".into(),
             params: ModelParams::default(),
             use_knowledge: true,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .expect("send msg 2");
     recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
@@ -743,7 +743,7 @@ async fn stream_cancel_aborts_hanging_embedding_request_immediately() {
             model_id: "mock-chat".into(),
             params: ModelParams::default(),
             use_knowledge: true,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .expect("send msg");
 

@@ -176,7 +176,7 @@ async fn continue_on_cancelled_leaf_during_compaction_stays_on_that_leaf() {
             provider_id: None,
             params: ModelParams::default(),
             use_knowledge: false,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .expect("send Continue during compaction");
 
@@ -359,7 +359,7 @@ async fn send_with_none_parent_during_compaction_attaches_to_summary_and_exclude
             model_id: "gpt-4.1".into(),
             params: ModelParams::default(),
             use_knowledge: false,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .expect("send ordinary follow-up");
 
@@ -539,7 +539,7 @@ async fn explicit_non_leaf_branch_selection_still_attaches_to_chosen_parent() {
             model_id: "gpt-4.1".into(),
             params: ModelParams::default(),
             use_knowledge: false,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .expect("send explicit non-leaf branch message");
 
@@ -623,7 +623,7 @@ async fn explicit_non_leaf_branch_selection_still_attaches_to_chosen_parent() {
             model_id: "gpt-4.1".into(),
             params: ModelParams::default(),
             use_knowledge: false,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .expect("send EditAndBranch");
 

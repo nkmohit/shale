@@ -544,7 +544,7 @@ async fn early_send_message_does_not_clobber_or_skip_crash_recovery() {
             model_id: "gpt-4.1".to_owned(),
             params: ModelParams::default(),
             use_knowledge: false,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .expect("send early SendMessage");
 

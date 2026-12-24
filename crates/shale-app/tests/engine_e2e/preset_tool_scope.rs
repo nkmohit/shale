@@ -4,7 +4,9 @@ use super::helpers::*;
 use super::*;
 
 use shale_app::EngineHandle;
-use shale_core::{AssistantPreset, ConversationId, PresetId, ToolCallRecord, builtin_presets};
+use shale_core::{
+    ActivePreset, AssistantPreset, ConversationId, PresetId, ToolCallRecord, builtin_presets,
+};
 
 type Events = shale_app::CoreEventReceiver;
 
@@ -47,6 +49,10 @@ async fn connect_server(
 }
 
 fn send_message(handle: &EngineHandle, preset_id: PresetId) -> ConversationId {
+    send_message_with(handle, ActivePreset::Id(preset_id))
+}
+
+fn send_message_with(handle: &EngineHandle, preset_id: ActivePreset) -> ConversationId {
     let conversation_id = ConversationId::new();
     handle
         .send(AppCommand::SendMessage {
@@ -59,7 +65,7 @@ fn send_message(handle: &EngineHandle, preset_id: PresetId) -> ConversationId {
             model_id: "gpt-4.1".into(),
             params: ModelParams::default(),
             use_knowledge: false,
-            preset_id: Some(preset_id),
+            preset_id,
         })
         .unwrap();
     conversation_id
@@ -166,7 +172,7 @@ async fn requests_offer_only_the_tools_of_servers_bound_to_the_active_preset() {
             params: ModelParams::default(),
             usage: None,
             latency: None,
-            preset_id: Some(preset_id),
+            preset_id: ActivePreset::Id(preset_id),
         })
         .unwrap();
     let calls = finished_tool_calls(&mut rx, &store, promoted_id).await;
@@ -252,6 +258,89 @@ async fn unbinding_a_server_while_its_call_waits_for_approval_stops_the_call() {
         calls[0].approval
     );
     assert!(!call_log.exists(), "the server must not receive tools/call");
+
+    handle.shutdown();
+    mock.abort();
+}
+
+/// A stored preset that cannot be read must not lift the limit of the active one.
+#[tokio::test]
+async fn unreadable_presets_do_not_lift_the_limit_of_the_active_one() {
+    let tmp = tempfile::tempdir().unwrap();
+    let never_crash = tmp.path().join("never");
+    let db_path = tmp.path().join("shale.db");
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open(&db_path, secrets.clone()).unwrap());
+    let active = preset_bound_to(&["fetch"]);
+    let broken = preset_bound_to(&[]);
+    for preset in [&active, &broken] {
+        store.upsert_preset(preset).unwrap();
+    }
+    store
+        .set_setting("ui.active_preset_id", &active.id.to_string())
+        .unwrap();
+    let make_unreadable = |id: PresetId| {
+        let database = rusqlite::Connection::open(&db_path).unwrap();
+        let changed = database
+            .execute(
+                "UPDATE presets SET data_json = '{}' WHERE id = ?1",
+                [id.to_string()],
+            )
+            .unwrap();
+        assert_eq!(changed, 1);
+    };
+    make_unreadable(broken.id);
+
+    let (base_url, mock) = spawn_tool_call_mock_server(4).await;
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        Arc::clone(&store),
+        secrets,
+        test_engine_config(),
+    );
+    configure_openai_compat_provider(&handle, &mut rx, base_url, ProviderKind::OpenAiCompatible)
+        .await;
+    for server_id in ["files", "fetch"] {
+        let config = mock_stdio_mcp_config(server_id, &never_crash);
+        for tool in connect_server(&handle, &mut rx, config).await {
+            handle
+                .send(AppCommand::SetToolAlwaysAllow {
+                    server_id: server_id.into(),
+                    shown_definition: Some(tool.approval_binding()),
+                    tool_name: tool.name,
+                    allowed: true,
+                })
+                .unwrap();
+        }
+    }
+
+    // The window has not been told its presets, so it cannot name one.
+    let conversation_id = send_message_with(&handle, ActivePreset::Unknown);
+    let calls = finished_tool_calls(&mut rx, &store, conversation_id).await;
+    assert_eq!(called_servers(&calls), ["fetch"]);
+
+    // A second window opens. The first must not hear that its preset is gone.
+    handle.send(AppCommand::SyncWindowState).unwrap();
+    let mut told_failure = false;
+    let mut synced = false;
+    recv_until(&mut rx, Duration::from_secs(10), |ev| {
+        match ev {
+            CoreEvent::PresetsUpdated { presets, .. } => {
+                panic!("sent {} presets after a failed read", presets.len())
+            }
+            CoreEvent::Notification { title, .. } => told_failure |= title == "Preset Error",
+            CoreEvent::ConversationsLoaded { .. } => synced = true,
+            _ => {}
+        }
+        (told_failure && synced).then_some(())
+    })
+    .await;
+
+    // The active preset itself cannot be read, so no tool is offered.
+    make_unreadable(active.id);
+    let conversation_id = send_message_with(&handle, ActivePreset::Unknown);
+    let calls = finished_tool_calls(&mut rx, &store, conversation_id).await;
+    assert_eq!(called_servers(&calls), ["unknown"]);
 
     handle.shutdown();
     mock.abort();

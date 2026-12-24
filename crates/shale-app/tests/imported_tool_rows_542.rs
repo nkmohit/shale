@@ -142,7 +142,7 @@ async fn messages_sent_after_import(rows: &[Value], budget: ToolOutputBudget) ->
             attachments: vec![],
             params: ModelParams::default(),
             use_knowledge: false,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .expect("send message");
     recv_until("the end of the reply", &mut rx, |event| match event {

@@ -5866,7 +5866,7 @@ impl ShaleRootView {
                 request_id: Some(request_id),
                 conversation_id,
                 title: Some(title),
-                preset_id: self.state.active_preset_id,
+                preset_id: self.state.active_preset_for_command(),
                 content: prompt,
                 attachments: Vec::new(),
                 provider_id,
@@ -5989,7 +5989,7 @@ impl ShaleRootView {
             params: self.state.inherited_arena_params(),
             usage,
             latency,
-            preset_id: self.state.active_preset_id,
+            preset_id: self.state.active_preset_for_command(),
         });
         conversation_id
     }
@@ -7823,7 +7823,7 @@ impl ShaleRootView {
                 model_id: model.model_id,
                 params: self.state.model_params.clone(),
                 use_knowledge,
-                preset_id: self.state.active_preset_id,
+                preset_id: self.state.active_preset_for_command(),
             });
             self.composer_edit_sent(conv_id);
             cx.notify();
@@ -7847,7 +7847,7 @@ impl ShaleRootView {
                 model_id: model.model_id,
                 params: self.state.model_params.clone(),
                 use_knowledge,
-                preset_id: self.state.active_preset_id,
+                preset_id: self.state.active_preset_for_command(),
             });
             self.composer_message_sent(conv_id, cx);
         } else {
@@ -7873,7 +7873,7 @@ impl ShaleRootView {
                 request_id: Some(request_id),
                 conversation_id,
                 title,
-                preset_id: self.state.active_preset_id,
+                preset_id: self.state.active_preset_for_command(),
                 content,
                 attachments,
                 provider_id: model.provider_id,

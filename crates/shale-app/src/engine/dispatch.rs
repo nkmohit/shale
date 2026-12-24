@@ -460,7 +460,7 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
                     .unwrap_or_else(|| "New Chat".into()),
             );
             conv.id = conversation_id;
-            conv.preset_id = preset_id;
+            conv.preset_id = preset_id.id();
             let tool_scope = state.request_tool_scope(preset_id);
             // A draft of a chat that does not exist yet would not be stored.
             let send_id = state.begin_send(None, &content, &attachments);

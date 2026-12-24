@@ -211,7 +211,7 @@ fn send_message_after(
             model_id: MODEL.into(),
             params: ModelParams::default(),
             use_knowledge: false,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .unwrap();
 }

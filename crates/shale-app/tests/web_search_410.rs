@@ -297,7 +297,7 @@ fn ask_model(
             model_id: model_id.into(),
             params: ModelParams::default(),
             use_knowledge: false,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .unwrap();
 }
@@ -534,7 +534,7 @@ async fn web_and_file_sources_of_a_reply_survive_a_restart() {
             model_id: "mock-model".into(),
             params: ModelParams::default(),
             use_knowledge: true,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .unwrap();
     let mut reply = None;

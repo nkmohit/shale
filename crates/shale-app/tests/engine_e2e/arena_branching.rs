@@ -420,7 +420,7 @@ async fn picking_a_winner_keeps_a_running_reply_in_the_same_chat() {
             model_id: WAITS.into(),
             params: ModelParams::default(),
             use_knowledge: false,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .unwrap();
     let reply_id = recv_until(&mut h.rx, Duration::from_secs(5), |ev| match ev {

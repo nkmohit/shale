@@ -167,7 +167,7 @@ async fn blocking_keychain_io_never_stalls_stop_generation_or_search() {
             model_id: "gpt-4.1".into(),
             params: ModelParams::default(),
             use_knowledge: false,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .expect("send");
 
@@ -355,7 +355,7 @@ async fn sqlite_persistence_errors_are_surfaced_instead_of_silently_swallowed() 
             model_id: "gpt-4.1".into(),
             params: ModelParams::default(),
             use_knowledge: false,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .expect("send");
 

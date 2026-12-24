@@ -94,7 +94,7 @@ impl Workspace {
                 model_id: "scope-model".into(),
                 params: ModelParams::default(),
                 use_knowledge: true,
-                preset_id: None,
+                preset_id: shale_core::ActivePreset::None,
             })
             .unwrap();
     }

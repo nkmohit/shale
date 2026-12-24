@@ -120,7 +120,7 @@ async fn assert_chat_reply_is_flagged(
             model_id: "mock-model".into(),
             params: ModelParams::default(),
             use_knowledge: false,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .unwrap();
     let (message_id, status) = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {

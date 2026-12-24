@@ -177,7 +177,7 @@ async fn auto_titling_skips_manually_renamed_conversations_and_falls_back_on_reg
             model_id: "claude-sonnet-4-20250514".into(),
             params: ModelParams::default(),
             use_knowledge: false,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .expect("send SendMessage");
 
@@ -242,7 +242,7 @@ async fn auto_titling_skips_manually_renamed_conversations_and_falls_back_on_reg
             model_id: "claude-sonnet-4-20250514".into(),
             params: ModelParams::default(),
             use_knowledge: false,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .expect("send untitled SendMessage");
     let _ = recv_matching(&mut rx, Duration::from_secs(5), |ev| {
@@ -576,7 +576,7 @@ async fn welcome_screen_auto_title_triggers_background_llm_refinement_and_skips_
             model_id: "mock-model".into(),
             params: ModelParams::default(),
             use_knowledge: false,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .expect("send SendMessage");
 

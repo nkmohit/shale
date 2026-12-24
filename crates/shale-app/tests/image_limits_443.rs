@@ -168,7 +168,7 @@ async fn follow_up_succeeds_in_a_conversation_with_rejected_images() {
             model_id: "claude-sonnet-4-5".into(),
             params: ModelParams::default(),
             use_knowledge: false,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .expect("send");
 

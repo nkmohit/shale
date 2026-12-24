@@ -795,7 +795,7 @@ mod tests {
                 request_id: None,
                 conversation_id,
                 title: None,
-                preset_id: None,
+                preset_id: shale_core::ActivePreset::None,
                 content: "first message".to_owned(),
                 attachments: Vec::new(),
                 provider_id: None,
@@ -815,7 +815,7 @@ mod tests {
                 model_id: "test-model".to_owned(),
                 params: ModelParams::default(),
                 use_knowledge: false,
-                preset_id: None,
+                preset_id: shale_core::ActivePreset::None,
             })?;
         }
         // The engine may not even have taken the commands from its channel yet.

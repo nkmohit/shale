@@ -236,7 +236,7 @@ async fn cached_tree_eliminates_reloads_across_send_branch_edit_regenerate_fork_
             model_id: "gpt-4.1".into(),
             params: ModelParams::default(),
             use_knowledge: false,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .expect("send turn 1");
 
@@ -282,7 +282,7 @@ async fn cached_tree_eliminates_reloads_across_send_branch_edit_regenerate_fork_
             model_id: "gpt-4.1".into(),
             params: ModelParams::default(),
             use_knowledge: false,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .expect("send turn 2");
     recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
@@ -329,7 +329,7 @@ async fn cached_tree_eliminates_reloads_across_send_branch_edit_regenerate_fork_
             model_id: "gpt-4.1".into(),
             params: ModelParams::default(),
             use_knowledge: false,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .expect("edit and branch");
     let tree_after_edit = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
@@ -367,7 +367,7 @@ async fn cached_tree_eliminates_reloads_across_send_branch_edit_regenerate_fork_
             model_id: "gpt-4.1".into(),
             params: ModelParams::default(),
             use_knowledge: false,
-            preset_id: None,
+            preset_id: shale_core::ActivePreset::None,
         })
         .expect("regenerate");
     let tree_after_regen = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
@@ -821,7 +821,7 @@ async fn immediate_followup_send_after_stream_finished_preserves_complete_status
                 model_id: "gpt-4.1".into(),
                 params: ModelParams::default(),
                 use_knowledge: false,
-                preset_id: None,
+                preset_id: shale_core::ActivePreset::None,
             })
             .expect("send turn");
 
