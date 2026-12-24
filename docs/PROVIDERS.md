@@ -27,7 +27,7 @@ Shale holds back images only from models that are known to be text-only. It asks
 ### OpenAI
 
 - **Configuration**: Open **Settings → Providers → OpenAI**, paste your API key (saved to the OS keychain), or set `OPENAI_API_KEY` in your shell environment.
-- **Endpoints**: Streams `POST {base}/chat/completions` with `stream_options: { "include_usage": true }`. Refreshes models via `GET {base}/models` (filtering out embedding, audio, image-generation, moderation, and legacy instruct IDs). Speech models are listed separately for [dictation and read-aloud](VOICE.md).
+- **Endpoints**: Streams `POST {base}/chat/completions` with `stream_options: { "include_usage": true }`. Refreshes models via `GET {base}/models` (filtering out embedding, audio, moderation, and legacy instruct IDs). `gpt-image-*` and `dall-e-*` are listed as [image models](#image-generation).
 - **Reasoning models (`o1`, `o3`, `o4-mini`, `gpt-5*`, `gpt-6*`)**: Shale automatically switches `max_tokens` → `max_completion_tokens`, omits `temperature`/`top_p` when requests go to OpenAI itself (always, except that `gpt-5.1*`, `gpt-5.2*` and `gpt-5.4*` get them while no reasoning effort is set, because these do not reason by default), and maps Inspector **Reasoning effort** (`low` / `medium` / `high`) to `reasoning_effort`. On OpenRouter and on OpenAI-compatible endpoints such as Azure OpenAI or LiteLLM, these model names also get `max_completion_tokens`, but `temperature` and `top_p` are sent as you set them and left out only if the server rejects them (see [Custom OpenAI-Compatible Endpoints](#custom-openai-compatible-endpoints)).
 - **Cached token accounting**: `prompt_tokens_details.cached_tokens` is billed at the discounted cached rate in `ModelPricing::estimate_cost_usd`.
 - **Reasoning token accounting**: OpenAI and OpenRouter include reasoning tokens in `completion_tokens`, xAI reports them separately. When `total_tokens` shows that they are separate, Shale adds them to the output tokens, so they are billed once on every server.
@@ -58,7 +58,7 @@ Shale holds back images only from models that are known to be text-only. It asks
 - **Base URL**: `/v1beta` is appended when the path does not end in a version segment, with the same fallback to the URL as typed after a 404. Vertex AI publisher URLs (`.../v1/publishers/google`, also behind a gateway prefix) are used as is.
 - **Endpoints**: Streams `POST {base}/models/{model_id}:streamGenerateContent?alt=sse`.
 - **Thinking & Tool Calling**: Enables `thinkingConfig: { "includeThoughts": true, "thinkingBudget": ... }` for Gemini 2.5+ thinking models (falling back to `thinkingLevel` on Gemini 3.x / 4.x), routes `thought: true` parts to reasoning disclosures, sanitizes MCP JSON Schemas to Gemini's OpenAPI subset, and preserves `thoughtSignature` across tool loops.
-- **Model catalog**: Paginates `GET /v1beta/models?pageSize=1000`, keeping `gemini-*` models supporting `generateContent`, with a built-in fallback catalog (`gemini-4-carbon`, `gemini-4-neon`, `gemini-4-hydrogen`).
+- **Model catalog**: Paginates `GET /v1beta/models?pageSize=1000`, keeping `gemini-*` models supporting `generateContent` (including [image models](#image-generation)), with a built-in fallback catalog (`gemini-4-carbon`, `gemini-4-neon`, `gemini-4-hydrogen`).
 
 ### OpenRouter
 
@@ -67,6 +67,32 @@ Shale holds back images only from models that are known to be text-only. It asks
 - **Cost tracking**: Costs are estimated from the token counts the API reports. For chat replies, the cost shown on a message, the session cost in the inspector, **Usage & Cost**, and the monthly budget use Shale's built-in price table (`default_model_pricing`), not the synced OpenRouter prices. A model missing from that table shows no cost on its messages, has an unknown cost in **Usage & Cost**, and is not part of the totals and the budget, and a listed model can differ from OpenRouter's current price ([#517](https://github.com/nkmohit/shale/issues/517)). Arena columns, Quick Ask, automatic titles and compaction are the exceptions: they use the synced price when there is one, and that amount counts in **Usage & Cost** and the budget. Shale does not request or read OpenRouter's `usage.cost`, so the amount OpenRouter bills can differ from the estimate.
 - **Prompt-length tiers**: `pricing.overrides` entries whose only condition is `min_prompt_tokens` become `ModelPricing::long_context`, which Arena columns, Quick Ask, titles and compaction use. Chat replies through OpenRouter, like those of every other provider, take the tier from the built-in table (GPT-6 and GPT-5.4 to 5.6 above 272K prompt tokens, Claude Haiku 5.5 above 100K, Gemini 3.1 Pro above 200K, Grok 4.x from 200K).
 - **Keep-Alives & Attribution**: Gracefully ignores `: OPENROUTER PROCESSING` SSE comments and sends `HTTP-Referer: https://github.com/nkmohit/shale` and `X-Title: Shale`.
+
+---
+
+### Image Generation
+
+Models that produce images carry a separate capability (`ModelInfo::supports_image_output`) and an **Image** tag in the model picker. There are two ways to use one:
+
+- Select an image model. Every message then generates an image, in Chat and in Arena columns.
+- Type `/image <description>` in the composer. That one prompt goes to an image model and the selected chat model does not change. Shale uses the active provider's first image model, or the first one of another configured provider. With a local model under a preset made for local models (**Local Private**), it uses local image models only.
+
+Before you send, the composer says which provider and model get the prompt and what the picture costs.
+
+| Provider | Request | How image models are found |
+| --- | --- | --- |
+| OpenAI, Ollama, LM Studio | `POST {base}/images/generations` | Known model families (`gpt-image-*`, `dall-e-*`, `flux*`, `stable-diffusion*`, ...) |
+| OpenAI-compatible (Together, LocalAI, ...) | `POST {base}/images/generations` | `type: "image"` in the listing, or a known family |
+| OpenRouter | `POST {base}/images/generations` | `output_modalities` from `GET {base}/models?output_modalities=image` |
+| Google Gemini | `streamGenerateContent` with `responseModalities: ["TEXT", "IMAGE"]` | `gemini-*-image*` and `gemini-nano-banana-*` |
+
+- **Input**: An image model receives the latest prompt and the files attached to it, whichever way it was chosen and also with Gemini. Earlier messages, the system prompt, knowledge passages, and MCP tools are not sent, so an image model does not remember the chat. `/images/generations` takes text only and reports an attached image as an error.
+- **One charge per request**: A picture request is sent again only after an answer which says that the server did not start: `429`, `529`, or `503` with a stated wait. After `500`, `502`, `504`, or a lost connection the picture may already be billed, so Shale reports the error instead. **Regenerate** does nothing while the chat is still generating an image, in any window.
+- **Limits**: An image may be at most 20 MiB and must be PNG, JPEG, WebP, or GIF, judged by its content. Its header may declare at most 67 megapixels (8192 x 8192 in any shape), which includes 8K. A turn keeps at most 4 images. Animations show their first frame.
+- **Image URLs**: A reply that links to an image is downloaded without credentials, from public hosts only. Every redirect is checked again. The configured endpoint's own origin is also allowed, so local servers can link to files they host.
+- **Storage**: Images are saved with the assistant message in SQLite. **Save image** writes a copy to the export folder.
+- **Price before sending**: Shown for Gemini image models, at Google's published price for 1K, the size used when a request names none. It does not include the few tokens of the prompt. OpenAI bills by output tokens, whose number depends on the picture when Shale leaves size and quality to the model, so the price is shown as unknown. The same goes for resellers and compatible servers. The monthly budget question uses the number shown.
+- **Cost after sending**: `dall-e-*` and Gemini image models are priced per image at the default size. `gpt-image-*` models are priced by the output tokens they report. Other models count as unpriced.
 
 ---
 

@@ -18,6 +18,7 @@ base64.workspace = true
 bytes.workspace = true
 encoding_rs.workspace = true
 futures.workspace = true
+image.workspace = true
 markup5ever.workspace = true
 minisign-verify.workspace = true
 reqwest.workspace = true

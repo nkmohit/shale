@@ -30,11 +30,11 @@ use crate::convert::{
 };
 use crate::error::{ProviderError, redact, truncate_message};
 use crate::http::{
-    DEFAULT_IDLE_TIMEOUT, FallbackUrl, HardenedClient, HttpClientPool, ReqCtx, SseDecoder,
-    StreamRequest, build_provider_clients, drive_sse, join_url, sensitive_header,
+    DEFAULT_IDLE_TIMEOUT, FallbackUrl, HardenedClient, HttpClientPool, ReqCtx, RetryRule,
+    SseDecoder, StreamRequest, build_provider_clients, drive_sse, join_url, sensitive_header,
     validate_base_url, with_api_version,
 };
-use crate::sse::SseEvent;
+use crate::sse::{MAX_EVENT_BYTES, SseEvent};
 use crate::traits::{
     ChatRequest, FinishReason, LlmProvider, PAUSED_TURN_REASON, PartStream, PromptReuse,
     StreamPart, finish_reason_for_turn,
@@ -896,6 +896,7 @@ impl LlmProvider for AnthropicProvider {
         let ctx = ReqCtx {
             label: self.label(),
             secret: self.api_key.as_ref(),
+            retry: RetryRule::Transient,
         };
 
         let mut models = Vec::new();
@@ -984,6 +985,7 @@ impl LlmProvider for AnthropicProvider {
         let ctx = ReqCtx {
             label: self.label(),
             secret: self.api_key.as_ref(),
+            retry: RetryRule::Transient,
         };
 
         let mut opts = RequestOptions::default();
@@ -1143,6 +1145,8 @@ impl LlmProvider for AnthropicProvider {
             label: self.label(),
             secret: self.api_key.clone(),
             attempts,
+            retry: RetryRule::Transient,
+            max_event_bytes: MAX_EVENT_BYTES,
             header_timeout: req.response_header_timeout,
         };
         let secret = self.api_key.clone();
@@ -1161,6 +1165,7 @@ impl LlmProvider for AnthropicProvider {
         let ctx = ReqCtx {
             label: self.label(),
             secret: self.api_key.as_ref(),
+            retry: RetryRule::Transient,
         };
         let result = self
             .models_base

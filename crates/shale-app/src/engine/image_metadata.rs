@@ -22,7 +22,7 @@ use image::codecs::png::{PngDecoder, PngEncoder};
 use image::codecs::webp::WebPDecoder;
 use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageEncoder as _, ImageFormat, ImageResult, Limits};
-use shale_core::{Attachment, AttachmentKind, Message};
+use shale_core::{Attachment, AttachmentKind, Message, Role};
 
 use super::images::{
     MAX_DECODED_IMAGE_BYTES, catch_decoder_panic, check_decoded_size, jpeg_has_end_marker,
@@ -181,9 +181,12 @@ pub(super) fn clean_message_images(
 
 /// Cleans every image replayed in `history`, as [`clean_message_images`] does. Messages stored
 /// by older versions, or imported, still carry the original metadata.
+///
+/// Pictures that a model generated are skipped: they are never sent back.
 pub(super) fn clean_history_images(history: &mut [Message]) -> Vec<String> {
     history
         .iter_mut()
+        .filter(|message| message.role != Role::Assistant)
         .flat_map(|message| clean_message_images(&mut message.content, &mut message.attachments))
         .collect()
 }

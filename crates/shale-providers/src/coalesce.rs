@@ -14,9 +14,10 @@ use futures::{Stream, StreamExt};
 use serde_json::Value;
 use shale_core::provider::{
     ModelPricing, ProviderKind, ResponseLatency, TokenUsage, default_model_pricing,
-    estimate_cost_for_model,
+    estimate_cost_for_model, estimate_cost_with_images,
 };
 use shale_core::throughput::GenerationMeter;
+use shale_core::tree::Attachment;
 use shale_core::web_search::WebSearchResult;
 
 use crate::error::ProviderError;
@@ -120,6 +121,8 @@ pub enum CoalescedEvent {
         arguments: Value,
         provider_state: Option<Value>,
     },
+    /// A generated image (flushed immediately after any preceding text).
+    Image(Box<Attachment>),
     /// Text from the web reached the model, see [`StreamPart::WebResults`].
     WebResults,
     /// A web page cited by the provider's own server-side search.
@@ -157,6 +160,7 @@ struct CoalesceState {
     ttft_ms: Option<u64>,
     generation: GenerationMeter,
     last_usage: Option<TokenUsage>,
+    image_count: u64,
     ready: VecDeque<Result<CoalescedEvent, ProviderError>>,
     done: bool,
 }
@@ -217,6 +221,15 @@ impl CoalesceState {
 
     fn estimate_cost(&self, usage: Option<TokenUsage>) -> Option<f64> {
         let usage = usage?;
+        if self.image_count > 0 {
+            // The configured pricing is a text token rate and does not cover images.
+            return estimate_cost_with_images(
+                self.config.provider_kind,
+                &self.config.model_id,
+                &usage,
+                self.image_count,
+            );
+        }
         if let Some(pricing) = self.config.pricing {
             Some(pricing.estimate_cost_usd(&usage))
         } else {
@@ -284,6 +297,13 @@ impl CoalesceState {
                 self.flush_pending();
                 self.ready.push_back(Ok(CoalescedEvent::WebResults));
             }
+            Some(Ok(StreamPart::Image(attachment))) => {
+                let now_ms = self.elapsed_ms();
+                self.ttft_ms.get_or_insert(now_ms);
+                self.flush_pending();
+                self.image_count = self.image_count.saturating_add(1);
+                self.ready.push_back(Ok(CoalescedEvent::Image(attachment)));
+            }
             Some(Ok(StreamPart::WebCitation(citation))) => {
                 self.flush_pending();
                 self.ready
@@ -308,7 +328,10 @@ impl CoalesceState {
                 self.flush_pending();
                 let total_ms = self.elapsed_ms();
                 let ttft_ms = self.ttft_ms.unwrap_or(total_ms).min(total_ms);
-                let generation = self.last_usage.and_then(|u| self.generation.sample(&u));
+                let generation = self
+                    .last_usage
+                    .filter(|_| self.image_count == 0)
+                    .and_then(|u| self.generation.sample(&u));
                 let latency = ResponseLatency::from_generation(ttft_ms, total_ms, generation);
                 let cost_usd = self.estimate_cost(self.last_usage);
                 self.ready
@@ -358,6 +381,7 @@ pub fn coalesce_stream(inner: PartStream, mut config: CoalesceConfig) -> Coalesc
         ttft_ms: None,
         generation: GenerationMeter::default(),
         last_usage: None,
+        image_count: 0,
         ready: VecDeque::new(),
         done: false,
     };

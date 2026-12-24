@@ -15,7 +15,9 @@ use crate::error::{StoreError, StoreResult};
 use super::conversations::{
     keep_branch_choices_before_insert_tx, move_active_leaf_tx, record_branch_choice_tx,
 };
-use super::usage_ledger::{insert_entry, mark_message_usage_counted_tx, sync_message_usage_tx};
+use super::usage_ledger::{
+    image_count, insert_entry, mark_message_usage_counted_tx, sync_message_usage_tx,
+};
 use super::{
     bump_updated_at, enum_from_string, enum_to_string, expect_one, from_micros, opt_to_json,
     parse_id, parse_json, parse_opt_id, parse_opt_json, to_micros, validate_parent_in_conversation,
@@ -201,8 +203,8 @@ fn insert_message_row(conn: &Connection, m: &Message) -> StoreResult<()> {
              provider_id, attachments_json, tool_calls_json, usage_json, latency_json, status_json,
              created_at, status, usage_input_tokens, usage_output_tokens, usage_reasoning_tokens,
              usage_cached_tokens, usage_cache_creation_tokens, reasoning_origin,
-             citations_json, outside_origins_json)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23)",
+             citations_json, outside_origins_json, generated_images)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22, ?23, ?24)",
     )?
     .execute(params![
         m.id.to_string(),
@@ -228,6 +230,7 @@ fn insert_message_row(conn: &Connection, m: &Message) -> StoreResult<()> {
         m.reasoning_origin,
         serde_json::to_string(&m.citations)?,
         opt_to_json(&m.outside_origins)?,
+        image_count(m.generated_image_count()),
     ])?;
     Ok(())
 }
@@ -245,7 +248,8 @@ fn write_message_tx(conn: &Connection, m: &Message) -> StoreResult<()> {
                          usage_reasoning_tokens = ?14, usage_cached_tokens = ?15,
                          usage_cache_creation_tokens = ?16, reasoning_origin = ?17,
                          citations_json = ?18,
-                         outside_origins_json = COALESCE(?19, outside_origins_json)
+                         outside_origins_json = COALESCE(?19, outside_origins_json),
+                         generated_images = ?20
                      WHERE id = ?1",
         )?
         .execute(params![
@@ -268,6 +272,7 @@ fn write_message_tx(conn: &Connection, m: &Message) -> StoreResult<()> {
             m.reasoning_origin,
             serde_json::to_string(&m.citations)?,
             opt_to_json(&m.outside_origins)?,
+            image_count(m.generated_image_count()),
         ])?;
     expect_one(n, "message", m.id)?;
     Ok(())
@@ -401,8 +406,9 @@ impl Store {
     ///
     /// The status check is part of the `UPDATE`, so a finished reply can never be
     /// overwritten. `m` may also be older than the row, because replies are saved
-    /// while they stream: its text, reasoning and tool calls are each used only
-    /// when they are longer than what is stored.
+    /// while they stream: its text, reasoning, tool calls and attachments are
+    /// each used only when they are longer than what is stored. Attachments of a reply are
+    /// images that the model generated, which were paid for.
     pub fn settle_interrupted_message(&self, m: &Message) -> StoreResult<bool> {
         self.with_conn(|conn| {
             let id = m.id.to_string();
@@ -420,6 +426,10 @@ impl Store {
                      tool_calls_json = CASE
                          WHEN json_array_length(?4) > json_array_length(tool_calls_json)
                          THEN ?4 ELSE tool_calls_json END,
+                     attachments_json = CASE
+                         WHEN json_array_length(?7) > json_array_length(attachments_json)
+                         THEN ?7 ELSE attachments_json END,
+                     generated_images = MAX(generated_images, ?8),
                      status_json = ?5,
                      status = ?6
                  WHERE id = ?1 AND status IN ('pending', 'streaming')",
@@ -430,6 +440,8 @@ impl Store {
                     serde_json::to_string(&m.tool_calls)?,
                     serde_json::to_string(&m.status)?,
                     message_status_kind(&m.status),
+                    serde_json::to_string(&m.attachments)?,
+                    m.generated_image_count() as i64,
                 ],
             )?;
             if updated == 0 {

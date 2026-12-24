@@ -5,7 +5,7 @@ use std::sync::Arc;
 use shale_core::{
     ConversationId, CoreEvent, GenerationSample, Message, MessageId, MessageStatus, ModelParams,
     NotificationLevel, ProviderId, ResponseLatency, Role, TokenUsage, UsageRecord, UsageSource,
-    pricing_for_model_at, turn_request_count,
+    estimate_cost_with_images_at, pricing_for_model_at, turn_request_count,
 };
 
 use super::EngineState;
@@ -161,14 +161,26 @@ impl TurnProgress {
         };
         let (usage, provider_kind, model_id) =
             (usage?, message.provider_id?, message.model_id.clone()?);
-        let cost_usd = pricing_for_model_at(provider_kind, &model_id, occurred_at)
-            .map(|pricing| pricing.estimate_turn_cost_usd(&usage, requests));
+        let generated_images = message.generated_image_count();
+        let cost_usd = if generated_images > 0 {
+            estimate_cost_with_images_at(
+                provider_kind,
+                &model_id,
+                &usage,
+                generated_images,
+                occurred_at,
+            )
+        } else {
+            pricing_for_model_at(provider_kind, &model_id, occurred_at)
+                .map(|pricing| pricing.estimate_turn_cost_usd(&usage, requests))
+        };
         Some(UsageRecord {
             source: UsageSource::Chat,
             provider_kind,
             model_id,
             occurred_at,
             usage,
+            generated_images,
             cost_usd,
         })
     }

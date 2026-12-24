@@ -263,6 +263,10 @@ pub(super) async fn collect_provider_completion(
         )
         .await
         .map_err(|_| "the API key could not be read in time".to_owned())??;
+        // An image model would answer a title or summary prompt with a billed image.
+        if state.is_image_output_model(Some(cfg.id), provider, &model_id) {
+            return Err("the selected model only makes images".to_owned());
+        }
         resolved_provider_id = Some(cfg.id);
         // The same context size as the chat, or the server would load the model again.
         let local_runtime = state.local_runtime(&cfg, &client, &model_id).await;
@@ -307,6 +311,7 @@ pub(super) async fn collect_provider_completion(
                 provider_kind: provider,
                 occurred_at: chrono::Utc::now(),
                 usage,
+                generated_images: 0,
                 cost_usd: state.discovered_cost(provider_id, provider, &model_id, &usage),
                 model_id: model_id.clone(),
             })

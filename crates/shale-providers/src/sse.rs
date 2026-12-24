@@ -30,8 +30,10 @@ pub struct SseEvent {
 }
 
 /// Incremental, byte-level SSE parser.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub struct SseParser {
+    /// Cap applied to both a single line and one event's accumulated data.
+    max_event_bytes: usize,
     line: Vec<u8>,
     skip_lf: bool,
     first_line_done: bool,
@@ -41,11 +43,33 @@ pub struct SseParser {
     last_id: Option<String>,
 }
 
+impl Default for SseParser {
+    fn default() -> Self {
+        Self::with_max_event_bytes(MAX_EVENT_BYTES)
+    }
+}
+
 impl SseParser {
     /// Creates an empty parser.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Creates an empty parser that accepts lines and events up to
+    /// `max_event_bytes` instead of [`MAX_LINE_BYTES`] / [`MAX_EVENT_BYTES`].
+    #[must_use]
+    pub(crate) fn with_max_event_bytes(max_event_bytes: usize) -> Self {
+        Self {
+            max_event_bytes,
+            line: Vec::new(),
+            skip_lf: false,
+            first_line_done: false,
+            data: String::new(),
+            has_data: false,
+            event: None,
+            last_id: None,
+        }
     }
 
     /// Feeds a network chunk and returns all events completed by it.
@@ -84,10 +108,11 @@ impl SseParser {
             let b = chunk[i];
             if b == b'\n' || b == b'\r' {
                 let seg = &chunk[start..i];
-                if self.line.len().saturating_add(seg.len()) > MAX_LINE_BYTES {
+                if self.line.len().saturating_add(seg.len()) > self.max_event_bytes {
                     self.reset_buffers();
                     return Err(ProviderError::Protocol(format!(
-                        "SSE line exceeds {MAX_LINE_BYTES} bytes"
+                        "SSE line exceeds {} bytes",
+                        self.max_event_bytes
                     )));
                 }
                 self.line.extend_from_slice(seg);
@@ -107,10 +132,11 @@ impl SseParser {
         }
         if start < chunk.len() {
             let seg = &chunk[start..];
-            if self.line.len().saturating_add(seg.len()) > MAX_LINE_BYTES {
+            if self.line.len().saturating_add(seg.len()) > self.max_event_bytes {
                 self.reset_buffers();
                 return Err(ProviderError::Protocol(format!(
-                    "SSE line exceeds {MAX_LINE_BYTES} bytes"
+                    "SSE line exceeds {} bytes",
+                    self.max_event_bytes
                 )));
             }
             self.line.extend_from_slice(seg);
@@ -164,10 +190,11 @@ impl SseParser {
         match field {
             "data" => {
                 let extra = value.len().saturating_add(usize::from(self.has_data));
-                if self.data.len().saturating_add(extra) > MAX_EVENT_BYTES {
+                if self.data.len().saturating_add(extra) > self.max_event_bytes {
                     self.reset_buffers();
                     return Err(ProviderError::Protocol(format!(
-                        "SSE event data exceeds {MAX_EVENT_BYTES} bytes"
+                        "SSE event data exceeds {} bytes",
+                        self.max_event_bytes
                     )));
                 }
                 if self.has_data {

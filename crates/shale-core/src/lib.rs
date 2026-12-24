@@ -173,15 +173,17 @@ pub use provider::{
     DEFAULT_OPENAI_MODEL_ID, DEFAULT_QUICK_ASK_MODEL_ID, LongContextPricing, ModelInfo,
     ModelParams, ModelPricing, ProviderConfig, ProviderKind, ReasoningEffort, ResponseLatency,
     SecretKey, SecretStore, SecretTransaction, TokenUsage, builtin_model_catalog,
-    default_model_pricing, default_model_pricing_at, estimate_cost_for_model,
-    estimate_cost_for_model_at, pricing_change_instants, pricing_for_model_at,
-    scheduled_model_pricing_at,
+    default_image_price_usd, default_model_pricing, default_model_pricing_at,
+    estimate_cost_for_model, estimate_cost_for_model_at, estimate_cost_with_images,
+    estimate_cost_with_images_at, is_image_generation_model, next_image_price_usd,
+    pricing_change_instants, pricing_for_model_at, scheduled_model_pricing_at,
 };
 pub use provider_choice::{EndpointClass, endpoint_class};
 pub use request_limits::{
     AttachmentRefusal, ImageUsage, MAX_STORED_IMAGE_BYTES, RequestLimits, is_first_party_anthropic,
     request_limits,
 };
+pub use save::{FileIdentity, SavePermission, is_portal_document};
 pub use text::{fold_for_match, grapheme_count, normalize_lowercase_char, truncate_graphemes};
 pub use text_encoding::{BinaryContentError, DecodeDoubt, DecodedText, decode_text_bytes};
 pub use theme::{

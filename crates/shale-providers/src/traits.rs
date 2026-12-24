@@ -13,8 +13,10 @@ use serde_json::Value;
 use shale_core::events::DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS;
 use shale_core::local_runtime::{KeepLoaded, LoadedModel, ServedContext};
 use shale_core::mcp::McpToolSpec;
-use shale_core::provider::{ModelInfo, ModelParams, ProviderKind, TokenUsage};
-use shale_core::tree::Message;
+use shale_core::provider::{
+    ModelInfo, ModelParams, ProviderKind, TokenUsage, is_image_generation_model,
+};
+use shale_core::tree::{Attachment, Message};
 use shale_core::web_search::WebSearchResult;
 use tokio_util::sync::CancellationToken;
 
@@ -134,6 +136,8 @@ pub enum StreamPart {
     /// Sent when the text arrives, before anything the model writes from it, and also
     /// if the model never cites it.
     WebResults,
+    /// A generated image, already validated against the attachment size and type limits.
+    Image(Box<Attachment>),
     /// A web page cited by the provider's own server-side search.
     WebCitation(WebSearchResult),
     /// Replay metadata for the rest of this turn only. Follows the `ToolCall`
@@ -194,6 +198,9 @@ pub struct ChatRequest {
     /// `max_tokens` field on every wire request (such as Anthropic) prefer this
     /// over hardcoded family heuristics when `params.max_tokens` is unset.
     pub discovered_max_output_tokens: Option<u32>,
+    /// Whether the model catalog lists `model` as producing images
+    /// ([`ModelInfo::supports_image_output`]). `None` when the model is not listed.
+    pub image_output: Option<bool>,
     /// Whether the model accepts images. When `false` (the default), images
     /// returned by tools are described in text instead of being sent.
     pub supports_vision: bool,
@@ -234,6 +241,7 @@ impl ChatRequest {
             tool_names: ToolNameMap::default(),
             replay_state: HashMap::new(),
             discovered_max_output_tokens: None,
+            image_output: None,
             supports_vision: false,
             tool_image_report: ToolImageReport::default(),
             native_web_search: false,
@@ -246,6 +254,21 @@ impl ChatRequest {
             num_ctx: None,
             keep_loaded: KeepLoaded::ServerDefault,
         }
+    }
+
+    /// Records whether the model generates images, as known to the caller.
+    #[must_use]
+    pub const fn with_image_output(mut self, image_output: bool) -> Self {
+        self.image_output = Some(image_output);
+        self
+    }
+
+    /// Returns `true` when this request should produce an image: what the caller
+    /// recorded, or else whether the id belongs to a known image family.
+    #[must_use]
+    pub fn wants_image_output(&self) -> bool {
+        self.image_output
+            .unwrap_or_else(|| is_image_generation_model(&self.model))
     }
 
     /// Sets [`ChatRequest::minimize_reasoning`].

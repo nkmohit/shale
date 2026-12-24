@@ -17,6 +17,7 @@ pub mod damaged_database;
 mod delete_confirm;
 mod elicitation;
 mod empty_state;
+mod generated_image;
 mod html_export;
 mod inspector;
 mod knowledge;
@@ -460,6 +461,8 @@ pub struct ShaleRootView {
     arena_diff_cache: RefCell<arena::ArenaDiffCache>,
     /// Bounded cache of decoded composer attachment preview snippets (`SharedString`).
     composer_attachment_preview_cache: RefCell<composer::ComposerAttachmentPreviewCache>,
+    /// Bounded cache of decoded model-generated images.
+    generated_image_cache: RefCell<generated_image::GeneratedImageCache>,
     /// Draft text and token estimates shared by the composer and the Inspector. Updated at the
     /// start of every render in Chat mode.
     composer_turn: composer_turn::ComposerTurn,
@@ -1087,6 +1090,7 @@ impl ShaleRootView {
             tool_image_cache: RefCell::default(),
             arena_diff_cache: RefCell::default(),
             composer_attachment_preview_cache: RefCell::default(),
+            generated_image_cache: RefCell::default(),
             composer_turn: composer_turn::ComposerTurn::default(),
             attachment_cache: RefCell::default(),
             other_branch_versions: None,
@@ -4719,6 +4723,11 @@ impl ShaleRootView {
                         }
                     }
                     "/arena" => self.set_mode(AppMode::Arena, window, cx),
+                    // Takes an argument, so leave the command in the composer.
+                    "/image" => self.composer_input.update(cx, |s, cx| {
+                        s.set_value("/image ", window, cx);
+                        s.focus(window, cx);
+                    }),
                     "/system" => self.toggle_system_prompt_editor(window, cx),
                     "/export" => {
                         self.state.settings_tab = SettingsTab::Data;
@@ -7781,21 +7790,8 @@ impl ShaleRootView {
             return;
         }
         let mut content = self.composer_input.read(cx).value().trim().to_owned();
-        if content.is_empty() {
-            if self.state.composer_attachments.is_empty() {
-                return;
-            }
-            // The attachments belong to the prompt that is still being filled in.
-            if let Some(active) = &self.active_prompt_vars {
-                let command = active.source.label();
-                self.state.push_notification(
-                    NotificationLevel::Warning,
-                    "Message not sent",
-                    format!("Insert or cancel {command} before you send the attachments."),
-                );
-                cx.notify();
-                return;
-            }
+        if content.is_empty() && self.state.composer_attachments.is_empty() {
+            return;
         }
         // An edit of a message that is about to go would fail after the composer was cleared, so
         // stop before that. An ordinary message waits behind the deletion in the engine.
@@ -7815,16 +7811,59 @@ impl ShaleRootView {
         };
         // The draft supersedes any held Regenerate / Continue / compaction / retitle command.
         self.state.pending_paid_command = None;
+        let mut model = self.state.composer_model();
+        // `/image <description>` sends one prompt to an image model and leaves the
+        // selected chat model as it is.
+        let image_prompt = shale_core::parse_slash_invocation(&content)
+            .filter(|(command, _)| command == "/image")
+            .map(|(_, prompt)| prompt.to_owned());
         // Checked before the budget so that confirming the budget cannot skip it.
-        if self.state.staged_images_unsupported() {
+        // `/image` goes to another model, which refuses an image itself if it takes none.
+        if image_prompt.is_none() && self.state.staged_images_unsupported() {
             self.state.pending_text_only_images_confirm = true;
             cx.notify();
             return;
         }
         self.state.pending_text_only_images_confirm = false;
-        let model = self.state.composer_model();
+        let makes_image = self.state.draft_makes_image(&content);
+        // The number that the composer shows for this picture. An unknown price adds nothing.
+        let image_cost = makes_image
+            .then(|| self.state.draft_cost_usd(&content, 0))
+            .flatten()
+            .unwrap_or(0.0);
+        if let Some(prompt) = image_prompt {
+            if prompt.is_empty() {
+                self.state.push_notification(
+                    NotificationLevel::Info,
+                    "Describe the Image",
+                    "Type what to draw after /image, for example: /image a paper boat at sunset",
+                );
+                cx.notify();
+                return;
+            }
+            let Some(image_target) = self.state.composer_image_target() else {
+                if self.state.stays_on_this_computer() {
+                    self.state.notify_no_local_image_model();
+                } else {
+                    self.state.push_notification(
+                        NotificationLevel::Warning,
+                        "No Image Model",
+                        "Add a key for a provider with image models in Settings → Providers, then refresh its models.",
+                    );
+                }
+                cx.notify();
+                return;
+            };
+            content = prompt;
+            (model.provider_id, model.provider, model.model_id) = image_target;
+        }
         let is_remote = !model.provider.is_local();
-        if !bypass_budget_confirm && self.state.requires_over_budget_confirm(is_remote) {
+        if !bypass_budget_confirm
+            && self
+                .state
+                .requires_over_budget_confirm_for(is_remote, image_cost)
+        {
+            self.state.held_draft_cost_usd = image_cost;
             self.state.pending_over_budget_confirm = true;
             cx.notify();
             return;

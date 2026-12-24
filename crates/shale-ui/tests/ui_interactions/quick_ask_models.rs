@@ -22,6 +22,7 @@ fn quick_ask_inherits_active_provider_and_model_including_openai_compatible(
             supports_vision: Some(true),
             supports_tools: true,
             supports_reasoning: false,
+            supports_image_output: false,
             pricing: None,
         }],
     );
@@ -265,6 +266,7 @@ fn quick_ask_keyless_openai_compatible_sends_without_missing_key_block(cx: &mut 
             supports_vision: Some(false),
             supports_tools: true,
             supports_reasoning: false,
+            supports_image_output: false,
             pricing: None,
         }],
     );

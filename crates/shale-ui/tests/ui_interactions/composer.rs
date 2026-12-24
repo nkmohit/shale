@@ -1001,6 +1001,7 @@ fn composer_context_gauge_reacts_to_model_switch_and_surfaces_compact_branch_chi
         supports_vision: Some(false),
         supports_tools: false,
         supports_reasoning: false,
+        supports_image_output: false,
         pricing: Some(shale_core::ModelPricing::free()),
     });
     // Populate enough active-path content (~9k tokens) to be healthy on 200k but >100% on 8k.
@@ -1639,6 +1640,7 @@ fn state_with_staged_image(supports_vision: Option<bool>) -> shale_ui::ShaleUiSt
         supports_vision,
         supports_tools: false,
         supports_reasoning: false,
+        supports_image_output: false,
         pricing: Some(shale_core::ModelPricing::free()),
     };
     let mut state = shale_ui::ShaleUiState::default();
@@ -1837,6 +1839,7 @@ fn image_support_comes_only_from_the_selected_provider() {
             supports_vision,
             supports_tools: false,
             supports_reasoning: false,
+            supports_image_output: false,
             pricing: None,
         }]
     };

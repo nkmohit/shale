@@ -2,6 +2,7 @@
 
 use shale_core::provider::{
     ModelInfo, ModelPricing, ProviderKind, builtin_model_catalog, default_model_pricing,
+    is_image_generation_model,
 };
 use shale_core::vision::vision_support_by_name;
 use shale_core::voice::AudioCapability;
@@ -126,26 +127,26 @@ pub(crate) fn is_compat_chat_model(id: &str) -> bool {
     !EXCLUDE.iter().any(|x| lower.contains(x))
 }
 
-/// Classifies speech models, which the chat filters above leave out because they
-/// only work on `/audio/transcriptions` or `/audio/speech`.
+/// Builds the listing entry for a model served by `/images/generations`.
 ///
-/// Returns `None` for every other model, including chat models that accept or
-/// produce audio inside `/chat/completions` or the realtime API.
-#[must_use]
-pub fn audio_model_capability(id: &str) -> Option<AudioCapability> {
-    const TRANSCRIPTION: &[&str] = &["whisper", "transcribe", "parakeet", "-asr"];
-    const SPEECH: &[&str] = &["tts", "kokoro", "orpheus", "piper"];
-
-    let lower = id.trim().to_ascii_lowercase();
-    let matches_any = |needles: &[&str]| needles.iter().any(|needle| lower.contains(needle));
-    if lower.contains("realtime") {
-        None
-    } else if matches_any(TRANSCRIPTION) {
-        Some(AudioCapability::Transcription)
-    } else if matches_any(SPEECH) {
-        Some(AudioCapability::Speech)
-    } else {
-        None
+/// Image endpoints take one text prompt, so the entry offers no tools, vision
+/// input, or reasoning. The token limits are only used for the context gauge.
+pub(crate) fn image_model(kind: ProviderKind, id: &str, display_name: &str) -> ModelInfo {
+    ModelInfo {
+        id: id.to_owned(),
+        provider_kind: kind,
+        display_name: display_name.to_owned(),
+        context_window: 32_000,
+        max_output_tokens: 8_192,
+        supports_vision: Some(false),
+        supports_tools: false,
+        supports_reasoning: false,
+        supports_image_output: true,
+        pricing: if kind.is_local() {
+            Some(ModelPricing::free())
+        } else {
+            default_model_pricing(id)
+        },
     }
 }
 
@@ -432,6 +433,7 @@ pub(crate) fn anthropic_model(id: &str, display_name: &str) -> ModelInfo {
         supports_vision: Some(true),
         supports_tools: true,
         supports_reasoning: anthropic_supports_thinking(id),
+        supports_image_output: false,
         pricing: default_model_pricing(id),
     }
 }
@@ -522,6 +524,7 @@ pub(crate) fn local_model(kind: ProviderKind, id: &str, context_window: Option<u
         supports_vision: vision_support_by_name(kind, id),
         supports_tools: true,
         supports_reasoning: reasoning,
+        supports_image_output: is_image_generation_model(id),
         pricing: Some(ModelPricing::free()),
     }
 }

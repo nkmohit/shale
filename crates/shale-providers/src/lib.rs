@@ -20,6 +20,7 @@ pub mod fuzzing;
 pub mod gemini;
 mod html_text;
 mod http;
+pub mod images;
 pub mod local_detect;
 pub mod local_models;
 pub mod openai;
@@ -66,10 +67,8 @@ pub use gemini::{
     GeminiProvider, MAX_SCHEMA_DEPTH, format_fallback_tool_result, sanitize_openapi_schema,
 };
 pub use html_text::strip_html_to_text;
-pub use http::{
-    HttpClientPool, ProxySettings, honors_proxy_settings, is_local_network_url,
-    is_loopback_base_url,
-};
+pub use http::{HttpClientPool, is_loopback_base_url};
+pub use images::MAX_GENERATED_IMAGES_PER_TURN;
 pub use local_detect::{
     LM_STUDIO_PROBE_BASE, LOCAL_PROBE_TIMEOUT, LocalDetectionReport, LocalServerProbe,
     OLLAMA_PROBE_BASE, detect_local_servers, detect_local_servers_at,

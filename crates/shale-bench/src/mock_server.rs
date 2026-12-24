@@ -4,6 +4,7 @@
 //! Endpoints:
 //! - `GET /health`
 //! - `GET /v1/models` (and `/models`) — returns 4 distinct Arena mock models
+//! - `POST /v1/images/generations` — returns a 1x1 PNG as `b64_json` or, for `dall-e-*`, a URL.
 //! - `POST /v1/chat/completions` (and `/chat/completions`) — streams deterministic
 //!   Markdown + Rust code + benchmark table chunks with seeded burst/jitter pacing
 //!   around `--tps` (so 8 ms coalescing merges real multi-token bursts), configurable
@@ -20,7 +21,7 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result, bail};
 use axum::body::Body;
 use axum::extract::State;
-use axum::http::{HeaderValue, StatusCode, header};
+use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Json, Router};
@@ -222,7 +223,8 @@ impl MockServerHandle {
     }
 }
 
-/// Builds the `axum` [`Router`] serving `/health`, `/v1/models`, and `/v1/chat/completions`.
+/// Builds the `axum` [`Router`] serving `/health`, `/v1/models`, `/v1/chat/completions`,
+/// and `/v1/images/generations`.
 fn build_router(state: Arc<ServerState>) -> Router {
     Router::new()
         .route("/health", get(handle_health))
@@ -230,6 +232,8 @@ fn build_router(state: Arc<ServerState>) -> Router {
         .route("/models", get(handle_list_models))
         .route("/v1/chat/completions", post(handle_chat_completions))
         .route("/chat/completions", post(handle_chat_completions))
+        .route("/v1/images/generations", post(handle_generate_image))
+        .route("/v1/images/files/mock.png", get(handle_image_file))
         .with_state(state)
 }
 
@@ -340,6 +344,42 @@ async fn handle_list_models() -> Json<Value> {
         "object": "list",
         "data": data,
     }))
+}
+
+/// A 1x1 PNG, base64 encoded.
+pub const MOCK_IMAGE_PNG_BASE64: &str = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+
+/// Answers `/v1/images/generations` the way OpenAI does: `dall-e-*` models link to
+/// the image and report no usage, every other model inlines it as `b64_json`.
+async fn handle_generate_image(
+    State(state): State<Arc<ServerState>>,
+    headers: HeaderMap,
+    Json(request): Json<Value>,
+) -> Json<Value> {
+    state.requests_served.fetch_add(1, Ordering::Relaxed);
+    let model = request["model"].as_str().unwrap_or_default();
+    if model.starts_with("dall-e") {
+        let host = headers
+            .get("host")
+            .and_then(|h| h.to_str().ok())
+            .unwrap_or("127.0.0.1");
+        return Json(json!({
+            "created": 1_768_467_600_u64,
+            "data": [{ "url": format!("http://{host}/v1/images/files/mock.png") }],
+        }));
+    }
+    Json(json!({
+        "created": 1_768_467_600_u64,
+        "data": [{ "b64_json": MOCK_IMAGE_PNG_BASE64 }],
+        "usage": { "input_tokens": 1_000, "output_tokens": 1_000, "total_tokens": 2_000 },
+    }))
+}
+
+async fn handle_image_file() -> ([(&'static str, &'static str); 1], Vec<u8>) {
+    (
+        [("content-type", "image/png")],
+        shale_core::decode_base64(MOCK_IMAGE_PNG_BASE64).unwrap_or_default(),
+    )
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -1349,7 +1389,8 @@ async fn consume_single_column(
             CoalescedEvent::ToolCall { .. } => {
                 tool_calls_received += 1;
             }
-            CoalescedEvent::WebResults
+            CoalescedEvent::Image(_)
+            | CoalescedEvent::WebResults
             | CoalescedEvent::WebCitation(_)
             | CoalescedEvent::ReplayState { .. } => {}
             CoalescedEvent::Usage(u) => {

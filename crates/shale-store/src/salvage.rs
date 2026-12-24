@@ -380,10 +380,11 @@ WHERE usage_json IS NOT NULL;
 /// message or session then changes the entry of another request.
 const REPAIR_USAGE_LEDGER: &str = "
 INSERT OR IGNORE INTO usage_ledger (id, source, provider_id, model_id, occurred_at, input_tokens,
-    output_tokens, reasoning_tokens, cached_tokens, cache_creation_tokens, request_count)
+    output_tokens, reasoning_tokens, cached_tokens, cache_creation_tokens, generated_images, request_count)
 SELECT usage_ledger_id, 'chat', provider_id, model_id, created_at, usage_input_tokens,
     COALESCE(usage_output_tokens, 0), COALESCE(usage_reasoning_tokens, 0),
     COALESCE(usage_cached_tokens, 0), COALESCE(usage_cache_creation_tokens, 0),
+    generated_images,
     CASE WHEN json_valid(tool_calls_json) AND json_array_length(tool_calls_json) > 0
          THEN (SELECT MAX(COALESCE(json_extract(call.value, '$.round_index'), 0))
                FROM json_each(tool_calls_json) call) + 1 + (status IN ('complete', 'ended_early'))

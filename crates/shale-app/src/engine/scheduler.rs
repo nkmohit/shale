@@ -230,6 +230,7 @@ pub(super) enum BackgroundTaskKey {
     ExportConversation(ConversationId),
     CountHtmlExportRedactions(ConversationId, HtmlExportOptions),
     ExportArtifact(u64),
+    SaveImage(shale_core::AttachmentId),
     /// Keyed by run as well: a stopped run may still be winding down when the next one starts.
     CompactBranch {
         conversation_id: ConversationId,

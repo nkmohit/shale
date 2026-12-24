@@ -457,6 +457,32 @@ impl EngineState {
             .and_then(|map| find_limit(map.get(&provider)?))
     }
 
+    /// Returns `true` when `model_id` generates images, according to the model
+    /// catalog or, when it is not listed, its id.
+    pub(super) fn is_image_output_model(
+        &self,
+        provider_id: Option<ProviderId>,
+        provider: ProviderKind,
+        model_id: &str,
+    ) -> bool {
+        let find = |models: &[ModelInfo]| -> Option<bool> {
+            models
+                .iter()
+                .find(|m| m.id == model_id)
+                .map(|m| m.supports_image_output)
+        };
+        provider_id
+            .and_then(|pid| {
+                let map = self.model_catalog_by_provider.lock().ok()?;
+                find(map.get(&pid)?)
+            })
+            .or_else(|| {
+                let map = self.model_catalog.lock().ok()?;
+                find(map.get(&provider)?)
+            })
+            .unwrap_or_else(|| shale_core::is_image_generation_model(model_id))
+    }
+
     pub(super) fn cached_context_window(
         &self,
         provider_id: Option<ProviderId>,

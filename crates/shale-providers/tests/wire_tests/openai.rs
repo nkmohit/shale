@@ -101,7 +101,8 @@ async fn openai_split_multibyte_utf8_empty_choices_usage_and_parallel_tools() {
             StreamPart::WebCitation(page) => panic!("unexpected citation: {page:?}"),
             StreamPart::ReplayState { state, .. } => panic!("unexpected replay state: {state}"),
             StreamPart::Finish(f) => finish = Some(f),
-            StreamPart::TextWasReasoning | StreamPart::Progress | StreamPart::Reasoning(_) => {}
+            StreamPart::Image(_) => panic!("unexpected image"),
+            StreamPart::TextWasReasoning | StreamPart::Reasoning(_) => {}
         }
     }
 
@@ -441,7 +442,10 @@ async fn openai_list_models_excludes_responses_only_models() {
     .expect("build openai");
 
     let models = openai.list_models().await.expect("list_models");
-    let ids: Vec<&str> = models.iter().map(|m| m.id.as_str()).collect();
+    let (image, chat): (Vec<_>, Vec<_>) = models.iter().partition(|m| m.supports_image_output);
+    let image_ids: Vec<&str> = image.iter().map(|m| m.id.as_str()).collect();
+    assert_eq!(image_ids, vec!["gpt-image-1"]);
+    let ids: Vec<&str> = chat.iter().map(|m| m.id.as_str()).collect();
     assert_eq!(
         ids,
         vec![

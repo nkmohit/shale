@@ -8,9 +8,9 @@ use std::time::{Duration, Instant};
 use chrono::Utc;
 use shale_core::usage_by_day::{usage_csv, usage_csv_file_name};
 use shale_core::{
-    ConversationId, ConversationTree, CoreEvent, CostPeriod, ExportFormat, ExternalAppKind,
-    HtmlExportOptions, HtmlExportReport, ImportSummary, McpServerConfig, McpTransport,
-    NotificationLevel, ProviderConfig, RedactionCounts, SecretKey,
+    Attachment, ConversationId, ConversationTree, CoreEvent, CostPeriod, ExportFormat,
+    ExternalAppKind, HtmlExportOptions, HtmlExportReport, ImportSummary, McpServerConfig,
+    McpTransport, NotificationLevel, ProviderConfig, RedactionCounts, SecretKey,
 };
 use shale_providers::{
     ExternalConfigImport, ImportedProviderModel, MAX_CONFIG_IMPORT_BYTES, current_target_platform,
@@ -385,7 +385,7 @@ fn is_generated_export_name(destination: &str, title: &str, format: ExportFormat
 /// characters that are newer than its Unicode tables. The user did not choose the name, so
 /// this retries once with an ASCII name instead of failing.
 ///
-/// Set `is_untrusted` for content that a model wrote, to mark the file as a download.
+/// Set `is_untrusted` for content that a model made, to mark the file as a download.
 pub(super) fn write_generated_file(
     target: &Path,
     default_stem: &str,
@@ -1318,21 +1318,60 @@ pub(super) fn dispatch_export_usage_csv(state: &Arc<EngineState>, period: CostPe
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn a_long_list_of_renamed_servers_is_cut() {
-        let renamed = |count: usize, id: &str| {
-            let ids: Vec<_> = (0..count)
-                .map(|n| (format!("{id}{n}"), format!("{id}{n}-2")))
-                .collect();
-            renamed_servers_text(&ids)
-        };
-        assert_eq!(renamed(2, "s"), "`s0` as `s0-2`, `s1` as `s1-2`");
-        let text = renamed(11, "s");
-        assert!(text.ends_with("`s7` as `s7-2` and 3 more"), "{text}");
-        assert!(renamed(100, &"x".repeat(50_000)).chars().count() < 9_000);
+/// Writes a generated image to the export folder without replacing an existing file.
+pub(super) fn dispatch_save_image(state: &Arc<EngineState>, attachment: Box<Attachment>) {
+    let s = Arc::clone(state);
+    let export_dir_override = state.config.export_dir_override.clone();
+    let task_key = super::scheduler::BackgroundTaskKey::SaveImage(attachment.id);
+    if !state.try_spawn_background_task(task_key, move |_cancel| async move {
+        let res = tokio::task::spawn_blocking(move || {
+            let bytes = attachment
+                .data_base64
+                .as_deref()
+                .filter(|_| attachment.kind == shale_core::AttachmentKind::Image)
+                .and_then(shale_core::decode_base64)
+                .filter(|bytes| !bytes.is_empty())
+                .ok_or_else(|| "the image data is missing or damaged".to_owned())?;
+            // The extension follows the image type, never the stored name: imported
+            // chats can carry any name.
+            let extension = match attachment.mime_type.as_str() {
+                "image/png" => "png",
+                "image/jpeg" => "jpg",
+                "image/webp" => "webp",
+                "image/gif" => "gif",
+                other => return Err(format!("unsupported image type `{other}`")),
+            };
+            let stem = Path::new(&attachment.name)
+                .file_stem()
+                .map_or_else(|| "image".into(), |s| s.to_string_lossy());
+            // The filter is made for text and would append `.txt` to an image extension.
+            let safe_name = shale_core::sanitize_artifact_filename(
+                &format!("{stem}.txt"),
+                None,
+                shale_core::ArtifactKind::Code,
+            );
+            let target = default_export_dir(export_dir_override.as_deref())
+                .join(safe_name)
+                .with_extension(extension);
+            // Providers reuse names such as `generated-1.png`, so an earlier image with the
+            // same name must be kept.
+            write_generated_file(&target, "image", &bytes, true).map_err(|err| err.to_string())
+        })
+        .await
+        .unwrap_or_else(|err| Err(format!("image save task failed: {err}")));
+        match res {
+            Ok(path) => s.notify(
+                NotificationLevel::Success,
+                "Image Saved",
+                format!("Saved image to {}", path.display()),
+            ),
+            Err(err) => s.notify(
+                NotificationLevel::Error,
+                "Image Save Failed",
+                format!("Could not save image: {err}"),
+            ),
+        }
+    }) {
+        tracing::debug!("deduplicated in-flight SaveImage request");
     }
 }

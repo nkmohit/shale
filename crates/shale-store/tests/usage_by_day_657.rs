@@ -29,6 +29,7 @@ fn record(store: &Store, time: &str, kind: ProviderKind, model: &str, cost_usd: 
                 input_tokens: 1_000_000,
                 ..TokenUsage::default()
             },
+            generated_images: 0,
             cost_usd,
         })
         .unwrap();

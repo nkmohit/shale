@@ -151,6 +151,8 @@ fn offline_request(kind: ProviderKind, attempts: u32) -> StreamRequest {
         label: kind.display_name(),
         secret: None,
         attempts,
+        retry: crate::http::RetryRule::Transient,
+        max_event_bytes: crate::sse::MAX_EVENT_BYTES,
         header_timeout: Duration::from_secs(1),
     }
 }

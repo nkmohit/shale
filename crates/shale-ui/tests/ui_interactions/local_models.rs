@@ -400,6 +400,7 @@ fn model_picker_follows_the_installed_models() {
         supports_vision: None,
         supports_tools: false,
         supports_reasoning: false,
+        supports_image_output: false,
         pricing: None,
     };
     let _ = state.apply_core_event(CoreEvent::LocalRuntimesDiscovered {

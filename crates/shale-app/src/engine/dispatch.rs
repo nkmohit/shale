@@ -31,9 +31,9 @@ use super::database_backup::{
 };
 use super::drafts::{SendOutcome, end_send};
 use super::import_export::{
-    dispatch_export_artifact, dispatch_export_usage_csv, handle_count_html_export_redactions,
-    handle_export_conversation, handle_import_auto, handle_import_chatgpt,
-    handle_import_default_external_config, handle_import_external_config,
+    dispatch_export_artifact, dispatch_export_usage_csv, dispatch_save_image,
+    handle_count_html_export_redactions, handle_export_conversation, handle_import_auto,
+    handle_import_chatgpt, handle_import_default_external_config, handle_import_external_config,
 };
 use super::knowledge::{
     IndexRunKind, dispatch_cancel_knowledge_index, enqueue_add_knowledge_folder,
@@ -799,6 +799,9 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
         }
         AppCommand::ExportArtifact { filename, content } => {
             dispatch_export_artifact(state, filename, content);
+        }
+        AppCommand::SaveImage { attachment } => {
+            dispatch_save_image(state, attachment);
         }
         AppCommand::BackupDatabase => {
             let s = Arc::clone(state);

@@ -28,7 +28,7 @@ use url::Url;
 use crate::error::{ProviderError, extract_error_message, redact, truncate_message};
 use crate::http::{
     DEFAULT_IDLE_TIMEOUT, HardenedClient, HardenedRequest, HostClass, HttpClientPool, ReqCtx,
-    byte_stream, get_json, join_url, send_request, sensitive_header, validate_base_url,
+    RetryRule, byte_stream, get_json, join_url, send_request, sensitive_header, validate_base_url,
 };
 
 /// Longest accepted model name. Hugging Face links are the longest names in use.
@@ -467,6 +467,7 @@ impl LocalModelClient {
         ReqCtx {
             label: self.label(),
             secret: self.api_key.as_ref(),
+            retry: RetryRule::Transient,
         }
     }
 

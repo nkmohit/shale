@@ -31,6 +31,7 @@ mod cancellation;
 mod chat_and_branching;
 mod elicitation;
 mod helpers;
+mod image_generation;
 mod local_models;
 mod local_runtime;
 mod multi_window;

@@ -1271,6 +1271,10 @@ pub(super) fn fit_history_images(
     let mut omitted = Vec::new();
     let mut smaller = Vec::new();
     for message in history {
+        // Generated pictures are never sent.
+        if message.role == Role::Assistant {
+            continue;
+        }
         let mut notes = Vec::new();
         message.attachments.retain_mut(|attachment| {
             match fit_image_attachment(attachment, limits, cancel) {

@@ -50,6 +50,12 @@ impl TurnMeter {
         self.round.record_tool_call(now_ms);
     }
 
+    /// A picture is output, but not streamed text, so it sets only the time to first token.
+    pub(super) fn record_image(&mut self) {
+        let now_ms = self.elapsed_ms();
+        self.first_token_ms.get_or_insert(now_ms);
+    }
+
     /// Ends the current provider round. A round without a measurable rate adds neither
     /// tokens nor time.
     pub(super) fn finish_round(&mut self, usage: Option<TokenUsage>) {

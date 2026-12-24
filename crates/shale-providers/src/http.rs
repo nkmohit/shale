@@ -1316,6 +1316,33 @@ pub(crate) async fn read_body_strict(
 pub(crate) struct ReqCtx<'a> {
     pub label: &'a str,
     pub secret: Option<&'a SecretKey>,
+    pub retry: RetryRule,
+}
+
+/// Which failed requests may be sent again.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RetryRule {
+    /// Any failure that usually clears up on its own.
+    Transient,
+    /// Only answers which say that the server did not start. For requests where every
+    /// attempt is a full charge, such as a picture: the headers arrive when the picture is
+    /// done, so a gateway can answer 504 while the server is still drawing it.
+    OnlyIfNotStarted,
+}
+
+impl RetryRule {
+    /// `states_wait` tells whether the answer names a time to wait. A 503 without one can
+    /// also come from a gateway that lost a server which was already working.
+    fn allows(self, status: u16, states_wait: bool) -> bool {
+        match self {
+            Self::Transient => is_transient_status(status),
+            Self::OnlyIfNotStarted => match status {
+                429 | 529 => true,
+                503 => states_wait,
+                _ => false,
+            },
+        }
+    }
 }
 
 /// Sends a request, mapping non-success statuses to scrubbed errors.
@@ -1326,6 +1353,7 @@ pub(crate) struct ReqCtx<'a> {
 /// `RetryInfo` delay in a `429`/`503` body, when at most
 /// [`MAX_AUTO_RETRY_WAIT_SECS`], otherwise applies bounded exponential backoff
 /// with jitter. Both error-body reads and retry sleeps respect `cancel`.
+/// [`ReqCtx::retry`] can narrow this down.
 ///
 /// `attempts` counts retries already used. Callers that send the same request
 /// more than once pass the same counter so the limit covers all of them.
@@ -1347,25 +1375,30 @@ pub(crate) async fn send_request<F>(
 where
     F: Fn() -> HardenedRequest,
 {
-    send_request_with_retries(
-        make,
-        ctx,
-        cancel,
-        attempts,
-        header_timeout,
-        RetryRule::Transient,
-    )
-    .await
+    send_request_inner(make, ctx, cancel, attempts, header_timeout, false).await
 }
 
-/// [`send_request`] with a choice of which answers are retried.
-async fn send_request_with_retries<F>(
+/// Like [`send_request`], but returns a 3xx response instead of an error so the
+/// caller can validate its `Location` before following it. Requests must carry a
+/// total timeout.
+pub(crate) async fn send_request_no_redirect_error<F>(
+    make: F,
+    ctx: &ReqCtx<'_>,
+    cancel: &CancellationToken,
+) -> Result<reqwest::Response, ProviderError>
+where
+    F: Fn() -> HardenedRequest,
+{
+    send_request_inner(make, ctx, cancel, &mut 0, None, true).await
+}
+
+async fn send_request_inner<F>(
     make: F,
     ctx: &ReqCtx<'_>,
     cancel: &CancellationToken,
     attempts: &mut u32,
     header_timeout: Option<Duration>,
-    retry_rule: RetryRule,
+    accept_redirects: bool,
 ) -> Result<reqwest::Response, ProviderError>
 where
     F: Fn() -> HardenedRequest,
@@ -1394,7 +1427,8 @@ where
                     return Err(ProviderError::Network(format!("{}: {err}", ctx.label)));
                 }
                 Err(HttpSendError::Transport(err)) => {
-                    let retry = (retry_rule == RetryRule::Transient
+                    // A lost connection does not tell whether the server started.
+                    let retry = (ctx.retry == RetryRule::Transient
                         && is_retryable_transport_error(&err, header_timeout.is_some()))
                         .then(|| take_retry(attempts, None))
                         .flatten();
@@ -1415,7 +1449,7 @@ where
             },
         };
         let status = resp.status();
-        if status.is_success() {
+        if status.is_success() || (accept_redirects && status.is_redirection()) {
             return Ok(resp);
         }
         let status_code = status.as_u16();
@@ -1436,7 +1470,7 @@ where
             }
         }
 
-        if is_transient_status(status_code)
+        if ctx.retry.allows(status_code, retry_after.is_some())
             && !(status_code == 500 && says_images_unsupported(&body))
             && let Some(wait) = take_retry(attempts, retry_after)
         {
@@ -1729,6 +1763,9 @@ pub(crate) struct StreamRequest {
     pub secret: Option<SecretKey>,
     /// Retries already used from [`MAX_TRANSIENT_RETRIES`].
     pub attempts: u32,
+    pub retry: RetryRule,
+    /// Largest accepted event of the stream.
+    pub max_event_bytes: usize,
     /// Response-header deadline, applied afresh to every attempt.
     pub header_timeout: Duration,
 }
@@ -1743,6 +1780,7 @@ impl StreamRequest {
         let ctx = ReqCtx {
             label: self.label,
             secret: self.secret.as_ref(),
+            retry: self.retry,
         };
         send_request(
             || {
@@ -1823,6 +1861,7 @@ impl<D: SseDecoder> DriveState<D> {
         cancel: CancellationToken,
         idle: Duration,
     ) -> Self {
+        let parser = SseParser::with_max_event_bytes(request.max_event_bytes);
         Self {
             bytes: body.bytes,
             media_type: body.media_type,
@@ -1835,7 +1874,7 @@ impl<D: SseDecoder> DriveState<D> {
             saw_event: false,
             replayable: true,
             server_reported: false,
-            parser: SseParser::new(),
+            parser,
             cancel,
             idle,
             queue: VecDeque::new(),
@@ -1848,7 +1887,9 @@ impl<D: SseDecoder> DriveState<D> {
     /// reported a transient error itself, and nothing the model produced has
     /// arrived yet.
     fn take_replay(&mut self, err: &ProviderError) -> Option<Duration> {
-        if !self.server_reported
+        // A stream that has started may already be billed in full.
+        if self.request.retry == RetryRule::OnlyIfNotStarted
+            || !self.server_reported
             || !self.replayable
             || self.decoder.saw_output()
             || !err.is_transient()
@@ -2686,6 +2727,7 @@ mod tests {
         let ctx = ReqCtx {
             label: "TestProvider",
             secret: None,
+            retry: RetryRule::Transient,
         };
 
         let resp1 = client.get(&url).send().await.unwrap();
@@ -3259,6 +3301,7 @@ mod tests {
         let ctx = ReqCtx {
             label: "Test",
             secret: None,
+            retry: RetryRule::Transient,
         };
 
         let err = get_json(|| client.get(&url), &ctx)
