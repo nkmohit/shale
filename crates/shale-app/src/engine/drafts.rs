@@ -22,6 +22,7 @@ use shale_store::{Store, StoreResult};
 use tokio::sync::mpsc;
 
 use super::EngineState;
+use super::image_metadata::clean_message_images;
 use super::scheduler::LaneKey;
 
 /// The chat a draft belongs to, or `None` for the composer without an open chat.
@@ -142,7 +143,7 @@ impl DraftEntry {
 
     fn write(&mut self, store: &Store, slot: Slot) -> StoreResult<()> {
         self.read_stored(store, slot)?;
-        let draft = self.whole();
+        let mut draft = self.whole();
         let wanted = if draft.is_empty() {
             StoredDraft::default()
         } else {
@@ -155,6 +156,11 @@ impl DraftEntry {
             return Ok(());
         }
         let write_attachments = stored.attachments != wanted.attachments;
+        if write_attachments {
+            // As for messages, private image metadata never reaches the disk. An image that
+            // cannot be cleaned stays in the composer but is not stored. Sending it will say so.
+            clean_message_images(&mut String::new(), &mut draft.attachments);
+        }
         if store.save_composer_draft(slot, &draft, write_attachments)? {
             self.stored = Some(wanted);
         }

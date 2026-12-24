@@ -4,11 +4,13 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use rusqlite::Connection;
 use shale_app::{EngineConfig, EngineHandle, ShaleEngine};
 use shale_core::{
     AppCommand, Attachment, AttachmentId, AttachmentKind, Conversation, ConversationId, CoreEvent,
-    Message, ModelParams, ProviderKind, UnsentDraft, WindowId,
+    Message, ModelParams, ProviderKind, UnsentDraft, WindowId, encode_base64,
 };
 use shale_store::{MemorySecretStore, Store, export_conversation_json};
 use tempfile::{TempDir, tempdir};
@@ -307,6 +309,44 @@ async fn a_draft_is_deleted_with_its_chat_and_is_not_exported() {
         )
         .unwrap();
     assert_eq!(rows, 0);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn private_image_metadata_is_not_stored_with_a_draft() {
+    // A 1x1 GIF with a comment block, which can hold anything a camera or editor puts there.
+    let mut gif = b"GIF89a\x01\0\x01\0\x80\0\0\0\0\0\xff\xff\xff".to_vec();
+    gif.extend(b"\x21\xfe\x07my home\0");
+    gif.extend(b"\x2c\0\0\0\0\x01\0\x01\0\0\x02\x02\x44\x01\0\x3b");
+    let image = |bytes: &[u8]| Attachment {
+        kind: AttachmentKind::Image,
+        mime_type: "image/gif".into(),
+        data_base64: Some(encode_base64(bytes)),
+        ..file()
+    };
+    let photo = image(&gif);
+
+    let fixture = Fixture::new();
+    let (engine, _events) = fixture.engine();
+    engine
+        .send(AppCommand::SaveComposerDraft {
+            window_id: WindowId::new(),
+            conversation_id: Some(fixture.chat),
+            text: "look".into(),
+            attachments: Some(vec![photo.clone(), image(b"no image at all")]),
+            includes_loaded: true,
+            closing: false,
+        })
+        .unwrap();
+    engine.shutdown_and_wait().await;
+
+    let stored = fixture.stored(Some(fixture.chat));
+    assert_eq!(stored.text, "look");
+    let ids: Vec<_> = stored.attachments.iter().map(|a| a.id).collect();
+    assert_eq!(ids, [photo.id]);
+    let data = stored.attachments[0].data_base64.as_deref().unwrap();
+    let bytes = STANDARD.decode(data).unwrap();
+    let text = String::from_utf8_lossy(&bytes);
+    assert!(text.starts_with("GIF89a") && !text.contains("my home"));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

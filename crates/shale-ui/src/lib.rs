@@ -40,4 +40,5 @@ pub use theme::{
 };
 pub use views::composer_drafts::flush_composer_drafts;
 pub use views::overlays::parse_highlighted_snippet;
+pub use views::startup_error::{StartupErrorAction, StartupErrorView};
 pub use views::{McpFormTransport, NewWindowCallback, ShaleRootView};
