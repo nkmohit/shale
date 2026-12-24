@@ -345,6 +345,8 @@ fn local_provider_and_disabled_confirmation_are_never_held(cx: &mut TestAppConte
         view.update(cx, |v, _| {
             v.state_mut().confirm_over_budget_send = true;
             v.state_mut().active_provider = ProviderKind::Ollama;
+            // A model name that only a hosted service offers would have an unknown price.
+            v.state_mut().active_model_id = "llama3.2".into();
         });
         window.click(("msg-regen", 1_usize), cx);
         assert_eq!(drain(&commands).len(), 1);
