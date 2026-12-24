@@ -4564,11 +4564,11 @@ async fn windows_hear_of_a_revocation_before_it_is_saved() {
         assert_eq!(old_list.always_allow_tools, both);
         app.state.emit_preferences(old_list);
         app.deliver_events();
-        assert_eq!(app.ui_allows, [other.clone()]);
+        assert_eq!(app.ui_allows, std::slice::from_ref(&other));
 
         release_tx.send(()).expect("release the lane");
         drain_preferences_lane(&app.state).await;
-        assert_eq!(app.stored_grants(), [other.clone()]);
+        assert_eq!(app.stored_grants(), std::slice::from_ref(&other));
         assert_eq!(
             last_always_allow(&mut app.event_rx),
             Some((vec![other.clone()], Vec::new()))
