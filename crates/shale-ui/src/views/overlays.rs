@@ -603,7 +603,6 @@ impl ShaleRootView {
         let msg_id = hit.message_id;
         self.state.global_search_open = false;
         self.state.mode = AppMode::Chat;
-        self.active_prompt_vars = None;
         self.state.highlighted_message_id = Some(msg_id);
         self.state.pending_scroll_message_id = Some(msg_id);
         self.state.pending_conversation_id = Some(conv_id);
@@ -1974,7 +1973,6 @@ impl ShaleRootView {
             PaletteAction::ApplyTheme(tokens) => self.apply_named_theme(tokens, cx),
             PaletteAction::SelectConversation(conversation_id) => {
                 self.close_quick_ask_state(cx);
-                self.active_prompt_vars = None;
                 self.state.mode = AppMode::Chat;
                 self.state.pending_conversation_id = Some(conversation_id);
                 self.emit_command(AppCommand::SelectConversation { conversation_id });

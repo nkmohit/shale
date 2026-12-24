@@ -539,6 +539,26 @@ impl ShaleRootView {
                         ),
                 )
                 .child(list)
+                .child(
+                    div()
+                        .id("slash-menu-choices")
+                        .test_support()
+                        .px(px(12.))
+                        .py(px(6.))
+                        .border_t_1()
+                        .border_color(p.border_subtle)
+                        .text_size(px(11.))
+                        .text_color(p.muted_foreground)
+                        .child(match slash_selected.and_then(|idx| slash_items.get(idx)) {
+                            Some(item) => {
+                                format!("Enter runs {}. Esc keeps your line as text.", item.name())
+                            }
+                            None => format!(
+                                "{} sends your line as text. ↑↓ picks a command.",
+                                self.send_key_label()
+                            ),
+                        }),
+                )
         });
 
         // Floating `@` Context Mention Popover (`@file`, `@folder`, `@knowledge`, `@url`)
@@ -1202,8 +1222,14 @@ impl ShaleRootView {
 
         if let Some(ref active_vars) = self.active_prompt_vars {
             let mut fields_row = h_flex()
+                .id("prompt-var-fields")
+                .test_support()
                 .flex_1()
                 .min_w_0()
+                // Keeps the Insert button and the toolbar in the window when there are many fields.
+                .max_h(px(180.))
+                .overflow_y_scroll()
+                .track_scroll(&active_vars.fields_scroll)
                 .flex_wrap()
                 .items_center()
                 .gap(px(6.));
@@ -1229,6 +1255,7 @@ impl ShaleRootView {
                             // Fields without a default usually take code or other long text.
                             div()
                                 .id(SharedString::from(format!("prompt-var-input-{idx}")))
+                                .test_support()
                                 .w(px(if var.default_value.is_some() {
                                     140.
                                 } else {
@@ -1281,6 +1308,13 @@ impl ShaleRootView {
                             .items_center()
                             .flex_shrink_0()
                             .child(
+                                div()
+                                    .text_size(px(10.5))
+                                    .text_color(p.tertiary)
+                                    .whitespace_nowrap()
+                                    .child("⇧↵ newline"),
+                            )
+                            .child(
                                 Button::new("prompt-var-insert-btn")
                                     .primary()
                                     .xsmall()
@@ -1298,6 +1332,35 @@ impl ShaleRootView {
                                         this.cancel_prompt_var_fill(window, cx);
                                     })),
                             ),
+                    ),
+            );
+        }
+
+        if let Some(hint) = self.template_draft_hint(&text_value) {
+            card = card.child(
+                h_flex()
+                    .id("composer-template-hint")
+                    .test_support()
+                    .aria_label(hint.clone())
+                    .w_full()
+                    .px(px(12.))
+                    .pt(px(6.))
+                    .gap(px(8.))
+                    .items_center()
+                    .justify_between()
+                    .text_size(px(11.))
+                    .text_color(p.muted_foreground)
+                    .child(div().flex_1().min_w_0().child(hint))
+                    .child(
+                        Button::new("composer-keep-as-text-btn")
+                            .ghost()
+                            .xsmall()
+                            .label("Keep as text")
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                this.keep_draft_as_text(cx);
+                                this.composer_input
+                                    .update(cx, |input, cx| input.focus(window, cx));
+                            })),
                     ),
             );
         }

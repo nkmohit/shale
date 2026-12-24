@@ -373,13 +373,17 @@ fn issue_47_prompt_var_bar_does_not_hijack_global_keys_outside_var_inputs(cx: &m
             "Tab inside variable input should cycle to next variable input"
         );
 
-        // 4. Switching mode to Settings clears active_prompt_vars.
+        // 4. Settings does not show the variable bar, and Chat then shows it with its text.
+        var_inputs[1].update(cx, |s, cx| s.set_value("let a = 1;", window, cx));
         view.update(cx, |v, cx| v.set_mode(AppMode::Settings, window, cx));
         window.render_frame(cx);
-        assert!(
-            view.read(cx).active_prompt_var_inputs().is_empty(),
-            "Switching to Settings mode must clear active_prompt_vars"
-        );
+        assert!(window.try_find("shale-prompt-var-bar").is_none());
+        window.press("escape", cx);
+        view.update(cx, |v, cx| v.set_mode(AppMode::Chat, window, cx));
+        window.render_frame(cx);
+        assert!(window.try_find("shale-prompt-var-bar").is_some());
+        let var_inputs = view.read(cx).active_prompt_var_inputs();
+        assert_eq!(var_inputs[1].read(cx).value().as_ref(), "let a = 1;");
     })
     .unwrap();
 }
@@ -825,6 +829,16 @@ fn enter_line(
     view: &Entity<ShaleRootView>,
     line: &str,
 ) {
+    type_line(cx, handle, view, line);
+    press_key(cx, handle, "enter");
+}
+
+fn type_line(
+    cx: &mut TestAppContext,
+    handle: WindowHandle<Root>,
+    view: &Entity<ShaleRootView>,
+    line: &str,
+) {
     cx.update_window(handle.into(), |_, window, cx| {
         let composer = view.read(cx).composer_input().clone();
         composer.update(cx, |s, cx| {
@@ -834,7 +848,6 @@ fn enter_line(
         });
     })
     .unwrap();
-    press_key(cx, handle, "enter");
 }
 
 fn press_key(cx: &mut TestAppContext, handle: WindowHandle<Root>, key: &str) {
@@ -1010,4 +1023,157 @@ fn issue_590_prompt_editor_has_no_scope_switch_and_keeps_the_stored_flag(cx: &mu
         c,
         AppCommand::SavePromptTemplate { template } if !template.is_global
     )));
+}
+
+#[gpui_kit::test]
+fn issue_588_escape_keeps_a_line_that_starts_with_a_template_command_as_text(
+    cx: &mut TestAppContext,
+) {
+    let (handle, view, commands) = mount_window(cx, demo_showcase_state());
+    let lines = ["/test", "/test folder is empty, why?"];
+    for line in lines {
+        type_line(cx, handle, &view, line);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            // The menu or the line above the composer names both choices.
+            let menu_open = view.read(cx).state().slash_menu_open;
+            assert_eq!(menu_open, line == "/test");
+            assert_eq!(window.try_find("slash-menu-choices").is_some(), menu_open);
+            assert_eq!(
+                window.try_find("composer-template-hint").is_some(),
+                !menu_open
+            );
+        })
+        .unwrap();
+        press_key(cx, handle, "escape");
+        cx.update_window(handle.into(), |_, window, _| {
+            assert!(window.try_find("composer-template-hint").is_none());
+        })
+        .unwrap();
+        press_key(cx, handle, "enter");
+    }
+    assert_eq!(sent_messages(&commands), lines);
+}
+
+#[gpui_kit::test]
+fn issue_588_hint_names_the_field_and_the_defaults(cx: &mut TestAppContext) {
+    let mut state = state_with_template("/ask", "{{question}} {{clipboard}}");
+    let status = shale_core::PromptTemplate::new("/status", "Status", "Status on {{date}}.");
+    state.prompt_library.upsert(status).unwrap();
+    let (handle, view, _commands) = mount_window(cx, state);
+    for (line, expected) in [
+        (
+            "/explain fn main() {}",
+            "Enter sends /explain (code: your text, language: Rust, audience: senior engineer). \
+             Esc keeps your line as text.",
+        ),
+        (
+            "/ask why",
+            "Enter opens /ask (question: your text). Esc keeps your line as text.",
+        ),
+        (
+            "/status now",
+            "/status has no field for your text. Esc keeps your line as text.",
+        ),
+    ] {
+        type_line(cx, handle, &view, line);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let hint = window.find("composer-template-hint");
+            assert_eq!(hint.label().unwrap(), expected);
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn issue_588_clipboard_text_is_shown_before_anything_is_sent(cx: &mut TestAppContext) {
+    let body = "{{question}}\nContext: {{clipboard}}";
+    let (handle, view, commands) = mount_window(cx, state_with_template("/ask", body));
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string("hunter2".into()));
+    })
+    .unwrap();
+    enter_line(cx, handle, &view, "/ask why does this fail");
+    assert!(sent_messages(&commands).is_empty());
+    cx.update_window(handle.into(), |_, window, cx| {
+        let fields = view.read(cx).active_prompt_var_inputs();
+        assert_eq!(fields.len(), 2, "question and clipboard");
+        assert_eq!(fields[0].read(cx).value().as_ref(), "why does this fail");
+        assert_eq!(fields[1].read(cx).value().as_ref(), "hunter2");
+        fields[1].update(cx, |s, cx| s.set_value("", window, cx));
+        window.click("prompt-var-insert-btn", cx);
+        // Text removed from the field must not come back from the clipboard.
+        assert_eq!(
+            view.read(cx).composer_input().read(cx).value().as_ref(),
+            "why does this fail\nContext: {{clipboard}}"
+        );
+    })
+    .unwrap();
+    assert!(sent_messages(&commands).is_empty());
+}
+
+#[gpui_kit::test]
+fn issue_585_template_fields_survive_a_change_of_chat(cx: &mut TestAppContext) {
+    let (handle, view, commands) = mount_window(cx, demo_showcase_state());
+    enter_line(cx, handle, &view, "/fix it panics");
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("sidebar-new-chat", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("shale-prompt-var-bar").is_some());
+    })
+    .unwrap();
+
+    // Another template must not replace the filled fields.
+    enter_line(cx, handle, &view, "/review");
+    // An ordinary draft is kept below the prompt when the fields are inserted.
+    enter_line(cx, handle, &view, "unrelated");
+    type_line(cx, handle, &view, "also this");
+    cx.update_window(handle.into(), |_, window, cx| {
+        let fields = view.read(cx).active_prompt_var_inputs();
+        assert_eq!(fields[0].read(cx).value().as_ref(), "it panics");
+        window.render_frame(cx);
+        window.click("prompt-var-insert-btn", cx);
+        let prompt = view.read(cx).composer_input().read(cx).value().to_string();
+        assert!(prompt.contains("it panics"), "{prompt}");
+        assert!(prompt.ends_with("\n\nalso this"), "{prompt}");
+    })
+    .unwrap();
+    let used = commands.lock().unwrap();
+    assert!(!used.iter().any(|c| matches!(
+        c,
+        AppCommand::RecordPromptTemplateUse { command } if command == "/review"
+    )));
+}
+
+#[gpui_kit::test]
+fn issue_585_many_long_template_fields_stay_inside_a_small_window(cx: &mut TestAppContext) {
+    let mut state = state_with_template("/form", "{{a}} {{b}} {{c}} {{d}} {{e}} {{f}}");
+    state.sidebar_collapsed = false;
+    let (handle, view, _commands) = mount_window_with_size(cx, state, size(px(900.), px(600.)));
+    enter_line(cx, handle, &view, "/form");
+    cx.update_window(handle.into(), |_, window, cx| {
+        for field in view.read(cx).active_prompt_var_inputs() {
+            field.update(cx, |s, cx| s.set_value("x\n".repeat(8), window, cx));
+        }
+        window.render_frame(cx);
+        window.render_frame(cx);
+        let fields = window.find("prompt-var-fields").bounds();
+        assert!(fields.size.height <= px(181.), "{fields:?}");
+        assert!(window.find("shale-prompt-var-bar").bounds().top() >= px(0.));
+        assert!(window.find("composer-toolbar").bounds().bottom() <= px(600.));
+
+        // Shift+Tab goes to the last field, which has to scroll into view.
+        window.press("shift-tab", cx);
+        window.render_frame(cx);
+        window.render_frame(cx);
+        let last = window.find("prompt-var-input-5").bounds();
+        assert!(
+            last.bottom() <= fields.bottom() + px(1.),
+            "{last:?} {fields:?}"
+        );
+    })
+    .unwrap();
 }

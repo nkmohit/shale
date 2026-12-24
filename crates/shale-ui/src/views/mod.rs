@@ -60,7 +60,7 @@ use crate::state::{
 };
 use crate::theme::{
     ShalePalette, apply_shale_dark, apply_shale_light, apply_shale_theme_with_typography,
-    apply_typography_settings, builtin_all_themes, is_high_contrast_theme_name,
+    apply_typography_settings, builtin_all_themes, is_high_contrast_theme_name, platform_shortcut,
 };
 
 /// Callback invoked when the user requests opening a new independent workspace window
@@ -131,6 +131,8 @@ pub(crate) struct ActivePromptVarFill {
     pub(crate) builtins: PromptBuiltinContext,
     /// `/command text` line that opened the strip, put back into the composer on cancel.
     pub(crate) typed_line: String,
+    /// Scrolls the fields when they do not all fit.
+    pub(crate) fields_scroll: ScrollHandle,
 }
 
 /// What sending a composer line that may be `/command text` should do.
@@ -141,6 +143,32 @@ enum SlashSubmission {
     Expanded { command: String, text: String },
     /// Nothing to send yet: the template went to the composer or its fields need the user.
     Handled,
+}
+
+/// Picks the field of `asked` that takes the text of a `/command text` line: the first one
+/// without a default, or else the first one.
+fn argument_field(asked: &[PromptVariable]) -> Option<&PromptVariable> {
+    asked
+        .iter()
+        .filter(|v| v.default_value.is_none())
+        // The template's own fields come before built-ins that happen to have no value.
+        .min_by_key(|v| v.is_builtin)
+        .or(asked.first())
+}
+
+fn uses_clipboard(template: &PromptTemplate) -> bool {
+    template.variables().iter().any(|v| v.name == "clipboard")
+}
+
+/// Puts a default value on one line and cuts it to a length that fits the composer hint.
+fn shorten_for_hint(value: &str) -> String {
+    const MAX_CHARS: usize = 40;
+    let line = value.split_whitespace().collect::<Vec<_>>().join(" ");
+    if line.chars().count() <= MAX_CHARS {
+        return line;
+    }
+    let start: String = line.chars().take(MAX_CHARS).collect();
+    format!("{}…", start.trim_end())
 }
 
 /// Root GPUI workspace view.
@@ -169,9 +197,10 @@ pub struct ShaleRootView {
     pub(crate) rename_input: Entity<InputState>,
     pub(crate) composer_input: Entity<TextareaState>,
     pub(crate) active_prompt_vars: Option<ActivePromptVarFill>,
-    /// Text the last template put into the composer. Sending it unchanged must not read it as a
-    /// `/command` again: it may start with clipboard text.
-    expanded_prompt: Option<String>,
+    /// Composer text that is sent as it stands, even when it starts with a template command:
+    /// a filled-in template, which may start with clipboard text, or a line that the user kept
+    /// as text with `Esc`.
+    plain_text_draft: Option<String>,
     pub(crate) arena_composer_input: Entity<TextareaState>,
     pub(crate) quick_ask_input: Entity<InputState>,
     pub(crate) palette_input: Entity<InputState>,
@@ -875,11 +904,8 @@ impl ShaleRootView {
             }
             let shift = ks.modifiers.shift;
             let _ = weak_self.update(cx, |this, cx| {
-                if this.active_prompt_vars.is_some() {
-                    if this.state.mode == AppMode::Chat
-                        && !this.has_modal_overlay_open()
-                        && this.is_prompt_var_input_focused(window, cx)
-                    {
+                if this.is_prompt_var_input_focused(window, cx) {
+                    if this.state.mode == AppMode::Chat && !this.has_modal_overlay_open() {
                         match key {
                             "tab" => {
                                 this.cycle_prompt_var_focus(shift, window, cx);
@@ -920,8 +946,8 @@ impl ShaleRootView {
                         "escape" => {
                             this.state.slash_menu_open = false;
                             this.state.slash_menu_selected = 0;
+                            this.keep_draft_as_text(cx);
                             cx.stop_propagation();
-                            cx.notify();
                         }
                         _ => {}
                     }
@@ -952,6 +978,19 @@ impl ShaleRootView {
                             cx.notify();
                         }
                         _ => {}
+                    }
+                    return;
+                }
+                if key == "escape"
+                    && this.state.mode == AppMode::Chat
+                    && !this.state.pending_over_budget_confirm
+                {
+                    let composer = this.composer_input.read(cx);
+                    if composer.focus_handle(cx).is_focused(window)
+                        && this.template_draft_hint(&composer.value()).is_some()
+                    {
+                        this.keep_draft_as_text(cx);
+                        cx.stop_propagation();
                     }
                 }
             });
@@ -991,7 +1030,7 @@ impl ShaleRootView {
             rename_input,
             composer_input,
             active_prompt_vars: None,
-            expanded_prompt: None,
+            plain_text_draft: None,
             arena_composer_input,
             quick_ask_input,
             palette_input,
@@ -1455,11 +1494,8 @@ impl ShaleRootView {
         self.close_model_picker(window, cx);
         self.state.global_search_open = false;
         self.state.keyboard_cheatsheet_open = false;
-        if mode != AppMode::Chat {
-            self.active_prompt_vars = None;
-            if self.state.in_chat_find_open {
-                self.close_in_chat_find_state(cx);
-            }
+        if mode != AppMode::Chat && self.state.in_chat_find_open {
+            self.close_in_chat_find_state(cx);
         }
         if mode == AppMode::Arena {
             self.state.sync_default_arena_slots();
@@ -3171,18 +3207,22 @@ impl ShaleRootView {
         template: &PromptTemplate,
         cx: &gpui_kit::App,
     ) -> PromptBuiltinContext {
-        let clipboard = template
-            .variables()
-            .iter()
-            .any(|v| v.name == "clipboard")
+        let clipboard = uses_clipboard(template)
             .then(|| cx.read_from_clipboard())
             .flatten()
             .and_then(|item| item.text())
             .filter(|s| !s.is_empty());
+        PromptBuiltinContext {
+            clipboard,
+            ..self.prompt_builtins_without_clipboard()
+        }
+    }
+
+    fn prompt_builtins_without_clipboard(&self) -> PromptBuiltinContext {
         let model = (!self.state.active_model_id.trim().is_empty())
             .then(|| self.state.active_model_id.clone());
         PromptBuiltinContext {
-            clipboard,
+            clipboard: None,
             date: Some(self.state.format_prompt_date(chrono::Utc::now())),
             model,
             selection: None,
@@ -3232,12 +3272,74 @@ impl ShaleRootView {
                 format!("{command} still contains {missing}. Replace it before you send."),
             );
         }
-        self.expanded_prompt = Some(rendered.text.trim().to_owned());
+        self.plain_text_draft = Some(rendered.text.trim().to_owned());
         self.composer_input.update(cx, |s, cx| {
             s.set_value(rendered.text, window, cx);
             s.focus(window, cx);
         });
         cx.notify();
+    }
+
+    /// Marks the current draft as plain text: sending it does not run a template, even when its
+    /// first word is a template command. Any later change to the text ends this.
+    pub(crate) fn keep_draft_as_text(&mut self, cx: &mut Context<Self>) {
+        self.plain_text_draft = Some(self.composer_input.read(cx).value().trim().to_owned());
+        cx.notify();
+    }
+
+    /// Describes what sending `draft` does when its first word runs a template, or returns `None`
+    /// when `draft` is sent as typed or the command picker already shows the choice.
+    pub(crate) fn template_draft_hint(&self, draft: &str) -> Option<String> {
+        let draft = draft.trim();
+        if self.state.slash_menu_open || self.plain_text_draft.as_deref() == Some(draft) {
+            return None;
+        }
+        let (command, argument) = parse_slash_invocation(draft)?;
+        let template = self.state.prompt_library.get(&command)?;
+        // Assumes that there is clipboard text: reading it on every frame would be slow.
+        let builtins = PromptBuiltinContext {
+            clipboard: Some(String::new()),
+            ..self.prompt_builtins_without_clipboard()
+        };
+        let asked = template.variables_to_ask(&builtins);
+        if asked.is_empty() && !argument.is_empty() && !uses_clipboard(template) {
+            return Some(format!(
+                "{command} has no field for your text. Esc keeps your line as text."
+            ));
+        }
+        let field = argument_field(&asked).filter(|_| !argument.is_empty());
+        let mut verb = "opens";
+        let mut details = String::new();
+        if let Some(field) = field {
+            let others = || asked.iter().filter(|v| v.name != field.name);
+            if field.default_value.is_none()
+                && others().all(|v| v.default_value.is_some())
+                && !uses_clipboard(template)
+            {
+                verb = "sends";
+            }
+            let defaults = others().filter_map(|v| {
+                let default = v.default_value.as_deref()?;
+                Some(format!(", {}: {}", v.name, shorten_for_hint(default)))
+            });
+            details = format!(
+                " ({}: your text{})",
+                field.name,
+                defaults.collect::<String>()
+            );
+        }
+        let send_key = self.send_key_label();
+        Some(format!(
+            "{send_key} {verb} {command}{details}. Esc keeps your line as text."
+        ))
+    }
+
+    /// Returns the key that sends the composer in the current send mode.
+    pub(crate) fn send_key_label(&self) -> &'static str {
+        match self.state.send_mode {
+            SendMode::EnterSends => "Enter",
+            SendMode::ModEnterSends => platform_shortcut("⌘↵", "Ctrl+Enter"),
+        }
     }
 
     /// Counts one use of the template behind `command`.
@@ -3247,40 +3349,36 @@ impl ShaleRootView {
     }
 
     /// Runs a template that got no text: inserts it, or opens the strip when it has fields.
+    /// `typed_line` is what the user typed to run it.
     fn run_prompt_template(
         &mut self,
         template: PromptTemplate,
+        typed_line: String,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.record_prompt_use(template.command.clone());
         let builtins = self.build_prompt_builtin_context(&template, cx);
         if template.variables_to_ask(&builtins).is_empty() {
+            self.record_prompt_use(template.command.clone());
             let rendered = template.render_with_context(&BTreeMap::new(), &builtins);
             self.insert_expanded_prompt(&template.command, rendered, window, cx);
         } else {
-            self.open_prompt_var_fill(
-                template,
-                builtins,
-                &BTreeMap::new(),
-                String::new(),
-                window,
-                cx,
-            );
+            self.open_prompt_var_fill(template, builtins, &BTreeMap::new(), typed_line, window, cx);
         }
     }
 
     /// Decides what sending `content` does when it may be a `/command text` line.
     ///
     /// The text fills the first field without a default, and the prompt is sent if that was the
-    /// only one. Otherwise the strip opens so the user can check or complete the fields.
+    /// only one. Otherwise the strip opens so the user can check or complete the fields. It also
+    /// opens when the prompt contains clipboard text, which the user has not seen yet.
     fn resolve_slash_submission(
         &mut self,
         content: &str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> SlashSubmission {
-        if self.expanded_prompt.as_deref() == Some(content) {
+        if self.plain_text_draft.as_deref() == Some(content) {
             return SlashSubmission::AsTyped;
         }
         let Some((command, argument)) = parse_slash_invocation(content) else {
@@ -3291,18 +3389,13 @@ impl ShaleRootView {
         };
         self.state.slash_menu_open = false;
         if argument.is_empty() {
-            self.run_prompt_template(template, window, cx);
+            self.run_prompt_template(template, content.to_owned(), window, cx);
             return SlashSubmission::Handled;
         }
 
-        let builtins = self.build_prompt_builtin_context(&template, cx);
+        let mut builtins = self.build_prompt_builtin_context(&template, cx);
         let asked = template.variables_to_ask(&builtins);
-        // The template's own fields come before built-ins that happen to have no value.
-        let required = asked
-            .iter()
-            .filter(|v| v.default_value.is_none())
-            .min_by_key(|v| v.is_builtin);
-        let Some(field) = required.or(asked.first()) else {
+        let Some(field) = argument_field(&asked) else {
             self.state.push_notification(
                 NotificationLevel::Warning,
                 "Message not sent",
@@ -3311,21 +3404,26 @@ impl ShaleRootView {
             cx.notify();
             return SlashSubmission::Handled;
         };
-        let values = BTreeMap::from([(field.name.clone(), argument.to_owned())]);
+        let mut values = BTreeMap::from([(field.name.clone(), argument.to_owned())]);
+        // As a value instead of a built-in, the clipboard text gets a field of its own.
+        let clipboard = builtins.clipboard.take();
+        let has_clipboard_text = clipboard.is_some();
+        values.extend(clipboard.map(|text| ("clipboard".to_owned(), text)));
         let rendered = template.render_with_context(&values, &builtins);
-        if required.is_some() && rendered.is_complete() {
+        if field.default_value.is_none() && !has_clipboard_text && rendered.is_complete() {
             return SlashSubmission::Expanded {
                 command,
                 text: rendered.text.trim().to_owned(),
             };
         }
-        self.record_prompt_use(command);
         self.open_prompt_var_fill(template, builtins, &values, content.to_owned(), window, cx);
         SlashSubmission::Handled
     }
 
     /// Opens the inline template variable fill strip inside the Composer card, with `values`
-    /// already filled in.
+    /// already filled in, and counts one use of the template.
+    ///
+    /// Does nothing but tell the user when another template still holds text they typed.
     fn open_prompt_var_fill(
         &mut self,
         template: PromptTemplate,
@@ -3335,7 +3433,22 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let variables = template.variables_to_ask(&builtins);
+        if let Some(open_command) = self.edited_prompt_var_command(cx) {
+            self.state.push_notification(
+                NotificationLevel::Warning,
+                "Another template is open",
+                format!(
+                    "Insert or cancel {open_command} before you open {}.",
+                    template.command
+                ),
+            );
+            cx.notify();
+            return;
+        }
+        self.record_prompt_use(template.command.clone());
+        let mut variables = template.variables();
+        let asked = template.variables_to_ask(&builtins);
+        variables.retain(|v| values.contains_key(&v.name) || asked.contains(v));
         let mut inputs = Vec::with_capacity(variables.len());
         for var in &variables {
             let placeholder = match &var.default_value {
@@ -3369,6 +3482,8 @@ impl ShaleRootView {
         if let Some(input) = inputs.get(first_to_fill) {
             input.update(cx, |s, cx| s.focus(window, cx));
         }
+        let fields_scroll = ScrollHandle::new();
+        fields_scroll.scroll_to_item(first_to_fill);
 
         self.composer_input
             .update(cx, |s, cx| s.set_value("", window, cx));
@@ -3378,8 +3493,24 @@ impl ShaleRootView {
             inputs,
             builtins,
             typed_line,
+            fields_scroll,
         });
         cx.notify();
+    }
+
+    /// Returns the command of the open template when one of its fields holds text that is not
+    /// just the field's default.
+    fn edited_prompt_var_command(&self, cx: &gpui_kit::App) -> Option<String> {
+        let active = self.active_prompt_vars.as_ref()?;
+        let edited = active
+            .variables
+            .iter()
+            .zip(&active.inputs)
+            .any(|(var, input)| {
+                let value = input.read(cx).value();
+                !value.is_empty() && var.default_value.as_deref() != Some(value.as_ref())
+            });
+        edited.then(|| active.template.command.clone())
     }
 
     /// Moves focus between inline template variable inputs (`Tab` / `Shift+Tab`).
@@ -3407,15 +3538,22 @@ impl ShaleRootView {
         };
         if let Some(target) = active.inputs.get(next) {
             target.update(cx, |s, cx| s.focus(window, cx));
+            active.fields_scroll.scroll_to_item(next);
         }
         cx.notify();
     }
 
-    /// Expands the active template with filled variable values + built-ins into `composer_input`.
+    /// Expands the active template with filled variable values + built-ins into `composer_input`,
+    /// above any text typed there while the strip was open.
     pub(crate) fn commit_prompt_var_fill(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(active) = self.active_prompt_vars.take() else {
+        let Some(mut active) = self.active_prompt_vars.take() else {
             return;
         };
+        // The model may have changed while the strip was open, for example with the chat.
+        let current_model = self.prompt_builtins_without_clipboard().model;
+        if active.builtins.model.is_some() && current_model.is_some() {
+            active.builtins.model = current_model;
+        }
         let mut values = BTreeMap::new();
         for (var, input) in active.variables.iter().zip(active.inputs.iter()) {
             let val = input.read(cx).value().to_string();
@@ -3423,9 +3561,13 @@ impl ShaleRootView {
                 values.insert(var.name.clone(), val);
             }
         }
-        let rendered = active
+        let mut rendered = active
             .template
             .render_with_context(&values, &active.builtins);
+        let draft = self.composer_input.read(cx).value();
+        if !draft.trim().is_empty() {
+            rendered.text = format!("{}\n\n{draft}", rendered.text.trim_end());
+        }
         self.insert_expanded_prompt(&active.template.command, rendered, window, cx);
     }
 
@@ -3522,7 +3664,9 @@ impl ShaleRootView {
                     _ => {}
                 }
             }
-            SlashMenuItem::Prompt(tpl) => self.run_prompt_template(tpl, window, cx),
+            SlashMenuItem::Prompt(tpl) => {
+                self.run_prompt_template(tpl, val.to_string(), window, cx);
+            }
         }
         cx.notify();
     }
@@ -4138,7 +4282,6 @@ impl ShaleRootView {
         if !self.state.standalone_quick_ask {
             self.state.pending_conversation_id = Some(conversation_id);
             self.state.highlighted_message_id = None;
-            self.active_prompt_vars = None;
         }
         self.emit_command(AppCommand::PromoteQuickAsk {
             conversation_id: Some(conversation_id),
@@ -4727,7 +4870,6 @@ impl ShaleRootView {
         self.state.mode = AppMode::Chat;
         if self.state.active_tree.as_ref().map(|t| t.conversation().id) != Some(conv_id) {
             self.state.highlighted_message_id = None;
-            self.active_prompt_vars = None;
         }
         self.emit_command(AppCommand::SelectConversation {
             conversation_id: conv_id,
@@ -5352,7 +5494,6 @@ impl ShaleRootView {
 
     pub(crate) fn create_new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_quick_ask_state(cx);
-        self.active_prompt_vars = None;
         self.state.mode = AppMode::Chat;
         self.state.active_tree = None;
         self.state.invalidate_active_path_cache();
@@ -5412,7 +5553,7 @@ impl ShaleRootView {
         if let Some(command) = used_template {
             self.record_prompt_use(command);
         }
-        self.expanded_prompt = None;
+        self.plain_text_draft = None;
         self.state.slash_menu_open = false;
         self.state.mention_menu_open = false;
         self.state.mention_trigger = None;
@@ -6111,8 +6252,7 @@ impl Render for ShaleRootView {
                     this.dismiss_quick_ask(window, cx);
                     return;
                 }
-                let had_modal_overlay = this.has_modal_overlay_open();
-                let dismissed_transient = this.state.command_palette_open
+                let dismissed_other = this.state.command_palette_open
                     || this.state.model_picker_target.is_some()
                     || this.state.quick_ask_open
                     || this.state.global_search_open
@@ -6127,8 +6267,12 @@ impl Render for ShaleRootView {
                     || this.state.renaming_folder_id.is_some()
                     || this.state.renaming_conversation_id.is_some()
                     || this.state.active_thread_menu_id.is_some()
-                    || this.state.in_chat_find_open
-                    || (!had_modal_overlay && this.active_prompt_vars.is_some());
+                    || this.state.in_chat_find_open;
+                // Only when `Esc` had nothing else to close, so that it cannot also discard fields.
+                let cancels_prompt_fields = !dismissed_other
+                    && this.state.mode == AppMode::Chat
+                    && this.active_prompt_vars.is_some();
+                let dismissed_transient = dismissed_other || cancels_prompt_fields;
                 this.close_command_palette(window, cx);
                 this.close_model_picker(window, cx);
                 this.state.global_search_open = false;
@@ -6141,7 +6285,7 @@ impl Render for ShaleRootView {
                 this.state.context_budget_popover_open = false;
                 this.state.pending_over_budget_confirm = false;
                 this.state.pending_arena_over_budget_confirm = false;
-                if !had_modal_overlay && this.active_prompt_vars.is_some() {
+                if cancels_prompt_fields {
                     this.cancel_prompt_var_fill(window, cx);
                 }
                 let was_creating_folder = this.state.creating_folder;
