@@ -79,6 +79,7 @@ pub(super) async fn recover_panicked_stream(
             conversation_id,
             message_id,
             error: error.clone(),
+            usage: message.usage,
         },
         status => CoreEvent::StreamFinished {
             conversation_id,

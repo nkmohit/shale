@@ -523,12 +523,11 @@ async fn load_branch_snapshot(
     }
 
     let cached = state.cached_tree_clone(conversation_id);
-    let store = Arc::clone(&state.store);
     let state_for_overlay = Arc::clone(&state);
     let snapshot = tokio::task::spawn_blocking(move || {
         let mut tree = match cached {
             Some(tree) => tree,
-            None => store.load_tree(conversation_id)?,
+            None => state_for_overlay.load_tree_blocking(conversation_id)?,
         };
         state_for_overlay.overlay_live_stream_onto_tree(conversation_id, &mut tree);
         let active_leaf = tree.conversation().active_leaf;

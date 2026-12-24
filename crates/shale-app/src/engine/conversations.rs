@@ -226,6 +226,7 @@ pub(super) async fn handle_delete_conversation(
             if let Ok(mut pending) = state.pending_message_deletions.lock() {
                 pending.retain(|&(id, _)| id != conversation_id);
             }
+            state.forget_unsaved_replies(conversation_id).await;
             state.emit(CoreEvent::ConversationDeleted { conversation_id });
         }
         Ok(Err(err)) => {
@@ -615,6 +616,7 @@ pub(super) async fn handle_delete_message(
     .await
     {
         Ok(Ok(Some((active_leaf, retitled, removed)))) => {
+            state.forget_unsaved_messages(&removed).await;
             if let Ok(mut deleted) = state.deleted_messages.lock() {
                 deleted.extend(removed);
             }

@@ -246,6 +246,7 @@ async fn finish_turn(
             conversation_id,
             message_id,
             error,
+            ..
         } if conversation_id == conversation => {
             assert!(should_fail, "{error}");
             Some(message_id)

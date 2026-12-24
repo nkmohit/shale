@@ -565,6 +565,7 @@ mod tests {
             conversation_id: second_id,
             message_id: second_reply,
             error: "HTTP 500".into(),
+            usage: None,
         });
         assert!(state.announced_reply_ids.is_empty());
     }
@@ -597,6 +598,7 @@ mod tests {
             conversation_id,
             message_id,
             error: "HTTP 401".into(),
+            usage: None,
         });
         assert_eq!(draw(&mut state).1, "Stream error: HTTP 401");
     }
@@ -608,6 +610,7 @@ mod tests {
             conversation_id,
             message_id,
             error: "API key is not configured".into(),
+            usage: None,
         });
         let expected = (
             String::new(),
@@ -627,6 +630,7 @@ mod tests {
             conversation_id,
             message_id,
             error: "HTTP 500".into(),
+            usage: None,
         });
         draw(&mut state);
         assert_eq!(draw(&mut state).0, "");

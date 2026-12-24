@@ -2091,6 +2091,16 @@ pub enum CoreEvent {
         conversation_id: ConversationId,
         message_id: MessageId,
         error: String,
+        /// Usage of the tool rounds that finished before the failure, which were billed.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<TokenUsage>,
+    },
+    /// A finished reply could not be written to storage and is kept only in memory
+    /// (`saved: false`), or was written by a later attempt (`saved: true`).
+    ReplySaveStateChanged {
+        conversation_id: ConversationId,
+        message_id: MessageId,
+        saved: bool,
     },
     /// A new multi-model arena session has started.
     ArenaStarted { session: Box<ArenaSession> },

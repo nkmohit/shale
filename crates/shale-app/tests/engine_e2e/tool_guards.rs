@@ -231,6 +231,7 @@ async fn length_truncated_tool_call_is_not_executed() {
             conversation_id,
             message_id,
             error,
+            ..
         } if conversation_id == conv_id => {
             assert!(
                 error.contains("token limit"),
@@ -453,6 +454,7 @@ async fn content_filter_tool_call_is_not_executed() {
             conversation_id,
             message_id,
             error,
+            ..
         } if conversation_id == conv_id => {
             assert!(
                 error.contains("content filter"),
@@ -888,6 +890,7 @@ async fn anthropic_context_window_exceeded_tool_call_is_not_executed() {
             conversation_id,
             message_id,
             error,
+            ..
         } if conversation_id == conv_id => {
             assert!(
                 error.contains("token limit"),

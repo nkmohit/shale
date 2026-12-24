@@ -142,7 +142,6 @@ async fn handle_export_conversation(
         return;
     }
     let cached = state.cached_tree_clone(conversation_id);
-    let store = Arc::clone(&state.store);
     let state_for_overlay = Arc::clone(state);
     let export_dir_override = state.config.export_dir_override.clone();
     let flatpak_sandbox = state.config.flatpak_sandbox;
@@ -173,7 +172,7 @@ async fn handle_export_conversation(
         }
         let mut tree = match cached {
             Some(tree) => tree,
-            None => store.load_tree(conversation_id)?,
+            None => state_for_overlay.load_tree_blocking(conversation_id)?,
         };
         if cancel_flag.load(Ordering::Acquire) {
             return Ok(ExportOutcome::Cancelled);

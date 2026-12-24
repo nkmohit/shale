@@ -309,13 +309,34 @@ pub(super) async fn handle_continue_reply(state: &Arc<EngineState>, req: Continu
         )
         .await;
 
+    // Checkpoints only append to the row. A reply that is not saved yet has to be stored as a
+    // whole first, or a crash would lose the text in between.
+    let unsaved_state = Arc::clone(state);
+    let saved = tokio::task::spawn_blocking(move || {
+        unsaved_state.save_unsaved_reply_blocking(assistant_message_id)
+    })
+    .await;
+    let save_error = match saved {
+        Ok(Ok(_)) => None,
+        Ok(Err(err)) => Some(err.to_string()),
+        Err(err) => Some(err.to_string()),
+    };
+    if let Some(err) = save_error {
+        state.notify(
+            NotificationLevel::Error,
+            "Continue Failed",
+            format!("This reply could not be saved yet: {err}"),
+        );
+        return;
+    }
+
     let (cached, stamp) = state.take_cached_tree(conversation_id);
     let store = Arc::clone(&state.store);
     let task_state = Arc::clone(state);
     let prep = tokio::task::spawn_blocking(move || {
         let mut tree = match cached {
             Some(tree) => tree,
-            None => store.load_tree(conversation_id)?,
+            None => task_state.load_tree_blocking(conversation_id)?,
         };
         reconcile_tree_in_progress_messages(&task_state, &mut tree)?;
         let message = tree.get(assistant_message_id).cloned().ok_or_else(|| {
