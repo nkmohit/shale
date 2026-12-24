@@ -980,16 +980,21 @@ fn render_message_row(
                     .icon(IconName::RefreshCw)
                     .tooltip("Regenerate response")
                     .on_click(move |_, _, cx| {
-                        view_regen.update(cx, |this, _cx| {
+                        view_regen.update(cx, |this, cx| {
                             let use_knowledge = this.state.knowledge_rag_enabled
                                 && this.state.knowledge_folders.iter().any(|f| f.enabled);
-                            let Some((provider_id, provider, model_id)) = this
+                            let Some(target) = this
                                 .state
                                 .active_tree
                                 .as_ref()
                                 .and_then(|t| t.get(msg_id))
                                 .map(|m| this.state.regenerate_target(m))
                             else {
+                                return;
+                            };
+                            let Some((provider_id, provider, model_id)) = target else {
+                                this.state.notify_no_local_image_model();
+                                cx.notify();
                                 return;
                             };
                             this.emit_command(AppCommand::Regenerate {

@@ -5458,15 +5458,15 @@ impl ShaleRootView {
                 return;
             }
             let Some(image_target) = self.state.composer_image_target() else {
-                self.state.push_notification(
-                    NotificationLevel::Warning,
-                    "No Image Model",
-                    if self.state.stays_on_this_computer() {
-                        "This preset keeps your chat on this computer, and no local image model is available. Select another preset to use a hosted one."
-                    } else {
-                        "Add a key for a provider with image models in Settings → Providers, then refresh its models."
-                    },
-                );
+                if self.state.stays_on_this_computer() {
+                    self.state.notify_no_local_image_model();
+                } else {
+                    self.state.push_notification(
+                        NotificationLevel::Warning,
+                        "No Image Model",
+                        "Add a key for a provider with image models in Settings → Providers, then refresh its models.",
+                    );
+                }
                 cx.notify();
                 return;
             };

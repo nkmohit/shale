@@ -2902,27 +2902,43 @@ impl ShaleUiState {
     /// This is the active model, except that a reply produced by an image model goes
     /// back to that model. `/image` does not change the active model, so using it here
     /// would answer the image prompt with text.
+    ///
+    /// Returns `None` if that model is hosted and the active preset keeps the chat on this
+    /// computer. Nothing may be sent then: see
+    /// [`notify_no_local_image_model`](Self::notify_no_local_image_model).
     #[must_use]
     pub fn regenerate_target(
         &self,
         message: &Message,
-    ) -> (Option<ProviderId>, ProviderKind, String) {
+    ) -> Option<(Option<ProviderId>, ProviderKind, String)> {
         if let (Some(provider), Some(model_id)) = (message.provider_id, message.model_id.as_deref())
             && self.is_image_model(provider, model_id)
             && !self.is_image_model(self.active_provider, &self.active_model_id)
         {
+            if !provider.is_local() && self.stays_on_this_computer() {
+                return None;
+            }
             let provider_id = self
                 .model_picker_options()
                 .into_iter()
                 .find(|opt| opt.provider == provider && opt.model_id == model_id)
                 .and_then(|opt| opt.provider_id);
-            return (provider_id, provider, model_id.to_owned());
+            return Some((provider_id, provider, model_id.to_owned()));
         }
-        (
+        Some((
             self.active_provider_id,
             self.active_provider,
             self.active_model_id.clone(),
-        )
+        ))
+    }
+
+    /// Tells the user why a preset that keeps the chat on this computer makes no picture.
+    pub fn notify_no_local_image_model(&mut self) {
+        self.push_notification(
+            NotificationLevel::Warning,
+            "No Image Model",
+            "This preset keeps your chat on this computer, and no local image model is available. Select another preset to use a hosted one.",
+        );
     }
 
     /// Returns the image model that answered user message `message_id` on the active
