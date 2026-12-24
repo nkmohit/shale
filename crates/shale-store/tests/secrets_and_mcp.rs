@@ -424,7 +424,7 @@ fn write_private_file_unique_gives_parallel_writers_different_files() {
 fn untrusted_files_are_marked_as_downloaded_and_replace_nothing() {
     let dir = tempdir().unwrap();
     let target = dir.path().join("artifact.js");
-    shale_store::write_private_file_atomic(&target, b"old").unwrap();
+    std::fs::write(&target, b"old").unwrap();
     let taken = target;
     let target = shale_store::write_untrusted_file_unique(&taken, b"alert(1)").unwrap();
     assert_eq!(target, dir.path().join("artifact (2).js"));
