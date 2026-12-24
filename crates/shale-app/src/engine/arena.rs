@@ -2,7 +2,6 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use futures::StreamExt as _;
 use shale_core::{
     ArenaColumn, ArenaSession, ArenaSessionId, ArenaTarget, ConversationId, CoreEvent,
     MAX_ARENA_COLUMNS, Message, MessageStatus, ModelPricing, NotificationLevel, ResponseLatency,
@@ -14,6 +13,7 @@ use shale_providers::{
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
+use super::streaming::next_stream_event;
 use super::turns::resolve_partial_usage;
 use super::*;
 
@@ -274,14 +274,10 @@ pub(super) async fn run_arena_column(
     let mut first_token_ms = None;
 
     let status = loop {
-        let item = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => break MessageStatus::Cancelled,
-            next_item = stream.next() => match next_item {
-                Some(item) => item,
-                None if cancel.is_cancelled() => break MessageStatus::Cancelled,
-                None => break MessageStatus::Complete,
-            },
+        let item = match next_stream_event(&mut stream, &cancel).await {
+            Some(item) => item,
+            None if cancel.is_cancelled() => break MessageStatus::Cancelled,
+            None => break MessageStatus::Complete,
         };
         match item {
             Ok(CoalescedEvent::Delta(delta)) => {
@@ -312,8 +308,17 @@ pub(super) async fn run_arena_column(
                 final_latency = Some(summary.latency);
                 final_cost = summary.cost_usd;
             }
-            // The summary's latency already accounts for it.
-            Ok(CoalescedEvent::OutputStarted) => {}
+            Ok(CoalescedEvent::TextWasReasoning) => {
+                if let Ok(mut arenas) = state.active_arenas.lock()
+                    && let Some(run) = arenas.get_mut(&session_id)
+                {
+                    run.session.move_text_to_reasoning(column_index);
+                }
+                state.emit(CoreEvent::ArenaTextWasReasoning {
+                    session_id,
+                    column_index,
+                });
+            }
             Ok(CoalescedEvent::ToolCall { .. }) => {}
             Err(ProviderError::Cancelled) => break MessageStatus::Cancelled,
             Err(_) if cancel.is_cancelled() => break MessageStatus::Cancelled,

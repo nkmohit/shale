@@ -191,6 +191,23 @@ fn quick_ask_enter_streams_in_place_stop_and_esc_cancel_and_mod_enter_promotes(
                 request_id: Some(1)
             }
         )));
+        // Text that was still held back when Stop was pressed arrives afterwards.
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::QuickAskDelta {
+                    request_id: 1,
+                    text_delta: " </thi".into(),
+                    reasoning_delta: None,
+                },
+                window,
+                cx,
+            );
+        });
+        assert_eq!(
+            view.read(cx).state().quick_ask.response,
+            "`Send` allows ownership transfer across threads. </thi"
+        );
+        assert!(!view.read(cx).state().quick_ask.is_streaming);
 
         // 3) Re-submit with Enter, complete streaming, then Cmd/Ctrl-Enter promotes with answer.
         qa_input.update(cx, |s, cx| s.focus(window, cx));

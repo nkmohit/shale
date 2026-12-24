@@ -1,16 +1,46 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
+use futures::StreamExt as _;
 use shale_core::{
     ConversationId, ConversationTree, CoreEvent, Message, MessageId, MessageStatus, ToolCallRecord,
+    move_text_to_reasoning,
 };
+use shale_providers::CoalescedStream;
 use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::mcp::upsert_tool_call_record;
 use super::tree_cache::reconcile_orphaned_streaming_messages;
 use super::*;
+
+/// Longest wait after Stop for text that the provider stream still holds.
+const STOP_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Returns the next event of a response, or `None` at its end.
+///
+/// After Stop, the provider stream ends by itself with
+/// [`ProviderError::Cancelled`](shale_providers::ProviderError::Cancelled). It is
+/// read up to that point, because it first releases text that was still in the
+/// coalescing window or waiting for the end of a `</think>` tag.
+pub(super) async fn next_stream_event(
+    stream: &mut CoalescedStream,
+    cancel: &CancellationToken,
+) -> Option<<CoalescedStream as futures::Stream>::Item> {
+    if !cancel.is_cancelled() {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {}
+            item = stream.next() => return item,
+        }
+    }
+    tokio::time::timeout(STOP_DRAIN_TIMEOUT, stream.next())
+        .await
+        .ok()
+        .flatten()
+}
 
 /// Live in-memory state for an actively streaming assistant message.
 pub(super) struct ActiveStream {
@@ -281,6 +311,44 @@ impl EngineState {
             reasoning_delta,
         });
         true
+    }
+
+    /// Moves live text from `content_start` on to the reasoning and tells the UI.
+    ///
+    /// Returns `true` if storage already holds some of that text, so the caller
+    /// must rewrite the stored message. The caller holds the stream's persist lock.
+    pub(super) fn move_stream_text_to_reasoning_and_emit(
+        &self,
+        conversation_id: ConversationId,
+        message_id: MessageId,
+        content_start: usize,
+    ) -> bool {
+        let Ok(mut reg) = self.streams.lock() else {
+            return false;
+        };
+        if reg.deleted_conversations.contains(&conversation_id) {
+            return false;
+        }
+        let mut must_rewrite = false;
+        if let Some(active) = reg.active.get_mut(&conversation_id)
+            && active.message_id == message_id
+        {
+            if active.suppress_events.load(Ordering::SeqCst) {
+                return false;
+            }
+            move_text_to_reasoning(&mut active.content, &mut active.reasoning, content_start);
+            must_rewrite = active.persisted_content_len > content_start;
+            if must_rewrite {
+                active.persisted_content_len = active.content.len();
+                active.persisted_reasoning_len = active.reasoning.as_deref().map_or(0, str::len);
+            }
+        }
+        self.emit(CoreEvent::StreamTextWasReasoning {
+            conversation_id,
+            message_id,
+            content_start,
+        });
+        must_rewrite
     }
 
     pub(super) fn record_tool_call_and_emit(

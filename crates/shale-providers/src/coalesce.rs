@@ -95,11 +95,11 @@ pub struct StreamSummary {
 /// Output items produced by [`coalesce_stream`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum CoalescedEvent {
-    /// The first token arrived, but its text is still held back
-    /// (see [`StreamPart::OutputStarted`]).
-    OutputStarted,
     /// A coalesced batch of text and/or reasoning deltas.
     Delta(CoalescedDelta),
+    /// All text of the earlier deltas was reasoning
+    /// (see [`StreamPart::TextWasReasoning`]).
+    TextWasReasoning,
     /// A complete tool call (flushed immediately after any preceding text).
     ToolCall {
         provider_call_id: String,
@@ -184,11 +184,6 @@ impl CoalesceState {
 
     fn handle_item(&mut self, item: Option<Result<StreamPart, ProviderError>>) {
         match item {
-            Some(Ok(StreamPart::OutputStarted)) => {
-                self.record_first_token();
-                self.flush_pending();
-                self.ready.push_back(Ok(CoalescedEvent::OutputStarted));
-            }
             Some(Ok(StreamPart::Text(s))) => {
                 if !s.is_empty() {
                     self.record_first_token();
@@ -202,6 +197,10 @@ impl CoalesceState {
                     self.pending_reasoning.push_str(&s);
                     self.arm_timer_if_needed();
                 }
+            }
+            Some(Ok(StreamPart::TextWasReasoning)) => {
+                self.flush_pending();
+                self.ready.push_back(Ok(CoalescedEvent::TextWasReasoning));
             }
             Some(Ok(StreamPart::ToolCall {
                 provider_call_id,
@@ -360,44 +359,37 @@ mod tests {
         }
     }
 
-    /// Text held back until a `</think>` must not make the response look slow to
-    /// start and then impossibly fast.
+    /// The correction must arrive between the text it is about and the answer,
+    /// even if all of them fall into one window.
     #[tokio::test]
-    async fn held_back_output_is_timed_from_its_first_token() {
-        let hold = Duration::from_millis(200);
-        let stream: PartStream = Box::pin(held_reply(hold));
-        let cfg = CoalesceConfig::new(ProviderKind::OpenAiCompatible, "deepseek-r1-0528");
+    async fn text_was_reasoning_keeps_its_place_between_deltas() {
+        let stream: PartStream = Box::pin(futures::stream::iter([
+            Ok(StreamPart::Text("step 1".into())),
+            Ok(StreamPart::TextWasReasoning),
+            Ok(StreamPart::Text("Answer".into())),
+            Ok(StreamPart::Finish(FinishReason::Stop)),
+        ]));
+        let cfg = CoalesceConfig::new(ProviderKind::OpenAiCompatible, "deepseek-r1-0528")
+            .with_window(Duration::from_secs(5));
         let events: Vec<CoalescedEvent> = coalesce_stream(stream, cfg)
             .map(Result::unwrap)
             .collect()
             .await;
 
-        assert_eq!(events[0], CoalescedEvent::OutputStarted);
-        let Some(CoalescedEvent::Finished(summary)) = events.last() else {
-            panic!("missing summary: {events:?}");
+        let delta = |text: &str| {
+            CoalescedEvent::Delta(CoalescedDelta {
+                text: text.into(),
+                reasoning: None,
+            })
         };
-        let latency = summary.latency;
-        let hold_ms = hold.as_millis() as u64;
-        assert!(latency.total_ms - latency.ttft_ms >= hold_ms, "{latency:?}");
-        // 100 tokens over at least 200 ms.
-        assert!(latency.tokens_per_sec > 0.0, "{latency:?}");
-        assert!(latency.tokens_per_sec <= 500.0, "{latency:?}");
-    }
-
-    fn held_reply(hold: Duration) -> impl Stream<Item = Result<StreamPart, ProviderError>> + Send {
-        let released = futures::stream::once(async move {
-            tokio::time::sleep(hold).await;
-            Ok(StreamPart::Text("Answer".into()))
-        });
-        let usage = TokenUsage {
-            output_tokens: 100,
-            ..TokenUsage::default()
-        };
-        futures::stream::iter([Ok(StreamPart::OutputStarted)])
-            .chain(released)
-            .chain(futures::stream::iter([
-                Ok(StreamPart::Usage(usage)),
-                Ok(StreamPart::Finish(FinishReason::Stop)),
-            ]))
+        assert_eq!(
+            events[..3],
+            [
+                delta("step 1"),
+                CoalescedEvent::TextWasReasoning,
+                delta("Answer"),
+            ]
+        );
+        assert!(matches!(events[3], CoalescedEvent::Finished(_)));
     }
 }

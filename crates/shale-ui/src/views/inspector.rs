@@ -231,6 +231,7 @@ impl ShaleRootView {
                     .child(
                         div()
                             .id("inspector-reasoning-label")
+                            .test_support()
                             .text_size(px(11.5))
                             .text_color(p.muted_foreground)
                             .tooltip(text_tooltip(REASONING_LEVEL_HINT))
