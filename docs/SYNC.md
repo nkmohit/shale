@@ -16,7 +16,7 @@ A forgotten passphrase cannot be recovered. Your local data is not affected: tur
 
 | Synced | Stays on the device |
 | --- | --- |
-| Conversations with every branch, attachments, tool calls, token usage | API keys, MCP servers and their environment and header values |
+| Conversations with every branch, attachments, tool calls, token usage, and the price of a reply | API keys, MCP servers and their environment and header values |
 | Conversation title, pin, folder, preset, the folder setup that a chat keeps, and whether it must stay local | Provider configurations, base URLs, and saved prices; the model, prompt, and other parameters of a chat |
 | Folders with their instructions and default preset, assistant presets, prompt templates | "Always allow" tool permissions |
 | Send mode, reduced motion, focus rings, budget settings, auto-title mode | Theme, fonts, layout, shortcut, tray, and active model |
@@ -24,7 +24,7 @@ A forgotten passphrase cannot be recovered. Your local data is not affected: tur
 | | The sources of a reply (file names, passages, web addresses) and the choice of knowledge folders for a chat |
 | | Knowledge folders and indexes, Arena sessions, local attachment paths and web addresses (only the host of an attached page is sent), prompt use counts |
 
-The left column is an allowlist in code (`RecordKind` and `SYNCED_PREFERENCES` in `crates/shale-store/src/sync/records.rs`). Text that you paste into a chat is part of the chat, so a secret inside a message is synced, encrypted, with that message. The model name of a reply is sent as it is, and a local server may use the path of its model file as that name.
+The left column is an allowlist in code (`RecordKind` and `SYNCED_PREFERENCES` in `crates/shale-store/src/sync/records.rs`). Text that you paste into a chat is part of the chat, so a secret inside a message is synced, encrypted, with that message. An attachment keeps the mark that it is a web page (with its host) or comes from an MCP server, so [**Always allow** is suspended](../SECURITY.md#text-from-outside) next to it on every device. The model name of a reply is sent as it is, and a local server may use the path of its model file as that name.
 
 ## How edits merge
 
