@@ -3350,6 +3350,8 @@ mod tests {
         global_search_open: bool,
         windows_requested: usize,
         commands: Vec<std::mem::Discriminant<AppCommand>>,
+        /// The demo chat is being answered, so compacting it only says why it has to wait.
+        notifications: Vec<String>,
     }
 
     /// Mounts a window prepared by `setup`, triggers one entry or key, and reports the result.
@@ -3364,6 +3366,10 @@ mod tests {
         let mut mounted = None;
         let handle = cx.open_window(size(px(1440.), px(900.)), |window, cx| {
             let mut state = crate::state::demo_showcase_state();
+            // Nothing is sent before.
+            state.providers_loaded = true;
+            state.presets_loaded = true;
+            state.preferences_hydrated = true;
             // Not the tab that any entry opens.
             state.settings_tab = SettingsTab::Appearance;
             let view = cx.new(|cx| {
@@ -3404,6 +3410,11 @@ mod tests {
                 global_search_open: state.global_search_open,
                 windows_requested: *windows.lock().unwrap(),
                 commands: commands.lock().unwrap().clone(),
+                notifications: state
+                    .notifications
+                    .iter()
+                    .map(|n| n.title.clone())
+                    .collect(),
             }
         })
         .unwrap()
