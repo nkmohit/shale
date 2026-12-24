@@ -12,9 +12,10 @@ use serde::{Deserialize, Serialize};
 use crate::analytics::{CostPeriod, CostSummary, SearchHit};
 use crate::arena::{ArenaColumn, ArenaSession, ArenaSessionSummary};
 use crate::context_budget::SpendScope;
+use crate::elicitation::{ElicitationRequest, ElicitationResponse};
 use crate::ids::{
-    ArenaSessionId, AttachmentId, ConversationId, FolderId, McpRequestId, MessageId, PresetId,
-    ProviderId, ToolCallId, VoiceSessionId, WindowId,
+    ArenaSessionId, AttachmentId, ConversationId, ElicitationId, FolderId, McpRequestId, MessageId,
+    PresetId, ProviderId, ToolCallId, VoiceSessionId, WindowId,
 };
 use crate::image_tokens::ImageSize;
 use crate::mcp::{
@@ -1595,6 +1596,14 @@ pub enum AppCommand {
         tool_call_id: ToolCallId,
         reason: String,
     },
+    /// Answers an MCP server's pending request for user input.
+    RespondToElicitation {
+        elicitation_id: ElicitationId,
+        response: ElicitationResponse,
+    },
+    /// Tells the engine that a window shows this request, so that its time to
+    /// answer starts.
+    ElicitationShown { elicitation_id: ElicitationId },
     /// Grants or revokes server-scoped `Always allow` permission for `(server_id, tool_name)`.
     SetToolAlwaysAllow {
         server_id: String,
@@ -2220,6 +2229,11 @@ pub enum CoreEvent {
     },
     /// OAuth sign-in state of every remote MCP server that supports it.
     McpAuthUpdated { servers: Vec<McpServerAuth> },
+    /// Every MCP request for user input that is still waiting, oldest first.
+    ///
+    /// Always the complete list, so a request that was answered, withdrawn by
+    /// its server, or ended with its tool call disappears from the UI.
+    McpElicitationsUpdated { requests: Vec<ElicitationRequest> },
     /// Full-text search hits returned along with server-side query latency,
     /// scoped to the originating window and request sequence.
     SearchResults {

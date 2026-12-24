@@ -7,6 +7,7 @@ use shale_core::{
 };
 use shale_providers::detect_local_servers;
 use shale_store::repo::McpCredentialMigration;
+use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
@@ -314,6 +315,41 @@ pub(super) fn spawn_bootstrap(
                         }
                         watch_state.emit_mcp_snapshot();
                         last_emitted = Some(std::time::Instant::now());
+                    }
+                }
+            }
+        }));
+    }
+
+    // Forward MCP requests for user input as they appear and disappear.
+    {
+        let input_state = Arc::clone(state);
+        let mut requests = input_state.mcp.elicitations().subscribe();
+        let mut refused_forms = input_state.mcp.elicitations().refused_forms();
+        tasks.push(tokio::spawn(async move {
+            loop {
+                tokio::select! {
+                    _ = input_state.shutdown.cancelled() => break,
+                    res = requests.changed() => {
+                        if res.is_err() {
+                            break;
+                        }
+                        let requests = requests.borrow_and_update().clone();
+                        input_state.emit(CoreEvent::McpElicitationsUpdated { requests });
+                    }
+                    refused = refused_forms.recv() => match refused {
+                        Ok(form) => input_state.notify(
+                            NotificationLevel::Warning,
+                            "Form Refused",
+                            format!(
+                                "{} asked for a password, key, code or card details through a \
+                                 form. Shale did not show the form, because such details must \
+                                 not pass through it. The tool may fail without them.",
+                                form.server_name
+                            ),
+                        ),
+                        Err(RecvError::Lagged(_)) => {}
+                        Err(RecvError::Closed) => break,
                     }
                 }
             }
@@ -669,6 +705,7 @@ pub(super) fn dispatch_sync_window_state(state: &Arc<EngineState>) {
             return;
         }
         s.emit_mcp_snapshot();
+        s.emit_elicitations();
         s.emit_cost_summary().await;
     });
 }

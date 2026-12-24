@@ -9,6 +9,7 @@ pub mod artifact;
 pub mod branch_choice;
 pub mod context_budget;
 pub mod diff;
+pub mod elicitation;
 pub mod error;
 pub mod events;
 pub mod filename;
@@ -72,6 +73,10 @@ pub use diff::{
     build_side_by_side, build_side_by_side_hunks, collapse_hunks, compute_line_diff,
     detect_artifact_kind, extract_fenced_artifacts, format_unified_diff, parse_unified_diff,
 };
+pub use elicitation::{
+    ElicitationField, ElicitationFieldKind, ElicitationKind, ElicitationOption, ElicitationRequest,
+    ElicitationResponse, ElicitationTextFormat, ElicitationUrlWarning,
+};
 pub use error::{CoreError, CoreResult};
 pub use events::{
     AppCommand, AppPreferences, ArenaTarget, AutoTitleMode, ConversationKnowledgeOverride,
@@ -88,8 +93,8 @@ pub use events::{
 pub use filename::{ascii_fallback_file_name, export_filename_stem, portable_file_name};
 pub use hidden_text::{is_invisible_char, strip_invisible_chars};
 pub use ids::{
-    ArenaSessionId, AttachmentId, ConversationId, FolderId, McpRequestId, MessageId, PresetId,
-    ProviderId, ToolCallId, VoiceSessionId, WindowId,
+    ArenaSessionId, AttachmentId, ConversationId, ElicitationId, FolderId, McpRequestId, MessageId,
+    PresetId, ProviderId, ToolCallId, VoiceSessionId, WindowId,
 };
 pub use image::{MAX_IMAGE_BYTES, sniff_image_mime};
 pub use image_tokens::{ImageSize, ImageTokenRule};

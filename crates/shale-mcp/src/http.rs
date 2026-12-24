@@ -57,6 +57,10 @@ const MAX_ERROR_BODY: usize = 64 * 1024;
 /// response stream or batch to prevent reply amplification.
 pub const MAX_SERVER_REQUESTS_PER_RESPONSE: usize = 8;
 
+/// Maximum number of elicitations accepted per HTTP response stream. Higher
+/// than [`MAX_SERVER_REQUESTS_PER_RESPONSE`] because a tool may walk the user
+/// through several steps and the client rate limits prompts itself.
+const MAX_ELICITATIONS_PER_RESPONSE: usize = 64;
 /// How often the reply allowance is renewed on the long-lived server stream,
 /// where regular keep-alive `ping`s must keep being answered.
 const REPLY_BUDGET_WINDOW: Duration = Duration::from_secs(10);
@@ -345,6 +349,8 @@ const FIRST_STATELESS_REVISION: &str = "2026-07-28";
 #[derive(Default)]
 pub(crate) struct ReplyBudget {
     sent: usize,
+    /// Requests handed to the client, which answers them on its own time.
+    handed_over: usize,
     aborted: bool,
     /// When the current allowance started, for budgets that renew.
     window_started: Option<Instant>,
@@ -826,7 +832,9 @@ impl HttpTransport {
                 false
             }
             Ok(Err(err)) => {
-                tracing::debug!(error = %err, "failed to answer server request over http");
+                // Only the kind: the body may repeat what the user entered in a form.
+                let error = err.kind_for_log();
+                tracing::debug!(%error, "failed to answer server request over http");
                 true
             }
         }
@@ -863,7 +871,7 @@ impl HttpTransport {
             Incoming::Request {
                 id: server_id,
                 method,
-                ..
+                params,
             } => {
                 if !self.has_legacy_session() {
                     // Modern servers must not send requests, and modern
@@ -872,6 +880,16 @@ impl HttpTransport {
                     return None;
                 }
                 budget.renew_if_due();
+                // Without an `id` this is the server stream, which does not say
+                // which call the request belongs to.
+                if budget.handed_over < MAX_ELICITATIONS_PER_RESPONSE
+                    && self
+                        .events
+                        .try_send_request(&server_id, &method, params, id)
+                {
+                    budget.handed_over += 1;
+                    return None;
+                }
                 if budget.aborted || budget.sent >= MAX_SERVER_REQUESTS_PER_RESPONSE {
                     if !budget.aborted {
                         tracing::warn!(
@@ -1205,6 +1223,17 @@ impl Transport for HttpTransport {
 
     fn binding(&self) -> TransportBinding {
         TransportBinding::StreamableHttp
+    }
+
+    async fn respond(&self, reply: Value) -> McpResult<()> {
+        let body = serde_json::to_string(&reply)?;
+        tokio::time::timeout(
+            NOTIFY_TIMEOUT,
+            self.post(body, PostEra::Legacy, Some(NOTIFY_TIMEOUT)),
+        )
+        .await
+        .map_err(|_| McpError::Timeout(NOTIFY_TIMEOUT))?
+        .map(|_| ())
     }
 
     fn set_protocol_version(&self, version: &str) {

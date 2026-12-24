@@ -2675,6 +2675,8 @@ pub struct ShaleUiState {
     pub active_preset_id: Option<PresetId>,
     pub prompt_library: PromptLibrary,
     pub mcp_servers: Vec<(McpServerConfig, McpServerStatus)>,
+    /// MCP requests for user input that wait for an answer, oldest first.
+    pub elicitations: Vec<shale_core::ElicitationRequest>,
     pub mcp_tools: Vec<McpToolSpec>,
     pub mcp_catalog: McpCatalog,
     pub pending_mcp_requests: Vec<PendingMcpRequest>,
@@ -2956,6 +2958,7 @@ impl Default for ShaleUiState {
             active_preset_id,
             prompt_library: PromptLibrary::with_defaults(),
             mcp_servers: Vec::new(),
+            elicitations: Vec::new(),
             mcp_tools: Vec::new(),
             mcp_catalog: McpCatalog::default(),
             pending_mcp_requests: Vec::new(),
@@ -5494,6 +5497,9 @@ impl ShaleUiState {
             | CoreEvent::McpCompletionsReady { .. } => {}
             CoreEvent::McpAuthUpdated { servers } => {
                 self.mcp_auth = servers;
+            }
+            CoreEvent::McpElicitationsUpdated { requests } => {
+                self.elicitations = requests;
             }
             CoreEvent::SearchResults {
                 window_id,
@@ -10701,6 +10707,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
         presets,
         active_preset_id: rust_preset_id,
         mcp_servers,
+        elicitations: Vec::new(),
         mcp_tools,
         context_gauge,
         mcp_enabled_in_composer: true,

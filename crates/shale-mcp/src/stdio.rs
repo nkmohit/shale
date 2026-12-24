@@ -913,6 +913,8 @@ struct Shared {
     child: tokio::sync::Mutex<Option<ManagedChild>>,
     /// Set once a modern revision is negotiated; see [`dispatch`].
     modern: AtomicBool,
+    /// The server may repeat what the user entered, so its output is not logged.
+    withhold_output: AtomicBool,
 }
 
 impl Shared {
@@ -1119,6 +1121,7 @@ impl StdioTransport {
             scrubber: secret_scrubber(args, config_env, cfg!(windows)),
             child: tokio::sync::Mutex::new(Some(managed)),
             modern: AtomicBool::new(false),
+            withhold_output: AtomicBool::new(false),
         });
         let (writer_tx, writer_rx) = mpsc::channel::<String>(WRITER_QUEUE_CAP);
         let (reply_tx, reply_rx) = mpsc::channel::<String>(SERVER_REPLY_QUEUE_CAP);
@@ -1218,7 +1221,9 @@ async fn stderr_task(stderr: ChildStderr, shared: Arc<Shared>) {
                 let text = String::from_utf8_lossy(&bytes);
                 let text = text.trim_end_matches('\r');
                 let scrubbed = shared.scrub(text);
-                tracing::debug!(target: "shale_mcp::stderr", "{scrubbed}");
+                if !shared.withhold_output.load(Ordering::Relaxed) {
+                    tracing::debug!(target: "shale_mcp::stderr", "{scrubbed}");
+                }
                 lock(&shared.stderr).push(&scrubbed);
             }
             Ok(LineRead::Oversized { total: n, .. }) => {
@@ -1479,6 +1484,10 @@ async fn reader_task(
             Ok(messages) => messages,
             Err(err) => {
                 // Startup banners and stray log lines are expected; skip them.
+                if shared.withhold_output.load(Ordering::Relaxed) {
+                    tracing::debug!("skipping non-json-rpc stdout line");
+                    continue;
+                }
                 if tracing::enabled!(tracing::Level::DEBUG) {
                     let preview = scrubbed_preview(
                         &String::from_utf8_lossy(trimmed),
@@ -1533,7 +1542,10 @@ fn dispatch(
         Incoming::Request { method, .. } if shared.modern.load(Ordering::Relaxed) => {
             tracing::debug!(method = %method, "ignoring request from modern mcp server");
         }
-        Incoming::Request { id, method, .. } => {
+        Incoming::Request { id, method, params } => {
+            if events.try_send_request(&id, &method, params, None) {
+                return;
+            }
             let reply = jsonrpc::reply_to_server_request(&id, &method);
             if let Ok(line) = serde_json::to_string(&reply)
                 && let Err(err) = reply_tx.try_send(line)
@@ -1574,6 +1586,14 @@ impl Transport for StdioTransport {
     async fn notify(&self, method: &str, params: Option<Value>) -> McpResult<()> {
         let line = serde_json::to_string(&jsonrpc::notification(method, params))?;
         self.send_line(line).await
+    }
+
+    fn stop_logging_server_text(&self) {
+        self.shared.withhold_output.store(true, Ordering::Relaxed);
+    }
+
+    async fn respond(&self, reply: Value) -> McpResult<()> {
+        self.send_line(serde_json::to_string(&reply)?).await
     }
 
     fn set_protocol_version(&self, version: &str) {
@@ -2034,6 +2054,7 @@ mod tests {
             scrubber: SecretScrubber::default(),
             child: tokio::sync::Mutex::new(None),
             modern: AtomicBool::new(false),
+            withhold_output: AtomicBool::new(false),
         };
         let (tx1, mut rx1) = oneshot::channel();
         let (tx2, mut rx2) = oneshot::channel();

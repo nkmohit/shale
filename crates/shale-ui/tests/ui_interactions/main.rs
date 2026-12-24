@@ -43,6 +43,7 @@ mod composer;
 mod cost_and_inspector;
 mod damaged_database;
 mod delete_confirm;
+mod elicitation;
 mod helpers;
 mod layout_and_chrome;
 mod lazy_settings_inputs;

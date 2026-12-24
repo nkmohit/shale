@@ -50,8 +50,11 @@ pub fn exceeds_json_depth(value: &Value, max_depth: usize) -> bool {
 
 /// Standard JSON-RPC error codes used by the client.
 pub mod codes {
+    pub const INVALID_REQUEST: i64 = -32600;
     pub const METHOD_NOT_FOUND: i64 = -32601;
     pub const INVALID_PARAMS: i64 = -32602;
+    /// The server needs the user to visit a page first (MCP 2025-11-25).
+    pub const URL_ELICITATION_REQUIRED: i64 = -32042;
 }
 
 /// A JSON-RPC request id, which may be a number or a string on the wire.
@@ -261,22 +264,35 @@ pub fn notification(method: &str, params: Option<Value>) -> Value {
     Value::Object(obj)
 }
 
-/// Builds the reply for a server → client request.
+/// Builds a successful reply to a server → client request.
+#[must_use]
+pub fn result_reply(id: &RequestId, result: Value) -> Value {
+    json!({"jsonrpc": JSONRPC_VERSION, "id": id.to_value(), "result": result})
+}
+
+/// Builds an error reply to a server → client request.
+#[must_use]
+pub fn error_reply(id: &RequestId, code: i64, message: &str) -> Value {
+    json!({
+        "jsonrpc": JSONRPC_VERSION,
+        "id": id.to_value(),
+        "error": {"code": code, "message": message},
+    })
+}
+
+/// Builds the reply a transport sends by itself for a server → client request.
 ///
-/// The client declares no optional capabilities, so only `ping` succeeds;
-/// every other method is answered with `-32601 Method not found` (silence
-/// would leave the server waiting forever). Only legacy servers may send
-/// requests; modern clients must not write responses at all.
+/// `elicitation/create` goes to the client instead when it can ask the user.
+/// Of the rest only `ping` succeeds; every other method is answered with
+/// `-32601 Method not found` (silence would leave the server waiting forever).
+/// Only legacy servers may send requests; modern clients must not write
+/// responses at all.
 #[must_use]
 pub fn reply_to_server_request(id: &RequestId, method: &str) -> Value {
     if method == "ping" {
-        json!({"jsonrpc": JSONRPC_VERSION, "id": id.to_value(), "result": {}})
+        result_reply(id, json!({}))
     } else {
-        json!({
-            "jsonrpc": JSONRPC_VERSION,
-            "id": id.to_value(),
-            "error": {"code": codes::METHOD_NOT_FOUND, "message": "Method not found"},
-        })
+        error_reply(id, codes::METHOD_NOT_FOUND, "Method not found")
     }
 }
 

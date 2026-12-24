@@ -24,8 +24,9 @@ use shale_core::{
 use tokio::sync::watch;
 
 use crate::approval::{ApprovalError, ApprovalGate, Decision, ToolAllowKey};
-use crate::client::{CallHealth, ClientOptions, McpClient};
+use crate::client::{CallContext, CallHealth, ClientOptions, McpClient};
 use crate::context::{McpParts, McpPromptMessage, McpResourceContent, single_line_label};
+use crate::elicitation::ElicitationBroker;
 use crate::error::{McpError, McpResult};
 use crate::oauth::{self, BrowserLauncher, OAuthOptions, OAuthSession};
 use crate::output::error_output;
@@ -197,6 +198,7 @@ fn callable_tool_in<'a>(
 struct Inner {
     servers: Mutex<Vec<ServerEntry>>,
     gate: ApprovalGate,
+    elicitations: ElicitationBroker,
     changes: watch::Sender<u64>,
     options: ClientOptions,
     /// Tools the host application runs itself. They share the approval gate
@@ -343,6 +345,7 @@ impl McpManager {
             inner: Arc::new(Inner {
                 servers: Mutex::new(Vec::new()),
                 gate: ApprovalGate::new(),
+                elicitations: ElicitationBroker::default(),
                 changes,
                 options,
                 builtin_tools,
@@ -362,6 +365,12 @@ impl McpManager {
     #[must_use]
     pub fn gate(&self) -> &ApprovalGate {
         &self.inner.gate
+    }
+
+    /// Server requests for user input that wait for an answer.
+    #[must_use]
+    pub fn elicitations(&self) -> &ElicitationBroker {
+        &self.inner.elicitations
     }
 
     // ---- server lifecycle -------------------------------------------------
@@ -618,8 +627,14 @@ impl McpManager {
         if let Some(previous) = previous {
             previous.close().await;
         }
-        let result =
-            McpClient::connect_with_hint(&config, self.inner.options, auth, known_legacy).await;
+        let result = McpClient::connect_interactive(
+            &config,
+            self.inner.options,
+            auth,
+            self.inner.elicitations.clone(),
+            known_legacy,
+        )
+        .await;
         let outcome = {
             let mut servers = self.inner.servers();
             match servers.iter_mut().find(|s| s.config.id == server_id) {
@@ -887,8 +902,10 @@ impl McpManager {
                     entry.consecutive_failures = 0;
                     None
                 }
-                CallHealth::Unavailable(reason) => {
-                    tracing::debug!(server = %server_id, %reason, "mcp server unavailable");
+                CallHealth::Unavailable => {
+                    // The reason can hold a response body, which may repeat what
+                    // the user entered in a form.
+                    tracing::debug!(server = %server_id, "mcp server unavailable");
                     None
                 }
                 CallHealth::FatalFailure(reason) => {
@@ -1464,10 +1481,14 @@ impl McpManager {
                     let effective_timeout = server_timeout
                         .unwrap_or(timeout)
                         .clamp(Duration::from_millis(1), MAX_CALL_TIMEOUT);
+                    let context = CallContext {
+                        tool_name: record.tool_name.clone(),
+                        conversation_id: gate.conversation_of(tool_call_id),
+                    };
                     guard.started = true;
                     let (out, health) = client
                         .call_tool_checked(
-                            &record.tool_name,
+                            &context,
                             record.arguments.clone(),
                             effective_timeout,
                             tool_spec.output_schema.as_ref(),

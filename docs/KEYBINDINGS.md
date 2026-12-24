@@ -28,7 +28,7 @@ These tables are generated from the `SHORTCUTS` table in `crates/shale-ui/src/ac
 | Search All Conversations | — | — | `OpenGlobalSearch` | No shortcut. Open it from the sidebar search button or the Command Palette |
 | Toggle Sidebar | `⌘B` | `Ctrl+B` | `ToggleSidebar` | Shows or collapses the conversation sidebar |
 | Toggle Inspector | `⌘I` | `Ctrl+I` | `ToggleInspector` | Shows or hides the Inspector (parameters, usage, MCP, branch map) |
-| Next / Previous Workspace Region | `F6 / ⇧F6` | `F6 / Shift+F6` | `CyclePaneNext`, `CyclePanePrev` | Moves focus between the sidebar, thread, composer, and Inspector |
+| Next / Previous Workspace Region | `F6 / ⇧F6` | `F6 / Shift+F6` | `CyclePaneNext`, `CyclePanePrev` | Moves focus between the sidebar, thread, MCP request, composer, and Inspector |
 | Keyboard Shortcuts | `⌘/` | `Ctrl+/` | `ToggleKeyboardCheatSheet` | Shows or hides the keyboard cheat sheet |
 | Dismiss Overlay / Cancel Edit | `Esc` | `Esc` | `DismissOverlay` | Closes the open overlay, menu, or find bar, or cancels a pending delete confirmation. Otherwise cancels Edit & Branch, then closes the artifact pane |
 

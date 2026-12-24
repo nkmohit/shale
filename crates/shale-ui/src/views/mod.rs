@@ -1,6 +1,7 @@
 //! Root GPUI workspace view (`ShaleRootView`) coordinating all modes, panels, overlays, and inputs.
 
 pub mod activity;
+mod answer_guard;
 mod approval_args;
 mod approval_keys;
 mod arena;
@@ -12,6 +13,7 @@ mod composer_paste;
 mod composer_turn;
 pub mod damaged_database;
 mod delete_confirm;
+mod elicitation;
 mod empty_state;
 mod inspector;
 mod knowledge;
@@ -41,6 +43,7 @@ use std::time::Duration;
 
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
+use gpui_kit::component::live_region::LiveRegion;
 use gpui_kit::component::message_scroller::MessageScrollerState;
 use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::{ActiveTheme as _, v_flex};
@@ -58,14 +61,14 @@ use shale_core::mcp_credentials::{
 };
 use shale_core::{
     AppCommand, ArenaTarget, AssistantPreset, Attachment, AttachmentId, AttachmentKind,
-    ConversationId, CoreEvent, DEFAULT_MCP_TOOL_TIMEOUT_SECS, ExternalAppKind, Folder, FolderId,
-    MAX_ARENA_COLUMNS, MAX_MCP_TOOL_TIMEOUT_SECS, MIN_MCP_TOOL_TIMEOUT_SECS, McpServerConfig,
-    McpTransport, MentionCategory, Message, MessageId, ModelParams, NotificationLevel, PresetId,
-    PromptBuiltinContext, PromptCategory, PromptImportMode, PromptTemplate, PromptVariable,
-    ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, RenderedPrompt, SavePermission,
-    ShaleThemeTokens, ThemeAppearance, ToolApprovalState, ToolCallId, builtin_presets,
-    decode_base64_utf8, encode_base64, is_portal_document, parse_mention_trigger,
-    parse_slash_invocation, strip_mention_trigger,
+    ConversationId, CoreEvent, DEFAULT_MCP_TOOL_TIMEOUT_SECS, ElicitationId, ExternalAppKind,
+    Folder, FolderId, MAX_ARENA_COLUMNS, MAX_MCP_TOOL_TIMEOUT_SECS, MIN_MCP_TOOL_TIMEOUT_SECS,
+    McpServerConfig, McpTransport, MentionCategory, Message, MessageId, ModelParams,
+    NotificationLevel, PresetId, PromptBuiltinContext, PromptCategory, PromptImportMode,
+    PromptTemplate, PromptVariable, ProviderConfig, ProviderId, ProviderKind, ReasoningEffort,
+    RenderedPrompt, SavePermission, ShaleThemeTokens, ThemeAppearance, ToolApprovalState,
+    ToolCallId, builtin_presets, decode_base64_utf8, encode_base64, is_portal_document,
+    parse_mention_trigger, parse_slash_invocation, strip_mention_trigger,
 };
 
 use self::approval_keys::{ApprovalKeyGuard, platform_reports_repeat};
@@ -403,6 +406,17 @@ pub struct ShaleRootView {
     pub(crate) mcp_secret_rows: Vec<McpSecretRowInput>,
     pub(crate) mcp_form_transport: McpFormTransport,
     pub(crate) editing_mcp_server_id: Option<String>,
+    /// Unsent answers to MCP requests for user input.
+    elicitation_drafts: HashMap<ElicitationId, elicitation::ElicitationDraft>,
+    /// The MCP request on screen. It stays until it is answered or withdrawn.
+    shown_elicitation: Option<answer_guard::ShownElicitation>,
+    /// Number of requests shown so far, to announce equal ones separately.
+    elicitations_shown: u64,
+    elicitation_focus: FocusHandle,
+    /// Holds the focus after the last MCP request ended under it.
+    ended_elicitation_focus: FocusHandle,
+    /// Runs while no key may act from there, see `take_key_after_elicitation`.
+    ended_elicitation_timer: Option<gpui_kit::Task<()>>,
     /// Last argument previews, so a frame does not rebuild a 256 KiB payload.
     approval_preview_cache: RefCell<approval_args::ApprovalPreviewCache>,
     /// Bounded cache of capped tool-output previews (`SharedString` / `Arc<str>`),
@@ -711,6 +725,7 @@ impl ShaleRootView {
             if window.window_handle() == root_window {
                 let _ = root_view.update(cx, |this, cx| {
                     this.track_approval_key_press(&event.keystroke, cx);
+                    this.track_answer_key(&event.keystroke, window, cx);
                 });
             }
         }));
@@ -999,6 +1014,12 @@ impl ShaleRootView {
             mcp_secret_rows: Vec::new(),
             mcp_form_transport: McpFormTransport::Stdio,
             editing_mcp_server_id: None,
+            elicitation_drafts: HashMap::new(),
+            shown_elicitation: None,
+            elicitations_shown: 0,
+            elicitation_focus: cx.focus_handle(),
+            ended_elicitation_focus: cx.focus_handle(),
+            ended_elicitation_timer: None,
             approval_preview_cache: RefCell::default(),
             tool_output_preview_cache: RefCell::default(),
             arena_diff_cache: RefCell::default(),
@@ -1272,6 +1293,7 @@ impl ShaleRootView {
         {
             self.cancel_edit_mcp_server(window, cx);
         }
+        self.sync_elicitation_drafts(window, cx);
         if let Some(count) = effect.reset_scroller {
             self.scroller.update(cx, |s, cx| {
                 s.reset(count, cx);
@@ -2218,7 +2240,7 @@ impl ShaleRootView {
     }
 
     /// Cycles keyboard focus across major workspace regions (`F6` / `Shift+F6`):
-    /// Sidebar → Thread → Composer → Inspector.
+    /// Sidebar → Thread → MCP request, if one is shown → Composer → Inspector.
     ///
     /// Does nothing while an overlay is open: the regions are behind it, and focus must not leave it.
     pub fn cycle_pane_focus(&mut self, forward: bool, window: &mut Window, cx: &mut Context<Self>) {
@@ -2230,15 +2252,19 @@ impl ShaleRootView {
         enum PaneRegion {
             Sidebar,
             Thread,
+            Request,
             Composer,
             Inspector,
         }
 
-        let mut regions = Vec::with_capacity(4);
+        let mut regions = Vec::with_capacity(5);
         if !self.state.sidebar_collapsed {
             regions.push(PaneRegion::Sidebar);
         }
         regions.push(PaneRegion::Thread);
+        if self.has_elicitation_card() {
+            regions.push(PaneRegion::Request);
+        }
         regions.push(PaneRegion::Composer);
         if !self.state.inspector_collapsed {
             regions.push(PaneRegion::Inspector);
@@ -2251,6 +2277,8 @@ impl ShaleRootView {
             regions.iter().position(|r| *r == PaneRegion::Sidebar)
         } else if self.thread_focus.is_focused(window) {
             regions.iter().position(|r| *r == PaneRegion::Thread)
+        } else if self.elicitation_focus.contains_focused(window, cx) {
+            regions.iter().position(|r| *r == PaneRegion::Request)
         } else if self.inspector_focus.is_focused(window) {
             regions.iter().position(|r| *r == PaneRegion::Inspector)
         } else if self
@@ -2276,6 +2304,7 @@ impl ShaleRootView {
         match regions[next_idx] {
             PaneRegion::Sidebar => self.sidebar_list_focus.focus(window, cx),
             PaneRegion::Thread => self.thread_focus.focus(window, cx),
+            PaneRegion::Request => self.elicitation_focus.focus(window, cx),
             PaneRegion::Composer => {
                 self.composer_input.update(cx, |s, cx| s.focus(window, cx));
             }
@@ -8219,6 +8248,8 @@ impl ShaleRootView {
         cx: &mut Context<Self>,
     ) {
         ApprovalKeyGuard::update(cx, |guard| guard.release(&event.keystroke));
+        cx.default_global::<answer_guard::ActivationKeys>()
+            .release(&event.keystroke.key);
     }
 
     fn handle_modifiers_changed(
@@ -8269,6 +8300,7 @@ impl ShaleRootView {
     fn approval_shortcuts_answer_pending_call(&self, window: &Window, cx: &App) -> bool {
         if !self.state.has_active_pending_approval()
             || !self.approval_shortcut_allowed_by_focus(window, cx)
+            || self.elicitation_just_ended(window)
         {
             return false;
         }
@@ -8408,6 +8440,7 @@ impl Render for ShaleRootView {
                 .into_any_element();
         }
 
+        self.sync_shown_elicitation(window, cx);
         // Checked here because many paths lead to the page, and an answer can get lost.
         if let Some(period) = self.state.take_missing_usage_period() {
             self.emit_command(AppCommand::RequestCostSummary { period });
@@ -8425,6 +8458,22 @@ impl Render for ShaleRootView {
             AppMode::Arena => self.render_arena(window, cx).into_any_element(),
             AppMode::Settings => self.render_settings(window, cx).into_any_element(),
         };
+        // Chat places the card above its composer. Elsewhere it goes below the
+        // page, because a tool call can wait while the user looks at something else.
+        let center = match self.state.mode {
+            AppMode::Chat => center,
+            AppMode::Arena | AppMode::Settings => match self.render_elicitation_card(cx) {
+                Some(card) => v_flex()
+                    .flex_1()
+                    .h_full()
+                    .min_w_0()
+                    .min_h_0()
+                    .child(center)
+                    .child(card)
+                    .into_any_element(),
+                None => center,
+            },
+        };
 
         let viewport_w: f32 = window.viewport_size().width.into();
         let show_artifact_pane = self.state.mode == AppMode::Chat && self.state.artifact_pane.open;
@@ -8441,7 +8490,10 @@ impl Render for ShaleRootView {
             // No workspace shortcut may act behind the dialog; Escape is handled in
             // `handle_capture_key_down`.
             "ShaleConfirmingDelete"
-        } else if self.state.has_active_pending_approval() {
+        } else if self.state.has_active_pending_approval()
+            // Keys pressed on a server's question never answer a tool call.
+            && !self.elicitation_focus.contains_focused(window, cx)
+        {
             "Shale PendingApproval"
         } else {
             "Shale"
@@ -8460,6 +8512,15 @@ impl Render for ShaleRootView {
             .capture_key_down(cx.listener(Self::handle_capture_key_down))
             .capture_key_up(cx.listener(Self::handle_capture_key_up))
             .on_modifiers_changed(cx.listener(Self::handle_modifiers_changed))
+            // Always present, because only a change of its text is announced.
+            .child(
+                LiveRegion::new("elicitation-announcement", self.elicitation_announcement())
+                    .absolute()
+                    .size_0()
+                    .overflow_hidden(),
+            )
+            // Always present, so that it is drawn when it gets the focus.
+            .child(self.render_ended_elicitation_focus(cx))
             .on_action(cx.listener(|this, _: &OpenCommandPalette, window, cx| {
                 if this.state.command_palette_open {
                     this.close_command_palette(window, cx);
