@@ -21,8 +21,9 @@ use super::database_backup::{
     handle_backup_database, handle_cancel_database_restore, handle_prepare_database_restore,
 };
 use super::import_export::{
-    dispatch_export_artifact, handle_export_conversation, handle_import_auto,
-    handle_import_chatgpt, handle_import_default_external_config, handle_import_external_config,
+    dispatch_export_artifact, dispatch_export_usage_csv, handle_export_conversation,
+    handle_import_auto, handle_import_chatgpt, handle_import_default_external_config,
+    handle_import_external_config,
 };
 use super::knowledge::{
     IndexRunKind, dispatch_cancel_knowledge_index, enqueue_add_knowledge_folder,
@@ -560,6 +561,7 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
                 );
             }
         }
+        AppCommand::ExportUsageCsv { period } => dispatch_export_usage_csv(state, period),
         AppCommand::ImportChatGpt { source_path } => {
             let s = Arc::clone(state);
             if !state.try_spawn_background_task(

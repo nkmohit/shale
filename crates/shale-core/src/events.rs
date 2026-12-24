@@ -30,6 +30,7 @@ use crate::theme::ShaleThemeTokens;
 use crate::tree::{
     Attachment, Conversation, ConversationTree, Folder, Message, MessageStatus, web_origin,
 };
+use crate::usage_by_day::UsageByDay;
 use crate::vision::ModelVisionSupport;
 use crate::web_search::{BUILTIN_WEB_SERVER_ID, WebSearchBackend, WebSearchConfig};
 
@@ -1283,6 +1284,9 @@ pub enum AppCommand {
     PrepareDatabaseRestore { source_path: String },
     /// Gives up a restore that waits for the next start.
     CancelDatabaseRestore,
+    /// Exports usage per day, provider, and model for `period` to a CSV file in the default
+    /// export folder. Never replaces an existing file.
+    ExportUsageCsv { period: CostPeriod },
     /// Imports a ChatGPT `conversations.json` archive into the local SQLite database.
     ImportChatGpt { source_path: String },
     /// Auto-detects and imports any supported 8-format chat archive.
@@ -1818,6 +1822,15 @@ pub enum CoreEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         monthly_summary: Option<CostSummary>,
     },
+    /// Usage per local calendar day and provider for `period`. Follows the
+    /// [`CoreEvent::CostSummaryUpdated`] that was made from the same ledger entries.
+    UsageByDayUpdated {
+        period: CostPeriod,
+        usage: UsageByDay,
+    },
+    /// The usage of `period` could not be read, so no [`CoreEvent::CostSummaryUpdated`] or
+    /// [`CoreEvent::UsageByDayUpdated`] follows for this request.
+    UsageByDayFailed { period: CostPeriod },
     /// Successfully parsed Zed themes ready to apply in the UI.
     ThemesImported { themes: Vec<ShaleThemeTokens> },
     /// Resolved secret store backend mode (OS keychain vs volatile session-only fallback).

@@ -1,5 +1,7 @@
 //! Issue #465: monthly spend covers every billed request and survives deletion.
 
+use shale_core::usage_by_day::{USAGE_CSV_HEADER, UsageByDay, UsageTotals};
+
 use super::helpers::*;
 use super::*;
 
@@ -13,6 +15,10 @@ struct Harness {
 }
 
 async fn spawn(tokens_per_sec: f64, tokens: usize) -> Harness {
+    spawn_with(test_engine_config(), tokens_per_sec, tokens).await
+}
+
+async fn spawn_with(config: EngineConfig, tokens_per_sec: f64, tokens: usize) -> Harness {
     let mock = spawn_mock_server(MockServerConfig::ephemeral(tokens_per_sec, 5, tokens))
         .await
         .expect("spawn mock server");
@@ -22,7 +28,7 @@ async fn spawn(tokens_per_sec: f64, tokens: usize) -> Harness {
         &tokio::runtime::Handle::current(),
         store.clone(),
         secrets,
-        test_engine_config(),
+        config,
     );
     wait_bootstrap(&mut rx).await;
     configure_openai_compat_provider(&handle, &mut rx, mock.base_url_v1(), ProviderKind::OpenAi)
@@ -368,4 +374,189 @@ async fn finished_tool_rounds_are_counted_when_the_next_stream_breaks() {
         "data: {\"error\":{\"message\":\"upstream failed\"}}\n\n",
     )
     .await;
+}
+
+/// Waits for the next cost summary with `requests` entries and the daily usage sent with it.
+async fn summary_with_days(
+    h: &mut Harness,
+    requests: u64,
+) -> (shale_core::CostSummary, UsageByDay) {
+    let summary = recv_until(&mut h.rx, Duration::from_secs(10), |ev| match ev {
+        CoreEvent::CostSummaryUpdated { summary, .. } if summary.total_requests == requests => {
+            Some(summary)
+        }
+        _ => None,
+    })
+    .await;
+    let usage = recv_until(&mut h.rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::UsageByDayUpdated { usage, .. } => Some(usage),
+        _ => None,
+    })
+    .await;
+    (summary, usage)
+}
+
+fn assert_days_match((summary, usage): &(shale_core::CostSummary, UsageByDay)) {
+    let mut total = UsageTotals::default();
+    for entry in usage.entries() {
+        total.add(&entry.totals);
+    }
+    assert_eq!(total.request_count, summary.total_requests);
+    assert_eq!(total.usage, summary.total_usage);
+    assert!((total.cost_usd - summary.total_cost_usd).abs() < 1e-9);
+}
+
+/// Issue #657: the days add up to the total, after a full refresh and after a live request.
+#[tokio::test]
+async fn daily_usage_agrees_with_the_total_and_follows_new_requests() {
+    let mut h = spawn(400.0, 8).await;
+    seed_chat(&h.store);
+    let request = AppCommand::RequestCostSummary {
+        period: CostPeriod::Last30Days,
+    };
+    h.handle.send(request.clone()).unwrap();
+    assert_days_match(&summary_with_days(&mut h, 1).await);
+
+    h.handle
+        .send(AppCommand::RunQuickAsk {
+            window_id: WindowId::new(),
+            request_id: 1,
+            prompt: "Explain Pin".into(),
+            provider_id: None,
+            provider: ProviderKind::OpenAi,
+            model_id: MODEL.into(),
+            params: ModelParams::default(),
+        })
+        .unwrap();
+    let live = summary_with_days(&mut h, 2).await;
+    assert_days_match(&live);
+
+    h.handle.send(request).unwrap();
+    assert_days_match(&summary_with_days(&mut h, 2).await);
+    h.finish().await;
+}
+
+#[tokio::test]
+async fn usage_csv_is_private_and_never_replaces_a_file() {
+    async fn export(h: &mut Harness, expected_title: &str) {
+        h.handle
+            .send(AppCommand::ExportUsageCsv {
+                period: CostPeriod::AllTime,
+            })
+            .unwrap();
+        recv_until(&mut h.rx, Duration::from_secs(5), |ev| match ev {
+            CoreEvent::Notification { title, .. } if title == expected_title => Some(()),
+            _ => None,
+        })
+        .await;
+        // The notification is sent just before the task ends, and a second export of the
+        // same period is ignored until then.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+
+    let dir = tempfile::tempdir().unwrap();
+    let config = EngineConfig {
+        export_dir_override: Some(dir.path().to_path_buf()),
+        ..test_engine_config()
+    };
+    let mut h = spawn_with(config, 400.0, 8).await;
+    export(&mut h, "No Usage to Export").await;
+    assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 0);
+
+    seed_chat(&h.store);
+    export(&mut h, "Usage Exported").await;
+    export(&mut h, "Usage Exported").await;
+    let files: Vec<_> = std::fs::read_dir(dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(files.len(), 2, "{files:?}");
+    for file in &files {
+        let csv = std::fs::read_to_string(file).unwrap();
+        let lines: Vec<_> = csv.split("\r\n").collect();
+        assert_eq!(lines[0], USAGE_CSV_HEADER);
+        assert!(
+            lines[1].ends_with(",OpenAI,gpt-4o,1,0,1000000,0,0,0,0,2.5"),
+            "{csv}"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let mode = std::fs::metadata(file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+    }
+    h.finish().await;
+}
+
+/// Review of #881: windows can wait for different periods at the same time, so no request may
+/// be dropped, and the days of the month come with every total of the month.
+#[tokio::test]
+async fn every_requested_period_gets_its_days() {
+    let mut h = spawn(400.0, 8).await;
+    seed_chat(&h.store);
+    let periods = [
+        CostPeriod::Last7Days,
+        CostPeriod::Last30Days,
+        CostPeriod::AllTime,
+    ];
+    for period in periods {
+        h.handle
+            .send(AppCommand::RequestCostSummary { period })
+            .unwrap();
+    }
+    for expected in periods {
+        for part in [expected, CostPeriod::ThisMonth] {
+            recv_until(&mut h.rx, Duration::from_secs(5), |ev| match ev {
+                CoreEvent::UsageByDayUpdated { period, .. } if period == part => Some(()),
+                _ => None,
+            })
+            .await;
+        }
+    }
+    h.finish().await;
+}
+
+/// Review of #881: a failed query was only logged, so the page waited for its chart forever.
+#[tokio::test]
+async fn failed_usage_query_is_reported_and_a_retry_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("usage.db");
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open(&path, secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store,
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+
+    let rename = |from: &str, to: &str| {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.busy_timeout(Duration::from_secs(5)).unwrap();
+        conn.execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))
+            .unwrap();
+    };
+    let period = CostPeriod::Last7Days;
+    rename("usage_ledger", "hidden_ledger");
+    handle
+        .send(AppCommand::RequestCostSummary { period })
+        .unwrap();
+    recv_until(&mut rx, Duration::from_secs(10), |ev| match ev {
+        CoreEvent::UsageByDayFailed { period: failed } if failed == period => Some(()),
+        _ => None,
+    })
+    .await;
+
+    rename("hidden_ledger", "usage_ledger");
+    handle
+        .send(AppCommand::RequestCostSummary { period })
+        .unwrap();
+    recv_until(&mut rx, Duration::from_secs(10), |ev| match ev {
+        CoreEvent::UsageByDayUpdated { period: ready, .. } if ready == period => Some(()),
+        _ => None,
+    })
+    .await;
+    handle.shutdown();
 }

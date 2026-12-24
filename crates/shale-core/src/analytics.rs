@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 use crate::ids::{ConversationId, MessageId};
 use crate::provider::{ProviderKind, TokenUsage};
 use crate::tree::Role;
+use crate::usage_by_day::UsageTotals;
 
 /// Single full-text search result matching a message in SQLite FTS5.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -110,6 +111,18 @@ pub struct ModelCostBreakdown {
     pub unpriced_requests: u64,
     pub usage: TokenUsage,
     pub cost_usd: f64,
+}
+
+impl ModelCostBreakdown {
+    #[must_use]
+    pub const fn totals(&self) -> UsageTotals {
+        UsageTotals {
+            request_count: self.request_count,
+            unpriced_requests: self.unpriced_requests,
+            usage: self.usage,
+            cost_usd: self.cost_usd,
+        }
+    }
 }
 
 /// Workspace-wide usage and spend summary across all recorded requests.

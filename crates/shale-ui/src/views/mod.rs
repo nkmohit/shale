@@ -21,6 +21,7 @@ pub mod thread;
 pub mod titlebar;
 mod toast;
 pub mod tool_output_preview;
+mod usage_chart;
 mod web_search;
 
 use std::cell::{Cell, RefCell};
@@ -6566,6 +6567,11 @@ impl Render for ShaleRootView {
                 }))
                 .child(self.render_quick_ask_card(window, cx))
                 .into_any_element();
+        }
+
+        // Checked here because many paths lead to the page, and an answer can get lost.
+        if let Some(period) = self.state.take_missing_usage_period() {
+            self.emit_command(AppCommand::RequestCostSummary { period });
         }
 
         let center = match self.state.mode {
