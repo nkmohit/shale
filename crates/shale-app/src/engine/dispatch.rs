@@ -16,6 +16,9 @@ use super::conversations::{
     handle_select_branch_node, handle_select_conversation, handle_switch_branch,
 };
 use super::costs::handle_update_monthly_budget;
+use super::database_backup::{
+    handle_backup_database, handle_cancel_database_restore, handle_prepare_database_restore,
+};
 use super::import_export::{
     dispatch_export_artifact, handle_export_conversation, handle_import_auto,
     handle_import_chatgpt, handle_import_external_config,
@@ -452,6 +455,40 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
         }
         AppCommand::ExportArtifact { filename, content } => {
             dispatch_export_artifact(state, filename, content);
+        }
+        AppCommand::BackupDatabase => {
+            let s = Arc::clone(state);
+            if !state
+                .try_spawn_background_task(BackgroundTaskKey::BackupDatabase, move |_| async move {
+                    handle_backup_database(&s).await
+                })
+            {
+                state.notify(
+                    NotificationLevel::Info,
+                    "Backup In Progress",
+                    "A backup is already being written.",
+                );
+            }
+        }
+        command @ (AppCommand::PrepareDatabaseRestore { .. }
+        | AppCommand::CancelDatabaseRestore) => {
+            let s = Arc::clone(state);
+            if !state.try_spawn_background_task(
+                BackgroundTaskKey::DatabaseRestore,
+                move |_| async move {
+                    if let AppCommand::PrepareDatabaseRestore { source_path } = command {
+                        handle_prepare_database_restore(&s, source_path).await;
+                    } else {
+                        handle_cancel_database_restore(&s).await;
+                    }
+                },
+            ) {
+                state.notify(
+                    NotificationLevel::Info,
+                    "Restore In Progress",
+                    "A backup is still being checked. Try again in a moment.",
+                );
+            }
         }
         AppCommand::ImportChatGpt { source_path } => {
             let s = Arc::clone(state);

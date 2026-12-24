@@ -696,6 +696,16 @@ pub enum AppCommand {
     ///
     /// Never replaces an existing file: a taken name gets a number instead.
     ExportArtifact { filename: String, content: String },
+    /// Writes a checked copy of the whole database into the export folder.
+    ///
+    /// Never replaces an existing file.
+    BackupDatabase,
+    /// Checks a database backup and prepares it to replace the database at the next start.
+    ///
+    /// Send this only after the user confirmed it.
+    PrepareDatabaseRestore { source_path: String },
+    /// Gives up a restore that waits for the next start.
+    CancelDatabaseRestore,
     /// Imports a ChatGPT `conversations.json` archive into the local SQLite database.
     ImportChatGpt { source_path: String },
     /// Auto-detects and imports any supported 8-format chat archive.
@@ -987,6 +997,8 @@ pub enum CoreEvent {
     },
     /// Universal chat migration import completed.
     ImportCompleted { summary: ImportSummary },
+    /// Whether a database restore now waits for the next start.
+    DatabaseRestoreChanged { prepared: bool },
     /// Refreshed cost and token analytics summary for `period`.
     CostSummaryUpdated {
         #[serde(default)]

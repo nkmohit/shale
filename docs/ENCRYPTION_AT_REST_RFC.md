@@ -3,7 +3,7 @@
 - **Status:** Proposed / Evaluated (Deferred to v0.2+ pending prototype gates)
 - **Tracking Issue:** [#305](https://github.com/nkmohit/shale/issues/305)
 - **Affected Crates:** `shale-store`, `shale-app`, `shale-ui`, `shale-bench`
-- **Last Updated:** 2026-12-19
+- **Last Updated:** 2026-12-24
 
 ---
 
@@ -47,12 +47,12 @@ A clear security posture requires distinguishing what OS-level full-disk encrypt
 Replace `rusqlite = { version = "0.44", features = ["bundled", "modern_sqlite"] }` with `bundled-sqlcipher` (or `bundled-sqlcipher-vendored-openssl`) so SQLite encrypts every 4 KiB page and WAL frame transparently through the SQLCipher pager codec.
 
 - **Pros:**
-  - Transparent to SQL queries, migrations (`V1`–`V7`), FTS5 virtual tables (`messages_fts`, `knowledge_chunks_fts`), and `VACUUM INTO`.
+  - Transparent to SQL queries, migrations (`V1`–`V9`), FTS5 virtual tables (`messages_fts`, `knowledge_chunks_fts`), and `VACUUM INTO`.
   - Unencrypted databases remain readable when no `PRAGMA key` is supplied, allowing opt-in migration without breaking existing users.
   - Industry-standard, well-audited SQLite encryption format.
 - **Cons:**
   - `rusqlite` cannot link both `bundled` and `bundled-sqlcipher` simultaneously; enabling `bundled-sqlcipher` in the default binary means **every user** pays the binary size, build toolchain, and crypto dependency cost even if encryption stays opt-in.
-  - Requires a C crypto provider (OpenSSL `libcrypto` / vendored OpenSSL) — introducing a second native TLS/crypto stack alongside Shale's pure-Rust `rustls-tls` HTTP stack, plus heavier cross-platform CI build dependencies (especially on Windows/MSVC and Linux AppImage).
+  - Requires a C crypto provider. On macOS `libsqlite3-sys` uses the Security framework of the system unless the build finds an OpenSSL. On Linux and Windows it needs OpenSSL `libcrypto`, which would be a second native crypto stack next to Shale's `rustls` HTTP stack, with heavier build dependencies (especially for MSVC and the AppImage).
   - Disables SQLite memory-mapped I/O (`PRAGMA mmap_size = 268435456`), because every page must pass through SQLCipher's decrypt + HMAC verification hook.
 
 ### Option B: OS FDE + Quiescent Backups Now, Optional Encrypted Portable Backup Archives in v0.2
@@ -84,13 +84,15 @@ Use a custom Rust SQLite VFS shim or `SQLite3MultipleCiphers` (ChaCha20-Poly1305
 
 ### 4.1 Binary Size & Build Footprint
 
+Except for section 4.4, the numbers in this section are **estimates**, not measurements.
+
 Shale enforces strict release binary-size and cold-start budgets (LTO = `"fat"`, `strip = "symbols"`, `codegen-units = 1`).
 
-| Component | Baseline (`rusqlite` `bundled`) | Option A (`bundled-sqlcipher` + vendored OpenSSL) | Option B (Pure-Rust encrypted backups only) |
+| Component | Baseline (`rusqlite` `bundled`) | Option A (`bundled-sqlcipher`) | Option B (Pure-Rust encrypted backups only) |
 | --- | --- | --- | --- |
 | SQLite engine | ~1.4 MiB | ~1.5 MiB (SQLCipher amalgamation) | ~1.4 MiB |
-| Crypto dependency | 0 B (uses `rustls` for HTTP) | **+2.5–4.5 MiB** (`libcrypto` static link) | **+40–80 KiB** (pure-Rust AEAD + KDF) |
-| Native build requirements | C compiler (`cc`) only | C compiler + Perl + OpenSSL build/system headers | Pure Rust (`cargo`) |
+| Crypto dependency | 0 B (uses `rustls` for HTTP) | macOS: 0 B (system framework). Linux, Windows: **+2.5–4.5 MiB** (static `libcrypto`) | **+40–80 KiB** (pure-Rust AEAD + KDF) |
+| Native build requirements | C compiler (`cc`) only | C compiler; on Linux and Windows also Perl and the OpenSSL sources or headers | Pure Rust (`cargo`) |
 | Paid by opt-out users? | N/A | **Yes** (linked into main binary) | Negligible |
 
 ### 4.2 Startup Latency & Connection Pool Impact
@@ -118,6 +120,25 @@ Under page-level encryption (Option A or Option C):
 2. **FTS5 (`messages_fts`, `knowledge_chunks_fts`) & 100k-message search:** Cold-cache full-text queries and Local Knowledge Base indexing read more B-tree leaf pages; expect **~5–15% higher CPU time** and **~10–25% higher cold-read latency** without mmap (warm-cache queries hitting the 64 MiB SQLite page cache show minimal impact, `< 5%`).
 3. **WAL streaming checkpoints & `ReadPool`:** Every WAL frame written during streaming checkpoints and read by `ReadPool` incurs per-page encrypt/HMAC (~10–20 µs per 4 KiB page on AES-NI, ~40–80 µs without hardware AES). Under Shale's coalesced streaming checkpoint cadence, write overhead remains well under 1 ms per checkpoint, but `ReadPool` connections and `quick_check_readonly_path` must all receive the raw DEK immediately after open.
 4. **Database size overhead:** SQLCipher reserves 48 bytes per 4 KiB page (16-byte IV + 32-byte HMAC-SHA512) by default, increasing on-disk `shale.db` size by **~1.2%** (plus `PRAGMA cipher_page_size = 4096` alignment).
+
+### 4.4 Measurements
+
+Measured on 24 December 2026 on an Apple M1 Max with macOS 26.6. A small program outside this repository used `rusqlite` 0.44 once with `bundled` (SQLite 3.55.0) and once with `bundled-sqlcipher` (SQLCipher 4.21.0, SQLite 3.54.1, crypto from the macOS Security framework). It used the release profile and the connection pragmas of `shale-store`, a raw 256-bit key, and 100,000 synthetic messages of 60 words with an FTS5 index. Each program ran twice, and the table gives the median of each run. The files were in the file cache of the system, and other work was running, so read these as orders of magnitude.
+
+| Measurement | SQLite | SQLCipher |
+| --- | --- | --- |
+| Size of the stripped program | 2,115,440 bytes | 2,150,496 bytes (+35 KB) |
+| Database file | 68.8 MB | 71.4 MB (+3.8%) |
+| Open 1 writer and 4 readers, first read of each | 0.5 and 0.6 ms | 0.7 and 0.9 ms |
+| Search on a new connection | 0.33 and 0.39 ms | 0.77 and 0.93 ms |
+| Search with a warm page cache | 0.20 and 0.21 ms | 0.22 and 0.25 ms |
+| Commit of one 2 KB message | 0.02 and 0.02 ms | 0.06 and 0.06 ms |
+| Read all messages | 44 and 86 ms | 548 and 515 ms |
+| `PRAGMA quick_check(1)` | 5.5 and 6.6 s | 8.2 and 8.5 s |
+
+- With a raw key, opening the database and a warm search are not a problem.
+- Reads that miss the page cache cost more than section 4.3 estimates: about 2.4 times as much for a search on a new connection, and 6 to 12 times for reading everything.
+- **Not measured:** the size of OpenSSL on Linux and Windows, which is the larger part of the size question, and any run on those systems.
 
 ---
 
@@ -162,15 +183,12 @@ Shale explicitly supports environments without a working OS keychain (minimal Li
 
 ### Shipped Now (v0.1.x — Issue #305)
 
-1. **Quiescent SQLite backup & verified restore** (`Store::backup_to_path`, `verify_backup_file`, `restore_database_from_backup`, plus CLI `--backup-db <PATH>` and `--restore-db <PATH>`):
-   - Uses SQLite `VACUUM INTO ?1` to safely capture live WAL state (including uncheckpointed frames) into a standalone compacted file.
-   - Stages inside a private `0o700` sibling directory, enforces `0o600` permissions on Unix, rejects symlink destinations, verifies integrity via `PRAGMA quick_check(1)` and Shale schema checks, and atomically renames into place.
-   - Verified restore checks the source backup before touching the live DB, moves any existing DB (and its `-wal`/`-shm`/`-journal` sidecars) to a timestamped `.pre-restore.<UTC>` safety backup, cleans stale sidecars, and atomically installs the verified snapshot.
+1. **Backup and restore of the whole database** in **Settings → Data** and with `--backup-db` and `--restore-db`. See [Database Backup and Restore](ARCHITECTURE.md#database-backup-and-restore).
 2. **Honest `SECURITY.md` data-at-rest documentation:** Explicitly documents plaintext `shale.db` storage, Unix `0o700`/`0o600` + symlink protections, OS FDE guidance (FileVault / BitLocker / LUKS), and backup/deletion guarantees.
 
 ### Deferred to v0.2+ (Go / No-Go Gates)
 
-Do **not** switch `shale-store` to `bundled-sqlcipher` in `v0.1.x` because of the unconditional +2.5–4.5 MiB OpenSSL binary-size penalty, `mmap_size` loss, cross-platform build complexity, and the recovery-key UI work required to prevent catastrophic data loss on keychain resets.
+Do **not** switch `shale-store` to `bundled-sqlcipher` in `v0.1.x` because of the OpenSSL dependency on Linux and Windows (an estimated +2.5–4.5 MiB for every user), the slower reads measured in section 4.4, cross-platform build complexity, and the recovery-key UI work required to prevent catastrophic data loss on keychain resets.
 
 Before shipping opt-in database encryption in **v0.2+**, require:
 

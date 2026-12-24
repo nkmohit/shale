@@ -12,6 +12,7 @@ mod bootstrap;
 mod compaction;
 mod conversations;
 mod costs;
+mod database_backup;
 mod dispatch;
 mod import_export;
 mod knowledge;

@@ -3577,6 +3577,29 @@ impl ShaleRootView {
         .detach();
     }
 
+    /// Opens the native OS file picker to choose a database backup. Settings then asks for
+    /// confirmation before anything happens.
+    pub(crate) fn prompt_database_restore(&mut self, cx: &mut Context<Self>) {
+        let rx = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("Choose a Shale backup".into()),
+        });
+        cx.spawn(async move |weak, cx| {
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(first) = paths.into_iter().next()
+            {
+                let path = first.to_string_lossy().into_owned();
+                let _ = weak.update(cx, |this, cx| {
+                    this.state.database_restore_candidate = Some(path);
+                    cx.notify();
+                });
+            }
+        })
+        .detach();
+    }
+
     /// Opens the native OS folder picker to register and index a local knowledge folder.
     pub(crate) fn prompt_add_knowledge_folder(
         &mut self,

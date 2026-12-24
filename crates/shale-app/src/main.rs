@@ -22,8 +22,9 @@ use std::time::Duration;
 use shale_app::cli::open_store_with_recovery;
 use shale_app::{
     APP_ID, APP_NAME, CliAction, CliConfig, DeferredHotkeyDaemon, EngineConfig,
-    HotkeyRequestSender, ShaleEngine, execute_backup_db, execute_restore_db, help_text, parse_args,
-    persisted_quick_ask_shortcut, seed_demo_data, version_text,
+    HotkeyRequestSender, ShaleEngine, backup_summary, execute_backup_db, execute_restore_db,
+    help_text, parse_args, persisted_quick_ask_shortcut, restore_summary, seed_demo_data,
+    version_text,
 };
 use shale_core::{AppCommand, ConversationId, SecretStore};
 use shale_store::secrets::DeferredSecretStore;
@@ -64,53 +65,23 @@ fn main() -> ExitCode {
             println!("{}", version_text());
             return ExitCode::SUCCESS;
         }
-        CliAction::BackupDb { db_path, dest_path } => {
-            match execute_backup_db(db_path.as_deref(), &dest_path) {
-                Ok(report) => {
-                    println!(
-                        "Verified SQLite backup written to {} ({} bytes, schema v{}).",
-                        report.destination.display(),
-                        report.bytes,
-                        report.schema_version
-                    );
-                    return ExitCode::SUCCESS;
-                }
-                Err(err) => {
-                    eprintln!("backup failed: {err}");
-                    return ExitCode::FAILURE;
-                }
-            }
+        // The console is attached only after the work. Closing the terminal would
+        // otherwise end Shale in the middle of a restore.
+        CliAction::BackupDb {
+            db_path,
+            dest_path,
+            existing,
+        } => {
+            let result = execute_backup_db(db_path.as_deref(), &dest_path, existing);
+            return report_command("backup", result.map(|report| backup_summary(&report)));
         }
         CliAction::RestoreDb {
             db_path,
             source_path,
-        } => match execute_restore_db(db_path.as_deref(), &source_path) {
-            Ok(report) => {
-                if let Some(prev) = &report.previous_db_backup {
-                    println!(
-                        "Verified SQLite backup restored from {} to {} ({} bytes, schema v{}; previous database saved to {}).",
-                        report.source_backup.display(),
-                        report.target_db.display(),
-                        report.bytes,
-                        report.schema_version,
-                        prev.display()
-                    );
-                } else {
-                    println!(
-                        "Verified SQLite backup restored from {} to {} ({} bytes, schema v{}).",
-                        report.source_backup.display(),
-                        report.target_db.display(),
-                        report.bytes,
-                        report.schema_version
-                    );
-                }
-                return ExitCode::SUCCESS;
-            }
-            Err(err) => {
-                eprintln!("restore failed: {err}");
-                return ExitCode::FAILURE;
-            }
-        },
+        } => {
+            let result = execute_restore_db(db_path.as_deref(), &source_path);
+            return report_command("restore", result.map(|report| restore_summary(&report)));
+        }
         CliAction::Run(cfg) => cfg,
     };
 
@@ -123,6 +94,21 @@ fn main() -> ExitCode {
     }
 
     ExitCode::SUCCESS
+}
+
+/// Prints the result of a command that runs without a window.
+fn report_command(name: &str, result: anyhow::Result<String>) -> ExitCode {
+    attach_parent_console();
+    match result {
+        Ok(summary) => {
+            println!("{summary}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{name} failed: {err}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 /// Sends log lines to stdout, filtered by `RUST_LOG` or at `info` by default.
@@ -149,6 +135,7 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
     let opened = open_store_with_recovery(&db_path, Arc::clone(&secrets))?;
     let store = opened.store;
     let recovery_notice = opened.recovery_notice;
+    let restore_notice = opened.restore_notice;
 
     if config.demo_seed {
         let seeded = seed_demo_data(&store)?;
@@ -275,6 +262,7 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
                 PrimaryWindowBridgeConfig {
                     quick_ask,
                     recovery_notice,
+                    restore_notice,
                     bench_ready_file,
                     on_command,
                     on_new_window,

@@ -19,9 +19,9 @@ pub mod hotkey;
 pub mod rss;
 
 pub use cli::{
-    APP_VERSION, BENCH_READY_FILE_ENV, CliAction, CliConfig, bench_ready_file_from_env,
-    default_db_path, execute_backup_db, execute_restore_db, help_text, parse_args, resolve_db_path,
-    version_text, write_bench_ready_file,
+    APP_VERSION, BENCH_READY_FILE_ENV, CliAction, CliConfig, backup_summary,
+    bench_ready_file_from_env, default_db_path, execute_backup_db, execute_restore_db, help_text,
+    parse_args, resolve_db_path, restore_summary, version_text, write_bench_ready_file,
 };
 pub use demo::seed_demo_data;
 pub use engine::{

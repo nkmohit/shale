@@ -8,7 +8,7 @@ use std::time::Duration;
 use gpui_kit::component::TitleBar;
 use gpui_kit::{AppContext as _, WindowBounds, WindowOptions, px, size};
 use shale_app::cli::{
-    DbRecoveryNotice, adjust_event_for_secret_status, integrity_check_notification,
+    DbRecoveryNotice, RestoreNotice, adjust_event_for_secret_status, integrity_check_notification,
     secret_store_status_event,
 };
 use shale_app::{APP_ID, DeferredHotkeyDaemon, HotkeyEvent, HotkeyRequest};
@@ -51,6 +51,7 @@ pub(crate) struct SecondaryWindowBridgeConfig {
 pub(crate) struct PrimaryWindowBridgeConfig {
     pub(crate) quick_ask: bool,
     pub(crate) recovery_notice: Option<DbRecoveryNotice>,
+    pub(crate) restore_notice: Option<RestoreNotice>,
     pub(crate) bench_ready_file: Option<PathBuf>,
     pub(crate) on_command: CommandCallback,
     pub(crate) on_new_window: NewWindowCallback,
@@ -359,6 +360,7 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
     let PrimaryWindowBridgeConfig {
         quick_ask,
         recovery_notice,
+        restore_notice,
         bench_ready_file,
         on_command,
         on_new_window,
@@ -384,6 +386,18 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
             NotificationLevel::Warning,
             "Database Recovered",
             notice.notification_message(),
+        );
+    }
+
+    if let Some(notice) = restore_notice {
+        initial_state.database_restore_prepared = notice.still_pending;
+        // Stays until dismissed: it says where the previous database is.
+        initial_state.upsert_keyed_notification(
+            "database-restore",
+            notice.level,
+            notice.title,
+            notice.message,
+            None,
         );
     }
 

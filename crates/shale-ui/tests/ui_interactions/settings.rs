@@ -1205,3 +1205,67 @@ fn issue_353_settings_presets_actions_stay_in_bounds_at_900x600(cx: &mut TestApp
         "clicking Reset Built-ins at 900x600 @ 140% must emit SavePreset commands"
     );
 }
+
+#[gpui_kit::test]
+fn database_restore_asks_before_it_prepares_anything_305(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Data;
+    let (handle, view, commands) = mount_window_with_size(cx, state, size(px(1440.), px(2400.)));
+
+    let click = |cx: &mut TestAppContext, id: &'static str| {
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(id, cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+    };
+    let choose = |cx: &mut TestAppContext| {
+        click(cx, "database-restore-btn");
+        assert!(cx.did_prompt_for_paths());
+        cx.simulate_path_prompt_response(|_| Some(vec!["/tmp/shale-backup.db".into()]));
+        cx.run_until_parked();
+    };
+    let sent = || {
+        let commands = commands.lock().unwrap();
+        commands
+            .iter()
+            .filter(|command| {
+                matches!(
+                    command,
+                    AppCommand::BackupDatabase
+                        | AppCommand::PrepareDatabaseRestore { .. }
+                        | AppCommand::CancelDatabaseRestore
+                )
+            })
+            .cloned()
+            .collect::<Vec<_>>()
+    };
+
+    click(cx, "database-backup-btn");
+    assert!(matches!(sent()[..], [AppCommand::BackupDatabase]));
+
+    choose(cx);
+    click(cx, "database-restore-dismiss-btn");
+    assert_eq!(sent().len(), 1, "choosing a file must not start a restore");
+
+    choose(cx);
+    click(cx, "database-restore-confirm-btn");
+    assert!(matches!(
+        &sent()[1..],
+        [AppCommand::PrepareDatabaseRestore { source_path }] if source_path == "/tmp/shale-backup.db"
+    ));
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        assert!(window.try_find("database-restore-cancel-btn").is_none());
+        view.update(cx, |view, cx| {
+            let event = CoreEvent::DatabaseRestoreChanged { prepared: true };
+            view.apply_core_event(event, window, cx);
+        });
+    })
+    .unwrap();
+    click(cx, "database-restore-cancel-btn");
+    assert!(matches!(sent()[2..], [AppCommand::CancelDatabaseRestore]));
+}

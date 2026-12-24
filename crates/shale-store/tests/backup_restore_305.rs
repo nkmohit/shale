@@ -2,8 +2,10 @@
 //! - Quiescent SQLite backup via `VACUUM INTO` (`Store::backup_to_path`),
 //!   including active WAL traffic and uncheckpointed WAL frames
 //! - Backup integrity verification (`verify_backup_file` + `PRAGMA quick_check(1)`)
-//! - Verified atomic restore (`restore_database_from_backup`), pre-restore
-//!   quarantine backup, stale `-wal`/`-shm` cleanup, and symlink/corruption guards
+//! - Verified atomic restore (`restore_database_from_backup`), the kept previous
+//!   database, stale `-wal`/`-shm` cleanup, and symlink/corruption guards
+//!
+//! Stops and failures in the middle of a restore are tested in `src/backup.rs`.
 
 use std::fs;
 use std::path::PathBuf;
@@ -11,9 +13,9 @@ use std::sync::{Arc, Barrier};
 use std::thread;
 
 use rusqlite::{Connection, OpenFlags};
-use shale_core::{Conversation, Message, SecretStore};
+use shale_core::{Conversation, McpServerConfig, Message, SecretKey, SecretStore};
 use shale_store::{
-    MemorySecretStore, Store, StoreError, backup_database_file, checkpoint_store_wal,
+    ExistingFile, MemorySecretStore, Store, StoreError, backup_database_file, checkpoint_store_wal,
     restore_database_from_backup, verify_backup_file,
 };
 use tempfile::tempdir;
@@ -186,11 +188,24 @@ fn backup_enforces_0600_permissions_and_rejects_symlinks_and_self_overwrite() {
         "staging directories must be cleaned up after backup"
     );
 
-    // 2. Overwriting an existing permissive regular file replaces it with 0o600.
+    // 2. An existing file is kept unless the caller asks to replace it.
+    let closed_db = dir.path().join("closed.db");
+    drop(Store::open(&closed_db, Arc::new(MemorySecretStore::new())).unwrap());
+    fs::write(&backup_path, "older backup").unwrap();
     fs::set_permissions(&backup_path, fs::Permissions::from_mode(0o644)).unwrap();
-    store
-        .backup_to_path(&backup_path)
-        .expect("overwrite regular backup");
+    for result in [
+        store.backup_to_path(&backup_path),
+        backup_database_file(&closed_db, &backup_path, ExistingFile::Keep),
+    ] {
+        let Err(StoreError::Io(err)) = result else {
+            panic!("an existing file must be refused: {result:?}");
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&backup_path).unwrap(), b"older backup");
+    }
+    backup_database_file(&closed_db, &backup_path, ExistingFile::Replace)
+        .expect("replace when asked to");
+    verify_backup_file(&backup_path).unwrap();
     assert_eq!(
         fs::symlink_metadata(&backup_path)
             .unwrap()
@@ -390,6 +405,8 @@ fn restore_roundtrip_quarantines_existing_db_cleans_stale_sidecars_and_restores_
         store.create_conversation(&post_backup_conv).unwrap();
         store.insert_message(&post_backup_msg).unwrap();
         store.set_setting("profile_state", "v2_diverged").unwrap();
+        // The `-wal` is overwritten below, so nothing may be only there.
+        checkpoint_store_wal(&store).unwrap();
     }
     let stale_wal = sidecar_path(&live_db, "-wal");
     let stale_shm = sidecar_path(&live_db, "-shm");
@@ -415,10 +432,7 @@ fn restore_roundtrip_quarantines_existing_db_cleans_stale_sidecars_and_restores_
     // Stale -wal/-shm sidecars must be moved/cleaned off the restored live_db path.
     assert!(!stale_wal.exists(), "stale -wal sidecar must be cleaned");
     assert!(!stale_shm.exists(), "stale -shm sidecar must be cleaned");
-    assert!(
-        sidecar_path(&prev_backup, "-wal").exists(),
-        "previous DB's -wal sidecar should be preserved beside the pre-restore backup"
-    );
+    verify_backup_file(&prev_backup).expect("the previous database is kept as one file");
 
     // Original backup file must remain intact and valid.
     verify_backup_file(&backup_path).expect("source backup must remain intact");
@@ -537,20 +551,23 @@ fn restore_from_pre_restore_safety_backup_preserves_wal_only_messages() {
         pinner.execute_batch("COMMIT;").unwrap();
     }
 
+    let wal_db_main = fs::read(&target_db).unwrap();
+    let wal_db_wal = fs::read(sidecar_path(&target_db, "-wal")).unwrap();
+
     // `verify_backup_file` must reject non-standalone databases that still depend on `-wal`.
     assert!(
         matches!(verify_backup_file(&target_db), Err(StoreError::Io(_))),
         "verify_backup_file must reject non-standalone inputs with WAL sidecars"
     );
 
-    // 3. Restore the older backup over `target_db`, producing a `.pre-restore.*` safety backup
-    //    that holds the checkpointed main file plus the `-wal` containing the newest messages.
+    // 3. Restore the older backup over `target_db`. The `.pre-restore.*` safety backup must
+    //    have the newest messages from the `-wal` in its one file.
     let first_restore =
         restore_database_from_backup(&older_backup, &target_db).expect("first restore");
     let safety_backup = first_restore
         .previous_db_backup
         .expect("previous DB must be quarantined to .pre-restore.*");
-    assert!(sidecar_path(&safety_backup, "-wal").exists());
+    verify_backup_file(&safety_backup).expect("the safety backup is one complete file");
 
     // Confirm `target_db` currently has the older state without the WAL-only messages.
     {
@@ -561,18 +578,13 @@ fn restore_from_pre_restore_safety_backup_preserves_wal_only_messages() {
 
     // 4. Restore the `.pre-restore.*` safety backup ITSELF back into `target_db` and confirm
     //    every newest WAL-only message survived intact.
-    let safety_wal_before = fs::read(sidecar_path(&safety_backup, "-wal")).unwrap();
     let safety_main_before = fs::read(&safety_backup).unwrap();
 
     restore_database_from_backup(&safety_backup, &target_db)
-        .expect("restoring .pre-restore.* safety backup with WAL state must succeed");
+        .expect("restoring the .pre-restore.* safety backup must succeed");
 
-    // Source safety backup and its WAL must remain untouched.
+    // The safety backup itself is only read.
     assert_eq!(fs::read(&safety_backup).unwrap(), safety_main_before);
-    assert_eq!(
-        fs::read(sidecar_path(&safety_backup, "-wal")).unwrap(),
-        safety_wal_before
-    );
 
     let recovered = Store::open(&target_db, Arc::new(MemorySecretStore::new())).unwrap();
     assert_eq!(
@@ -599,11 +611,11 @@ fn restore_from_pre_restore_safety_backup_preserves_wal_only_messages() {
     assert_eq!(hits.len(), 1);
     drop(recovered);
 
-    // 5. Also confirm restoring a safety backup that has ONLY main + `-wal` (without `-shm`,
+    // 5. Also confirm restoring a copied database that has ONLY main + `-wal` (without `-shm`,
     //    and with read-only permissions on Unix) preserves every newest WAL-only message.
     let no_shm_backup = dir.path().join("no_shm_safety.db");
-    fs::write(&no_shm_backup, &safety_main_before).unwrap();
-    fs::write(sidecar_path(&no_shm_backup, "-wal"), &safety_wal_before).unwrap();
+    fs::write(&no_shm_backup, &wal_db_main).unwrap();
+    fs::write(sidecar_path(&no_shm_backup, "-wal"), &wal_db_wal).unwrap();
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -679,7 +691,7 @@ fn backup_and_restore_reject_live_sidecar_paths_and_unrelated_existing_sidecars(
     for forbidden in [&live_db, &live_wal, &live_shm, &live_journal] {
         assert!(
             matches!(
-                backup_database_file(&live_db, forbidden),
+                backup_database_file(&live_db, forbidden, ExistingFile::Keep),
                 Err(StoreError::Io(_))
             ),
             "backup_database_file must reject {}",
@@ -702,7 +714,7 @@ fn backup_and_restore_reject_live_sidecar_paths_and_unrelated_existing_sidecars(
         );
         assert!(
             matches!(
-                backup_database_file(&live_db, &other_dest),
+                backup_database_file(&live_db, &other_dest, ExistingFile::Keep),
                 Err(StoreError::Io(_))
             ),
             "backup_database_file must reject destination with existing {suffix}"
@@ -725,7 +737,7 @@ fn backup_and_restore_reject_live_sidecar_paths_and_unrelated_existing_sidecars(
 
     // 4. Restore must reject source/target collisions across main files and sidecars.
     let valid_backup = dir.path().join("valid.db");
-    backup_database_file(&live_db, &valid_backup).unwrap();
+    backup_database_file(&live_db, &valid_backup, ExistingFile::Keep).unwrap();
 
     for suffix in ["-wal", "-shm", "-journal"] {
         // Target is a sidecar of backup_path (e.g. restore valid.db -> valid.db-wal).
@@ -762,7 +774,7 @@ fn backup_database_file_opens_readonly_and_rejects_empty_or_unrelated_sqlite_unc
     let empty_file = dir.path().join("empty.db");
     fs::write(&empty_file, b"").unwrap();
     let dest_empty = dir.path().join("out_empty.db");
-    let err = backup_database_file(&empty_file, &dest_empty).unwrap_err();
+    let err = backup_database_file(&empty_file, &dest_empty, ExistingFile::Keep).unwrap_err();
     assert!(matches!(
         err,
         StoreError::Corrupt {
@@ -778,7 +790,7 @@ fn backup_database_file_opens_readonly_and_rejects_empty_or_unrelated_sqlite_unc
     fs::write(&plaintext, b"not a sqlite file at all").unwrap();
     let dest_plain = dir.path().join("out_plain.db");
     assert!(matches!(
-        backup_database_file(&plaintext, &dest_plain),
+        backup_database_file(&plaintext, &dest_plain, ExistingFile::Keep),
         Err(StoreError::Corrupt {
             context: "backup_header",
             ..
@@ -803,7 +815,7 @@ fn backup_database_file_opens_readonly_and_rejects_empty_or_unrelated_sqlite_unc
         .join("nested_not_created")
         .join("out_unrelated.db");
     assert!(matches!(
-        backup_database_file(&unrelated, &dest_unrelated),
+        backup_database_file(&unrelated, &dest_unrelated, ExistingFile::Keep),
         Err(StoreError::Corrupt {
             context: "backup_schema",
             ..
@@ -837,7 +849,8 @@ fn backup_database_file_opens_readonly_and_rejects_empty_or_unrelated_sqlite_unc
     store.insert_message(&msg).unwrap();
 
     let backup_dest = dir.path().join("readonly_backup.db");
-    let report = backup_database_file(&live_db, &backup_dest).expect("read-only backup");
+    let report =
+        backup_database_file(&live_db, &backup_dest, ExistingFile::Keep).expect("read-only backup");
     assert_eq!(report.destination, backup_dest);
     verify_backup_file(&backup_dest).expect("backup must be standalone and valid");
     let reopened = Store::open(&backup_dest, Arc::new(MemorySecretStore::new())).unwrap();
@@ -924,17 +937,14 @@ fn restore_and_backup_preserve_existing_parent_dir_permissions_and_use_private_s
     let staging_leftovers: Vec<_> = fs::read_dir(&shared_dir)
         .unwrap()
         .filter_map(Result::ok)
-        .filter(|e| {
-            e.file_name()
-                .to_string_lossy()
-                .starts_with(".shale-restore-")
-        })
+        .filter(|e| e.file_name().to_string_lossy().contains(".restore-"))
         .collect();
     assert!(staging_leftovers.is_empty());
 
     // 4. Backup into an existing 0o755 directory also preserves 0o755 on parent.
     let backup_in_shared = shared_dir.join("exported_backup.db");
-    backup_database_file(&source_db, &backup_in_shared).expect("backup into shared_dir");
+    backup_database_file(&source_db, &backup_in_shared, ExistingFile::Keep)
+        .expect("backup into shared_dir");
     assert_eq!(
         fs::symlink_metadata(&shared_dir)
             .unwrap()
@@ -961,4 +971,93 @@ fn restore_and_backup_preserve_existing_parent_dir_permissions_and_use_private_s
         0o700,
         "newly created parent directory should default to 0o700 on Unix"
     );
+}
+
+/// A plain copy of `shale.db` on a read-only volume, such as a Time Machine backup. SQLite
+/// cannot open it there, because a database in WAL mode needs files next to it.
+#[cfg(unix)]
+#[test]
+fn restores_and_backs_up_a_plain_copy_in_a_read_only_folder() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempdir().expect("create tempdir");
+    let read_only = dir.path().join("volume");
+    let copy = read_only.join("shale.db");
+    let chat = Conversation::new("On a read-only volume");
+    {
+        let store = Store::open(&copy, Arc::new(MemorySecretStore::new())).unwrap();
+        store.create_conversation(&chat).unwrap();
+        checkpoint_store_wal(&store).unwrap();
+    }
+    for suffix in ["-wal", "-shm"] {
+        let _ = fs::remove_file(sidecar_path(&copy, suffix));
+    }
+    fs::set_permissions(&copy, fs::Permissions::from_mode(0o400)).unwrap();
+    fs::set_permissions(&read_only, fs::Permissions::from_mode(0o500)).unwrap();
+
+    let restored = dir.path().join("restored.db");
+    let backup = dir.path().join("backup.db");
+    let results = (
+        restore_database_from_backup(&copy, &restored),
+        backup_database_file(&copy, &backup, ExistingFile::Keep),
+    );
+    let files_in_volume = fs::read_dir(&read_only).unwrap().count();
+    fs::set_permissions(&read_only, fs::Permissions::from_mode(0o700)).unwrap();
+
+    results.0.expect("restore from a read-only folder");
+    results.1.expect("back up from a read-only folder");
+    assert_eq!(files_in_volume, 1);
+    for path in [restored, backup] {
+        let store = Store::open(&path, Arc::new(MemorySecretStore::new())).unwrap();
+        assert!(store.conversation_exists(chat.id).unwrap());
+    }
+}
+
+#[test]
+fn backup_holds_no_key() {
+    let dir = tempdir().expect("create tempdir");
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+    let store = Store::open(dir.path().join("shale.db"), Arc::clone(&secrets)).unwrap();
+    let canaries = [
+        "sk-canary-provider-key",
+        "canary-mcp-env",
+        "canary-mcp-header",
+        "canary-mcp-query",
+    ];
+    secrets.set("openai", &SecretKey::new(canaries[0])).unwrap();
+    for (id, transport) in [
+        (
+            "local",
+            serde_json::json!({
+                "type": "stdio", "command": "server", "args": [], "env": {"TOKEN": canaries[1]},
+            }),
+        ),
+        (
+            "remote",
+            serde_json::json!({
+                "type": "http",
+                "url": format!("https://mcp.example.com/mcp?token={}", canaries[3]),
+                "headers": {"Authorization": canaries[2]},
+            }),
+        ),
+    ] {
+        let server: McpServerConfig = serde_json::from_value(serde_json::json!({
+            "id": id, "name": id, "enabled": true, "transport": transport,
+        }))
+        .unwrap();
+        store.upsert_mcp_server(&server).unwrap();
+    }
+
+    let backup = dir.path().join("backup.db");
+    store.backup_to_path(&backup).unwrap();
+    let bytes = fs::read(&backup).unwrap();
+    let contains = |text: &str| {
+        bytes
+            .windows(text.len())
+            .any(|part| part == text.as_bytes())
+    };
+    assert!(contains("mcp.example.com"), "the servers are in the backup");
+    for canary in canaries {
+        assert!(!contains(canary), "{canary} is in the backup");
+    }
 }

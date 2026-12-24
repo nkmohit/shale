@@ -34,12 +34,14 @@ The `shale` desktop binary includes a zero-dependency command-line parser (`shal
 | Flag | Syntax | Behavior |
 | --- | --- | --- |
 | Custom database | `--db <PATH>` or `--db=<PATH>` | Opens a custom SQLite database file (or `:memory:` for ephemeral sessions). Defaults to `<data_local_dir>/shale/shale.db` via `default_db_path()`. |
+| Database backup | `--backup-db <PATH>` [`--overwrite`] | Writes a checked copy of the database to a new file and exits. An existing file is kept unless `--overwrite` is given. The copy holds all chats unencrypted, but no API keys. Works while Shale runs. |
+| Database restore | `--restore-db <PATH>` | Replaces the database with a checked copy of a backup and exits. Refuses while any program has the database open. The previous database is kept as `<database>.pre-restore.<UTC time>`. |
 | Quick Ask window | `--quick-ask` | Launches directly into the borderless, centered 680 px Quick Ask floating window. |
 | Showcase seeding | `--demo-seed` | Seeds showcase conversations on startup when the database is empty. |
 | Usage help | `-h`, `--help` | Prints CLI usage text and exits cleanly (`CliAction::PrintHelp`). |
 | Version info | `-V`, `--version` | Prints `shale <CARGO_PKG_VERSION>` and exits (`CliAction::PrintVersion`). |
 
-On Windows, release builds are GUI-subsystem executables, so launching Shale opens no console window. `--help`, `--version`, argument errors and startup failures attach to the launching terminal just before they print. The shell does not wait for a GUI program, so this text can appear after the next prompt. A running app stays detached from the terminal, so that closing it cannot skip the clean shutdown. To capture logs from a release build, redirect stderr, for example `shale.exe 2> shale.log`. Debug builds keep the console.
+On Windows, release builds are GUI-subsystem executables, so launching Shale opens no console window. `--help`, `--version`, `--backup-db`, `--restore-db`, argument errors and startup failures attach to the launching terminal just before they print. The shell does not wait for a GUI program, so this text can appear after the next prompt. Scripts that need the result of a backup or restore can wait for it with `start /wait shale.exe --backup-db <PATH>`. A running app stays detached from the terminal, so that closing it cannot skip the clean shutdown. To capture logs from a release build, redirect stderr, for example `shale.exe 2> shale.log`. Debug builds keep the console.
 
 ---
 
@@ -144,6 +146,15 @@ All user data—conversations, full branch histories, folders, presets, provider
   - **V9 (`fts_unspaced_scripts`)**: Indexes text in scripts written without spaces (Chinese, Japanese, Thai, …) and Hangul one character per token in `messages_fts`, so a word inside a sentence can be found. The triggers call the application-defined SQL function `shale_fts_text` (`crates/shale-store/src/fts_text.rs`), and `Store::search_messages` splits query phrases the same way. `migrations::run` registers the function, so any other connection (the `sqlite3` shell, or a Shale window of an older version that is still open during the update) can read the database but cannot insert messages or change their content or status. Quit every Shale window before updating.
     - The migration itself only swaps the triggers. Messages stored earlier are re-indexed in the background after startup, newest first, in short transactions (`Store::reindex_unspaced_text_batch`). The `app_settings` key `search.unspaced_reindex_before` records the remaining range, so an interrupted run resumes at the next launch. Until it finishes, searches may miss older messages. The engine sends `CoreEvent::SearchIndexStatusChanged` to every window, so Global Search says that results may be incomplete, shows the progress, and repeats the open search at the end. Rows not converted yet are also searched for the text as written, so words that version 8 found stay findable.
 - User search input is sanitized and quoted before reaching FTS5 so punctuation or operators (`"`, `*`, `-`, `:`, `OR`, `NEAR(`) never trigger `fts5: syntax error`.
+
+### Database Backup and Restore
+
+`crates/shale-store/src/backup.rs` implements both, for the command line and for **Settings → Data → Database Backup**:
+
+- A backup is made with `VACUUM INTO` on a read-only connection, so it includes what is only in the `-wal`, and chats can be saved meanwhile. It gets its name only after `PRAGMA quick_check(1)` and a schema check.
+- A restore first copies and checks the backup in a private folder next to the database and writes a marker, `<database>.restore-pending`. It then folds the `-wal` into the old database, gives that file its second name `.pre-restore.<UTC time>`, and renames the new file over the database in one step. A stop at any point leaves a complete database and the old one, and the next start finishes the restore before it opens the database.
+- Folding needs sole access. SQLite refuses it while another connection is open, which is how a restore notices a running Shale.
+- A running app must not replace its own database. Settings only prepares the restore, and the next start finishes it. If another process still uses the database then, the restore keeps waiting.
 
 ### OS Keychain Secret Isolation
 

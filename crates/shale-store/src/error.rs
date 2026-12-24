@@ -38,6 +38,10 @@ pub enum StoreError {
     #[error("database schema version {found} is newer than supported version {supported}")]
     SchemaTooNew { found: i64, supported: i64 },
 
+    /// Another connection has the database open.
+    #[error("the database {} is in use; quit Shale and every other program that has it open, then try again", .0.display())]
+    InUse(std::path::PathBuf),
+
     /// An import source could not be read or parsed.
     #[error("import error: {0}")]
     Import(String),

@@ -17,11 +17,15 @@
 //! Never change an existing entry or dump to make a test pass: put the schema
 //! change in a new migration instead.
 
+use std::path::Path;
 use std::sync::Arc;
 
 use rusqlite::Connection;
 use rusqlite::functions::FunctionFlags;
-use shale_store::{MemorySecretStore, Store, migrations};
+use shale_store::{
+    ExistingFile, MemorySecretStore, Store, backup_database_file, migrations,
+    restore_database_from_backup,
+};
 use tempfile::tempdir;
 
 struct ShippedMigration {
@@ -169,11 +173,54 @@ fn shipped_migrations_are_never_edited() {
     }
 }
 
+fn write_legacy_database(path: &Path, shipped: &ShippedMigration) {
+    let conn = Connection::open(path).unwrap();
+    // SQLite stores DDL text verbatim, so a CRLF checkout of the fixture
+    // would otherwise differ from the LF text compiled into the crate.
+    conn.execute_batch(&shipped.schema.replace("\r\n", "\n"))
+        .unwrap();
+    // The triggers call this function since version 9. Shale registers the real
+    // one, which returns text like LEGACY_ROWS unchanged.
+    conn.create_scalar_function(
+        "shale_fts_text",
+        1,
+        FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_INNOCUOUS,
+        |ctx| ctx.get::<String>(0),
+    )
+    .unwrap();
+    conn.execute_batch(LEGACY_ROWS).unwrap();
+    assert_eq!(migrations::current_version(&conn).unwrap(), shipped.version);
+}
+
+/// A backup keeps the version of its database and is upgraded when it is opened (#305).
+#[test]
+fn a_backup_of_every_shipped_version_can_be_restored() {
+    let dir = tempdir().unwrap();
+    for shipped in SHIPPED {
+        let version = shipped.version;
+        let path = |name: &str| dir.path().join(format!("{name}_v{version}.db"));
+        write_legacy_database(&path("legacy"), shipped);
+        let backup =
+            backup_database_file(&path("legacy"), &path("backup"), ExistingFile::Keep).unwrap();
+        assert_eq!(backup.schema_version, version);
+        let restored = restore_database_from_backup(&path("backup"), &path("restored")).unwrap();
+        assert_eq!(restored.schema_version, version);
+
+        let store = Store::open(path("restored"), Arc::new(MemorySecretStore::new())).unwrap();
+        assert_eq!(
+            store.schema_version().unwrap(),
+            migrations::latest_version()
+        );
+        assert_eq!(store.list_conversations().unwrap()[0].title, "Legacy chat");
+        let (hits, _) = store.search_messages("legacy question", 10).unwrap();
+        assert_eq!(hits.len(), 1, "from v{version}");
+    }
+}
+
 #[test]
 fn every_shipped_schema_upgrades_to_the_fresh_schema() {
     let dir = tempdir().unwrap();
-    let open_store =
-        |path: &std::path::Path| Store::open(path, Arc::new(MemorySecretStore::new())).unwrap();
+    let open_store = |path: &Path| Store::open(path, Arc::new(MemorySecretStore::new())).unwrap();
 
     let fresh_path = dir.path().join("fresh.db");
     drop(open_store(&fresh_path));
@@ -184,24 +231,7 @@ fn every_shipped_schema_upgrades_to_the_fresh_schema() {
     for shipped in SHIPPED {
         let version = shipped.version;
         let path = dir.path().join(format!("legacy_v{version}.db"));
-        {
-            let conn = Connection::open(&path).unwrap();
-            // SQLite stores DDL text verbatim, so a CRLF checkout of the fixture
-            // would otherwise differ from the LF text compiled into the crate.
-            conn.execute_batch(&shipped.schema.replace("\r\n", "\n"))
-                .unwrap();
-            // The triggers call this function since version 9. Shale registers the real
-            // one, which returns text like LEGACY_ROWS unchanged.
-            conn.create_scalar_function(
-                "shale_fts_text",
-                1,
-                FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_INNOCUOUS,
-                |ctx| ctx.get::<String>(0),
-            )
-            .unwrap();
-            conn.execute_batch(LEGACY_ROWS).unwrap();
-            assert_eq!(migrations::current_version(&conn).unwrap(), version);
-        }
+        write_legacy_database(&path, shipped);
 
         let store = open_store(&path);
         assert_eq!(
