@@ -233,8 +233,7 @@ fn launch_during_startup_waits_until_a_window_can_be_shown() {
     let message = refused_launch(&db, Duration::from_secs(1));
     assert!(message.contains("still opening or recovering"), "{message}");
 
-    let second_db = db.clone();
-    let second = std::thread::spawn(move || forward_to_running(&second_db, &QUICK_ASK, TIMEOUT));
+    let second = std::thread::spawn(move || forward_to_running(&db, &QUICK_ASK, TIMEOUT));
     std::thread::sleep(Duration::from_millis(200));
     assert!(!second.is_finished(), "nothing has been shown yet");
     let owner = Owner::listen(instance);

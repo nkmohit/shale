@@ -317,7 +317,8 @@ async fn mcp_secret_isolation_redacted_events_toggle_and_scoped_always_allow_e2e
     for entry in std::fs::read_dir(dir.path()).unwrap() {
         let p = entry.unwrap().path();
         let name = p.file_name().unwrap().to_string_lossy();
-        if p.is_file() && name.starts_with("mcp_sec.db") {
+        // The lock file is always empty, and Windows refuses to read it while the engine runs.
+        if p.is_file() && name.starts_with("mcp_sec.db") && !name.ends_with(".lock") {
             let bytes = std::fs::read(&p).unwrap();
             for canary in [query_canary, header_canary] {
                 assert!(
