@@ -58,4 +58,7 @@ pub use views::damaged_database::{DamagedDatabaseAction, DamagedDatabaseView, Da
 pub use views::overlays::parse_highlighted_snippet;
 pub use views::quick_ask::STANDALONE_QUICK_ASK_MIN_SIZE;
 pub use views::startup_error::{StartupErrorAction, StartupErrorView};
-pub use views::{McpFormTransport, NewWindowCallback, RssVisibilityCallback, ShaleRootView};
+pub use views::{
+    KeyRepeatProbe, McpFormTransport, NewWindowCallback, RssVisibilityCallback, ShaleRootView,
+    set_key_repeat_probe,
+};

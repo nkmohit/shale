@@ -11,6 +11,8 @@ extern crate gpui_kit as gpui;
 mod app_lifecycle;
 mod damaged_database_window;
 mod hotkey_router;
+#[cfg(target_os = "macos")]
+mod key_repeat;
 mod startup_error_window;
 #[cfg(unix)]
 mod termination_signals;
@@ -202,6 +204,8 @@ fn init_ui(cx: &mut gpui::App) {
     cx.set_app_identity(APP_ID, APP_NAME);
     gpui_kit::init(cx);
     register_keybindings(cx);
+    #[cfg(target_os = "macos")]
+    shale_ui::set_key_repeat_probe(cx, key_repeat::current_key_press_is_repeat);
     apply_shale_dark(cx);
 }
 
