@@ -18,7 +18,7 @@ A forgotten passphrase cannot be recovered. Your local data is not affected: tur
 | --- | --- |
 | Conversations with every branch, attachments, tool calls, token usage, and the price of a reply | API keys, MCP servers and their environment and header values |
 | Conversation title, pin, folder, preset, the folder setup that a chat keeps, and whether it must stay local | Provider configurations, base URLs, and saved prices; the model, prompt, and other parameters of a chat |
-| Folders with their instructions and default preset, assistant presets, prompt templates | "Always allow" tool permissions |
+| Folders with their instructions and default preset, assistant presets with their MCP server limit, the limit of deleted presets, prompt templates | "Always allow" tool permissions |
 | Send mode, reduced motion, focus rings, budget settings, auto-title mode | Theme, fonts, layout, shortcut, tray, and active model |
 | | Voice and web search settings, unsent drafts, ratings and their notes |
 | | The sources of a reply (file names, passages, web addresses) and the choice of knowledge folders for a chat |
@@ -34,6 +34,7 @@ The left column is an allowlist in code (`RecordKind` and `SYNCED_PREFERENCES` i
 - **Deletions remove only what the deleting device had seen.** If a chat was deleted on one device while another added a reply, edited a message, or renamed the chat, the whole chat stays and returns to the device that deleted it. Every device decides this from what the author of the deletion had read, never from clocks. Only a chat that lost its folder, because the folder was deleted, is not kept for that. When a chat is deleted because it was deleted on another device, a draft that you had typed in it but not sent is deleted with it, without a notice.
 - **Deleting a single message or branch is not synced.** It stays on the other devices and, encrypted, in the sync folder. An edit of it elsewhere does not bring it back, but a reply below it does, and so does a restored backup or turning sync on again. To remove it everywhere, delete it on every device, or delete the whole chat.
 - **A chat that was deleted and comes back** has lost what is not synced on the device that deleted it, such as ratings and the choice of knowledge folders.
+- **The MCP server limit of a deleted preset stays** for the chats that used the preset. If two devices know different limits, only the servers in both are allowed.
 - **Settings merge one by one.** Changing one setting sends only that setting. A window that still shows older values does not send those back.
 - **Joining does not override.** Where a joining device disagrees with the existing data, the existing data is used and your version is kept as described above. If your version is an earlier state that the sync folder already contains, it is not a conflict and no copy is made. Copies are therefore made only after the whole folder has been read.
 - **A reply that was cut off never replaces the finished one**, and is not kept as a copy if the finished one contains all of it.

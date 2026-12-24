@@ -128,6 +128,7 @@ fn describe(key: &RecordKey, payload: &Value) -> String {
     match key.kind {
         RecordKind::Folder => format!("folder \"{}\"", field("name")),
         RecordKind::Preset => format!("preset \"{}\"", field("name")),
+        RecordKind::DeletedPresetServers => "the servers of a deleted preset".to_owned(),
         RecordKind::PromptTemplate => format!("prompt \"{}\"", field("title")),
         RecordKind::ConversationTitle => {
             format!("chat title \"{}\"", payload.as_str().unwrap_or("untitled"))
@@ -332,7 +333,9 @@ impl Merge<'_> {
         version: &Version,
         winner: &Value,
     ) -> StoreResult<()> {
-        if is_pristine_builtin(key, payload)?
+        // Both values of a server limit count, so none is lost.
+        if key.kind == RecordKind::DeletedPresetServers
+            || is_pristine_builtin(key, payload)?
             || (key.kind == RecordKind::Message
                 && !winner.is_null()
                 && is_unfinished_part(payload, winner)?)

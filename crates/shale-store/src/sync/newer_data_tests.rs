@@ -320,3 +320,74 @@ fn a_preset_does_not_reveal_the_address_of_its_provider() {
         .unwrap();
     assert!(limits.contains("files"));
 }
+
+fn limits(store: &Store) -> std::collections::HashMap<shale_core::PresetId, Vec<String>> {
+    store
+        .get_setting_json(crate::repo::DELETED_SERVER_LIMITS_KEY)
+        .unwrap()
+        .unwrap_or_default()
+}
+
+/// Deletes a preset like the engine does.
+fn delete_preset(store: &Store, id: shale_core::PresetId) {
+    store
+        .with_tx(|tx| crate::repo::remember_server_limit_tx(tx, id))
+        .unwrap();
+    store.delete_preset(id).unwrap();
+}
+
+/// A chat keeps the ID of its preset. Without the limit, it gets the tools of every server.
+#[test]
+fn the_server_limit_of_a_preset_deleted_before_the_first_sync_reaches_other_devices() {
+    let rig = Rig::new();
+    let a = rig.plain_device("a");
+    let mut preset = shale_core::builtin_presets()[0].clone();
+    preset.id = shale_core::PresetId::new();
+    preset.enabled_mcp_servers = vec!["files".into(), "calendar".into()];
+    a.upsert_preset(&preset).unwrap();
+    let (conversation, _) = chat(&a, "Limited");
+    a.set_conversation_preset(conversation.id, Some(preset.id))
+        .unwrap();
+    delete_preset(&a, preset.id);
+    rig.enable(&a);
+    let b = rig.device("b");
+    assert_converged(&[&a, &b]);
+
+    let there = b.get_conversation(conversation.id).unwrap();
+    assert_eq!(there.preset_id, Some(preset.id));
+    assert!(b.get_preset(preset.id).is_err());
+    assert_eq!(limits(&b)[&preset.id], ["calendar", "files"]);
+}
+
+#[test]
+fn different_limits_of_a_deleted_preset_allow_only_the_servers_in_both() {
+    let rig = Rig::new();
+    let (a, b) = (rig.device("a"), rig.device("b"));
+    let [overlapping, disjoint] = [(); 2].map(|()| shale_core::PresetId::new());
+    let set = |store: &Store, first: [&str; 2], second: &str| {
+        let limits = serde_json::json!({
+            overlapping.to_string(): first,
+            disjoint.to_string(): [second],
+        });
+        store
+            .set_setting_json(crate::repo::DELETED_SERVER_LIMITS_KEY, &limits)
+            .unwrap();
+    };
+    set(&a, ["files", "mail"], "files");
+    set(&b, ["web", "files"], "web");
+    assert_converged(&[&a, &b]);
+    for store in [&a, &b] {
+        let limits = limits(store);
+        assert_eq!(limits[&overlapping], ["files"]);
+        // An empty list would allow every server.
+        assert_eq!(limits[&disjoint], ["sync:no-server"]);
+    }
+
+    // Limits that cannot be read allow nothing, so they are neither sent nor replaced.
+    a.set_setting(crate::repo::DELETED_SERVER_LIMITS_KEY, "damaged")
+        .unwrap();
+    assert_converged(&[&a, &b]);
+    assert_eq!(limits(&b)[&overlapping], ["files"]);
+    let stored = a.get_setting(crate::repo::DELETED_SERVER_LIMITS_KEY);
+    assert_eq!(stored.unwrap().as_deref(), Some("damaged"));
+}
