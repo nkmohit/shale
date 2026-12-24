@@ -18,7 +18,7 @@ use super::conversations::{
 use super::costs::handle_update_monthly_budget;
 use super::import_export::{
     dispatch_export_artifact, handle_export_conversation, handle_import_auto,
-    handle_import_chatgpt, handle_import_external_config,
+    handle_import_chatgpt, handle_import_default_external_config, handle_import_external_config,
 };
 use super::knowledge::{
     dispatch_cancel_knowledge_index, enqueue_add_knowledge_folder, enqueue_knowledge_index,
@@ -26,8 +26,8 @@ use super::knowledge::{
     handle_test_knowledge_embeddings, handle_toggle_knowledge_folder,
 };
 use super::mcp::{
-    dispatch_approve_tool_call, dispatch_deny_tool_call, handle_delete_mcp_server,
-    handle_save_mcp_server, handle_set_mcp_server_enabled, handle_set_tool_always_allow,
+    dispatch_approve_tool_call, dispatch_deny_tool_call, dispatch_set_tool_always_allow,
+    handle_delete_mcp_server, handle_save_mcp_server, handle_set_mcp_server_enabled,
 };
 use super::models::{handle_discover_local_runtimes, handle_refresh_models};
 use super::providers::{
@@ -35,15 +35,15 @@ use super::providers::{
     handle_save_api_key, handle_save_provider_config,
 };
 use super::quick_ask::{
-    PromoteQuickAskRequest, dispatch_cancel_quick_ask, dispatch_run_quick_ask,
-    handle_promote_quick_ask,
+    PromoteQuickAskRequest, QuickAskStreamRequest, dispatch_cancel_quick_ask,
+    dispatch_run_quick_ask, handle_promote_quick_ask,
 };
 use super::scheduler::{BackgroundTaskKey, LaneKey};
 use super::settings::{
-    dispatch_hotkey_command, handle_check_for_updates, handle_delete_preset,
-    handle_delete_prompt_template, handle_import_prompt_templates, handle_import_zed_theme,
-    handle_record_prompt_template_use, handle_save_preferences, handle_save_preset,
-    handle_save_prompt_template, handle_select_preset,
+    dispatch_hotkey_command, handle_acknowledge_startup_notice, handle_check_for_updates,
+    handle_delete_preset, handle_delete_prompt_template, handle_import_prompt_templates,
+    handle_import_zed_theme, handle_record_prompt_template_use, handle_save_preferences,
+    handle_save_preset, handle_save_prompt_template, handle_select_preset,
 };
 use super::streaming::dispatch_stop_generation;
 use super::titles::handle_regenerate_title;
@@ -51,6 +51,7 @@ use super::turns::{
     EditAndBranchParams, RegenerateParams, SendMessageParams, handle_edit_and_branch,
     handle_regenerate, handle_send_message,
 };
+use super::web_tools::handle_set_web_search_key;
 
 /// Dispatches an [`AppCommand`] without ever awaiting I/O inside `run_engine_loop`.
 ///
@@ -172,6 +173,7 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             });
         }
         AppCommand::RunQuickAsk {
+            window_id,
             request_id,
             prompt,
             provider_id,
@@ -181,18 +183,25 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
         } => {
             dispatch_run_quick_ask(
                 state,
-                request_id,
-                prompt,
-                provider_id,
-                provider,
-                model_id,
-                params,
+                QuickAskStreamRequest {
+                    window_id,
+                    request_id,
+                    prompt,
+                    provider_id,
+                    provider,
+                    model_id,
+                    params,
+                },
             );
         }
-        AppCommand::CancelQuickAsk { request_id } => {
-            dispatch_cancel_quick_ask(state, request_id);
+        AppCommand::CancelQuickAsk {
+            window_id,
+            request_id,
+        } => {
+            dispatch_cancel_quick_ask(state, window_id, request_id);
         }
         AppCommand::PromoteQuickAsk {
+            window_id,
             conversation_id,
             prompt,
             response,
@@ -201,9 +210,10 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             usage,
             latency,
         } => {
-            // Stop any in-flight ephemeral Quick Ask stream before promoting to a persisted thread.
-            // Arena's "Continue →" reuses PromoteQuickAsk; Arena and Quick Ask modes are mutually exclusive.
-            dispatch_cancel_quick_ask(state, None);
+            // Stop this window's in-flight ephemeral Quick Ask stream before promoting to a persisted thread.
+            // Arena's "Continue →" reuses PromoteQuickAsk; Arena and Quick Ask modes are mutually exclusive
+            // within a window, but another window may still be waiting for its own answer.
+            dispatch_cancel_quick_ask(state, window_id, None);
             state.next_selection_seq();
             let conv_id = conversation_id.unwrap_or_else(ConversationId::new);
             let s = Arc::clone(state);
@@ -360,10 +370,7 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             tool_name,
             allowed,
         } => {
-            let s = Arc::clone(state);
-            state.enqueue_lane(LaneKey::Preferences, async move {
-                handle_set_tool_always_allow(&s, server_id, tool_name, allowed).await;
-            });
+            dispatch_set_tool_always_allow(state, server_id, tool_name, allowed);
         }
         AppCommand::RefreshModels {
             provider_id,
@@ -489,6 +496,12 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
                 handle_import_external_config(&s, source_path).await;
             });
         }
+        AppCommand::ImportDefaultExternalConfig { app } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Mcp, async move {
+                handle_import_default_external_config(&s, app, |name| std::env::var_os(name)).await;
+            });
+        }
         AppCommand::DiscoverLocalRuntimes => {
             let s = Arc::clone(state);
             tokio::spawn(async move {
@@ -559,10 +572,31 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
                 handle_check_for_updates(&s).await;
             });
         }
+        AppCommand::SaveWebSearchKey { backend, api_key } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Secrets, async move {
+                handle_set_web_search_key(&s, backend, Some(api_key)).await;
+            });
+        }
+        AppCommand::DeleteWebSearchKey { backend } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Secrets, async move {
+                handle_set_web_search_key(&s, backend, None).await;
+            });
+        }
         AppCommand::SavePreferences { preferences } => {
+            // Applied before the save is queued so a message sent right after
+            // flipping the web search toggle already sees the new value.
+            state.apply_web_search_preference(&preferences);
             let s = Arc::clone(state);
             state.enqueue_lane(LaneKey::Preferences, async move {
                 handle_save_preferences(&s, preferences).await;
+            });
+        }
+        AppCommand::AcknowledgeStartupNotice { id } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Preferences, async move {
+                handle_acknowledge_startup_notice(&s, id).await;
             });
         }
         AppCommand::SelectPreset { preset_id } => {

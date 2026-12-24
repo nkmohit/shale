@@ -9,10 +9,9 @@ use shale_core::{
 };
 use shale_providers::{UpdateChecker, UpdateStatus};
 
-use crate::cli::APP_VERSION;
+use crate::cli::{APP_VERSION, acknowledge_startup_notice};
 use crate::hotkey::{HotkeyCommand, HotkeyReply};
 
-use super::mcp::reconcile_mcp_always_allow_from_preferences;
 use super::*;
 
 pub(super) async fn handle_select_preset(state: &Arc<EngineState>, preset_id: PresetId) {
@@ -102,9 +101,11 @@ pub(super) async fn handle_save_preferences(
     mut preferences: AppPreferences,
 ) {
     preferences.sanitize();
+    let listed_by_ui = preferences.always_allow_tools.clone();
+    state.bind_always_allow_preferences(&mut preferences);
     let store = Arc::clone(&state.store);
     let to_save = preferences.clone();
-    match tokio::task::spawn_blocking(move || {
+    let result = tokio::task::spawn_blocking(move || {
         let previous_embeddings = store
             .get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)
             .ok()
@@ -115,10 +116,12 @@ pub(super) async fn handle_save_preferences(
         Ok::<_, shale_store::StoreError>(previous_embeddings != to_save.knowledge_embeddings)
     })
     .await
-    {
-        Ok(Ok(embeddings_changed)) => {
+    .map_err(|err| err.to_string())
+    .and_then(|written| written.map_err(|err| err.to_string()));
+    match result {
+        Ok(embeddings_changed) => {
             state.set_cached_preferences(&preferences);
-            reconcile_mcp_always_allow_from_preferences(state, &preferences.always_allow_tools);
+            state.adopt_always_allow_preferences(&preferences);
             state.emit(CoreEvent::PreferencesLoaded { preferences });
             state.reevaluate_monthly_spend_guardrail_from_cache();
             if embeddings_changed {
@@ -129,10 +132,16 @@ pub(super) async fn handle_save_preferences(
                 });
             }
         }
-        Ok(Err(err)) => {
+        Err(err) => {
             state.report_persistence_error("Failed to persist preferences", err);
+            // Withdrawn grants must ask again even though they are still on disk.
+            state.withdraw_unlisted_always_allow(&preferences);
+            if preferences.always_allow_tools != listed_by_ui {
+                // Windows still show the stale tools as allowed. Correct that list and
+                // leave their other unsaved settings as they are.
+                state.emit(CoreEvent::PreferencesLoaded { preferences });
+            }
         }
-        Err(err) => tracing::error!(error = %err, "save_preferences panicked"),
     }
 }
 
@@ -211,6 +220,17 @@ pub(super) async fn handle_delete_prompt_template(state: &Arc<EngineState>, comm
             );
         }
         Err(err) => tracing::error!(error = %err, "delete prompt template panicked"),
+    }
+}
+
+pub(super) async fn handle_acknowledge_startup_notice(state: &Arc<EngineState>, id: String) {
+    let store = Arc::clone(&state.store);
+    let saved = tokio::task::spawn_blocking(move || acknowledge_startup_notice(&store, &id)).await;
+    match saved {
+        Ok(Ok(())) => {}
+        // The only consequence is that the notice returns at the next start.
+        Ok(Err(err)) => tracing::warn!(error = %err, "failed to save a dismissed notice"),
+        Err(err) => tracing::warn!(error = %err, "saving a dismissed notice did not finish"),
     }
 }
 
@@ -382,6 +402,14 @@ impl EngineState {
             .lock()
             .map(|guard| guard.clone())
             .unwrap_or_default()
+    }
+
+    /// Updates only the cached web search settings.
+    pub(super) fn apply_web_search_preference(&self, prefs: &AppPreferences) {
+        if let Ok(mut guard) = self.preferences.lock() {
+            guard.web_search = prefs.web_search.clone();
+            guard.web_search.sanitize();
+        }
     }
 
     /// How long a chat request may wait for response headers, from preferences.

@@ -109,6 +109,7 @@ fn documented_importers_and_knowledge_have_ui_and_engine_wiring() {
     for cmd in [
         "AppCommand::ImportAuto",
         "AppCommand::ImportExternalConfig",
+        "AppCommand::ImportDefaultExternalConfig",
         "AppCommand::AddKnowledgeFolder",
         "AppCommand::RemoveKnowledgeFolder",
         "AppCommand::ToggleKnowledgeFolder",
