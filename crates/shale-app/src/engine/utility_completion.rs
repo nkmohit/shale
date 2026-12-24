@@ -1,9 +1,16 @@
 //! Short background completions (titles and branch summaries) that also work on reasoning models.
 
+use std::sync::Arc;
+
 use futures::StreamExt as _;
-use shale_core::{ConversationId, Message, ModelParams, TokenUsage};
+use shale_core::{
+    ConversationId, KeepLoaded, Message, ModelParams, NotificationLevel, ProviderConfig, TokenUsage,
+};
 use shale_providers::{ChatRequest, FinishReason, LlmProvider, PromptReuse, StreamPart};
 use tokio_util::sync::CancellationToken;
+
+use super::EngineState;
+use super::local_runtime::{local_prompt_tokens, possible_overestimate};
 
 /// Smallest output limit for a model that may think first. Local runtimes count thinking toward
 /// `max_tokens`, so the 24 tokens a title needs would be spent before the title starts.
@@ -18,6 +25,8 @@ pub(super) struct UtilityCompletion {
     pub(super) params: ModelParams,
     /// Whether the model is known to reason. Such a model is asked not to from the start.
     pub(super) is_reasoning_model: bool,
+    /// Context size and residency on an Ollama server.
+    pub(super) local_runtime: (Option<u32>, KeepLoaded),
 }
 
 #[derive(Default)]
@@ -38,6 +47,8 @@ struct CollectedOutput {
 /// # Errors
 /// Returns a user-facing reason when there is no usable text.
 pub(super) async fn run_utility_completion(
+    state: &Arc<EngineState>,
+    cfg: &ProviderConfig,
     client: &dyn LlmProvider,
     request: UtilityCompletion,
     cancel: &CancellationToken,
@@ -45,7 +56,15 @@ pub(super) async fn run_utility_completion(
 ) -> Result<String, String> {
     let mut minimize_reasoning = request.is_reasoning_model;
     loop {
-        let output = collect_output(client, &request, minimize_reasoning, cancel, reported).await?;
+        let output = collect_output(
+            (state, cfg),
+            client,
+            &request,
+            minimize_reasoning,
+            cancel,
+            reported,
+        )
+        .await?;
         if output.refused {
             return Err("the model refused to answer".to_owned());
         }
@@ -68,6 +87,7 @@ pub(super) async fn run_utility_completion(
 }
 
 async fn collect_output(
+    (state, cfg): (&Arc<EngineState>, &ProviderConfig),
     client: &dyn LlmProvider,
     request: &UtilityCompletion,
     minimize_reasoning: bool,
@@ -85,7 +105,11 @@ async fn collect_output(
     let user_msg = Message::user(ConversationId::new(), None, request.prompt.clone());
     let chat_req = ChatRequest::new(request.model_id.clone(), vec![user_msg], params)
         .with_prompt_reuse(PromptReuse::OneOff)
+        .with_local_runtime(request.local_runtime.0, request.local_runtime.1)
         .with_minimized_reasoning(minimize_reasoning);
+    let sent_tokens = local_prompt_tokens(cfg.kind, &chat_req);
+    let sent_at_least =
+        sent_tokens.map(|tokens| tokens.saturating_sub(possible_overestimate(&request.prompt)));
     let mut parts = client
         .stream_chat(chat_req, cancel.clone())
         .await
@@ -122,6 +146,25 @@ async fn collect_output(
     // The model stopped after its reasoning, so there is no answer.
     if output.text.trim_end().ends_with("</think>") {
         output.reasoning.push_str(&std::mem::take(&mut output.text));
+    }
+    // A summary of half a chat would replace all of it without a sign. It is dropped
+    // only if even a low estimate shows that, because an outline takes its place.
+    let usage = reported.get(earlier_requests).copied();
+    let was_lost = |sent| state.prompt_was_lost(cfg, client, &request.model_id, sent, usage);
+    if was_lost(sent_at_least).await {
+        return Err("the server read only part of the chat".to_owned());
+    }
+    // Titles are made from too little text to get here.
+    if was_lost(sent_tokens).await {
+        state.notify(
+            NotificationLevel::Warning,
+            "Summary May Be Incomplete",
+            format!(
+                "The server may have read only part of the chat for {}. Check that the summary \
+                 covers all of it.",
+                request.model_id
+            ),
+        );
     }
     Ok(output)
 }

@@ -342,9 +342,38 @@ pub(super) fn spawn_bootstrap(
             if !wait_for_bootstrap_signal(&mut ready_rx, &pref_state.shutdown).await {
                 return;
             }
-            // After a failed load the windows keep the defaults they start with. Sending them
-            // defaults as loaded preferences would let them save those over the stored ones.
-            load_preferences(&pref_state).await;
+            let store = Arc::clone(&pref_state.store);
+            match tokio::task::spawn_blocking(move || {
+                store.get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)
+            })
+            .await
+            {
+                Ok(Ok(opt_prefs)) => {
+                    let mut prefs = opt_prefs.unwrap_or_default();
+                    prefs.sanitize();
+                    if let Ok(mut saved) = pref_state.saved_always_allow.lock() {
+                        *saved = SavedAlwaysAllow::from_preferences(&prefs);
+                    }
+                    pref_state.set_cached_preferences(&prefs);
+                    pref_state.resize_ollama_catalogs();
+                    pref_state.emit(CoreEvent::PreferencesLoaded { preferences: prefs });
+                }
+                Ok(Err(err)) => {
+                    tracing::warn!(
+                        error = %err,
+                        "failed to load AppPreferences during bootstrap; using defaults"
+                    );
+                    pref_state.emit(CoreEvent::PreferencesLoaded {
+                        preferences: AppPreferences::default(),
+                    });
+                }
+                Err(err) => {
+                    tracing::error!(
+                        error = %err,
+                        "blocking task panicked while loading AppPreferences"
+                    );
+                }
+            }
         });
     }
 
@@ -552,8 +581,13 @@ pub(super) fn spawn_bootstrap(
                 });
             }
             detect_state.emit(CoreEvent::LocalRuntimesDiscovered {
-                runtimes: online_runtimes,
+                runtimes: online_runtimes.clone(),
             });
+            for runtime in online_runtimes {
+                detect_state
+                    .size_scanned_models(runtime.kind, &runtime.base_url, runtime.models)
+                    .await;
+            }
         }));
     }
 

@@ -2690,6 +2690,13 @@ impl ShaleRootView {
                 ))
                 .child(div().h(px(1.)).bg(p.border_subtle))
                 .child(row(
+                    "Context size",
+                    format!(
+                        "{} tok",
+                        format_number(self.state.active_context_window() as u64)
+                    ),
+                ))
+                .child(row(
                     "Reserved for the reply",
                     format!(
                         "{} tok",

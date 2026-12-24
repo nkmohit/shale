@@ -1684,6 +1684,11 @@ pub(crate) trait SseDecoder: Send + 'static {
     /// stream. Empty for providers whose API version Shale adds by itself.
     const BASE_URL_HINT: &'static str = "";
 
+    /// Turns a chunk of the body into SSE framing, for servers that stream in another format.
+    fn frame(&mut self, chunk: Bytes) -> Bytes {
+        chunk
+    }
+
     /// Handles one SSE event. Returning `Flow::Done` ends the stream (the
     /// decoder must have emitted its final parts).
     fn on_event(
@@ -2112,6 +2117,8 @@ pub(crate) fn drive_body<D: SseDecoder>(
                             continue;
                         }
                     }
+                    // After the check above, which has to see the body as the server sent it.
+                    let bytes = st.decoder.frame(bytes);
                     let mut events = std::mem::take(&mut st.events);
                     match st.parser.push_into(&bytes, &mut events) {
                         Ok(()) => {

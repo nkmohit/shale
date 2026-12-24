@@ -18,6 +18,7 @@ use chrono::{
 };
 use serde_json::json;
 use shale_core::late_keychain_note;
+use shale_core::local_runtime::{ModelHost, OllamaSettings, ServedContext};
 use shale_core::mcp::parse_scoped_tool_key;
 use shale_core::shortcut::{GlobalShortcut, Platform, parse_shortcut};
 use shale_core::usage_by_day::{UsageByDay, UsageChart, UsageTotals};
@@ -2793,6 +2794,8 @@ pub struct ShaleUiState {
     pub budget_warning_pct: f64,
     /// Seconds a chat request may wait for response headers before it fails.
     pub response_header_timeout_secs: u32,
+    /// Context size and residency choices for each Ollama provider card.
+    pub ollama: BTreeMap<ProviderId, OllamaSettings>,
     pub confirm_over_budget_send: bool,
     pub context_budget_popover_open: bool,
     pub pending_over_budget_confirm: bool,
@@ -3053,6 +3056,7 @@ impl Default for ShaleUiState {
             monthly_budget_usd: 25.0,
             budget_warning_pct: 80.0,
             response_header_timeout_secs: shale_core::DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS,
+            ollama: BTreeMap::new(),
             confirm_over_budget_send: false,
             context_budget_popover_open: false,
             pending_over_budget_confirm: false,
@@ -5936,6 +5940,7 @@ impl ShaleUiState {
                 self.monthly_budget_usd = preferences.monthly_budget_usd;
                 self.budget_warning_pct = preferences.budget_warning_pct;
                 self.response_header_timeout_secs = preferences.response_header_timeout_secs;
+                self.ollama = preferences.ollama;
                 self.confirm_over_budget_send = preferences.confirm_over_budget_send;
                 self.auto_title_mode = preferences.auto_title_mode;
                 self.auto_title_conversations = preferences.auto_title_mode != AutoTitleMode::Off;
@@ -7896,6 +7901,7 @@ impl ShaleUiState {
             monthly_budget_usd: self.monthly_budget_usd,
             budget_warning_pct: self.budget_warning_pct,
             response_header_timeout_secs: self.response_header_timeout_secs,
+            ollama: self.ollama.clone(),
             confirm_over_budget_send: self.confirm_over_budget_send,
             auto_title_mode: self.auto_title_mode,
             notification_duration: self.notification_duration,
@@ -7919,136 +7925,75 @@ impl ShaleUiState {
         prefs
     }
 
-    /// Returns whether this window still shows defaults because the engine has not sent it
-    /// the stored preferences yet.
+    /// The Ollama card that the active model runs on, if Ollama is active.
     #[must_use]
-    pub const fn awaits_stored_preferences(&self) -> bool {
-        self.multi_window_scoped && !self.preferences_hydrated
+    pub fn active_ollama_card(&self) -> Option<&ProviderConfig> {
+        self.ollama_card_of(&self.window_model())
     }
 
-    /// Builds the command that saves the preferences after the user changed one of them.
-    pub fn save_preferences_command(&mut self) -> AppCommand {
-        if !self.awaits_stored_preferences() {
-            return AppCommand::SavePreferences {
-                preferences: self.preferences_to_save(),
-            };
+    fn ollama_card_of(&self, model: &ModelSelection) -> Option<&ProviderConfig> {
+        if model.provider != ProviderKind::Ollama {
+            return None;
         }
-        let preferences = self.to_preferences();
-        let states = &mut self.preference_states_before_hydration;
-        if states.is_empty() {
-            states.push(Self::default().to_preferences());
-        }
-        // The same change made again adds no step, but the earlier steps are sent again.
-        if states.last() != Some(&preferences) {
-            states.push(preferences);
-        }
-        AppCommand::SavePreferenceChanges {
-            states: states.clone(),
+        match model.provider_id {
+            Some(id) => self.providers.iter().find(|card| card.id == id),
+            None => self
+                .providers
+                .iter()
+                .rev()
+                .find(|card| card.kind == ProviderKind::Ollama && card.enabled),
         }
     }
 
-    fn apply_dictation_status(
-        &mut self,
-        session_id: VoiceSessionId,
-        status: DictationStatus,
-        effect: &mut CoreEventEffect,
-    ) {
-        let Some(session) = self
-            .dictation
-            .as_mut()
-            .filter(|session| session.session_id == session_id)
-        else {
-            return;
-        };
-        match status {
-            DictationStatus::Recording => session.phase = DictationPhase::Recording,
-            DictationStatus::Transcribing => session.phase = DictationPhase::Transcribing,
-            DictationStatus::Interrupted { reason } => {
-                session.phase = DictationPhase::Interrupted;
-                if !session.discarded {
-                    self.push_notification(
-                        NotificationLevel::Warning,
-                        "Recording kept",
-                        format!(
-                            "{reason} What you said so far is kept: press the microphone button to transcribe it, or Esc to discard it."
-                        ),
-                    );
-                }
-            }
-            DictationStatus::Completed { text } => {
-                if !session.discarded {
-                    effect.insert_dictation = Some(text);
-                }
-                self.dictation = None;
-            }
-            DictationStatus::Cancelled => self.dictation = None,
-            DictationStatus::Failed { error } => {
-                self.dictation = None;
-                self.push_notification(NotificationLevel::Error, "Dictation failed", error);
-            }
-        }
-    }
-
-    fn apply_read_aloud_status(
-        &mut self,
-        session_id: VoiceSessionId,
-        message_id: MessageId,
-        status: ReadAloudStatus,
-    ) {
-        let is_current = self
-            .read_aloud
-            .is_some_and(|reading| reading.session_id == session_id);
-        match status {
-            // Session ids are time-ordered, so a late event of a replaced session
-            // cannot take over from the one started after it.
-            ReadAloudStatus::Speaking => {
-                if self
-                    .read_aloud
-                    .is_none_or(|reading| reading.session_id <= session_id)
-                {
-                    self.read_aloud = Some(ReadAloudSession {
-                        session_id,
-                        message_id,
-                    });
-                }
-            }
-            ReadAloudStatus::Finished if is_current => self.read_aloud = None,
-            ReadAloudStatus::Failed { error } if is_current => {
-                self.read_aloud = None;
-                self.push_notification(NotificationLevel::Error, "Could not read aloud", error);
-            }
-            ReadAloudStatus::Finished | ReadAloudStatus::Failed { .. } => {}
-        }
-    }
-
-    /// Latest finished response with text on the active branch.
+    /// Whether the active model runs on an Ollama server of the user, where its context
+    /// size and residency can be chosen.
     #[must_use]
-    pub fn last_readable_response(&self) -> Option<MessageId> {
-        let tree = self.active_tree.as_ref()?;
-        (0..self.active_message_count())
-            .rev()
-            .filter_map(|row| self.active_path_node(row))
-            .filter_map(|node| tree.get(node.message_id))
-            .find(|message| {
-                message.role == Role::Assistant
-                    && message.status != MessageStatus::Streaming
-                    && !message.content.trim().is_empty()
-            })
-            .map(|message| message.id)
+    pub fn active_model_host(&self) -> ModelHost {
+        self.model_host_of(&self.window_model())
     }
 
-    /// Returns [`Self::to_preferences`] to be saved now.
+    fn model_host_of(&self, model: &ModelSelection) -> ModelHost {
+        let base_url = self
+            .ollama_card_of(model)
+            .map_or("", |card| card.base_url.as_str());
+        ModelHost::of(model.provider, base_url, &model.model_id)
+    }
+
+    /// Context window of the model that the composer sends to, in tokens.
     ///
-    /// A model or parameter chosen in this window since the last save becomes the default for
-    /// new windows. Without such a choice, the default stays what another window made it.
-    pub fn preferences_to_save(&mut self) -> AppPreferences {
-        let preferences = self.to_preferences();
-        let own = self.chat_settings();
-        if self.saved_chat_settings.as_ref() != Some(&own) {
-            self.default_chat_settings = Some(own.clone());
-            self.saved_chat_settings = Some(own);
+    /// For Ollama, the list of the card itself holds the best known size. A card without
+    /// one shows the size that the user chose, because that is what the next request
+    /// sends. The shared list may describe a model of the same name on another server.
+    #[must_use]
+    pub fn active_context_window(&self) -> usize {
+        self.context_window_of(&self.composer_model())
+    }
+
+    fn context_window_of(&self, model: &ModelSelection) -> usize {
+        if model.provider != ProviderKind::Ollama {
+            return self
+                .model_info(model.provider, &model.model_id)
+                .map_or(200_000, |m| m.context_window as usize);
         }
-        preferences
+        let listed_window = |models: &[ModelInfo]| {
+            models
+                .iter()
+                .find(|m| m.provider_kind == ProviderKind::Ollama && m.id == model.model_id)
+                .map(|m| m.context_window)
+        };
+        let card = self.ollama_card_of(model).map(|card| card.id);
+        let settings = card
+            .and_then(|id| self.ollama.get(&id))
+            .copied()
+            .unwrap_or_default();
+        let host = self.model_host_of(model);
+        let unlisted = ServedContext::default();
+        let window = card
+            .and_then(|id| listed_window(self.models_by_provider_id.get(&id)?))
+            .or_else(|| unlisted.requested(host, settings))
+            .or_else(|| listed_window(&self.models))
+            .unwrap_or_else(|| unlisted.window(host, settings));
+        window as usize
     }
 
     /// Computes the live next-turn [`ContextWindowBudget`] across the active thread's
@@ -8086,7 +8031,7 @@ impl ShaleUiState {
             path_rows: &path_cache.row_index_by_id,
             provider: model.provider,
             model_id: &model.model_id,
-            context_window: info.map_or(200_000, |m| m.context_window as usize),
+            context_window: self.context_window_of(&model),
             reserved_output_tokens: reserved_output_tokens(
                 model.provider,
                 &model.model_id,

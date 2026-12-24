@@ -207,8 +207,8 @@ pub(super) async fn handle_save_preferences(
     .and_then(|written| written.map_err(|err| err.to_string()));
     match result {
         Ok(embeddings_changed) => {
-            // The user may have changed it again while this was being written.
-            state.cache_saved_preferences(&mut preferences);
+            state.set_cached_preferences(&preferences);
+            state.resize_ollama_catalogs();
             state.adopt_always_allow_preferences(&preferences);
             state.emit_preferences(preferences);
             state.reevaluate_monthly_spend_guardrail_from_cache();

@@ -80,6 +80,7 @@ pub(crate) enum PaletteAction {
     CompactBranch,
     RegenerateTitle,
     ToggleContextBudget,
+    UnloadActiveModel,
     ApplyTheme(ShaleThemeTokens),
     MatchSystemTheme,
     SelectConversation(shale_core::ConversationId),
@@ -935,6 +936,27 @@ impl ShaleRootView {
                         shortcut: None,
                         needs_explicit_choice: false,
                         action: PaletteAction::OpenInNewWindow(active_id),
+                    },
+                ));
+            }
+        }
+
+        if self.state.active_model_host() == shale_core::ModelHost::Ollama {
+            let label = "Unload Model";
+            let subtitle = format!("Free the memory of {}", self.state.active_model_id);
+            let terms = ["ollama", "vram", "keep alive"];
+            if let Some(score) =
+                palette_match_score("ACTIONS", label, Some(&subtitle), &terms, &query)
+            {
+                matched.push((
+                    score,
+                    PaletteEntry {
+                        group: "ACTIONS",
+                        icon: IconName::Cpu,
+                        label: label.into(),
+                        subtitle: Some(subtitle),
+                        shortcut: None,
+                        action: PaletteAction::UnloadActiveModel,
                     },
                 ));
             }
@@ -2805,6 +2827,13 @@ impl ShaleRootView {
             PaletteAction::CompactBranch => self.compact_active_branch(window, cx),
             PaletteAction::RegenerateTitle => self.regenerate_active_title(window, cx),
             PaletteAction::ToggleContextBudget => self.toggle_context_budget_popover(cx),
+            PaletteAction::UnloadActiveModel => {
+                self.emit_command(AppCommand::UnloadLocalModels {
+                    provider_id: self.state.active_provider_id,
+                    provider: self.state.active_provider,
+                    model_id: Some(self.state.active_model_id.clone()),
+                });
+            }
             PaletteAction::ApplyTheme(tokens) => self.apply_named_theme(tokens, cx),
             PaletteAction::MatchSystemTheme => self.set_theme_follows_system(true, cx),
             PaletteAction::SelectConversation(conversation_id) => {

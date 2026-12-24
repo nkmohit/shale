@@ -208,8 +208,13 @@ ollama pull qwen2.5-coder:14b
 ollama serve
 ```
 
-- **Base URL**: `http://localhost:11434` (Shale queries `/api/tags` for installed models and automatically targets `/v1/chat/completions` for OpenAI-compatible streaming).
-- **Context window note**: Ollama defaults to a smaller context window (often 2k–4k tokens) unless configured via a Modelfile (`PARAMETER num_ctx 32768`) or server setting (`OLLAMA_CONTEXT_LENGTH`). For long multi-turn conversations, raise `OLLAMA_CONTEXT_LENGTH` before launching `ollama serve`.
+- **Base URL**: `http://localhost:11434`. Shale reads `/api/tags` for installed models and chats through Ollama's own `/api/chat`, because the OpenAI-compatible endpoint cannot set the context size. If a server answers that path with 401, 403, 404 or 405, Shale uses `/v1/chat/completions` instead. The context size and residency below then have no effect, and Shale says so once if you set one of them.
+- **Default context size**: Shale sends no size, so Ollama chooses one that fits the computer, or uses `OLLAMA_CONTEXT_LENGTH` or a Modelfile's `num_ctx`. After a reply, Shale reads the size really in use from `/api/ps` and shows it in the context gauge. Before the first reply the gauge shows the configured size, if `/api/show` reports it, or the size of a copy that is already loaded, or else assumes 8,192 tokens. These lookups never load a model. Ollama versions before 0.11.0 do not report the size in use.
+- **Context size**: To choose another size, use the Ollama card in **Settings → Providers**. The choice applies to every local model of that server, up to the limit of each model, and is sent as `num_ctx`. A larger context needs more memory. If the model then runs partly on the CPU, Shale tells you once. Ollama keeps one copy of a model, so a size that differs from the loaded copy reloads it, also for other programs.
+- **Chats that do not fit**: Shale asks Ollama not to shorten a prompt (`"truncate": false`). From version 0.12.6 on, Ollama then refuses a chat that is too long, and Shale shows the size in use and what to change. Older versions ignore this and drop the oldest messages without an error, as does `/v1`. There Shale compares the reported prompt tokens with its own estimate and warns when far fewer were read. Smaller cuts go unnoticed, so update Ollama if you can.
+- **Keep model loaded**: On the same card, choose how long a model stays in memory after a reply: the server's default (normally 5 minutes), 10 minutes, 1 hour, forever, or **Unload after reply**. The last one waits for tool calls and the automatic title. It unloads only models that were not in memory before Shale used them. A model that was already loaded stays loaded, also if Shale loaded it before you chose this setting, and Shale says so once. If another program starts to use a model that Shale loaded, it is unloaded all the same. The embeddings model of the knowledge base is not affected.
+- **Unload now**: **Unload all models now** on the card frees everything that the server has loaded, including models that other programs use. **Unload Model** in the command palette frees only the active model. Running replies finish first.
+- **Cloud models** (`:cloud`, `-cloud`) and a card for the hosted service (`https://ollama.com`) always run at their full context and use none of your memory, so none of these settings apply to them.
 - **Built-in preset**: Press `⌘5` / `Ctrl+5` (**Local Private**) to switch directly to a local Ollama model. Web search, `@url`, and MCP servers can still go online.
 
 ### LM Studio (`:1234`)
@@ -217,7 +222,8 @@ ollama serve
 1. Load a model in LM Studio and enable **Local Server** on port `1234` (default).
 2. Shale detects `http://127.0.0.1:1234/v1/models` automatically, filtering out embedding models.
 3. Reasoning models that emit inline `<think>...</think>` tags (such as DeepSeek-R1 distills) are parsed incrementally across chunk boundaries (`ThinkTagSplitter`) and rendered in collapsible reasoning blocks.
-4. Some models leave out the opening tag. If a reply starts with reasoning, see [Reasoning shown as part of the answer](#reasoning-shown-as-part-of-the-answer).
+4. The context gauge uses the size that a model is loaded with, from `/api/v0/models`. For a model that is not loaded yet it assumes 8,192 tokens, or less if the model supports less. Set the size in LM Studio, load the model, and press **Models** on the card. Shale also warns when LM Studio reads much less than was sent, but smaller cuts go unnoticed.
+5. Some models leave out the opening tag. If a reply starts with reasoning, see [Reasoning shown as part of the answer](#reasoning-shown-as-part-of-the-answer).
 
 ### Reasoning shown as part of the answer
 
@@ -246,7 +252,7 @@ First check whether a [preset](#installing-a-preset) covers your server: Firewor
 - If a server answers HTTP `400` or `422` and the error message names `stream_options`, `reasoning_effort`, `temperature`, or `top_p`, Shale drops the named parameter and retries. This repeats if the next response rejects another one. Each parameter is dropped at most once, so there are at most four such retries. When a message names both `temperature` and `top_p`, `top_p` is dropped first. Shale tells you once per model when Temperature, Top-p or Reasoning effort is not used. The tool list is also dropped, once, when the message is a known refusal, such as `does not support tools`. In a title or **Compact Branch** request, where Shale chooses `reasoning_effort` itself, it also steps that level down when the message names none of these.
 - If the message says that `max_tokens` is not supported, Shale sends the limit once more as `max_completion_tokens`, or the other way round. This covers names that Shale cannot recognize, such as an Azure deployment called `my-deployment`. If the new name is rejected too, you see the first error. A message that only says the limit is too large or too small is reported as an error.
 - Shale remembers the accepted name of the limit, and a `temperature` or `top_p` that is not supported, for each model and reasoning effort of a provider, until you change provider settings or restart.
-- Any other `400` or `422` is reported as an error. These rules apply to OpenAI, OpenRouter, Ollama, and LM Studio.
+- Any other `400` or `422` is reported as an error. The same rule applies to OpenAI, OpenRouter, LM Studio, and an Ollama server that Shale can only reach through `/v1`. On Ollama's own `/api/chat`, only a rejected reasoning level or tool list is dropped.
 - Without `stream_options`, a server may not report token usage.
 - If the model's reasoning appears as part of the answer, see [Reasoning shown as part of the answer](#reasoning-shown-as-part-of-the-answer).
 

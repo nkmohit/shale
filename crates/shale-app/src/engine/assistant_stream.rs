@@ -20,6 +20,7 @@ use tokio::sync::{Mutex as AsyncMutex, watch};
 use super::image_metadata::clean_history_images;
 use super::images::{fit_history_images, omitted_images_warning};
 use super::knowledge::{inject_knowledge_context, save_message_citations};
+use super::local_runtime::local_prompt_tokens;
 use super::mcp::{
     PendingWireToolCall, RefusedToolCallParams, ToolRoundContext, execute_round_tool_calls,
     record_refused_tool_call,
@@ -434,6 +435,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             .filter(|prompt| !prompt.trim().is_empty())
             .map_or(0, |prompt| prompt.len());
 
+        let local_runtime = state.local_runtime(&resolved_cfg, &client, &model_id).await;
         // Recorded before the first delta so partial replies keep it too.
         let run_origin = client.reasoning_origin();
         // One reply has one origin. Reasoning of a resumed reply that came from somewhere else
@@ -548,6 +550,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                 .with_native_web_search(web.as_ref().is_some_and(|w| w.native_search))
                 .with_replay_state(replay_state.clone())
                 .with_prompt_reuse(prompt_reuse)
+                .with_local_runtime(local_runtime.num_ctx, local_runtime.keep_loaded)
                 .with_response_header_timeout(state.response_header_timeout())
                 .with_discovered_max_output_tokens(state.cached_max_output_tokens(
                     effective_provider_id,
@@ -850,6 +853,19 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             if let Some(usage) = &round_usage {
                 state.emit_request_measurement(&assistant_msg, &chat_req, provider_kind, usage);
             }
+            state
+                .warn_about_lost_prompt(
+                    conversation_id,
+                    &resolved_cfg,
+                    client.as_ref(),
+                    &model_id,
+                    local_prompt_tokens(resolved_cfg.kind, &chat_req),
+                    round_usage,
+                )
+                .await;
+            if round == 0 {
+                state.learn_from_reply(&resolved_cfg, &client, &model_id, &local_runtime);
+            }
 
             if cancel.is_cancelled() {
                 finalize_cancelled(
@@ -1001,8 +1017,8 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                             provider_id,
                             provider_kind,
                             model_id.clone(),
-                            &prompt,
-                            &assistant_msg,
+                            (&prompt, &assistant_msg),
+                            local_runtime.clone(),
                         );
                     }
                 }

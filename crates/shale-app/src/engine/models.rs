@@ -8,15 +8,20 @@ use shale_core::{
     ProviderConfig, ProviderId, ProviderKind, ToolRefusal, builtin_model_catalog,
     scheduled_model_pricing_at,
 };
-use shale_providers::{discover_local_runtimes, discover_local_runtimes_at};
+use shale_providers::{ProviderError, discover_local_runtimes, discover_local_runtimes_at};
 
+use super::local_runtime::has_served_context;
 use super::providers::resolve_env_api_key;
 use super::scheduler::BackgroundTaskCancel;
 use super::*;
 
 pub(super) fn initial_model_catalog_map() -> HashMap<ProviderKind, Vec<ModelInfo>> {
     let mut map: HashMap<ProviderKind, Vec<ModelInfo>> = HashMap::new();
-    for model in builtin_model_catalog() {
+    for mut model in builtin_model_catalog() {
+        if has_served_context(model.provider_kind) {
+            // The built-in entry names the largest context, which no server uses unasked.
+            model.context_window = shale_core::DEFAULT_LOCAL_CONTEXT_TOKENS;
+        }
         map.entry(model.provider_kind).or_default().push(model);
     }
     map
@@ -62,7 +67,13 @@ pub(super) async fn handle_refresh_models(
             let listed = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return,
-                res = client.list_models() => res,
+                res = async {
+                    let mut models = client.list_models().await?;
+                    state
+                        .load_local_contexts(&cfg, client.as_ref(), &mut models)
+                        .await;
+                    Ok::<_, ProviderError>(models)
+                } => res,
             };
             if cancel.is_cancelled() {
                 return;
@@ -82,6 +93,7 @@ pub(super) async fn handle_refresh_models(
                         && let Ok(mut cat) = state.model_catalog.lock()
                     {
                         cat.insert(cfg.kind, models.clone());
+                        state.set_shared_list_card(cfg.kind, Some(cfg.id));
                     }
                     state.emit(CoreEvent::ModelsUpdated {
                         provider_id: Some(cfg.id),
@@ -154,13 +166,12 @@ pub(super) async fn handle_discover_local_runtimes(state: &Arc<EngineState>) {
                 provider: rt.kind,
                 models: rt.models.clone(),
             });
-            update_providers_of_runtime(state, rt).await;
         }
     }
 
     let count = summaries.len();
     state.emit(CoreEvent::LocalRuntimesDiscovered {
-        runtimes: summaries,
+        runtimes: summaries.clone(),
     });
     state.notify(
         NotificationLevel::Info,
@@ -174,6 +185,14 @@ pub(super) async fn handle_discover_local_runtimes(state: &Arc<EngineState>) {
             )
         },
     );
+    for rt in summaries.into_iter().filter(|rt| rt.online) {
+        if !rt.models.is_empty() {
+            update_providers_of_runtime(state, &rt).await;
+        }
+        state
+            .size_scanned_models(rt.kind, &rt.base_url, rt.models)
+            .await;
+    }
 }
 
 /// Applies a fresh listing of a local server to the configured providers that use this server.
@@ -198,6 +217,10 @@ async fn update_providers_of_runtime(state: &Arc<EngineState>, runtime: &Discove
         .collect();
     let ids: Vec<ProviderId> = same_server.iter().map(|cfg| cfg.id).collect();
     state.forget_tool_refusals(&ids);
+    if has_served_context(runtime.kind) {
+        // `size_scanned_models` gives each of these cards its own list.
+        return;
+    }
     for cfg in same_server.iter().filter(|cfg| cfg.kind == runtime.kind) {
         let had_listing = state
             .model_catalog_by_provider
@@ -440,6 +463,11 @@ impl EngineState {
         provider: ProviderKind,
         model_id: &str,
     ) -> Option<u32> {
+        if provider == ProviderKind::Ollama
+            && let Some(pid) = provider_id
+        {
+            return Some(self.local_window(pid, provider, model_id));
+        }
         let find_window = |models: &[ModelInfo]| -> Option<u32> {
             models
                 .iter()

@@ -72,7 +72,7 @@ pub use local_detect::{
     LM_STUDIO_PROBE_BASE, LOCAL_PROBE_TIMEOUT, LocalDetectionReport, LocalServerProbe,
     OLLAMA_PROBE_BASE, detect_local_servers, detect_local_servers_at,
 };
-pub use openai::OpenAiProvider;
+pub use openai::{OpenAiProvider, estimate_prompt_tokens};
 pub use presets::{
     DiscoveredLocalRuntime, LocalProbeKind, LocalRuntimeTarget, MAX_LOCAL_DISCOVERY_BODY_BYTES,
     MAX_LOCAL_DISCOVERY_TIMEOUT, PresetCategory, ProviderPreset, azure_openai_base_url,
