@@ -2035,6 +2035,26 @@ fn answer_whose_chat_cannot_be_saved_comes_back_to_quick_ask(cx: &mut TestAppCon
         state.quick_ask.response = "It is a log.".into();
         state.quick_ask.response_status = Some(MessageStatus::Complete);
         state.quick_ask.error = None;
+        // Not what the window has selected now.
+        let answered_by = shale_ui::AnswerSource {
+            preset_id: None,
+            model: shale_core::ModelBinding {
+                provider_id: None,
+                provider: ProviderKind::Ollama,
+                model_id: "llama".into(),
+                endpoint: Some(shale_core::EndpointClass::Local),
+                scanned_url: None,
+                chosen_by_user: true,
+            },
+            params: shale_core::ModelParams {
+                system_prompt: Some("Be brief.".into()),
+                local_only: true,
+                ..Default::default()
+            },
+        };
+        state.quick_ask.answered_by = Some(Box::new(answered_by.clone()));
+        let price = shale_core::ReplyPricing::Unknown;
+        state.quick_ask.pricing = Some(price.clone());
         let (handle, view, commands) = mount_window(cx, state);
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
@@ -2067,6 +2087,21 @@ fn answer_whose_chat_cannot_be_saved_comes_back_to_quick_ask(cx: &mut TestAppCon
             let expected = if saved { "" } else { "It is a log." };
             assert_eq!(quick_ask.response, expected);
             assert_eq!(quick_ask.has_promotable_answer_for("Explain WAL"), !saved);
+            if saved {
+                return;
+            }
+            // The second attempt saves the answer as what it is.
+            commands.lock().unwrap().clear();
+            window.click("quick-ask-promote", cx);
+            let commands = commands.lock().unwrap();
+            assert!(commands.iter().any(|c| matches!(
+                c,
+                AppCommand::PromoteQuickAsk { model_id, params, pricing, preset_id, .. }
+                    if *model_id == answered_by.model.model_id
+                        && *params == answered_by.params
+                        && *pricing == Some(price.clone())
+                        && *preset_id == shale_core::ActivePreset::None
+            )));
         })
         .unwrap();
     }
