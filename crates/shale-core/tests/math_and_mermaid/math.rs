@@ -236,6 +236,151 @@ fn math_delimiters_accents_and_text() {
 }
 
 #[test]
+fn math_common_commands_render_without_raw_latex() {
+    let cases = [
+        // Relations, arrows, and delimiters
+        (r"P(A \mid B)", "P(A ∣ B)"),
+        (r"\{x \mid x > 0\}", "{x ∣ x > 0}"),
+        (r"\lvert x \rvert", "|x|"),
+        (r"\lVert x \rVert", "‖x‖"),
+        (r"\left\lvert x \right\rvert", "|x|"),
+        (r"f \colon A \to B", "f: A → B"),
+        (r"A^\dagger", "A^†"),
+        (r"a \dagger b", "a † b"),
+        (r"a \triangleq b", "a ≜ b"),
+        (r"a \coloneqq -b", "a ≔ −b"),
+        (r"a \nleq b", "a ≰ b"),
+        (r"a \lneq b", "a ⪇ b"),
+        (r"a \lesssim b", "a ≲ b"),
+        (r"a \succ b", "a ≻ b"),
+        (r"a \prec b", "a ≺ b"),
+        (r"A \hookrightarrow B", "A ↪ B"),
+        (r"A \rightleftharpoons B", "A ⇌ B"),
+        (r"\square", "□"),
+        (r"\checkmark", "✓"),
+        (r"a \diamond b", "a ⋄ b"),
+        (r"\bigoplus_{i} V_i", "⨁ᵢ Vᵢ"),
+        (r"G \backslash H", "G ∖ H"),
+        // Boxes
+        (r"\boxed{42}", "42"),
+        (
+            r"\text{Final answer: } \boxed{x = 3}",
+            "Final answer: x = 3",
+        ),
+        (r"x = \boxed{7}", "x = 7"),
+        // Labels above and below
+        (r"a \overset{def}{=} b", "a =ᵈᵉᶠ b"),
+        (r"a \stackrel{?}{=} -b", "a =^? −b"),
+        (r"\underset{x}{\min} f", "minₓ f"),
+        (r"\underbrace{x+y}_{n}", "(x + y)ₙ"),
+        (r"\overbrace{x+y}^{n} + z", "(x + y)ⁿ + z"),
+        (r"A \xrightarrow{f} B", "A →ᶠ B"),
+        (r"A \xrightarrow[g]{f} B", "A →_gᶠ B"),
+        // Pass-through commands
+        (r"\cancel{x} + y", "x + y"),
+        (r"\color{red}{x}", "x"),
+        (r"\color{red} x + y", "x + y"),
+        (r"\textcolor[rgb]{1,0,0}{x} + y", "x + y"),
+        // Negation
+        (r"x \not\in A", "x ∉ A"),
+        (r"x \not= y", "x ≠ y"),
+        (r"x \not{\subset} A", "x ⊄ A"),
+        (r"x \not\ll y", "x ≪\u{338} y"),
+        (r"X \not\!\perp\!\!\!\perp Y", "X⊥\u{338}⊥Y"),
+        (r"X_n \not\xrightarrow{p} X", "Xₙ ↛ᵖ X"),
+        (r"a \not\overset{d}{=} b", "a ≠ᵈ b"),
+        (r"a \not\stackrel{?}{=} b", "a ≠^? b"),
+        (r"a \not\mathcal{R} b", "aR\u{338}b"),
+        (r"a \not{\;=\;} b", "a ≠ b"),
+        (r"a \not\text{ in } b", "a i\u{338}n b"),
+        (r"a \cancel{=} b", "a ≠ b"),
+        (r"a \cancel{\;=\;} b", "a ≠ b"),
+        (r"X \cancel{\perp} Y", "X⊥\u{338}Y"),
+        (r"X \cancel{\perp\!\!\!\perp} Y", "X⊥\u{338}⊥Y"),
+        (r"a \cancel{\parallel} b", "a ∦ b"),
+        (r"\cancel{\sin x} + y", "sin x + y"),
+        (r"\cancel{2} + y", "2 + y"),
+        // Punctuation and signs next to a box
+        (r"\boxed{42}.", "42."),
+        (r"\boxed{50}\%", "50%"),
+        (r"x = -\boxed{3}", "x = −3"),
+        (r"a - \boxed{3}", "a − 3"),
+        (r"\boxed{x} = ?", "x = ?"),
+        // Numbering
+        (r"E = m \tag{1}", "E = m (1)"),
+        (r"E = m \tag{Eq. A-1}", "E = m (Eq. A-1)"),
+        (r"E = m \tag*{A 1}", "E = m A 1"),
+        (r"E = m \tag{$\ast$}", "E = m (∗)"),
+        (r"\label{eq:1} E = m", "E = m"),
+        // Without the closing brace, nothing may disappear.
+        (r"\color{red x + y", "redx + y"),
+        (r"\textcolor{red x + y", "redx + y"),
+        (r"a = \label{eq b + c", "a = eqb + c"),
+    ];
+    for (latex, expected) in cases {
+        let rendered = render_latex_unicode(latex);
+        assert_eq!(rendered, expected, "source: {latex}");
+        assert!(!rendered.contains('\\'), "source: {latex}");
+    }
+
+    // These keep their structure so the display card can draw a frame or stacked labels.
+    assert!(matches!(parse_latex(r"\boxed{42}"), MathNode::Boxed(_)));
+    for latex in [
+        r"\overset{def}{=}",
+        r"\xrightarrow{f}",
+        r"\underbrace{x}_{n}",
+    ] {
+        assert!(
+            matches!(parse_latex(latex), MathNode::Stacked { .. }),
+            "source: {latex}"
+        );
+    }
+}
+
+#[test]
+fn math_negation_stays_visible_where_no_symbol_can_be_struck() {
+    for (latex, expected) in [
+        (r"a \not\preccurlyeq b", r"a \not \preccurlyeq b"),
+        (r"a \not\frac{b}{c}", r"a \not b/c"),
+        (r"a \not\left(b\right)", r"a \not (b)"),
+        (r"a \not{} = b", r"a \not = b"),
+        (r"a \not", r"a \not"),
+    ] {
+        assert_eq!(render_latex_unicode(latex), expected, "source: {latex}");
+    }
+}
+
+#[test]
+fn math_bars_do_not_split_table_cells() {
+    use markdown::mdast::Node;
+
+    let table = "| $\\lvert a \\rvert$ | name |\n| --- | --- |\n| $\\lvert x \\rvert$ | abs |\n";
+    let rendered = render_inline_math_unicode(table);
+    let cells: Vec<String> = markdown_nodes(&rendered)
+        .iter()
+        .filter(|node| matches!(node, Node::TableCell(_)))
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(cells, ["|a|", "name", "|x|", "abs"], "{rendered}");
+}
+
+#[test]
+fn math_unknown_commands_keep_surrounding_spaces() {
+    for (latex, expected) in [
+        (r"a \customcmd b", r"a \customcmd b"),
+        (r"a \customcmd_1 b", r"a \customcmd₁ b"),
+        (r"a \foo \bar b", "a \\foo b\u{304}"),
+        (r"(\customcmd)", r"(\customcmd)"),
+        (r"\customcmd.", r"\customcmd."),
+        (r"-\customcmd", r"−\customcmd"),
+        (r"\customcmd(x)", r"\customcmd(x)"),
+        (r"\text{if } \customcmd", r"if \customcmd"),
+    ] {
+        assert_eq!(render_latex_unicode(latex), expected, "source: {latex}");
+    }
+}
+
+#[test]
 fn math_malformed_and_unclosed_inputs_never_panic() {
     let malformed = [
         "",
@@ -262,6 +407,24 @@ fn math_malformed_and_unclosed_inputs_never_panic() {
         r"\",
         r"\\\",
         r"\text{unclosed text",
+        r"\boxed",
+        r"\boxed{",
+        r"\overset{a}",
+        r"\underbrace",
+        r"\underbrace{x}_",
+        r"\xrightarrow[a",
+        r"\not",
+        r"\not}",
+        r"\color",
+        r"{\color}",
+        r"\color[",
+        r"\textcolor{red}",
+        r"\label",
+        r"\label{eq",
+        r"\tag",
+        r"\tag*",
+        r"\tag{1",
+        r"\tag{\tag{\tag{",
     ];
 
     for input in malformed {
@@ -284,6 +447,13 @@ fn math_deep_nesting_and_large_input_dos_guards() {
     let deep_frac = format!("{}{}{}", r"\frac{1}{".repeat(depth), "x", "}".repeat(depth));
     let res_frac = parse_latex_detailed(&deep_frac);
     assert!(res_frac.truncated);
+
+    // Commands that nest through unbraced arguments
+    for command in [r"\hat", r"\not", r"\boxed", r"\cancel", r"\underbrace"] {
+        let unbraced = parse_latex_detailed(&command.repeat(MAX_MATH_TOKENS));
+        assert!(unbraced.truncated, "command: {command}");
+        let _ = unbraced.ast.render_unicode();
+    }
 
     // Oversized matrix exceeding MAX_MATRIX_CELLS
     let cells = vec!["1"; MAX_MATRIX_CELLS + 50].join(" & ");
@@ -355,6 +525,12 @@ fn math_fuzz_property_never_panics() {
         r"\left(",
         r"\right)",
         r"\text{日本語}",
+        r"\boxed",
+        r"\underbrace",
+        r"\not",
+        r"\tag{",
+        r"\color{red}",
+        r"\customcmd",
         "`$x$`",
         "$50",
         "$100",
