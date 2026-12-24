@@ -43,14 +43,14 @@ pub(super) fn write_preferences(store: &Store, preferences: &AppPreferences) -> 
     store.set_setting_json(PREFERENCES_SETTING_KEY, preferences)
 }
 
-/// Reads the stored preferences, or the defaults when none were saved yet. Returns `None`
+/// Reads the stored preferences, or those of a new profile when none were saved yet. Returns `None`
 /// after telling the user when the database could not be read.
 async fn read_preferences_or_report(state: &Arc<EngineState>) -> Option<DecodedPreferences> {
     let store = Arc::clone(&state.store);
     let error = match tokio::task::spawn_blocking(move || read_preferences(&store)).await {
         Ok(Ok(decoded)) => {
             return Some(decoded.unwrap_or_else(|| DecodedPreferences {
-                preferences: AppPreferences::default(),
+                preferences: AppPreferences::for_new_profile(),
                 unreadable_fields: Vec::new(),
             }));
         }
@@ -187,7 +187,7 @@ pub fn save_preference_changes_after_shutdown(
     }
     let mut preferences = read_preferences(store)?
         .map(|decoded| decoded.preferences)
-        .unwrap_or_default();
+        .unwrap_or_else(AppPreferences::for_new_profile);
     for change in changes {
         change.apply_to(&mut preferences);
     }

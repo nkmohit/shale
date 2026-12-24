@@ -100,6 +100,7 @@ async fn run_round(
                 reasoning.push_str(&std::mem::take(&mut assistant.content));
             }
             StreamPart::Usage(_)
+            | StreamPart::Progress
             | StreamPart::Finish(_)
             | StreamPart::Refusal(_)
             | StreamPart::WebCitation(_)

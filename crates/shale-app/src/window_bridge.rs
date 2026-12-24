@@ -16,6 +16,7 @@ use shale_app::cli::{
     integrity_check_notification, secret_store_status_event, write_bench_latency_capture,
 };
 use shale_app::engine::InitialConversation;
+use shale_app::system_appearance::StartupAppearance;
 use shale_app::{
     APP_ID, CoreEventReceiver, DeferredHotkeyDaemon, HotkeyEvent, HotkeyRequest,
     LazyEventBroadcaster, RefusedCommands, RssDemandTracker, RssSnapshot, RssTelemetryControl,
@@ -23,7 +24,8 @@ use shale_app::{
 };
 use shale_core::session::WindowPlacement;
 use shale_core::{
-    AppCommand, ConversationId, CoreEvent, Notice, NoticeScope, NotificationLevel, WindowId,
+    AppCommand, AppPreferences, ConversationId, CoreEvent, Notice, NoticeScope, NotificationLevel,
+    WindowId,
 };
 use shale_store::secrets::{
     DEFAULT_INTEGRITY_CHECK_INTERVAL_SECS, DeferredSecretStore, IntegrityCheckOutcome,
@@ -276,6 +278,10 @@ pub(crate) struct PrimaryWindowBridgeConfig {
     pub(crate) location_notices: Vec<DatabaseLocationNotice>,
     /// Shown once when other users can write to the database folder.
     pub(crate) folder_warning: Option<String>,
+    /// Preferences the first frame takes its theme from.
+    pub(crate) startup_preferences: AppPreferences,
+    /// The system's light or dark setting for the first frame, where GPUI learns it later.
+    pub(crate) startup_appearance: StartupAppearance,
     pub(crate) bench_ready_file: Option<PathBuf>,
     /// Opt-in native-window latency probe output path & config (`None` in normal launches).
     pub(crate) bench_latency: Option<(PathBuf, NativeLatencyBenchConfig)>,
@@ -660,6 +666,8 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
         restore_notice,
         location_notices,
         folder_warning,
+        startup_preferences,
+        startup_appearance,
         bench_ready_file,
         bench_latency,
         startup_trace,
@@ -697,6 +705,10 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
     if !quick_ask {
         expect_initial_conversation(&mut initial_state, initial_conversation);
     }
+    if startup_preferences.theme_follows_system {
+        initial_state.reported_system_is_dark = startup_appearance.is_dark();
+    }
+    initial_state.load_theme_choice(&startup_preferences);
 
     for notice in startup_notices {
         initial_state.push_startup_notice(
@@ -1278,6 +1290,8 @@ mod tests {
                     restore_notice: None,
                     location_notices: Vec::new(),
                     folder_warning: None,
+                    startup_preferences: AppPreferences::default(),
+                    startup_appearance: StartupAppearance::request(),
                     bench_ready_file: None,
                     bench_latency: None,
                     startup_trace: StartupTracer::disabled(),

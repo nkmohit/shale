@@ -1601,6 +1601,7 @@ impl SseDecoder for AnthropicSseDecoder {
                                 )));
                             }
                             json_buf.push_str(part);
+                            out.push_back(StreamPart::Progress);
                         }
                     }
                     _ => {}

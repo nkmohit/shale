@@ -99,15 +99,21 @@ pub(super) fn warn_if_active_theme_missing(
     preferences: &AppPreferences,
     available: &[ShaleThemeTokens],
 ) {
-    let active = preferences.active_theme_name.as_str();
-    if is_builtin_theme_name(active) || available.iter().any(|theme| theme.name == active) {
-        return;
-    }
-    let fallback = if preferences.is_dark {
-        "Shale Dark"
+    let chosen = if preferences.theme_follows_system {
+        vec![
+            (preferences.system_light_theme.as_str(), false),
+            (preferences.system_dark_theme.as_str(), true),
+        ]
     } else {
-        "Shale Light"
+        vec![(preferences.active_theme_name.as_str(), preferences.is_dark)]
     };
+    let missing = chosen.into_iter().find(|(name, _)| {
+        !is_builtin_theme_name(name) && !available.iter().any(|theme| theme.name == *name)
+    });
+    let Some((active, is_dark)) = missing else {
+        return;
+    };
+    let fallback = if is_dark { "Shale Dark" } else { "Shale Light" };
     tracing::warn!(
         theme = active,
         fallback,

@@ -1858,6 +1858,7 @@ impl SseDecoder for OpenAiSseDecoder {
                 if let Some(calls) = delta.tool_calls {
                     for tc in calls {
                         self.tool_calls.push(tc, self.label)?;
+                        out.push_back(StreamPart::Progress);
                     }
                 }
             }
@@ -2556,6 +2557,29 @@ mod tests {
             let missing = params_missing_from(&body, &params);
             assert_eq!(missing.is_empty(), sent, "{case}");
         }
+    }
+
+    #[test]
+    fn tool_arguments_count_as_progress_but_an_empty_chunk_does_not() {
+        let mut decoder = OpenAiSseDecoder::new("test", None, false, true);
+        let mut parts_of = |data: &str| {
+            let mut out = VecDeque::new();
+            let event = SseEvent {
+                event: None,
+                data: data.into(),
+                id: None,
+            };
+            decoder.on_event(event, &mut out).expect("valid chunk");
+            Vec::from(out)
+        };
+        assert_eq!(
+            parts_of(
+                r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"write","arguments":"{"}}]}}]}"#
+            ),
+            [StreamPart::Progress]
+        );
+        assert_eq!(parts_of(r#"{"choices":[]}"#), []);
+        assert_eq!(parts_of(r#"{"choices":[{"delta":{"content":""}}]}"#), []);
     }
 
     #[test]

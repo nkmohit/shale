@@ -22,6 +22,8 @@ mod lazy_inputs;
 mod mcp_context;
 mod notification_history;
 pub mod overlays;
+#[cfg(any(target_os = "linux", target_os = "freebsd", test))]
+mod primary_selection;
 pub(crate) mod quick_ask;
 #[cfg(test)]
 mod redraw_tests;
@@ -29,6 +31,7 @@ pub mod rich_blocks;
 mod settings;
 mod sidebar;
 pub mod startup_error;
+mod system_theme;
 pub mod thread;
 pub mod titlebar;
 mod toast;
@@ -105,6 +108,7 @@ use crate::status::AnnouncedAction;
 use crate::theme::{
     ShalePalette, apply_shale_theme_with_typography, apply_typography_settings, builtin_all_themes,
     is_high_contrast_theme_name, is_shale_theme_applied, platform_shortcut,
+    system_appearance_is_dark,
 };
 
 /// Callback invoked when the user requests opening a new independent workspace window
@@ -523,11 +527,16 @@ impl ShaleRootView {
     /// Creates a root view wired to initial [`ShaleUiState`] and an [`AppCommand`] callback.
     #[must_use]
     pub fn with_state(
-        state: ShaleUiState,
+        mut state: ShaleUiState,
         on_command: CommandCallback,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        state.system_is_dark = state
+            .reported_system_is_dark
+            .unwrap_or_else(|| system_appearance_is_dark(window.appearance()));
+        state.sync_theme_with_system();
+
         // Theme, typography and focus rings are app-wide, so a secondary window built from
         // default state must not touch them before its preferences arrive.
         if !state.inherit_global_theme {
@@ -945,6 +954,22 @@ impl ShaleRootView {
                 this.refresh_sidebar_day(cx);
             }
         }));
+
+        // GPUI also calls this once for every window it opens. On Linux that call only repeats
+        // the light default from before the portal's answer, which must not undo
+        // `reported_system_is_dark`.
+        let mut last_appearance = window.appearance();
+        subscriptions.push(
+            cx.observe_window_appearance(window, move |this, window, cx| {
+                let appearance = window.appearance();
+                if appearance != last_appearance {
+                    last_appearance = appearance;
+                    this.set_system_appearance(appearance, cx);
+                }
+            }),
+        );
+        #[cfg(any(target_os = "linux", target_os = "freebsd", test))]
+        subscriptions.extend(primary_selection::publish_after_keystrokes(window, cx));
 
         focus_handle.focus(window, cx);
 
@@ -2115,7 +2140,9 @@ impl ShaleRootView {
     }
 
     /// Live-applies any built-in or community/imported [`ShaleThemeTokens`] with active typography.
+    /// This is a direct choice of one theme, so Shale stops following the system.
     pub fn apply_named_theme(&mut self, tokens: ShaleThemeTokens, cx: &mut Context<Self>) {
+        self.state.theme_follows_system = false;
         self.state.is_dark = tokens.appearance == ThemeAppearance::Dark;
         self.state.active_theme_name = tokens.name.clone();
         apply_shale_theme_with_typography(
@@ -8534,6 +8561,17 @@ impl Focusable for ShaleRootView {
     }
 }
 
+/// Mouse handling for the PRIMARY selection, on systems that have one.
+#[cfg(any(target_os = "linux", target_os = "freebsd", test))]
+fn primary_selection_listeners(cx: &Context<ShaleRootView>) -> Option<gpui_kit::AnyElement> {
+    Some(primary_selection::mouse_listeners(cx).into_any_element())
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "freebsd", test)))]
+fn primary_selection_listeners(_: &Context<ShaleRootView>) -> Option<gpui_kit::AnyElement> {
+    None
+}
+
 impl Render for ShaleRootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(probe) = &self.latency_probe {
@@ -8586,6 +8624,7 @@ impl Render for ShaleRootView {
                     }
                 }))
                 .child(self.render_quick_ask_card(window, cx))
+                .children(primary_selection_listeners(cx))
                 .children(self.render_live_regions(window, cx))
                 .into_any_element();
         }
@@ -9071,6 +9110,8 @@ impl Render for ShaleRootView {
                         this.child(self.render_inspector(window, cx))
                     }),
             );
+
+        root = root.children(primary_selection_listeners(cx));
 
         if self.state.quick_ask_open {
             root = root.child(

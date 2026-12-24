@@ -16,6 +16,7 @@ use shale_app::diagnostics::Diagnostics;
 use shale_app::startup::{
     UnreadableHistory, prepare_startup_without_history, report_startup_error,
 };
+use shale_app::system_appearance::StartupAppearance;
 use shale_app::{CliConfig, StartupTracer};
 use shale_core::SecretStore;
 use shale_store::PreparedDatabase;
@@ -141,6 +142,8 @@ fn start_without_history(
     let config = pending.config.clone();
     let prepared = Arc::clone(&pending.prepared);
     let secrets: Arc<dyn SecretStore> = Arc::clone(&pending.deferred_secrets) as _;
+    // Asked early, so that the answer is usually there when the first window opens.
+    let startup_appearance = StartupAppearance::request();
     let resources = cx
         .background_executor()
         .spawn(async move { prepare_startup_without_history(&config, &prepared, secrets) });
@@ -150,6 +153,7 @@ fn start_without_history(
                 &pending.config,
                 resources,
                 Arc::clone(&pending.deferred_secrets),
+                startup_appearance,
                 // The start waited for an answer, so its timing would say nothing.
                 StartupTracer::disabled(),
             )

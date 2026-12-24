@@ -33,15 +33,17 @@ use shale_app::cli::{
 use shale_app::diagnostics::{self, Diagnostics};
 use shale_app::engine::InitialConversation;
 use shale_app::startup::{StartupFailed, StartupResources, prepare_startup, report_startup_error};
+use shale_app::system_activity::hold_system_activity_while;
+use shale_app::system_appearance::StartupAppearance;
 use shale_app::windows_console::attach_parent_console;
 use shale_app::{
     APP_ID, APP_NAME, CliAction, CliConfig, CoreEventReceiver, DeferredHotkeyDaemon, EngineConfig,
     HotkeyEvent, HotkeyRequest, HotkeyRequestSender, LazyEventBroadcaster, QuickAskShortcutConfig,
     RefusedCommands, RssSnapshot, ShaleEngine, StartupTracer, backup_summary, execute_backup_db,
-    execute_restore_db, help_text, parse_args, persisted_quick_ask_shortcut, restore_summary,
-    version_text,
+    execute_restore_db, help_text, parse_args, persisted_quick_ask_shortcut,
+    persisted_startup_preferences, restore_summary, version_text,
 };
-use shale_core::{AppCommand, ConversationId, SecretStore, WindowId};
+use shale_core::{AppCommand, AppPreferences, ConversationId, SecretStore, WindowId};
 use shale_store::Store;
 use shale_store::secrets::DeferredSecretStore;
 use shale_ui::{
@@ -142,6 +144,9 @@ fn run_app(config: CliConfig, diagnostics: &Diagnostics, startup_trace: StartupT
     let secrets: Arc<dyn SecretStore> = Arc::clone(&deferred_secrets) as Arc<dyn SecretStore>;
     startup_trace.mark("secret_probe_spawn");
 
+    // Asked early, so that the answer is usually there when the first window opens.
+    let startup_appearance = StartupAppearance::request();
+
     let resources =
         match prepare_startup(&config, secrets, diagnostics, &WindowStartupErrorPresenter) {
             Ok(resources) => resources,
@@ -158,7 +163,13 @@ fn run_app(config: CliConfig, diagnostics: &Diagnostics, startup_trace: StartupT
         };
     startup_trace.mark("store_open_and_runtime");
     let db_path = resources.database.path.clone();
-    let app = match PreparedApp::new(&config, resources, deferred_secrets, startup_trace.clone()) {
+    let app = match PreparedApp::new(
+        &config,
+        resources,
+        deferred_secrets,
+        startup_appearance,
+        startup_trace.clone(),
+    ) {
         Ok(app) => app,
         Err(err) => {
             report_startup_error(
@@ -237,6 +248,8 @@ struct PreparedApp {
     restore_notice: Option<RestoreNotice>,
     location_notices: Vec<DatabaseLocationNotice>,
     folder_warning: Option<String>,
+    startup_preferences: AppPreferences,
+    startup_appearance: StartupAppearance,
     bench_ready_file: Option<PathBuf>,
     bench_latency: Option<(PathBuf, NativeLatencyBenchConfig)>,
     startup_trace: StartupTracer,
@@ -269,6 +282,7 @@ impl PreparedApp {
         config: &CliConfig,
         resources: StartupResources,
         deferred_secrets: Arc<DeferredSecretStore>,
+        startup_appearance: StartupAppearance,
         startup_trace: StartupTracer,
     ) -> anyhow::Result<Self> {
         let secrets: Arc<dyn SecretStore> = Arc::clone(&deferred_secrets) as Arc<dyn SecretStore>;
@@ -300,6 +314,7 @@ impl PreparedApp {
             shortcut: persisted_quick_ask_shortcut(&store),
             in_app_shortcuts: shale_ui::in_app_shortcuts(),
         };
+        let startup_preferences = persisted_startup_preferences(&store);
         let (hotkey_requests, hotkey_request_rx) = HotkeyRequestSender::channel();
 
         let bench_latency = if let Some(out_path) = shale_app::resolve_bench_latency_out(
@@ -332,6 +347,9 @@ impl PreparedApp {
         };
         let (mut engine_handle, primary_event_rx) =
             ShaleEngine::spawn_on(runtime.handle(), Arc::clone(&store), secrets, engine_cfg);
+        runtime.spawn(hold_system_activity_while(
+            engine_handle.running_work().subscribe(),
+        ));
         // Reload credentials if the keychain probe answers after its timeout.
         engine_handle.follow_secret_store(&deferred_secrets);
 
@@ -400,6 +418,8 @@ impl PreparedApp {
             restore_notice,
             location_notices,
             folder_warning,
+            startup_preferences,
+            startup_appearance,
             bench_ready_file,
             bench_latency,
             startup_trace,
@@ -449,6 +469,8 @@ impl PreparedApp {
                 restore_notice: self.restore_notice,
                 location_notices: self.location_notices,
                 folder_warning: self.folder_warning,
+                startup_preferences: self.startup_preferences,
+                startup_appearance: self.startup_appearance,
                 bench_ready_file: self.bench_ready_file,
                 bench_latency: self.bench_latency,
                 startup_trace: self.startup_trace,

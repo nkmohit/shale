@@ -1738,7 +1738,8 @@ fn issue_365_settings_switches_expose_accessible_names_and_keyboard_state(cx: &m
         for &tab in SettingsTab::ALL {
             let min_switches = match tab {
                 SettingsTab::General => 4,
-                SettingsTab::Appearance | SettingsTab::Data => 2,
+                SettingsTab::Appearance => 3,
+                SettingsTab::Data => 2,
                 SettingsTab::Mcp | SettingsTab::UsageCost => 1,
                 SettingsTab::Providers
                 | SettingsTab::Presets

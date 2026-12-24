@@ -96,6 +96,9 @@ impl FinishReason {
 /// successful stream.
 #[derive(Debug, Clone, PartialEq)]
 pub enum StreamPart {
+    /// The model is still writing something that is held back until it is complete, such as
+    /// the arguments of a tool call. Sent only if no other part came for a while.
+    Progress,
     /// Visible answer text delta.
     Text(String),
     /// All `Text` sent so far in this response was reasoning. Some servers stream
