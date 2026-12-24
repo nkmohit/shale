@@ -180,6 +180,7 @@ async fn generated_images_are_stored_priced_shown_in_arena_and_saved() {
     // requests were the two chat turns and the Arena column.
     handle
         .send(AppCommand::RunQuickAsk {
+            window_id: shale_core::WindowId::new(),
             request_id: 7,
             prompt: "hello".into(),
             provider_id: None,

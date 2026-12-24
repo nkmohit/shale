@@ -25,6 +25,7 @@ pub mod text;
 pub mod theme;
 pub mod tokens;
 pub mod tree;
+pub mod web_search;
 
 pub use analytics::{CostPeriod, CostSummary, ModelCostBreakdown, SearchHit};
 pub use arena::{ArenaColumn, ArenaSession, MAX_ARENA_COLUMNS};
@@ -55,10 +56,11 @@ pub use error::{CoreError, CoreResult};
 pub use events::{
     AppCommand, AppPreferences, ArenaTarget, AutoTitleMode, ConversationSummary, CoreEvent,
     DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS,
-    DiscoveredRuntimeSummary, ExportFormat, GlobalHotkeyState, GlobalHotkeyStatus, ImportSummary,
-    IndexedFileEntry, KnowledgeCitation, KnowledgeEmbeddingConfig, KnowledgeFolderSummary,
-    KnowledgePreviewHit, MAX_RESPONSE_HEADER_TIMEOUT_SECS, MIN_RESPONSE_HEADER_TIMEOUT_SECS,
-    NotificationLevel, SearchIndexStatus, SendMode, UpdateCheckStatus,
+    DiscoveredRuntimeSummary, ExportFormat, ExternalAppKind, GlobalHotkeyState, GlobalHotkeyStatus,
+    ImportSummary, IndexedFileEntry, KnowledgeCitation, KnowledgeEmbeddingConfig,
+    KnowledgeFolderSummary, KnowledgePreviewHit, MAX_RESPONSE_HEADER_TIMEOUT_SECS,
+    MIN_RESPONSE_HEADER_TIMEOUT_SECS, NotificationLevel, SearchIndexStatus, SendMode,
+    UpdateCheckStatus,
 };
 pub use filename::{ascii_fallback_file_name, export_filename_stem, portable_file_name};
 pub use ids::{
@@ -119,6 +121,10 @@ pub use tree::{
     Attachment, AttachmentKind, Conversation, ConversationTree, Folder, InChatMatch,
     MAX_IMAGE_PIXELS, Message, MessageStatus, Role, SubtreeNode,
 };
+pub use web_search::{
+    BUILTIN_WEB_SERVER_ID, WEB_FETCH_TOOL, WEB_SEARCH_TOOL, WebSearchBackend, WebSearchConfig,
+    WebSearchResult,
+};
 
 #[cfg(test)]
 mod tests {
@@ -161,6 +167,7 @@ mod tests {
     fn promote_quick_ask_preserves_optional_conversation_id() {
         let conv_id = ConversationId::new();
         let cmd = AppCommand::PromoteQuickAsk {
+            window_id: WindowId::new(),
             conversation_id: Some(conv_id),
             prompt: "What is WAL?".into(),
             response: "Write-ahead logging.".into(),
@@ -180,6 +187,7 @@ mod tests {
         ));
 
         let unallocated = AppCommand::PromoteQuickAsk {
+            window_id: WindowId::new(),
             conversation_id: None,
             prompt: "Hi".into(),
             response: "Hello".into(),

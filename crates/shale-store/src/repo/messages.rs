@@ -263,6 +263,61 @@ impl Store {
         })
     }
 
+    /// Settles a message whose task died, but only if it is still `pending` or
+    /// `streaming`. Returns `false`, without changing anything, when the message
+    /// already has a final status.
+    ///
+    /// The status check is part of the `UPDATE`, so a finished reply can never be
+    /// overwritten. `m` may also be older than the row, because replies are saved
+    /// while they stream: its text, reasoning, tool calls and attachments are
+    /// each used only when they are longer than what is stored. Attachments of a reply are
+    /// images that the model generated, which were paid for.
+    pub fn settle_interrupted_message(&self, m: &Message) -> StoreResult<bool> {
+        self.with_conn(|conn| {
+            let id = m.id.to_string();
+            // Lengths are compared as blobs because `length` of a text value stops
+            // at the first NUL character.
+            let updated = conn.execute(
+                "UPDATE messages
+                 SET content = CASE
+                         WHEN length(CAST(?2 AS BLOB)) > length(CAST(content AS BLOB))
+                         THEN ?2 ELSE content END,
+                     reasoning = CASE
+                         WHEN COALESCE(length(CAST(?3 AS BLOB)), 0)
+                             > COALESCE(length(CAST(reasoning AS BLOB)), 0)
+                         THEN ?3 ELSE reasoning END,
+                     tool_calls_json = CASE
+                         WHEN json_array_length(?4) > json_array_length(tool_calls_json)
+                         THEN ?4 ELSE tool_calls_json END,
+                     attachments_json = CASE
+                         WHEN json_array_length(?7) > json_array_length(attachments_json)
+                         THEN ?7 ELSE attachments_json END,
+                     generated_images = MAX(generated_images, ?8),
+                     status_json = ?5,
+                     status = ?6
+                 WHERE id = ?1 AND status IN ('pending', 'streaming')",
+                params![
+                    id,
+                    m.content,
+                    m.reasoning,
+                    serde_json::to_string(&m.tool_calls)?,
+                    serde_json::to_string(&m.status)?,
+                    message_status_kind(&m.status),
+                    serde_json::to_string(&m.attachments)?,
+                    m.generated_image_count() as i64,
+                ],
+            )?;
+            if updated == 0 {
+                conn.query_row("SELECT 1 FROM messages WHERE id = ?1", params![id], |_| {
+                    Ok(())
+                })
+                .optional()?
+                .ok_or_else(|| StoreError::not_found("message", m.id))?;
+            }
+            Ok(updated > 0)
+        })
+    }
+
     /// Replaces a message's text (and reasoning), re-syncing the FTS index when
     /// the message is in a finalized status.
     pub fn update_message_content(

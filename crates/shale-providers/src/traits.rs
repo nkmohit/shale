@@ -14,6 +14,7 @@ use shale_core::provider::{
     ModelInfo, ModelParams, ProviderKind, TokenUsage, is_image_generation_model,
 };
 use shale_core::tree::{Attachment, Message};
+use shale_core::web_search::WebSearchResult;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::ProviderError;
@@ -21,6 +22,10 @@ use crate::tool_names::{ToolNameMap, ToolRef};
 
 /// Boxed stream of provider parts returned by [`LlmProvider::stream_chat`].
 pub type PartStream = Pin<Box<dyn Stream<Item = Result<StreamPart, ProviderError>> + Send>>;
+
+/// [`FinishReason::Other`] value for a turn the provider paused while running
+/// its own server-side tools. The answer so far is valid but may be incomplete.
+pub const PAUSED_TURN_REASON: &str = "pause_turn";
 
 /// Why the model stopped generating.
 #[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -102,6 +107,16 @@ pub enum StreamPart {
     },
     /// A generated image, already validated against the attachment size and type limits.
     Image(Box<Attachment>),
+    /// A web page cited by the provider's own server-side search.
+    WebCitation(WebSearchResult),
+    /// Replay metadata for the rest of this turn only. Follows the `ToolCall`
+    /// parts; store it in [`ChatRequest::replay_state`] under
+    /// `provider_call_id`, replacing any earlier entry, and do not persist it.
+    /// Carries the full content of a response that used native web search.
+    ReplayState {
+        provider_call_id: String,
+        state: Value,
+    },
     /// Final (cumulative) token usage.
     Usage(TokenUsage),
     /// End of the response.
@@ -144,8 +159,9 @@ pub struct ChatRequest {
     /// Wire-name map for `tools` (kept in sync by [`ChatRequest::with_tools`]).
     pub tool_names: ToolNameMap,
     /// Opaque replay metadata keyed by `provider_call_id`, as previously
-    /// returned in [`StreamPart::ToolCall::provider_state`]. Used to replay
-    /// Anthropic thinking blocks and Gemini thought signatures within a tool loop.
+    /// returned in [`StreamPart::ToolCall::provider_state`] or
+    /// [`StreamPart::ReplayState`]. Used to replay Anthropic thinking and web
+    /// search blocks and Gemini thought signatures within a tool loop.
     pub replay_state: HashMap<String, Value>,
     /// Optional discovered per-model output token ceiling from model discovery
     /// (`ModelInfo.max_output_tokens`). Providers that must send an explicit
@@ -155,6 +171,9 @@ pub struct ChatRequest {
     /// Whether the model catalog lists `model` as producing images
     /// ([`ModelInfo::supports_image_output`]). `None` when the model is not listed.
     pub image_output: Option<bool>,
+    /// Ask the provider to run its own server-side web search. Only set this
+    /// when [`LlmProvider::supports_native_web_search`] returns `true`.
+    pub native_web_search: bool,
     /// How much of this prompt later requests can repeat.
     pub prompt_reuse: PromptReuse,
     /// Longest wait for response headers on each HTTP attempt. Separate from
@@ -175,6 +194,7 @@ impl ChatRequest {
             replay_state: HashMap::new(),
             discovered_max_output_tokens: None,
             image_output: None,
+            native_web_search: false,
             prompt_reuse: PromptReuse::default(),
             response_header_timeout: Duration::from_secs(u64::from(
                 DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS,
@@ -230,6 +250,13 @@ impl ChatRequest {
         self
     }
 
+    /// Enables or disables the provider's server-side web search.
+    #[must_use]
+    pub const fn with_native_web_search(mut self, enabled: bool) -> Self {
+        self.native_web_search = enabled;
+        self
+    }
+
     /// Overrides how long each HTTP attempt may wait for response headers.
     #[must_use]
     pub const fn with_response_header_timeout(mut self, timeout: Duration) -> Self {
@@ -256,6 +283,11 @@ impl ChatRequest {
 pub trait LlmProvider: Send + Sync {
     /// Provider family implemented by this client.
     fn kind(&self) -> ProviderKind;
+
+    /// Whether this endpoint can run its own web search for `model`.
+    fn supports_native_web_search(&self, _model: &str) -> bool {
+        false
+    }
 
     /// Lists models available from this provider.
     async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError>;

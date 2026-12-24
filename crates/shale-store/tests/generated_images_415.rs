@@ -168,3 +168,26 @@ fn upgrade_from_v8_keeps_messages_and_arena_costs() {
         session.columns
     );
 }
+
+#[test]
+fn an_image_received_before_a_crash_is_kept() {
+    let store = Store::open_in_memory(Arc::new(MemorySecretStore::new())).unwrap();
+    let conversation = Conversation::new("Images");
+    store.create_conversation(&conversation).unwrap();
+    let mut reply = Message::assistant(
+        conversation.id,
+        None,
+        ProviderKind::OpenAi,
+        "gpt-image-2",
+        "",
+        MessageStatus::Streaming,
+    );
+    store.insert_message(&reply).unwrap();
+    reply.attachments.push(image());
+    reply.status = MessageStatus::Error("interrupted".into());
+    assert!(store.settle_interrupted_message(&reply).unwrap());
+    assert_eq!(
+        store.get_message(reply.id).unwrap().attachments,
+        reply.attachments
+    );
+}

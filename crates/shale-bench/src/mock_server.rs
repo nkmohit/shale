@@ -1389,6 +1389,7 @@ async fn consume_single_column(
                 tool_calls_received += 1;
             }
             CoalescedEvent::Image(_) => {}
+            CoalescedEvent::WebCitation(_) | CoalescedEvent::ReplayState { .. } => {}
             CoalescedEvent::Usage(u) => {
                 usage = Some(u);
             }

@@ -163,6 +163,8 @@ async fn anthropic_full_sse_thinking_signature_tool_use_cache_accounting_and_rep
             StreamPart::Usage(u) => usage = Some(u),
             StreamPart::Finish(f) => finish = Some(f),
             StreamPart::Image(_) => panic!("unexpected image"),
+            StreamPart::WebCitation(page) => panic!("unexpected citation: {page:?}"),
+            StreamPart::ReplayState { state, .. } => panic!("unexpected replay state: {state}"),
             StreamPart::OutputStarted => {}
         }
     }
@@ -394,6 +396,8 @@ async fn gemini_crlf_sse_thought_function_call_usage_and_no_key_in_uri() {
             StreamPart::Usage(u) => usage = Some(u),
             StreamPart::Finish(f) => finish = Some(f),
             StreamPart::Image(_) => panic!("unexpected image"),
+            StreamPart::WebCitation(page) => panic!("unexpected citation: {page:?}"),
+            StreamPart::ReplayState { state, .. } => panic!("unexpected replay state: {state}"),
             StreamPart::OutputStarted => {}
         }
     }
@@ -1078,4 +1082,91 @@ async fn anthropic_retries_without_cache_control_when_server_rejects_it() {
     let bodies = bodies.lock().await;
     assert_eq!(bodies.len(), 2);
     assert_eq!(bodies[1]["system"], "Be concise.");
+}
+
+#[tokio::test]
+async fn anthropic_native_web_search_sends_server_tool_and_reports_citations() {
+    let captured: Arc<Mutex<Option<Value>>> = Arc::default();
+    let captured_srv = Arc::clone(&captured);
+    let app = Router::new().route(
+        "/v1/messages",
+        post(move |body: String| {
+            let captured = Arc::clone(&captured_srv);
+            async move {
+                *captured.lock().await = Some(serde_json::from_str(&body).expect("json"));
+                let sse = concat!(
+                    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"server_tool_use\",\"id\":\"srvtoolu_1\",\"name\":\"web_search\"}}\n\n",
+                    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"query\\\":\\\"news\\\"}\"}}\n\n",
+                    "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                    "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"web_search_tool_result\",\"tool_use_id\":\"srvtoolu_1\",\"content\":[]}}\n\n",
+                    "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+                    "data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"text\",\"text\":\"\",\"citations\":[]}}\n\n",
+                    "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"citations_delta\",\"citation\":{\"type\":\"web_search_result_location\",\"url\":\"https://example.com/news\",\"title\":\"News\",\"cited_text\":\"Headline\"}}}\n\n",
+                    "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"text_delta\",\"text\":\"Today.\"}}\n\n",
+                    "data: {\"type\":\"content_block_stop\",\"index\":2}\n\n",
+                    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"pause_turn\"},\"usage\":{\"output_tokens\":3}}\n\n",
+                    "data: {\"type\":\"message_stop\"}\n\n",
+                );
+                sse_response(vec![Bytes::from_static(sse.as_bytes())])
+            }
+        }),
+    );
+    let base = spawn_mock(app).await;
+    let mut cfg = ProviderConfig::for_kind(ProviderKind::Anthropic);
+    cfg.base_url = format!("{base}/v1");
+    let provider =
+        shale_providers::AnthropicProvider::new(&cfg, Some(SecretKey::new("sk-ant-test-key")))
+            .unwrap();
+    use shale_providers::LlmProvider as _;
+    assert!(
+        !provider.supports_native_web_search("claude-opus-5-6"),
+        "custom endpoints must not be assumed to run server tools"
+    );
+
+    let req = ChatRequest::new(
+        "claude-opus-5-6",
+        vec![Message::user(ConversationId::new(), None, "news?")],
+        ModelParams::default(),
+    )
+    .with_native_web_search(true);
+    let parts: Vec<StreamPart> = provider
+        .stream_chat(req, CancellationToken::new())
+        .await
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+        .await;
+
+    let body = captured.lock().await.take().unwrap();
+    assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(body["tools"][0]["type"], "web_search_20250305");
+    assert!(parts.iter().any(|p| matches!(
+        p,
+        StreamPart::WebCitation(page)
+            if page.url == "https://example.com/news" && page.title == "News" && page.snippet == "Headline"
+    )));
+    assert!(
+        !parts
+            .iter()
+            .any(|p| matches!(p, StreamPart::ToolCall { .. }))
+    );
+    assert_eq!(
+        parts.last(),
+        Some(&StreamPart::Finish(FinishReason::Other(
+            shale_providers::PAUSED_TURN_REASON.into()
+        )))
+    );
+}
+
+#[test]
+fn native_web_search_is_limited_to_the_official_api_and_supported_models() {
+    use shale_providers::LlmProvider as _;
+    let official = shale_providers::AnthropicProvider::new(
+        &ProviderConfig::for_kind(ProviderKind::Anthropic),
+        Some(SecretKey::new("sk-ant-test-key")),
+    )
+    .unwrap();
+    assert!(official.supports_native_web_search("claude-opus-5-6"));
+    assert!(official.supports_native_web_search("claude-haiku-4-5-20251001"));
+    assert!(!official.supports_native_web_search("claude-3-haiku-20240307"));
 }

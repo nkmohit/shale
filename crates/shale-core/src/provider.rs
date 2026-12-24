@@ -224,6 +224,21 @@ impl Drop for SecretKey {
     }
 }
 
+/// What happens to changes made while the OS keychain is unavailable.
+///
+/// Shale checks the keychain once, at startup. If that check answers late, the
+/// changes are applied and replace what the keychain holds. If it has failed,
+/// nothing is applied before a restart. Every text that calls a secret "session
+/// only" must add this, and it has to be true in both cases.
+///
+/// A macro, so that it can be used in `concat!`.
+#[macro_export]
+macro_rules! late_keychain_note {
+    () => {
+        "Shale checks the OS keychain only when it starts. If that check is still waiting and succeeds before a restart, Shale applies your changes there, and they replace what is stored."
+    };
+}
+
 /// Abstract secret storage backend implemented by OS keychain or in-memory test stores.
 pub trait SecretStore: Send + Sync {
     /// Retrieves the secret stored under `account`, if present.
@@ -249,6 +264,12 @@ pub trait SecretStore: Send + Sync {
     /// in memory.
     fn persist_session_change(&self, _account: &str) -> CoreResult<()> {
         Ok(())
+    }
+
+    /// Whether the store holds a secret for `account` in memory only, so that it
+    /// is lost on restart. `false` if it holds none, or holds it persistently.
+    fn is_session_only(&self, _account: &str) -> bool {
+        false
     }
 
     /// Starts a group of changes that may need to be undone, for stores that
@@ -1567,6 +1588,22 @@ mod image_tests {
             estimate_cost_with_images(ProviderKind::Ollama, "flux", &none, 1),
             Some(0.0)
         );
+    }
+}
+
+#[cfg(test)]
+mod latency_tests {
+    use super::ResponseLatency;
+
+    #[test]
+    fn latency_comes_back_from_json_with_every_digit() {
+        // Without `float_roundtrip` in serde_json, both speeds lose their last digit.
+        for (ttft_ms, total_ms, output_tokens) in [(36, 526, 20), (33, 537, 20)] {
+            let latency = ResponseLatency::from_metrics(ttft_ms, total_ms, output_tokens);
+            let json = serde_json::to_string(&latency).expect("serialize latency");
+            let read: ResponseLatency = serde_json::from_str(&json).expect("read latency");
+            assert_eq!(read, latency);
+        }
     }
 }
 
