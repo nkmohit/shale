@@ -1847,18 +1847,21 @@ fn sent_targets(commands: &Arc<Mutex<Vec<AppCommand>>>) -> Vec<SentTarget> {
         .collect()
 }
 
-/// Mounts a blank window with a ready hosted and local provider, set to `window_kind`. The
-/// models are named "hosted-model" and "local-model". Returns the two provider IDs last.
-fn mount_window_with_two_providers(
-    cx: &mut TestAppContext,
-    window_kind: ProviderKind,
-) -> (
+/// The window, its view, the commands it sent, and the hosted and local provider IDs.
+type TwoProviderWindow = (
     WindowHandle<Root>,
     Entity<ShaleRootView>,
     Arc<Mutex<Vec<AppCommand>>>,
     shale_core::ProviderId,
     shale_core::ProviderId,
-) {
+);
+
+/// Mounts a blank window with a ready hosted and local provider, set to `window_kind`. The
+/// models are named "hosted-model" and "local-model". Returns the two provider IDs last.
+fn mount_window_with_two_providers(
+    cx: &mut TestAppContext,
+    window_kind: ProviderKind,
+) -> TwoProviderWindow {
     let hosted = shale_core::ProviderConfig::for_kind(ProviderKind::OpenAi);
     let local = shale_core::ProviderConfig::for_kind(ProviderKind::Ollama);
     let (hosted_id, local_id) = (hosted.id, local.id);
