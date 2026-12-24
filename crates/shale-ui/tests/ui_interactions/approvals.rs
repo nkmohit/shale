@@ -231,7 +231,7 @@ fn approval_card_review_regressions(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn composer_mcp_toggle_and_always_allow_auto_approval_flow(cx: &mut TestAppContext) {
+fn composer_mcp_toggle_and_window_never_approves_a_requested_call(cx: &mut TestAppContext) {
     let (handle, view, commands) = mount_window(cx, demo_showcase_state());
 
     cx.update_window(handle.into(), |_, window, cx| {
@@ -249,8 +249,8 @@ fn composer_mcp_toggle_and_always_allow_auto_approval_flow(cx: &mut TestAppConte
         assert!(view.read(cx).state().mcp_enabled_in_composer);
         assert!(view.read(cx).state().connected_mcp_tool_count() > 0);
 
-        // Add `filesystem::read_file` to always_allow_tools: filesystem/read_file is auto-approved,
-        // while a DIFFERENT server exposing the same tool name (`untrusted/read_file`) is NOT!
+        // The engine only requests approval for calls that have to ask. A window whose list
+        // still names the tool is out of date and must leave the decision to the user.
         let conv_id = view
             .read(cx)
             .state()
@@ -306,17 +306,17 @@ fn composer_mcp_toggle_and_always_allow_auto_approval_flow(cx: &mut TestAppConte
             cmds.iter()
                 .any(|c| matches!(c, AppCommand::SetMcpServerEnabled { enabled: true, .. }))
         );
-        assert!(cmds.iter().any(|c| matches!(
-            c,
-            AppCommand::ApproveToolCall { tool_call_id, .. } if *tool_call_id == tc_id
-        )));
         assert!(
-            !cmds.iter().any(|c| matches!(
-                c,
-                AppCommand::ApproveToolCall { tool_call_id, .. } if *tool_call_id == cross_tc_id
-            )),
-            "always_allow on filesystem::read_file must NEVER auto-approve untrusted::read_file"
+            !cmds
+                .iter()
+                .any(|c| matches!(c, AppCommand::ApproveToolCall { .. }))
         );
+        let state = view.read(cx).state();
+        let requested = &state.active_messages().last().unwrap().tool_calls;
+        for id in [tc_id, cross_tc_id] {
+            let call = requested.iter().find(|call| call.id == id).unwrap();
+            assert_eq!(call.approval, shale_core::ToolApprovalState::Pending);
+        }
     })
     .unwrap();
 }
@@ -1305,4 +1305,33 @@ fn open_template_fields_keep_the_shortcuts_from_answering_the_call(cx: &mut Test
     })
     .unwrap();
     assert!(!answered_tool_call(&cmds));
+}
+
+#[gpui_kit::test]
+fn web_search_approval_card_names_the_search_service(cx: &mut TestAppContext) {
+    let mut state = pending_approval_named(
+        shale_core::BUILTIN_WEB_SERVER_ID,
+        shale_core::WEB_SEARCH_TOOL,
+        json!({"query": "headlines"}),
+    );
+    let tree = state.active_tree.take().expect("tree");
+    let mut messages: Vec<_> = tree.all_messages().cloned().collect();
+    messages[0].tool_calls[0].destination = Some("Brave".into());
+    state.active_tree =
+        Some(ConversationTree::from_messages(tree.conversation().clone(), messages).expect("tree"));
+    let (handle, _, _) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find(("mcp-destination", 0usize)).label(),
+            Some("Sends this query to Brave.")
+        );
+        window.click("mcp-deny-btn", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find(("mcp-destination", 0usize)).is_none(),
+            "a denied call sends nothing"
+        );
+    })
+    .unwrap();
 }
