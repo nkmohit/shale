@@ -14,8 +14,8 @@ use shale_store::secrets::{
 use shale_store::{
     BackupReport, DefaultDatabase, DefaultDatabaseStatus, ExistingFile, PendingRestore,
     PreparedDatabase, RestoreReport, Store, StoreError, StoreResult, backup_database_file,
-    finish_pending_restore, is_windows_network_path, record_former_location_check,
-    restore_database_from_backup,
+    finish_pending_restore, is_restore_prepared, is_windows_network_path,
+    record_former_location_check, restore_database_from_backup,
 };
 
 pub use crate::recovery::{DamagedDatabaseError, DbRecoveryNotice, StartupNotice};
@@ -895,10 +895,15 @@ pub(crate) fn open_store_within(
     // Only after that: undoing an interrupted recovery could otherwise put the old `-wal` next
     // to the restored database.
     let restore = finish_pending_restore(db_path).map_err(|err| {
-        anyhow::anyhow!(
-            "a restore of the database at `{}` was started but could not be finished: {err}",
-            db_path.display()
-        )
+        let path = db_path.display();
+        if is_restore_prepared(db_path) {
+            anyhow::anyhow!(
+                "a restore of the database at `{path}` was started but could not be finished: {err}"
+            )
+        } else {
+            // Nothing says that there is a restore; the folder itself cannot be read.
+            anyhow::anyhow!("cannot open database at `{path}`: {err}")
+        }
     })?;
     let restore_notice = RestoreNotice::new(restore);
     let opened = open_locked_store(db_path, secrets, history_loss, &lock);

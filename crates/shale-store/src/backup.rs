@@ -552,7 +552,13 @@ fn install_new_file(
     let folded = sole_use.is_some();
     // Windows cannot replace a file that SQLite has open. Elsewhere the lock is held until
     // the exchange, so that no other program can open the old database in between.
-    let sole_use = if cfg!(windows) { None } else { sole_use };
+    let sole_use = if cfg!(windows) {
+        // Shadowing the name alone would keep the connection open until the end.
+        drop(sole_use);
+        None
+    } else {
+        sole_use
+    };
     on_step(RestoreStep::OldDatabaseFolded)?;
 
     if !already_kept {

@@ -130,6 +130,28 @@ fn unopenable_database_is_presented_with_the_closest_existing_folder() {
 
 #[cfg(unix)]
 #[test]
+fn a_blocked_data_folder_is_not_reported_as_an_unfinished_restore() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let folder = dir.path().join("blocked");
+    std::fs::create_dir(&folder).expect("create folder");
+    let set_mode = |mode| {
+        std::fs::set_permissions(&folder, std::fs::Permissions::from_mode(mode)).expect("chmod");
+    };
+    set_mode(0o000);
+    if std::fs::read_dir(&folder).is_ok() {
+        // Running as root: directory permissions block nothing.
+        set_mode(0o700);
+        return;
+    }
+    let report = failed_startup(&folder.join("shale.db"));
+    set_mode(0o700);
+    assert!(!report.message.contains("restore"), "{}", report.message);
+}
+
+#[cfg(unix)]
+#[test]
 fn corrupt_database_that_cannot_be_quarantined_is_presented() {
     use std::os::unix::fs::PermissionsExt as _;
 
