@@ -6,6 +6,9 @@ use shale_core::{Message, ToolCallOutput};
 /// Maximum size of `ToolCallOutput.content` stored for audit/display.
 pub const MAX_OUTPUT_BYTES: usize = 512 * 1024;
 
+/// Longest reason quoted in the note about an output schema mismatch.
+const MAX_MISMATCH_REASON_BYTES: usize = 1024;
+
 /// Default maximum bytes of a single tool output sent back to the model.
 pub const DEFAULT_MODEL_TOOL_OUTPUT_PER_CALL_BYTES: usize = 32 * 1024;
 
@@ -516,9 +519,12 @@ pub fn format_tool_result(result: &Value) -> ToolCallOutput {
 /// Marks a result that does not conform to the tool's declared `outputSchema`.
 ///
 /// The original content is kept, because the tool did run: hiding what it
-/// returned could lead the model to repeat a call that already had effects.
+/// returned could lead the model to repeat a call that already had effects. For
+/// the same reason the note comes on top of [`MAX_OUTPUT_BYTES`]: the end of a
+/// long result is not cut to make room for it.
 #[must_use]
 pub(crate) fn mark_schema_mismatch(output: ToolCallOutput, reason: &str) -> ToolCallOutput {
+    let reason = truncate_utf8(reason, MAX_MISMATCH_REASON_BYTES);
     let content = format!(
         "[The tool ran, but its result does not match the output schema the server declared: \
          {reason}. The call may have had side effects, so do not assume it is safe to retry. \
@@ -526,7 +532,7 @@ pub(crate) fn mark_schema_mismatch(output: ToolCallOutput, reason: &str) -> Tool
         output.content
     );
     ToolCallOutput {
-        content: truncate_utf8(&content, MAX_OUTPUT_BYTES),
+        content,
         is_error: true,
         structured_content: output.structured_content,
     }
@@ -618,6 +624,20 @@ mod tests {
         let out = format_tool_result(&json!({"content": [{"type": "text", "text": big}]}));
         assert!(out.content.len() <= MAX_OUTPUT_BYTES);
         assert!(out.content.ends_with(TRUNCATION_MARKER));
+    }
+
+    #[test]
+    fn schema_mismatch_note_does_not_cut_a_result_at_the_size_limit() {
+        let output = ToolCallOutput {
+            content: format!("{}end", "x".repeat(MAX_OUTPUT_BYTES - 3)),
+            is_error: false,
+            structured_content: Some(json!({"count": "1"})),
+        };
+        let marked = mark_schema_mismatch(output.clone(), &"r".repeat(100_000));
+        assert!(marked.is_error);
+        assert!(marked.content.ends_with(&output.content));
+        assert_eq!(marked.structured_content, output.structured_content);
+        assert!(marked.content.len() < MAX_OUTPUT_BYTES + 2 * MAX_MISMATCH_REASON_BYTES);
     }
 
     #[test]

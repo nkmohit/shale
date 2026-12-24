@@ -649,16 +649,23 @@ impl McpManager {
             }
             return Ok(());
         }
-        self.grant_always_allow(server_id, tool_name).map(|_| ())
+        let (_, tool_spec) = self.callable_tool(server_id, tool_name)?;
+        self.grant_always_allow(server_id, tool_name, &tool_spec.approval_binding())
+            .map(|_| ())
     }
 
     /// Records a new user decision to always allow `(server_id, tool_name)` and
     /// returns the [`McpToolSpec::saved_grant_binding`] of exactly the tool and
     /// server it was given for, so the caller can persist a fingerprint of it.
+    ///
+    /// `shown_definition` is the [`McpToolSpec::approval_binding`] the user
+    /// decided on. If the live tool differs, nothing is granted and
+    /// [`ApprovalError::DefinitionChanged`] is returned.
     pub fn grant_always_allow(
         &self,
         server_id: &str,
         tool_name: &str,
+        shown_definition: &Value,
     ) -> Result<Value, ApprovalError> {
         let binding = {
             // Held until the grant is recorded. A server edit then either makes
@@ -666,12 +673,17 @@ impl McpManager {
             // new definition.
             let servers = self.inner.servers();
             let (entry, _, tool_spec) = callable_tool_in(&servers, server_id, tool_name)?;
+            let definition = tool_spec.approval_binding();
+            if definition != *shown_definition {
+                return Err(ApprovalError::DefinitionChanged {
+                    server: server_id.to_owned(),
+                    tool: tool_name.to_owned(),
+                });
+            }
             let binding = tool_spec.saved_grant_binding(&entry.config.transport);
-            self.inner.gate.allow_tool_always(
-                server_id,
-                tool_name,
-                Some(tool_spec.approval_binding()),
-            );
+            self.inner
+                .gate
+                .allow_tool_always(server_id, tool_name, Some(definition));
             binding
         };
         self.inner.bump();

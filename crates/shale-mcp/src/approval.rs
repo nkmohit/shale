@@ -109,6 +109,9 @@ pub enum ApprovalError {
     /// exists. It was not sent and is pending again.
     #[error("the always-allow approval of tool call `{0}` was withdrawn before it was sent")]
     GrantWithdrawn(ToolCallId),
+    /// The user decided on a definition that is no longer the live one.
+    #[error("`{tool}` on server `{server}` is not as it was shown; check it before you allow it")]
+    DefinitionChanged { server: String, tool: String },
     #[error("tool call records must be registered as pending with no output")]
     NotPending,
     #[error("unknown MCP server `{0}`")]

@@ -620,6 +620,14 @@ fn approval_card_shows_server_hints_and_never_approves_on_them(cx: &mut TestAppC
                     .any(|c| matches!(c, AppCommand::ApproveToolCall { .. })),
                 "a hint must never approve a call"
             );
+            // "Always allow" names exactly the definition on the card.
+            let shown = state.mcp_tools[1].approval_binding();
+            window.click(("mcp-always-allow", 0usize), cx);
+            assert!(commands.lock().unwrap().iter().any(|c| matches!(
+                c,
+                AppCommand::SetToolAlwaysAllow { allowed: true, shown_definition, .. }
+                    if shown_definition.as_ref() == Some(&shown)
+            )));
             // Hints describe a pending decision, not a call that already ran.
             window.click("mcp-approve-btn", cx);
             window.render_frame(cx);

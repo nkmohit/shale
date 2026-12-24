@@ -535,6 +535,10 @@ impl McpClient {
         let mut seen_cursors: HashSet<String> = HashSet::new();
         let mut seen_names: HashSet<String> = HashSet::new();
         let mut total_metadata_bytes: usize = 0;
+        // Index in `tools` and size of every output schema kept so far. They only
+        // use what the tools themselves leave of the total limit.
+        let mut kept_output_schemas: Vec<(usize, usize)> = Vec::new();
+        let mut output_schema_bytes: usize = 0;
         let mut cursor: Option<String> = None;
         for _ in 0..MAX_LIST_PAGES {
             let params = cursor.as_ref().map(|c| json!({"cursor": c}));
@@ -634,8 +638,7 @@ impl McpClient {
                     .len()
                     .saturating_add(description.len())
                     .saturating_add(schema_bytes)
-                    .saturating_add(title_bytes)
-                    .saturating_add(output_schema.as_ref().map_or(0, |(_, bytes)| *bytes));
+                    .saturating_add(title_bytes);
                 if total_metadata_bytes.saturating_add(entry_bytes) > MAX_TOTAL_TOOL_METADATA_BYTES
                 {
                     tracing::warn!(
@@ -648,6 +651,10 @@ impl McpClient {
                 }
                 seen_names.insert(name.to_owned());
                 total_metadata_bytes = total_metadata_bytes.saturating_add(entry_bytes);
+                if let Some((_, bytes)) = &output_schema {
+                    kept_output_schemas.push((tools.len(), *bytes));
+                    output_schema_bytes = output_schema_bytes.saturating_add(*bytes);
+                }
                 tools.push(McpToolSpec {
                     server_id: self.server_id.clone(),
                     name: name.to_owned(),
@@ -657,6 +664,22 @@ impl McpClient {
                     annotations,
                     output_schema: output_schema.map(|(schema, _)| schema),
                 });
+                // Over the limit, output schemas go first, the newest before the
+                // others. They must never cost the user a tool.
+                while total_metadata_bytes.saturating_add(output_schema_bytes)
+                    > MAX_TOTAL_TOOL_METADATA_BYTES
+                    && let Some((index, bytes)) = kept_output_schemas.pop()
+                {
+                    tracing::warn!(
+                        server = %self.server_id,
+                        tool = %tools[index].name,
+                        limit = MAX_TOTAL_TOOL_METADATA_BYTES,
+                        "ignoring mcp outputSchema: the tool list reached the aggregate \
+                         metadata byte cap; structured results of this tool are not validated"
+                    );
+                    tools[index].output_schema = None;
+                    output_schema_bytes -= bytes;
+                }
                 if tools.len() >= MAX_TOOLS {
                     cap_reached = true;
                     break;
@@ -731,8 +754,10 @@ impl McpClient {
                     && let Some(schema) = output_schema
                 {
                     // Checked on the raw result: `output` drops structured
-                    // content that is too large to store.
-                    match check_structured_content(schema, result.get("structuredContent")) {
+                    // content that is too large to store. Like there, `null`
+                    // means that the tool returned no structured content.
+                    let content = result.get("structuredContent").filter(|c| !c.is_null());
+                    match check_structured_content(schema, content) {
                         SchemaCheck::Conforms => {}
                         SchemaCheck::Unverified => tracing::warn!(
                             server = %self.server_id,

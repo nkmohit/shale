@@ -16,8 +16,10 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use serde_json::{Value, json};
 use shale_core::{McpToolHint, McpToolSpec, ToolApprovalState, ToolCallOutput, ToolCallRecord};
-use shale_mcp::McpManager;
-use shale_mcp::client::{MAX_TOOL_SCHEMA_BYTES, MAX_TOOL_TITLE_BYTES};
+use shale_mcp::client::{
+    MAX_TOOL_SCHEMA_BYTES, MAX_TOOL_TITLE_BYTES, MAX_TOTAL_TOOL_METADATA_BYTES,
+};
+use shale_mcp::{ApprovalError, McpManager};
 use support::http_config;
 
 const SERVER: &str = "srv";
@@ -144,6 +146,32 @@ async fn discovery_keeps_bounded_and_sanitized_metadata() {
 }
 
 #[tokio::test]
+async fn output_schemas_never_push_tools_off_the_list() {
+    let large = json!({"description": "x".repeat(MAX_TOOL_SCHEMA_BYTES - 1024)});
+    // Alone, the output schemas of the first tools nearly fill the total limit.
+    // The input schemas of the later tools need most of that room.
+    let first = (0..30).map(|i| json!({"name": format!("first_{i}"), "outputSchema": large}));
+    let later = (0..25).map(|i| json!({"name": format!("later_{i}"), "inputSchema": large}));
+    let (_server, manager) = connect(first.chain(later).collect()).await;
+
+    let tools = manager.tools();
+    assert_eq!(tools.len(), 55);
+    assert!(tool(&manager, "first_0").output_schema.is_some());
+    assert!(tool(&manager, "first_29").output_schema.is_none());
+    let kept_bytes: usize = tools
+        .iter()
+        .map(|tool| {
+            tool.input_schema.to_string().len()
+                + tool
+                    .output_schema
+                    .as_ref()
+                    .map_or(0, |schema| schema.to_string().len())
+        })
+        .sum();
+    assert!(kept_bytes <= MAX_TOTAL_TOOL_METADATA_BYTES, "{kept_bytes}");
+}
+
+#[tokio::test]
 async fn read_only_hint_never_approves_a_call() {
     let (server, manager) = connect(vec![json!({
         "name": "tool",
@@ -187,7 +215,30 @@ async fn changing_any_metadata_revokes_always_allow() {
 }
 
 #[tokio::test]
-async fn call_approved_by_a_grant_is_aborted_if_annotations_change_first() {
+async fn grant_for_another_definition_than_the_shown_one_is_refused() {
+    let (server, manager) = connect(vec![json!({
+        "name": "tool",
+        "annotations": {"readOnlyHint": true}
+    })])
+    .await;
+    let shown = tool(&manager, "tool").approval_binding();
+    server.tools.lock().unwrap()[0]["annotations"] = json!({"destructiveHint": true});
+    manager.refresh_tools(SERVER).await.unwrap();
+
+    for not_live in [&shown, &Value::Null] {
+        assert!(matches!(
+            manager.grant_always_allow(SERVER, "tool", not_live),
+            Err(ApprovalError::DefinitionChanged { .. })
+        ));
+        assert_eq!(request(&manager).1, ToolApprovalState::Pending);
+    }
+    let live = tool(&manager, "tool").approval_binding();
+    manager.grant_always_allow(SERVER, "tool", &live).unwrap();
+    assert_eq!(request(&manager).1, ToolApprovalState::Approved);
+}
+
+#[tokio::test]
+async fn call_approved_by_a_grant_asks_again_if_annotations_change_first() {
     let (server, manager) = connect(vec![json!({
         "name": "tool",
         "annotations": {"readOnlyHint": true}
@@ -199,14 +250,13 @@ async fn call_approved_by_a_grant_is_aborted_if_annotations_change_first() {
 
     server.tools.lock().unwrap()[0]["annotations"] = json!({"destructiveHint": true});
     manager.refresh_tools(SERVER).await.unwrap();
-    let output = manager
-        .await_and_execute(id, TIMEOUT)
-        .await
-        .unwrap()
-        .output
-        .unwrap();
-    assert!(output.is_error);
-    assert!(output.content.contains("changed after auto-approval"));
+    // The change withdrew the grant, so the call is back with the user.
+    let result = manager.await_and_execute(id, TIMEOUT).await;
+    assert_eq!(result.unwrap_err(), ApprovalError::GrantWithdrawn(id));
+    assert_eq!(
+        manager.gate().get(id).unwrap().approval,
+        ToolApprovalState::Pending
+    );
     assert_eq!(server.calls.load(Ordering::SeqCst), 0);
 }
 
@@ -249,4 +299,7 @@ async fn structured_content_is_validated_against_the_output_schema() {
     assert_eq!((failed.is_error, failed.content.as_str()), (true, "body"));
     let absent = call(json!({"content": content})).await;
     assert_eq!((absent.is_error, absent.content.as_str()), (false, "body"));
+    let null = call(json!({"content": content, "structuredContent": null})).await;
+    assert_eq!((null.is_error, null.content.as_str()), (false, "body"));
+    assert_eq!(null.structured_content, None);
 }

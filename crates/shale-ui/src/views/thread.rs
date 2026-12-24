@@ -1642,7 +1642,9 @@ fn render_tool_call_card(
     };
     // Only while a decision is open: the hints describe the tool as it is
     // advertised now, which says little about a call that already ran.
-    let (tool_title, tool_hints) = if is_pending {
+    // "Always allow" sends the same definition, so that the engine refuses a
+    // grant for a tool that has changed since this card was drawn.
+    let (tool_title, tool_hints, shown_definition) = if is_pending {
         view.read(cx)
             .state
             .mcp_tools
@@ -1655,6 +1657,7 @@ fn render_tool_call_card(
                         .as_ref()
                         .map(McpToolAnnotations::hints)
                         .unwrap_or_default(),
+                    Some(tool.approval_binding()),
                 )
             })
             .unwrap_or_default()
@@ -1909,6 +1912,9 @@ fn render_tool_call_card(
                                         server_id: srv,
                                         tool_name: tool,
                                         allowed: *checked,
+                                        shown_definition: shown_definition
+                                            .clone()
+                                            .filter(|_| *checked),
                                     });
                                     cx.notify();
                                 });
@@ -2278,7 +2284,6 @@ pub(crate) fn code_block_actions_with_pane(
         )
 }
 
-/// Warning line for a partial argument preview or a revealed hidden scalar.
 /// Title and behavior hints of a pending tool, as claimed by its server.
 ///
 /// The raw tool name stays in the card header and the row says that the claims
@@ -2350,6 +2355,7 @@ fn render_tool_hints(
         )
 }
 
+/// Warning line for a partial argument preview or a revealed hidden scalar.
 fn approval_note(
     id: impl Into<gpui_kit::ElementId>,
     text: impl Into<SharedString>,
