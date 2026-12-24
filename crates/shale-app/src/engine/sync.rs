@@ -9,7 +9,7 @@ use shale_core::{CoreEvent, SecretKey, SyncStatus};
 use shale_store::{StoreError, SyncError, SyncReport};
 
 use super::bootstrap::wait_for_bootstrap_signal;
-use super::preferences::{load_preferences, read_preferences};
+use super::preferences::reload_preferences;
 use super::scheduler::LaneKey;
 use super::*;
 
@@ -224,28 +224,6 @@ async fn drop_missing_active_preset(state: &Arc<EngineState>) {
         Ok(Ok(())) => {}
         Ok(Err(err)) => state.report_persistence_error("Failed to check the active preset", err),
         Err(err) => tracing::error!(error = %err, "active preset check panicked"),
-    }
-}
-
-async fn reload_preferences(state: &Arc<EngineState>) {
-    if !state.preferences_loaded.load(Ordering::SeqCst) {
-        load_preferences(state).await;
-        return;
-    }
-    let store = Arc::clone(&state.store);
-    match tokio::task::spawn_blocking(move || read_preferences(&store)).await {
-        Ok(Ok(Some(decoded))) => {
-            let mut preferences = decoded.preferences;
-            // Sync never changes grants, and a withdrawn one may still be on disk.
-            state.use_saved_always_allow(&mut preferences);
-            state.keep_latest_web_search(&mut preferences);
-            state.set_cached_preferences(&preferences);
-            state.emit_preferences(preferences);
-            state.reevaluate_monthly_spend_guardrail_from_cache();
-        }
-        Ok(Ok(None)) => {}
-        Ok(Err(err)) => state.report_persistence_error("Failed to reload preferences", err),
-        Err(err) => tracing::error!(error = %err, "reload preferences panicked"),
     }
 }
 

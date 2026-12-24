@@ -5,13 +5,13 @@ use std::sync::Arc;
 
 use shale_core::library::{LibraryImportChoices, LibraryTransferUpdate};
 use shale_core::{
-    CoreEvent, DecodedPreferences, FileIdentity, ImportSummary, McpServerConfig, NotificationLevel,
-    ProviderId, SavePermission, WindowId,
+    CoreEvent, FileIdentity, ImportSummary, McpServerConfig, NotificationLevel, ProviderId,
+    SavePermission, WindowId,
 };
 use shale_providers::own_endpoint_keychain_account;
 use shale_store::{LibraryExportOutcome, LibraryImportOutcome, StoreError};
 
-use super::preferences::read_preferences;
+use super::preferences::reload_preferences;
 use super::scheduler::{BackgroundTaskCancel, BackgroundTaskKey};
 use super::*;
 
@@ -239,31 +239,52 @@ impl EngineState {
     fn reload_preferences_after_import(self: &Arc<Self>) {
         let state = Arc::clone(self);
         self.enqueue_lane(LaneKey::Preferences, async move {
-            let store = Arc::clone(&state.store);
-            let loaded = tokio::task::spawn_blocking(move || read_preferences(&store)).await;
-            match loaded {
-                Ok(Ok(Some(DecodedPreferences { preferences, .. }))) => {
-                    if preferences != state.current_preferences() {
-                        state.set_cached_preferences(&preferences);
-                        state.emit_preferences(preferences);
-                        state.reevaluate_monthly_spend_guardrail_from_cache();
-                    }
-                }
-                Ok(Ok(None)) => {}
-                Ok(Err(error)) => {
-                    tracing::warn!(error = %error, "could not reload preferences after an import");
-                }
-                Err(error) => tracing::error!(error = %error, "load preferences panicked"),
-            }
+            reload_preferences(&state).await;
         });
     }
 }
 
 #[cfg(test)]
 mod tests {
-    use shale_core::Conversation;
+    use shale_core::{AppPreferences, Conversation};
+    use shale_store::sync::PREFERENCES_SETTING_KEY;
 
     use super::*;
+
+    /// Turning web search off takes effect before it is saved, and so does withdrawing a grant.
+    #[tokio::test]
+    async fn reload_after_an_import_keeps_what_the_user_just_turned_off() {
+        let (state, mut event_rx) = super::super::tests::test_engine_state();
+        state.preferences_loaded.store(true, Ordering::SeqCst);
+        let mut stored = AppPreferences::default();
+        stored.web_search.enabled = true;
+        state.set_cached_preferences(&stored);
+        state.apply_web_search_preference(&AppPreferences::default());
+        // The import saved another budget, and the row still has the older values.
+        stored.monthly_budget_usd = 70.0;
+        stored.always_allow_tools = vec!["files::read".into()];
+        state
+            .store
+            .set_setting_json(PREFERENCES_SETTING_KEY, &stored)
+            .unwrap();
+
+        state.reload_preferences_after_import();
+        let shown = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+            loop {
+                if let CoreEvent::PreferencesLoaded { preferences } = event_rx.recv().await.unwrap()
+                {
+                    break preferences;
+                }
+            }
+        })
+        .await
+        .expect("the windows get the new settings");
+        for preferences in [shown, state.current_preferences()] {
+            assert_eq!(preferences.monthly_budget_usd, 70.0);
+            assert!(!preferences.web_search.enabled);
+            assert_eq!(preferences.always_allow_tools, [""; 0]);
+        }
+    }
 
     /// After a panic, nobody knows which steps of an import were saved.
     #[tokio::test]
