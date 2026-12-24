@@ -290,7 +290,15 @@ async fn assert_first_round_is_counted_when_round_2_fails(
         })
         .unwrap();
     recv_until(&mut rx, Duration::from_secs(10), |ev| match ev {
-        CoreEvent::McpServersUpdated { tools, .. } if tools.len() == 2 => Some(()),
+        CoreEvent::McpServersUpdated { tools, .. }
+            if tools
+                .iter()
+                .filter(|t| t.server_id != shale_core::BUILTIN_WEB_SERVER_ID)
+                .count()
+                == 2 =>
+        {
+            Some(())
+        }
         _ => None,
     })
     .await;

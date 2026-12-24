@@ -329,7 +329,13 @@ async fn closing_tags_in_a_tool_loop_move_only_their_own_round() {
         })
         .unwrap();
     recv_until(&mut session.rx, Duration::from_secs(5), |ev| match ev {
-        CoreEvent::McpServersUpdated { tools, .. } if !tools.is_empty() => Some(()),
+        CoreEvent::McpServersUpdated { tools, .. }
+            if tools
+                .iter()
+                .any(|t| t.server_id != shale_core::BUILTIN_WEB_SERVER_ID) =>
+        {
+            Some(())
+        }
         _ => None,
     })
     .await;

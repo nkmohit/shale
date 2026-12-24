@@ -140,7 +140,13 @@ impl TestEngine {
             })
             .unwrap();
         recv_until(&mut self.rx, Duration::from_secs(10), |ev| match ev {
-            CoreEvent::McpServersUpdated { tools, .. } if !tools.is_empty() => Some(()),
+            CoreEvent::McpServersUpdated { tools, .. }
+                if tools
+                    .iter()
+                    .any(|t| t.server_id != shale_core::BUILTIN_WEB_SERVER_ID) =>
+            {
+                Some(())
+            }
             _ => None,
         })
         .await;

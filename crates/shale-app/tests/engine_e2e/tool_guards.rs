@@ -27,7 +27,11 @@ async fn mcp_subprocess_crash_emits_mcp_servers_updated_with_error_status() {
             if servers.iter().any(|(cfg, st)| {
                 cfg.id == "crash-test-mcp"
                     && matches!(st, shale_core::McpServerStatus::Connected { tool_count: 2 })
-            }) && tools.len() == 2 =>
+            }) && tools
+                .iter()
+                .filter(|t| t.server_id != shale_core::BUILTIN_WEB_SERVER_ID)
+                .count()
+                == 2 =>
         {
             Some(())
         }
@@ -49,7 +53,9 @@ async fn mcp_subprocess_crash_emits_mcp_servers_updated_with_error_status() {
                         shale_core::McpServerStatus::Error(_)
                             | shale_core::McpServerStatus::Disconnected
                     )
-            }) && tools.is_empty() =>
+            }) && tools
+                .iter()
+                .all(|t| t.server_id == shale_core::BUILTIN_WEB_SERVER_ID) =>
         {
             Some(())
         }
@@ -184,7 +190,9 @@ async fn length_truncated_tool_call_is_not_executed() {
         CoreEvent::McpServersUpdated { servers, tools }
             if servers.iter().any(|(cfg, st)| {
                 cfg.id == "mock-fs" && matches!(st, shale_core::McpServerStatus::Connected { .. })
-            }) && !tools.is_empty() =>
+            }) && tools
+                .iter()
+                .any(|t| t.server_id != shale_core::BUILTIN_WEB_SERVER_ID) =>
         {
             Some(())
         }
@@ -404,7 +412,9 @@ async fn content_filter_tool_call_is_not_executed() {
         CoreEvent::McpServersUpdated { servers, tools }
             if servers.iter().any(|(cfg, st)| {
                 cfg.id == "mock-fs" && matches!(st, shale_core::McpServerStatus::Connected { .. })
-            }) && !tools.is_empty() =>
+            }) && tools
+                .iter()
+                .any(|t| t.server_id != shale_core::BUILTIN_WEB_SERVER_ID) =>
         {
             Some(())
         }
@@ -612,7 +622,9 @@ async fn invalid_tool_arguments_are_refused_and_the_loop_continues() {
         CoreEvent::McpServersUpdated { servers, tools }
             if servers.iter().any(|(cfg, st)| {
                 cfg.id == "mock-fs" && matches!(st, shale_core::McpServerStatus::Connected { .. })
-            }) && !tools.is_empty() =>
+            }) && tools
+                .iter()
+                .any(|t| t.server_id != shale_core::BUILTIN_WEB_SERVER_ID) =>
         {
             Some(())
         }
@@ -835,7 +847,9 @@ async fn anthropic_context_window_exceeded_tool_call_is_not_executed() {
         CoreEvent::McpServersUpdated { servers, tools }
             if servers.iter().any(|(cfg, st)| {
                 cfg.id == "mock-fs" && matches!(st, shale_core::McpServerStatus::Connected { .. })
-            }) && !tools.is_empty() =>
+            }) && tools
+                .iter()
+                .any(|t| t.server_id != shale_core::BUILTIN_WEB_SERVER_ID) =>
         {
             Some(())
         }

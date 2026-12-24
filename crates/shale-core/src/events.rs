@@ -367,7 +367,7 @@ pub struct AppPreferences {
     /// Bare tool names without a server scope are rejected by [`Self::sanitize`].
     pub always_allow_tools: Vec<String>,
     /// SHA-256 fingerprint of what the user approved, per
-    /// [`Self::always_allow_tools`] key: the tool input schema and the server
+    /// [`Self::always_allow_tools`] key: the tool definition and the server
     /// transport, as in [`crate::McpToolSpec::saved_grant_binding`].
     ///
     /// Owned by the engine, which ignores the value in
@@ -1592,6 +1592,10 @@ pub enum AppCommand {
         server_id: String,
         tool_name: String,
         allowed: bool,
+        /// [`crate::McpToolSpec::approval_binding`] of the tool as the user saw it.
+        /// A grant is refused without it, or if the tool has changed since, so
+        /// nobody allows a definition that was not on screen. Ignored when revoking.
+        shown_definition: Option<serde_json::Value>,
     },
     /// Fetches the latest available models from a provider.
     RefreshModels {

@@ -29,7 +29,9 @@ async fn stop_generation_on_conversation_a_leaves_conversation_b_pending_mcp_app
         CoreEvent::McpServersUpdated { servers, tools }
             if servers.iter().any(|(cfg, st)| {
                 cfg.id == "mock-fs" && matches!(st, shale_core::McpServerStatus::Connected { .. })
-            }) && !tools.is_empty() =>
+            }) && tools
+                .iter()
+                .any(|t| t.server_id != shale_core::BUILTIN_WEB_SERVER_ID) =>
         {
             Some(())
         }
@@ -188,7 +190,11 @@ async fn cancelling_during_multi_tool_loop_halts_immediately_without_further_app
             if servers.iter().any(|(cfg, st)| {
                 cfg.id == "mock-multi"
                     && matches!(st, shale_core::McpServerStatus::Connected { .. })
-            }) && tools.len() >= 2 =>
+            }) && tools
+                .iter()
+                .filter(|t| t.server_id != shale_core::BUILTIN_WEB_SERVER_ID)
+                .count()
+                >= 2 =>
         {
             Some(())
         }
@@ -292,7 +298,9 @@ async fn stop_during_executing_tool_call_records_cancelled_after_start_not_denie
         CoreEvent::McpServersUpdated { servers, tools }
             if servers.iter().any(|(cfg, st)| {
                 cfg.id == "mock-slow" && matches!(st, shale_core::McpServerStatus::Connected { .. })
-            }) && !tools.is_empty() =>
+            }) && tools
+                .iter()
+                .any(|t| t.server_id != shale_core::BUILTIN_WEB_SERVER_ID) =>
         {
             Some(())
         }
@@ -460,13 +468,14 @@ async fn unsent_auto_approved_call() -> UnsentAutoApprovedCall {
             config: mock_stdio_slow_mcp_config("mock-slow", &started_flag, &cancel_log),
         })
         .unwrap();
-    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+    let shown_definition = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
         CoreEvent::McpServersUpdated { servers, tools }
             if servers.iter().any(|(cfg, st)| {
                 cfg.id == "mock-slow" && matches!(st, shale_core::McpServerStatus::Connected { .. })
-            }) && tools.iter().any(|tool| tool.name == "echo_tool") =>
+            }) =>
         {
-            Some(())
+            let tool = tools.iter().find(|tool| tool.name == "echo_tool")?;
+            Some(tool.approval_binding())
         }
         _ => None,
     })
@@ -477,6 +486,7 @@ async fn unsent_auto_approved_call() -> UnsentAutoApprovedCall {
             server_id: "mock-slow".into(),
             tool_name: "echo_tool".into(),
             allowed: true,
+            shown_definition: Some(shown_definition),
         })
         .unwrap();
     recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
@@ -634,6 +644,7 @@ async fn withdrawing_always_allow_during_persist_asks_before_dispatch() {
             server_id: "mock-slow".into(),
             tool_name: "echo_tool".into(),
             allowed: false,
+            shown_definition: None,
         })
         .unwrap();
     // The hold on the first write has started. Later writes need none.
@@ -721,7 +732,9 @@ async fn branch_navigation_keeps_pending_mcp_approval_on_streaming_branch() {
         CoreEvent::McpServersUpdated { servers, tools }
             if servers.iter().any(|(cfg, st)| {
                 cfg.id == "mock-fs" && matches!(st, shale_core::McpServerStatus::Connected { .. })
-            }) && !tools.is_empty() =>
+            }) && tools
+                .iter()
+                .any(|t| t.server_id != shale_core::BUILTIN_WEB_SERVER_ID) =>
         {
             Some(())
         }

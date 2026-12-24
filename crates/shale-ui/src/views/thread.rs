@@ -25,8 +25,8 @@ use shale_core::markdown::{
     ListTextDedenter, MarkdownBlock, MarkdownBlockKind, RichBlock, escape_math_fences,
 };
 use shale_core::{
-    AppCommand, ConversationId, MessageId, MessageStatus, ProviderKind, Role, StopReason,
-    ToolApprovalState, ToolCallId,
+    AppCommand, ConversationId, McpToolAnnotations, McpToolHint, MessageId, MessageStatus,
+    ProviderKind, Role, StopReason, ToolApprovalState, ToolCallId,
 };
 
 use crate::motion::{
@@ -1980,6 +1980,32 @@ fn render_tool_call_card(
     let view_output = view.clone();
     let view_args = view.clone();
     let view_copy = view.clone();
+    // Only while a decision is open: the hints describe the tool as it is
+    // advertised now, which says little about a call that already ran.
+    // "Always allow" sends the same definition, so that the engine refuses a
+    // grant for a tool that has changed since this card was drawn.
+    let (tool_title, tool_hints, shown_definition) = if is_pending {
+        view.read(cx)
+            .state
+            .mcp_tools
+            .iter()
+            .find(|tool| tool.server_id == server_id && tool.name == tool_name)
+            .map(|tool| {
+                (
+                    tool.display_title().map(approval_args::visible_label),
+                    tool.annotations
+                        .as_ref()
+                        .map(McpToolAnnotations::hints)
+                        .unwrap_or_default(),
+                    Some(tool.approval_binding()),
+                )
+            })
+            .unwrap_or_default()
+    } else {
+        Default::default()
+    };
+    let is_destructive = tool_hints.contains(&McpToolHint::Destructive);
+    let pending_accent = if is_destructive { p.danger } else { p.warning };
     let args_truncated = args_preview.truncated();
     let size_label = args_preview.size_label();
     let truncation_label = args_preview.truncation_label();
@@ -2009,7 +2035,7 @@ fn render_tool_call_card(
         .bg(p.surface)
         .border_1()
         .border_color(if is_pending {
-            p.warning.opacity(0.55)
+            pending_accent.opacity(0.55)
         } else {
             p.border
         })
@@ -2032,7 +2058,7 @@ fn render_tool_call_card(
                         .min_w_0()
                         .child(Icon::new(IconName::SquareTerminal).small().text_color(
                             if is_pending {
-                                p.warning
+                                pending_accent
                             } else {
                                 p.muted_foreground
                             },
@@ -2065,6 +2091,15 @@ fn render_tool_call_card(
                 )
                 .child(state_tag),
         )
+        .when(tool_title.is_some() || !tool_hints.is_empty(), |this| {
+            this.child(render_tool_hints(
+                row_ix * 16 + tc_idx,
+                is_primary_pending,
+                tool_title,
+                &tool_hints,
+                p,
+            ))
+        })
         .child({
             let args_id: gpui_kit::ElementId = if is_primary_pending {
                 "mcp-json-args".into()
@@ -2233,6 +2268,9 @@ fn render_tool_call_card(
                                         server_id: srv,
                                         tool_name: tool,
                                         allowed: *checked,
+                                        shown_definition: shown_definition
+                                            .clone()
+                                            .filter(|_| *checked),
                                     });
                                     cx.notify();
                                 });
@@ -2620,6 +2658,81 @@ pub(crate) fn code_block_actions_with_pane(
                 .on_click(move |_, _, cx| {
                     cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(code.to_string()));
                 }),
+        )
+}
+
+/// Title and behavior hints of a pending tool, as claimed by its server.
+///
+/// The raw tool name stays in the card header and the row says that the claims
+/// are unverified, so a server cannot pass a tool off as something harmless.
+fn render_tool_hints(
+    card_key: usize,
+    is_primary_pending: bool,
+    title: Option<String>,
+    hints: &[McpToolHint],
+    p: ShalePalette,
+) -> impl IntoElement {
+    let id: gpui_kit::ElementId = if is_primary_pending {
+        "mcp-tool-hints".into()
+    } else {
+        ("mcp-tool-hints", card_key).into()
+    };
+    let aria = title
+        .iter()
+        .map(String::as_str)
+        .chain(hints.iter().map(|hint| hint.label()))
+        .chain(["Reported by the server, not verified"])
+        .collect::<Vec<_>>()
+        .join(". ");
+    h_flex()
+        .id(id)
+        .test_support()
+        .aria_label(aria)
+        .w_full()
+        .min_w_0()
+        .flex_wrap()
+        .items_center()
+        .gap(px(6.))
+        .px(px(12.))
+        .pt(px(8.))
+        .children(title.map(|title| {
+            div()
+                .min_w_0()
+                .text_size(px(12.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.foreground)
+                .truncate()
+                .child(title)
+        }))
+        .children(hints.iter().map(|hint| {
+            let color = match hint {
+                McpToolHint::Destructive => p.danger,
+                McpToolHint::OpenWorld => p.warning,
+                // Neutral on purpose: an unverified "Read-only" must not look
+                // like Shale vouches for the call.
+                McpToolHint::ReadOnly => p.muted_foreground,
+            };
+            let (tint, text) = match hint {
+                McpToolHint::OpenWorld => (p.warning_tint(0.14), p.warning_on_tint),
+                _ => (color.opacity(0.14), color),
+            };
+            Tag::custom(tint, text, color.opacity(0.45))
+                .outline()
+                .small()
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::MEDIUM)
+                        .whitespace_nowrap()
+                        .child(hint.label()),
+                )
+        }))
+        .child(
+            div()
+                .text_size(px(11.))
+                .text_color(p.muted_foreground)
+                .whitespace_nowrap()
+                .child("Reported by the server, not verified"),
         )
 }
 

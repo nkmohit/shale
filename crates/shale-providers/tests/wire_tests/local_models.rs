@@ -37,6 +37,7 @@ fn tool_spec() -> McpToolSpec {
         name: "read_file".into(),
         description: "Read file".into(),
         input_schema: json!({ "type": "object" }),
+        ..McpToolSpec::default()
     }
 }
 
