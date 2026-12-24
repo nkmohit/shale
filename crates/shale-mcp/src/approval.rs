@@ -824,6 +824,7 @@ impl ApprovalGate {
             content: CANCELLED_AFTER_START_MESSAGE.to_owned(),
             is_error: true,
             structured_content: None,
+            parts: Vec::new(),
         });
         entry.record.finished_at = Some(Utc::now());
         while state.cancelled_after_start.len() >= MAX_CANCELLED_AFTER_START {
@@ -851,6 +852,7 @@ pub fn denied_output(reason: &str) -> ToolCallOutput {
         content: format!("User denied this tool call: {reason}"),
         is_error: true,
         structured_content: None,
+        parts: Vec::new(),
     }
 }
 

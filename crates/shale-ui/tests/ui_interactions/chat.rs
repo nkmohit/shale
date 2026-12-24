@@ -1190,6 +1190,7 @@ fn tool_output_collapsed_skips_cache_and_expanded_caps_preview(cx: &mut TestAppC
         content: big_output,
         is_error: false,
         structured_content: None,
+        parts: Vec::new(),
     });
     asst_msg.tool_calls.push(tc);
 
@@ -1243,6 +1244,87 @@ fn tool_output_collapsed_skips_cache_and_expanded_caps_preview(cx: &mut TestAppC
         // Re-rendering keeps the single cached entry without rebuilding.
         window.render_frame(cx);
         assert_eq!(view.read(cx).cached_tool_output_preview_count(), 1);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn tool_images_render_inline_and_bad_images_say_why(cx: &mut TestAppContext) {
+    let mut png = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::from_pixel(60, 40, image::Rgba([200, 30, 30, 255]))
+        .write_to(&mut png, image::ImageFormat::Png)
+        .expect("encode png");
+    let png = png.into_inner();
+    let good = shale_core::ToolImage::from_base64(&shale_core::encode_base64(&png)).expect("png");
+    // Valid header, damaged pixel data.
+    let damaged =
+        shale_core::ToolImage::from_base64(&shale_core::encode_base64(&png[..40])).expect("png");
+    // Stored data that was changed after it was first checked.
+    let mut replaced = good.clone();
+    replaced.data_base64 = "aGVsbG8=".into();
+
+    let mut state = shale_ui::ShaleUiState::default();
+    let conv = Conversation::new("Tool images");
+    let user_msg = Message::user(conv.id, None, "Take a screenshot");
+    let mut asst_msg = Message::assistant(
+        conv.id,
+        Some(user_msg.id),
+        ProviderKind::OpenAi,
+        "gpt-4o",
+        "Done.",
+        MessageStatus::Complete,
+    );
+    let mut tc = ToolCallRecord::pending("browser", "screenshot", json!({}));
+    let tc_id = tc.id;
+    tc.approval = ToolApprovalState::Approved;
+    tc.output = Some(shale_core::ToolCallOutput {
+        content: good.placeholder(),
+        is_error: false,
+        structured_content: None,
+        parts: [good, damaged, replaced]
+            .into_iter()
+            .map(shale_core::ToolOutputPart::Image)
+            .collect(),
+    });
+    asst_msg.tool_calls.push(tc);
+    state.active_tree =
+        Some(ConversationTree::from_messages(conv, vec![user_msg, asst_msg]).expect("build tree"));
+
+    let (handle, view, _) = mount_window(cx, state);
+    let labels = |window: &mut gpui_kit::Window| -> Vec<String> {
+        (0..3)
+            .map(|ix| {
+                let id = gpui_kit::SharedString::from(format!("mcp-out-image-{tc_id}-{ix}"));
+                window.find(id).label().expect("tile label").to_string()
+            })
+            .collect()
+    };
+    let loading_height = cx
+        .update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert!(
+                labels(window)
+                    .iter()
+                    .all(|label| label.ends_with("loading"))
+            );
+            let id = gpui_kit::SharedString::from(format!("mcp-out-image-{tc_id}-0"));
+            window.find(id).bounds().size
+        })
+        .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            labels(window),
+            [
+                "PNG image, 60 by 40 pixels",
+                "Image not shown: the image data is damaged",
+                "Image not shown: not a readable PNG, JPEG, WebP, or GIF image",
+            ]
+        );
+        assert_eq!(view.read(cx).ready_tool_image_count(), 1);
+        let id = gpui_kit::SharedString::from(format!("mcp-out-image-{tc_id}-0"));
+        assert_eq!(window.find(id).bounds().size, loading_height);
     })
     .unwrap();
 }
@@ -2771,6 +2853,7 @@ fn conversation_switch_clears_view_preview_caches_and_resets_scroller(cx: &mut T
         content: "log line\n".repeat(400),
         is_error: false,
         structured_content: None,
+        parts: Vec::new(),
     });
     let tc_pending = ToolCallRecord::pending(
         "local-fs",

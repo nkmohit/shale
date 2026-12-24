@@ -882,6 +882,9 @@ struct EngineState {
     /// Requested message deletions that have not been answered yet. Events about them are
     /// emitted while this is locked, so a repeated announcement cannot follow the answer.
     pending_message_deletions: Mutex<HashSet<(ConversationId, MessageId)>>,
+    /// Messages deleted since the start. An Arena run on screen can still hold their text and
+    /// must not add it again. No run can be reopened after a restart, so memory is enough.
+    deleted_messages: Mutex<HashSet<MessageId>>,
     /// Images that the user was told are left out because of a request limit. Later turns
     /// leave them out again, which is no news.
     reported_omitted_images: Mutex<HashSet<(AttachmentId, ProviderKind)>>,
@@ -1033,6 +1036,7 @@ impl ShaleEngine {
             preferences_loaded: AtomicBool::new(false),
             manually_renamed_conversations: Mutex::new(HashSet::new()),
             pending_message_deletions: Mutex::new(HashSet::new()),
+            deleted_messages: Mutex::new(HashSet::new()),
             local_contexts: Mutex::default(),
             reported_omitted_images: Mutex::new(HashSet::new()),
             reported_smaller_images: Mutex::new(HashSet::new()),

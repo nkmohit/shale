@@ -8,16 +8,17 @@ use serde_json::Value;
 use shale_core::mcp::{parse_scoped_tool_key, scoped_tool_key};
 use shale_core::mcp_credentials::arg_credentials;
 use shale_core::{
-    AppPreferences, BUILTIN_WEB_SERVER_ID, ConversationId, CoreEvent, ElicitationId,
-    ElicitationResponse, McpServerConfig, McpTransport, Message, MessageId, NotificationLevel,
+    AppPreferences, BUILTIN_WEB_SERVER_ID, ConversationId, CoreEvent,
+    MAX_TOOL_IMAGE_BYTES_PER_MESSAGE, McpServerConfig, Message, MessageId, NotificationLevel,
     TokenMeasurement, ToolApprovalState, ToolCallId, ToolCallOutput, ToolCallRecord,
-    estimate_tool_schema_tokens,
+    estimate_tool_schema_tokens, trim_tool_images,
 };
 use shale_mcp::{ApprovalError, BrowserLauncher, DEFAULT_CALL_TIMEOUT};
 use shale_providers::{ChatRequest, sha256_hex};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
+use super::images::prepare_tool_output_images;
 use super::knowledge::save_message_citations;
 use super::preferences::{ensure_preferences_loaded, read_preferences, write_preferences};
 use super::secret_upgrade::SessionOnly;
@@ -136,6 +137,7 @@ pub(super) async fn record_refused_tool_call(
         content: reason.to_owned(),
         is_error: true,
         structured_content: None,
+        parts: Vec::new(),
     });
     record.finished_at = Some(Utc::now());
     assistant_msg.tool_calls.push(record.clone());
@@ -235,6 +237,54 @@ pub(super) struct ToolRoundContext<'a> {
     pub(super) suppress_events: &'a AtomicBool,
     pub(super) persist_lock: &'a AsyncMutex<()>,
     pub(super) running: &'a RunningWorkGuard,
+}
+
+/// Cleans, checks and shrinks the images of a finished call, and tells the user about
+/// those that cannot be used.
+async fn prepare_result_images(
+    state: &Arc<EngineState>,
+    record: &mut ToolCallRecord,
+    ctx: &ToolRoundContext<'_>,
+) {
+    let Some(output) = record
+        .output
+        .as_mut()
+        .filter(|output| output.images().next().is_some())
+    else {
+        return;
+    };
+    let mut task_output = output.clone();
+    let cancel = ctx.cancel.clone();
+    let prepared = tokio::task::spawn_blocking(move || {
+        // A conversation can change provider, so stored images have to fit all of them.
+        let limits = shale_providers::PORTABLE_IMAGE_LIMITS;
+        let omitted = prepare_tool_output_images(&mut task_output, limits, &cancel);
+        (task_output, omitted)
+    })
+    .await;
+    let omitted = match prepared {
+        Ok((prepared_output, omitted)) => {
+            *output = prepared_output;
+            omitted
+        }
+        Err(err) => {
+            // An image that was not cleaned must be neither stored nor sent.
+            tracing::error!(error = %err, "preparing tool images failed");
+            let reason = "it could not be processed".to_owned();
+            output.remove_images();
+            output
+                .content
+                .push_str(&format!("\n[images removed: {reason}]"));
+            vec![reason]
+        }
+    };
+    if !ctx.cancel.is_cancelled() && !ctx.suppress_events.load(Ordering::SeqCst) {
+        let omitted: Vec<String> = omitted
+            .into_iter()
+            .map(|reason| format!("Image from `{}` was not kept: {reason}", record.tool_name))
+            .collect();
+        state.notify_images_not_sent(&omitted);
+    }
 }
 
 /// Waits for approval, then runs the call on its MCP server or, for a built-in
@@ -337,6 +387,7 @@ pub(super) async fn execute_round_tool_calls(
                 content: format!("Error: unknown tool `{wire_name}`"),
                 is_error: true,
                 structured_content: None,
+                parts: Vec::new(),
             });
             failed.finished_at = Some(Utc::now());
             assistant_msg.tool_calls.push(failed.clone());
@@ -430,11 +481,7 @@ pub(super) async fn execute_round_tool_calls(
                     break;
                 }
 
-                let completed = loop {
-                    // Waiting for an answer is not work, but running the tool is.
-                    let asks_user =
-                        assistant_msg.tool_calls[idx].approval == ToolApprovalState::Pending;
-                    let tool_call = ctx.running.tool_call(asks_user);
+                let mut completed = loop {
                     break tokio::select! {
                         _ = ctx.cancel.cancelled() => {
                             // Dropping `await_and_execute` already ran. If
@@ -492,6 +539,7 @@ pub(super) async fn execute_round_tool_calls(
                                         content: format!("Tool execution failed: {err}"),
                                         is_error: true,
                                         structured_content: None,
+                                        parts: Vec::new(),
                                     });
                                     err_rec.finished_at = Some(Utc::now());
                                     err_rec
@@ -501,6 +549,8 @@ pub(super) async fn execute_round_tool_calls(
                     };
                 };
 
+                // Before the record is stored, shown or sent.
+                prepare_result_images(state, &mut completed, ctx).await;
                 if let Some(web) = ctx.web
                     && web.add_pages_to(assistant_msg)
                 {
@@ -513,6 +563,10 @@ pub(super) async fn execute_round_tool_calls(
                     .await;
                 }
                 assistant_msg.tool_calls[idx] = completed.clone();
+                let trimmed = trim_tool_images(
+                    &mut assistant_msg.tool_calls,
+                    MAX_TOOL_IMAGE_BYTES_PER_MESSAGE,
+                );
                 persist_tool_calls(
                     state,
                     conversation_id,
@@ -525,9 +579,18 @@ pub(super) async fn execute_round_tool_calls(
                 state.record_tool_call_and_emit(
                     conversation_id,
                     message_id,
-                    completed.clone(),
+                    assistant_msg.tool_calls[idx].clone(),
                     false,
                 );
+                // Older calls that lost their images must match what was stored.
+                for older in trimmed.into_iter().filter(|&older| older != idx) {
+                    state.record_tool_call_and_emit(
+                        conversation_id,
+                        message_id,
+                        assistant_msg.tool_calls[older].clone(),
+                        false,
+                    );
+                }
                 round_records.push(completed);
                 if ctx.cancel.is_cancelled() {
                     break;
@@ -541,6 +604,7 @@ pub(super) async fn execute_round_tool_calls(
                     content: format!("Tool call rejected: {err}"),
                     is_error: true,
                     structured_content: None,
+                    parts: Vec::new(),
                 });
                 record.finished_at = Some(Utc::now());
                 assistant_msg.tool_calls.push(record.clone());
@@ -603,6 +667,7 @@ pub(super) fn generation_stopped_record(record: &ToolCallRecord) -> ToolCallReco
         content: "Generation stopped by user.".into(),
         is_error: true,
         structured_content: None,
+        parts: Vec::new(),
     });
     stopped.finished_at = Some(Utc::now());
     stopped

@@ -81,6 +81,8 @@ pub(super) fn persist_tree_tx(
     notes: &mut PersistNotes,
 ) -> StoreResult<()> {
     let cancelled = cancel_in_progress_messages(&mut tree);
+    // Before the merge into an existing chat, which returns early below.
+    tree.clamp_future_timestamps(Utc::now());
     extend_active_path_to_leaf(&mut tree)?;
     let orig_conv_id = tree.conversation().id;
     let exists = conversation_exists_tx(tx, orig_conv_id)?;

@@ -22,9 +22,9 @@ use tokio_util::sync::CancellationToken;
 
 use super::{OpenAiProvider, OpenAiSseDecoder, positive_u32_field, should_split_inline_think};
 use crate::convert::{
-    args_object, assistant_replay_rounds, attachment_text, call_id, has_origin, inline_image,
-    next_synthetic_call_id, object_schema, system_text, tool_message_as_user,
-    tool_message_is_empty, tool_replay_state, tool_result,
+    ToolImages, args_object, assistant_replay_rounds, attachment_text, call_id, has_origin,
+    inline_image, may_be_tool_image_rejection, next_synthetic_call_id, object_schema, system_text,
+    tool_image_label, tool_message_as_user, tool_message_is_empty, tool_replay_state, tool_result,
 };
 use crate::error::{ProviderError, redact};
 use crate::http::{
@@ -47,6 +47,7 @@ impl OpenAiProvider {
         req: &ChatRequest,
         cancel: &CancellationToken,
         attempts: &mut u32,
+        tool_images: &mut ToolImages,
     ) -> Result<PartStream, ProviderError> {
         let url = join_url(&self.ollama_root(), "api/chat");
         let headers = self.build_headers(false)?;
@@ -55,7 +56,7 @@ impl OpenAiProvider {
             secret: self.api_key.as_ref(),
         };
         let host = ModelHost::of(self.kind, &self.base_url.url, &req.model);
-        let mut body = ollama_chat_body(req, host, &self.reasoning_origin)?;
+        let mut body = ollama_chat_body(req, host, &self.reasoning_origin, tool_images)?;
         let resp = loop {
             let sent = send_request(
                 || {
@@ -82,6 +83,18 @@ impl OpenAiProvider {
                     req.mark_tools_rejected();
                     if let Some(fields) = body.as_object_mut() {
                         fields.remove("tools");
+                    }
+                }
+                Err(ProviderError::Http {
+                    status,
+                    ref message,
+                }) if !tool_images.is_empty() && may_be_tool_image_rejection(status, message) => {
+                    tracing::debug!(status, "retrying Ollama request without tool images");
+                    req.tool_image_report.set_refused();
+                    *tool_images = ToolImages::default();
+                    let messages = ollama_messages(req, &self.reasoning_origin, tool_images)?;
+                    if let Some(fields) = body.as_object_mut() {
+                        fields.insert("messages".into(), Value::Array(messages));
                     }
                 }
                 // `"x" does not support thinking`, or an unknown level. `/v1` ignores
@@ -374,13 +387,14 @@ fn ollama_chat_body(
     req: &ChatRequest,
     host: ModelHost,
     origin: &str,
+    tool_images: &ToolImages,
 ) -> Result<Value, ProviderError> {
     let mut body = Map::new();
     body.insert("model".into(), Value::String(req.model.clone()));
     body.insert("stream".into(), Value::Bool(true));
     body.insert(
         "messages".into(),
-        Value::Array(ollama_messages(req, origin)?),
+        Value::Array(ollama_messages(req, origin, tool_images)?),
     );
     // Without this, Ollama drops the oldest messages of a chat that does not fit and says
     // nothing. Versions before 0.12.6 ignore the field, see `ollama_refuses_long_prompts`.
@@ -447,7 +461,13 @@ fn ollama_chat_body(
 
 /// The native format differs from `/v1` in three ways: images are a list of plain
 /// base64 strings, tool arguments are an object, and tool results name their tool.
-fn ollama_messages(req: &ChatRequest, origin: &str) -> Result<Vec<Value>, ProviderError> {
+///
+/// Images of tools follow the results of their round in one user message.
+fn ollama_messages(
+    req: &ChatRequest,
+    origin: &str,
+    tool_images: &ToolImages,
+) -> Result<Vec<Value>, ProviderError> {
     let mut out = Vec::new();
     if let Some(system) = system_text(&req.params, &req.messages) {
         out.push(json!({ "role": "system", "content": system }));
@@ -482,6 +502,8 @@ fn ollama_messages(req: &ChatRequest, origin: &str) -> Result<Vec<Value>, Provid
                     }
                     let mut results = Vec::new();
                     let mut calls = Vec::new();
+                    let mut image_labels = Vec::new();
+                    let mut images = Vec::new();
                     for call in round.tool_calls {
                         let name = req.tool_names.wire_name(&call.server_id, &call.tool_name);
                         calls.push(json!({
@@ -491,11 +513,18 @@ fn ollama_messages(req: &ChatRequest, origin: &str) -> Result<Vec<Value>, Provid
                                 "arguments": args_object(&call.arguments),
                             }
                         }));
+                        let result = tool_images.result(call);
+                        if !result.images.is_empty() {
+                            image_labels.push(tool_image_label(&name, result.images.len()));
+                            images.extend(
+                                result.images.iter().map(|image| json!(&*image.data_base64)),
+                            );
+                        }
                         results.push(json!({
                             "role": "tool",
                             "tool_name": name,
                             "tool_call_id": call_id(call),
-                            "content": tool_result(call).0,
+                            "content": result.text,
                         }));
                     }
                     if !calls.is_empty() {
@@ -503,6 +532,13 @@ fn ollama_messages(req: &ChatRequest, origin: &str) -> Result<Vec<Value>, Provid
                     }
                     out.push(wire);
                     out.append(&mut results);
+                    if !images.is_empty() {
+                        out.push(json!({
+                            "role": "user",
+                            "content": image_labels.join("\n"),
+                            "images": images,
+                        }));
+                    }
                 }
             }
         }
@@ -771,9 +807,45 @@ mod tests {
     fn imported_tool_rows_reach_ollama() {
         let history = crate::convert::tool_row_fixtures::imported_history();
         let req = ChatRequest::new("llama3.2", history, Default::default());
-        let messages = ollama_messages(&req, "").expect("messages");
+        let messages = ollama_messages(&req, "", &ToolImages::default()).expect("messages");
         let text = messages[1]["content"].as_str().expect("tool text");
         crate::convert::tool_row_fixtures::assert_framed(text);
+    }
+
+    #[test]
+    fn tool_images_follow_the_results_of_their_round() {
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+        png.extend([0, 0, 0, 4, 0, 0, 0, 3, 8, 6, 0, 0, 0, 0, 0, 0, 0]);
+        let image =
+            shale_core::ToolImage::from_base64(&shale_core::encode_base64(&png)).expect("png");
+        let mut call = shale_core::ToolCallRecord::pending("browser", "shot", json!({}));
+        call.output = Some(shale_core::ToolCallOutput {
+            content: "done".into(),
+            is_error: false,
+            structured_content: None,
+            parts: vec![shale_core::ToolOutputPart::Image(image.clone())],
+        });
+        let mut reply = Message::assistant(
+            shale_core::ConversationId::new(),
+            None,
+            ProviderKind::Ollama,
+            "llava",
+            "",
+            shale_core::MessageStatus::Complete,
+        );
+        reply.tool_calls.push(call);
+        let req = ChatRequest::new("llava", vec![reply], Default::default()).with_vision(true);
+        let rules = super::super::tool_image_rules(ProviderKind::Ollama, "http://localhost:11434");
+
+        let messages = ollama_messages(&req, "", &ToolImages::select(&req, rules)).expect("body");
+        let roles: Vec<&str> = messages.iter().filter_map(|m| m["role"].as_str()).collect();
+        assert_eq!(roles, ["assistant", "tool", "user"]);
+        assert_eq!(messages[2]["images"], json!([&*image.data_base64]));
+
+        let messages = ollama_messages(&req, "", &ToolImages::default()).expect("body");
+        assert_eq!(messages.len(), 2);
+        let text = messages[1]["content"].as_str().expect("text");
+        assert!(text.contains("1 of 1 images"), "{text}");
     }
 
     #[test]
@@ -781,7 +853,8 @@ mod tests {
         for (model, think) in [("qwen3:8b", json!(false)), ("gpt-oss:20b", json!("low"))] {
             let req = ChatRequest::new(model, Vec::new(), Default::default())
                 .with_minimized_reasoning(true);
-            let body = ollama_chat_body(&req, ModelHost::Ollama, "").expect("body");
+            let body = ollama_chat_body(&req, ModelHost::Ollama, "", &ToolImages::default())
+                .expect("body");
             assert_eq!(body["think"], think, "{model}");
         }
     }

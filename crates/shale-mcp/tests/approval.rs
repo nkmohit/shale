@@ -725,6 +725,7 @@ async fn builtin_tool_runs_only_after_approval_and_reserves_its_server_id() {
                     content: format!("ran {}", record.tool_name),
                     is_error: false,
                     structured_content: None,
+                    parts: Vec::new(),
                 }
             }
         })

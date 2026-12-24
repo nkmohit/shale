@@ -133,6 +133,7 @@ async fn only_the_origin_gets_reasoning_back_and_an_imported_chat_has_none() {
             content: "ok".into(),
             is_error: false,
             structured_content: None,
+            parts: Vec::new(),
         });
         reply.tool_calls.push(call);
         let reply = tree.insert_message(reply).expect("reply");

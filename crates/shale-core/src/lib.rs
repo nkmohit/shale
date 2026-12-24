@@ -40,6 +40,7 @@ pub mod theme_contrast;
 pub mod think;
 pub mod throughput;
 pub mod tokens;
+pub mod tool_media;
 pub mod tree;
 pub mod usage_by_day;
 pub mod vision;
@@ -184,6 +185,11 @@ pub use tokens::{
     estimate_attachment_tokens_for, estimate_context_usage, estimate_message_tokens,
     estimate_message_tokens_for, estimate_message_tokens_without_images, estimate_next_turn_budget,
     estimate_tokens, estimate_tool_schema_tokens, estimate_turn_cost_usd, inline_image_data,
+};
+pub use tool_media::{
+    ImageInfo, MAX_IMAGE_PIXELS, MAX_TOOL_IMAGE_BYTES_PER_MESSAGE, MAX_TOOL_IMAGES_PER_CALL,
+    MAX_TOOL_OUTPUT_PARTS, ToolImage, ToolImageError, ToolOutputPart, decode_untrusted_base64,
+    hidden_images_note, inspect_image, sniff_audio_mime, trim_tool_images,
 };
 pub use tree::{
     Attachment, AttachmentKind, BranchMapRow, Conversation, ConversationTree, Folder, InChatMatch,

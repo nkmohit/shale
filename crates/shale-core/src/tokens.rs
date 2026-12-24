@@ -403,6 +403,12 @@ fn message_tokens(message: &Message, attachment_tokens: impl Fn(&Attachment) -> 
         total = total.saturating_add(estimate_json_tokens(&tool_call.arguments));
         if let Some(output) = &tool_call.output {
             total = total.saturating_add(estimate_tokens(&output.content));
+            total = total.saturating_add(
+                output
+                    .images()
+                    .count()
+                    .saturating_mul(IMAGE_ATTACHMENT_ESTIMATE_TOKENS),
+            );
         }
         // Only one call of each round holds the state, so a round counts once.
         if !in_progress && let Some(state) = &tool_call.provider_state {

@@ -22,11 +22,11 @@ use crate::catalog::{
     anthropic_supports_web_search,
 };
 use crate::convert::{
-    MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, args_object, assistant_has_payload,
-    assistant_replay_rounds, attachment_text, bare_model, call_id, has_origin, inline_image,
+    MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, ToolImageRules, ToolImages, args_object,
+    assistant_has_payload, assistant_replay_rounds, attachment_text, bare_model, call_id,
+    has_origin, image_limits, inline_image, may_be_tool_image_rejection,
     message_matches_provider_model, next_synthetic_call_id, object_schema, parse_tool_arguments,
     reasoning_origin, system_text, tool_message_as_user, tool_message_is_empty, tool_replay_state,
-    tool_result,
 };
 use crate::error::{ProviderError, redact, truncate_message};
 use crate::http::{
@@ -45,6 +45,18 @@ pub const ANTHROPIC_VERSION: &str = "2023-06-01";
 
 const MAX_MODEL_PAGES: usize = 20;
 const MAX_ACTIVE_BLOCKS: usize = 256;
+
+/// Rules for tool images on the server at `base_url`.
+///
+/// Anthropic rejects a `tool_result` that has `is_error: true` and non-text content.
+fn tool_image_rules(base_url: &str) -> ToolImageRules {
+    let kind = ProviderKind::Anthropic;
+    ToolImageRules {
+        limits: image_limits(kind),
+        max_request_bytes: shale_core::request_limits(kind, base_url, None).max_body_bytes,
+        allow_in_errors: false,
+    }
+}
 
 /// Searches Claude may run for one user message. Each one is billed by Anthropic.
 ///
@@ -318,7 +330,8 @@ impl AnthropicProvider {
             body.insert("system".into(), system);
         }
 
-        let mut serialized = serialize_messages(req, opts, &self.reasoning_origin)?;
+        let mut serialized =
+            serialize_messages(req, opts, &self.reasoning_origin, &self.chat_base.current())?;
         let cache_messages = match req.prompt_reuse {
             PromptReuse::Conversation => true,
             PromptReuse::Turn { cache_messages, .. } => cache_messages,
@@ -385,6 +398,7 @@ impl AnthropicProvider {
             body: Value::Object(body),
             sent_prior_turn_thinking: serialized.sent_prior_turn_thinking,
             sent_any_thinking: serialized.sent_any_thinking,
+            sent_tool_images: serialized.sent_tool_images,
         })
     }
 }
@@ -459,12 +473,14 @@ struct BuiltRequestBody {
     body: Value,
     sent_prior_turn_thinking: bool,
     sent_any_thinking: bool,
+    sent_tool_images: bool,
 }
 
 struct SerializedMessages {
     messages: Vec<Value>,
     sent_prior_turn_thinking: bool,
     sent_any_thinking: bool,
+    sent_tool_images: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -476,6 +492,7 @@ struct RequestOptions {
     allow_output_config: bool,
     allow_prior_turn_thinking: bool,
     allow_thinking_blocks: bool,
+    allow_tool_images: bool,
     allow_prompt_caching: bool,
     max_tokens_override: Option<u32>,
 }
@@ -490,6 +507,7 @@ impl Default for RequestOptions {
             allow_output_config: true,
             allow_prior_turn_thinking: true,
             allow_thinking_blocks: true,
+            allow_tool_images: true,
             allow_prompt_caching: true,
             max_tokens_override: None,
         }
@@ -576,16 +594,28 @@ fn tool_use_block(req: &ChatRequest, tc: &ToolCallRecord) -> Value {
 }
 
 /// Serializes the results of one round's client tool calls.
-fn tool_result_blocks(tool_calls: &[ToolCallRecord]) -> Vec<Value> {
+fn tool_result_blocks(tool_calls: &[ToolCallRecord], tool_images: &ToolImages) -> Vec<Value> {
     tool_calls
         .iter()
         .map(|tc| {
-            let (content, is_error) = tool_result(tc);
+            let result = tool_images.result(tc);
+            let content = if result.images.is_empty() {
+                Value::String(result.text)
+            } else {
+                let mut blocks = vec![json!({ "type": "text", "text": result.text })];
+                blocks.extend(
+                    result
+                        .images
+                        .iter()
+                        .map(|img| image_block(img.mime_type, &img.data_base64)),
+                );
+                Value::Array(blocks)
+            };
             json!({
                 "type": "tool_result",
                 "tool_use_id": call_id(tc),
                 "content": content,
-                "is_error": is_error,
+                "is_error": result.is_error,
             })
         })
         .collect()
@@ -598,6 +628,7 @@ fn serialize_messages(
     req: &ChatRequest,
     opts: RequestOptions,
     origin: &str,
+    base_url: &str,
 ) -> Result<SerializedMessages, ProviderError> {
     struct Turn {
         role: &'static str,
@@ -622,6 +653,11 @@ fn serialize_messages(
     let model_supports_thinking = anthropic_supports_thinking(&req.model);
     let mut sent_prior_turn_thinking = false;
     let mut sent_any_thinking = false;
+    let tool_images = if opts.allow_tool_images {
+        ToolImages::select(req, tool_image_rules(base_url))
+    } else {
+        ToolImages::default()
+    };
 
     for (msg_idx, msg) in req.messages.iter().enumerate() {
         match msg.role {
@@ -686,7 +722,11 @@ fn serialize_messages(
                             }
                         }
                         push_turn(&mut turns, "assistant", blocks);
-                        push_turn(&mut turns, "user", tool_result_blocks(round.tool_calls));
+                        push_turn(
+                            &mut turns,
+                            "user",
+                            tool_result_blocks(round.tool_calls, &tool_images),
+                        );
                         continue;
                     }
                     // Replay the leading thinking block(s) before any text/tool_use block so
@@ -745,7 +785,11 @@ fn serialize_messages(
                     push_turn(&mut turns, "assistant", blocks);
 
                     if !round.tool_calls.is_empty() {
-                        push_turn(&mut turns, "user", tool_result_blocks(round.tool_calls));
+                        push_turn(
+                            &mut turns,
+                            "user",
+                            tool_result_blocks(round.tool_calls, &tool_images),
+                        );
                     }
                 }
             }
@@ -784,6 +828,7 @@ fn serialize_messages(
         messages,
         sent_prior_turn_thinking,
         sent_any_thinking,
+        sent_tool_images: !tool_images.is_empty(),
     })
 }
 
@@ -791,18 +836,22 @@ fn serialize_messages(
 /// since Anthropic rejects empty text blocks (`text: ""`) with HTTP 400.
 const EMPTY_USER_MESSAGE_PLACEHOLDER: &str = "[empty message]";
 
+fn image_block(mime_type: &str, data_base64: &str) -> Value {
+    json!({
+        "type": "image",
+        "source": {
+            "type": "base64",
+            "media_type": mime_type,
+            "data": data_base64,
+        }
+    })
+}
+
 fn build_user_blocks(msg: &Message) -> Result<Vec<Value>, ProviderError> {
     let mut blocks = Vec::new();
     for att in &msg.attachments {
         if let Some(img) = inline_image(att, ProviderKind::Anthropic)? {
-            blocks.push(json!({
-                "type": "image",
-                "source": {
-                    "type": "base64",
-                    "media_type": img.mime_type,
-                    "data": img.data_base64,
-                }
-            }));
+            blocks.push(image_block(img.mime_type, img.data_base64));
         }
     }
     let mut text = msg.content.clone();
@@ -968,6 +1017,14 @@ impl LlmProvider for AnthropicProvider {
                 .await
             {
                 Ok(r) => break (r, built.body),
+                Err(ProviderError::Http {
+                    status,
+                    ref message,
+                }) if built.sent_tool_images && may_be_tool_image_rejection(status, message) => {
+                    tracing::debug!(status, "retrying Anthropic request without tool images");
+                    req.tool_image_report.set_refused();
+                    opts.allow_tool_images = false;
+                }
                 Err(ProviderError::Http {
                     status: 400,
                     ref message,
@@ -1829,9 +1886,14 @@ mod tests {
 
     fn serialized(history: Vec<Message>) -> Vec<Value> {
         let req = ChatRequest::new("claude-sonnet-4-20250514", history, ModelParams::default());
-        serialize_messages(&req, RequestOptions::default(), "")
-            .expect("serialize messages")
-            .messages
+        serialize_messages(
+            &req,
+            RequestOptions::default(),
+            "",
+            ProviderKind::Anthropic.default_base_url(),
+        )
+        .expect("serialize messages")
+        .messages
     }
 
     #[test]

@@ -31,11 +31,12 @@ use crate::catalog::{
     is_openai_reasoning_model, local_model, openai_meta,
 };
 use crate::convert::{
-    MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, assistant_has_payload,
-    assistant_replay_rounds, attachment_text, bare_model, call_id, has_origin, inline_image,
+    MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, ToolImageRules, ToolImages,
+    assistant_has_payload, assistant_replay_rounds, attachment_text, bare_model, call_id,
+    has_origin, image_limits, inline_image, may_be_tool_image_rejection,
     message_matches_provider_model, next_synthetic_call_id, object_schema, parse_tool_arguments,
-    reasoning_origin, system_text, tool_message_as_user, tool_message_is_empty, tool_replay_state,
-    tool_result,
+    reasoning_origin, system_text, tool_image_label, tool_message_as_user, tool_message_is_empty,
+    tool_replay_state,
 };
 use crate::error::{ProviderError, redact, truncate_message};
 use crate::http::{
@@ -63,6 +64,15 @@ fn request_key(req: &ChatRequest) -> RequestKey {
         req.params.reasoning_effort,
         req.minimize_reasoning,
     )
+}
+
+/// Rules for tool images of the OpenAI-compatible provider at `base_url`.
+fn tool_image_rules(kind: ProviderKind, base_url: &str) -> ToolImageRules {
+    ToolImageRules {
+        limits: image_limits(kind),
+        max_request_bytes: shale_core::request_limits(kind, base_url, None).max_body_bytes,
+        allow_in_errors: true,
+    }
 }
 
 /// Client for OpenAI, OpenRouter, Ollama, LM Studio, and custom OpenAI-compatible servers.
@@ -333,6 +343,7 @@ impl OpenAiProvider {
         &self,
         req: &ChatRequest,
         opts: OpenAiRequestOptions,
+        tool_images: &ToolImages,
     ) -> Result<Value, ProviderError> {
         let mut body = Map::new();
         body.insert("model".into(), Value::String(req.model.clone()));
@@ -349,7 +360,7 @@ impl OpenAiProvider {
         } else {
             ReasoningReplay::ToolRounds { origin }
         };
-        let messages = serialize_messages(req, self.kind, reasoning_replay)?;
+        let messages = serialize_messages(req, self.kind, reasoning_replay, tool_images)?;
         body.insert("messages".into(), Value::Array(messages));
 
         if opts.include_temperature
@@ -786,6 +797,7 @@ fn serialize_messages(
     req: &ChatRequest,
     provider: ProviderKind,
     reasoning_replay: ReasoningReplay<'_>,
+    tool_images: &ToolImages,
 ) -> Result<Vec<Value>, ProviderError> {
     let mut out = Vec::new();
     if let Some(sys) = system_text(&req.params, &req.messages) {
@@ -882,13 +894,34 @@ fn serialize_messages(
                         }
                         reasoning_replay.fill_missing(&mut assistant);
                         out.push(assistant);
+                        // Chat Completions takes only text in `tool` messages, and every
+                        // call must be answered before any other message. Images follow
+                        // the whole round in one user message.
+                        let mut image_parts = Vec::new();
                         for tc in round.tool_calls {
-                            let (result_text, _is_err) = tool_result(tc);
+                            let result = tool_images.result(tc);
                             out.push(json!({
                                 "role": "tool",
                                 "tool_call_id": call_id(tc),
-                                "content": result_text,
+                                "content": result.text,
                             }));
+                            if !result.images.is_empty() {
+                                let wire_name =
+                                    req.tool_names.wire_name(&tc.server_id, &tc.tool_name);
+                                image_parts.push(json!({
+                                    "type": "text",
+                                    "text": tool_image_label(&wire_name, result.images.len()),
+                                }));
+                                image_parts.extend(
+                                    result
+                                        .images
+                                        .iter()
+                                        .map(|img| image_part(img.mime_type, &img.data_base64)),
+                                );
+                            }
+                        }
+                        if !image_parts.is_empty() {
+                            out.push(json!({ "role": "user", "content": image_parts }));
                         }
                     }
                 }
@@ -896,6 +929,15 @@ fn serialize_messages(
         }
     }
     Ok(out)
+}
+
+fn image_part(mime_type: &str, data_base64: &str) -> Value {
+    json!({
+        "type": "image_url",
+        "image_url": {
+            "url": format!("data:{mime_type};base64,{data_base64}"),
+        }
+    })
 }
 
 /// Appends `message` (a serialized user message), folding it into a directly
@@ -959,12 +1001,7 @@ fn serialize_user_message(msg: &Message, provider: ProviderKind) -> Result<Value
         parts.push(json!({ "type": "text", "text": text }));
     }
     for img in images {
-        parts.push(json!({
-            "type": "image_url",
-            "image_url": {
-                "url": format!("data:{};base64,{}", img.mime_type, img.data_base64),
-            }
-        }));
+        parts.push(image_part(img.mime_type, img.data_base64));
     }
     Ok(json!({ "role": "user", "content": parts }))
 }
@@ -1002,8 +1039,13 @@ impl LlmProvider for OpenAiProvider {
     ) -> Result<PartStream, ProviderError> {
         self.require_key_if_needed(false)?;
         let mut attempts = 0;
+        let mut tool_images =
+            ToolImages::select(&req, tool_image_rules(self.kind, &self.base_url.url));
         if self.kind == ProviderKind::Ollama {
-            match self.stream_ollama_chat(&req, &cancel, &mut attempts).await {
+            match self
+                .stream_ollama_chat(&req, &cancel, &mut attempts, &mut tool_images)
+                .await
+            {
                 // Some proxies in front of Ollama only offer `/v1` and answer 404, 405, 401
                 // or 403 elsewhere. A missing model or a wrong key gives the same codes,
                 // and `/v1` then reports it again.
@@ -1039,7 +1081,7 @@ impl LlmProvider for OpenAiProvider {
         let mut rename_cause = None;
         let mut ignored_params;
         let (resp, body) = loop {
-            let body = self.build_request_body(&req, opts)?;
+            let body = self.build_request_body(&req, opts, &tool_images)?;
             let sent_stream_options = body.get("stream_options").is_some();
             let sent_tools = body.get("tools").is_some();
             let sent_reasoning_effort = body.get("reasoning_effort").is_some();
@@ -1063,6 +1105,22 @@ impl LlmProvider for OpenAiProvider {
             .await
             {
                 Ok(r) => break (r, body),
+                Err(ProviderError::Http {
+                    status,
+                    ref message,
+                }) if !tool_images.is_empty()
+                    && may_be_tool_image_rejection(status, message)
+                    // The name of a model can contain "vision".
+                    && !refuses_tools(&message.to_ascii_lowercase()) =>
+                {
+                    tracing::debug!(
+                        provider = self.label(),
+                        status,
+                        "retrying OpenAI-compatible request without tool images"
+                    );
+                    req.tool_image_report.set_refused();
+                    tool_images = ToolImages::default();
+                }
                 Err(ProviderError::Http {
                     status: status @ (400 | 422),
                     ref message,
@@ -2324,6 +2382,7 @@ mod tests {
             content: "ok".into(),
             is_error: false,
             structured_content: None,
+            parts: Vec::new(),
         });
         tool_turn.tool_calls.push(call);
         vec![
@@ -2357,7 +2416,11 @@ mod tests {
             }]);
         }
         provider(target)
-            .build_request_body(&req, OpenAiRequestOptions::default())
+            .build_request_body(
+                &req,
+                OpenAiRequestOptions::default(),
+                &ToolImages::default(),
+            )
             .expect("body")
     }
 
@@ -2623,7 +2686,11 @@ mod tests {
             };
             let request = ChatRequest::new(model, Vec::new(), params.clone());
             let body = provider
-                .build_request_body(&request, provider.initial_options(&request))
+                .build_request_body(
+                    &request,
+                    provider.initial_options(&request),
+                    &ToolImages::default(),
+                )
                 .expect("body");
             let case = format!("{base_url} {model} {reasoning_effort:?}");
             assert_eq!(body.get("temperature").is_some(), sent, "{case}");
@@ -3036,6 +3103,7 @@ mod tests {
             &ChatRequest::new("gpt-4o", history, shale_core::ModelParams::default()),
             ProviderKind::OpenAi,
             ReasoningReplay::Off,
+            &ToolImages::default(),
         )
         .expect("serialize messages")
     }

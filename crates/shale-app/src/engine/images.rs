@@ -21,13 +21,16 @@ use image::{
 use sha2::{Digest as _, Sha256};
 use shale_core::{
     Attachment, AttachmentId, AttachmentKind, ImageUsage, Message, ProviderKind, RequestLimits,
-    Role, sniff_image_mime,
+    Role, ToolCallOutput, ToolCallRecord, ToolImage, ToolOutputPart, hidden_images_note,
+    sniff_image_mime,
 };
-use shale_providers::{ChatRequest, ImageLimits};
+use shale_providers::{
+    ChatRequest, ImageLimits, MAX_TOOL_IMAGE_BASE64_PER_REQUEST, MAX_TOOL_IMAGES_PER_REQUEST,
+};
 use tokio_util::sync::CancellationToken;
 
 use super::foreign_image::ForeignFormat;
-use super::image_metadata::clean_icc_profile;
+use super::image_metadata::{clean_icc_profile, strip_image_metadata};
 use super::system_codec;
 
 const MIB: u64 = 1024 * 1024;
@@ -1122,7 +1125,41 @@ fn json_len(value: &impl serde::Serialize) -> usize {
     counter.0
 }
 
-/// Upper estimate of how much everything except images adds to a request body.
+/// Images that tools returned, anywhere in `history`.
+fn tool_images(history: &[Message]) -> impl Iterator<Item = &ToolImage> {
+    history
+        .iter()
+        .flat_map(|message| &message.tool_calls)
+        .filter_map(|call| call.output.as_ref())
+        .flat_map(|output| output.images())
+}
+
+/// How many tool images a request with `history` carries at most.
+pub(super) fn sent_tool_images(history: &[Message]) -> usize {
+    tool_images(history)
+        .count()
+        .min(MAX_TOOL_IMAGES_PER_REQUEST)
+}
+
+/// [`json_len`] of `calls` without the images in their results.
+fn tool_calls_len(calls: &[ToolCallRecord]) -> usize {
+    calls
+        .iter()
+        .map(|call| {
+            let has_images = |output: &ToolCallOutput| output.images().next().is_some();
+            if !call.output.as_ref().is_some_and(has_images) {
+                return json_len(call);
+            }
+            let mut call = call.clone();
+            if let Some(output) = &mut call.output {
+                output.parts.clear();
+            }
+            json_len(&call)
+        })
+        .sum()
+}
+
+/// Upper estimate of how much everything except attached images adds to a request body.
 fn body_bytes_without_images(request: &ChatRequest) -> usize {
     /// JSON for the structure of the request, and for that of each message.
     const REQUEST_JSON_BYTES: usize = 64 * 1024;
@@ -1143,10 +1180,18 @@ fn body_bytes_without_images(request: &ChatRequest) -> usize {
             + json_len(&message.content)
             + json_len(&message.reasoning)
             // Some providers take the arguments as JSON inside of a JSON string.
-            + json_len(&message.tool_calls) * 2
+            + tool_calls_len(&message.tool_calls) * 2
             + attached_text
     });
+    let tool_images: usize = if request.supports_vision {
+        tool_images(&request.messages)
+            .map(|image| image.data_base64.len())
+            .sum()
+    } else {
+        0
+    };
     REQUEST_JSON_BYTES
+        + tool_images.min(MAX_TOOL_IMAGE_BASE64_PER_REQUEST)
         + messages.sum::<usize>()
         + json_len(&request.params)
         + json_len(&request.tools)
@@ -1253,6 +1298,121 @@ pub(super) fn fit_history_images(
         omitted.append(&mut notes);
     }
     FittedHistory { omitted, smaller }
+}
+
+/// Removes private data from an image that a tool returned, checks that it is readable
+/// and fits it to `limits`, all as for an attached image.
+fn prepare_tool_image(
+    image: &ToolImage,
+    limits: ImageLimits,
+    cancel: &CancellationToken,
+) -> Result<(ToolImage, Option<SizeChange>), String> {
+    let (bytes, _) = image.verify().map_err(|err| err.to_string())?;
+    let cleaned = shale_core::encode_base64(&strip_image_metadata(&bytes)?.bytes);
+    let (prepared, change) = match fit_image_data(&cleaned, limits, cancel)? {
+        FittedImage::Unchanged { .. } => (ToolImage::from_base64(&cleaned), None),
+        FittedImage::Replaced {
+            data_base64,
+            size_change,
+            ..
+        } => (ToolImage::from_base64(&data_base64), size_change),
+    };
+    Ok((prepared.map_err(|err| err.to_string())?, change))
+}
+
+/// Prepares every image of a tool result with [`prepare_tool_image`].
+///
+/// An image that cannot be cleaned or read is removed, and the reason takes the place of
+/// its description. Returns the reasons.
+pub(super) fn prepare_tool_output_images(
+    output: &mut ToolCallOutput,
+    limits: ImageLimits,
+    cancel: &CancellationToken,
+) -> Vec<String> {
+    let mut omitted = Vec::new();
+    let content = &mut output.content;
+    output.parts.retain_mut(|part| {
+        let ToolOutputPart::Image(image) = part else {
+            return true;
+        };
+        let old_description = image.placeholder();
+        let (is_kept, new_description) = match prepare_tool_image(image, limits, cancel) {
+            Ok((prepared, change)) => {
+                *image = prepared;
+                let mut description = image.placeholder();
+                if let Some(SizeChange {
+                    from: (width, height),
+                    ..
+                }) = change
+                {
+                    description.push_str(&format!(" (made smaller from {width}x{height})"));
+                }
+                (true, description)
+            }
+            Err(reason) => {
+                let description = format!("[image: unavailable, {reason}]");
+                omitted.push(reason);
+                (false, description)
+            }
+        };
+        if new_description != old_description {
+            if content.contains(&old_description) {
+                *content = content.replacen(&old_description, &new_description, 1);
+            } else {
+                // The text was shortened or edited.
+                content.push('\n');
+                content.push_str(&new_description);
+            }
+        }
+        is_kept
+    });
+    omitted
+}
+
+/// Prepares the tool images in `history` that a request can carry, newest first, and
+/// removes the others. Results stored by an import have not been checked before.
+///
+/// Returns one description per image that is unusable.
+pub(super) fn prepare_history_tool_images(
+    history: &mut [Message],
+    limits: ImageLimits,
+    cancel: &CancellationToken,
+) -> Vec<String> {
+    let mut remaining = MAX_TOOL_IMAGES_PER_REQUEST;
+    let mut omitted = Vec::new();
+    let calls = history
+        .iter_mut()
+        .rev()
+        .flat_map(|message| message.tool_calls.iter_mut().rev());
+    for call in calls {
+        let Some(output) = &mut call.output else {
+            continue;
+        };
+        let total = output.images().count();
+        if total > remaining {
+            let mut kept = 0;
+            output.parts.retain(|part| {
+                let is_image = matches!(part, ToolOutputPart::Image(_));
+                kept += usize::from(is_image);
+                !is_image || kept <= remaining
+            });
+            output.content.push('\n');
+            output
+                .content
+                .push_str(&hidden_images_note(total - remaining, total));
+        }
+        let reasons = prepare_tool_output_images(output, limits, cancel);
+        if cancel.is_cancelled() {
+            break;
+        }
+        omitted.extend(
+            reasons
+                .into_iter()
+                .map(|reason| format!("Image from `{}` was not sent: {reason}", call.tool_name)),
+        );
+        remaining -= output.images().count();
+    }
+    omitted
 }
 
 /// Text of the warning for the images that [`fit_history_images`] left out. Imported
@@ -1817,6 +1977,84 @@ mod tests {
         let mut att = attachment("photo.webp", "image/webp", &webp);
         fit(&mut att, LIMITS).expect("readable");
         assert_eq!(decoded(&att), webp);
+    }
+
+    fn tool_output(images: &[Vec<u8>]) -> ToolCallOutput {
+        let images: Vec<ToolImage> = images
+            .iter()
+            .map(|bytes| ToolImage::from_base64(&STANDARD.encode(bytes)).expect("image"))
+            .collect();
+        ToolCallOutput {
+            content: images
+                .iter()
+                .map(ToolImage::placeholder)
+                .collect::<Vec<_>>()
+                .join("\n"),
+            is_error: false,
+            structured_content: None,
+            parts: images.into_iter().map(ToolOutputPart::Image).collect(),
+        }
+    }
+
+    #[test]
+    fn tool_images_are_cleaned_checked_and_shrunk() {
+        let jpeg = encoded(&gradient(), ImageFormat::Jpeg);
+        let comment = b"\xFF\xFE\x00\x0Ctaken here";
+        let private = [&jpeg[..2], comment, &jpeg[2..]].concat();
+        let damaged = noise_png(64, 64, 255)[..200].to_vec();
+        let large = encoded(
+            &DynamicImage::ImageLuma8(image::GrayImage::new(800, 200)),
+            ImageFormat::Png,
+        );
+        let mut output = tool_output(&[private, damaged, large]);
+
+        let omitted = prepare_tool_output_images(&mut output, LIMITS, &CancellationToken::new());
+
+        assert_eq!(omitted.len(), 1);
+        let images: Vec<&ToolImage> = output.images().collect();
+        assert_eq!(images.len(), 2);
+        let (clean, _) = images[0].verify().expect("readable");
+        assert!(!clean.windows(5).any(|window| window == b"taken"));
+        assert_eq!((images[1].width, images[1].height), (400, 100));
+        // The text describes what the model gets.
+        let lines: Vec<&str> = output.content.lines().collect();
+        assert_eq!(lines[0], images[0].placeholder());
+        assert!(
+            lines[1].starts_with("[image: unavailable, "),
+            "{}",
+            lines[1]
+        );
+        assert_eq!(
+            lines[2],
+            format!("{} (made smaller from 800x200)", images[1].placeholder())
+        );
+    }
+
+    #[test]
+    fn stored_tool_images_beyond_the_request_limit_are_removed() {
+        let conversation = ConversationId::new();
+        let image = encoded(&gradient(), ImageFormat::Png);
+        let mut history: Vec<Message> = (0..3)
+            .map(|_| {
+                let mut message = Message::user(conversation, None, "");
+                let mut call =
+                    shale_core::ToolCallRecord::pending("srv", "shot", serde_json::json!({}));
+                call.output = Some(tool_output(&vec![image.clone(); 7]));
+                message.tool_calls.push(call);
+                message
+            })
+            .collect();
+
+        let omitted = prepare_history_tool_images(&mut history, LIMITS, &CancellationToken::new());
+
+        assert!(omitted.is_empty(), "{omitted:?}");
+        let outputs: Vec<&ToolCallOutput> = history
+            .iter()
+            .filter_map(|message| message.tool_calls[0].output.as_ref())
+            .collect();
+        let counts: Vec<usize> = outputs.iter().map(|out| out.images().count()).collect();
+        assert_eq!(counts, [2, 7, 7]);
+        assert!(outputs[0].content.contains("5 of 7 images"));
     }
 
     #[test]
