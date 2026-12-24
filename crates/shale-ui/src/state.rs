@@ -3,6 +3,7 @@
 //! `shale-ui` never performs disk or network I/O; all state mutations either stay
 //! strictly local to the view or emit [`shale_core::AppCommand`] via [`CommandCallback`].
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Range;
@@ -5411,9 +5412,9 @@ impl ShaleUiState {
     /// Citations to show with `message`: the cached ones, which know the state of the
     /// files, or else the ones saved with the message.
     #[must_use]
-    pub fn citations_for_message(&self, message: &Message) -> Vec<KnowledgeCitation> {
+    pub fn citations_for_message(&self, message: &Message) -> Cow<'_, [KnowledgeCitation]> {
         match self.message_citations.get(&message.id) {
-            Some(cached) if !cached.is_empty() => cached.clone(),
+            Some(cached) if !cached.is_empty() => Cow::Borrowed(cached),
             _ => message
                 .citations
                 .iter()
