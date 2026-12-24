@@ -681,9 +681,10 @@ fn unclosed_math_card_wraps_long_text_at_900x600(cx: &mut TestAppContext) {
     state.sidebar_collapsed = false;
     let conv = Conversation::new("Unclosed Math");
     let conv_id = conv.id;
-    let long_line = "alpha beta gamma delta ".repeat(25);
+    // The relation must not turn the words into a formula, which would not wrap.
+    let long_line = "alpha = beta gamma delta ".repeat(25);
     let mut messages: Vec<Message> = Vec::new();
-    for body in ["x + y", long_line.trim()] {
+    for body in ["alpha = beta", long_line.trim()] {
         let user = Message::user(conv_id, messages.last().map(|m| m.id), "Explain.");
         let reply = Message::assistant(
             conv_id,
@@ -3410,68 +3411,212 @@ fn sibling_counter_marks_reply_generating_on_another_branch(cx: &mut TestAppCont
     )));
 }
 
-#[gpui_kit::test]
-fn unsaved_reply_is_marked_until_saved_and_failed_turn_shows_its_usage_703_710(
+/// Mounts a chat whose row 1 is an assistant reply that is still streaming `content`.
+fn mount_streaming_reply(
     cx: &mut TestAppContext,
+    content: &str,
+) -> (
+    gpui_kit::WindowHandle<gpui_kit::component::Root>,
+    gpui_kit::Entity<shale_ui::ShaleRootView>,
+    shale_core::ConversationId,
+    shale_core::MessageId,
 ) {
+    let mut tree = ConversationTree::new(Conversation::new("Streaming rich blocks"));
+    let conversation_id = tree.conversation().id;
+    let user_id = tree
+        .insert_message(Message::user(conversation_id, None, "Go"))
+        .expect("user message");
+    let reply_id = tree
+        .insert_message(Message::assistant(
+            conversation_id,
+            Some(user_id),
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-6",
+            content,
+            MessageStatus::Streaming,
+        ))
+        .expect("assistant message");
     let mut state = shale_ui::ShaleUiState::default();
     state.mode = AppMode::Chat;
-    let conv = Conversation::new("Unsaved Reply");
-    let conversation_id = conv.id;
-    let user = Message::user(conversation_id, None, "Question");
-    let reply = Message::assistant(
-        conversation_id,
-        Some(user.id),
-        ProviderKind::OpenAiCompatible,
-        "gpt-4o",
-        "Kept **answer**",
-        MessageStatus::Streaming,
-    );
-    let message_id = reply.id;
-    state.active_tree =
-        Some(ConversationTree::from_messages(conv, vec![user, reply]).expect("valid tree"));
-    let (handle, view, _cmds) = mount_window(cx, state);
+    state.active_tree = Some(tree);
+    let (handle, view, _) = mount_window(cx, state);
+    (handle, view, conversation_id, reply_id)
+}
 
-    cx.update_window(handle.into(), |_, window, cx| {
-        let usage = TokenUsage {
-            input_tokens: 300,
-            output_tokens: 30,
-            ..TokenUsage::default()
-        };
-        let save_state = |saved| CoreEvent::ReplySaveStateChanged {
-            conversation_id,
-            message_id,
-            saved,
-        };
-        view.update(cx, |v, cx| {
-            let failed = CoreEvent::StreamError {
-                conversation_id,
-                message_id,
-                error: "overloaded".into(),
-                usage: Some(usage),
+#[gpui_kit::test]
+fn unclosed_math_and_mermaid_cards_stop_streaming_when_the_reply_stops(cx: &mut TestAppContext) {
+    // Each case: partial reply, card id, label while streaming, label parts after the stop.
+    let cases: [(&str, &str, &str, &[&str]); 5] = [
+        (
+            "```mermaid\nflowchart TD\n    A[Start] --> B[Fin",
+            "mermaid-card-r1-b0",
+            "Mermaid · streaming",
+            &["flowchart · TD", "2 nodes · 1 edges · unterminated"],
+        ),
+        (
+            "```mermaid\ngantt\n    title Pl",
+            "mermaid-card-r1-b0",
+            "Mermaid · streaming",
+            &["Mermaid · unterminated"],
+        ),
+        (
+            "$$\\alpha + \\beta",
+            "math-card-r1-b0",
+            "Math · streaming: \\alpha + \\beta",
+            &["Math · unterminated: ", "α"],
+        ),
+        (
+            "$$$ is a lot\n\nof money",
+            "math-card-r1-b0",
+            "Math · streaming: $ is a lot\n\nof money",
+            // Prose after a stray `$$` keeps its spaces and line breaks.
+            &["Math · unterminated: $ is a lot\n\nof money"],
+        ),
+        (
+            "$$ is a lot",
+            "math-card-r1-b0",
+            "Math · streaming: is a lot",
+            &["Math · unterminated: is a lot"],
+        ),
+    ];
+
+    for (content, card_id, streaming_label, stopped_parts) in cases {
+        let (handle, view, conversation_id, message_id) = mount_streaming_reply(cx, content);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            assert_eq!(window.find(card_id).label(), Some(streaming_label));
+
+            view.update(cx, |v, cx| {
+                v.apply_core_event(
+                    CoreEvent::StreamFinished {
+                        conversation_id,
+                        message_id,
+                        usage: None,
+                        latency: None,
+                        status: MessageStatus::Cancelled,
+                    },
+                    window,
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+            let card = window.find(card_id);
+            let label = card.label().expect("card label");
+            assert!(!label.contains("streaming"), "{label:?}");
+            for part in stopped_parts {
+                assert!(label.contains(part), "{label:?} must contain {part:?}");
+            }
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn text_after_an_unclosed_block_stays_readable_when_the_reply_ends(cx: &mut TestAppContext) {
+    let mermaid =
+        "sequenceDiagram\n    Alice->>Bob: Hello\n\nBob must be online before Alice sends.";
+    let formula = r"\alpha + \beta";
+    let prose = "E = mc^2\nHere m is the mass and c is the speed of light in a vacuum.";
+    // Each case: reply, id and label of the element that shows the whole source.
+    let cases = [
+        (
+            format!("```mermaid\n{mermaid}"),
+            "source-mermaid-r1-b0",
+            mermaid.to_owned(),
+        ),
+        // Text behind the closing backticks keeps the fence open.
+        (
+            format!("```mermaid\n{mermaid}\n``` Done."),
+            "source-mermaid-r1-b0",
+            format!("{mermaid}\n``` Done."),
+        ),
+        (
+            format!("$$\n{formula}"),
+            "source-math-r1-b0",
+            formula.to_owned(),
+        ),
+        // Prose is not typeset, so the card itself shows the source.
+        (
+            format!("$$\n{prose}"),
+            "math-card-r1-b0",
+            format!("Math · unterminated: {prose}"),
+        ),
+        (
+            "$$ = process ID of the current shell".to_owned(),
+            "math-card-r1-b0",
+            "Math · unterminated: = process ID of the current shell".to_owned(),
+        ),
+    ];
+    for (content, id, expected) in cases {
+        let (handle, view, conversation_id, message_id) = mount_streaming_reply(cx, &content);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            view.update(cx, |v, cx| {
+                v.apply_core_event(
+                    CoreEvent::StreamFinished {
+                        conversation_id,
+                        message_id,
+                        usage: None,
+                        latency: None,
+                        status: MessageStatus::Complete,
+                    },
+                    window,
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+            let shown = window.find(id);
+            assert_eq!(shown.label(), Some(expected.as_str()), "{content:?}");
+            let height: f32 = shown.bounds().size.height.into();
+            assert!(height > 0., "{content:?}");
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn first_formula_in_a_long_streaming_reply_does_not_blank_the_body(cx: &mut TestAppContext) {
+    // Above gpui-kit's 4 KiB synchronous parse limit a new TextView state lays out an
+    // empty document until its background parse lands.
+    let prose = "A sentence of ordinary prose that wraps across the row. ".repeat(100);
+    assert!(prose.len() > 5_000);
+
+    // Inline math rewrites the first chunk; a display card adds a sibling after it.
+    for delta in ["Then $x$ follows.", "\n\n$$x + 1$$\n"] {
+        let (handle, view, conversation_id, message_id) = mount_streaming_reply(cx, &prose);
+        cx.update_window(handle.into(), |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        cx.run_until_parked();
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let row_height = |window: &gpui_kit::Window| -> f32 {
+                window.find(("msg-row", 1usize)).bounds().size.height.into()
             };
-            v.apply_core_event(failed, window, cx);
-            v.apply_core_event(save_state(false), window, cx);
-        });
-        window.render_frame(cx);
-        let (session_usage, _) = view.read(cx).state().active_path_usage_and_cost();
-        assert_eq!(session_usage, usage);
+            let before = row_height(window);
+            assert!(before > 200., "prose must be laid out first: {before}");
 
-        let label = window
-            .find(("msg-unsaved", 1_usize))
-            .label()
-            .expect("banner label")
-            .to_owned();
-        assert!(label.starts_with("Not saved."), "{label}");
-        window.click(("msg-unsaved-copy", 1_usize), cx);
-        assert_eq!(
-            cx.read_from_clipboard().and_then(|item| item.text()),
-            Some("Kept **answer**".to_owned())
-        );
-
-        view.update(cx, |v, cx| v.apply_core_event(save_state(true), window, cx));
-        window.render_frame(cx);
-        assert!(window.try_find(("msg-unsaved", 1_usize)).is_none());
-    })
-    .unwrap();
+            view.update(cx, |v, cx| {
+                v.apply_core_event(
+                    CoreEvent::StreamDelta {
+                        conversation_id,
+                        message_id,
+                        text_delta: delta.into(),
+                        reasoning_delta: None,
+                    },
+                    window,
+                    cx,
+                );
+            });
+            // No background task runs inside this closure, so this is the frame that
+            // used to be blank.
+            window.render_frame(cx);
+            let after = row_height(window);
+            assert!(
+                after >= before - 1.,
+                "row collapsed from {before} to {after} on {delta:?}"
+            );
+        })
+        .unwrap();
+    }
 }

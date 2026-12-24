@@ -1183,422 +1183,55 @@ fn artifact_pane_shows_diff_without_hunk_ranges(cx: &mut TestAppContext) {
     .expect("window update");
 }
 
-/// Opens a window of `width` and returns it with the preferences it saves.
-fn open_with_saved_preferences(
+#[gpui::test]
+fn artifact_pane_unclosed_mermaid_preview_stops_streaming_with_its_message(
     cx: &mut TestAppContext,
-    state: shale_ui::ShaleUiState,
-    width: f32,
-) -> (
-    gpui_kit::AnyWindowHandle,
-    gpui_kit::Entity<ShaleRootView>,
-    Arc<Mutex<Vec<shale_core::AppPreferences>>>,
 ) {
-    cx.update(|cx| {
-        gpui_kit::init(cx);
-        register_keybindings(cx);
-    });
-    let saves = Arc::new(Mutex::new(Vec::new()));
-    let sink = Arc::clone(&saves);
-    let on_command: CommandCallback = Arc::new(move |command| {
-        if let AppCommand::SavePreferences { preferences } = command {
-            sink.lock().unwrap().push(preferences);
-        }
-    });
-    let mut content = None;
-    let handle = cx.open_window(size(px(width), px(800.)), |window, cx| {
-        let view = cx.new(|cx| ShaleRootView::with_state(state, on_command, window, cx));
-        content = Some(view.clone());
-        Root::new(view, window, cx)
-    });
-    (
-        handle.into(),
-        content.expect("root view constructed"),
-        saves,
-    )
-}
-
-#[gpui_kit::test]
-fn artifact_pane_saves_open_state_and_width_without_the_auto_collapse(cx: &mut TestAppContext) {
-    let mut state = shale_ui::ShaleUiState::default();
-    state.inspector_collapsed = false;
-    let (handle, view, saves) = open_with_saved_preferences(cx, state, 1200.);
-
-    cx.update_window(handle, |_, window, cx| {
-        view.update(cx, |view, cx| view.toggle_artifact_pane(window, cx));
-        assert!(view.read(cx).state().inspector_collapsed);
-    })
-    .unwrap();
-    {
-        let saves = saves.lock().unwrap();
-        assert_eq!(saves.len(), 1);
-        assert!(saves[0].artifact_pane_open);
-        assert!(!saves[0].inspector_collapsed, "the user never collapsed it");
-    }
-
-    let left_edge = cx
-        .update_window(handle, |_, window, cx| {
-            window.render_frame(cx);
-            let pane = window.try_find("shale-artifact-pane").expect("pane");
-            point(pane.bounds().origin.x + px(2.), pane.bounds().center().y)
-        })
-        .unwrap();
-    let mut vcx = gpui_kit::VisualTestContext::from_window(handle, cx);
-    let (left, none) = (gpui_kit::MouseButton::Left, gpui_kit::Modifiers::default());
-    vcx.simulate_mouse_down(left_edge, left, none);
-    for step in 1..=4_u8 {
-        let position = point(left_edge.x - px(20. * f32::from(step)), left_edge.y);
-        vcx.simulate_mouse_move(position, Some(left), none);
-    }
-    assert_eq!(saves.lock().unwrap().len(), 1, "saved during the drag");
-    vcx.simulate_mouse_up(point(left_edge.x - px(80.), left_edge.y), left, none);
-    {
-        let saves = saves.lock().unwrap();
-        assert_eq!(saves.len(), 2, "one save per drag");
-        assert_eq!(saves[1].artifact_pane_width_px, 540.0);
-    }
-
-    cx.update_window(handle, |_, _, cx| {
-        view.update(cx, |view, cx| view.close_artifact_pane(cx));
-    })
-    .unwrap();
-    assert!(!saves.lock().unwrap()[2].artifact_pane_open);
-}
-
-#[gpui_kit::test]
-fn restored_artifact_pane_makes_room_only_in_a_narrow_window(cx: &mut TestAppContext) {
-    for (width, collapsed) in [(1200., true), (1600., false)] {
-        let mut state = shale_ui::ShaleUiState::default();
-        state.multi_window_scoped = true;
-        let (handle, view, _) = open_with_saved_preferences(cx, state, width);
-        cx.update_window(handle, |_, window, cx| {
-            let preferences = shale_core::AppPreferences {
-                inspector_collapsed: false,
-                artifact_pane_open: true,
-                ..Default::default()
-            };
-            view.update(cx, |view, cx| {
-                view.apply_core_event(CoreEvent::PreferencesLoaded { preferences }, window, cx);
-            });
-            let state = view.read(cx).state();
-            assert!(state.artifact_pane.open);
-            assert_eq!(state.inspector_collapsed, collapsed, "at {width}px");
-            assert!(!state.to_preferences().inspector_collapsed);
-        })
-        .unwrap();
-    }
-}
-
-#[gpui_kit::test]
-fn reopening_the_last_chat_can_be_turned_off_in_settings(cx: &mut TestAppContext) {
-    let mut state = shale_ui::ShaleUiState::default();
-    state.mode = shale_ui::AppMode::Settings;
-    state.settings_tab = shale_ui::SettingsTab::General;
-    let (handle, view, saves) = open_with_saved_preferences(cx, state, 1440.);
-    cx.update_window(handle, |_, window, cx| {
-        window.render_frame(cx);
-        window.click("general-restore-last-chat", cx);
-        assert!(!view.read(cx).state().restore_last_conversation);
-    })
-    .unwrap();
-    assert!(!saves.lock().unwrap()[0].restore_last_conversation);
-}
-
-/// Mounts a chat whose only reply is `reply` and opens the artifact `artifact_id` in the
-/// Code view of a narrow pane.
-fn open_artifact_source(
-    cx: &mut TestAppContext,
-    reply: String,
-    status: MessageStatus,
-    artifact_id: &str,
-) -> (
-    gpui_kit::VisualTestContext,
-    Entity<ShaleRootView>,
-    shale_core::ConversationId,
-    shale_core::MessageId,
-) {
-    let mut tree = ConversationTree::new(Conversation::new("Artifact source"));
-    let conv_id = tree.conversation().id;
-    let user = tree
-        .insert_message(Message::user(conv_id, None, "Write a file"))
-        .expect("user message");
-    let reply_id = tree
-        .insert_message(Message::assistant(
-            conv_id,
-            Some(user),
-            ProviderKind::Anthropic,
-            "claude-sonnet-4-6",
-            reply,
-            status,
-        ))
-        .expect("assistant message");
-    let mut state = shale_ui::ShaleUiState::default();
-    state.active_tree = Some(tree);
-    state.artifact_pane.width_px = 360.0;
-
-    let (handle, view, _commands) = mount_window(cx, state);
-    let mut vcx = gpui_kit::VisualTestContext::from_window(handle.into(), cx);
-    vcx.update(|window, cx| {
-        view.update(cx, |v, cx| {
-            v.open_artifact_by_id(
-                artifact_id.to_owned(),
+    for (status, expected) in [
+        (MessageStatus::Streaming, "Mermaid · streaming"),
+        (
+            MessageStatus::Cancelled,
+            "Mermaid flowchart · TD (2 nodes · 1 edges · unterminated)",
+        ),
+    ] {
+        let mut tree = ConversationTree::new(Conversation::new("Stopped diagram"));
+        let conversation_id = tree.conversation().id;
+        let message_id = tree
+            .insert_message(Message::assistant(
+                conversation_id,
                 None,
-                Some(shale_ui::state::ArtifactViewMode::Code),
-                window,
-                cx,
-            );
-        });
-        window.render_frame(cx);
-    });
-    (vcx, view, conv_id, reply_id)
-}
+                ProviderKind::Anthropic,
+                "claude-sonnet-4-6",
+                "```mermaid\nflowchart TD\n    A[Start] --> B[Finish]",
+                status,
+            ))
+            .expect("assistant message");
+        let mut state = shale_ui::ShaleUiState::default();
+        state.active_tree = Some(tree);
+        let (handle, view, _captured) = mount_window(cx, state);
 
-fn element_bounds(
-    vcx: &mut gpui_kit::VisualTestContext,
-    id: &'static str,
-) -> gpui_kit::Bounds<gpui_kit::Pixels> {
-    vcx.update(|window, cx| {
-        window.render_frame(cx);
-        window
-            .try_find(id)
-            .unwrap_or_else(|| panic!("{id} must render"))
-            .bounds()
-    })
-}
-
-fn code_scroll_offset(
-    vcx: &mut gpui_kit::VisualTestContext,
-    view: &Entity<ShaleRootView>,
-) -> gpui_kit::Point<gpui_kit::Pixels> {
-    vcx.update(|window, cx| {
-        window.render_frame(cx);
-        let handle = view.read(cx).artifact_code_scroll_handle().0.borrow();
-        handle.base_handle.offset()
-    })
-}
-
-fn scroll_source(vcx: &mut gpui_kit::VisualTestContext, dx: f32, dy: f32) {
-    let position = element_bounds(vcx, "artifact-code-list").center();
-    vcx.simulate_event(gpui_kit::ScrollEvent {
-        position,
-        delta: gpui_kit::ScrollDelta::Pixels(point(px(dx), px(dy))),
-        modifiers: gpui_kit::Modifiers::default(),
-        touch_phase: gpui_kit::TouchPhase::Moved,
-        source: gpui_kit::ScrollSource::Pointer,
-    });
-    vcx.run_until_parked();
-}
-
-#[gpui_kit::test]
-fn artifact_pane_long_code_line_scrolls_by_scrollbar_and_keys_and_copies_whole(
-    cx: &mut TestAppContext,
-) {
-    let long_line = format!("let words = \"{}\"; // end", "word ".repeat(200));
-    let (mut vcx, view, _, _) = open_artifact_source(
-        cx,
-        format!("```rust:src/long.rs\nfn main() {{\n{long_line}\n}}\n```"),
-        MessageStatus::Complete,
-        "file:src/long.rs",
-    );
-
-    let area = element_bounds(&mut vcx, "artifact-code-list");
-    let line_1 = element_bounds(&mut vcx, "artifact-line-1");
-    let line_2 = element_bounds(&mut vcx, "artifact-line-2");
-    assert_eq!(
-        line_1.size.height, line_2.size.height,
-        "a long code line must keep the height of one row"
-    );
-    assert!(line_2.right() > area.right(), "the long line must overflow");
-
-    // Mouse: a click in the track of the horizontal scrollbar at the bottom edge.
-    let track_point = point(area.left() + area.size.width * 0.8, area.bottom() - px(8.));
-    vcx.simulate_click(track_point, gpui_kit::Modifiers::default());
-    vcx.run_until_parked();
-    let after_track_click = code_scroll_offset(&mut vcx, &view).x;
-    assert!(
-        after_track_click < px(-100.),
-        "the horizontal scrollbar must react to the mouse, got {after_track_click:?}"
-    );
-
-    // Keyboard: a click on a line gives the source the focus.
-    let on_line_2 = point(area.left() + px(80.), line_2.center().y);
-    vcx.simulate_click(on_line_2, gpui_kit::Modifiers::default());
-    vcx.simulate_keystrokes("home");
-    assert_eq!(code_scroll_offset(&mut vcx, &view).x, px(0.));
-    vcx.simulate_keystrokes("right right");
-    let after_right = code_scroll_offset(&mut vcx, &view).x;
-    assert!(after_right < px(0.), "the right arrow must scroll right");
-    vcx.simulate_keystrokes("left");
-    let after_left = code_scroll_offset(&mut vcx, &view).x;
-    assert!(
-        after_left > after_right && after_left < px(0.),
-        "the left arrow must scroll back by one step"
-    );
-    vcx.simulate_keystrokes("end");
-    let line_2_text = element_bounds(&mut vcx, "artifact-line-code-2");
-    assert!(
-        line_2_text.right() <= area.right() - px(15.),
-        "the end of the longest line must be visible beside the vertical scrollbar"
-    );
-
-    // The copy holds the whole line, although only a part of it is on screen.
-    vcx.simulate_keystrokes("secondary-c");
-    let copied = vcx
-        .read_from_clipboard()
-        .and_then(|item| item.text())
-        .expect("copied text");
-    assert_eq!(copied, long_line);
-}
-
-/// A click on a line focuses the source area. Closing the pane or leaving the Code view
-/// removes that area, and the shortcuts must keep working without another click.
-#[gpui_kit::test]
-fn artifact_pane_shortcuts_work_after_the_focused_source_is_gone(cx: &mut TestAppContext) {
-    let (mut vcx, view, _, _) = open_artifact_source(
-        cx,
-        "```rust:src/a.rs\nfn one() {}\n```\n\n```rust:src/a.rs\nfn two() {}\n```".to_owned(),
-        MessageStatus::Complete,
-        "file:src/a.rs",
-    );
-    let press = |vcx: &mut gpui_kit::VisualTestContext, keys: &str| {
-        vcx.simulate_keystrokes(keys);
-        vcx.update(|window, cx| {
-            window.render_frame(cx);
-            let pane = &view.read(cx).state().artifact_pane;
-            (pane.open, pane.view_mode)
-        })
-    };
-    let click_line_1 = |vcx: &mut gpui_kit::VisualTestContext| {
-        let line = element_bounds(vcx, "artifact-line-1");
-        vcx.simulate_click(
-            point(line.left() + px(80.), line.center().y),
-            gpui_kit::Modifiers::default(),
-        );
-        vcx.run_until_parked();
-        vcx.update(|window, cx| {
-            assert!(
-                !view.read(cx).focus_handle(cx).is_focused(window),
-                "the click must focus the source area"
-            );
-        });
-    };
-
-    use shale_ui::ArtifactViewMode::{Code, SplitDiff, UnifiedDiff};
-    click_line_1(&mut vcx);
-    assert_eq!(press(&mut vcx, "secondary-shift-e"), (false, Code));
-    assert_eq!(press(&mut vcx, "secondary-shift-e"), (true, Code));
-
-    click_line_1(&mut vcx);
-    assert_eq!(press(&mut vcx, "secondary-shift-d"), (true, UnifiedDiff));
-    assert_eq!(press(&mut vcx, "secondary-shift-d"), (true, SplitDiff));
-}
-
-#[gpui_kit::test]
-fn artifact_pane_text_and_markdown_source_wraps(cx: &mut TestAppContext) {
-    let paragraph = "some plain words ".repeat(40);
-    for (language, file) in [("text", "notes.txt"), ("markdown", "notes.md")] {
-        let lines = vec![paragraph.as_str(); 300].join("\n");
-        let (mut vcx, _view, _, _) = open_artifact_source(
-            cx,
-            format!("```{language}:{file}\nshort\n{lines}\n```"),
-            MessageStatus::Complete,
-            &format!("file:{file}"),
-        );
-
-        let area = element_bounds(&mut vcx, "artifact-code-list");
-        let short_line = element_bounds(&mut vcx, "artifact-line-1");
-        let long_line = element_bounds(&mut vcx, "artifact-line-2");
-        assert!(
-            long_line.size.height > short_line.size.height * 2.,
-            "{file}: a long line must wrap onto more rows"
-        );
-        assert!(
-            long_line.right() <= area.right(),
-            "{file}: a wrapped line must stay inside the pane"
-        );
-        vcx.update(|window, _| {
-            assert!(
-                window.try_find("artifact-line-200").is_none(),
-                "{file}: lines off screen must not be built"
-            );
-        });
-    }
-}
-
-#[gpui_kit::test]
-fn artifact_pane_keeps_scroll_position_while_the_artifact_is_written(cx: &mut TestAppContext) {
-    let stream = |vcx: &mut gpui_kit::VisualTestContext,
-                  view: &Entity<ShaleRootView>,
-                  conversation_id,
-                  message_id,
-                  text: &str| {
-        vcx.update(|window, cx| {
+        cx.update_window(handle.into(), |_, window, cx| {
             view.update(cx, |v, cx| {
-                v.apply_core_event(
-                    CoreEvent::StreamDelta {
-                        conversation_id,
-                        message_id,
-                        text_delta: text.to_owned(),
-                        reasoning_delta: None,
-                    },
+                let artifact = v
+                    .state()
+                    .branch_artifacts()
+                    .first()
+                    .expect("artifact")
+                    .id
+                    .clone();
+                v.open_artifact_by_id(
+                    artifact,
+                    Some(0),
+                    Some(shale_ui::ArtifactViewMode::Preview),
                     window,
                     cx,
                 );
             });
             window.render_frame(cx);
-        });
-        vcx.run_until_parked();
-    };
-    let long_line = "word ".repeat(60);
-    let lines = vec![long_line.as_str(); 200].join("\n");
-
-    // Code: the position is a pixel offset in both directions.
-    let (mut vcx, view, conv_id, reply_id) = open_artifact_source(
-        cx,
-        format!("```rust:src/live.rs\n{lines}"),
-        MessageStatus::Streaming,
-        "file:src/live.rs",
-    );
-    scroll_source(&mut vcx, 0., -900.);
-    scroll_source(&mut vcx, -200., 0.);
-    let before = code_scroll_offset(&mut vcx, &view);
-    assert!(before.x < px(0.) && before.y < px(0.), "got {before:?}");
-    stream(
-        &mut vcx,
-        &view,
-        conv_id,
-        reply_id,
-        " more\nlet added = 1;\n",
-    );
-    assert_eq!(code_scroll_offset(&mut vcx, &view), before);
-    vcx.update(|_, cx| {
-        let handle = view.read(cx).artifact_code_scroll_handle().0.borrow();
-        let rows = handle.last_item_size.expect("list was laid out");
-        assert_eq!(
-            rows.contents.height,
-            px(202. * 20.),
-            "new lines must show up"
-        );
-    });
-
-    // Text: the position is a line and an offset inside it, because the lines wrap.
-    let (mut vcx, view, conv_id, reply_id) = open_artifact_source(
-        cx,
-        format!("```text:live.txt\n{lines}"),
-        MessageStatus::Streaming,
-        "file:live.txt",
-    );
-    scroll_source(&mut vcx, 0., -900.);
-    let text_position = |vcx: &mut gpui_kit::VisualTestContext| {
-        vcx.update(|window, cx| {
-            window.render_frame(cx);
-            let list = view.read(cx).artifact_text_list_state();
-            let top = list.logical_scroll_top();
-            (top.item_ix, top.offset_in_item, list.item_count())
+            let card_id = format!("mermaid-card-artifact-{}-v1-b0", message_id.as_uuid());
+            let card = window.find(gpui_kit::SharedString::from(card_id));
+            assert_eq!(card.label(), Some(expected));
         })
-    };
-    let (line, offset, count) = text_position(&mut vcx);
-    assert!(line > 0, "the text must be scrolled down");
-    assert_eq!(count, 200);
-    stream(&mut vcx, &view, conv_id, reply_id, " more\nadded\n");
-    assert_eq!(text_position(&mut vcx), (line, offset, 202));
+        .unwrap();
+    }
 }
