@@ -45,6 +45,7 @@ On macOS these commands are also in the native menu bar, next to their key equiv
 | Send message | `↵` | `Enter` | Submits the composer or Arena prompt (`submit_on_enter` via `InputEvent::PressEnter`) |
 | Insert newline | `⇧↵` | `Shift+Enter` | Inserts a line break without submitting |
 | Send prompt (global) | `⌘↵` | `Ctrl+Enter` | Registered as `SendPrompt` in `"Shale"` context; submits the active chat or Arena composer |
+| Start / finish dictation | `⌘⇧L` | `Ctrl+Shift+L` | Records into the draft (`ToggleDictation` → `AppCommand::StartDictation` / `StopDictation`); `Esc` discards. See [Voice](VOICE.md) |
 | Stop generation | `⌘.` | `Ctrl+.` | Cancels active chat or Arena streams (`StopGeneration` → `AppCommand::StopGeneration`) |
 
 **MCP tool approvals:** Pending MCP tool calls pause execution and display an inline approval card with the server name, tool name, and pretty-printed JSON arguments. Click **Approve** (`AppCommand::ApproveToolCall`) or **Deny** (`AppCommand::DenyToolCall`) on the card, or press `⌘.` / `Ctrl+.` (`StopGeneration`) to cancel the turn. (Global approve/deny keybindings are not currently bound in `actions.rs`.)

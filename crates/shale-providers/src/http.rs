@@ -342,6 +342,28 @@ pub(crate) fn classify_host(url: &Url) -> HostClass {
     }
 }
 
+/// Returns whether `raw` points at this computer or the local network, by the
+/// same host rules that the chat clients use. Anything unclear counts as hosted.
+#[must_use]
+pub fn is_local_network_url(raw: &str) -> bool {
+    Url::parse(raw.trim()).is_ok_and(|url| {
+        matches!(
+            classify_host(&url),
+            HostClass::Loopback | HostClass::Private
+        )
+    })
+}
+
+/// Like [`is_local_network_url`], but accepts names only when they always mean
+/// this computer. Other local names can resolve to a public address.
+pub(crate) fn is_local_address(raw: &str) -> bool {
+    Url::parse(raw.trim()).is_ok_and(|url| match classify_host(&url) {
+        HostClass::Loopback => true,
+        HostClass::Private => !matches!(url.host(), Some(url::Host::Domain(_))),
+        _ => false,
+    })
+}
+
 fn classify_ip(ip: IpAddr) -> HostClass {
     if is_loopback_ip(ip) {
         HostClass::Loopback
@@ -519,6 +541,12 @@ impl HardenedRequest {
 
     pub(crate) fn json<T: serde::Serialize + ?Sized>(mut self, body: &T) -> Self {
         self.builder = self.builder.json(body);
+        self
+    }
+
+    /// Sends a pre-encoded body. The caller sets the matching `Content-Type`.
+    pub(crate) fn body(mut self, body: Bytes) -> Self {
+        self.builder = self.builder.body(body);
         self
     }
 
@@ -1230,7 +1258,7 @@ async fn read_error_body_capped(
 /// Mid-body transport errors propagate as [`ProviderError::Network`] via
 /// [`from_reqwest`]. Responses exceeding `limit` fail with an explicit
 /// [`ProviderError::Protocol`] size-limit error instead of truncating.
-async fn read_body_strict(
+pub(crate) async fn read_body_strict(
     mut resp: reqwest::Response,
     limit: usize,
     ctx: &ReqCtx<'_>,

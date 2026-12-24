@@ -23,7 +23,7 @@ Shale connects directly from your machine to cloud APIs and local inference runt
 ### OpenAI
 
 - **Configuration**: Open **Settings → Providers → OpenAI**, paste your API key (saved to the OS keychain), or set `OPENAI_API_KEY` in your shell environment.
-- **Endpoints**: Streams `POST {base}/chat/completions` with `stream_options: { "include_usage": true }`. Refreshes models via `GET {base}/models` (filtering out embedding, audio, image-generation, moderation, and legacy instruct IDs).
+- **Endpoints**: Streams `POST {base}/chat/completions` with `stream_options: { "include_usage": true }`. Refreshes models via `GET {base}/models` (filtering out embedding, audio, image-generation, moderation, and legacy instruct IDs). Speech models are listed separately for [dictation and read-aloud](VOICE.md).
 - **Reasoning models (`o1`, `o3`, `o4-mini`, `gpt-5*`, `gpt-6*`)**: Shale automatically switches `max_tokens` → `max_completion_tokens`, omits unsupported `temperature`/`top_p` parameters, and maps Inspector **Reasoning effort** (`low` / `medium` / `high`) to `reasoning_effort`.
 - **Cached token accounting**: `prompt_tokens_details.cached_tokens` is billed at the discounted cached rate in `ModelPricing::estimate_cost_usd`.
 

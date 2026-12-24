@@ -18,8 +18,20 @@ use super::*;
 pub(super) async fn handle_select_preset(state: &Arc<EngineState>, preset_id: PresetId) {
     let store = Arc::clone(&state.store);
     let id_str = preset_id.to_string();
-    match tokio::task::spawn_blocking(move || store.set_setting(ACTIVE_PRESET_SETTING_KEY, &id_str))
-        .await
+    let voice_state = Arc::clone(state);
+    match tokio::task::spawn_blocking(move || {
+        // Before the save, because the window shows the preset as active even
+        // when the save fails.
+        if store.list_presets().is_ok_and(|presets| {
+            presets
+                .iter()
+                .any(|preset| preset.id == preset_id && preset.is_local_only())
+        }) {
+            voice_state.keep_voice_on_local_network();
+        }
+        store.set_setting(ACTIVE_PRESET_SETTING_KEY, &id_str)
+    })
+    .await
     {
         Ok(Ok(())) => state.emit_presets_updated().await,
         Ok(Err(err)) => {
@@ -141,10 +153,13 @@ pub(super) async fn handle_check_for_updates(state: &Arc<EngineState>) {
     }
 }
 
+/// Stores `preferences` with the voice settings the user chose, whatever voice
+/// settings they hold. Returns whether that worked.
 pub(super) async fn handle_save_preferences(
     state: &Arc<EngineState>,
     mut preferences: AppPreferences,
-) {
+) -> bool {
+    preferences.voice = state.chosen_voice_settings();
     preferences.sanitize();
     let listed_by_ui = preferences.always_allow_tools.clone();
     state.bind_always_allow_preferences(&mut preferences);
@@ -160,8 +175,9 @@ pub(super) async fn handle_save_preferences(
         Ok(()) => {
             state.set_cached_preferences(&preferences);
             state.adopt_always_allow_preferences(&preferences);
-            state.emit(CoreEvent::PreferencesLoaded { preferences });
+            state.emit_preferences(preferences);
             state.reevaluate_monthly_spend_guardrail_from_cache();
+            return true;
         }
         Err(err) => {
             state.report_persistence_error("Failed to persist preferences", err);
@@ -170,9 +186,39 @@ pub(super) async fn handle_save_preferences(
             if preferences.always_allow_tools != listed_by_ui {
                 // Windows still show the stale tools as allowed. Correct that list and
                 // leave their other unsaved settings as they are.
-                state.emit(CoreEvent::PreferencesLoaded { preferences });
+                state.emit_preferences(preferences);
             }
         }
+    }
+    false
+}
+
+/// Makes `voice` the user's choice and stores it with the other saved preferences.
+/// The choice stands when that fails, so the old settings are not used any more.
+pub(super) async fn handle_save_voice_settings(
+    state: &Arc<EngineState>,
+    mut voice: shale_core::VoiceConfig,
+) {
+    voice.sanitize();
+    state.choose_voice_settings(voice);
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || {
+        store.get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)
+    })
+    .await
+    {
+        // Adds the choice made above.
+        Ok(Ok(saved)) => {
+            let mut preferences = saved.unwrap_or_else(|| state.current_preferences());
+            preferences.sanitize();
+            if !handle_save_preferences(state, preferences.clone()).await {
+                // Other windows would otherwise still show the old settings.
+                state.emit_preferences(preferences);
+            }
+        }
+        // Saving now would replace every other preference with a default.
+        Ok(Err(err)) => state.report_persistence_error("Failed to save the voice settings", err),
+        Err(err) => tracing::error!(error = %err, "load preferences panicked"),
     }
 }
 
@@ -388,6 +434,12 @@ impl EngineState {
         .await
         {
             Ok(Ok((presets, active_preset_id))) => {
+                if presets
+                    .iter()
+                    .any(|preset| Some(preset.id) == active_preset_id && preset.is_local_only())
+                {
+                    self.keep_voice_on_local_network();
+                }
                 self.emit(CoreEvent::PresetsUpdated {
                     presets,
                     active_preset_id,
@@ -448,6 +500,13 @@ impl EngineState {
         Duration::from_secs(u64::from(
             self.current_preferences().response_header_timeout_secs,
         ))
+    }
+
+    /// Tells every window about the saved `preferences`. The voice settings are the
+    /// ones the user chose, also while they could not be saved.
+    pub(super) fn emit_preferences(&self, mut preferences: AppPreferences) {
+        preferences.voice = self.chosen_voice_settings();
+        self.emit(CoreEvent::PreferencesLoaded { preferences });
     }
 
     pub(super) fn set_cached_preferences(&self, prefs: &AppPreferences) {

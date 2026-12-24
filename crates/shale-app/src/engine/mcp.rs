@@ -686,7 +686,7 @@ async fn prune_saved_always_allow(state: &Arc<EngineState>, is_removed: impl Fn(
             state.preferences_with_saved_always_allow()
         }
     };
-    state.emit(CoreEvent::PreferencesLoaded { preferences });
+    state.emit_preferences(preferences);
 }
 
 /// Runs `work` on the preferences lane, so that it cannot interleave with a
@@ -826,9 +826,7 @@ pub(super) async fn handle_set_tool_always_allow(
         let Some(grant) = grant else {
             // The user has revoked it, or changed the server, since. That change
             // is still in line and saves the result.
-            state.emit(CoreEvent::PreferencesLoaded {
-                preferences: state.preferences_with_saved_always_allow(),
-            });
+            state.emit_preferences(state.preferences_with_saved_always_allow());
             return;
         };
         match grant {
@@ -847,9 +845,7 @@ pub(super) async fn handle_set_tool_always_allow(
                 );
                 // The window already shows the tool as allowed. Put it back to what
                 // is really granted.
-                state.emit(CoreEvent::PreferencesLoaded {
-                    preferences: state.preferences_with_saved_always_allow(),
-                });
+                state.emit_preferences(state.preferences_with_saved_always_allow());
                 return;
             }
         }
@@ -879,7 +875,7 @@ pub(super) async fn handle_set_tool_always_allow(
             state.preferences_with_saved_always_allow()
         }
     };
-    state.emit(CoreEvent::PreferencesLoaded { preferences });
+    state.emit_preferences(preferences);
 }
 
 pub(super) async fn handle_save_mcp_server(state: &Arc<EngineState>, config: McpServerConfig) {

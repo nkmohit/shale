@@ -954,6 +954,34 @@ fn render_message_row(
                     }),
             );
 
+            if !msg.content.trim().is_empty() {
+                let reading = root
+                    .state
+                    .read_aloud
+                    .is_some_and(|reading| reading.message_id == msg_id);
+                let view_read = view.clone();
+                secondary_left = secondary_left.child(
+                    Button::new(("msg-read-aloud", ix))
+                        .ghost()
+                        .xsmall()
+                        .label(if reading {
+                            "Stop reading"
+                        } else {
+                            "Read aloud"
+                        })
+                        .tooltip(if reading {
+                            "Stop reading this message"
+                        } else {
+                            "Read this message aloud"
+                        })
+                        .on_click(move |_, _, cx| {
+                            view_read.update(cx, |this, cx| {
+                                this.toggle_read_aloud(msg_id, cx);
+                            });
+                        }),
+                );
+            }
+
             let view_regen = view.clone();
             secondary_left = secondary_left.child(
                 Button::new(("msg-regen", ix))

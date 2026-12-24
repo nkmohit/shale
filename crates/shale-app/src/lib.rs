@@ -24,6 +24,7 @@ pub mod engine;
 pub mod hotkey;
 pub mod rss;
 pub mod startup;
+pub mod voice;
 pub mod windows_console;
 mod windows_dialog;
 
@@ -48,3 +49,4 @@ pub use hotkey::{
 };
 pub use rss::{format_rss_mb, sample_process_rss_bytes, sample_process_rss_mb};
 pub use shale_mcp::ToolOutputBudget;
+pub use voice::{AudioBackend, AudioClip, AudioError, Recording, native_audio_backend};

@@ -16,6 +16,7 @@ pub mod thread;
 pub mod titlebar;
 mod toast;
 pub mod tool_output_preview;
+mod voice;
 mod web_search;
 
 use std::cell::RefCell;
@@ -52,9 +53,9 @@ use crate::actions::{
     OpenSettings, PasteRaw, PrevArtifactVersion, PrevDiffHunk, RegenerateConversationTitle,
     SelectPreset1, SelectPreset2, SelectPreset3, SelectPreset4, SelectPreset5, SelectPreset6,
     SelectPreset7, SelectPreset8, SelectPreset9, SendPrompt, StopGeneration, ToggleArenaMode,
-    ToggleArtifactPane, ToggleContextBudget, ToggleInspector, ToggleKeyboardCheatSheet,
-    TogglePerfChip, ToggleQuickAsk, ToggleSidebar, ToggleSystemPromptEditor, ToggleTheme, ZoomIn,
-    ZoomOut, ZoomReset,
+    ToggleArtifactPane, ToggleContextBudget, ToggleDictation, ToggleInspector,
+    ToggleKeyboardCheatSheet, TogglePerfChip, ToggleQuickAsk, ToggleSidebar,
+    ToggleSystemPromptEditor, ToggleTheme, ZoomIn, ZoomOut, ZoomReset,
 };
 use crate::state::{
     AppMode, CommandCallback, FrameTimingTracker, InChatFindField, InChatFindMatch, McpBlankValue,
@@ -171,6 +172,7 @@ pub struct ShaleRootView {
     pub(crate) knowledge_embed_model_input: Entity<InputState>,
     pub(crate) web_search_url_input: Entity<InputState>,
     pub(crate) web_search_key_input: Entity<InputState>,
+    pub(crate) voice_inputs: voice::VoiceInputs,
     pub(crate) import_path_input: Entity<InputState>,
     pub(crate) external_config_path_input: Entity<InputState>,
     pub(crate) export_path_input: Entity<InputState>,
@@ -239,6 +241,7 @@ pub struct ShaleRootView {
 
 impl Drop for ShaleRootView {
     fn drop(&mut self) {
+        self.cancel_dictation();
         if self.state.quick_ask.is_streaming || self.state.quick_ask.active_request_id.is_some() {
             let request_id = self.state.quick_ask.active_request_id.take();
             self.state.quick_ask.is_streaming = false;
@@ -445,6 +448,7 @@ impl ShaleRootView {
                 .placeholder("Enter API key")
                 .masked(true)
         });
+        let voice_inputs = voice::VoiceInputs::new(&state.voice, window, cx);
         let import_path_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(
                 "/path/to/export.json (ChatGPT, Claude, Cherry, Open WebUI, MD, JSONL)",
@@ -540,6 +544,16 @@ impl ShaleRootView {
         )];
 
         let mut subscriptions = Vec::new();
+
+        // A recording ends with its window. `Drop` alone is too late: the event
+        // bridge holds this view until its next event or tick.
+        let this_window = window.window_handle().window_id();
+        let this_view = cx.weak_entity();
+        subscriptions.push(cx.on_window_closed(move |cx, closed_window| {
+            if closed_window == this_window {
+                let _ = this_view.update(cx, |this, _| this.cancel_dictation());
+            }
+        }));
 
         // Sidebar filter sync
         subscriptions.push(cx.subscribe_in(
@@ -1014,6 +1028,7 @@ impl ShaleRootView {
             knowledge_embed_model_input,
             web_search_url_input,
             web_search_key_input,
+            voice_inputs,
             import_path_input,
             external_config_path_input,
             export_path_input,
@@ -1136,7 +1151,13 @@ impl ShaleRootView {
             }
             return;
         }
+        let previous_chat = self.state.active_conversation_id();
         let mut effect = self.state.apply_core_event(event);
+        // Covers every way to end up in another chat, including deletion. A window
+        // without a chat that gets its first one keeps its draft and dictation.
+        if previous_chat.is_some() && self.state.active_conversation_id() != previous_chat {
+            self.cancel_dictation();
+        }
         if let Some(text) = effect.restore_composer_text.take() {
             self.replace_composer_text(text, window, cx);
         }
@@ -1246,6 +1267,12 @@ impl ShaleRootView {
                 self.web_search_url_input
                     .update(cx, |s, cx| s.set_value(url, window, cx));
             }
+        }
+        if effect.sync_voice {
+            self.voice_inputs.sync(&self.state.voice, window, cx);
+        }
+        if let Some(transcript) = effect.insert_dictation {
+            self.insert_dictation(&transcript, window, cx);
         }
         if effect.sync_provider_urls {
             self.sync_provider_url_widgets(window, cx);
@@ -4482,6 +4509,7 @@ impl ShaleRootView {
     ) -> ConversationId {
         let conversation_id = ConversationId::new();
         if !self.state.standalone_quick_ask {
+            self.discard_dictation_when_leaving_chat(Some(conversation_id));
             self.state.pending_conversation_id = Some(conversation_id);
             self.state.highlighted_message_id = None;
             self.active_prompt_vars = None;
@@ -5076,6 +5104,7 @@ impl ShaleRootView {
             self.state.highlighted_message_id = None;
             self.active_prompt_vars = None;
         }
+        self.discard_dictation_when_leaving_chat(Some(conv_id));
         self.emit_command(AppCommand::SelectConversation {
             conversation_id: conv_id,
         });
@@ -5705,6 +5734,7 @@ impl ShaleRootView {
 
     pub(crate) fn create_new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_quick_ask_state(cx);
+        self.discard_dictation_when_leaving_chat(None);
         self.active_prompt_vars = None;
         self.state.mode = AppMode::Chat;
         self.state.active_tree = None;
@@ -6423,6 +6453,9 @@ impl Render for ShaleRootView {
             .on_action(cx.listener(|this, _: &AttachFile, window, cx| {
                 this.prompt_attach_files(window, cx);
             }))
+            .on_action(cx.listener(|this, _: &ToggleDictation, window, cx| {
+                this.toggle_dictation(window, cx);
+            }))
             .on_action(cx.listener(|this, _: &PasteRaw, window, cx| {
                 this.paste_raw_into_composer(window, cx);
             }))
@@ -6495,6 +6528,11 @@ impl Render for ShaleRootView {
                 this.state.active_thread_menu_id = None;
                 if this.state.in_chat_find_open {
                     this.close_in_chat_find_state(cx);
+                }
+                if !dismissed_transient && this.cancel_dictation() {
+                    // Keep typing focus: only the recording was dismissed.
+                    cx.notify();
+                    return;
                 }
                 if !dismissed_transient && this.state.editing_message_id.is_some() {
                     this.cancel_edit_and_branch(window, cx);

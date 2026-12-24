@@ -8,6 +8,7 @@
 //! is scrubbed of credentials and URL query strings.
 
 pub mod anthropic;
+pub mod audio;
 pub mod catalog;
 pub mod coalesce;
 pub mod config_import;
@@ -34,7 +35,8 @@ use std::sync::Arc;
 use shale_core::provider::{ProviderConfig, ProviderKind, SecretKey};
 
 pub use anthropic::AnthropicProvider;
-pub use catalog::{anthropic_fallback_catalog, gemini_fallback_catalog};
+pub use audio::{MAX_TRANSCRIPTION_UPLOAD_BYTES, OpenAiAudioClient};
+pub use catalog::{anthropic_fallback_catalog, audio_model_capability, gemini_fallback_catalog};
 pub use coalesce::{
     CoalesceConfig, CoalescedDelta, CoalescedEvent, CoalescedStream, DEFAULT_COALESCE_WINDOW,
     StreamSummary, coalesce_stream,
@@ -60,7 +62,8 @@ pub use gemini::{
 };
 pub use html_text::strip_html_to_text;
 pub use http::{
-    DnsPolicy, HttpClientPool, ValidatingDnsResolver, is_blocked_ip, is_loopback_ip, is_private_ip,
+    DnsPolicy, HttpClientPool, ValidatingDnsResolver, is_blocked_ip, is_local_network_url,
+    is_loopback_ip, is_private_ip,
 };
 pub use local_detect::{
     LM_STUDIO_PROBE_BASE, LOCAL_PROBE_TIMEOUT, LocalDetectionReport, LocalServerProbe,

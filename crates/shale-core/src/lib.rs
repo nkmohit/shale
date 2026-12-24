@@ -26,6 +26,7 @@ pub mod text;
 pub mod theme;
 pub mod tokens;
 pub mod tree;
+pub mod voice;
 pub mod web_search;
 
 pub use analytics::{CostPeriod, CostSummary, ModelCostBreakdown, SearchHit};
@@ -66,7 +67,7 @@ pub use events::{
 pub use filename::{ascii_fallback_file_name, export_filename_stem, portable_file_name};
 pub use ids::{
     ArenaSessionId, AttachmentId, ConversationId, FolderId, MessageId, PresetId, ProviderId,
-    ToolCallId, WindowId,
+    ToolCallId, VoiceSessionId, WindowId,
 };
 pub use markdown::{
     MarkdownBlock, MarkdownBlockKind, RichBlock, split_frozen_and_tail, split_markdown_blocks,
@@ -121,6 +122,11 @@ pub use tokens::{
 pub use tree::{
     Attachment, AttachmentKind, Conversation, ConversationTree, Folder, InChatMatch, Message,
     MessageStatus, Role, SubtreeNode,
+};
+pub use voice::{
+    AudioCapability, DEFAULT_SPEECH_MODEL, DEFAULT_SPEECH_VOICE, DEFAULT_TRANSCRIPTION_MODEL,
+    DictationStatus, MAX_SPEECH_CHUNK_CHARS, ReadAloudStatus, SpeechEngine, VoiceConfig,
+    audio_api_base_url, dictation_insertion, speakable_text, split_speech_chunks,
 };
 pub use web_search::{
     BUILTIN_WEB_SERVER_ID, WEB_FETCH_TOOL, WEB_SEARCH_TOOL, WebSearchBackend, WebSearchConfig,

@@ -1380,6 +1380,7 @@ impl ShaleRootView {
                                     ),
                             )
                             .child(web_toggle)
+                            .child(self.render_dictation_button(window, cx))
                             .child(
                                 div()
                                     .id("composer-model-picker")

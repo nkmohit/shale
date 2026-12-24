@@ -44,13 +44,18 @@ use super::settings::{
     dispatch_hotkey_command, handle_acknowledge_startup_notice, handle_check_for_updates,
     handle_delete_preset, handle_delete_prompt_template, handle_import_prompt_templates,
     handle_import_zed_theme, handle_record_prompt_template_use, handle_save_preferences,
-    handle_save_preset, handle_save_prompt_template, handle_select_preset,
+    handle_save_preset, handle_save_prompt_template, handle_save_voice_settings,
+    handle_select_preset,
 };
 use super::streaming::dispatch_stop_generation;
 use super::titles::handle_regenerate_title;
 use super::turns::{
     EditAndBranchParams, RegenerateParams, SendMessageParams, handle_edit_and_branch,
     handle_regenerate, handle_send_message,
+};
+use super::voice::{
+    dispatch_cancel_dictation, dispatch_list_audio_models, dispatch_read_aloud,
+    dispatch_start_dictation, dispatch_stop_dictation, dispatch_stop_read_aloud,
 };
 use super::web_tools::handle_set_web_search_key;
 
@@ -605,6 +610,12 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
                 handle_acknowledge_startup_notice(&s, id).await;
             });
         }
+        AppCommand::SaveVoiceSettings { voice } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Preferences, async move {
+                handle_save_voice_settings(&s, voice).await;
+            });
+        }
         AppCommand::SelectPreset { preset_id } => {
             let s = Arc::clone(state);
             state.enqueue_lane(LaneKey::Presets, async move {
@@ -731,6 +742,38 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
                 )
                 .await;
             });
+        }
+        AppCommand::StartDictation {
+            session_id,
+            local_network_only,
+        } => {
+            dispatch_start_dictation(state, session_id, local_network_only);
+        }
+        AppCommand::StopDictation {
+            session_id,
+            local_network_only,
+        } => {
+            dispatch_stop_dictation(state, session_id, local_network_only);
+        }
+        AppCommand::CancelDictation { session_id } => {
+            dispatch_cancel_dictation(state, session_id);
+        }
+        AppCommand::ReadAloud {
+            session_id,
+            message_id,
+            content,
+            local_network_only,
+        } => {
+            dispatch_read_aloud(state, session_id, message_id, content, local_network_only);
+        }
+        AppCommand::StopReadAloud { session_id } => {
+            dispatch_stop_read_aloud(state, session_id);
+        }
+        AppCommand::ListAudioModels {
+            endpoint_url,
+            capability,
+        } => {
+            dispatch_list_audio_models(state, endpoint_url, capability);
         }
     }
 }

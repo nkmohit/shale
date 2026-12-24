@@ -4295,6 +4295,7 @@ impl ShaleRootView {
             ("Quick Ask Spotlight", current_shortcut_label.as_str()),
             ("New Conversation", platform_shortcut("⌘N", "Ctrl+N")),
             ("Send Prompt", send_shortcut),
+            ("Dictate", platform_shortcut("⌘⇧L", "Ctrl+Shift+L")),
             ("Slash Commands & Prompt Library", "/"),
             (
                 "Toggle System Prompt Editor",
@@ -4923,6 +4924,8 @@ impl ShaleRootView {
                         )
                     })
             })
+            // Last, because it is by far the tallest card of the page.
+            .child(self.render_voice_settings(cx))
     }
 
     fn render_settings_data(
