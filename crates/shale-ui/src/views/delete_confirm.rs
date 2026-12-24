@@ -313,7 +313,7 @@ impl ShaleRootView {
                     .a11y_static_text(message.clone())
                     .text_size(px(12.5))
                     .text_color(p.muted_foreground)
-                    .child(message.clone()),
+                    .child(message),
             )
             .child(
                 h_flex()
