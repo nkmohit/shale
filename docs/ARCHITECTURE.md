@@ -11,7 +11,7 @@ The Cargo workspace is partitioned into seven crates with explicit dependency bo
 | Crate | Responsibility | Allowed I/O & Dependencies | Isolation Invariant |
 | --- | --- | --- | --- |
 | `shale-core` | Domain models (`ConversationTree`, `Message`, `ProviderConfig`, `SecretKey`, `McpServerConfig`, `ToolCallRecord`, `ArenaSession`, `AssistantPreset`, `ShaleThemeTokens` + 8 built-in palettes, `AppCommand`, `CoreEvent`, pricing, Zed theme importer) | Pure Rust (`chrono`, `serde`, `serde_json`, `thiserror`, `uuid`) | Zero UI, HTTP, SQLite, filesystem, or process dependencies |
-| `shale-store` | Single-file SQLite WAL + FTS5 database (Schema V1–V8), Local Folder Knowledge Base (`crates/shale-store/src/knowledge/`: incremental indexing, `.gitignore`/`.shaleignore`, secret redaction, built-in lexical BM25 + 256-dim `i8` feature-hashed vectors with optional neural semantic embeddings via `KnowledgeEmbedder`, RRF search, `[1]` citations), full-text conversation search, cost aggregation, Markdown/JSON export, 8-format Universal Migration Suite (`crates/shale-store/src/importers/` + streaming ChatGPT `conversations.json` importer), `SecretStore` (`KeyringSecretStore` & `MemorySecretStore`) | Local disk (SQLite, read-only knowledge folder traversal), OS keychain (`keyring` behind `system-keyring` feature) | Never stores raw API keys or MCP secret env/headers in SQLite, FTS5, or exports |
+| `shale-store` | Single-file SQLite WAL + FTS5 database (Schema V1–V9), Local Folder Knowledge Base (`crates/shale-store/src/knowledge/`: incremental indexing, `.gitignore`/`.shaleignore`, secret redaction, built-in lexical BM25 + 256-dim `i8` feature-hashed vectors with optional neural semantic embeddings via `KnowledgeEmbedder`, RRF search, `[1]` citations), full-text conversation search, cost aggregation, Markdown/JSON export, 8-format Universal Migration Suite (`crates/shale-store/src/importers/` + streaming ChatGPT `conversations.json` importer), `SecretStore` (`KeyringSecretStore` & `MemorySecretStore`) | Local disk (SQLite, read-only knowledge folder traversal), OS keychain (`keyring` behind `system-keyring` feature) | Never stores raw API keys or MCP secret env/headers in SQLite, FTS5, or exports |
 | `shale-providers` | Streaming SSE clients for OpenAI, Anthropic, Google Gemini, OpenRouter, Ollama, LM Studio, and custom OpenAI-compatible endpoints; 29 curated `ProviderPreset` entries and 8 local runtime auto-discovery; 5 external IDE/app config importers (`config_import.rs`); byte-safe SSE & `<think>` parser; 8 ms frame coalescer; opt-in `UpdateChecker` with pure-Rust FIPS 180-4 SHA-256 verification | Outbound HTTP/HTTPS (`reqwest` with `rustls-tls`, no response compression) | Reads credentials via `SecretKey::expose()` only at header build time; zero UI/SQLite deps |
 | `shale-mcp` | Model Context Protocol (JSON-RPC 2.0) client over stdio and Streamable HTTP, server lifecycle manager, explicit deny-by-default tool approval gate | Local child processes (`tokio::process`), HTTP/HTTPS (`reqwest`) | Never executes `tools/call` without an explicit `Pending` → `Approved` transition; clears child env |
 | `shale-ui` | GPUI views: title bar, virtualized sidebar, `MessageScroller` chat timeline, Markdown/code renderer, composer, 4-column Arena, Quick Ask overlay, Command Palette, Inspector & branch map, Settings | `gpui-kit` + `shale-core` only | Zero network, SQLite, or disk I/O; communicates exclusively via `AppCommand` / `CoreEvent` |
@@ -33,13 +33,49 @@ The `shale` desktop binary includes a zero-dependency command-line parser (`shal
 
 | Flag | Syntax | Behavior |
 | --- | --- | --- |
-| Custom database | `--db <PATH>` or `--db=<PATH>` | Opens a custom SQLite database file (or `:memory:` for ephemeral sessions). Defaults to `<data_local_dir>/shale/shale.db` via `default_db_path()`. |
+| Custom database | `--db <PATH>` or `--db=<PATH>` | Opens a custom SQLite database file (or `:memory:` for ephemeral sessions). Defaults to `<data_local_dir>/shale/shale.db` on most systems via `default_db_path()` (see [Database Location](#database-location)). |
 | Quick Ask window | `--quick-ask` | Launches directly into the borderless, centered 680 px Quick Ask floating window. |
 | Showcase seeding | `--demo-seed` | Seeds showcase conversations on startup when the database is empty. |
 | Usage help | `-h`, `--help` | Prints CLI usage text and exits cleanly (`CliAction::PrintHelp`). |
 | Version info | `-V`, `--version` | Prints `shale <CARGO_PKG_VERSION>` and exits (`CliAction::PrintVersion`). |
 
-On Windows, release builds are GUI-subsystem executables, so launching Shale opens no console window. `--help`, `--version`, argument errors and startup failures attach to the launching terminal just before they print. The shell does not wait for a GUI program, so this text can appear after the next prompt. A running app stays detached from the terminal, so that closing it cannot skip the clean shutdown. To capture logs from a release build, redirect stderr, for example `shale.exe 2> shale.log`. Debug builds keep the console.
+### Diagnostics and Fatal Startup Errors (`shale-app/src/diagnostics/`, `shale-app/src/startup.rs`)
+
+Launches from Finder, the Start menu, or a `.desktop` file have no visible terminal output, so Shale also writes to `<data_local_dir>/shale/logs/` (`%LOCALAPPDATA%` on Windows). If that folder is not writable it uses `<cache_dir>/shale/logs/`, and `SHALE_LOG_DIR` overrides both.
+
+- `shale.log` receives `INFO` and above from Shale's own crates and rotates at 2 MiB (two older files are kept). The console log goes to stdout instead: it covers every crate, follows `RUST_LOG` (default `info`), and is not redacted. `RUST_LOG` does not affect the file.
+- `crash-<UTC time>-<pid>-<n>.log` is written for each panic (at most 5 per process and 10 in total) with the thread, source location, and backtrace.
+- Text fields are withheld unless `diagnostics/log_file.rs` lists them, errors are reduced to their leading description, and panic messages formatted at runtime are dropped, because any of these can quote conversation text or a credential.
+
+All build profiles use `panic = "unwind"`. A panic in an engine task ends only that task: the engine shows a notification naming the crash report, an interrupted response keeps its text and ends with `CoreEvent::StreamError`, and `Store` rolls back an open transaction. A panic on the UI thread still ends the app, after the crash report is written.
+
+When the database, demo data, or Tokio runtime cannot be set up, `prepare_startup` writes the error to stderr and `shale.log` and passes it to a `StartupErrorPresenter`, which opens a small window with an **Open data folder** button. The process then exits with status 1.
+
+On Windows, release builds are GUI-subsystem executables, so launching Shale opens no console window. `--help`, `--version`, argument errors and startup failures attach to the launching terminal just before they print. The shell does not wait for a GUI program, so this text can appear after the next prompt. A running app stays detached from the terminal, so that closing it cannot skip the clean shutdown. To read the logs of a release build, open `shale.log` in the folder described above. Debug builds keep the console.
+
+### Database Location
+
+| Platform | Default path |
+| --- | --- |
+| Windows | `%LOCALAPPDATA%\shale\shale.db` |
+| Windows, roaming, mandatory or temporary profile | `%APPDATA%\shale\shale.db` |
+| macOS | `~/Library/Application Support/shale/shale.db` |
+| Linux | `$XDG_DATA_HOME/shale/shale.db`, or `~/.local/share/shale/shale.db` |
+
+Windows can delete `%LOCALAPPDATA%` at sign-out when the profile is roaming, mandatory or temporary, so the only copy of the history must not be there. `shale-store/src/profile.rs` asks Windows for the profile type (`GetProfileType`) at every start. If the type changes, the database moves to the default for the new type.
+
+**Moving an existing database.** Earlier Windows builds always used `%APPDATA%\shale\shale.db`. On startup without `--db`, `shale-store/src/relocate.rs` looks at the default location and at the other one:
+
+- **Only the other one has a database:** Shale checkpoints it, closes it, and renames it to the default location. If it is on another volume or a network share, Shale copies it, compares the copy, and keeps the original as `shale.db.before-move`. That file is never updated and can be deleted by hand. If a computer later has no database at all, Shale copies this file back and says so.
+- **Both have one:** Shale uses the default location, leaves the other untouched, and shows a notice with its path at every start until the notice is dismissed. If the one at the default location has no chats, Shale renames it to `shale.db.set-aside.<id>` and moves the other one in.
+- **The other location cannot be read,** for example because a server is offline: Shale opens a default database that has chats, and shows a notice if it has never been able to check the other location. If there are no chats at the default location, Shale does not start and does not create a database. It explains the problem and offers to try again.
+- **The move fails,** for example because an older Shale has the file open: Shale uses the database where it is and tries again at the next launch.
+
+Shale never deletes a database in this process. A lock on `shale.db.move-lock` makes a second start wait until the first has opened the database.
+
+**Going back to an older version.** Versions that only know `%APPDATA%` would open a new, empty database there. Start them with the current file instead: `shale.exe --db "%LOCALAPPDATA%\shale\shale.db"`. This works only if the newer version has not upgraded the database schema, because older versions refuse a newer schema. Make a copy of the file before you update if you may want to go back. Chats that an older version wrote to `%APPDATA%` stay in that file. After the next update Shale shows its path, and `--db` with that path opens it.
+
+SQLite's WAL mode is unsafe on network filesystems, so Shale warns when the database is on a UNC path. Mapped network drives are not detected.
 
 ---
 
@@ -114,7 +150,7 @@ Every conversation is stored as a rooted tree (`shale_core::tree::ConversationTr
 
 ## Security & Local-First Storage Architecture
 
-### Single SQLite WAL + FTS5 Database (Schema Migrations V1–V8)
+### Single SQLite WAL + FTS5 Database (Schema Migrations V1–V9)
 
 All user data—conversations, full branch histories, folders, presets, provider metadata, MCP server definitions, Arena sessions, settings, and local knowledge indexes—is persisted in a single local SQLite file (bundled `rusqlite`):
 
@@ -141,6 +177,8 @@ All user data—conversations, full branch histories, folders, presets, provider
   - **V6 (`perf_sidebar_and_cost_indexes`)**: Sidebar summary columns on `conversations`, `status` and token-count columns on `messages`, and partial indexes for startup recovery and cost aggregation.
   - **V7 (`knowledge_semantic_embeddings`)**: The optional `semantic_vector_blob` and `semantic_model` columns on `knowledge_chunks` described above.
   - **V8 (`prompt_templates`)**: The `prompt_templates` table, which stores the `/` slash-command prompt template library.
+  - **V9 (`fts_unspaced_scripts`)**: Indexes text in scripts written without spaces (Chinese, Japanese, Thai, …) and Hangul one character per token in `messages_fts`, so a word inside a sentence can be found. The triggers call the application-defined SQL function `shale_fts_text` (`crates/shale-store/src/fts_text.rs`), and `Store::search_messages` splits query phrases the same way. `migrations::run` registers the function, so any other connection (the `sqlite3` shell, or a Shale window of an older version that is still open during the update) can read the database but cannot insert messages or change their content or status. Quit every Shale window before updating.
+    - The migration itself only swaps the triggers. Messages stored earlier are re-indexed in the background after startup, newest first, in short transactions (`Store::reindex_unspaced_text_batch`). The `app_settings` key `search.unspaced_reindex_before` records the remaining range, so an interrupted run resumes at the next launch. Until it finishes, searches may miss older messages. The engine sends `CoreEvent::SearchIndexStatusChanged` to every window, so Global Search says that results may be incomplete, shows the progress, and repeats the open search at the end. Rows not converted yet are also searched for the text as written, so words that version 8 found stay findable.
 - User search input is sanitized and quoted before reaching FTS5 so punctuation or operators (`"`, `*`, `-`, `:`, `OR`, `NEAR(`) never trigger `fts5: syntax error`.
 
 ### OS Keychain Secret Isolation

@@ -13,6 +13,7 @@ pub mod client;
 pub mod context;
 pub mod error;
 pub mod http;
+mod http_stream;
 pub mod jsonrpc;
 pub mod manager;
 pub mod output;

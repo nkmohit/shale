@@ -13,12 +13,15 @@
 pub mod db;
 pub mod error;
 pub mod export;
+mod fts_text;
 pub mod import_chatgpt;
 pub mod importers;
 pub mod integrity;
 pub mod knowledge;
 pub mod migrations;
 pub mod pdf;
+mod profile;
+pub mod relocate;
 pub mod repo;
 pub mod search;
 pub mod secrets;
@@ -49,7 +52,11 @@ pub use knowledge::{
     format_cited_context, format_external_prompt, format_external_resource, normalize_f32_vector,
     quantize_embedding,
 };
-pub use search::{SNIPPET_CLOSE, SNIPPET_OPEN};
+pub use relocate::{
+    DefaultDatabase, DefaultDatabaseStatus, PreparedDatabase, is_windows_network_path,
+    prepare_default_database, record_former_location_check,
+};
+pub use search::{ReindexBatch, SNIPPET_CLOSE, SNIPPET_OPEN};
 pub use secrets::{MemorySecretStore, default_secret_store};
 
 #[cfg(feature = "system-keyring")]

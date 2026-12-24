@@ -386,6 +386,25 @@ pub trait Transport: Send + Sync + 'static {
     /// Records the negotiated protocol version (sent as a header over HTTP).
     fn set_protocol_version(&self, _version: &str) {}
 
+    /// Starts receiving server messages that belong to no request. Called
+    /// after each handshake in which the server advertised `listChanged`.
+    ///
+    /// Only Streamable HTTP needs this; other transports are always listening.
+    fn open_server_stream(self: Arc<Self>) {}
+
+    /// Stops what [`Self::open_server_stream`] started. Unlike after a
+    /// shutdown, the stream can be opened again. Called after each handshake
+    /// in which the server did not advertise `listChanged`.
+    fn stop_server_stream(&self) {}
+
+    /// Closes the stream while the server cannot be reached. Does nothing if
+    /// [`Self::open_server_stream`] was not called.
+    fn pause_server_stream(&self) {}
+
+    /// Reopens a paused stream, because the server answered again. Does
+    /// nothing if the stream is not paused.
+    fn resume_server_stream(self: Arc<Self>) {}
+
     /// Gracefully terminates the connection. Idempotent.
     async fn shutdown(&self);
 
