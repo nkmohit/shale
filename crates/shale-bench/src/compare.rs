@@ -22,9 +22,9 @@ use std::collections::HashMap;
 use std::ffi::OsString;
 use std::fmt::Write as _;
 use std::fs;
-use std::io::{ErrorKind, Read};
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -34,7 +34,8 @@ use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 
 use crate::hardware::{
-    HardwareInfo, collect_process_tree_pids, sample_process_tree_memory, terminate_process_tree,
+    HardwareInfo, collect_proc_fs_tree_pids, parse_process_tree_pids, process_table_queries,
+    sample_process_tree_memory, terminate_process_tree,
 };
 use crate::seed::{
     DEFAULT_SEED, SeedConfig, SeedPreset, export_chatgpt_json, export_portable_json,
@@ -755,7 +756,7 @@ fn append_path_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
-fn copy_sqlite_with_sidecars(src: &Path, dst: &Path) -> Result<()> {
+pub(crate) fn copy_sqlite_with_sidecars(src: &Path, dst: &Path) -> Result<()> {
     if let Some(parent) = dst.parent()
         && !parent.as_os_str().is_empty()
     {
@@ -763,7 +764,7 @@ fn copy_sqlite_with_sidecars(src: &Path, dst: &Path) -> Result<()> {
     }
     fs::copy(src, dst).with_context(|| {
         format!(
-            "failed copying seeded SQLite {} to {}",
+            "failed copying SQLite database {} to {}",
             src.display(),
             dst.display()
         )
@@ -1225,6 +1226,23 @@ enum WindowProbeOutcome {
     Mapped(&'static str),
     NotMapped,
     Unavailable,
+    TimedOut,
+    Aborted,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct StartupWaitResult {
+    startup_ms: Option<f64>,
+    readiness_signal: &'static str,
+}
+
+#[derive(Debug)]
+enum TimedCommandOutcome {
+    Completed { status: ExitStatus, stdout: Vec<u8> },
+    NotFound,
+    TimedOut,
+    Aborted,
+    SpawnFailed,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1279,52 +1297,23 @@ fn execute_single_app_run(
     } else {
         Duration::from_millis(25)
     };
-    let mut next_window_probe = t0 + window_probe_interval;
-    let mut window_probe_enabled = !ready_only && native_window_probe_possible();
+    let window_probe_enabled = !ready_only && native_window_probe_possible();
 
-    let mut startup_ms: Option<f64> = None;
-    let mut readiness_signal = "unverified-timeout";
-
-    while t0.elapsed() < timeout {
-        // Fast syscall-only check: zero subprocess spawning while polling SHALE_BENCH_READY_FILE.
-        if launch.ready_file.exists() {
-            startup_ms = Some(t0.elapsed().as_secs_f64() * 1_000.0);
-            readiness_signal = "ready-file-signal";
-            break;
-        }
-
-        if let Some(status) = child
-            .try_wait()
-            .context("failed polling child process status")?
-        {
-            bail!(
-                "application '{}' exited prematurely during {} startup on run {} with status {}",
-                app.name,
-                phase.as_str(),
-                run_index,
-                status
-            );
-        }
-
-        let now = Instant::now();
-        if window_probe_enabled && now >= next_window_probe {
-            match check_native_window_mapped(root_pid) {
-                WindowProbeOutcome::Mapped(signal) => {
-                    startup_ms = Some(t0.elapsed().as_secs_f64() * 1_000.0);
-                    readiness_signal = signal;
-                    break;
-                }
-                WindowProbeOutcome::NotMapped => {
-                    next_window_probe = Instant::now() + window_probe_interval;
-                }
-                WindowProbeOutcome::Unavailable => {
-                    window_probe_enabled = false;
-                }
-            }
-        }
-
-        thread::sleep(Duration::from_millis(2));
-    }
+    let StartupWaitResult {
+        startup_ms,
+        readiness_signal,
+    } = wait_for_startup_readiness(
+        app,
+        phase,
+        run_index,
+        &mut child,
+        &launch.ready_file,
+        t0,
+        timeout,
+        window_probe_enabled,
+        window_probe_interval,
+        check_native_window_mapped,
+    )?;
 
     // Wait for idle settle so child/renderer/GPU helper processes reach steady-state RSS.
     if settle_ms > 0 {
@@ -1385,6 +1374,210 @@ fn execute_single_app_run(
     })
 }
 
+#[allow(clippy::too_many_arguments)]
+fn wait_for_startup_readiness<F>(
+    app: &ResolvedAppInfo,
+    phase: LaunchPhase,
+    run_index: usize,
+    child: &mut Child,
+    ready_file: &Path,
+    t0: Instant,
+    timeout: Duration,
+    mut window_probe_enabled: bool,
+    window_probe_interval: Duration,
+    mut probe_window: F,
+) -> Result<StartupWaitResult>
+where
+    F: FnMut(u32, Instant, &mut dyn FnMut() -> bool) -> WindowProbeOutcome,
+{
+    let root_pid = child.id();
+    let deadline = t0 + timeout;
+    let mut next_window_probe = t0 + window_probe_interval;
+
+    let mut startup_ms: Option<f64> = None;
+    let mut readiness_signal = "unverified-timeout";
+
+    while Instant::now() < deadline {
+        // Fast syscall-only check: zero subprocess spawning while polling SHALE_BENCH_READY_FILE.
+        if ready_file.exists() {
+            startup_ms = Some(t0.elapsed().as_secs_f64() * 1_000.0);
+            readiness_signal = "ready-file-signal";
+            break;
+        }
+
+        if let Some(status) = child
+            .try_wait()
+            .context("failed polling child process status")?
+        {
+            bail!(
+                "application '{}' exited prematurely during {} startup on run {} with status {}",
+                app.name,
+                phase.as_str(),
+                run_index,
+                status
+            );
+        }
+
+        let now = Instant::now();
+        if window_probe_enabled && now >= next_window_probe && now < deadline {
+            let mut premature_exit: Option<ExitStatus> = None;
+            let mut poll_error: Option<std::io::Error> = None;
+            let outcome = {
+                let mut should_abort = || {
+                    if ready_file.exists() {
+                        return true;
+                    }
+                    match child.try_wait() {
+                        Ok(Some(status)) => {
+                            premature_exit = Some(status);
+                            true
+                        }
+                        Ok(None) => false,
+                        Err(err) => {
+                            poll_error = Some(err);
+                            true
+                        }
+                    }
+                };
+                probe_window(root_pid, deadline, &mut should_abort)
+            };
+
+            if let Some(err) = poll_error {
+                return Err(err).context("failed polling child process status");
+            }
+            if let Some(status) = premature_exit {
+                bail!(
+                    "application '{}' exited prematurely during {} startup on run {} with status {}",
+                    app.name,
+                    phase.as_str(),
+                    run_index,
+                    status
+                );
+            }
+            if ready_file.exists() {
+                startup_ms = Some(t0.elapsed().as_secs_f64() * 1_000.0);
+                readiness_signal = "ready-file-signal";
+                break;
+            }
+
+            match outcome {
+                WindowProbeOutcome::Mapped(signal) => {
+                    startup_ms = Some(t0.elapsed().as_secs_f64() * 1_000.0);
+                    readiness_signal = signal;
+                    break;
+                }
+                WindowProbeOutcome::NotMapped => {
+                    next_window_probe = Instant::now() + window_probe_interval;
+                }
+                WindowProbeOutcome::Unavailable => {
+                    window_probe_enabled = false;
+                }
+                WindowProbeOutcome::TimedOut => {
+                    break;
+                }
+                WindowProbeOutcome::Aborted => {}
+            }
+        }
+
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            break;
+        }
+        thread::sleep(remaining.min(Duration::from_millis(2)));
+    }
+
+    Ok(StartupWaitResult {
+        startup_ms,
+        readiness_signal,
+    })
+}
+
+/// Runs a probe helper subprocess bounded to `deadline`, killing and synchronously reaping
+/// the child process immediately if `deadline` expires or `should_abort()` returns `true`.
+///
+/// Stdout is captured through an anonymous temporary file rather than a fixed-size OS pipe
+/// so large probe output cannot deadlock while waiting, and reading/cleanup never blocks on
+/// lingering inherited pipe descriptors.
+fn run_command_with_deadline(
+    cmd: &mut Command,
+    deadline: Instant,
+    should_abort: &mut dyn FnMut() -> bool,
+) -> TimedCommandOutcome {
+    if should_abort() {
+        return TimedCommandOutcome::Aborted;
+    }
+    if Instant::now() >= deadline {
+        return TimedCommandOutcome::TimedOut;
+    }
+
+    let Ok(mut stdout_file) = tempfile::tempfile() else {
+        return TimedCommandOutcome::SpawnFailed;
+    };
+    let Ok(child_stdout) = stdout_file.try_clone() else {
+        return TimedCommandOutcome::SpawnFailed;
+    };
+
+    let child = match cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::from(child_stdout))
+        .stderr(Stdio::null())
+        .spawn()
+    {
+        Ok(child) => child,
+        Err(err) if err.kind() == ErrorKind::NotFound => return TimedCommandOutcome::NotFound,
+        Err(_) => return TimedCommandOutcome::SpawnFailed,
+    };
+
+    struct ChildReaper(Option<Child>);
+    impl ChildReaper {
+        fn reap(&mut self) {
+            if let Some(mut child) = self.0.take() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+    }
+    impl Drop for ChildReaper {
+        fn drop(&mut self) {
+            self.reap();
+        }
+    }
+
+    let mut guard = ChildReaper(Some(child));
+
+    loop {
+        match guard.0.as_mut().expect("probe child present").try_wait() {
+            Ok(Some(status)) => {
+                guard.0 = None;
+                let mut stdout = Vec::new();
+                if stdout_file.seek(SeekFrom::Start(0)).is_ok() {
+                    let _ = stdout_file.read_to_end(&mut stdout);
+                }
+                return TimedCommandOutcome::Completed { status, stdout };
+            }
+            Ok(None) => {}
+            Err(_) => {
+                guard.reap();
+                return TimedCommandOutcome::SpawnFailed;
+            }
+        }
+
+        if should_abort() {
+            guard.reap();
+            return TimedCommandOutcome::Aborted;
+        }
+
+        let now = Instant::now();
+        if now >= deadline {
+            guard.reap();
+            return TimedCommandOutcome::TimedOut;
+        }
+
+        let remaining = deadline.saturating_duration_since(now);
+        thread::sleep(remaining.min(Duration::from_millis(2)));
+    }
+}
+
 fn ready_file_expected(app_name: &str, extra_args: &[String]) -> bool {
     app_name.eq_ignore_ascii_case("shale")
         || extra_args
@@ -1400,51 +1593,99 @@ fn native_window_probe_possible() -> bool {
     }
 }
 
-fn check_native_window_mapped(root_pid: u32) -> WindowProbeOutcome {
+fn check_native_window_mapped(
+    root_pid: u32,
+    deadline: Instant,
+    should_abort: &mut dyn FnMut() -> bool,
+) -> WindowProbeOutcome {
+    let pids = match collect_window_probe_pids(root_pid, deadline, should_abort) {
+        Ok(pids) => pids,
+        Err(interrupted) => return interrupted,
+    };
     #[cfg(target_os = "macos")]
     {
-        let pids = collect_process_tree_pids(root_pid);
-        check_macos_window_mapped(&pids)
+        check_macos_window_mapped(&pids, deadline, should_abort)
     }
     #[cfg(target_os = "windows")]
     {
-        let pids = collect_process_tree_pids(root_pid);
-        check_windows_hwnd_mapped(&pids)
+        check_windows_hwnd_mapped(&pids, deadline, should_abort)
     }
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
     {
-        let pids = collect_process_tree_pids(root_pid);
-        check_x11_window_mapped(&pids)
+        check_x11_window_mapped(&pids, deadline, should_abort)
     }
 }
 
+/// Collects the PIDs whose windows count as the target's, within the same startup deadline as
+/// the window probe itself. `Err` carries the outcome to report when the lookup was cut short.
+fn collect_window_probe_pids(
+    root_pid: u32,
+    deadline: Instant,
+    should_abort: &mut dyn FnMut() -> bool,
+) -> std::result::Result<Vec<u32>, WindowProbeOutcome> {
+    if let Some(pids) = collect_proc_fs_tree_pids(root_pid) {
+        return Ok(pids);
+    }
+    query_process_tree_pids(root_pid, process_table_queries(), deadline, should_abort)
+}
+
+/// Runs `queries` in order until one prints a process table, falling back to `root_pid` alone
+/// when none does.
+fn query_process_tree_pids(
+    root_pid: u32,
+    queries: Vec<Command>,
+    deadline: Instant,
+    should_abort: &mut dyn FnMut() -> bool,
+) -> std::result::Result<Vec<u32>, WindowProbeOutcome> {
+    for mut query in queries {
+        match run_command_with_deadline(&mut query, deadline, should_abort) {
+            TimedCommandOutcome::Completed { status, stdout } if status.success() => {
+                let table = String::from_utf8_lossy(&stdout);
+                if !table.trim().is_empty() {
+                    return Ok(parse_process_tree_pids(root_pid, &table));
+                }
+            }
+            TimedCommandOutcome::Completed { .. }
+            | TimedCommandOutcome::NotFound
+            | TimedCommandOutcome::SpawnFailed => {}
+            TimedCommandOutcome::TimedOut => return Err(WindowProbeOutcome::TimedOut),
+            TimedCommandOutcome::Aborted => return Err(WindowProbeOutcome::Aborted),
+        }
+    }
+    Ok(vec![root_pid])
+}
+
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-fn check_x11_window_mapped(pids: &[u32]) -> WindowProbeOutcome {
+fn check_x11_window_mapped(
+    pids: &[u32],
+    deadline: Instant,
+    should_abort: &mut dyn FnMut() -> bool,
+) -> WindowProbeOutcome {
     if std::env::var_os("DISPLAY").is_none() || pids.is_empty() {
         return WindowProbeOutcome::Unavailable;
     }
-    let xprop_available = match Command::new("xprop")
-        .args(["-root", "_NET_CLIENT_LIST"])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-    {
-        Ok(out) if out.status.success() => {
-            let listing = String::from_utf8_lossy(&out.stdout);
+    let mut root_cmd = Command::new("xprop");
+    root_cmd.args(["-root", "_NET_CLIENT_LIST"]);
+    let xprop_available = match run_command_with_deadline(&mut root_cmd, deadline, should_abort) {
+        TimedCommandOutcome::Completed { status, stdout } if status.success() => {
+            let listing = String::from_utf8_lossy(&stdout);
             if let Some((_, ids_part)) = listing.split_once('#') {
                 for win_id in ids_part.split(',').map(str::trim).filter(|s| !s.is_empty()) {
-                    let Ok(win_out) = Command::new("xprop")
-                        .args(["-id", win_id, "_NET_WM_PID"])
-                        .stdin(Stdio::null())
-                        .stderr(Stdio::null())
-                        .output()
-                    else {
-                        continue;
-                    };
-                    if !win_out.status.success() {
+                    let mut win_cmd = Command::new("xprop");
+                    win_cmd.args(["-id", win_id, "_NET_WM_PID"]);
+                    let (win_status, win_stdout) =
+                        match run_command_with_deadline(&mut win_cmd, deadline, should_abort) {
+                            TimedCommandOutcome::Completed { status, stdout } => (status, stdout),
+                            TimedCommandOutcome::TimedOut => return WindowProbeOutcome::TimedOut,
+                            TimedCommandOutcome::Aborted => return WindowProbeOutcome::Aborted,
+                            TimedCommandOutcome::NotFound | TimedCommandOutcome::SpawnFailed => {
+                                continue;
+                            }
+                        };
+                    if !win_status.success() {
                         continue;
                     }
-                    let text = String::from_utf8_lossy(&win_out.stdout);
+                    let text = String::from_utf8_lossy(&win_stdout);
                     if let Some((_, pid_str)) = text.split_once('=')
                         && let Ok(win_pid) = pid_str.trim().parse::<u32>()
                         && pids.contains(&win_pid)
@@ -1455,29 +1696,29 @@ fn check_x11_window_mapped(pids: &[u32]) -> WindowProbeOutcome {
             }
             true
         }
-        Ok(_) => true,
-        Err(err) if err.kind() == ErrorKind::NotFound => false,
-        Err(_) => true,
+        TimedCommandOutcome::Completed { .. } | TimedCommandOutcome::SpawnFailed => true,
+        TimedCommandOutcome::NotFound => false,
+        TimedCommandOutcome::TimedOut => return WindowProbeOutcome::TimedOut,
+        TimedCommandOutcome::Aborted => return WindowProbeOutcome::Aborted,
     };
 
     // Fallback for bare Xvfb sessions (no EWMH window manager populating _NET_CLIENT_LIST)
     // or environments without x11-utils (`xprop`): probe visible windows via `xdotool`.
     let mut xdotool_available = false;
     for &pid in pids {
-        match Command::new("xdotool")
-            .args(["search", "--onlyvisible", "--pid", &pid.to_string()])
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-        {
-            Ok(out) => {
+        let mut xdotool_cmd = Command::new("xdotool");
+        xdotool_cmd.args(["search", "--onlyvisible", "--pid", &pid.to_string()]);
+        match run_command_with_deadline(&mut xdotool_cmd, deadline, should_abort) {
+            TimedCommandOutcome::Completed { status, stdout } => {
                 xdotool_available = true;
-                if out.status.success() && !String::from_utf8_lossy(&out.stdout).trim().is_empty() {
+                if status.success() && !String::from_utf8_lossy(&stdout).trim().is_empty() {
                     return WindowProbeOutcome::Mapped("x11-window-mapped");
                 }
             }
-            Err(err) if err.kind() == ErrorKind::NotFound => break,
-            Err(_) => {
+            TimedCommandOutcome::NotFound => break,
+            TimedCommandOutcome::TimedOut => return WindowProbeOutcome::TimedOut,
+            TimedCommandOutcome::Aborted => return WindowProbeOutcome::Aborted,
+            TimedCommandOutcome::SpawnFailed => {
                 xdotool_available = true;
             }
         }
@@ -1490,26 +1731,53 @@ fn check_x11_window_mapped(pids: &[u32]) -> WindowProbeOutcome {
     }
 }
 
+#[cfg(any(target_os = "macos", test))]
+const MACOS_WINDOW_PROBE_SCRIPT: &str = "tell application \"System Events\" to get unix id of (every process whose (count of windows) > 0)";
+
+#[cfg(any(target_os = "macos", test))]
+fn macos_window_probe_command() -> Command {
+    let mut cmd = Command::new("osascript");
+    cmd.args(["-e", MACOS_WINDOW_PROBE_SCRIPT]);
+    cmd
+}
+
 #[cfg(target_os = "macos")]
-fn check_macos_window_mapped(pids: &[u32]) -> WindowProbeOutcome {
+fn check_macos_window_mapped(
+    pids: &[u32],
+    deadline: Instant,
+    should_abort: &mut dyn FnMut() -> bool,
+) -> WindowProbeOutcome {
+    let mut cmd = macos_window_probe_command();
+    check_macos_window_mapped_with_command(&mut cmd, pids, deadline, should_abort)
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn check_macos_window_mapped_with_command(
+    cmd: &mut Command,
+    pids: &[u32],
+    deadline: Instant,
+    should_abort: &mut dyn FnMut() -> bool,
+) -> WindowProbeOutcome {
     if pids.is_empty() {
         return WindowProbeOutcome::NotMapped;
     }
-    let script = "tell application \"System Events\" to get unix id of (every process whose (count of windows) > 0)";
-    let out = match Command::new("osascript")
-        .args(["-e", script])
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-    {
-        Ok(o) => o,
-        Err(err) if err.kind() == ErrorKind::NotFound => return WindowProbeOutcome::Unavailable,
-        Err(_) => return WindowProbeOutcome::NotMapped,
-    };
-    if !out.status.success() {
-        return WindowProbeOutcome::NotMapped;
+    match run_command_with_deadline(cmd, deadline, should_abort) {
+        TimedCommandOutcome::Completed { status, stdout } => {
+            if !status.success() {
+                return WindowProbeOutcome::NotMapped;
+            }
+            parse_macos_window_probe_stdout(&stdout, pids)
+        }
+        TimedCommandOutcome::NotFound => WindowProbeOutcome::Unavailable,
+        TimedCommandOutcome::TimedOut => WindowProbeOutcome::TimedOut,
+        TimedCommandOutcome::Aborted => WindowProbeOutcome::Aborted,
+        TimedCommandOutcome::SpawnFailed => WindowProbeOutcome::NotMapped,
     }
-    let text = String::from_utf8_lossy(&out.stdout);
+}
+
+#[cfg(any(target_os = "macos", test))]
+fn parse_macos_window_probe_stdout(stdout: &[u8], pids: &[u32]) -> WindowProbeOutcome {
+    let text = String::from_utf8_lossy(stdout);
     for token in text.split([',', '\n', '\r', ' ']) {
         if let Ok(win_pid) = token.trim().parse::<u32>()
             && pids.contains(&win_pid)
@@ -1521,7 +1789,11 @@ fn check_macos_window_mapped(pids: &[u32]) -> WindowProbeOutcome {
 }
 
 #[cfg(target_os = "windows")]
-fn check_windows_hwnd_mapped(pids: &[u32]) -> WindowProbeOutcome {
+fn check_windows_hwnd_mapped(
+    pids: &[u32],
+    deadline: Instant,
+    should_abort: &mut dyn FnMut() -> bool,
+) -> WindowProbeOutcome {
     if pids.is_empty() {
         return WindowProbeOutcome::NotMapped;
     }
@@ -1534,31 +1806,29 @@ fn check_windows_hwnd_mapped(pids: &[u32]) -> WindowProbeOutcome {
         "@(Get-Process -Id {pid_list} -ErrorAction SilentlyContinue | Where-Object {{ $_.MainWindowHandle -ne [IntPtr]::Zero }}).Count"
     );
     let args = ["-NoProfile", "-NonInteractive", "-Command", &script];
-    let out = match Command::new("powershell")
-        .args(args)
-        .stdin(Stdio::null())
-        .stderr(Stdio::null())
-        .output()
-    {
-        Ok(o) => o,
-        Err(err) if err.kind() == ErrorKind::NotFound => match Command::new("pwsh")
-            .args(args)
-            .stdin(Stdio::null())
-            .stderr(Stdio::null())
-            .output()
-        {
-            Ok(o) => o,
-            Err(e2) if e2.kind() == ErrorKind::NotFound => {
-                return WindowProbeOutcome::Unavailable;
+    let mut ps_cmd = Command::new("powershell");
+    ps_cmd.args(args);
+    let (status, stdout) = match run_command_with_deadline(&mut ps_cmd, deadline, should_abort) {
+        TimedCommandOutcome::Completed { status, stdout } => (status, stdout),
+        TimedCommandOutcome::NotFound => {
+            let mut pwsh_cmd = Command::new("pwsh");
+            pwsh_cmd.args(args);
+            match run_command_with_deadline(&mut pwsh_cmd, deadline, should_abort) {
+                TimedCommandOutcome::Completed { status, stdout } => (status, stdout),
+                TimedCommandOutcome::NotFound => return WindowProbeOutcome::Unavailable,
+                TimedCommandOutcome::TimedOut => return WindowProbeOutcome::TimedOut,
+                TimedCommandOutcome::Aborted => return WindowProbeOutcome::Aborted,
+                TimedCommandOutcome::SpawnFailed => return WindowProbeOutcome::NotMapped,
             }
-            Err(_) => return WindowProbeOutcome::NotMapped,
-        },
-        Err(_) => return WindowProbeOutcome::NotMapped,
+        }
+        TimedCommandOutcome::TimedOut => return WindowProbeOutcome::TimedOut,
+        TimedCommandOutcome::Aborted => return WindowProbeOutcome::Aborted,
+        TimedCommandOutcome::SpawnFailed => return WindowProbeOutcome::NotMapped,
     };
-    if !out.status.success() {
+    if !status.success() {
         return WindowProbeOutcome::NotMapped;
     }
-    let count = String::from_utf8_lossy(&out.stdout)
+    let count = String::from_utf8_lossy(&stdout)
         .trim()
         .parse::<usize>()
         .unwrap_or(0);
@@ -2322,5 +2592,565 @@ mod tests {
         ));
         assert!(md_100k.contains("shale-bench seed --preset 100k --out-dir ./bench-seed"));
         assert!(md_100k.contains("./bench-seed/chatgpt_seed_100k.json"));
+    }
+
+    /// Ends a test whose helper process never makes progress. No passing test waits for it, and
+    /// no assertion depends on how quickly a helper starts (`powershell` can take seconds).
+    const HANG_GUARD: Duration = Duration::from_secs(60);
+
+    /// Blocks until `pid_file` holds the complete PID written by a hanging probe helper, which
+    /// proves that the helper is running.
+    fn wait_for_helper_pid(pid_file: &Path) -> u32 {
+        let started = Instant::now();
+        loop {
+            // The trailing newline marks the write as complete.
+            if let Ok(text) = fs::read_to_string(pid_file)
+                && text.ends_with('\n')
+            {
+                return text.trim().parse().expect("valid probe helper PID");
+            }
+            assert!(
+                started.elapsed() < HANG_GUARD,
+                "probe helper never recorded its PID"
+            );
+            thread::sleep(Duration::from_millis(5));
+        }
+    }
+
+    /// Builds a `should_abort` callback that never aborts, but holds the runner's polling loop
+    /// until the helper is running and `deadline` has passed. The runner then always sees an
+    /// expired deadline with a live helper, however long the helper took to start.
+    fn hold_until_helper_runs_past(deadline: Instant, pid_file: &Path) -> impl FnMut() -> bool {
+        let mut spawned = false;
+        move || {
+            // The first call happens before the helper is spawned.
+            if std::mem::replace(&mut spawned, true) {
+                wait_for_helper_pid(pid_file);
+                thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            }
+            false
+        }
+    }
+
+    struct TestChildGuard(Child);
+
+    impl Drop for TestChildGuard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
+        }
+    }
+
+    fn test_app_info() -> ResolvedAppInfo {
+        ResolvedAppInfo {
+            name: "silent-app".to_owned(),
+            binary_path: PathBuf::from("silent-app"),
+            binary_size_bytes: 0,
+            version: "test".to_owned(),
+            extra_args: Vec::new(),
+        }
+    }
+
+    #[cfg(windows)]
+    fn escape_ps_single_quoted(value: &str) -> String {
+        value.replace('\'', "''")
+    }
+
+    fn spawn_silent_target_child() -> TestChildGuard {
+        #[cfg(unix)]
+        let mut cmd = {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", "exec sleep 120"]);
+            cmd
+        };
+        #[cfg(windows)]
+        let mut cmd = {
+            let mut cmd = Command::new("powershell");
+            cmd.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "Start-Sleep -Seconds 120",
+            ]);
+            cmd
+        };
+        let child = cmd
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .expect("spawn silent target child");
+        TestChildGuard(child)
+    }
+
+    fn make_hanging_probe_command(pid_file: &Path) -> Command {
+        #[cfg(unix)]
+        {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args([
+                "-c",
+                "printf '%s\\n' \"$$\" > \"$1\"; exec sleep 120",
+                "_",
+                &pid_file.to_string_lossy(),
+            ]);
+            cmd
+        }
+        #[cfg(windows)]
+        {
+            let escaped = escape_ps_single_quoted(&pid_file.to_string_lossy());
+            let script =
+                format!("Set-Content -Path '{escaped}' -Value $PID; Start-Sleep -Seconds 120");
+            let mut cmd = Command::new("powershell");
+            cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+            cmd
+        }
+    }
+
+    fn make_fast_output_probe_command(output: &str, exit_code: i32) -> Command {
+        #[cfg(unix)]
+        {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args([
+                "-c",
+                "printf '%s' \"$1\"; exit \"$2\"",
+                "_",
+                output,
+                &exit_code.to_string(),
+            ]);
+            cmd
+        }
+        #[cfg(windows)]
+        {
+            let escaped = escape_ps_single_quoted(output);
+            let script = format!("Write-Host -NoNewline '{escaped}'; exit {exit_code}");
+            let mut cmd = Command::new("powershell");
+            cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+            cmd
+        }
+    }
+
+    fn make_marker_command(marker_file: &Path) -> Command {
+        #[cfg(unix)]
+        {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args([
+                "-c",
+                "printf 'ran' > \"$1\"",
+                "_",
+                &marker_file.to_string_lossy(),
+            ]);
+            cmd
+        }
+        #[cfg(windows)]
+        {
+            let escaped = escape_ps_single_quoted(&marker_file.to_string_lossy());
+            let script = format!("Set-Content -Path '{escaped}' -Value 'ran'");
+            let mut cmd = Command::new("powershell");
+            cmd.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
+            cmd
+        }
+    }
+
+    fn make_large_stdout_command() -> Command {
+        #[cfg(unix)]
+        {
+            let mut cmd = Command::new("/bin/sh");
+            cmd.args(["-c", "dd if=/dev/zero bs=1024 count=130 2>/dev/null"]);
+            cmd
+        }
+        #[cfg(windows)]
+        {
+            let mut cmd = Command::new("powershell");
+            cmd.args([
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                "[Console]::Out.Write(('x' * 133120))",
+            ]);
+            cmd
+        }
+    }
+
+    fn process_is_alive(pid: u32) -> bool {
+        #[cfg(unix)]
+        {
+            Command::new("kill")
+                .args(["-0", &pid.to_string()])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        }
+        #[cfg(windows)]
+        {
+            let script = format!(
+                "if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ exit 0 }} else {{ exit 1 }}"
+            );
+            Command::new("powershell")
+                .args(["-NoProfile", "-NonInteractive", "-Command", &script])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success())
+        }
+    }
+
+    #[test]
+    fn macos_window_probe_command_targets_osascript_system_events() {
+        let cmd = macos_window_probe_command();
+        assert_eq!(cmd.get_program(), std::ffi::OsStr::new("osascript"));
+        let args: Vec<_> = cmd.get_args().collect();
+        assert_eq!(args.len(), 2);
+        assert_eq!(args[0], std::ffi::OsStr::new("-e"));
+        assert_eq!(args[1], std::ffi::OsStr::new(MACOS_WINDOW_PROBE_SCRIPT));
+    }
+
+    #[test]
+    fn parse_macos_window_probe_stdout_matches_exact_pids() {
+        assert_eq!(
+            parse_macos_window_probe_stdout(b"100, 200, 300\n", &[200]),
+            WindowProbeOutcome::Mapped("macos-window-mapped")
+        );
+        assert_eq!(
+            parse_macos_window_probe_stdout(b"1200, 2001\n", &[200]),
+            WindowProbeOutcome::NotMapped
+        );
+        assert_eq!(
+            parse_macos_window_probe_stdout(b"", &[200]),
+            WindowProbeOutcome::NotMapped
+        );
+        assert_eq!(
+            parse_macos_window_probe_stdout(b"not-a-pid", &[200]),
+            WindowProbeOutcome::NotMapped
+        );
+    }
+
+    #[test]
+    fn run_command_with_deadline_kills_and_reaps_hung_subprocess() {
+        let dir = TempDir::new().expect("tempdir");
+        let pid_file = dir.path().join("hung_probe.pid");
+        let mut cmd = make_hanging_probe_command(&pid_file);
+
+        let deadline = Instant::now() + Duration::from_millis(250);
+        let mut hold = hold_until_helper_runs_past(deadline, &pid_file);
+        let outcome = run_command_with_deadline(&mut cmd, deadline, &mut hold);
+
+        assert!(
+            matches!(outcome, TimedCommandOutcome::TimedOut),
+            "expected TimedOut for hung subprocess, got {outcome:?}"
+        );
+        let probe_pid = wait_for_helper_pid(&pid_file);
+        assert!(
+            !process_is_alive(probe_pid),
+            "timed-out probe helper PID {probe_pid} must be killed and reaped before returning"
+        );
+    }
+
+    #[test]
+    fn process_tree_lookup_honors_deadline_and_reaps_hung_query() {
+        let dir = TempDir::new().expect("tempdir");
+        let pid_file = dir.path().join("hung_query.pid");
+        let marker_file = dir.path().join("second_query_ran.txt");
+        let queries = vec![
+            make_hanging_probe_command(&pid_file),
+            make_marker_command(&marker_file),
+        ];
+
+        let deadline = Instant::now() + Duration::from_millis(250);
+        let mut hold = hold_until_helper_runs_past(deadline, &pid_file);
+        let result = query_process_tree_pids(10, queries, deadline, &mut hold);
+
+        assert_eq!(result, Err(WindowProbeOutcome::TimedOut));
+        assert!(!process_is_alive(wait_for_helper_pid(&pid_file)));
+        assert!(
+            !marker_file.exists(),
+            "an expired deadline must not start the fallback query"
+        );
+    }
+
+    #[test]
+    fn process_tree_lookup_aborts_hung_query() {
+        let dir = TempDir::new().expect("tempdir");
+        let pid_file = dir.path().join("aborted_query.pid");
+        let mut spawned = false;
+        let mut abort_once_running = || {
+            let running = std::mem::replace(&mut spawned, true);
+            if running {
+                wait_for_helper_pid(&pid_file);
+            }
+            running
+        };
+
+        let result = query_process_tree_pids(
+            10,
+            vec![make_hanging_probe_command(&pid_file)],
+            Instant::now() + HANG_GUARD * 2,
+            &mut abort_once_running,
+        );
+
+        assert_eq!(result, Err(WindowProbeOutcome::Aborted));
+        assert!(!process_is_alive(wait_for_helper_pid(&pid_file)));
+    }
+
+    #[test]
+    fn process_tree_lookup_falls_back_when_queries_are_unusable() {
+        let dir = TempDir::new().expect("tempdir");
+        let missing = || Command::new(dir.path().join("nonexistent-query"));
+        let deadline = Instant::now() + HANG_GUARD;
+
+        let table = make_fast_output_probe_command("10 1 5\n11 10 5\n20 1 5", 0);
+        assert_eq!(
+            query_process_tree_pids(10, vec![missing(), table], deadline, &mut || false),
+            Ok(vec![10, 11])
+        );
+        assert_eq!(
+            query_process_tree_pids(10, vec![missing()], deadline, &mut || false),
+            Ok(vec![10])
+        );
+    }
+
+    #[test]
+    fn run_command_with_deadline_skips_spawn_when_deadline_already_expired() {
+        let dir = TempDir::new().expect("tempdir");
+        let marker_file = dir.path().join("should_not_exist.txt");
+        let mut cmd = make_marker_command(&marker_file);
+
+        let outcome = run_command_with_deadline(&mut cmd, Instant::now(), &mut || false);
+        assert!(matches!(outcome, TimedCommandOutcome::TimedOut));
+        assert!(
+            !marker_file.exists(),
+            "expired deadline must not spawn probe helper"
+        );
+    }
+
+    #[test]
+    fn run_command_with_deadline_handles_large_stdout_without_pipe_deadlock() {
+        let mut cmd = make_large_stdout_command();
+        let deadline = Instant::now() + HANG_GUARD;
+        match run_command_with_deadline(&mut cmd, deadline, &mut || false) {
+            TimedCommandOutcome::Completed { status, stdout } => {
+                assert!(status.success(), "expected exit 0, got {status}");
+                assert!(
+                    stdout.len() >= 131_072,
+                    "expected >= 128 KiB stdout without pipe deadlock, got {} bytes",
+                    stdout.len()
+                );
+            }
+            other => panic!("expected Completed for large stdout command, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn macos_window_probe_enforces_startup_deadline_and_reaps_stuck_helper() {
+        let dir = TempDir::new().expect("tempdir");
+        let ready_file = dir.path().join("ready.txt");
+        let pid_file = dir.path().join("stuck_osascript.pid");
+        let app = test_app_info();
+        let mut target = spawn_silent_target_child();
+
+        let t0 = Instant::now();
+        let mut probe_calls = 0usize;
+        let result = wait_for_startup_readiness(
+            &app,
+            LaunchPhase::Cold,
+            1,
+            &mut target.0,
+            &ready_file,
+            t0,
+            Duration::from_millis(120),
+            true,
+            Duration::from_millis(15),
+            |root_pid, deadline, should_abort| {
+                probe_calls += 1;
+                let mut cmd = make_hanging_probe_command(&pid_file);
+                check_macos_window_mapped_with_command(
+                    &mut cmd,
+                    &[root_pid],
+                    deadline,
+                    should_abort,
+                )
+            },
+        )
+        .expect("startup wait should complete cleanly on probe timeout");
+        let elapsed = t0.elapsed();
+
+        assert_eq!(
+            result.startup_ms, None,
+            "must not fabricate startup_ms when probe times out at startup deadline"
+        );
+        assert_eq!(result.readiness_signal, "unverified-timeout");
+        assert_eq!(
+            probe_calls, 1,
+            "should invoke probe once and exit immediately once startup deadline expires"
+        );
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "120 ms startup deadline with stuck probe took {elapsed:?}"
+        );
+        if let Ok(pid_text) = fs::read_to_string(&pid_file)
+            && let Ok(probe_pid) = pid_text.trim().parse::<u32>()
+        {
+            assert!(
+                !process_is_alive(probe_pid),
+                "stuck probe helper PID {probe_pid} must be killed and reaped at startup deadline"
+            );
+        }
+    }
+
+    #[test]
+    fn macos_window_probe_succeeds_when_target_pid_is_mapped() {
+        let dir = TempDir::new().expect("tempdir");
+        let ready_file = dir.path().join("ready.txt");
+        let app = test_app_info();
+        let mut target = spawn_silent_target_child();
+
+        let t0 = Instant::now();
+        let mut probe_calls = 0usize;
+        let result = wait_for_startup_readiness(
+            &app,
+            LaunchPhase::Cold,
+            1,
+            &mut target.0,
+            &ready_file,
+            t0,
+            HANG_GUARD,
+            true,
+            Duration::from_millis(10),
+            |root_pid, deadline, should_abort| {
+                probe_calls += 1;
+                let mut cmd = if probe_calls == 1 {
+                    make_fast_output_probe_command("42, 999999", 0)
+                } else {
+                    make_fast_output_probe_command(&format!("42, {root_pid}, 999999"), 0)
+                };
+                check_macos_window_mapped_with_command(
+                    &mut cmd,
+                    &[root_pid],
+                    deadline,
+                    should_abort,
+                )
+            },
+        )
+        .expect("startup wait should detect mapped window");
+        let elapsed_ms = t0.elapsed().as_secs_f64() * 1_000.0;
+
+        assert_eq!(probe_calls, 2);
+        assert_eq!(result.readiness_signal, "macos-window-mapped");
+        assert!(
+            result
+                .startup_ms
+                .is_some_and(|ms| ms > 0.0 && ms <= elapsed_ms),
+            "startup_ms must be measured within the {elapsed_ms} ms wait: {:?}",
+            result.startup_ms
+        );
+    }
+
+    #[test]
+    fn macos_window_probe_disables_probing_when_helper_is_unavailable() {
+        let dir = TempDir::new().expect("tempdir");
+        let ready_file = dir.path().join("ready.txt");
+        let missing_bin = dir.path().join("nonexistent-osascript-helper");
+        let app = test_app_info();
+        let mut target = spawn_silent_target_child();
+
+        let t0 = Instant::now();
+        let mut probe_calls = 0usize;
+        let result = wait_for_startup_readiness(
+            &app,
+            LaunchPhase::Cold,
+            1,
+            &mut target.0,
+            &ready_file,
+            t0,
+            Duration::from_millis(100),
+            true,
+            Duration::from_millis(15),
+            |root_pid, deadline, should_abort| {
+                probe_calls += 1;
+                let mut cmd = Command::new(&missing_bin);
+                check_macos_window_mapped_with_command(
+                    &mut cmd,
+                    &[root_pid],
+                    deadline,
+                    should_abort,
+                )
+            },
+        )
+        .expect("startup wait should tolerate unavailable probe helper");
+        let elapsed = t0.elapsed();
+
+        assert_eq!(
+            probe_calls, 1,
+            "unavailable probe must disable further window probing for the run"
+        );
+        assert_eq!(result.startup_ms, None);
+        assert_eq!(result.readiness_signal, "unverified-timeout");
+        assert!(
+            elapsed < Duration::from_secs(3),
+            "unavailable probe startup wait took {elapsed:?}"
+        );
+    }
+
+    #[test]
+    fn macos_window_probe_aborts_stuck_helper_when_ready_file_appears() {
+        let dir = TempDir::new().expect("tempdir");
+        let ready_file = dir.path().join("ready.txt");
+        let pid_file = dir.path().join("aborted_probe.pid");
+        let app = test_app_info();
+        let mut target = spawn_silent_target_child();
+
+        // Signal readiness only once the stuck helper is known to be running.
+        let ready_writer_path = ready_file.clone();
+        let writer_pid_file = pid_file.clone();
+        let writer = thread::spawn(move || {
+            let probe_pid = wait_for_helper_pid(&writer_pid_file);
+            let ready_at = Instant::now();
+            fs::write(&ready_writer_path, "ready\n").expect("write ready file");
+            (probe_pid, ready_at)
+        });
+
+        let t0 = Instant::now();
+        let result = wait_for_startup_readiness(
+            &app,
+            LaunchPhase::Cold,
+            1,
+            &mut target.0,
+            &ready_file,
+            t0,
+            HANG_GUARD * 2,
+            true,
+            Duration::from_millis(10),
+            |root_pid, deadline, should_abort| {
+                let mut cmd = make_hanging_probe_command(&pid_file);
+                check_macos_window_mapped_with_command(
+                    &mut cmd,
+                    &[root_pid],
+                    deadline,
+                    should_abort,
+                )
+            },
+        )
+        .expect("ready file should abort stuck probe cleanly");
+        let returned_at = Instant::now();
+        let (probe_pid, ready_at) = writer.join().expect("ready file writer");
+
+        assert_eq!(result.readiness_signal, "ready-file-signal");
+        let ready_ms = ready_at.saturating_duration_since(t0).as_secs_f64() * 1_000.0;
+        assert!(
+            result.startup_ms.is_some_and(|ms| ms >= ready_ms),
+            "startup_ms {:?} must not precede the ready file at {ready_ms} ms",
+            result.startup_ms
+        );
+        let abort_latency = returned_at.saturating_duration_since(ready_at);
+        assert!(
+            abort_latency < Duration::from_secs(3),
+            "ready file did not abort stuck probe promptly: {abort_latency:?}"
+        );
+        assert!(
+            !process_is_alive(probe_pid),
+            "aborted probe helper PID {probe_pid} must be killed and reaped"
+        );
     }
 }

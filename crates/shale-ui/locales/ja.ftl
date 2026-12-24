@@ -74,6 +74,11 @@ sidebar-unpin = ピン留めを外す
 sidebar-fork = 分岐
 sidebar-open-window = 新しいウィンドウで開く
 sidebar-unfile = フォルダーから出す
+sidebar-empty = 会話はまだありません
+sidebar-empty-hint = 「新しいチャット」から始めてください。会話はここに表示されます。
+sidebar-no-matches = 「{ $query }」に一致する会話はありません
+sidebar-no-matches-hint = この欄はタイトルを絞り込みます。メッセージの本文を検索するには、コマンドパレット（Command Palette）で「Search conversations」を選びます。
+sidebar-clear-search = 検索をクリア
 
 ## Input placeholders
 
@@ -96,7 +101,7 @@ empty-subtitle = ローカルファースト。どのモデルでも。キーは
 empty-import = チャットをインポート
 empty-import-desc = ChatGPT、Claude、Cherry Studio、Chatbox、Open WebUI
 empty-local = ローカルモデルに接続
-empty-local-online = { $count } 件のローカルランタイムがオンラインです
+empty-local-online = { $count } 件のローカルランタイムがオンラインです。すぐにチャットできます
 empty-local-ollama = :11434 で Ollama を検出しました。ほかのランタイムもスキャンできます
 empty-local-discover = Ollama、LM Studio、vLLM、llama.cpp を自動検出
 empty-local-online-hint = オンライン
@@ -106,6 +111,7 @@ empty-arena-desc = Claude、GPT、Gemini、ローカルの Llama を並べて比
 ## Settings navigation
 
 settings-label = 設定ワークスペース
+settings-content = 設定の内容
 settings-nav-heading = 設定
 settings-tab-general = 一般
 settings-tab-providers = プロバイダー
@@ -122,7 +128,7 @@ settings-tab-data = データ
 general-subtitle = 入力欄の送信方法、表示密度、文字サイズ、プライバシーに配慮した更新。
 general-language = 言語
 general-language-desc = 画面の表示言語です。未翻訳の部分は英語で表示されます。
-general-language-system = システム（{ $language }）
+general-language-unreviewed = { $language }（ネイティブ話者による確認なし）
 general-send = 送信ショートカット
 general-send-desc = Enter キーですぐに送信するか、改行するかを選びます。
 general-send-with = { $shortcut } で送信
@@ -140,10 +146,12 @@ general-auto-title-desc = 最初のメッセージを要約し、サイドバー
 general-auto-title-off = オフ
 general-auto-title-active = 使用中のモデル
 general-auto-title-fast = 高速な補助モデル
+general-response-wait = モデルサーバーの応答を待つ時間
+general-response-wait-desc = この時間内にサーバーが応答を開始しない場合、リクエストを停止します。低速なローカルモデルでは、より長い時間が必要なことがあります。応答の開始後は、これまでどおりデータが 60 秒間届かないと停止します。
 general-updates-label = ソフトウェアの更新
 general-updates = 更新
-general-updates-local = 完全ローカル
-general-updates-local-desc = 完全ローカル · バックグラウンドのテレメトリも自動更新の確認も行いません。
+general-updates-local = 更新の確認はまだ行っていません
+general-updates-local-desc = バックグラウンドのテレメトリも、更新の自動確認も行いません。
 general-updates-check = 更新を確認
 general-updates-checking = GitHub のリリースを確認しています（SHA-256 検証済み）…
 general-updates-current = 最新の状態です（Shale v{ $version } · SHA-256 検証済みのリリースチャネル）。

@@ -16,6 +16,18 @@ pub(super) fn mount_window(
     Entity<ShaleRootView>,
     Arc<Mutex<Vec<AppCommand>>>,
 ) {
+    mount_window_with_size(cx, state, size(px(1440.), px(900.)))
+}
+
+pub(super) fn mount_window_with_size(
+    cx: &mut TestAppContext,
+    state: shale_ui::ShaleUiState,
+    window_size: gpui_kit::Size<gpui_kit::Pixels>,
+) -> (
+    WindowHandle<Root>,
+    Entity<ShaleRootView>,
+    Arc<Mutex<Vec<AppCommand>>>,
+) {
     cx.update(|cx| {
         gpui_kit::init(cx);
         register_keybindings(cx);
@@ -29,7 +41,7 @@ pub(super) fn mount_window(
     });
 
     let mut content = None;
-    let handle = cx.open_window(size(px(1440.), px(900.)), |window, cx| {
+    let handle = cx.open_window(window_size, |window, cx| {
         let view = cx.new(|cx| ShaleRootView::with_state(state, cb, window, cx));
         content = Some(view.clone());
         Root::new(view, window, cx)
@@ -71,4 +83,58 @@ pub(super) fn approval_args_label(window: &mut gpui_kit::Window) -> String {
         .label()
         .expect("approval arguments are exposed to the accessibility tree")
         .to_string()
+}
+
+pub(super) fn assert_in_horizontal_bounds(
+    window: &gpui_kit::Window,
+    id: impl Into<gpui_kit::ElementId>,
+    pane_left: f32,
+    pane_right: f32,
+    context: &str,
+) -> gpui_kit::Bounds<gpui_kit::Pixels> {
+    let elem_id = id.into();
+    let bounds = window.find(elem_id.clone()).bounds();
+    let left: f32 = bounds.left().into();
+    let right: f32 = bounds.right().into();
+    let width: f32 = bounds.size.width.into();
+    let height: f32 = bounds.size.height.into();
+    assert!(
+        width > 0.0 && height > 0.0,
+        "{context}: element {elem_id:?} must have non-zero size (got {width}x{height})"
+    );
+    assert!(
+        left >= pane_left - 0.5 && right <= pane_right + 0.5,
+        "{context}: element {elem_id:?} horizontal bounds [{left:.1}, {right:.1}] extend outside Settings pane [{pane_left:.1}, {pane_right:.1}]"
+    );
+    bounds
+}
+
+pub(super) fn scroll_settings_until_visible(
+    window: &mut gpui_kit::Window,
+    id: impl Into<gpui_kit::ElementId>,
+    cx: &mut gpui_kit::App,
+) {
+    let elem_id = id.into();
+    for _ in 0..16 {
+        let snap = window.find(elem_id.clone());
+        let pane = window.find("settings-content-pane").bounds();
+        // An element cut off at the edge counts as visible, but a click goes to its center.
+        if snap.visible() && pane.contains(&snap.bounds().center()) {
+            return;
+        }
+        let dy = if snap.bounds().bottom() > pane.bottom() {
+            px(-180.)
+        } else {
+            px(180.)
+        };
+        window.scroll(
+            "settings-content-pane",
+            gpui_kit::ScrollDelta::Pixels(point(px(0.), dy)),
+            cx,
+        );
+    }
+    assert!(
+        window.find(elem_id.clone()).visible(),
+        "element {elem_id:?} remained outside the visible viewport after scrolling settings-content-pane"
+    );
 }

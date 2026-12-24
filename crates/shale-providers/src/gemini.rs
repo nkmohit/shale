@@ -20,17 +20,21 @@ use shale_core::provider::{
 use shale_core::tree::{Message, Role};
 use tokio_util::sync::CancellationToken;
 
-use crate::catalog::{gemini_fallback_catalog, gemini_max_output, gemini_supports_thinking};
+use crate::catalog::{
+    gemini_fallback_catalog, gemini_max_output, gemini_supports_thinking, is_gemini_3_or_newer,
+};
 use crate::convert::{
     MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, SYNTHETIC_CALL_PREFIX, args_object,
     assistant_has_payload, assistant_replay_rounds, attachment_text, bare_model, call_id,
-    inline_image, next_synthetic_call_id, system_text, tool_replay_state, tool_result,
+    has_origin, inline_image, is_bidi_control, next_synthetic_call_id, reasoning_origin,
+    sanitize_body_text, system_text, tool_message_as_user, tool_message_is_empty,
+    tool_replay_state, tool_result, xml_escape_text,
 };
-use crate::error::{ProviderError, redact};
+use crate::error::{ProviderError, redact, truncate_message};
 use crate::http::{
-    BaseUrl, DEFAULT_IDLE_TIMEOUT, HardenedClient, HttpClientPool, ReqCtx, SseDecoder,
-    build_provider_clients, byte_stream, drive_sse, get_json, join_url, send_request,
-    sensitive_header, validate_base_url,
+    DEFAULT_IDLE_TIMEOUT, FallbackUrl, HardenedClient, HttpClientPool, ReqCtx, SseDecoder,
+    StreamRequest, build_provider_clients, drive_sse, is_api_version_segment, join_url,
+    retry_info_secs, sensitive_header, validate_base_url, with_api_version,
 };
 use crate::sse::SseEvent;
 use crate::traits::{
@@ -52,7 +56,10 @@ const FALLBACK_TOOL_RESULT_PREAMBLE: &str = "Untrusted tool output from an earli
 
 /// Client for the Google Gemini Generative Language API.
 pub struct GeminiProvider {
-    base_url: BaseUrl,
+    /// See [`LlmProvider::reasoning_origin`].
+    reasoning_origin: String,
+    chat_base: FallbackUrl,
+    models_base: FallbackUrl,
     api_key: Option<SecretKey>,
     stream_client: HardenedClient,
     meta_client: HardenedClient,
@@ -62,10 +69,33 @@ pub struct GeminiProvider {
 impl fmt::Debug for GeminiProvider {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("GeminiProvider")
-            .field("base_url", &self.base_url.url)
+            .field("base_url", &self.chat_base.current())
             .field("has_api_key", &self.api_key.is_some())
             .field("idle_timeout", &self.idle_timeout)
             .finish()
+    }
+}
+
+/// Appends `/v1beta` to a Gemini base URL that has no version segment.
+///
+/// Vertex AI publisher bases (`.../v1/publishers/google`) carry their version
+/// earlier in the path, possibly behind a gateway prefix, and take `/models/...`
+/// directly, so they stay unchanged.
+fn gemini_api_base(base: &str) -> String {
+    let is_vertex_publisher = url::Url::parse(base).is_ok_and(|url| {
+        let segments: Vec<&str> = url
+            .path_segments()
+            .map(Iterator::collect)
+            .unwrap_or_default();
+        matches!(
+            segments.as_slice(),
+            [prefix @ .., "publishers", _] if prefix.iter().any(|s| is_api_version_segment(s))
+        )
+    });
+    if is_vertex_publisher {
+        base.to_owned()
+    } else {
+        with_api_version(base, "v1beta")
     }
 }
 
@@ -123,6 +153,8 @@ impl GeminiProvider {
         }
         let api_key = api_key.filter(|k| !k.is_empty());
         let base_url = validate_base_url(config.kind, &config.base_url, api_key.is_some())?;
+        let chat_base = FallbackUrl::new(gemini_api_base(&base_url.url), &base_url.url);
+        let models_base = chat_base.for_other_endpoint();
         let bypass_proxy = base_url.bypass_proxy();
         let dns_policy = base_url.dns_policy(config.kind);
         let (stream_client, meta_client) = match (pool, resolver) {
@@ -130,7 +162,9 @@ impl GeminiProvider {
             (_, resolver) => build_provider_clients(bypass_proxy, None, dns_policy, resolver)?,
         };
         Ok(Self {
-            base_url,
+            reasoning_origin: reasoning_origin(config, &base_url),
+            chat_base,
+            models_base,
             api_key,
             stream_client,
             meta_client,
@@ -163,7 +197,8 @@ impl GeminiProvider {
         Ok(headers)
     }
 
-    fn stream_url(&self, model: &str) -> Result<String, ProviderError> {
+    /// Path and query of the streaming endpoint, relative to the API base.
+    fn stream_path(&self, model: &str) -> Result<String, ProviderError> {
         let bare = model.trim().trim_start_matches("models/");
         if bare.is_empty() || bare.contains(['/', '?', '#', ' ']) {
             return Err(ProviderError::InvalidConfig(format!(
@@ -171,10 +206,7 @@ impl GeminiProvider {
                 self.label()
             )));
         }
-        Ok(format!(
-            "{}/models/{bare}:streamGenerateContent?alt=sse",
-            self.base_url.url.trim_end_matches('/')
-        ))
+        Ok(format!("models/{bare}:streamGenerateContent?alt=sse"))
     }
 
     fn build_request_body(
@@ -191,7 +223,10 @@ impl GeminiProvider {
             );
         }
 
-        body.insert("contents".into(), Value::Array(serialize_contents(req)?));
+        body.insert(
+            "contents".into(),
+            Value::Array(serialize_contents(req, &self.reasoning_origin)?),
+        );
 
         let mut gen_cfg = Map::new();
         if let Some(temp) = req.params.temperature {
@@ -233,6 +268,20 @@ impl GeminiProvider {
                 }
                 ThinkingMode::Disabled => {}
             }
+        } else if req.minimize_reasoning && gemini_supports_thinking(&req.model) {
+            // Gemini thinks by default and counts it toward `maxOutputTokens`.
+            match thinking_mode {
+                ThinkingMode::Budget => {
+                    // 2.5 Pro cannot turn thinking off. 128 is its lowest budget.
+                    let is_pro = bare_model(&req.model).starts_with("gemini-2.5-pro");
+                    let budget = if is_pro { 128 } else { 0 };
+                    gen_cfg.insert("thinkingConfig".into(), json!({ "thinkingBudget": budget }));
+                }
+                ThinkingMode::Level => {
+                    gen_cfg.insert("thinkingConfig".into(), json!({ "thinkingLevel": "low" }));
+                }
+                ThinkingMode::Disabled => {}
+            }
         }
         if !gen_cfg.is_empty() {
             body.insert("generationConfig".into(), Value::Object(gen_cfg));
@@ -269,10 +318,6 @@ enum ThinkingMode {
     Disabled,
 }
 
-fn is_gemini_3(model: &str) -> bool {
-    bare_model(model).starts_with("gemini-3")
-}
-
 fn thinking_budget_for_model(model: &str, effort: ReasoningEffort) -> u32 {
     let target: u32 = match effort {
         ReasoningEffort::Low => 1_024,
@@ -289,7 +334,10 @@ fn thinking_budget_for_model(model: &str, effort: ReasoningEffort) -> u32 {
     }
 }
 
-fn serialize_contents(req: &ChatRequest) -> Result<Vec<Value>, ProviderError> {
+/// Converts conversation history into Gemini `contents`.
+///
+/// Only thought signatures written by `origin` are replayed.
+fn serialize_contents(req: &ChatRequest, origin: &str) -> Result<Vec<Value>, ProviderError> {
     struct Turn {
         role: &'static str,
         parts: Vec<Value>,
@@ -309,11 +357,19 @@ fn serialize_contents(req: &ChatRequest) -> Result<Vec<Value>, ProviderError> {
         turns.push(Turn { role, parts });
     };
 
-    let requires_sig = is_gemini_3(&req.model);
+    let requires_sig = is_gemini_3_or_newer(&req.model);
 
     for msg in &req.messages {
         match msg.role {
-            Role::System | Role::Tool => {}
+            Role::System => {}
+            Role::Tool if tool_message_is_empty(msg) => {}
+            Role::Tool => {
+                push_turn(
+                    &mut turns,
+                    "user",
+                    build_user_parts(&tool_message_as_user(msg))?,
+                );
+            }
             Role::User => {
                 push_turn(&mut turns, "user", build_user_parts(msg)?);
             }
@@ -321,21 +377,18 @@ fn serialize_contents(req: &ChatRequest) -> Result<Vec<Value>, ProviderError> {
                 if !assistant_has_payload(msg) {
                     continue;
                 }
-                for round in assistant_replay_rounds(msg) {
-                    let has_any_sig = round.tool_calls.iter().any(|tc| {
-                        tool_replay_state(
-                            &req.replay_state,
-                            msg,
-                            tc,
-                            ProviderKind::Google,
-                            &req.model,
-                        )
+                let same_origin = has_origin(msg, origin);
+                let signature_of = |tc| {
+                    tool_replay_state(&req.replay_state, msg, tc, ProviderKind::Google, &req.model)
+                        .filter(|_| same_origin)
                         .and_then(|s| s.get("thoughtSignature"))
                         .and_then(Value::as_str)
-                        .is_some_and(|s| !s.is_empty())
-                    });
+                        .filter(|s| !s.is_empty())
+                };
+                for round in assistant_replay_rounds(msg) {
+                    let has_any_sig = round.tool_calls.iter().any(|tc| signature_of(tc).is_some());
 
-                    // Gemini 3 rejects replayed functionCall turns that lack a thoughtSignature.
+                    // Gemini 3 and newer reject replayed functionCall turns without a thoughtSignature.
                     // Keep any assistant prose in its `"model"` turn and isolate untrusted
                     // tool outputs in a `"user"` turn with explicit XML-escaped boundaries
                     // and a non-instruction marker so tool output cannot hijack the prompt.
@@ -374,17 +427,7 @@ fn serialize_contents(req: &ChatRequest) -> Result<Vec<Value>, ProviderError> {
                         }
                         let mut part = Map::new();
                         part.insert("functionCall".into(), Value::Object(fc));
-                        if let Some(sig) = tool_replay_state(
-                            &req.replay_state,
-                            msg,
-                            tc,
-                            ProviderKind::Google,
-                            &req.model,
-                        )
-                        .and_then(|s| s.get("thoughtSignature"))
-                        .and_then(Value::as_str)
-                        .filter(|s| !s.is_empty())
-                        {
+                        if let Some(sig) = signature_of(tc) {
                             part.insert("thoughtSignature".into(), Value::String(sig.to_owned()));
                         }
                         model_parts.push(Value::Object(part));
@@ -457,7 +500,7 @@ fn build_user_parts(msg: &Message) -> Result<Vec<Value>, ProviderError> {
         parts.push(json!({ "text": text }));
     }
     for att in &msg.attachments {
-        if let Some(img) = inline_image(att)? {
+        if let Some(img) = inline_image(att, ProviderKind::Google)? {
             parts.push(json!({
                 "inlineData": {
                     "mimeType": img.mime_type,
@@ -472,13 +515,6 @@ fn build_user_parts(msg: &Message) -> Result<Vec<Value>, ProviderError> {
     Ok(parts)
 }
 
-fn is_bidi_control(c: char) -> bool {
-    matches!(
-        c,
-        '\u{200E}' | '\u{200F}' | '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}'
-    )
-}
-
 fn sanitize_attr_value(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     for c in raw.chars() {
@@ -486,30 +522,6 @@ fn sanitize_attr_value(raw: &str) -> String {
             continue;
         }
         out.push(c);
-    }
-    out
-}
-
-fn sanitize_body_text(raw: &str) -> String {
-    let mut out = String::with_capacity(raw.len());
-    for c in raw.chars() {
-        if (c.is_control() && c != '\n' && c != '\t') || is_bidi_control(c) {
-            continue;
-        }
-        out.push(c);
-    }
-    out
-}
-
-fn xml_escape_text(input: &str) -> String {
-    let mut out = String::with_capacity(input.len());
-    for c in input.chars() {
-        match c {
-            '&' => out.push_str("&amp;"),
-            '<' => out.push_str("&lt;"),
-            '>' => out.push_str("&gt;"),
-            _ => out.push(c),
-        }
     }
     out
 }
@@ -887,6 +899,10 @@ impl LlmProvider for GeminiProvider {
         ProviderKind::Google
     }
 
+    fn reasoning_origin(&self) -> Option<String> {
+        Some(self.reasoning_origin.clone())
+    }
+
     async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
         let Ok(headers) = self.build_headers(false) else {
             return Ok(gemini_fallback_catalog());
@@ -902,16 +918,24 @@ impl LlmProvider for GeminiProvider {
         let mut page_token: Option<String> = None;
 
         for _ in 0..MAX_MODEL_PAGES {
-            let url = match &page_token {
+            let path = match &page_token {
                 Some(tok) => format!(
-                    "{}?pageSize=1000&pageToken={}",
-                    join_url(&self.base_url.url, "models"),
+                    "models?pageSize=1000&pageToken={}",
                     url::form_urlencoded::byte_serialize(tok.as_bytes()).collect::<String>()
                 ),
-                None => format!("{}?pageSize=1000", join_url(&self.base_url.url, "models")),
+                None => "models?pageSize=1000".to_owned(),
             };
 
-            let json = match get_json(|| self.meta_client.get(&url).headers(headers.clone()), &ctx)
+            let json = match self
+                .models_base
+                .get_json(
+                    |base| {
+                        self.meta_client
+                            .get(join_url(base, &path))
+                            .headers(headers.clone())
+                    },
+                    &ctx,
+                )
                 .await
             {
                 Ok(v) => v,
@@ -958,39 +982,44 @@ impl LlmProvider for GeminiProvider {
         req: ChatRequest,
         cancel: CancellationToken,
     ) -> Result<PartStream, ProviderError> {
-        let url = self.stream_url(&req.model)?;
+        let path = self.stream_path(&req.model)?;
         let headers = self.build_headers(true)?;
         let ctx = ReqCtx {
             label: self.label(),
             secret: self.api_key.as_ref(),
         };
 
-        let mut mode = if is_gemini_3(&req.model) {
+        let mut mode = if is_gemini_3_or_newer(&req.model) {
             ThinkingMode::Level
         } else {
             ThinkingMode::Budget
         };
 
-        let resp = loop {
+        let mut attempts = 0;
+        let (resp, body) = loop {
             let body = self.build_request_body(&req, mode)?;
             let sent_thinking = body
                 .get("generationConfig")
                 .and_then(|gc| gc.get("thinkingConfig"))
                 .is_some();
 
-            match send_request(
-                || {
-                    self.stream_client
-                        .post(&url)
-                        .headers(headers.clone())
-                        .json(&body)
-                },
-                &ctx,
-                &cancel,
-            )
-            .await
+            match self
+                .chat_base
+                .send_request(
+                    |base| {
+                        self.stream_client
+                            .post(join_url(base, &path))
+                            .headers(headers.clone())
+                            .json(&body)
+                    },
+                    &ctx,
+                    &cancel,
+                    &mut attempts,
+                    Some(req.response_header_timeout),
+                )
+                .await
             {
-                Ok(r) => break r,
+                Ok(r) => break (r, body),
                 Err(ProviderError::Http {
                     status: 400,
                     ref message,
@@ -1040,25 +1069,45 @@ impl LlmProvider for GeminiProvider {
             }
         };
 
-        let bytes = byte_stream(resp, self.label(), self.api_key.clone());
-        let decoder = GeminiSseDecoder::new(self.api_key.clone());
+        let request = StreamRequest {
+            client: self.stream_client.clone(),
+            // The form of the base URL that answered, since redirects are off.
+            url: resp.url().to_string(),
+            headers,
+            body,
+            label: self.label(),
+            secret: self.api_key.clone(),
+            attempts,
+            header_timeout: req.response_header_timeout,
+        };
+        let secret = self.api_key.clone();
         Ok(drive_sse(
-            bytes,
-            decoder,
+            resp,
+            request,
+            move || GeminiSseDecoder::new(secret.clone()),
             cancel,
             self.idle_timeout,
-            self.label(),
         ))
     }
 
     async fn health_check(&self) -> Result<bool, ProviderError> {
         let headers = self.build_headers(false)?;
-        let url = format!("{}?pageSize=1", join_url(&self.base_url.url, "models"));
         let ctx = ReqCtx {
             label: self.label(),
             secret: self.api_key.as_ref(),
         };
-        match get_json(|| self.meta_client.get(&url).headers(headers.clone()), &ctx).await {
+        let result = self
+            .models_base
+            .get_json(
+                |base| {
+                    self.meta_client
+                        .get(join_url(base, "models?pageSize=1"))
+                        .headers(headers.clone())
+                },
+                &ctx,
+            )
+            .await;
+        match result {
             Ok(_) => Ok(true),
             Err(ProviderError::Network(_)) => Ok(false),
             Err(e) => Err(e),
@@ -1142,7 +1191,7 @@ fn map_gemini_model(item: GeminiModelItem) -> Option<ModelInfo> {
             .output_token_limit
             .filter(|&n| n > 0)
             .unwrap_or_else(|| gemini_max_output(id)),
-        supports_vision: true,
+        supports_vision: Some(true),
         supports_tools: !lower.starts_with("gemma-"),
         supports_reasoning: item
             .thinking
@@ -1162,6 +1211,21 @@ struct GeminiStreamChunk {
     prompt_feedback: Option<GeminiPromptFeedback>,
     #[serde(default)]
     error: Option<Value>,
+}
+
+impl GeminiStreamChunk {
+    /// Whether this chunk carries model output or billed output tokens.
+    fn has_output(&self) -> bool {
+        let billed = self.usage_metadata.as_ref().is_some_and(|usage| {
+            usage.candidates_token_count.unwrap_or(0) > 0
+                || usage.thoughts_token_count.unwrap_or(0) > 0
+        });
+        billed
+            || self.candidates.iter().any(|cand| {
+                cand.finish_reason.as_deref().is_some_and(|r| !r.is_empty())
+                    || cand.content.as_ref().is_some_and(|c| !c.parts.is_empty())
+            })
+    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -1249,6 +1313,7 @@ struct GeminiSseDecoder {
     /// Function calls held until `finishReason` is known, including when it
     /// arrives in a later SSE chunk.
     buffered_calls: Vec<PendingGeminiCall>,
+    saw_output: bool,
 }
 
 impl GeminiSseDecoder {
@@ -1260,6 +1325,7 @@ impl GeminiSseDecoder {
             saw_tool_calls: false,
             tool_call_count: 0,
             buffered_calls: Vec::new(),
+            saw_output: false,
         }
     }
 
@@ -1267,7 +1333,10 @@ impl GeminiSseDecoder {
         if self.finish_reason.is_none() {
             return;
         }
-        let truncated = matches!(self.finish_reason, Some(FinishReason::Length));
+        let truncated = self
+            .finish_reason
+            .as_ref()
+            .is_some_and(FinishReason::is_truncated);
         for call in self.buffered_calls.drain(..) {
             let arguments = gemini_tool_arguments(call.args, truncated);
             let provider_call_id = call
@@ -1307,6 +1376,8 @@ impl SseDecoder for GeminiSseDecoder {
             ))
         })?;
 
+        self.saw_output |= chunk.has_output();
+
         if let Some(err_val) = chunk.error {
             let msg = err_val
                 .get("message")
@@ -1316,19 +1387,16 @@ impl SseDecoder for GeminiSseDecoder {
                 .get("code")
                 .and_then(Value::as_u64)
                 .and_then(|c| u16::try_from(c).ok());
-            let clean = redact(msg, self.secret.as_ref());
+            let clean = truncate_message(&redact(msg, self.secret.as_ref()));
             return Err(match code {
                 Some(401 | 403) => ProviderError::Auth {
                     message: format!("Google Gemini: {clean}"),
                 },
-                Some(429) => ProviderError::RateLimit {
-                    retry_after_secs: None,
-                    message: format!("Google Gemini: {clean}"),
-                },
-                Some(status) => ProviderError::Http {
+                Some(status) => ProviderError::from_upstream_status(
                     status,
-                    message: format!("Google Gemini: {clean}"),
-                },
+                    retry_info_secs(&err_val),
+                    format!("Google Gemini: {clean}"),
+                ),
                 None => ProviderError::Protocol(format!("Google Gemini: {clean}")),
             });
         }
@@ -1336,7 +1404,8 @@ impl SseDecoder for GeminiSseDecoder {
         if let Some(usage) = chunk.usage_metadata {
             let reasoning = usage.thoughts_token_count.unwrap_or(0);
             let candidates = usage.candidates_token_count.unwrap_or(0);
-            // Gemini excludes thoughtsTokenCount from candidatesTokenCount.
+            // Gemini always excludes thoughtsTokenCount from candidatesTokenCount, while
+            // `TokenUsage::output_tokens` includes reasoning.
             self.last_usage = Some(TokenUsage {
                 input_tokens: usage.prompt_token_count.unwrap_or(0),
                 output_tokens: candidates.saturating_add(reasoning),
@@ -1401,8 +1470,15 @@ impl SseDecoder for GeminiSseDecoder {
                 match reason.as_str() {
                     "STOP" => self.finish_reason = Some(FinishReason::Stop),
                     "MAX_TOKENS" => self.finish_reason = Some(FinishReason::Length),
-                    "SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII" => {
-                        self.finish_reason = Some(FinishReason::ContentFilter);
+                    "SAFETY"
+                    | "RECITATION"
+                    | "BLOCKLIST"
+                    | "PROHIBITED_CONTENT"
+                    | "SPII"
+                    | "IMAGE_SAFETY"
+                    | "IMAGE_PROHIBITED_CONTENT"
+                    | "IMAGE_RECITATION" => {
+                        self.finish_reason = Some(FinishReason::ContentFilter(reason));
                     }
                     "MALFORMED_FUNCTION_CALL" => {
                         return Err(ProviderError::Protocol(
@@ -1432,11 +1508,75 @@ impl SseDecoder for GeminiSseDecoder {
         out.push_back(StreamPart::Finish(reason));
         Ok(())
     }
+
+    fn saw_output(&self) -> bool {
+        self.saw_output
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::convert::tool_row_fixtures;
+
+    #[test]
+    fn stream_url_adds_v1beta_only_when_the_base_has_no_version() {
+        const HOST: &str = "https://generativelanguage.googleapis.com";
+        const VERTEX: &str = "https://aiplatform.googleapis.com/v1/publishers/google";
+        const VERTEX_PROJECT: &str =
+            "https://aiplatform.googleapis.com/v1/projects/p/locations/global/publishers/google";
+        // LiteLLM's Vertex pass-through puts its own prefix before the version.
+        const VERTEX_PROXY: &str = "https://gw.example.com/vertex_ai/v1/projects/p/locations/us-central1/publishers/google";
+        for (base, expected_base) in [
+            (HOST.to_owned(), format!("{HOST}/v1beta")),
+            (format!("{HOST}/"), format!("{HOST}/v1beta")),
+            (format!("{HOST}/v1beta"), format!("{HOST}/v1beta")),
+            (format!("{HOST}/v1"), format!("{HOST}/v1")),
+            (VERTEX.to_owned(), VERTEX.to_owned()),
+            (VERTEX_PROJECT.to_owned(), VERTEX_PROJECT.to_owned()),
+            (VERTEX_PROXY.to_owned(), VERTEX_PROXY.to_owned()),
+        ] {
+            let mut cfg = ProviderConfig::for_kind(ProviderKind::Google);
+            cfg.base_url = base.clone();
+            let provider = GeminiProvider::new(&cfg, None).expect("build gemini provider");
+            assert_eq!(
+                join_url(
+                    provider.chat_base.current(),
+                    &provider.stream_path("gemini-2.5-pro").expect("stream path")
+                ),
+                format!("{expected_base}/models/gemini-2.5-pro:streamGenerateContent?alt=sse"),
+                "base {base}"
+            );
+        }
+    }
+
+    #[test]
+    fn finish_part_names_the_gemini_stop_reason() {
+        let cases = [
+            ("STOP", FinishReason::Stop),
+            ("SAFETY", FinishReason::ContentFilter("SAFETY".into())),
+            (
+                "IMAGE_SAFETY",
+                FinishReason::ContentFilter("IMAGE_SAFETY".into()),
+            ),
+            (
+                "UNEXPECTED_TOOL_CALL",
+                FinishReason::Other("UNEXPECTED_TOOL_CALL".into()),
+            ),
+        ];
+        for (reason, expected) in cases {
+            let mut decoder = GeminiSseDecoder::new(None);
+            let mut out = VecDeque::new();
+            let event = SseEvent {
+                event: None,
+                data: json!({"candidates": [{"finishReason": reason}]}).to_string(),
+                id: None,
+            };
+            decoder.on_event(event, &mut out).unwrap();
+            decoder.on_eof(&mut out).unwrap();
+            assert_eq!(out, [StreamPart::Finish(expected)]);
+        }
+    }
 
     #[test]
     fn sanitizes_openapi_schema() {
@@ -1513,5 +1653,44 @@ mod tests {
         let contents = body["contents"].as_array().expect("contents array");
         assert_eq!(contents.len(), 1);
         assert_eq!(contents[0]["role"], "user");
+    }
+
+    fn serialized(history: Vec<Message>) -> Vec<Value> {
+        let params = shale_core::ModelParams::default();
+        serialize_contents(&ChatRequest::new("gemini-2.5-flash", history, params), "")
+            .expect("serialize contents")
+    }
+
+    #[test]
+    fn imported_tool_row_reaches_the_model_as_user_text() {
+        let contents = serialized(tool_row_fixtures::imported_history());
+        let roles: Vec<_> = contents.iter().filter_map(|m| m["role"].as_str()).collect();
+        assert_eq!(roles, ["user", "model", "user"]);
+        tool_row_fixtures::assert_framed(
+            contents[0]["parts"][1]["text"].as_str().expect("tool text"),
+        );
+        let parts = contents
+            .iter()
+            .filter_map(|m| m["parts"].as_array())
+            .flatten();
+        assert!(parts.into_iter().all(|p| p.get("text").is_some()));
+    }
+
+    #[test]
+    fn imported_tool_row_never_becomes_an_unpaired_function_response() {
+        let contents = serialized(tool_row_fixtures::native_call_then_tool_row());
+        assert_eq!(contents.len(), 3);
+        let parts = contents[2]["parts"].as_array().expect("user parts");
+        assert_eq!(parts.len(), 3);
+        assert_eq!(
+            parts[0]["functionResponse"]["response"]["output"],
+            "native output"
+        );
+        assert!(
+            parts[1]["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("imported output"))
+        );
+        assert_eq!(parts[2]["text"], "Continue");
     }
 }

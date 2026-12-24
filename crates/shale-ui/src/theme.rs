@@ -1,21 +1,23 @@
-//! Shale theme tokens, GPUI `Theme` integration, 6 built-in themes, Zed live import, and micro-primitives.
+//! Shale theme tokens, GPUI `Theme` integration, 8 built-in themes, Zed live import, and micro-primitives.
 //!
-//! All colors follow the flat, hairline-driven Shale stone palette with WCAG AA contrast
-//! (`>= 5.1:1` even on `tertiary` metadata), unified warm-stone Light ink, Indigo-tinted
+//! All built-in themes maintain WCAG 2.1 AA contrast (`>= 4.5:1`) for primary text, muted labels,
+//! `tertiary` metadata, and syntax tokens across their painted surfaces, with Indigo-tinted
 //! popover shadows, focus rings, and tabular mono telemetry.
 
 use std::sync::{Arc, LazyLock};
 
+use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::highlighter::{HighlightTheme, HighlightThemeStyle};
 use gpui_kit::component::{ActiveTheme as _, Theme, ThemeColor, ThemeMode, box_shadow};
 use gpui_kit::{
-    AnyView, App, BoxShadow, Div, FontFeatures, FontWeight, Hsla, SharedString, Styled as _,
-    Window, div, hsla, prelude::*, px, rgb, rgba,
+    AnyView, App, BoxShadow, Div, FontFeatures, FontId, FontWeight, Hsla, Pixels, Rgba,
+    SharedString, Styled as _, TextSystem, Window, div, font, hsla, prelude::*, px, rgb, rgba,
 };
 use serde_json::json;
+use shale_core::usage_by_day::CostKnowledge;
 use shale_core::{
     CoreResult, ProviderKind, RgbaColor, ShaleThemeTokens, ThemeAppearance,
-    builtin_community_themes, import_zed_theme_json,
+    builtin_community_themes, contrasting_accent_foreground, import_zed_theme_json,
 };
 
 static TABULAR_MONO_FEATURES: LazyLock<FontFeatures> =
@@ -27,70 +29,16 @@ pub fn tabular_mono_features() -> FontFeatures {
     TABULAR_MONO_FEATURES.clone()
 }
 
-/// Returns the default Shale Dark tokens with the unified cool-slate stone palette.
+/// Returns the default Shale Dark tokens ([`ShaleThemeTokens::shale_dark`] is the single source of truth).
 #[must_use]
 pub fn shale_dark_tokens() -> ShaleThemeTokens {
-    let mut tokens = ShaleThemeTokens::shale_dark();
-    tokens.name = "Shale Dark".into();
-    tokens.appearance = ThemeAppearance::Dark;
-    tokens.background = RgbaColor::rgb(0x0F, 0x10, 0x13);
-    tokens.surface = RgbaColor::rgb(0x13, 0x14, 0x18);
-    tokens.elevated_surface = RgbaColor::rgb(0x1E, 0x20, 0x26);
-    tokens.border = RgbaColor::rgb(0x25, 0x27, 0x2E);
-    tokens.border_subtle = RgbaColor::rgb(0x1D, 0x1F, 0x25);
-    tokens.text = RgbaColor::rgb(0xE8, 0xE9, 0xED);
-    tokens.text_muted = RgbaColor::rgb(0x97, 0x9B, 0xA8);
-    tokens.text_accent = RgbaColor::rgb(0x95, 0xA2, 0xFF);
-    tokens.accent = RgbaColor::rgb(0x7C, 0x8C, 0xFF);
-    tokens.accent_foreground = RgbaColor::rgb(0x0F, 0x10, 0x13);
-    tokens.selection = RgbaColor::rgba(0x7C, 0x8C, 0xFF, 0x33);
-    tokens.success = RgbaColor::rgb(0x4F, 0xD1, 0x8B);
-    tokens.warning = RgbaColor::rgb(0xE8, 0xB0, 0x4B);
-    tokens.error = RgbaColor::rgb(0xF0, 0x6A, 0x6A);
-    tokens.syntax.keyword = RgbaColor::rgb(0xB7, 0x9C, 0xFF);
-    tokens.syntax.string = RgbaColor::rgb(0x9B, 0xD8, 0xA4);
-    tokens.syntax.comment = RgbaColor::rgb(0x7B, 0x80, 0x8E);
-    tokens.syntax.function = RgbaColor::rgb(0x8F, 0xB4, 0xFF);
-    tokens.syntax.type_name = RgbaColor::rgb(0x6F, 0xD3, 0xC7);
-    tokens.syntax.number = RgbaColor::rgb(0xF0, 0xA4, 0x6A);
-    tokens.syntax.operator = RgbaColor::rgb(0xA9, 0xAD, 0xB8);
-    tokens.syntax.constant = RgbaColor::rgb(0xF2, 0xC2, 0x7B);
-    tokens.syntax.variable = RgbaColor::rgb(0xDA, 0xDC, 0xE2);
-    tokens.syntax.punctuation = RgbaColor::rgb(0x8A, 0x8F, 0x9C);
-    tokens
+    ShaleThemeTokens::shale_dark()
 }
 
-/// Returns the default Shale Light tokens with unified warm-stone ink (`#1B1A17` / `#575651`).
+/// Returns the default Shale Light tokens ([`ShaleThemeTokens::shale_light`] is the single source of truth).
 #[must_use]
 pub fn shale_light_tokens() -> ShaleThemeTokens {
-    let mut tokens = ShaleThemeTokens::shale_light();
-    tokens.name = "Shale Light".into();
-    tokens.appearance = ThemeAppearance::Light;
-    tokens.background = RgbaColor::rgb(0xFF, 0xFF, 0xFF);
-    tokens.surface = RgbaColor::rgb(0xF6, 0xF6, 0xF4);
-    tokens.elevated_surface = RgbaColor::rgb(0xE9, 0xE9, 0xE6);
-    tokens.border = RgbaColor::rgb(0xE3, 0xE3, 0xDF);
-    tokens.border_subtle = RgbaColor::rgb(0xED, 0xED, 0xEA);
-    tokens.text = RgbaColor::rgb(0x1B, 0x1A, 0x17);
-    tokens.text_muted = RgbaColor::rgb(0x57, 0x56, 0x51);
-    tokens.text_accent = RgbaColor::rgb(0x3B, 0x45, 0xC2);
-    tokens.accent = RgbaColor::rgb(0x4A, 0x55, 0xD6);
-    tokens.accent_foreground = RgbaColor::rgb(0xFF, 0xFF, 0xFF);
-    tokens.selection = RgbaColor::rgba(0x4A, 0x55, 0xD6, 0x26);
-    tokens.success = RgbaColor::rgb(0x1D, 0x86, 0x4E);
-    tokens.warning = RgbaColor::rgb(0xA8, 0x6C, 0x18);
-    tokens.error = RgbaColor::rgb(0xC9, 0x37, 0x37);
-    tokens.syntax.keyword = RgbaColor::rgb(0x69, 0x3F, 0xCC);
-    tokens.syntax.string = RgbaColor::rgb(0x28, 0x73, 0x47);
-    tokens.syntax.comment = RgbaColor::rgb(0x6D, 0x6C, 0x66);
-    tokens.syntax.function = RgbaColor::rgb(0x30, 0x46, 0xC9);
-    tokens.syntax.type_name = RgbaColor::rgb(0x0E, 0x74, 0x6A);
-    tokens.syntax.number = RgbaColor::rgb(0xAE, 0x53, 0x17);
-    tokens.syntax.operator = RgbaColor::rgb(0x4A, 0x49, 0x44);
-    tokens.syntax.constant = RgbaColor::rgb(0x9E, 0x5B, 0x10);
-    tokens.syntax.variable = RgbaColor::rgb(0x1B, 0x1A, 0x17);
-    tokens.syntax.punctuation = RgbaColor::rgb(0x65, 0x64, 0x5E);
-    tokens
+    ShaleThemeTokens::shale_light()
 }
 
 /// Returns all built-in themes (`Shale Dark`, `Shale Light`, `Shale High-Contrast Dark`,
@@ -105,6 +53,21 @@ pub fn builtin_all_themes() -> Vec<ShaleThemeTokens> {
     themes.push(ShaleThemeTokens::shale_high_contrast_light());
     themes.extend(builtin_community_themes());
     themes
+}
+
+/// Resolves a built-in theme by exact display name without allocating all
+/// built-in theme palettes on the hot startup path.
+#[must_use]
+pub fn builtin_theme_by_name(theme_name: &str) -> Option<ShaleThemeTokens> {
+    match theme_name {
+        "Shale Dark" => Some(shale_dark_tokens()),
+        "Shale Light" => Some(shale_light_tokens()),
+        "Shale High-Contrast Dark" => Some(ShaleThemeTokens::shale_high_contrast_dark()),
+        "Shale High-Contrast Light" => Some(ShaleThemeTokens::shale_high_contrast_light()),
+        other => builtin_community_themes()
+            .into_iter()
+            .find(|t| t.name == other),
+    }
 }
 
 /// Returns `true` if `theme_name` refers to one of Shale's built-in WCAG AAA high-contrast palettes.
@@ -124,6 +87,22 @@ pub fn core_rgba_to_hsla(c: RgbaColor) -> Hsla {
         | ((u32::from(c.b)) << 8)
         | u32::from(c.a);
     rgba(packed).into()
+}
+
+/// Converts a GPUI [`Hsla`] color to an 8-bit sRGBA [`RgbaColor`].
+#[must_use]
+pub fn hsla_to_core_rgba(c: Hsla) -> RgbaColor {
+    let rgba = Rgba::from(c);
+    let to_u8 = |v: f32| -> u8 { (v.clamp(0.0, 1.0) * 255.0).round() as u8 };
+    RgbaColor::rgba(to_u8(rgba.r), to_u8(rgba.g), to_u8(rgba.b), to_u8(rgba.a))
+}
+
+/// Computes the WCAG 2.1 contrast ratio (`1.0..=21.0`) of `fg` composited over `bg` in sRGB.
+#[must_use]
+pub fn hsla_contrast_ratio_over(fg: Hsla, bg: Hsla) -> f64 {
+    let composited_fg = hsla_to_core_rgba(bg.blend(fg));
+    let opaque_bg = hsla_to_core_rgba(bg);
+    composited_fg.contrast_ratio(opaque_bg)
 }
 
 /// Additional derived UI surface colors resolved from the active GPUI [`Theme`].
@@ -149,6 +128,9 @@ pub struct ShalePalette {
     pub selection: Hsla,
     pub success: Hsla,
     pub warning: Hsla,
+    /// `warning` text for use on a [`ShalePalette::warning_tint`] fill. Plain `warning` is only
+    /// tuned for opaque surfaces and can miss WCAG AA on a tint of itself.
+    pub warning_on_tint: Hsla,
     pub danger: Hsla,
     pub info: Hsla,
     pub syntax_key: Hsla,
@@ -159,6 +141,31 @@ pub struct ShalePalette {
     pub high_visibility_focus_ring: bool,
     /// True when Always-Visible Focus Rings is enabled (rings also show on pointer focus).
     pub always_visible_focus_rings: bool,
+}
+
+/// Opacity of the success / danger tint behind added and removed diff rows.
+const DIFF_ROW_TINT_OPACITY: f32 = 0.14;
+
+/// Opacity of the accent tint behind the active diff hunk header.
+const ACTIVE_HUNK_TINT_OPACITY: f32 = 0.16;
+
+/// Strongest `warning` tint that small `warning_on_tint` text is painted on.
+const WARNING_TINT_MAX_OPACITY: f32 = 0.14;
+
+/// Opacity of the `warning` highlight behind inactive find-in-chat matches. Message text sits
+/// on it, so it must stay light enough for WCAG AA in themes with a dark `warning`.
+const FIND_MATCH_TINT_OPACITY: f32 = 0.25;
+
+/// Colors of a row painted with a translucent tint, with small text kept readable on the
+/// tint as composited over the opaque surface behind it.
+#[derive(Debug, Clone, Copy)]
+pub struct TintedRowColors {
+    /// Translucent row background.
+    pub tint: Hsla,
+    /// Text in the tint's own hue, such as the `+` / `-` marker or the hunk header.
+    pub accent_text: Hsla,
+    /// Neutral metadata such as line numbers. `tertiary` is only tuned for opaque surfaces.
+    pub muted_text: Hsla,
 }
 
 /// Global focus-ring accessibility preferences synced with the active theme and user settings.
@@ -190,45 +197,154 @@ pub fn set_high_contrast_theme_global(enabled: bool, cx: &mut App) {
     cx.set_global(cfg);
 }
 
+/// Theme colors that the derived text colors depend on.
+#[derive(Debug, Clone, Copy, PartialEq)]
+struct DerivedTextInputs {
+    is_dark: bool,
+    background: Hsla,
+    surface: Hsla,
+    elevated: Hsla,
+    sidebar_hover: Hsla,
+    popover: Hsla,
+    muted: Hsla,
+    foreground: Hsla,
+    muted_foreground: Hsla,
+    warning: Hsla,
+}
+
+impl DerivedTextInputs {
+    fn from_theme(t: &Theme) -> Self {
+        Self {
+            is_dark: t.is_dark(),
+            background: t.background,
+            surface: t.sidebar,
+            elevated: t.secondary,
+            sidebar_hover: t.sidebar_accent,
+            popover: t.popover,
+            muted: t.muted,
+            foreground: t.foreground,
+            muted_foreground: t.muted_foreground,
+            warning: t.warning,
+        }
+    }
+}
+
+/// Text colors found by a contrast search. [`ShalePalette::from_app`] runs for every rendered
+/// row, so the search runs once when a theme is applied and the result is stored globally.
+#[derive(Debug, Clone, Copy)]
+struct DerivedTextColors {
+    inputs: DerivedTextInputs,
+    tertiary: Hsla,
+    warning_on_tint: Hsla,
+}
+
+impl gpui_kit::Global for DerivedTextColors {}
+
+impl DerivedTextColors {
+    fn derive(inputs: DerivedTextInputs) -> Self {
+        // Every opaque surface the views paint a warning tint over.
+        let warning_tinted_surfaces = [
+            inputs.background,
+            inputs.surface,
+            inputs.popover,
+            inputs.muted,
+        ]
+        .map(|surface| surface.blend(inputs.warning.opacity(WARNING_TINT_MAX_OPACITY)));
+
+        Self {
+            inputs,
+            tertiary: derive_theme_tertiary(&inputs),
+            warning_on_tint: strengthen_toward_foreground(
+                inputs.warning,
+                inputs.foreground,
+                &warning_tinted_surfaces,
+            ),
+        }
+    }
+}
+
+/// Resolves the `tertiary` metadata color of a theme.
+///
+/// The default Shale themes use explicit WCAG AA tokens: dark `#838896` (>= 4.59:1 on elevated /
+/// 5.19:1 on surface / 5.36:1 on bg) and light `#65645E` (>= 4.88:1 / 5.49:1 / 5.94:1). All other
+/// built-in and imported themes derive the softest hue-faithful blend that still clears WCAG AA
+/// (>= 4.5:1) against every painted surface.
+fn derive_theme_tertiary(inputs: &DerivedTextInputs) -> Hsla {
+    let (default_background, default_surface, default_tertiary) = if inputs.is_dark {
+        (rgb(0x0F_10_13), rgb(0x13_14_18), rgb(0x83_88_96))
+    } else {
+        (rgb(0xFF_FF_FF), rgb(0xF6_F6_F4), rgb(0x65_64_5E))
+    };
+    if approx_hsla_eq(inputs.background, default_background.into())
+        && approx_hsla_eq(inputs.surface, default_surface.into())
+    {
+        return default_tertiary.into();
+    }
+
+    derive_wcag_aa_tertiary(
+        inputs.background,
+        inputs.muted_foreground,
+        inputs.foreground,
+        &[
+            inputs.background,
+            inputs.surface,
+            inputs.elevated,
+            inputs.sidebar_hover,
+            inputs.popover,
+            inputs.muted,
+        ],
+        inputs.is_dark,
+    )
+}
+
 impl ShalePalette {
     /// Derives the Shale palette from the active GPUI theme with WCAG AA `tertiary` contrast.
     #[must_use]
     pub fn from_app(cx: &App) -> Self {
         let t = cx.theme();
         let is_dark = t.is_dark();
-        let default_dark_bg: Hsla = rgb(0x0F_10_13).into();
-        let default_light_bg: Hsla = rgb(0xFF_FF_FF).into();
+        let inputs = DerivedTextInputs::from_theme(t);
+        // The stored colors belong to one theme. If something else changed the theme since,
+        // derive them here rather than return stale ones.
+        let derived = cx
+            .try_global::<DerivedTextColors>()
+            .copied()
+            .filter(|stored| stored.inputs == inputs)
+            .unwrap_or_else(|| DerivedTextColors::derive(inputs));
 
-        // Explicit WCAG AA tertiary tokens:
-        // Dark `#838896` (>= 5.18:1 on surface / 5.35:1 on bg),
-        // Light `#65645E` (>= 5.51:1 on surface / 5.97:1 on bg).
-        let tertiary = if is_dark {
-            if approx_hsla_eq(t.background, default_dark_bg) {
-                rgb(0x83_88_96).into()
+        let (default_key, default_string, default_number, default_punct): (Hsla, Hsla, Hsla, Hsla) =
+            if is_dark {
+                (
+                    rgb(0x8F_B4_FF).into(),
+                    rgb(0x9B_D8_A4).into(),
+                    rgb(0xF0_A4_6A).into(),
+                    rgb(0x8A_8F_9C).into(),
+                )
             } else {
-                t.background.blend(t.muted_foreground.opacity(0.84))
-            }
-        } else if approx_hsla_eq(t.background, default_light_bg) {
-            rgb(0x65_64_5E).into()
-        } else {
-            t.background.blend(t.muted_foreground.opacity(0.86))
-        };
-
-        let (syntax_key, syntax_string, syntax_number, syntax_punct) = if is_dark {
-            (
-                rgb(0x8F_B4_FF).into(),
-                rgb(0x9B_D8_A4).into(),
-                rgb(0xF0_A4_6A).into(),
-                rgb(0x8A_8F_9C).into(),
-            )
-        } else {
-            (
-                rgb(0x30_46_C9).into(),
-                rgb(0x28_73_47).into(),
-                rgb(0xAE_53_17).into(),
-                rgb(0x65_64_5E).into(),
-            )
-        };
+                (
+                    rgb(0x30_46_C9).into(),
+                    rgb(0x28_73_47).into(),
+                    rgb(0xA64F16).into(),
+                    rgb(0x65_64_5E).into(),
+                )
+            };
+        let hl_syntax = &t.highlight_theme.style.syntax;
+        let syntax_key = hl_syntax
+            .style("function")
+            .and_then(|s| s.color)
+            .unwrap_or(default_key);
+        let syntax_string = hl_syntax
+            .style("string")
+            .and_then(|s| s.color)
+            .unwrap_or(default_string);
+        let syntax_number = hl_syntax
+            .style("number")
+            .and_then(|s| s.color)
+            .unwrap_or(default_number);
+        let syntax_punct = hl_syntax
+            .style("punctuation")
+            .and_then(|s| s.color)
+            .unwrap_or(default_punct);
 
         let focus_cfg = cx
             .try_global::<ShaleFocusRingConfig>()
@@ -251,7 +367,7 @@ impl ShalePalette {
             input_border: t.input,
             foreground: t.foreground,
             muted_foreground: t.muted_foreground,
-            tertiary,
+            tertiary: derived.tertiary,
             primary: t.primary,
             primary_hover: t.primary_hover,
             primary_foreground: t.primary_foreground,
@@ -259,6 +375,7 @@ impl ShalePalette {
             selection: t.selection,
             success: t.success,
             warning: t.warning,
+            warning_on_tint: derived.warning_on_tint,
             danger: t.danger,
             info: t.info,
             syntax_key,
@@ -268,6 +385,46 @@ impl ShalePalette {
             high_visibility_focus_ring,
             always_visible_focus_rings,
         }
+    }
+
+    /// Colors for an added (`success`) or removed (`danger`) diff row painted over `base`,
+    /// the opaque surface behind the diff.
+    #[must_use]
+    pub fn diff_row_colors(self, accent: Hsla, base: Hsla) -> TintedRowColors {
+        self.tinted_row_colors(accent, DIFF_ROW_TINT_OPACITY, base)
+    }
+
+    /// Colors for the active diff hunk header painted over `base`, the opaque surface behind it.
+    #[must_use]
+    pub fn active_hunk_colors(self, base: Hsla) -> TintedRowColors {
+        self.tinted_row_colors(self.primary, ACTIVE_HUNK_TINT_OPACITY, base)
+    }
+
+    fn tinted_row_colors(self, accent: Hsla, tint_opacity: f32, base: Hsla) -> TintedRowColors {
+        let tint = accent.opacity(tint_opacity);
+        let painted = [base.blend(tint)];
+        TintedRowColors {
+            tint,
+            accent_text: strengthen_toward_foreground(accent, self.foreground, &painted),
+            muted_text: strengthen_toward_foreground(
+                self.muted_foreground,
+                self.foreground,
+                &painted,
+            ),
+        }
+    }
+
+    /// Returns a `warning` background tint. `warning_on_tint` text stays readable on it, so the
+    /// opacity is capped at the strongest tint that color is derived for.
+    #[must_use]
+    pub fn warning_tint(self, opacity: f32) -> Hsla {
+        self.warning.opacity(opacity.min(WARNING_TINT_MAX_OPACITY))
+    }
+
+    /// Returns the highlight behind inactive find-in-chat matches, for `foreground` text.
+    #[must_use]
+    pub fn find_match_tint(self) -> Hsla {
+        self.warning.opacity(FIND_MATCH_TINT_OPACITY)
     }
 
     /// Returns a hue-consistent modal overlay backdrop color.
@@ -291,6 +448,79 @@ impl ShalePalette {
     pub fn focus_ring_shadow(self) -> Vec<BoxShadow> {
         focus_ring_shadow(self)
     }
+}
+
+/// Contrast target for derived text colors: WCAG AA (`4.5:1`) plus a margin for 8-bit rounding.
+const DERIVED_TEXT_MIN_CONTRAST: f64 = 4.55;
+
+/// Returns the lowest contrast ratio of `text` against the opaque `surfaces`.
+fn min_contrast_over(text: Hsla, surfaces: &[Hsla]) -> f64 {
+    surfaces
+        .iter()
+        .map(|&surface| hsla_contrast_ratio_over(text, surface))
+        .fold(f64::INFINITY, f64::min)
+}
+
+/// Derives a hue-faithful `tertiary` metadata color by softening `muted_fg` toward `bg`
+/// only as far as WCAG 2.1 AA (`>= 4.5:1`) permits against every surface in `surfaces`.
+fn derive_wcag_aa_tertiary(
+    bg: Hsla,
+    muted_fg: Hsla,
+    foreground: Hsla,
+    surfaces: &[Hsla],
+    is_dark: bool,
+) -> Hsla {
+    let min_contrast = |candidate: Hsla| min_contrast_over(candidate, surfaces);
+
+    let preferred_alpha = if is_dark { 0.84 } else { 0.86 };
+    let preferred = bg.blend(muted_fg.opacity(preferred_alpha));
+    if min_contrast(preferred) >= DERIVED_TEXT_MIN_CONTRAST {
+        return preferred;
+    }
+
+    if min_contrast(muted_fg) >= DERIVED_TEXT_MIN_CONTRAST {
+        let mut lo = preferred_alpha;
+        let mut hi = 1.0_f32;
+        let mut best = muted_fg;
+        for _ in 0..16 {
+            let mid = (lo + hi) * 0.5;
+            let candidate = bg.blend(muted_fg.opacity(mid));
+            if min_contrast(candidate) >= DERIVED_TEXT_MIN_CONTRAST {
+                best = candidate;
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        }
+        return best;
+    }
+
+    strengthen_toward_foreground(muted_fg, foreground, surfaces)
+}
+
+/// Blends `text` toward `foreground` only as far as WCAG AA requires on every opaque surface in
+/// `surfaces`. Returns `text` unchanged if it already passes, or if `foreground` itself fails.
+fn strengthen_toward_foreground(text: Hsla, foreground: Hsla, surfaces: &[Hsla]) -> Hsla {
+    let passes =
+        |candidate: Hsla| min_contrast_over(candidate, surfaces) >= DERIVED_TEXT_MIN_CONTRAST;
+    if passes(text) || !passes(foreground) {
+        return text;
+    }
+
+    let mut lo = 0.0_f32;
+    let mut hi = 1.0_f32;
+    let mut best = foreground;
+    for _ in 0..16 {
+        let mid = (lo + hi) * 0.5;
+        let candidate = text.blend(foreground.opacity(mid));
+        if passes(candidate) {
+            best = candidate;
+            hi = mid;
+        } else {
+            lo = mid;
+        }
+    }
+    best
 }
 
 fn approx_hsla_eq(a: Hsla, b: Hsla) -> bool {
@@ -369,6 +599,255 @@ pub fn popover_shadow(p: ShalePalette) -> Vec<BoxShadow> {
     }
 }
 
+/// Virtual GPUI family mapped to the native OS UI font (`.AppleSystemUIFont` on macOS,
+/// `Segoe UI` on Windows, system sans fallback on Linux).
+pub const SYSTEM_UI_FONT_FAMILY: &str = ".SystemUIFont";
+
+/// Sentinel family name that is never installed on any host OS, used to discover
+/// which [`FontId`] GPUI's fallback stack resolves missing font requests to.
+const MISSING_FONT_PROBE: &str = "__shale_missing_font_probe__";
+
+/// Prioritized monospace fallback families for macOS.
+const MACOS_MONO_FALLBACKS: &[&str] = &[
+    "JetBrains Mono",
+    "SF Mono",
+    "Menlo",
+    "Monaco",
+    "Courier New",
+    "Cascadia Mono",
+    "Consolas",
+    "DejaVu Sans Mono",
+    "Liberation Mono",
+    "Noto Sans Mono",
+    "Ubuntu Mono",
+];
+
+/// Prioritized monospace fallback families for Windows.
+const WINDOWS_MONO_FALLBACKS: &[&str] = &[
+    "JetBrains Mono",
+    "Cascadia Mono",
+    "Cascadia Code",
+    "Consolas",
+    "Courier New",
+    "SF Mono",
+    "Menlo",
+    "Monaco",
+    "DejaVu Sans Mono",
+    "Liberation Mono",
+    "Noto Sans Mono",
+    "Ubuntu Mono",
+];
+
+/// Prioritized monospace fallback families for Linux and other Unix platforms.
+const LINUX_MONO_FALLBACKS: &[&str] = &[
+    "JetBrains Mono",
+    "DejaVu Sans Mono",
+    "Liberation Mono",
+    "Noto Sans Mono",
+    "Ubuntu Mono",
+    "FreeMono",
+    "Courier 10 Pitch",
+    "Courier New",
+    "SF Mono",
+    "Menlo",
+    "Monaco",
+    "Cascadia Mono",
+    "Consolas",
+];
+
+/// Prioritized prose/UI fallback families for macOS.
+///
+/// `.SystemUIFont` resolves via GPUI to `.AppleSystemUIFont` (San Francisco),
+/// keeping prose on the native macOS UI font instead of falling back to Helvetica.
+const MACOS_SANS_FALLBACKS: &[&str] = &[
+    "Inter",
+    SYSTEM_UI_FONT_FAMILY,
+    "SF Pro Text",
+    "SF Pro",
+    "Helvetica Neue",
+    "Helvetica",
+    "Arial",
+];
+
+/// Prioritized prose/UI fallback families for Windows.
+const WINDOWS_SANS_FALLBACKS: &[&str] = &["Inter", SYSTEM_UI_FONT_FAMILY, "Segoe UI", "Arial"];
+
+/// Prioritized prose/UI fallback families for Linux and other Unix platforms.
+const LINUX_SANS_FALLBACKS: &[&str] = &[
+    "Inter",
+    "Adwaita Sans",
+    "Ubuntu",
+    "Cantarell",
+    "Noto Sans",
+    "Liberation Sans",
+    "DejaVu Sans",
+    SYSTEM_UI_FONT_FAMILY,
+];
+
+#[must_use]
+const fn platform_mono_fallbacks() -> &'static [&'static str] {
+    if cfg!(target_os = "macos") {
+        MACOS_MONO_FALLBACKS
+    } else if cfg!(target_os = "windows") {
+        WINDOWS_MONO_FALLBACKS
+    } else {
+        LINUX_MONO_FALLBACKS
+    }
+}
+
+#[must_use]
+const fn platform_sans_fallbacks() -> &'static [&'static str] {
+    if cfg!(target_os = "macos") {
+        MACOS_SANS_FALLBACKS
+    } else if cfg!(target_os = "windows") {
+        WINDOWS_SANS_FALLBACKS
+    } else {
+        LINUX_SANS_FALLBACKS
+    }
+}
+
+#[must_use]
+const fn default_platform_mono_font() -> &'static str {
+    if cfg!(target_os = "macos") {
+        "Menlo"
+    } else if cfg!(target_os = "windows") {
+        "Consolas"
+    } else {
+        "DejaVu Sans Mono"
+    }
+}
+
+fn resolve_font_family_with(
+    requested: &str,
+    fallbacks: &[&str],
+    mut is_installed: impl FnMut(&str) -> bool,
+    last_resort: &str,
+) -> SharedString {
+    let trimmed = requested.trim();
+    if !trimmed.is_empty() && is_installed(trimmed) {
+        return SharedString::from(trimmed.to_owned());
+    }
+    for &candidate in fallbacks {
+        if candidate == trimmed {
+            continue;
+        }
+        if is_installed(candidate) {
+            return SharedString::from(candidate);
+        }
+    }
+    SharedString::from(last_resort.to_owned())
+}
+
+fn missing_font_resolution(text_system: &TextSystem) -> (FontId, Option<SharedString>) {
+    let missing_id = text_system.resolve_font(&font(MISSING_FONT_PROBE));
+    let missing_family = text_system
+        .get_font_for_id(missing_id)
+        .map(|resolved| resolved.family);
+    (missing_id, missing_family)
+}
+
+fn is_font_installed_in_text_system(
+    text_system: &TextSystem,
+    family: &str,
+    missing_id: FontId,
+    missing_family: Option<&str>,
+    allow_fallback_family_match: bool,
+) -> bool {
+    let resolved_id = text_system.resolve_font(&font(family.to_owned()));
+    if resolved_id != missing_id {
+        return true;
+    }
+    allow_fallback_family_match
+        && missing_family
+            .is_some_and(|fallback| fallback != MISSING_FONT_PROBE && fallback == family)
+}
+
+/// Resolves `requested` or the first installed family of `fallbacks` in `text_system`.
+///
+/// The fallback list is a parameter so that each platform's order can be tested on any host.
+fn resolve_installed_font_family(
+    text_system: &TextSystem,
+    requested: &str,
+    fallbacks: &[&str],
+    allow_fallback_family_match: bool,
+    last_resort: &str,
+) -> SharedString {
+    let (missing_id, missing_family) = missing_font_resolution(text_system);
+    resolve_font_family_with(
+        requested,
+        fallbacks,
+        |candidate| {
+            is_font_installed_in_text_system(
+                text_system,
+                candidate,
+                missing_id,
+                missing_family.as_deref(),
+                allow_fallback_family_match,
+            )
+        },
+        last_resort,
+    )
+}
+
+/// Resolves the preferred monospace font family against GPUI's active [`TextSystem`].
+///
+/// When `requested` (e.g. `"JetBrains Mono"`) is not installed on the host OS, GPUI's
+/// default fallback stack would otherwise resolve it to a proportional font such as
+/// `Helvetica` on macOS, breaking column alignment in code blocks, diffs, and telemetry.
+/// This probes `requested` followed by a prioritized platform monospace fallback list
+/// and returns the first installed fixed-width family.
+#[must_use]
+pub fn resolve_mono_font_family(requested: &str, cx: &App) -> SharedString {
+    let text_system = cx.text_system();
+    if cfg!(target_family = "wasm") && text_system.all_font_names().is_empty() {
+        return SharedString::from(default_platform_mono_font());
+    }
+    let resolved = resolve_installed_font_family(
+        text_system,
+        requested,
+        platform_mono_fallbacks(),
+        false,
+        default_platform_mono_font(),
+    );
+    if resolved.as_ref() != requested.trim() {
+        tracing::debug!(
+            requested = %requested,
+            resolved = %resolved,
+            "requested monospace font unavailable; using fixed-width fallback"
+        );
+    }
+    resolved
+}
+
+/// Resolves the preferred prose/UI font family against GPUI's active [`TextSystem`].
+///
+/// When `requested` (e.g. `"Inter"`) is not installed on the host OS, this falls back
+/// to the platform's native UI/prose font (`.SystemUIFont` / San Francisco on macOS,
+/// Segoe UI on Windows, desktop sans on Linux) rather than leaving GPUI to fall through
+/// to Helvetica.
+#[must_use]
+pub fn resolve_sans_font_family(requested: &str, cx: &App) -> SharedString {
+    let text_system = cx.text_system();
+    if cfg!(target_family = "wasm") && text_system.all_font_names().is_empty() {
+        return SharedString::from(SYSTEM_UI_FONT_FAMILY);
+    }
+    let resolved = resolve_installed_font_family(
+        text_system,
+        requested,
+        platform_sans_fallbacks(),
+        true,
+        SYSTEM_UI_FONT_FAMILY,
+    );
+    if resolved.as_ref() != requested.trim() {
+        tracing::debug!(
+            requested = %requested,
+            resolved = %resolved,
+            "requested prose font unavailable; using native UI fallback"
+        );
+    }
+    resolved
+}
+
 /// Applies the built-in Shale Dark theme to GPUI's global [`Theme`].
 pub fn apply_shale_dark(cx: &mut App) {
     apply_shale_theme(&shale_dark_tokens(), cx);
@@ -384,13 +863,22 @@ pub fn apply_ui_font_scale(scale: f32, cx: &mut App) {
     apply_typography_settings(14.0, 13.0, scale, cx);
 }
 
-/// Updates GPUI's global prose & mono font sizes live from explicit prose/code sizes and UI zoom scale.
-pub fn apply_typography_settings(
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct AppliedShaleTheme {
+    name: String,
+    is_dark: bool,
+    ui_font_scale_bits: u32,
+    prose_size_bits: u32,
+    code_size_bits: u32,
+}
+
+impl gpui_kit::Global for AppliedShaleTheme {}
+
+fn normalize_typography_triple(
+    ui_font_scale: f32,
     prose_size_px: f32,
     code_size_px: f32,
-    ui_font_scale: f32,
-    cx: &mut App,
-) {
+) -> (f32, f32, f32) {
     let clamped_scale = if ui_font_scale.is_finite() {
         ui_font_scale.clamp(0.85, 1.40)
     } else {
@@ -406,18 +894,64 @@ pub fn apply_typography_settings(
     } else {
         13.0
     };
+    (clamped_scale, base_prose, base_code)
+}
+
+/// Returns `true` when GPUI's global [`Theme`] already has the exact named Shale
+/// theme, appearance mode, and typography parameters applied, allowing startup
+/// paths to skip redundant `Theme::change` + highlight-theme rebuilds.
+#[must_use]
+pub fn is_shale_theme_applied(
+    theme_name: &str,
+    is_dark: bool,
+    ui_font_scale: f32,
+    prose_size_px: f32,
+    code_size_px: f32,
+    cx: &App,
+) -> bool {
+    if !cx.has_global::<Theme>() || cx.theme().is_dark() != is_dark {
+        return false;
+    }
+    let Some(applied) = cx.try_global::<AppliedShaleTheme>() else {
+        return false;
+    };
+    let (scale, prose, code) =
+        normalize_typography_triple(ui_font_scale, prose_size_px, code_size_px);
+    applied.name == theme_name
+        && applied.is_dark == is_dark
+        && applied.ui_font_scale_bits == scale.to_bits()
+        && applied.prose_size_bits == prose.to_bits()
+        && applied.code_size_bits == code.to_bits()
+}
+
+/// Updates GPUI's global prose & mono font sizes live from explicit prose/code sizes and UI zoom scale.
+pub fn apply_typography_settings(
+    prose_size_px: f32,
+    code_size_px: f32,
+    ui_font_scale: f32,
+    cx: &mut App,
+) {
+    let (clamped_scale, base_prose, base_code) =
+        normalize_typography_triple(ui_font_scale, prose_size_px, code_size_px);
     let prose = (base_prose * clamped_scale).clamp(11.0, 28.0);
     let mono = (base_code * clamped_scale).clamp(10.0, 25.0);
     Theme::update(cx, |theme| {
         theme.font_size = px(prose);
         theme.mono_font_size = px(mono);
     });
+    if let Some(mut applied) = cx.try_global::<AppliedShaleTheme>().cloned() {
+        applied.ui_font_scale_bits = clamped_scale.to_bits();
+        applied.prose_size_bits = base_prose.to_bits();
+        applied.code_size_bits = base_code.to_bits();
+        cx.set_global(applied);
+    }
 }
 
 /// Applies any [`ShaleThemeTokens`] (built-in or Zed-imported) atomically to GPUI's global [`Theme`].
 ///
-/// Follows `gpui-kit`'s mutation contract: calls `Theme::change(mode, None, cx)` first,
-/// then applies all token overrides and syntax highlighting in a single `Theme::update`.
+/// Follows `gpui-kit`'s mutation contract: ensures `Theme::change(mode, None, cx)` has initialized
+/// `mode` whenever needed, then applies all token overrides and syntax highlighting in a single
+/// `Theme::update`.
 pub fn apply_shale_theme(tokens: &ShaleThemeTokens, cx: &mut App) {
     apply_shale_theme_with_scale(tokens, 1.0, cx);
 }
@@ -448,8 +982,11 @@ pub fn apply_shale_theme_with_typography(
         ThemeMode::Light
     };
 
-    Theme::change(mode, None, cx);
-    set_high_contrast_theme_global(is_high_contrast_theme_name(&tokens.name), cx);
+    let is_high_contrast = is_high_contrast_theme_name(&tokens.name);
+    if !cx.has_global::<Theme>() || cx.theme().mode != mode {
+        Theme::change(mode, None, cx);
+    }
+    set_high_contrast_theme_global(is_high_contrast, cx);
 
     let bg = core_rgba_to_hsla(tokens.background);
     let surface = core_rgba_to_hsla(tokens.surface);
@@ -465,15 +1002,19 @@ pub fn apply_shale_theme_with_typography(
     let success = core_rgba_to_hsla(tokens.success);
     let warning = core_rgba_to_hsla(tokens.warning);
     let danger = core_rgba_to_hsla(tokens.error);
-    let info: Hsla = if is_dark {
-        rgb(0x5A_B8_E8).into()
+    let info_rgba = if is_dark {
+        RgbaColor::rgb(0x5A, 0xB8, 0xE8)
+    } else if is_high_contrast {
+        RgbaColor::rgb(0x1A, 0x54, 0x80)
     } else {
-        rgb(0x2B_7F_B8).into()
+        RgbaColor::rgb(0x24, 0x6B, 0x9C)
     };
+    let info = core_rgba_to_hsla(info_rgba);
 
     let (sidebar_hover, popover_bg, muted_bg, input_border, ring, scrollbar_thumb, overlay) =
         if is_dark {
-            let is_default_dark = tokens.background == RgbaColor::rgb(0x0F, 0x10, 0x13);
+            let is_default_dark = tokens.background == RgbaColor::rgb(0x0F, 0x10, 0x13)
+                && tokens.surface == RgbaColor::rgb(0x13, 0x14, 0x18);
             if is_default_dark {
                 (
                     rgb(0x1B_1D_22).into(),
@@ -496,7 +1037,8 @@ pub fn apply_shale_theme_with_typography(
                 )
             }
         } else {
-            let is_default_light = tokens.background == RgbaColor::rgb(0xFF, 0xFF, 0xFF);
+            let is_default_light = tokens.background == RgbaColor::rgb(0xFF, 0xFF, 0xFF)
+                && tokens.surface == RgbaColor::rgb(0xF6, 0xF6, 0xF4);
             if is_default_light {
                 (
                     rgb(0xED_ED_EA).into(),
@@ -605,13 +1147,23 @@ pub fn apply_shale_theme_with_typography(
     colors.tab_active_foreground = fg;
 
     colors.success = success;
-    colors.success_foreground = accent_fg;
+    colors.success_foreground = core_rgba_to_hsla(contrasting_accent_foreground(
+        tokens.success,
+        tokens.background,
+    ));
     colors.warning = warning;
-    colors.warning_foreground = accent_fg;
+    colors.warning_foreground = core_rgba_to_hsla(contrasting_accent_foreground(
+        tokens.warning,
+        tokens.background,
+    ));
     colors.danger = danger;
-    colors.danger_foreground = rgb(0xFF_FF_FF).into();
+    colors.danger_foreground = core_rgba_to_hsla(contrasting_accent_foreground(
+        tokens.error,
+        tokens.background,
+    ));
     colors.info = info;
-    colors.info_foreground = accent_fg;
+    colors.info_foreground =
+        core_rgba_to_hsla(contrasting_accent_foreground(info_rgba, tokens.background));
 
     colors.slider_bar = accent;
     colors.slider_thumb = if is_dark {
@@ -634,24 +1186,12 @@ pub fn apply_shale_theme_with_typography(
     colors.group_box = muted_bg;
     colors.group_box_foreground = fg;
 
-    let highlight_theme = build_highlight_theme(tokens, mode);
-    let sans_font = SharedString::from(tokens.typography.sans_font.clone());
-    let mono_font = SharedString::from(tokens.typography.mono_font.clone());
-    let clamped_scale = if ui_font_scale.is_finite() {
-        ui_font_scale.clamp(0.85, 1.40)
-    } else {
-        1.0
-    };
-    let base_prose = if prose_size_px.is_finite() {
-        prose_size_px.clamp(12.0, 20.0)
-    } else {
-        14.0
-    };
-    let base_code = if code_size_px.is_finite() {
-        code_size_px.clamp(11.0, 18.0)
-    } else {
-        13.0
-    };
+    let highlight_theme = cached_or_build_highlight_theme(tokens, mode);
+    let sans_font = resolve_sans_font_family(&tokens.typography.sans_font, cx);
+    let mono_font = resolve_mono_font_family(&tokens.typography.mono_font, cx);
+    let resolved_mono_font = mono_font.clone();
+    let (clamped_scale, base_prose, base_code) =
+        normalize_typography_triple(ui_font_scale, prose_size_px, code_size_px);
     let font_size = px((base_prose * clamped_scale).clamp(11.0, 28.0));
     let mono_size = px((base_code * clamped_scale).clamp(10.0, 25.0));
 
@@ -668,6 +1208,26 @@ pub fn apply_shale_theme_with_typography(
             theme.highlight_theme = hl;
         }
     });
+    cx.set_global(AppliedShaleTheme {
+        name: tokens.name.clone(),
+        is_dark,
+        ui_font_scale_bits: clamped_scale.to_bits(),
+        prose_size_bits: base_prose.to_bits(),
+        code_size_bits: base_code.to_bits(),
+    });
+
+    // `gpui-kit`'s `Theme::update` runs its own default-mono probe whenever
+    // `mono_font_family` equals the crate's platform default (`Menlo` / `Consolas` /
+    // `DejaVu Sans Mono`), backed by a process-global `OnceLock`. Keep Shale's
+    // per-`TextSystem` resolution authoritative across both `Theme` and Base tokens.
+    if cx.theme().mono_font_family != resolved_mono_font {
+        Theme::global_mut(cx).mono_font_family = resolved_mono_font;
+        Theme::sync_base(cx);
+        cx.refresh_windows();
+    }
+
+    let derived = DerivedTextColors::derive(DerivedTextInputs::from_theme(cx.theme()));
+    cx.set_global(derived);
 }
 
 /// Parses a Zed theme JSON document and live-applies its first variant to GPUI's [`Theme`].
@@ -677,6 +1237,31 @@ pub fn apply_zed_theme_json(json: &str, cx: &mut App) -> CoreResult<Vec<ShaleThe
         apply_shale_theme(first, cx);
     }
     Ok(imported)
+}
+
+static CACHED_SHALE_DARK_HIGHLIGHT: LazyLock<Option<Arc<HighlightTheme>>> =
+    LazyLock::new(|| build_highlight_theme(&shale_dark_tokens(), ThemeMode::Dark));
+
+static CACHED_SHALE_LIGHT_HIGHLIGHT: LazyLock<Option<Arc<HighlightTheme>>> =
+    LazyLock::new(|| build_highlight_theme(&shale_light_tokens(), ThemeMode::Light));
+
+fn cached_or_build_highlight_theme(
+    tokens: &ShaleThemeTokens,
+    mode: ThemeMode,
+) -> Option<Arc<HighlightTheme>> {
+    if tokens.name == "Shale Dark"
+        && mode == ThemeMode::Dark
+        && tokens.background == RgbaColor::rgb(0x0F, 0x10, 0x13)
+    {
+        return CACHED_SHALE_DARK_HIGHLIGHT.clone();
+    }
+    if tokens.name == "Shale Light"
+        && mode == ThemeMode::Light
+        && tokens.background == RgbaColor::rgb(0xFF, 0xFF, 0xFF)
+    {
+        return CACHED_SHALE_LIGHT_HIGHLIGHT.clone();
+    }
+    build_highlight_theme(tokens, mode)
 }
 
 fn build_highlight_theme(
@@ -769,12 +1354,28 @@ pub fn platform_shortcut(mac: &'static str, non_mac: &'static str) -> &'static s
     }
 }
 
+/// Widest a text tooltip may get before its text wraps.
+const TOOLTIP_MAX_WIDTH: Pixels = px(320.);
+
 /// Builds a text tooltip the way the GPUI `Tooltip` example does.
+///
+/// Without a maximum width, GPUI lays a long text out on one line, which is cut off
+/// at the edge of the window.
 pub fn text_tooltip(
     text: impl Into<SharedString>,
 ) -> impl Fn(&mut Window, &mut App) -> AnyView + 'static {
     let text = text.into();
-    move |window, cx| gpui_kit::component::tooltip::Tooltip::new(text.clone()).build(window, cx)
+    move |window, cx| {
+        let text = text.clone();
+        gpui_kit::component::tooltip::Tooltip::element(move |_, _| {
+            div()
+                .id("text-tooltip")
+                .test_support()
+                .max_w(TOOLTIP_MAX_WIDTH)
+                .child(text.clone())
+        })
+        .build(window, cx)
+    }
 }
 
 /// Renders a crisp Shale keycap chip (`18px` height, `11px` medium tabular mono, nowrap).
@@ -892,6 +1493,13 @@ pub fn format_number(n: u64) -> String {
     out
 }
 
+/// Formats a count with its noun, such as `1 request` or `1,500 tokens`.
+#[must_use]
+pub(crate) fn format_count(n: u64, noun: &str) -> String {
+    let plural = if n == 1 { "" } else { "s" };
+    format!("{} {noun}{plural}", format_number(n))
+}
+
 /// Formats USD currency concisely (`$4.82`, `$0.0041`, `$0.00`).
 #[must_use]
 pub fn format_usd(cost: f64) -> String {
@@ -904,6 +1512,17 @@ pub fn format_usd(cost: f64) -> String {
     }
 }
 
+/// Formats a sum of request costs. Requests without a known price never look free: the result is
+/// `Unknown` if none has a price, and `≥ $4.82` if some have none.
+#[must_use]
+pub fn format_cost(cost_usd: f64, request_count: u64, unpriced_requests: u64) -> String {
+    match CostKnowledge::of(request_count, unpriced_requests) {
+        CostKnowledge::Known => format_usd(cost_usd),
+        CostKnowledge::AtLeast => format!("≥ {}", format_usd(cost_usd)),
+        CostKnowledge::Unknown => "Unknown".into(),
+    }
+}
+
 /// Formats byte sizes concisely (`14.2 KB`, `2.1 MB`).
 #[must_use]
 pub fn format_bytes(bytes: u64) -> String {
@@ -913,5 +1532,696 @@ pub fn format_bytes(bytes: u64) -> String {
         format!("{:.1} KB", bytes as f64 / 1024.0)
     } else {
         format!("{bytes} B")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::borrow::Cow;
+    use std::io::{Error as IoError, ErrorKind};
+    use std::sync::Arc;
+
+    use gpui_kit::{
+        Bounds, DevicePixels, Font, FontMetrics, FontRun, GlyphId, LineLayout, NoopTextSystem,
+        Pixels, PlatformTextSystem, RenderGlyphParams, Result as GpuiResult, Size, TestAppContext,
+        TestDispatcher, TextRenderingMode, size,
+    };
+
+    use super::*;
+
+    fn among<'a>(installed: &'a [&'a str]) -> impl FnMut(&str) -> bool + 'a {
+        move |candidate| installed.contains(&candidate)
+    }
+
+    #[test]
+    fn mono_fallback_prefers_requested_jetbrains_mono_when_installed() {
+        for (fallbacks, last_resort) in [
+            (MACOS_MONO_FALLBACKS, "Menlo"),
+            (WINDOWS_MONO_FALLBACKS, "Consolas"),
+            (LINUX_MONO_FALLBACKS, "DejaVu Sans Mono"),
+        ] {
+            let installed = [
+                "Helvetica",
+                "JetBrains Mono",
+                "Menlo",
+                "Consolas",
+                "DejaVu Sans Mono",
+            ];
+            let resolved = resolve_font_family_with(
+                "JetBrains Mono",
+                fallbacks,
+                among(&installed),
+                last_resort,
+            );
+            assert_eq!(resolved.as_ref(), "JetBrains Mono");
+        }
+    }
+
+    #[test]
+    fn mono_fallback_macos_resolves_fixed_width_when_jetbrains_mono_absent() {
+        let with_sf_mono = ["Helvetica", "SF Mono", "Menlo", "Monaco", "Courier New"];
+        assert_eq!(
+            resolve_font_family_with(
+                "JetBrains Mono",
+                MACOS_MONO_FALLBACKS,
+                among(&with_sf_mono),
+                "Menlo",
+            )
+            .as_ref(),
+            "SF Mono"
+        );
+
+        let stock_macos = [
+            "Helvetica",
+            "Helvetica Neue",
+            "Menlo",
+            "Monaco",
+            "Courier New",
+        ];
+        assert_eq!(
+            resolve_font_family_with(
+                "JetBrains Mono",
+                MACOS_MONO_FALLBACKS,
+                among(&stock_macos),
+                "Menlo",
+            )
+            .as_ref(),
+            "Menlo"
+        );
+
+        let without_menlo = ["Helvetica", "Monaco", "Courier New"];
+        assert_eq!(
+            resolve_font_family_with(
+                "JetBrains Mono",
+                MACOS_MONO_FALLBACKS,
+                among(&without_menlo),
+                "Menlo",
+            )
+            .as_ref(),
+            "Monaco"
+        );
+
+        let courier_only = ["Helvetica", "Courier New"];
+        assert_eq!(
+            resolve_font_family_with(
+                "JetBrains Mono",
+                MACOS_MONO_FALLBACKS,
+                among(&courier_only),
+                "Menlo",
+            )
+            .as_ref(),
+            "Courier New"
+        );
+    }
+
+    #[test]
+    fn mono_fallback_windows_and_linux_orders() {
+        let win_modern = ["Segoe UI", "Cascadia Mono", "Consolas", "Courier New"];
+        assert_eq!(
+            resolve_font_family_with(
+                "JetBrains Mono",
+                WINDOWS_MONO_FALLBACKS,
+                among(&win_modern),
+                "Consolas",
+            )
+            .as_ref(),
+            "Cascadia Mono"
+        );
+
+        let win_legacy = ["Segoe UI", "Consolas", "Courier New"];
+        assert_eq!(
+            resolve_font_family_with(
+                "JetBrains Mono",
+                WINDOWS_MONO_FALLBACKS,
+                among(&win_legacy),
+                "Consolas",
+            )
+            .as_ref(),
+            "Consolas"
+        );
+
+        let linux_dejavu = ["DejaVu Sans", "DejaVu Sans Mono", "Liberation Mono"];
+        assert_eq!(
+            resolve_font_family_with(
+                "JetBrains Mono",
+                LINUX_MONO_FALLBACKS,
+                among(&linux_dejavu),
+                "DejaVu Sans Mono",
+            )
+            .as_ref(),
+            "DejaVu Sans Mono"
+        );
+
+        let linux_liberation = ["Ubuntu", "Liberation Mono", "Ubuntu Mono"];
+        assert_eq!(
+            resolve_font_family_with(
+                "JetBrains Mono",
+                LINUX_MONO_FALLBACKS,
+                among(&linux_liberation),
+                "DejaVu Sans Mono",
+            )
+            .as_ref(),
+            "Liberation Mono"
+        );
+    }
+
+    #[test]
+    fn mono_fallback_honors_custom_installed_font_and_blank_requests() {
+        let installed = ["Helvetica", "Fira Code", "Menlo"];
+        assert_eq!(
+            resolve_font_family_with(
+                "Fira Code",
+                MACOS_MONO_FALLBACKS,
+                among(&installed),
+                "Menlo"
+            )
+            .as_ref(),
+            "Fira Code"
+        );
+        assert_eq!(
+            resolve_font_family_with("   ", MACOS_MONO_FALLBACKS, among(&installed), "Menlo")
+                .as_ref(),
+            "Menlo"
+        );
+    }
+
+    #[test]
+    fn sans_fallback_keeps_inter_or_falls_back_to_native_ui_font() {
+        let mac_without_inter = ["Helvetica", SYSTEM_UI_FONT_FAMILY, "Menlo"];
+        assert_eq!(
+            resolve_font_family_with(
+                "Inter",
+                MACOS_SANS_FALLBACKS,
+                among(&mac_without_inter),
+                SYSTEM_UI_FONT_FAMILY,
+            )
+            .as_ref(),
+            SYSTEM_UI_FONT_FAMILY
+        );
+
+        let mac_with_inter = ["Helvetica", "Inter", SYSTEM_UI_FONT_FAMILY, "Menlo"];
+        assert_eq!(
+            resolve_font_family_with(
+                "Inter",
+                MACOS_SANS_FALLBACKS,
+                among(&mac_with_inter),
+                SYSTEM_UI_FONT_FAMILY,
+            )
+            .as_ref(),
+            "Inter"
+        );
+
+        let linux_without_inter = ["DejaVu Sans", "Liberation Sans", "DejaVu Sans Mono"];
+        assert_eq!(
+            resolve_font_family_with(
+                "Inter",
+                LINUX_SANS_FALLBACKS,
+                among(&linux_without_inter),
+                SYSTEM_UI_FONT_FAMILY,
+            )
+            .as_ref(),
+            "Liberation Sans"
+        );
+    }
+
+    /// Synthetic [`PlatformTextSystem`] simulating a host OS with an explicit list
+    /// of installed font families, fixed-width metrics for monospace families, and
+    /// proportional metrics for prose families.
+    struct MockFontTextSystem {
+        families: Vec<(&'static str, bool)>,
+    }
+
+    impl MockFontTextSystem {
+        fn new(families: Vec<(&'static str, bool)>) -> Self {
+            Self { families }
+        }
+
+        fn is_mono(&self, font_id: FontId) -> bool {
+            self.families
+                .get(font_id.0.saturating_sub(1))
+                .is_some_and(|(_, mono)| *mono)
+        }
+    }
+
+    impl PlatformTextSystem for MockFontTextSystem {
+        fn add_fonts(&self, _fonts: Vec<Cow<'static, [u8]>>) -> GpuiResult<()> {
+            Ok(())
+        }
+
+        fn all_font_names(&self) -> Vec<String> {
+            self.families
+                .iter()
+                .filter(|(name, _)| !name.starts_with('.'))
+                .map(|(name, _)| (*name).to_owned())
+                .collect()
+        }
+
+        fn font_id(&self, descriptor: &Font) -> GpuiResult<FontId> {
+            self.families
+                .iter()
+                .position(|(name, _)| *name == descriptor.family.as_ref())
+                .map(|idx| FontId(idx + 1))
+                .ok_or_else(|| {
+                    IoError::new(
+                        ErrorKind::NotFound,
+                        format!("font not installed: {}", descriptor.family),
+                    )
+                    .into()
+                })
+        }
+
+        fn font_metrics(&self, font_id: FontId) -> FontMetrics {
+            NoopTextSystem.font_metrics(font_id)
+        }
+
+        fn typographic_bounds(
+            &self,
+            font_id: FontId,
+            glyph_id: GlyphId,
+        ) -> GpuiResult<Bounds<f32>> {
+            NoopTextSystem.typographic_bounds(font_id, glyph_id)
+        }
+
+        fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> GpuiResult<Size<f32>> {
+            if self.is_mono(font_id) {
+                Ok(size(602.0, 0.0))
+            } else {
+                let width = match char::from_u32(glyph_id.0) {
+                    Some('i') => 222.0,
+                    Some('W') => 944.0,
+                    Some('0') => 556.0,
+                    Some(' ') => 278.0,
+                    _ => 520.0,
+                };
+                Ok(size(width, 0.0))
+            }
+        }
+
+        fn glyph_for_char(&self, _font_id: FontId, ch: char) -> Option<GlyphId> {
+            Some(GlyphId(ch as u32))
+        }
+
+        fn glyph_raster_bounds(
+            &self,
+            params: &RenderGlyphParams,
+        ) -> GpuiResult<Bounds<DevicePixels>> {
+            NoopTextSystem.glyph_raster_bounds(params)
+        }
+
+        fn rasterize_glyph(
+            &self,
+            params: &RenderGlyphParams,
+            raster_bounds: Bounds<DevicePixels>,
+        ) -> GpuiResult<(Size<DevicePixels>, Vec<u8>)> {
+            NoopTextSystem.rasterize_glyph(params, raster_bounds)
+        }
+
+        fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
+            NoopTextSystem.layout_line(text, font_size, runs)
+        }
+
+        fn recommended_rendering_mode(
+            &self,
+            font_id: FontId,
+            font_size: Pixels,
+        ) -> TextRenderingMode {
+            NoopTextSystem.recommended_rendering_mode(font_id, font_size)
+        }
+    }
+
+    fn assert_fixed_width_advances(text_system: &TextSystem, family: &str) {
+        let font_id = text_system.resolve_font(&font(family.to_owned()));
+        let font_size = px(14.0);
+        let advances: Vec<f32> = ['i', 'W', '0', ' ']
+            .into_iter()
+            .map(|ch| {
+                f32::from(
+                    text_system
+                        .advance(font_id, font_size, ch)
+                        .expect("glyph advance")
+                        .width,
+                )
+            })
+            .collect();
+        let baseline = advances[0];
+        assert!(baseline > 0.0, "expected positive advance for {family}");
+        for (ch, adv) in ['i', 'W', '0', ' '].into_iter().zip(advances) {
+            assert!(
+                (adv - baseline).abs() < 0.05,
+                "expected fixed-width advance for {family:?} char {ch:?}: got {adv}px vs 'i'={baseline}px"
+            );
+        }
+    }
+
+    fn assert_proportional_advances(text_system: &TextSystem, family: &str) {
+        let font_id = text_system.resolve_font(&font(family.to_owned()));
+        let font_size = px(14.0);
+        let i_adv = f32::from(
+            text_system
+                .advance(font_id, font_size, 'i')
+                .expect("i advance")
+                .width,
+        );
+        let w_adv = f32::from(
+            text_system
+                .advance(font_id, font_size, 'W')
+                .expect("W advance")
+                .width,
+        );
+        assert!(
+            i_adv < w_adv,
+            "expected proportional prose font {family:?} to have 'i' ({i_adv}px) < 'W' ({w_adv}px)"
+        );
+    }
+
+    #[test]
+    fn gpui_theme_falls_back_to_installed_monospace_and_separate_prose_when_preferred_absent() {
+        let mock = Arc::new(MockFontTextSystem::new(vec![
+            ("Helvetica", false),
+            (SYSTEM_UI_FONT_FAMILY, false),
+            ("Menlo", true),
+            ("Monaco", true),
+        ]));
+        let cx = TestAppContext::build_with_text_system(TestDispatcher::new(0), None, mock);
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            apply_shale_dark(cx);
+
+            assert_eq!(cx.theme().mono_font_family.as_ref(), "Menlo");
+            assert_eq!(
+                gpui_kit::base::Theme::global(cx)
+                    .tokens
+                    .typography
+                    .mono
+                    .as_ref(),
+                "Menlo"
+            );
+            assert_ne!(cx.theme().mono_font_family.as_ref(), "Helvetica");
+            assert_eq!(cx.theme().font_family.as_ref(), SYSTEM_UI_FONT_FAMILY);
+            assert_eq!(
+                gpui_kit::base::Theme::global(cx)
+                    .tokens
+                    .typography
+                    .sans
+                    .as_ref(),
+                SYSTEM_UI_FONT_FAMILY
+            );
+
+            assert_fixed_width_advances(cx.text_system(), cx.theme().mono_font_family.as_ref());
+            assert_proportional_advances(cx.text_system(), cx.theme().font_family.as_ref());
+        });
+    }
+
+    #[test]
+    fn gpui_theme_preserves_jetbrains_mono_and_inter_when_installed() {
+        let mock = Arc::new(MockFontTextSystem::new(vec![
+            ("Helvetica", false),
+            (SYSTEM_UI_FONT_FAMILY, false),
+            ("Inter", false),
+            ("JetBrains Mono", true),
+            ("Menlo", true),
+        ]));
+        let cx = TestAppContext::build_with_text_system(TestDispatcher::new(0), None, mock);
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            apply_shale_dark(cx);
+
+            assert_eq!(cx.theme().mono_font_family.as_ref(), "JetBrains Mono");
+            assert_eq!(
+                gpui_kit::base::Theme::global(cx)
+                    .tokens
+                    .typography
+                    .mono
+                    .as_ref(),
+                "JetBrains Mono"
+            );
+            assert_eq!(cx.theme().font_family.as_ref(), "Inter");
+            assert_eq!(
+                gpui_kit::base::Theme::global(cx)
+                    .tokens
+                    .typography
+                    .sans
+                    .as_ref(),
+                "Inter"
+            );
+
+            assert_fixed_width_advances(cx.text_system(), cx.theme().mono_font_family.as_ref());
+            assert_proportional_advances(cx.text_system(), cx.theme().font_family.as_ref());
+        });
+    }
+
+    #[test]
+    fn gpui_theme_handles_fallback_stack_prose_collision_on_minimal_linux_font_set() {
+        let mock = Arc::new(MockFontTextSystem::new(vec![
+            ("DejaVu Sans", false),
+            ("DejaVu Sans Mono", true),
+        ]));
+        let cx = TestAppContext::build_with_text_system(TestDispatcher::new(0), None, mock);
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            apply_shale_dark(cx);
+
+            assert_eq!(cx.theme().mono_font_family.as_ref(), "DejaVu Sans Mono");
+            assert_eq!(
+                gpui_kit::base::Theme::global(cx)
+                    .tokens
+                    .typography
+                    .mono
+                    .as_ref(),
+                "DejaVu Sans Mono"
+            );
+            assert_fixed_width_advances(cx.text_system(), cx.theme().mono_font_family.as_ref());
+
+            // The theme uses the host's prose list, and only the Linux one names DejaVu Sans,
+            // so pass that list in explicitly to cover the collision on every OS.
+            let prose = resolve_installed_font_family(
+                cx.text_system(),
+                "Inter",
+                LINUX_SANS_FALLBACKS,
+                true,
+                SYSTEM_UI_FONT_FAMILY,
+            );
+            assert_eq!(prose.as_ref(), "DejaVu Sans");
+            assert_proportional_advances(cx.text_system(), prose.as_ref());
+            if cfg!(target_os = "linux") {
+                assert_eq!(cx.theme().font_family, prose);
+            }
+        });
+    }
+
+    #[cfg(target_os = "linux")]
+    struct FilteringTextSystem {
+        inner: Arc<dyn PlatformTextSystem>,
+        blocked: &'static [&'static str],
+    }
+
+    #[cfg(target_os = "linux")]
+    impl PlatformTextSystem for FilteringTextSystem {
+        fn add_fonts(&self, fonts: Vec<Cow<'static, [u8]>>) -> GpuiResult<()> {
+            self.inner.add_fonts(fonts)
+        }
+
+        fn all_font_names(&self) -> Vec<String> {
+            self.inner
+                .all_font_names()
+                .into_iter()
+                .filter(|name| !self.blocked.contains(&name.as_str()))
+                .collect()
+        }
+
+        fn font_id(&self, descriptor: &Font) -> GpuiResult<FontId> {
+            if self.blocked.contains(&descriptor.family.as_ref()) {
+                return Err(IoError::new(
+                    ErrorKind::NotFound,
+                    format!("blocked font: {}", descriptor.family),
+                )
+                .into());
+            }
+            self.inner.font_id(descriptor)
+        }
+
+        fn font_metrics(&self, font_id: FontId) -> FontMetrics {
+            self.inner.font_metrics(font_id)
+        }
+
+        fn typographic_bounds(
+            &self,
+            font_id: FontId,
+            glyph_id: GlyphId,
+        ) -> GpuiResult<Bounds<f32>> {
+            self.inner.typographic_bounds(font_id, glyph_id)
+        }
+
+        fn advance(&self, font_id: FontId, glyph_id: GlyphId) -> GpuiResult<Size<f32>> {
+            self.inner.advance(font_id, glyph_id)
+        }
+
+        fn glyph_for_char(&self, font_id: FontId, ch: char) -> Option<GlyphId> {
+            self.inner.glyph_for_char(font_id, ch)
+        }
+
+        fn glyph_raster_bounds(
+            &self,
+            params: &RenderGlyphParams,
+        ) -> GpuiResult<Bounds<DevicePixels>> {
+            self.inner.glyph_raster_bounds(params)
+        }
+
+        fn rasterize_glyph(
+            &self,
+            params: &RenderGlyphParams,
+            raster_bounds: Bounds<DevicePixels>,
+        ) -> GpuiResult<(Size<DevicePixels>, Vec<u8>)> {
+            self.inner.rasterize_glyph(params, raster_bounds)
+        }
+
+        fn layout_line(&self, text: &str, font_size: Pixels, runs: &[FontRun]) -> LineLayout {
+            self.inner.layout_line(text, font_size, runs)
+        }
+
+        fn recommended_rendering_mode(
+            &self,
+            font_id: FontId,
+            font_size: Pixels,
+        ) -> TextRenderingMode {
+            self.inner.recommended_rendering_mode(font_id, font_size)
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn real_platform_text_system_has_equal_mono_advances_with_and_without_preferred_fonts() {
+        let real_ts = gpui_kit::platform::current_platform(true).text_system();
+
+        // 1. Unfiltered host fonts (with preferred fonts if installed on the host).
+        let cx_present = TestAppContext::build_with_text_system(
+            TestDispatcher::new(0),
+            None,
+            Arc::clone(&real_ts),
+        );
+        cx_present.update(|cx| {
+            gpui_kit::init(cx);
+            apply_shale_dark(cx);
+            assert_fixed_width_advances(cx.text_system(), cx.theme().mono_font_family.as_ref());
+            assert_proportional_advances(cx.text_system(), cx.theme().font_family.as_ref());
+            assert_ne!(cx.theme().mono_font_family, cx.theme().font_family);
+        });
+
+        // 2. Host text system with JetBrains Mono and Inter explicitly hidden.
+        let filtered_ts = Arc::new(FilteringTextSystem {
+            inner: real_ts,
+            blocked: &["JetBrains Mono", "Inter"],
+        });
+        let cx_absent =
+            TestAppContext::build_with_text_system(TestDispatcher::new(0), None, filtered_ts);
+        cx_absent.update(|cx| {
+            gpui_kit::init(cx);
+            apply_shale_dark(cx);
+            assert_ne!(cx.theme().mono_font_family.as_ref(), "JetBrains Mono");
+            assert_ne!(cx.theme().font_family.as_ref(), "Inter");
+            assert_ne!(cx.theme().mono_font_family, cx.theme().font_family);
+            assert_eq!(
+                gpui_kit::base::Theme::global(cx).tokens.typography.mono,
+                cx.theme().mono_font_family
+            );
+            assert_fixed_width_advances(cx.text_system(), cx.theme().mono_font_family.as_ref());
+            assert_proportional_advances(cx.text_system(), cx.theme().font_family.as_ref());
+        });
+    }
+
+    #[test]
+    fn builtin_all_themes_meet_wcag_aa_across_core_surfaces() {
+        const WCAG_AA: f64 = 4.5;
+
+        let themes = builtin_all_themes();
+        assert_eq!(themes.len(), 8);
+
+        for theme in &themes {
+            let surfaces = [
+                ("background", theme.background),
+                ("surface", theme.surface),
+                ("elevated_surface", theme.elevated_surface),
+            ];
+            let foregrounds = [
+                ("text", theme.text),
+                ("text_muted", theme.text_muted),
+                ("text_accent", theme.text_accent),
+                ("accent", theme.accent),
+                ("success", theme.success),
+                ("warning", theme.warning),
+                ("error", theme.error),
+                ("syntax.keyword", theme.syntax.keyword),
+                ("syntax.string", theme.syntax.string),
+                ("syntax.comment", theme.syntax.comment),
+                ("syntax.function", theme.syntax.function),
+                ("syntax.type_name", theme.syntax.type_name),
+                ("syntax.number", theme.syntax.number),
+                ("syntax.operator", theme.syntax.operator),
+                ("syntax.constant", theme.syntax.constant),
+                ("syntax.variable", theme.syntax.variable),
+                ("syntax.punctuation", theme.syntax.punctuation),
+            ];
+
+            for (fg_name, fg) in foregrounds {
+                for (bg_name, bg) in surfaces {
+                    let ratio = fg.contrast_ratio_over(bg);
+                    assert!(
+                        ratio >= WCAG_AA,
+                        "{}: {fg_name} ({fg}) on {bg_name} ({bg}) = {ratio:.2}:1 < {WCAG_AA:.1}:1",
+                        theme.name
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn derive_wcag_aa_tertiary_preserves_contrast_even_for_tight_custom_palettes() {
+        let bg = core_rgba_to_hsla(RgbaColor::rgb(0x1E, 0x1E, 0x2E));
+        let surface = core_rgba_to_hsla(RgbaColor::rgb(0x18, 0x18, 0x25));
+        let elevated = core_rgba_to_hsla(RgbaColor::rgb(0x31, 0x32, 0x44));
+        let fg = core_rgba_to_hsla(RgbaColor::rgb(0xCD, 0xD6, 0xF4));
+        // Deliberately under-contrasted muted color (~3.0:1 on elevated) as from a Zed theme.
+        let weak_muted = core_rgba_to_hsla(RgbaColor::rgb(0x75, 0x7A, 0x90));
+
+        let surfaces = [bg, surface, elevated];
+        let tertiary = derive_wcag_aa_tertiary(bg, weak_muted, fg, &surfaces, true);
+        for surface in surfaces {
+            let ratio = hsla_contrast_ratio_over(tertiary, surface);
+            assert!(
+                ratio >= 4.5,
+                "derived tertiary must meet WCAG AA on every surface, got {ratio:.2}:1"
+            );
+        }
+    }
+
+    #[gpui_kit::test]
+    fn derived_text_colors_are_stored_once_per_theme(cx: &mut gpui_kit::TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::component::init(cx);
+
+            for theme in builtin_all_themes() {
+                apply_shale_theme(&theme, cx);
+                let inputs = DerivedTextInputs::from_theme(cx.theme());
+                let mut stored = *cx.global::<DerivedTextColors>();
+                assert_eq!(stored.inputs, inputs, "{}: stale colors", theme.name);
+
+                // A marker color shows that `from_app` reads the stored value, not a new search.
+                let marker = hsla(0.5, 1.0, 0.5, 1.0);
+                stored.tertiary = marker;
+                stored.warning_on_tint = marker;
+                cx.set_global(stored);
+                let p = ShalePalette::from_app(cx);
+                assert_eq!(p.tertiary, marker, "{}: tertiary", theme.name);
+                assert_eq!(p.warning_on_tint, marker, "{}: warning", theme.name);
+            }
+
+            // A theme changed behind Shale's back must not get the stored colors.
+            Theme::update(cx, |theme| theme.colors.background = rgb(0x20_20_20).into());
+            let expected = DerivedTextColors::derive(DerivedTextInputs::from_theme(cx.theme()));
+            let p = ShalePalette::from_app(cx);
+            assert_eq!(p.tertiary, expected.tertiary);
+            assert_eq!(p.warning_on_tint, expected.warning_on_tint);
+        });
     }
 }

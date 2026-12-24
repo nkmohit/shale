@@ -4,9 +4,10 @@
 
 use shale_core::{
     Attachment, AttachmentId, AttachmentKind, BudgetStatus, CompactionConfig, ConversationId,
-    IMAGE_ATTACHMENT_ESTIMATE_TOKENS, MAX_INLINE_TEXT_ATTACHMENT_BYTES, Message, MessageStatus,
-    ProviderKind, calculate_context_budget, estimate_attachment_tokens, estimate_context_usage,
-    estimate_message_tokens, estimate_tokens, plan_branch_compaction_for_budget,
+    IMAGE_ATTACHMENT_ESTIMATE_TOKENS, ImageTokenRule, MAX_INLINE_TEXT_ATTACHMENT_BYTES, Message,
+    MessageStatus, ProviderKind, ToolCallRecord, calculate_context_budget,
+    estimate_attachment_tokens, estimate_context_usage, estimate_message_tokens, estimate_tokens,
+    plan_branch_compaction_for_budget,
 };
 
 fn base64_encode(input: &[u8]) -> String {
@@ -46,7 +47,7 @@ fn make_attachment(
         mime_type: mime_type.into(),
         kind,
         size_bytes,
-        path: None,
+        path: Some(name.into()),
         data_base64,
     }
 }
@@ -96,6 +97,46 @@ fn prior_turn_reasoning_is_excluded_from_message_and_context_budget() {
         assert_eq!(budget.status, BudgetStatus::Healthy);
         assert!(!budget.is_over_budget());
         assert!(!budget.should_suggest_compaction());
+    }
+}
+
+/// Issue #444: finished tool rounds send their reasoning again on later requests.
+#[test]
+fn replayed_tool_round_reasoning_is_counted_once_per_round() {
+    let text = "Check the config file before answering the question.";
+    let details = serde_json::json!([{ "type": "reasoning.text", "text": text }]);
+    for state in [
+        serde_json::json!({ "reasoning_content": text }),
+        serde_json::json!({ "reasoning_details": details }),
+        // The same reasoning in two forms.
+        serde_json::json!({ "reasoning": text, "reasoning_details": details }),
+    ] {
+        let mut msg = Message::assistant(
+            ConversationId::new(),
+            None,
+            ProviderKind::OpenRouter,
+            "anthropic/claude-sonnet-4",
+            "Done.",
+            MessageStatus::Complete,
+        );
+        msg.reasoning = Some(text.into());
+        for _ in 0..2 {
+            msg.tool_calls
+                .push(ToolCallRecord::pending("fs", "read", serde_json::json!({})));
+        }
+        let without_state = estimate_message_tokens(&msg);
+        msg.tool_calls[0].provider_state = Some(state);
+        assert_eq!(
+            estimate_message_tokens(&msg),
+            without_state + estimate_tokens(text)
+        );
+
+        // While streaming, `reasoning` already includes every round.
+        msg.status = MessageStatus::Streaming;
+        assert_eq!(
+            estimate_message_tokens(&msg),
+            without_state + estimate_tokens(text)
+        );
     }
 }
 
@@ -244,10 +285,11 @@ fn image_attachments_use_vision_tile_estimate_not_raw_bytes() {
         None,
     );
 
-    assert_eq!(
-        estimate_attachment_tokens(&img_with_data),
-        IMAGE_ATTACHMENT_ESTIMATE_TOKENS
-    );
+    // The header is cut off, so the size is unknown and the estimate errs on the high side
+    // (#557), but it still does not follow the 15 MB of raw data.
+    let unknown_size = estimate_attachment_tokens(&img_with_data);
+    assert_eq!(unknown_size, ImageTokenRule::default().tokens(None));
+    assert!((1_000..10_000).contains(&unknown_size));
     assert_eq!(
         estimate_attachment_tokens(&img_metadata_only),
         IMAGE_ATTACHMENT_ESTIMATE_TOKENS
@@ -256,6 +298,20 @@ fn image_attachments_use_vision_tile_estimate_not_raw_bytes() {
         estimate_attachment_tokens(&file_with_image_mime),
         IMAGE_ATTACHMENT_ESTIMATE_TOKENS
     );
+}
+
+#[test]
+fn attachments_without_data_or_path_count_nothing() {
+    // Imported chats keep only the name and size; the text is in the message itself.
+    for (kind, name, mime_type) in [
+        (AttachmentKind::File, "paste.txt", "text/plain"),
+        (AttachmentKind::Image, "photo.png", "image/png"),
+    ] {
+        let mut record = make_attachment(kind, name, mime_type, 100_000, None);
+        assert!(estimate_attachment_tokens(&record) > 0);
+        record.path = None;
+        assert_eq!(estimate_attachment_tokens(&record), 0, "{name}");
+    }
 }
 
 #[test]

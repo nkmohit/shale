@@ -99,6 +99,7 @@ pub(super) fn parse_open_webui(
                     nodes,
                     active_leaf_source_id: active_leaf,
                 },
+                warnings: Vec::new(),
             });
             continue;
         }
@@ -121,6 +122,7 @@ pub(super) fn parse_open_webui(
                 created_at,
                 updated_at,
                 body: ParsedBody::Linear(linear),
+                warnings: Vec::new(),
             });
         } else {
             report.skipped += 1;

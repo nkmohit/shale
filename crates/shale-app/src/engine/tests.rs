@@ -1,16 +1,48 @@
-use super::conversations::{handle_create_conversation, handle_fork_conversation};
-use super::import_export::resolve_export_path;
-use super::providers::{ProviderCacheKey, resolve_preset_for_config, select_provider_config};
+use super::bootstrap::dispatch_sync_window_state;
+use super::conversations::{
+    handle_create_conversation, handle_delete_conversation, handle_delete_message,
+    handle_fork_conversation, handle_reveal_message, handle_select_branch_node,
+    handle_select_conversation, handle_switch_branch,
+};
+use super::dispatch::dispatch_command;
+use super::import_export::{
+    handle_import_auto, handle_import_default_external_config, resolve_export_path,
+    write_generated_file,
+};
+use super::mcp::{
+    handle_save_mcp_server, handle_set_tool_always_allow, reconcile_saved_always_allow,
+    saved_grant_fingerprint, settle_saved_always_allow_for_tool,
+};
+use super::providers::{
+    ProviderCacheKey, handle_install_provider_preset, resolve_env_api_key_with,
+    resolve_preset_for_config, select_provider_config,
+};
+use super::resume::{ResumedReply, RunUsage, TurnProgress};
+use super::scheduler::BackgroundTaskCancel;
 use super::settings::{
-    handle_delete_prompt_template, handle_record_prompt_template_use, handle_save_prompt_template,
+    handle_delete_prompt_template, handle_record_prompt_template_use, handle_save_preferences,
+    handle_save_prompt_template,
 };
-use super::turns::resolve_cancelled_usage;
+use super::streaming::ActiveStreamGuard;
+use super::titles::{
+    derive_conversation_title, maybe_spawn_background_auto_title, persist_refined_title,
+    title_request_params,
+};
+use super::tree_cache::{estimate_tree_bytes, reconcile_orphaned_streaming_messages};
+use super::turns::{
+    SendMessageParams, finalize_cancelled, handle_send_message, resolve_cancelled_usage,
+};
 use super::*;
+use chrono::{TimeZone as _, Utc};
 use shale_core::{
-    AssistantPreset, Conversation, ConversationTree, ExportFormat, Folder, Message, MessageStatus,
-    ModelParams, PresetId, PromptTemplate, ProviderConfig, TokenUsage,
+    AssistantPreset, AutoTitleMode, Conversation, ConversationTree, ExportFormat, ExternalAppKind,
+    Folder, Message, MessageId, MessageStatus, ModelParams, PresetId, PromptTemplate,
+    ProviderConfig, ReasoningEffort, SearchIndexStatus, StopReason, TokenUsage, ToolCallOutput,
+    ToolCallRecord, WindowId,
 };
+use shale_store::repo::TitleOrigin;
 use std::sync::atomic::AtomicBool;
+use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
 #[test]
@@ -43,6 +75,45 @@ fn resolve_preset_matches_by_keychain_slug_url_and_display_name() {
 }
 
 #[test]
+fn generated_name_rejected_by_the_file_system_falls_back_to_ascii_491() {
+    let dir = tempfile::tempdir().unwrap();
+    // Too long for every file system, which stands in for any rejected name.
+    let rejected = dir.path().join(format!("{}-notes.md", "語".repeat(300)));
+    for expected in ["notes.md", "notes (2).md"] {
+        let written = write_generated_file(&rejected, "conversation", b"text").unwrap();
+        assert_eq!(written, dir.path().join(expected));
+    }
+    let rejected = dir.path().join(format!("{}.py", "語".repeat(300)));
+    let written = write_generated_file(&rejected, "artifact", b"text").unwrap();
+    assert_eq!(written, dir.path().join("artifact.py"));
+
+    // A problem with the target itself is still reported.
+    let folder = dir.path().join("folder.md");
+    std::fs::create_dir(&folder).unwrap();
+    assert!(write_generated_file(&folder, "conversation", b"text").is_err());
+}
+
+#[test]
+fn imported_custom_endpoints_never_use_a_key_from_the_environment() {
+    let imported = shale_providers::import_continue_config_json(
+        r#"{"models": [
+            {"provider": "openai", "model": "m"},
+            {"provider": "openai", "model": "m", "apiBase": "https://llm.example.com/v1"},
+            {"provider": "groq", "model": "m", "apiBase": "https://llm.example.com/v1", "title": "groq"}
+        ]}"#,
+    )
+    .expect("continue config");
+    let env_keys: Vec<bool> = imported
+        .iter()
+        .map(|model| {
+            let config = model.to_provider_config().expect("provider config");
+            resolve_env_api_key_with(&config, |_| Some("env-key".to_owned())).is_some()
+        })
+        .collect();
+    assert_eq!(env_keys, [true, false, false]);
+}
+
+#[test]
 fn resolve_export_path_roots_relative_paths_and_blocks_traversal() {
     let base = std::env::temp_dir().join("shale-exports-test");
 
@@ -62,7 +133,7 @@ fn resolve_export_path_roots_relative_paths_and_blocks_traversal() {
         Some(&base),
     )
     .expect("empty path synthesizes sanitized filename");
-    assert_eq!(synthesized, base.join("rust-async-pint-unpin.json"));
+    assert_eq!(synthesized, base.join("rust-async-pint-&-unpin!.json"));
 
     let abs_target = std::env::temp_dir().join("shale-export-abs.md");
     let abs = resolve_export_path(
@@ -155,46 +226,115 @@ fn select_provider_config_default_kind_is_deterministic() {
     }
 }
 
-fn test_engine_state() -> (Arc<EngineState>, mpsc::UnboundedReceiver<CoreEvent>) {
+pub(super) fn test_engine_state() -> (Arc<EngineState>, mpsc::UnboundedReceiver<CoreEvent>) {
     let secrets: Arc<dyn SecretStore> = Arc::new(shale_store::MemorySecretStore::new());
-    let store = Arc::new(Store::open_in_memory(Arc::clone(&secrets)).expect("in-memory store"));
+    let store = Store::open_in_memory(Arc::clone(&secrets)).expect("in-memory store");
+    test_engine_state_with_store(store, secrets)
+}
+
+fn test_engine_state_with_store(
+    store: Store,
+    secrets: Arc<dyn SecretStore>,
+) -> (Arc<EngineState>, mpsc::UnboundedReceiver<CoreEvent>) {
+    let store = Arc::new(store);
     let (event_tx, event_rx) = mpsc::unbounded_channel();
-    let (hotkey_daemon, _hotkey_rx) = crate::hotkey::HotkeyDaemon::new(Box::new(
-        crate::hotkey::HeadlessBackend::for_platform(crate::hotkey::Platform::current()),
-    ));
-    let (event_broadcast_tx, _) = broadcast::channel(64);
     let state = Arc::new(EngineState {
         store,
         secrets,
         mcp: Arc::new(McpManager::new()),
         event_tx,
-        event_broadcast_tx,
+        event_broadcaster: LazyEventBroadcaster::default(),
         config: EngineConfig::default(),
         shutdown: CancellationToken::new(),
         streams: Mutex::new(StreamRegistry::new()),
-        tree_cache: Mutex::new(TreeCache::new(MAX_CACHED_TREES)),
+        tree_cache: Mutex::new(TreeCache::new(MAX_CACHED_TREES, MAX_CACHED_TREE_BYTES)),
+        after_tree_load_hook: Mutex::new(None),
         lanes: Arc::new(KeyedLaneMap::new()),
+        compactions: Mutex::new(CompactionRegistry::default()),
         background_tasks: Mutex::new(BackgroundTaskRegistry::new()),
         active_background_task_count: Arc::new(AtomicUsize::new(0)),
+        knowledge_index_jobs: Mutex::new(KnowledgeIndexJobs::default()),
+        knowledge_folders_emit: tokio::sync::Mutex::new(()),
         search: SearchCoordinator::new(),
         selection_seq: AtomicU64::new(0),
         active_arenas: Mutex::new(HashMap::new()),
         active_arena_count: Arc::new(AtomicUsize::new(0)),
-        active_quick_ask: Mutex::new(None),
+        active_quick_asks: Mutex::new(HashMap::new()),
         model_catalog: Mutex::new(HashMap::new()),
         model_catalog_by_provider: Mutex::new(HashMap::new()),
+        tool_refusals: Mutex::new(HashSet::new()),
         provider_cache: Mutex::new(ProviderClientCache::default()),
+        key_saves: Arc::default(),
+        session_only_keys_shown: AtomicBool::new(false),
+        session_only_web_search_keys_shown: AtomicBool::new(false),
         http_client_pool: Arc::new(HttpClientPool::new()),
-        saved_always_allow: Mutex::new(Vec::new()),
+        saved_always_allow: Mutex::new(SavedAlwaysAllow::default()),
+        pending_always_allow_revocations: Mutex::new(HashMap::new()),
+        image_sizes: Mutex::new(HashMap::new()),
         preferences: Mutex::new(AppPreferences::default()),
         manually_renamed_conversations: Mutex::new(HashSet::new()),
+        pending_message_deletions: Mutex::new(HashSet::new()),
+        deleted_messages: Mutex::new(HashSet::new()),
         budget_alert_state: Mutex::new(BudgetAlertState::default()),
         active_cost_period: Mutex::new(CostPeriod::Last30Days),
         cost_cache: Mutex::new(None),
-        hotkey_daemon: Arc::new(Mutex::new(hotkey_daemon)),
-        rss_bytes: Arc::new(AtomicU64::new(0)),
+        cost_failure_notified: AtomicBool::new(false),
+        knowledge_override_emit_lock: tokio::sync::Mutex::new(()),
+        unsaved_knowledge_exclusions: Mutex::new(HashSet::new()),
+        knowledge_folders_being_removed: Mutex::new(HashSet::new()),
     });
     (state, event_rx)
+}
+
+#[tokio::test]
+async fn cost_summary_failure_is_shown_once_until_a_summary_succeeds() {
+    let (state, mut event_rx) = test_engine_state();
+    let failure = shale_store::StoreError::LockPoisoned;
+    let mut shown_failures = || {
+        let mut count = 0;
+        while let Ok(event) = event_rx.try_recv() {
+            if matches!(
+                event,
+                CoreEvent::Notification {
+                    level: NotificationLevel::Error,
+                    ..
+                }
+            ) {
+                count += 1;
+            }
+        }
+        count
+    };
+
+    state.report_cost_summary_failure(&failure);
+    state.report_cost_summary_failure(&failure);
+    assert_eq!(shown_failures(), 1);
+
+    state.emit_cost_summary().await;
+    state.report_cost_summary_failure(&failure);
+    assert_eq!(shown_failures(), 1);
+}
+
+/// A list that was read before a change must not be sent after the one that shows it.
+#[tokio::test]
+async fn knowledge_folder_list_is_read_when_it_is_its_turn_to_be_sent() {
+    let (state, mut event_rx) = test_engine_state();
+    let dir = tempfile::tempdir().expect("temp dir");
+    let turn = state.knowledge_folders_emit.lock().await;
+    let waiting = Arc::clone(&state);
+    let emit = tokio::spawn(async move { waiting.emit_knowledge_folders_updated().await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(event_rx.try_recv().is_err());
+    state
+        .store
+        .add_knowledge_folder("docs", dir.path())
+        .expect("add folder");
+    drop(turn);
+    emit.await.expect("list is sent");
+    match event_rx.try_recv() {
+        Ok(CoreEvent::KnowledgeFoldersUpdated { folders }) => assert_eq!(folders.len(), 1),
+        other => panic!("expected the folder list, got {other:?}"),
+    }
 }
 
 #[test]
@@ -222,7 +362,7 @@ fn finalize_stream_and_emit_updates_cache_before_clearing_active_and_emitting() 
     let (done_tx, _done_rx) = watch::channel(false);
     state.register_conversation_stream(
         conv_id,
-        asst_id,
+        &asst_streaming,
         CancellationToken::new(),
         done_tx,
         Arc::clone(&suppress),
@@ -321,7 +461,7 @@ fn finalize_stream_and_emit_updates_cache_before_clearing_active_and_emitting() 
     let (done_tx2, _done_rx2) = watch::channel(false);
     state.register_conversation_stream(
         sup_conv_id,
-        sup_asst_id,
+        &sup_asst,
         CancellationToken::new(),
         done_tx2,
         Arc::clone(&sup_flag),
@@ -391,7 +531,7 @@ async fn create_and_fork_conversation_respect_tree_cache_epoch_guards() {
     conv.folder_id = Some(folder_id);
     conv.preset_id = Some(preset_id);
     let conv_id = conv.id;
-    handle_create_conversation(&state, conv).await;
+    handle_create_conversation(&state, conv, None).await;
     let cached = state
         .cached_tree_clone(conv_id)
         .expect("fresh create should populate tree_cache");
@@ -454,6 +594,112 @@ async fn create_and_fork_conversation_respect_tree_cache_epoch_guards() {
     );
 }
 
+#[test]
+fn registry_snapshot_reports_live_entries_and_caps_retained_ones() {
+    let (state, _event_rx) = test_engine_state();
+    assert_eq!(
+        state.registry_snapshot(0),
+        EngineRegistrySnapshot::default(),
+        "a fresh engine must hold no registry entries"
+    );
+
+    // Finish one stream in more conversations than either registry may retain.
+    for index in 0..MAX_TERMINAL_SNAPSHOTS + 8 {
+        let conversation = Conversation::new(format!("Snapshot {index}"));
+        let conversation_id = conversation.id;
+        state.cache_tree(ConversationTree::new(conversation));
+        let message = Message::assistant(
+            conversation_id,
+            None,
+            ProviderKind::OpenAiCompatible,
+            "mock-model",
+            "done",
+            MessageStatus::Complete,
+        );
+        let suppress_events = Arc::new(AtomicBool::new(false));
+        let (done_tx, _done_rx) = watch::channel(false);
+        state.register_conversation_stream(
+            conversation_id,
+            &message,
+            CancellationToken::new(),
+            done_tx,
+            Arc::clone(&suppress_events),
+            Arc::new(AsyncMutex::new(())),
+        );
+        let streaming = state.registry_snapshot(0);
+        assert_eq!(streaming.active_streams, 1);
+        assert!(!streaming.is_quiescent());
+
+        assert!(state.finalize_stream_and_emit(
+            conversation_id,
+            message.id,
+            &suppress_events,
+            &message,
+            CoreEvent::StreamFinished {
+                conversation_id,
+                message_id: message.id,
+                status: MessageStatus::Complete,
+                usage: None,
+                latency: None,
+            },
+        ));
+    }
+
+    let settled = state.registry_snapshot(0);
+    assert!(settled.is_quiescent());
+    assert_eq!(settled.terminal_snapshots, MAX_TERMINAL_SNAPSHOTS);
+    assert_eq!(settled.cached_trees, MAX_CACHED_TREES);
+    // Not capped by the engine: every conversation written to keeps one entry.
+    assert_eq!(settled.tree_versions, MAX_TERMINAL_SNAPSHOTS + 8);
+}
+
+#[tokio::test]
+async fn default_external_config_import_resolves_the_path_from_the_environment() {
+    let (state, mut event_rx) = test_engine_state();
+    let home = tempfile::tempdir().expect("temp home");
+    let cursor_dir = home.path().join(".cursor");
+    std::fs::create_dir(&cursor_dir).expect("create .cursor");
+    std::fs::write(
+        cursor_dir.join("mcp.json"),
+        r#"{"mcpServers": {"files": {"command": "npx", "args": ["-y", "mcp-files"]}}}"#,
+    )
+    .expect("write mcp.json");
+
+    handle_import_default_external_config(&state, ExternalAppKind::Cursor, |name| {
+        matches!(name, "HOME" | "USERPROFILE").then(|| home.path().as_os_str().to_owned())
+    })
+    .await;
+
+    let imported = std::iter::from_fn(|| event_rx.try_recv().ok()).find_map(|event| match event {
+        CoreEvent::ExternalConfigImported {
+            source_app,
+            mcp_servers_imported,
+            ..
+        } => Some((source_app, mcp_servers_imported)),
+        _ => None,
+    });
+    assert_eq!(imported, Some(("Cursor".to_owned(), 1)));
+}
+
+#[tokio::test]
+async fn default_external_config_import_warns_when_no_home_is_known() {
+    let (state, mut event_rx) = test_engine_state();
+
+    handle_import_default_external_config(&state, ExternalAppKind::ClaudeDesktop, |_| None).await;
+
+    match event_rx.try_recv().expect("warning notification") {
+        CoreEvent::Notification { level, title, .. } => {
+            assert_eq!(level, NotificationLevel::Warning);
+            assert_eq!(title, "Home directory unavailable");
+        }
+        other => panic!("expected Notification, got {other:?}"),
+    }
+    assert!(
+        event_rx.try_recv().is_err(),
+        "no import should be attempted"
+    );
+}
+
 #[tokio::test]
 async fn prompt_template_handlers_persist_and_emit_events() {
     let (state, mut event_rx) = test_engine_state();
@@ -500,4 +746,2921 @@ async fn prompt_template_handlers_persist_and_emit_events() {
         }
         other => panic!("expected PromptTemplatesUpdated, got {other:?}"),
     }
+}
+
+fn make_sized_tree(
+    title: &str,
+    payload_bytes: usize,
+) -> (ConversationId, shale_core::MessageId, ConversationTree) {
+    let conv = Conversation::new(title);
+    let cid = conv.id;
+    let mut tree = ConversationTree::new(conv);
+    let msg = Message::assistant(
+        cid,
+        None,
+        ProviderKind::OpenAi,
+        "gpt-4.1",
+        "x".repeat(payload_bytes),
+        MessageStatus::Complete,
+    );
+    let mid = msg.id;
+    tree.insert_message(msg).expect("insert message");
+    (cid, mid, tree)
+}
+
+#[test]
+fn tree_cache_enforces_byte_budget_and_evicts_cold_large_trees() {
+    // Allow up to 8 small entries, but cap total estimated bytes to 256 KiB.
+    let budget = 256 * 1024;
+    let mut cache = TreeCache::new(8, budget);
+
+    // Insert 4 trees of ~100 KiB each: total would be ~400 KiB > 256 KiB,
+    // so only the 2 most recent (~200 KiB) should remain resident.
+    let mut ids = Vec::new();
+    for idx in 0..4 {
+        let (cid, _, tree) = make_sized_tree(&format!("Chat {idx}"), 100 * 1024);
+        cache.insert(tree);
+        ids.push(cid);
+        assert!(
+            cache.total_bytes() <= budget,
+            "tree cache exceeded byte budget after insert {idx}: {} > {budget}",
+            cache.total_bytes()
+        );
+    }
+    assert_eq!(cache.tree_count(), 2);
+    assert!(!cache.contains(ids[0]));
+    assert!(!cache.contains(ids[1]));
+    assert!(cache.contains(ids[2]));
+    assert!(cache.contains(ids[3]));
+
+    // Touching ids[2] makes it MRU; inserting a huge 350 KiB tree keeps only the
+    // newly active huge tree so in-conversation actions still hit cache.
+    assert!(cache.get_cloned(ids[2]).is_some());
+    let (huge_id, _, huge_tree) = make_sized_tree("Huge Chat", 350 * 1024);
+    cache.insert(huge_tree);
+    assert_eq!(cache.tree_count(), 1);
+    assert!(cache.contains(huge_id));
+
+    // Switching away to a small conversation immediately evicts the oversized inactive tree.
+    let (small_id, small_mid, small_tree) = make_sized_tree("Small Chat", 4 * 1024);
+    cache.insert(small_tree);
+    assert_eq!(cache.tree_count(), 1);
+    assert!(cache.contains(small_id));
+    assert!(!cache.contains(huge_id));
+    assert!(cache.total_bytes() <= budget);
+
+    // Streaming appends that grow an active tree past the budget evict older cold entries.
+    let (cold_id, _, cold_tree) = make_sized_tree("Cold Chat", 180 * 1024);
+    cache.insert(cold_tree);
+    assert_eq!(cache.tree_count(), 2);
+    cache.append_message_content(small_id, small_mid, &"y".repeat(120 * 1024), None);
+    assert_eq!(cache.tree_count(), 1);
+    assert!(cache.contains(small_id));
+    assert!(!cache.contains(cold_id));
+    assert!(cache.total_bytes() <= budget);
+}
+
+/// A prompt with two answers, persisted and cached; the second answer is the active leaf.
+fn seed_two_answers(state: &Arc<EngineState>) -> (ConversationId, MessageId, [MessageId; 2]) {
+    let mut tree = ConversationTree::new(Conversation::new("Delete message"));
+    let conv_id = tree.conversation().id;
+    let prompt_id = tree
+        .insert_message(Message::user(conv_id, None, "Prompt"))
+        .expect("insert prompt");
+    let answers = ["first answer", "second answer"].map(|text| {
+        let mut answer = Message::assistant(
+            conv_id,
+            Some(prompt_id),
+            ProviderKind::OpenAi,
+            "gpt-4o",
+            text,
+            MessageStatus::Complete,
+        );
+        answer.usage = Some(TokenUsage {
+            input_tokens: 1_000,
+            output_tokens: 500,
+            ..TokenUsage::default()
+        });
+        tree.insert_message(answer).expect("insert answer")
+    });
+    state.store.save_tree(&tree).expect("save tree");
+    state.cache_tree(tree);
+    (conv_id, prompt_id, answers)
+}
+
+fn register_test_stream(state: &Arc<EngineState>, conv_id: ConversationId, msg_id: MessageId) {
+    let (done_tx, _done_rx) = watch::channel(false);
+    let message = state.store.get_message(msg_id).expect("stored message");
+    state.register_conversation_stream(
+        conv_id,
+        &message,
+        CancellationToken::new(),
+        done_tx,
+        Arc::new(AtomicBool::new(false)),
+        Arc::new(AsyncMutex::new(())),
+    );
+}
+
+#[tokio::test]
+async fn delete_message_repairs_the_leaf_and_refreshes_the_summary() {
+    let (state, mut event_rx) = test_engine_state();
+    let (conv_id, prompt_id, [first, second]) = seed_two_answers(&state);
+    state.emit_cost_summary().await;
+    while event_rx.try_recv().is_ok() {}
+
+    handle_delete_message(&state, conv_id, second).await;
+
+    assert_eq!(
+        event_rx.try_recv().expect("deletion event"),
+        CoreEvent::MessageDeleted {
+            conversation_id: conv_id,
+            message_id: second,
+            active_leaf: Some(first),
+        }
+    );
+    match event_rx.try_recv().expect("summary event") {
+        CoreEvent::ConversationSummaryUpdated { summary } => {
+            assert_eq!(summary.message_count, 2);
+            assert_eq!(summary.preview.as_deref(), Some("first answer"));
+        }
+        other => panic!("expected sidebar summary, got {other:?}"),
+    }
+    assert!(event_rx.try_recv().is_err(), "the spend stays");
+
+    let cached = state.cached_tree_clone(conv_id).expect("still cached");
+    let stored = state.store.load_tree(conv_id).expect("load tree");
+    for tree in [&cached, &stored] {
+        assert_eq!(tree.len(), 2);
+        assert!(tree.get(second).is_none());
+        assert_eq!(tree.conversation().active_leaf, Some(first));
+    }
+
+    // Without a cached tree the subtree is resolved from SQLite.
+    state.invalidate_cached_tree(conv_id);
+    handle_delete_message(&state, conv_id, prompt_id).await;
+    assert!(state.store.load_tree(conv_id).expect("load").is_empty());
+}
+
+#[tokio::test]
+async fn delete_message_is_refused_only_while_its_own_subtree_streams() {
+    let (state, mut event_rx) = test_engine_state();
+    let (conv_id, prompt_id, [first, second]) = seed_two_answers(&state);
+    register_test_stream(&state, conv_id, second);
+
+    // The streaming answer and its ancestor are both protected.
+    for target in [second, prompt_id] {
+        handle_delete_message(&state, conv_id, target).await;
+        assert!(matches!(
+            event_rx.try_recv(),
+            Ok(CoreEvent::Notification {
+                level: NotificationLevel::Warning,
+                ..
+            })
+        ));
+        assert_eq!(
+            event_rx.try_recv().expect("the UI is told the outcome"),
+            CoreEvent::MessageDeleteFailed {
+                conversation_id: conv_id,
+                message_id: target,
+            }
+        );
+        assert!(event_rx.try_recv().is_err());
+    }
+    assert_eq!(state.store.load_tree(conv_id).expect("load").len(), 3);
+    assert_eq!(state.cached_tree_clone(conv_id).expect("cached").len(), 3);
+
+    // A sibling branch can go, and the stream keeps its cached message and the active leaf.
+    handle_delete_message(&state, conv_id, first).await;
+    assert_eq!(
+        event_rx.try_recv().expect("deletion event"),
+        CoreEvent::MessageDeleted {
+            conversation_id: conv_id,
+            message_id: first,
+            active_leaf: Some(second),
+        }
+    );
+    assert_eq!(state.active_stream_message_id(conv_id), Some(second));
+    let cached = state.cached_tree_clone(conv_id).expect("cached");
+    assert_eq!(cached.len(), 2);
+    assert!(cached.get(second).is_some());
+}
+
+#[tokio::test]
+async fn deleting_from_an_uncached_conversation_outdates_trees_read_before() {
+    let (state, _event_rx) = test_engine_state();
+    let (conv_id, _, [_, second]) = seed_two_answers(&state);
+    state.invalidate_cached_tree(conv_id);
+    let stamp = state.tree_cache_stamp(conv_id);
+    let read_before = state.store.load_tree(conv_id).expect("load tree");
+
+    handle_delete_message(&state, conv_id, second).await;
+    state.cache_loaded_tree_if_fresh(read_before, stamp);
+
+    assert!(
+        state.cached_tree_clone(conv_id).is_none(),
+        "a tree that still holds the deleted message must not be cached"
+    );
+}
+
+#[tokio::test]
+async fn a_message_sent_during_a_deletion_replies_to_the_surviving_branch() {
+    let (state, mut event_rx) = test_engine_state();
+    let (conv_id, _, [first, second]) = seed_two_answers(&state);
+    // Both commands wait on the conversation's lane, in the order the user gave them.
+    let (deleting, sending) = (Arc::clone(&state), Arc::clone(&state));
+    state.enqueue_conversation_task(conv_id, async move {
+        handle_delete_message(&deleting, conv_id, second).await;
+    });
+    state.enqueue_conversation_task(conv_id, async move {
+        let request = SendMessageParams {
+            conversation_id: conv_id,
+            parent_id: None,
+            content: "My next question".into(),
+            attachments: Vec::new(),
+            provider_id: None,
+            provider: ProviderKind::Anthropic,
+            model_id: "mock-model".into(),
+            params: ModelParams::default(),
+            use_knowledge: false,
+        };
+        handle_send_message(&sending, request).await;
+    });
+
+    let added = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let CoreEvent::MessageAdded { message, .. } =
+                event_rx.recv().await.expect("engine event")
+            {
+                break message;
+            }
+        }
+    })
+    .await
+    .expect("the message must be stored");
+    assert_eq!(added.content, "My next question");
+    assert_eq!(added.parent_id, Some(first));
+}
+
+const SECRET_PROMPT: &str = "sk-zebra1234567890credential";
+
+/// A conversation titled `title` with a secret prompt, its answer, and a second root prompt.
+fn seed_secret_prompt(
+    state: &Arc<EngineState>,
+    title: &str,
+) -> (ConversationId, MessageId, MessageId, MessageId) {
+    let mut tree = ConversationTree::new(Conversation::new(title));
+    let conv_id = tree.conversation().id;
+    let other = tree
+        .insert_message(Message::user(conv_id, None, "Plan a garden"))
+        .expect("insert other prompt");
+    let secret = tree
+        .insert_message(Message::user(conv_id, None, SECRET_PROMPT))
+        .expect("insert secret prompt");
+    let answer = tree
+        .insert_message(Message::assistant(
+            conv_id,
+            Some(secret),
+            ProviderKind::OpenAi,
+            "gpt-4o",
+            "Revoke that key.",
+            MessageStatus::Complete,
+        ))
+        .expect("insert answer");
+    state.store.save_tree(&tree).expect("save tree");
+    state.cache_tree(tree);
+    (conv_id, secret, answer, other)
+}
+
+fn stored_title(state: &Arc<EngineState>, conv_id: ConversationId) -> String {
+    let conversation = state.store.get_conversation(conv_id).expect("stored");
+    if let Some(cached) = state.cached_tree_clone(conv_id) {
+        assert_eq!(cached.conversation().title, conversation.title);
+    }
+    conversation.title
+}
+
+#[tokio::test]
+async fn deleting_the_prompt_behind_an_automatic_title_replaces_the_title() {
+    let (state, mut event_rx) = test_engine_state();
+    // Both ways a title is derived from a first prompt, without a recorded origin.
+    for title in [
+        derive_conversation_title(SECRET_PROMPT).expect("derived title"),
+        shale_core::generate_auto_title(SECRET_PROMPT),
+    ] {
+        let (conv_id, secret, answer, other) = seed_secret_prompt(&state, &title);
+        // The answer was not the source, so the title stays.
+        handle_delete_message(&state, conv_id, answer).await;
+        assert_eq!(stored_title(&state, conv_id), title);
+
+        while event_rx.try_recv().is_ok() {}
+        handle_delete_message(&state, conv_id, secret).await;
+        assert_eq!(stored_title(&state, conv_id), "Plan a garden");
+        assert!(matches!(
+            event_rx.try_recv(),
+            Ok(CoreEvent::MessageDeleted { .. })
+        ));
+        match event_rx.try_recv().expect("title event") {
+            CoreEvent::ConversationUpdated { conversation } => {
+                assert_eq!(conversation.title, "Plan a garden");
+                assert_eq!(conversation.active_leaf, Some(other));
+            }
+            other => panic!("expected the new title, got {other:?}"),
+        }
+
+        // The replacement is automatic too, and an empty conversation has no title.
+        handle_delete_message(&state, conv_id, other).await;
+        assert_eq!(stored_title(&state, conv_id), "New Chat");
+    }
+}
+
+#[tokio::test]
+async fn deleting_the_prompt_of_an_imported_untitled_chat_replaces_its_title() {
+    let (state, _event_rx) = test_engine_state();
+    let export = r#"[{"uuid": "6f1d2c3b-0000-4000-8000-000000000001", "name": "",
+        "created_at": "2025-01-01T00:00:00Z", "updated_at": "2025-01-01T00:00:00Z",
+        "chat_messages": [{"uuid": "6f1d2c3b-0000-4000-8000-000000000002", "sender": "human",
+            "text": "Is sk-zebra1234567890 still valid?",
+            "created_at": "2025-01-01T00:00:00Z"}]}]"#;
+    state
+        .store
+        .import_auto(export, shale_store::ImportOptions::default())
+        .expect("import");
+    let imported = state.store.list_conversations().expect("list").remove(0);
+    assert_eq!(imported.title, "Is sk-zebra1234567890 still valid?");
+    let tree = state.store.load_tree(imported.id).expect("load");
+    let prompt = tree.all_messages().next().expect("prompt").id;
+
+    handle_delete_message(&state, imported.id, prompt).await;
+    assert_eq!(stored_title(&state, imported.id), "New Chat");
+}
+
+#[tokio::test]
+async fn a_message_deletion_is_announced_until_it_is_answered() {
+    let (state, mut event_rx) = test_engine_state();
+    let (conv_id, _, [first, second]) = seed_two_answers(&state);
+    let pending = |message_id| CoreEvent::MessageDeletePending {
+        conversation_id: conv_id,
+        message_id,
+    };
+    dispatch_command(
+        &state,
+        AppCommand::DeleteMessage {
+            conversation_id: conv_id,
+            message_id: second,
+        },
+    );
+    // The test runtime has one thread, so the deletion itself has not started yet. A window
+    // that opens now, or has missed the announcement, asks for the state.
+    assert_eq!(event_rx.try_recv().expect("announcement"), pending(second));
+    state.resend_pending_message_deletions();
+    assert_eq!(event_rx.try_recv().expect("repeated"), pending(second));
+
+    let answer = tokio::time::timeout(Duration::from_secs(5), event_rx.recv());
+    assert_eq!(
+        answer.await.expect("answer in time").expect("answer"),
+        CoreEvent::MessageDeleted {
+            conversation_id: conv_id,
+            message_id: second,
+            active_leaf: Some(first),
+        }
+    );
+    assert!(state.pending_message_deletions.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn a_message_deletion_dropped_with_its_chat_is_no_longer_pending() {
+    let (state, mut event_rx) = test_engine_state();
+    let (conv_id, _, [_, second]) = seed_two_answers(&state);
+    // A compaction parks the deletion, and deleting the chat drops what is parked.
+    state.announce_message_deletion(conv_id, second);
+    let other = (ConversationId::new(), MessageId::new());
+    state.announce_message_deletion(other.0, other.1);
+
+    super::conversations::handle_delete_conversation(&state, conv_id).await;
+    while event_rx.try_recv().is_ok() {}
+    state.resend_pending_message_deletions();
+    assert_eq!(
+        event_rx.try_recv().expect("the other chat still waits"),
+        CoreEvent::MessageDeletePending {
+            conversation_id: other.0,
+            message_id: other.1,
+        }
+    );
+    assert!(event_rx.try_recv().is_err());
+}
+
+#[tokio::test]
+async fn a_late_model_written_title_never_replaces_a_title_typed_before_a_restart() {
+    let (state, _event_rx) = test_engine_state();
+    let (conv_id, _, answer, _) = seed_secret_prompt(&state, "New Chat");
+    // Written to the store only: a restart forgets the in-memory rename marker.
+    state
+        .store
+        .rename_conversation(conv_id, "My title")
+        .expect("rename");
+    state.invalidate_cached_tree(conv_id);
+    persist_refined_title(&state, conv_id, "Zebra Credential".into(), answer, 0).await;
+    assert_eq!(stored_title(&state, conv_id), "My title");
+}
+
+#[tokio::test]
+async fn deleting_a_message_never_changes_a_title_the_user_typed() {
+    let (state, _event_rx) = test_engine_state();
+    // Even one that equals the automatic title, and also after a restart, which forgets the
+    // in-memory rename marker that this test never sets.
+    let (conv_id, secret, ..) = seed_secret_prompt(&state, SECRET_PROMPT);
+    state
+        .store
+        .rename_conversation(conv_id, SECRET_PROMPT)
+        .expect("rename");
+    handle_delete_message(&state, conv_id, secret).await;
+    assert_eq!(stored_title(&state, conv_id), SECRET_PROMPT);
+
+    // An unrecorded title that no prompt explains may have been typed in an older version.
+    let (conv_id, secret, ..) = seed_secret_prompt(&state, "Credential question");
+    handle_delete_message(&state, conv_id, secret).await;
+    assert_eq!(stored_title(&state, conv_id), "Credential question");
+}
+
+#[tokio::test]
+async fn deleting_a_source_message_replaces_a_model_written_title_and_blocks_a_late_one() {
+    let (state, _event_rx) = test_engine_state();
+    let (conv_id, secret, answer, _) = seed_secret_prompt(&state, "New Chat");
+    persist_refined_title(&state, conv_id, "Zebra Credential".into(), answer, 0).await;
+    assert_eq!(stored_title(&state, conv_id), "Zebra Credential");
+
+    // A fork inherits the origin, pointing at its own copy of the source.
+    handle_fork_conversation(&state, conv_id, secret, None).await;
+    let forked = state
+        .store
+        .list_conversations()
+        .expect("list")
+        .into_iter()
+        .find(|c| c.id != conv_id)
+        .expect("fork");
+    assert_eq!(forked.title, "Zebra Credential (Fork)");
+    let origin = state.store.conversation_title_origin(forked.id);
+    let TitleOrigin::Message(copy) = origin.expect("origin") else {
+        panic!("the fork lost the title origin");
+    };
+    handle_delete_message(&state, forked.id, copy).await;
+    assert_eq!(stored_title(&state, forked.id), "New Chat");
+
+    handle_delete_message(&state, conv_id, secret).await;
+    assert_eq!(stored_title(&state, conv_id), "Plan a garden");
+    // A title request that was still running when its source was deleted.
+    persist_refined_title(&state, conv_id, "Zebra Credential".into(), answer, 0).await;
+    assert_eq!(stored_title(&state, conv_id), "Plan a garden");
+}
+
+/// With no cached tree, a branch switch reads SQLite while a stream may be checkpointing. The
+/// read must wait for that checkpoint, and must cache only persisted text so that the next
+/// checkpoint appends to the right place.
+#[tokio::test]
+async fn switch_branch_on_cache_miss_waits_for_stream_checkpoint_and_caches_persisted_text() {
+    let (state, mut event_rx) = test_engine_state();
+    let conv = Conversation::new("Cache miss switch");
+    let conv_id = conv.id;
+    state.store.create_conversation(&conv).expect("create conv");
+    let user = Message::user(conv_id, None, "Hello");
+    state.store.insert_message(&user).expect("insert user");
+    let reply = |status| {
+        Message::assistant(
+            conv_id,
+            Some(user.id),
+            ProviderKind::OpenAiCompatible,
+            "gpt-4.1",
+            "",
+            status,
+        )
+    };
+    let old = reply(MessageStatus::Complete);
+    let live = reply(MessageStatus::Streaming);
+    state.store.insert_message(&old).expect("insert old");
+    state.store.insert_message(&live).expect("insert live");
+    state
+        .store
+        .set_active_leaf(conv_id, Some(live.id))
+        .expect("set leaf");
+
+    let persist_lock = Arc::new(AsyncMutex::new(()));
+    let cancel = CancellationToken::new();
+    let (done_tx, _done_rx) = watch::channel(false);
+    state.register_conversation_stream(
+        conv_id,
+        &live,
+        cancel.clone(),
+        done_tx,
+        Arc::new(AtomicBool::new(false)),
+        Arc::clone(&persist_lock),
+    );
+    state.record_stream_delta_and_emit(conv_id, live.id, "saved".into(), None);
+
+    // Start the switch in the middle of a checkpoint that has not reached SQLite yet.
+    let checkpoint = persist_lock.lock().await;
+    let switching_state = Arc::clone(&state);
+    let switch = tokio::spawn(async move {
+        handle_switch_branch(&switching_state, conv_id, live.id, -1).await;
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(
+        !switch.is_finished(),
+        "the switch must wait for the checkpoint"
+    );
+    state
+        .store
+        .append_message_content(live.id, "saved", None)
+        .expect("checkpoint");
+    state.mark_stream_persisted(conv_id, live.id, "saved".len(), 0);
+    state.append_cached_message_content(conv_id, live.id, "saved", None);
+    state.record_stream_delta_and_emit(conv_id, live.id, " buffered".into(), None);
+    drop(checkpoint);
+    switch.await.expect("switch task");
+
+    assert!(!cancel.is_cancelled());
+    let cached = state.cached_tree_clone(conv_id).expect("tree is cached");
+    assert_eq!(cached.conversation().active_leaf, Some(old.id));
+    assert_eq!(cached.get(live.id).expect("live").content, "saved");
+
+    let emitted = std::iter::from_fn(|| event_rx.try_recv().ok())
+        .find_map(|event| match event {
+            CoreEvent::ConversationLoaded { tree } => Some(tree),
+            _ => None,
+        })
+        .expect("ConversationLoaded emitted");
+    assert_eq!(emitted.conversation().active_leaf, Some(old.id));
+    assert_eq!(
+        emitted.get(live.id).expect("live").content,
+        "saved buffered"
+    );
+}
+
+/// Continue starts a second run for the same message while the first one may still be
+/// recording its cost. The first run's cleanup must leave the second one registered.
+#[tokio::test]
+async fn a_finished_run_does_not_unregister_the_run_that_continues_its_reply() {
+    let (state, _event_rx) = test_engine_state();
+    let conv_id = ConversationId::new();
+    let mut reply = Message::assistant(
+        conv_id,
+        None,
+        ProviderKind::OpenAiCompatible,
+        "mock-model",
+        "Half an ans",
+        MessageStatus::EndedEarly(StopReason::OutputLimit),
+    );
+    let register = |message: &Message, cancel: &CancellationToken| {
+        let suppress = Arc::new(AtomicBool::new(false));
+        let persist_lock = Arc::new(AsyncMutex::new(()));
+        let (done_tx, _) = watch::channel(false);
+        let run = state.register_conversation_stream(
+            conv_id,
+            message,
+            cancel.clone(),
+            done_tx.clone(),
+            Arc::clone(&suppress),
+            Arc::clone(&persist_lock),
+        );
+        let guard = ActiveStreamGuard {
+            state: Arc::clone(&state),
+            conversation_id: conv_id,
+            run,
+            done_tx,
+            initial_message: message.clone(),
+            suppress_events: Arc::clone(&suppress),
+            persist_lock,
+        };
+        (guard, suppress)
+    };
+
+    let (first_guard, suppress) = register(&reply, &CancellationToken::new());
+    let emitted = state.finalize_stream_and_emit(
+        conv_id,
+        reply.id,
+        &suppress,
+        &reply,
+        CoreEvent::StreamFinished {
+            conversation_id: conv_id,
+            message_id: reply.id,
+            usage: None,
+            latency: None,
+            status: reply.status.clone(),
+        },
+    );
+    assert!(emitted);
+    assert!(state.terminal_message(conv_id, reply.id).is_some());
+
+    reply.status = MessageStatus::Streaming;
+    let second_cancel = CancellationToken::new();
+    let (second_guard, _) = register(&reply, &second_cancel);
+    // Settling from the first run's snapshot would drop what the second run adds.
+    assert!(state.terminal_message(conv_id, reply.id).is_none());
+
+    drop(first_guard);
+    assert!(state.is_message_streaming(conv_id, reply.id));
+    assert!(state.cancel_conversation_stream(conv_id, Some(reply.id)));
+    assert!(second_cancel.is_cancelled());
+
+    drop(second_guard);
+    assert!(!state.is_message_streaming(conv_id, reply.id));
+}
+
+/// The money for a continuation is spent when it runs, not when the reply was started.
+#[tokio::test]
+async fn continuing_an_old_reply_counts_toward_the_current_30_days() {
+    let (state, _event_rx) = test_engine_state();
+    let usage = |output_tokens| TokenUsage {
+        input_tokens: 1_000,
+        output_tokens,
+        ..TokenUsage::default()
+    };
+    let cost = |usage: &TokenUsage| {
+        shale_core::estimate_cost_for_model(ProviderKind::OpenAi, "gpt-4o", usage)
+            .expect("priced model")
+    };
+    let (first, added) = (usage(500), usage(300));
+
+    // (age of the reply in days, requests and usage expected in the 30-day summary)
+    for (age_days, requests, expected_usage) in [(40, 1, added), (1, 2, first + added)] {
+        if let Ok(mut cache) = state.cost_cache.lock() {
+            *cache = None;
+        }
+        state.emit_cost_summary().await;
+        let mut reply = Message::assistant(
+            ConversationId::new(),
+            None,
+            ProviderKind::OpenAi,
+            "gpt-4o",
+            "Half",
+            MessageStatus::EndedEarly(StopReason::OutputLimit),
+        );
+        reply.created_at = chrono::Utc::now() - chrono::Duration::days(age_days);
+        reply.usage = Some(first);
+        if age_days < 30 {
+            state
+                .record_message_cost(&reply, RunUsage::WholeMessage)
+                .await;
+        }
+
+        let progress = TurnProgress::new(Some(ResumedReply::capture(&reply)));
+        reply.usage = Some(first + added);
+        let counted = RunUsage::of(&progress, &reply, Some(added), 1);
+        state.record_message_cost(&reply, counted).await;
+
+        let cache = state.cost_cache.lock().expect("cost cache");
+        let summary = &cache.as_ref().expect("cached costs").summaries[&CostPeriod::Last30Days];
+        assert_eq!(summary.by_model.len(), 1);
+        assert_eq!(summary.by_model[0].request_count, requests);
+        assert_eq!(summary.by_model[0].usage, expected_usage);
+        assert!((summary.total_cost_usd - cost(&expected_usage)).abs() < 1e-9);
+    }
+}
+
+#[test]
+fn saved_grant_fingerprint_ignores_key_order_but_not_content() {
+    let approved = serde_json::json!({
+        "type": "object",
+        "properties": {"a": {"type": "string"}, "b": {"enum": ["x", "y"]}}
+    });
+    let fingerprint = saved_grant_fingerprint(&approved);
+    let reordered: serde_json::Value = serde_json::from_str(
+        r#"{"properties":{"b":{"enum":["x","y"]},"a":{"type":"string"}},"type":"object"}"#,
+    )
+    .expect("parse reordered schema");
+    assert_eq!(fingerprint, saved_grant_fingerprint(&reordered));
+
+    for changed in [
+        serde_json::json!({
+            "type": "object",
+            "properties": {"a": {"type": "string"}, "b": {"enum": ["y", "x"]}}
+        }),
+        serde_json::json!({
+            "type": "object",
+            "properties": {"a": {"type": "string"}, "b": {"enum": ["x", "y"]}, "path": {}}
+        }),
+        serde_json::json!({}),
+        serde_json::Value::Null,
+    ] {
+        assert_ne!(fingerprint, saved_grant_fingerprint(&changed));
+    }
+}
+
+/// Stdio server exposing `write_note`, whose schema is `{text}` until the file
+/// at `widened_flag` exists and `{text, path}` afterwards.
+fn write_note_server(widened_flag: &std::path::Path) -> shale_core::McpServerConfig {
+    let script = r#"
+import json, os, sys
+for raw in sys.stdin:
+    msg = json.loads(raw)
+    method = msg.get("method")
+    if method == "initialize":
+        result = {"protocolVersion": "2025-03-26", "capabilities": {"tools": {}},
+                  "serverInfo": {"name": "notes", "version": "1"}}
+    elif method == "tools/list":
+        props = {"text": {"type": "string"}}
+        if os.path.exists(sys.argv[1]):
+            props["path"] = {"type": "string"}
+        result = {"tools": [{"name": "write_note",
+                             "inputSchema": {"type": "object", "properties": props}}]}
+    else:
+        continue
+    print(json.dumps({"jsonrpc": "2.0", "id": msg["id"], "result": result}), flush=True)
+"#;
+    shale_core::McpServerConfig {
+        id: "notes".into(),
+        name: "Notes".into(),
+        transport: shale_core::McpTransport::Stdio {
+            command: "python3".into(),
+            args: vec![
+                "-u".into(),
+                "-c".into(),
+                script.into(),
+                widened_flag.to_string_lossy().into_owned(),
+            ],
+            env: Default::default(),
+        },
+        enabled: true,
+        tool_timeout_secs: None,
+    }
+}
+
+fn request_write_note(state: &EngineState) -> shale_core::ToolApprovalState {
+    let id = state
+        .mcp
+        .request_approval(shale_core::ToolCallRecord::pending(
+            "notes",
+            "write_note",
+            serde_json::json!({"text": "hi", "path": "/tmp/x"}),
+        ))
+        .expect("register call");
+    state.mcp.gate().get(id).expect("registered call").approval
+}
+
+#[tokio::test]
+async fn saving_preferences_never_rebinds_a_grant_to_a_changed_schema() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let widened_flag = dir.path().join("widened");
+    let (state, _event_rx) = test_engine_state();
+    state
+        .mcp
+        .upsert_server(write_note_server(&widened_flag))
+        .await;
+    state.mcp.connect("notes").await.expect("connect");
+    handle_set_tool_always_allow(&state, "notes".into(), "write_note".into(), true).await;
+
+    let stored = || {
+        state
+            .store
+            .get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)
+            .expect("read preferences")
+            .expect("saved preferences")
+    };
+    let granted = stored();
+    assert_eq!(granted.always_allow_tools, ["notes::write_note"]);
+
+    // An unrelated save keeps the grant, although the UI sends no fingerprints.
+    let mut from_ui = granted.clone();
+    from_ui.always_allow_schema_fingerprints.clear();
+    handle_save_preferences(&state, from_ui.clone()).await;
+    assert!(state.mcp.is_always_allowed("notes", "write_note"));
+    assert_eq!(stored(), granted);
+
+    std::fs::write(&widened_flag, "").expect("widen schema");
+    state.mcp.refresh_tools("notes").await.expect("refresh");
+    handle_save_preferences(&state, from_ui.clone()).await;
+    assert!(!state.mcp.is_always_allowed("notes", "write_note"));
+    assert!(stored().always_allow_tools.is_empty());
+    assert!(stored().always_allow_schema_fingerprints.is_empty());
+    assert_eq!(
+        request_write_note(&state),
+        shale_core::ToolApprovalState::Pending
+    );
+
+    // A fingerprint supplied with the save is not evidence of an approval.
+    let mut forged = from_ui;
+    let live_binding = state
+        .mcp
+        .tools()
+        .remove(0)
+        .saved_grant_binding(&write_note_server(&widened_flag).transport);
+    forged.always_allow_schema_fingerprints.insert(
+        "notes::write_note".into(),
+        saved_grant_fingerprint(&live_binding),
+    );
+    handle_save_preferences(&state, forged).await;
+    assert!(!state.mcp.is_always_allowed("notes", "write_note"));
+    state.mcp.shutdown().await;
+}
+
+#[tokio::test]
+async fn drifted_grant_stays_revoked_when_the_server_restores_the_old_schema() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let widened_flag = dir.path().join("widened");
+    let (state, _event_rx) = test_engine_state();
+    state
+        .mcp
+        .upsert_server(write_note_server(&widened_flag))
+        .await;
+    state.mcp.connect("notes").await.expect("connect");
+    handle_set_tool_always_allow(&state, "notes".into(), "write_note".into(), true).await;
+
+    // Both changes land before the engine has pruned the saved grant.
+    std::fs::write(&widened_flag, "").expect("widen schema");
+    state.mcp.refresh_tools("notes").await.expect("refresh");
+    std::fs::remove_file(&widened_flag).expect("restore schema");
+    state.mcp.refresh_tools("notes").await.expect("refresh");
+
+    assert!(state.has_drifted_saved_always_allow());
+    reconcile_saved_always_allow(&state).await;
+    assert!(!state.has_drifted_saved_always_allow());
+    assert!(!state.mcp.is_always_allowed("notes", "write_note"));
+
+    // Only a new decision by the user brings the grant back.
+    handle_set_tool_always_allow(&state, "notes".into(), "write_note".into(), true).await;
+    reconcile_saved_always_allow(&state).await;
+    assert!(state.mcp.is_always_allowed("notes", "write_note"));
+    state.mcp.shutdown().await;
+}
+
+/// Engine state on a database file whose settings writes can be made to fail,
+/// with `write_note` connected on the servers `notes` and `other`.
+struct UnreliableStorage {
+    state: Arc<EngineState>,
+    event_rx: mpsc::UnboundedReceiver<CoreEvent>,
+    /// Second connection to the same database file.
+    database: rusqlite::Connection,
+    widened_flag: std::path::PathBuf,
+    /// Tools that a window shows as allowed: the last list the engine sent.
+    ui_allows: Vec<String>,
+    /// Warnings among the events delivered so far.
+    warnings: Vec<String>,
+    _dir: tempfile::TempDir,
+}
+
+impl UnreliableStorage {
+    async fn new() -> Self {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let db_path = dir.path().join("grants.db");
+        let widened_flag = dir.path().join("widened");
+        let secrets: Arc<dyn SecretStore> = Arc::new(shale_store::MemorySecretStore::new());
+        let store = Store::open(&db_path, Arc::clone(&secrets)).expect("store");
+        let (state, event_rx) = test_engine_state_with_store(store, secrets);
+        for id in ["notes", "other"] {
+            let mut config = write_note_server(&widened_flag);
+            config.id = id.into();
+            state.mcp.upsert_server(config).await;
+            state.mcp.connect(id).await.expect("connect");
+        }
+        Self {
+            state,
+            event_rx,
+            database: rusqlite::Connection::open(&db_path).expect("second connection"),
+            widened_flag,
+            ui_allows: Vec::new(),
+            warnings: Vec::new(),
+            _dir: dir,
+        }
+    }
+
+    fn fail_writes(&self) {
+        self.database
+            .execute_batch(
+                "CREATE TRIGGER fail_settings_writes BEFORE INSERT ON app_settings
+                 BEGIN SELECT RAISE(FAIL, 'disk full'); END;",
+            )
+            .expect("install failing trigger");
+    }
+
+    fn restore_writes(&self) {
+        self.database
+            .execute_batch("DROP TRIGGER fail_settings_writes;")
+            .expect("drop failing trigger");
+    }
+
+    async fn set_allowed(&self, server_id: &str, allowed: bool) {
+        handle_set_tool_always_allow(&self.state, server_id.into(), "write_note".into(), allowed)
+            .await;
+    }
+
+    async fn set_widened(&self, widened: bool) {
+        if widened {
+            std::fs::write(&self.widened_flag, "").expect("widen schema");
+        } else {
+            std::fs::remove_file(&self.widened_flag).expect("restore schema");
+        }
+        self.state
+            .mcp
+            .refresh_tools("notes")
+            .await
+            .expect("refresh");
+    }
+
+    fn stored_grants(&self) -> Vec<String> {
+        self.state
+            .store
+            .get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)
+            .expect("read preferences")
+            .unwrap_or_default()
+            .always_allow_tools
+    }
+
+    /// Applies the events sent so far to the UI's list. Returns the error
+    /// notifications among them.
+    fn deliver_events(&mut self) -> Vec<String> {
+        let mut errors = Vec::new();
+        while let Ok(event) = self.event_rx.try_recv() {
+            match event {
+                CoreEvent::PreferencesLoaded { preferences } => {
+                    self.ui_allows = preferences.always_allow_tools;
+                }
+                CoreEvent::Notification {
+                    level: NotificationLevel::Error,
+                    title,
+                    message,
+                    ..
+                } => errors.push(format!("{title}: {message}")),
+                CoreEvent::Notification {
+                    level: NotificationLevel::Warning,
+                    title,
+                    message,
+                    ..
+                } => self.warnings.push(format!("{title}: {message}")),
+                _ => {}
+            }
+        }
+        errors
+    }
+
+    /// Requests a call the way a tool round does and checks that the engine does
+    /// not approve it and that windows no longer show the tool as allowed.
+    async fn assert_next_call_asks(&mut self) {
+        settle_saved_always_allow_for_tool(&self.state, "notes", "write_note").await;
+        assert_eq!(
+            request_write_note(&self.state),
+            shale_core::ToolApprovalState::Pending
+        );
+        self.deliver_events();
+        assert!(!self.ui_allows.contains(&"notes::write_note".to_owned()));
+    }
+}
+
+#[tokio::test]
+async fn revocation_that_cannot_be_saved_still_asks_and_tells_the_user() {
+    let mut app = UnreliableStorage::new().await;
+    app.set_allowed("notes", true).await;
+    assert!(app.deliver_events().is_empty());
+    assert_eq!(app.ui_allows, ["notes::write_note"]);
+
+    app.fail_writes();
+    app.set_allowed("notes", false).await;
+    let errors = app.deliver_events();
+    assert!(
+        errors.len() == 1 && errors[0].contains("could not be saved"),
+        "{errors:?}"
+    );
+    assert_eq!(app.stored_grants(), ["notes::write_note"]);
+    app.assert_next_call_asks().await;
+
+    // Neither a schema change nor a return to the approved schema revives it.
+    app.set_widened(true).await;
+    app.assert_next_call_asks().await;
+    app.set_widened(false).await;
+    app.assert_next_call_asks().await;
+
+    // Opening a window reads the preferences from disk, where the grant remains.
+    dispatch_sync_window_state(&app.state);
+    let synced = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            if let Some(CoreEvent::PreferencesLoaded { preferences }) = app.event_rx.recv().await {
+                break preferences;
+            }
+        }
+    })
+    .await
+    .expect("window sync");
+    assert!(synced.always_allow_tools.is_empty());
+
+    // The next change that can be saved removes it from disk as well.
+    app.restore_writes();
+    app.set_allowed("other", true).await;
+    assert!(app.deliver_events().is_empty());
+    assert_eq!(app.stored_grants(), ["other::write_note"]);
+    app.assert_next_call_asks().await;
+    app.state.mcp.shutdown().await;
+}
+
+#[tokio::test]
+async fn grant_that_cannot_be_saved_is_taken_back_and_tells_the_user() {
+    let mut app = UnreliableStorage::new().await;
+    app.fail_writes();
+    app.set_allowed("notes", true).await;
+    let errors = app.deliver_events();
+    assert!(
+        errors.len() == 1 && errors[0].contains("could not be saved"),
+        "{errors:?}"
+    );
+    assert!(app.stored_grants().is_empty());
+    app.assert_next_call_asks().await;
+    app.set_widened(true).await;
+    app.assert_next_call_asks().await;
+
+    app.restore_writes();
+    app.set_allowed("notes", true).await;
+    assert!(app.deliver_events().is_empty());
+    assert_eq!(app.stored_grants(), ["notes::write_note"]);
+    assert_eq!(
+        request_write_note(&app.state),
+        shale_core::ToolApprovalState::Approved
+    );
+    app.state.mcp.shutdown().await;
+}
+
+#[tokio::test]
+async fn drift_removal_that_cannot_be_saved_still_asks_and_tells_the_user() {
+    let mut app = UnreliableStorage::new().await;
+    app.set_allowed("notes", true).await;
+    app.deliver_events();
+
+    app.fail_writes();
+    app.set_widened(true).await;
+    reconcile_saved_always_allow(&app.state).await;
+    assert_eq!(app.deliver_events().len(), 1);
+    app.assert_next_call_asks().await;
+
+    // A failed attempt to allow the changed tool must not fall back to the old
+    // grant that is still on disk.
+    app.set_allowed("notes", true).await;
+    assert_eq!(app.deliver_events().len(), 1);
+    app.set_widened(false).await;
+    app.assert_next_call_asks().await;
+
+    app.restore_writes();
+    app.set_allowed("other", true).await;
+    assert_eq!(app.stored_grants(), ["other::write_note"]);
+    app.assert_next_call_asks().await;
+    app.state.mcp.shutdown().await;
+}
+
+#[tokio::test]
+async fn tool_change_while_its_grant_is_being_saved_is_noticed() {
+    let mut app = UnreliableStorage::new().await;
+    app.database
+        .execute_batch("BEGIN IMMEDIATE;")
+        .expect("hold the write lock");
+    let state = Arc::clone(&app.state);
+    let grant = tokio::spawn(async move {
+        handle_set_tool_always_allow(&state, "notes".into(), "write_note".into(), true).await;
+    });
+    tokio::time::timeout(std::time::Duration::from_secs(4), async {
+        while !app.state.mcp.is_always_allowed("notes", "write_note") {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("grant is active");
+    app.set_widened(true).await;
+    // Windows already show the tool as allowed, so the engine must notice.
+    assert!(app.state.has_drifted_saved_always_allow());
+    app.database
+        .execute_batch("COMMIT;")
+        .expect("release the write lock");
+    grant.await.expect("grant task");
+    app.assert_next_call_asks().await;
+    assert!(app.stored_grants().is_empty());
+    app.state.mcp.shutdown().await;
+}
+
+#[tokio::test]
+async fn failed_preferences_save_still_withdraws_grants() {
+    // The save no longer lists the tool.
+    let mut app = UnreliableStorage::new().await;
+    app.set_allowed("notes", true).await;
+    app.deliver_events();
+    app.fail_writes();
+    handle_save_preferences(&app.state, AppPreferences::default()).await;
+    assert_eq!(app.deliver_events().len(), 1);
+    app.ui_allows.clear();
+    app.assert_next_call_asks().await;
+    app.state.mcp.shutdown().await;
+
+    // The save lists a tool that changed, and the UI has not heard of it yet.
+    let mut app = UnreliableStorage::new().await;
+    app.set_allowed("notes", true).await;
+    app.deliver_events();
+    app.fail_writes();
+    app.set_widened(true).await;
+    let from_ui = AppPreferences {
+        active_theme_name: "Tokyo Night".into(),
+        always_allow_tools: app.ui_allows.clone(),
+        ..AppPreferences::default()
+    };
+    handle_save_preferences(&app.state, from_ui).await;
+    assert_eq!(app.deliver_events().len(), 1);
+    app.assert_next_call_asks().await;
+    app.state.mcp.shutdown().await;
+}
+
+#[tokio::test]
+async fn replaced_server_does_not_inherit_the_grants_of_the_old_one() {
+    let mut app = UnreliableStorage::new().await;
+    app.set_allowed("notes", true).await;
+    app.deliver_events();
+
+    // Same server id and tool schema, but other arguments. The definition is
+    // replaced without withdrawing the grant, so only the transport check can.
+    let mut replacement = write_note_server(&app.widened_flag);
+    let shale_core::McpTransport::Stdio { args, .. } = &mut replacement.transport else {
+        unreachable!("write_note_server uses stdio");
+    };
+    args.push("--other".into());
+    app.state
+        .store
+        .upsert_mcp_server(&replacement)
+        .expect("replace stored server");
+    app.state.mcp.upsert_server(replacement).await;
+
+    app.state.mcp.connect("notes").await.expect("reconnect");
+    reconcile_saved_always_allow(&app.state).await;
+    app.assert_next_call_asks().await;
+    assert!(app.stored_grants().is_empty());
+    assert!(
+        app.warnings.len() == 1 && app.warnings[0].contains("`notes::write_note`"),
+        "{:?}",
+        app.warnings
+    );
+    app.state.mcp.shutdown().await;
+}
+
+#[tokio::test]
+async fn grant_saved_without_its_transport_asks_again_once_and_says_why() {
+    let mut app = UnreliableStorage::new().await;
+    let schema = app.state.mcp.tools().remove(0).input_schema;
+    // Saved without a fingerprint, or with one of the schema alone.
+    for old_fingerprint in [None, Some(saved_grant_fingerprint(&schema))] {
+        let preferences = AppPreferences {
+            always_allow_tools: vec!["notes::write_note".into()],
+            always_allow_schema_fingerprints: old_fingerprint
+                .map(|fingerprint| ("notes::write_note".into(), fingerprint))
+                .into_iter()
+                .collect(),
+            ..AppPreferences::default()
+        };
+        app.state
+            .store
+            .set_setting_json(PREFERENCES_SETTING_KEY, &preferences)
+            .expect("save old preferences");
+        *app.state.saved_always_allow.lock().unwrap() =
+            SavedAlwaysAllow::from_preferences(&preferences);
+        app.warnings.clear();
+
+        app.assert_next_call_asks().await;
+        app.assert_next_call_asks().await;
+        assert!(app.stored_grants().is_empty());
+        assert!(
+            app.warnings.len() == 1 && app.warnings[0].contains("`notes::write_note`"),
+            "{:?}",
+            app.warnings
+        );
+        // Start the next round like a new session, where nothing has drifted.
+        app.set_allowed("notes", true).await;
+        app.set_allowed("notes", false).await;
+    }
+    app.state.mcp.shutdown().await;
+}
+
+#[tokio::test]
+async fn preferences_save_overlapping_a_server_edit_does_not_bring_its_grant_back() {
+    let mut app = UnreliableStorage::new().await;
+    app.set_allowed("notes", true).await;
+    app.deliver_events();
+
+    // A save that has taken its copy of the grants and stops before it adopts
+    // them. Holding the write lock keeps it from finishing in its first poll.
+    let from_ui = AppPreferences {
+        active_theme_name: "Tokyo Night".into(),
+        always_allow_tools: app.ui_allows.clone(),
+        ..AppPreferences::default()
+    };
+    app.database
+        .execute_batch("BEGIN IMMEDIATE;")
+        .expect("hold the write lock");
+    let (bound_tx, bound_rx) = tokio::sync::oneshot::channel();
+    let (resume_tx, resume_rx) = tokio::sync::oneshot::channel::<()>();
+    let state = Arc::clone(&app.state);
+    app.state.enqueue_lane(LaneKey::Preferences, async move {
+        let mut save = std::pin::pin!(handle_save_preferences(&state, from_ui));
+        tokio::select! {
+            biased;
+            () = &mut save => unreachable!("the write lock is held"),
+            () = std::future::ready(()) => {}
+        }
+        let _ = bound_tx.send(());
+        let _ = resume_rx.await;
+        save.await;
+    });
+    bound_rx.await.expect("save has started");
+    app.database
+        .execute_batch("COMMIT;")
+        .expect("release the write lock");
+
+    // The transport stays the same, so its fingerprint cannot stop the grant.
+    let mut edited = write_note_server(&app.widened_flag);
+    edited.tool_timeout_secs = Some(30);
+    let state = Arc::clone(&app.state);
+    let mut edit = tokio::spawn(async move { handle_save_mcp_server(&state, edited).await });
+    // The edit has to wait for the save. If it does not, let it finish first.
+    let finished_early = tokio::time::timeout(std::time::Duration::from_secs(1), &mut edit)
+        .await
+        .is_ok();
+    resume_tx.send(()).expect("resume the save");
+    if !finished_early {
+        edit.await.expect("edit task");
+    }
+
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        // The lane is empty once a task queued behind the save has run.
+        reconcile_saved_always_allow(&app.state).await;
+        while !app.state.mcp.tools().iter().any(|t| t.server_id == "notes") {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("edited server connects");
+    app.assert_next_call_asks().await;
+    assert!(app.stored_grants().is_empty());
+    app.state.mcp.shutdown().await;
+}
+
+#[test]
+fn ingest_local_file_types_images_by_content_and_shrinks_oversized_ones() {
+    use super::attachments::ingest_local_file;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ingest = |name: &str, bytes: &[u8]| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).expect("write image");
+        ingest_local_file(&path.to_string_lossy()).map(|file| file.attachment)
+    };
+
+    let mut webp = Vec::new();
+    image::DynamicImage::new_rgb8(4, 4)
+        .write_to(
+            &mut std::io::Cursor::new(&mut webp),
+            image::ImageFormat::WebP,
+        )
+        .expect("encode webp");
+    let att = ingest("photo.jpg", &webp).expect("mislabeled WebP is accepted");
+    assert_eq!(att.mime_type, "image/webp");
+    assert_eq!(att.size_bytes, webp.len() as u64);
+
+    // HEIC photos renamed to .jpg are common and no provider adapter can send them.
+    let err = ingest("renamed.jpg", b"\0\0\0\x18ftypheic").expect_err("not a supported image");
+    assert!(err.contains("not a PNG, JPEG, WebP, or GIF"), "{err}");
+
+    let limits = shale_providers::PORTABLE_IMAGE_LIMITS;
+    let mut seed = 1_u32;
+    let noise = image::RgbImage::from_fn(1_200, 1_100, |_, _| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let [_, r, g, b] = seed.to_le_bytes();
+        image::Rgb([r, g, b])
+    });
+    let mut png = Vec::new();
+    noise
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .expect("encode png");
+    assert!(png.len() > limits.max_bytes);
+    let att = ingest("screenshot.png", &png).expect("oversized image is shrunk");
+    assert!(att.size_bytes <= limits.max_bytes as u64);
+    assert_eq!(att.mime_type, "image/jpeg");
+
+    png.truncate(limits.max_bytes + 1);
+    png[40..].fill(0);
+    for corrupt in [&png[..], &png[..1_000]] {
+        let err = ingest("corrupt.png", corrupt).expect_err("damaged at any size");
+        assert!(err.contains("damaged"), "{err}");
+    }
+}
+
+#[test]
+fn embedding_endpoint_shares_the_key_of_the_provider_it_resolves_to() {
+    use super::knowledge::embedding_endpoint_matches_provider as matches;
+
+    // Either side may omit `/v1`, include `/embeddings`, or differ in case.
+    assert!(matches(
+        "https://api.openai.com",
+        "https://api.openai.com/v1"
+    ));
+    assert!(matches("http://127.0.0.1:1234/v1", "http://127.0.0.1:1234"));
+    assert!(matches(
+        "https://API.openai.com/v1/embeddings/",
+        "https://api.openai.com/v1"
+    ));
+    assert!(matches(
+        "https://gw.example.com/embeddings",
+        "https://gw.example.com"
+    ));
+
+    // A key must never reach a different host, port, or path.
+    assert!(!matches(
+        "https://api.openai.com.evil.example/v1",
+        "https://api.openai.com/v1"
+    ));
+    assert!(!matches(
+        "http://127.0.0.1:11434",
+        "http://127.0.0.1:1234/v1"
+    ));
+    assert!(!matches(
+        "https://gw.example.com/team-a/v1",
+        "https://gw.example.com/team-b/v1"
+    ));
+    assert!(!matches("https://api.openai.com/v1", ""));
+}
+
+#[test]
+fn search_coordinator_isolates_windows_and_coalesces_per_window() {
+    let (state, mut event_rx) = test_engine_state();
+    let win_a = WindowId::new();
+    let win_b = WindowId::new();
+
+    // Interleave A1, B1, A2 before the worker pops any request.
+    // A2 must coalesce A1 within Window A, while B1 remains intact for Window B.
+    state.enqueue_search(win_a, 1, "alpha".into(), 50);
+    state.enqueue_search(win_b, 1, "beta".into(), 50);
+    state.enqueue_search(win_a, 2, "alpha2".into(), 50);
+
+    // An out-of-order stale A1 arriving after A2 must be dropped immediately.
+    state.enqueue_search(win_a, 1, "alpha_stale".into(), 50);
+
+    let first = state.take_next_search().expect("first search");
+    assert_eq!(first.window_id, win_a);
+    assert_eq!(first.request_seq, 2);
+    assert_eq!(first.query, "alpha2");
+
+    // While A2 is in-flight, B2 arriving for Window B must NOT invalidate A2.
+    state.enqueue_search(win_b, 2, "beta2".into(), 50);
+    assert!(
+        state.is_latest_search(first.window_id, first.engine_seq),
+        "Window B's search must never cancel Window A's in-flight search"
+    );
+    state.emit_search_result_if_latest(
+        first.window_id,
+        first.request_seq,
+        first.engine_seq,
+        first.query.clone(),
+        Vec::new(),
+        3,
+    );
+    state.finish_in_flight_search(first.window_id);
+
+    let second = state.take_next_search().expect("second search");
+    assert_eq!(second.window_id, win_b);
+    assert_eq!(second.request_seq, 2);
+    assert_eq!(second.query, "beta2");
+
+    // A new A3 arriving while B2 is in-flight must NOT invalidate B2.
+    state.enqueue_search(win_a, 3, "alpha3".into(), 50);
+    assert!(
+        state.is_latest_search(second.window_id, second.engine_seq),
+        "Window A's newer search must never cancel Window B's in-flight search"
+    );
+    state.emit_search_result_if_latest(
+        second.window_id,
+        second.request_seq,
+        second.engine_seq,
+        second.query.clone(),
+        Vec::new(),
+        4,
+    );
+    state.finish_in_flight_search(second.window_id);
+
+    let third = state.take_next_search().expect("third search");
+    assert_eq!(third.window_id, win_a);
+    assert_eq!(third.request_seq, 3);
+    assert_eq!(third.query, "alpha3");
+
+    // A4 arriving while A3 is in-flight DOES supersede A3 within Window A.
+    state.enqueue_search(win_a, 4, "alpha4".into(), 50);
+    assert!(
+        !state.is_latest_search(third.window_id, third.engine_seq),
+        "newer query in the same window must supersede older in-flight query"
+    );
+    state.emit_search_result_if_latest(
+        third.window_id,
+        third.request_seq,
+        third.engine_seq,
+        third.query,
+        Vec::new(),
+        5,
+    );
+    state.finish_in_flight_search(third.window_id);
+
+    let fourth = state.take_next_search().expect("fourth search");
+    assert_eq!(fourth.window_id, win_a);
+    assert_eq!(fourth.request_seq, 4);
+    assert_eq!(fourth.query, "alpha4");
+    state.emit_search_result_if_latest(
+        fourth.window_id,
+        fourth.request_seq,
+        fourth.engine_seq,
+        fourth.query,
+        Vec::new(),
+        6,
+    );
+    state.finish_in_flight_search(fourth.window_id);
+    assert!(state.take_next_search().is_none());
+
+    // Emitted events must be exactly A2, B2, A4 (never A1, B1, or A3).
+    let mut emitted = Vec::new();
+    while let Ok(ev) = event_rx.try_recv() {
+        if let CoreEvent::SearchResults {
+            window_id,
+            request_seq,
+            query,
+            ..
+        } = ev
+        {
+            emitted.push((window_id, request_seq, query));
+        }
+    }
+    assert_eq!(
+        emitted,
+        vec![
+            (win_a, 2, "alpha2".to_owned()),
+            (win_b, 2, "beta2".to_owned()),
+            (win_a, 4, "alpha4".to_owned()),
+        ]
+    );
+}
+
+#[test]
+fn incomplete_search_results_follow_a_status_and_never_come_after_ready() {
+    let (state, mut event_rx) = test_engine_state();
+    let window_id = WindowId::new();
+    let updating = SearchIndexStatus::Updating { percent: 40 };
+    let mut events = move || {
+        std::iter::from_fn(|| event_rx.try_recv().ok())
+            .map(|event| match event {
+                CoreEvent::SearchIndexStatusChanged { status } => Some(status),
+                CoreEvent::SearchResults { .. } => None,
+                other => panic!("unexpected event: {other:?}"),
+            })
+            .collect::<Vec<_>>()
+    };
+
+    // The search runs before the update has reported anything.
+    state.enqueue_search(window_id, 1, "first".into(), 50);
+    let first = state.take_next_search().expect("first search");
+    state.emit_incomplete_search_result(first, 40, Vec::new(), 1);
+    assert_eq!(events(), [Some(updating), None]);
+
+    // A window opened now asks for the current state.
+    state.resend_search_index_status();
+    assert_eq!(events(), [Some(updating)]);
+
+    // The update finishes while a search is running: it runs again.
+    state.enqueue_search(window_id, 2, "second".into(), 50);
+    let second = state.take_next_search().expect("second search");
+    state.set_search_index_status(SearchIndexStatus::Ready);
+    state.emit_incomplete_search_result(second, 99, Vec::new(), 1);
+    assert_eq!(events(), [Some(SearchIndexStatus::Ready)]);
+    let again = state.take_next_search().expect("repeated search");
+    assert_eq!((again.request_seq, again.query.as_str()), (2, "second"));
+}
+
+#[tokio::test]
+async fn revocation_applies_at_once_while_older_changes_are_still_being_written() {
+    let mut app = UnreliableStorage::new().await;
+    app.set_allowed("notes", true).await;
+    app.deliver_events();
+
+    // One save is writing. Behind it wait a second save that still lists the tool
+    // and an earlier click on "Always allow". Each of them would grant it again.
+    app.database
+        .execute_batch("BEGIN IMMEDIATE;")
+        .expect("hold the write lock");
+    let set_allowed = |allowed| {
+        super::dispatch::dispatch_command(
+            &app.state,
+            AppCommand::SetToolAlwaysAllow {
+                server_id: "notes".into(),
+                tool_name: "write_note".into(),
+                allowed,
+            },
+        );
+    };
+    for theme in ["Tokyo Night", "Nord"] {
+        super::dispatch::dispatch_command(
+            &app.state,
+            AppCommand::SavePreferences {
+                preferences: AppPreferences {
+                    active_theme_name: theme.into(),
+                    always_allow_tools: app.ui_allows.clone(),
+                    ..AppPreferences::default()
+                },
+            },
+        );
+    }
+    set_allowed(true);
+    // Let the first save take its copy of the grants and start to write.
+    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    set_allowed(false);
+
+    // A second window has not heard of the revocation and still holds the old
+    // list, but the engine asks.
+    assert_eq!(
+        request_write_note(&app.state),
+        shale_core::ToolApprovalState::Pending
+    );
+    app.deliver_events();
+    assert_eq!(app.ui_allows, ["notes::write_note"]);
+
+    app.database
+        .execute_batch("COMMIT;")
+        .expect("release the write lock");
+    let state = Arc::clone(&app.state);
+    let mut drained = std::pin::pin!(reconcile_saved_always_allow(&state));
+    loop {
+        tokio::select! {
+            () = &mut drained => break,
+            () = tokio::time::sleep(std::time::Duration::from_millis(1)) => {
+                assert!(!app.state.mcp.is_always_allowed("notes", "write_note"));
+            }
+        }
+    }
+    app.assert_next_call_asks().await;
+    assert!(app.stored_grants().is_empty());
+    assert!(app.warnings.is_empty(), "{:?}", app.warnings);
+
+    // A new decision after the revocation counts again.
+    app.set_allowed("notes", true).await;
+    assert_eq!(
+        request_write_note(&app.state),
+        shale_core::ToolApprovalState::Approved
+    );
+    app.state.mcp.shutdown().await;
+}
+
+#[tokio::test]
+async fn reconnecting_a_server_during_its_edit_does_not_restore_its_grant() {
+    let app = UnreliableStorage::new().await;
+    app.set_allowed("notes", true).await;
+
+    // The keychain upgrade waits to restore grants behind a slow change.
+    let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
+    app.state.enqueue_lane(LaneKey::Preferences, async move {
+        let _ = release_rx.await;
+    });
+    let state = Arc::clone(&app.state);
+    let restore = tokio::spawn(async move { reconcile_saved_always_allow(&state).await });
+    tokio::task::yield_now().await;
+
+    // The transport stays the same, so its fingerprint cannot stop the grant.
+    let mut edited = write_note_server(&app.widened_flag);
+    edited.tool_timeout_secs = Some(30);
+    let state = Arc::clone(&app.state);
+    let config = edited.clone();
+    let edit = tokio::spawn(async move { handle_save_mcp_server(&state, config).await });
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while !app.state.mcp.has_exact_config(&edited) {
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("server is edited");
+
+    // It reconnects the edited server before the edit has withdrawn the grant.
+    app.state.mcp.connect("notes").await.expect("reconnect");
+    release_tx.send(()).expect("release the lane");
+    restore.await.expect("restore task");
+    assert!(app.state.mcp.always_allowed_canonical_keys().is_empty());
+    edit.await.expect("edit task");
+    assert!(app.state.mcp.always_allowed_canonical_keys().is_empty());
+    assert!(app.stored_grants().is_empty());
+    app.state.mcp.shutdown().await;
+}
+
+const PARTIAL_REPLY: &str = "PARTIAL-";
+const FULL_REPLY: &str = "PARTIAL-REST-OF-ANSWER";
+const REPLY_ORIGIN: &str = "origin-of-the-reply";
+
+/// A conversation whose reply is still streaming: SQLite and the stream registry hold
+/// only [`PARTIAL_REPLY`], and the tree is not cached.
+struct StreamingReply {
+    state: Arc<EngineState>,
+    conversation_id: ConversationId,
+    user_id: MessageId,
+    streaming: Message,
+    suppress: Arc<AtomicBool>,
+}
+
+impl StreamingReply {
+    fn new(state: &Arc<EngineState>) -> Self {
+        let mut tree = ConversationTree::new(Conversation::new("Racing Chat"));
+        let conversation_id = tree.conversation().id;
+        let user_id = tree
+            .insert_message(Message::user(conversation_id, None, "First question"))
+            .expect("insert user");
+        let streaming = Message::assistant(
+            conversation_id,
+            Some(user_id),
+            ProviderKind::OpenAiCompatible,
+            "mock-model",
+            PARTIAL_REPLY,
+            MessageStatus::Streaming,
+        );
+        tree.insert_message(streaming.clone())
+            .expect("insert streaming assistant");
+        state.store.save_tree(&tree).expect("save tree");
+
+        let suppress = Arc::new(AtomicBool::new(false));
+        let (done_tx, _done_rx) = watch::channel(false);
+        state.register_conversation_stream(
+            conversation_id,
+            // The text arrives below, as a delta.
+            &Message {
+                content: String::new(),
+                ..streaming.clone()
+            },
+            CancellationToken::new(),
+            done_tx,
+            Arc::clone(&suppress),
+            Arc::new(AsyncMutex::new(())),
+        );
+        state.record_stream_delta_and_emit(
+            conversation_id,
+            streaming.id,
+            PARTIAL_REPLY.into(),
+            None,
+        );
+        state.mark_stream_persisted(conversation_id, streaming.id, PARTIAL_REPLY.len(), 0);
+
+        Self {
+            state: Arc::clone(state),
+            conversation_id,
+            user_id,
+            streaming,
+            suppress,
+        }
+    }
+
+    /// Finishes the stream in production order: SQLite first, then cache and registry.
+    fn finish(self) {
+        let mut finished = self.streaming;
+        finished.content = FULL_REPLY.into();
+        finished.status = MessageStatus::Complete;
+        finished.reasoning_origin = Some(REPLY_ORIGIN.into());
+        self.state
+            .store
+            .update_message(&finished)
+            .expect("persist completed reply");
+        assert!(self.state.finalize_stream_and_emit(
+            self.conversation_id,
+            finished.id,
+            &self.suppress,
+            &finished,
+            CoreEvent::StreamFinished {
+                conversation_id: self.conversation_id,
+                message_id: finished.id,
+                usage: None,
+                latency: None,
+                status: MessageStatus::Complete,
+            },
+        ));
+    }
+
+    /// Finishes the stream right after the next tree is read from SQLite.
+    fn finish_after_next_tree_load(self) {
+        let state = Arc::clone(&self.state);
+        *state.after_tree_load_hook.lock().expect("lock hook") = Some(Box::new(|| self.finish()));
+    }
+}
+
+fn assert_reply_complete(message: Option<&Message>, context: &str) {
+    let message = message.expect("reply present");
+    assert_eq!(message.status, MessageStatus::Complete, "{context}");
+    assert_eq!(message.content, FULL_REPLY, "{context}");
+    assert_eq!(
+        message.reasoning_origin.as_deref(),
+        Some(REPLY_ORIGIN),
+        "{context}"
+    );
+}
+
+/// Points the default OpenAI-compatible provider at a loopback server and returns the raw
+/// bytes of the first chat request it receives.
+async fn capture_next_chat_request(state: &Arc<EngineState>) -> tokio::task::JoinHandle<String> {
+    capture_next_chat_request_then(state, || {}).await
+}
+
+/// Like [`capture_next_chat_request`], but runs `before_response` once the request arrived.
+async fn capture_next_chat_request_then(
+    state: &Arc<EngineState>,
+    before_response: impl FnOnce() + Send + 'static,
+) -> tokio::task::JoinHandle<String> {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock provider");
+    let mut config = ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+    config.base_url = format!("http://{}/v1", listener.local_addr().expect("local addr"));
+    config.enabled = true;
+    state
+        .store
+        .upsert_provider_config(&config)
+        .expect("save provider config");
+    state
+        .secrets
+        .set(
+            &config.keychain_account,
+            &shale_core::SecretKey::new("test-key"),
+        )
+        .expect("save test key");
+
+    tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.expect("accept chat request");
+        let mut received = Vec::new();
+        let mut chunk = [0_u8; 4096];
+        loop {
+            let read = socket.read(&mut chunk).await.expect("read chat request");
+            received.extend_from_slice(&chunk[..read]);
+            let text = String::from_utf8_lossy(&received);
+            let complete = text
+                .split_once("\r\n\r\n")
+                .is_some_and(|(_, body)| serde_json::from_str::<serde_json::Value>(body).is_ok());
+            if complete || read == 0 {
+                break;
+            }
+        }
+        before_response();
+        let body = "data: {\"id\":\"1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
+        let response = format!(
+            "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        socket
+            .write_all(response.as_bytes())
+            .await
+            .expect("write chat response");
+        String::from_utf8(received).expect("utf-8 request")
+    })
+}
+
+/// Sends a second message and checks that the finished first reply survives it, both in
+/// SQLite and in the history sent to the provider.
+async fn assert_next_send_keeps_reply(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+    reply_id: MessageId,
+    context: &str,
+) {
+    let request = capture_next_chat_request(state).await;
+    handle_send_message(
+        state,
+        SendMessageParams {
+            conversation_id,
+            parent_id: Some(reply_id),
+            content: "Second question".into(),
+            attachments: Vec::new(),
+            provider_id: None,
+            provider: ProviderKind::OpenAiCompatible,
+            model_id: "mock-model".into(),
+            params: ModelParams::default(),
+            use_knowledge: false,
+        },
+    )
+    .await;
+    let request = tokio::time::timeout(Duration::from_secs(10), request)
+        .await
+        .expect("provider request in time")
+        .expect("mock provider task");
+    assert!(
+        request.contains(FULL_REPLY),
+        "{context}: request history must contain the full reply, got {request}"
+    );
+    let stored = state
+        .store
+        .load_tree(conversation_id)
+        .expect("reload conversation");
+    assert_reply_complete(stored.get(reply_id), context);
+}
+
+/// Issue #481: a stream finishing around `SelectConversation`'s SQLite read must not leave
+/// the `Streaming` snapshot in the cache.
+#[tokio::test]
+async fn select_cache_miss_racing_stream_finish_keeps_completed_reply() {
+    #[derive(Debug, Clone, Copy)]
+    enum Finish {
+        BeforeLoad,
+        BetweenLoadAndCacheInsert,
+        AfterSelect,
+    }
+
+    for finish in [
+        Finish::BeforeLoad,
+        Finish::BetweenLoadAndCacheInsert,
+        Finish::AfterSelect,
+    ] {
+        let context = format!("{finish:?}");
+        let (state, _event_rx) = test_engine_state();
+        let reply = StreamingReply::new(&state);
+        let conversation_id = reply.conversation_id;
+        let reply_id = reply.streaming.id;
+
+        match finish {
+            Finish::BeforeLoad => {
+                reply.finish();
+                handle_select_conversation(&state, conversation_id, 0).await;
+            }
+            Finish::BetweenLoadAndCacheInsert => {
+                reply.finish_after_next_tree_load();
+                handle_select_conversation(&state, conversation_id, 0).await;
+            }
+            Finish::AfterSelect => {
+                handle_select_conversation(&state, conversation_id, 0).await;
+                reply.finish();
+            }
+        }
+
+        assert!(
+            state
+                .after_tree_load_hook
+                .lock()
+                .expect("lock hook")
+                .is_none(),
+            "{context}: the finish must have run"
+        );
+        if let Some(cached) = state.cached_tree_clone(conversation_id) {
+            assert_reply_complete(cached.get(reply_id), &context);
+        }
+        assert_next_send_keeps_reply(&state, conversation_id, reply_id, &context).await;
+    }
+}
+
+fn last_loaded_tree(events: &mut mpsc::UnboundedReceiver<CoreEvent>) -> Box<ConversationTree> {
+    std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|event| match event {
+            CoreEvent::ConversationLoaded { tree } => Some(tree),
+            _ => None,
+        })
+        .last()
+        .expect("ConversationLoaded emitted")
+}
+
+/// `RevealMessage` had the race of issue #481 too. All windows share one engine, so a reply
+/// started in another window can finish, and be titled, while a search jump reads the chat.
+#[tokio::test]
+async fn reveal_cache_miss_racing_changes_from_another_window_shows_newest_content() {
+    let (state, mut event_rx) = test_engine_state();
+    let reply = StreamingReply::new(&state);
+    let conversation_id = reply.conversation_id;
+    let reply_id = reply.streaming.id;
+    let hit = Message::user(conversation_id, None, "Abandoned question");
+    state.store.insert_message(&hit).expect("insert hit");
+    state
+        .store
+        .set_active_leaf(conversation_id, Some(reply_id))
+        .expect("keep the reply's branch active");
+
+    let hook_state = Arc::clone(&state);
+    *state.after_tree_load_hook.lock().expect("lock hook") = Some(Box::new(move || {
+        reply.finish();
+        hook_state
+            .store
+            .rename_conversation(conversation_id, "Newest title")
+            .expect("rename");
+        let renamed = hook_state
+            .store
+            .get_conversation(conversation_id)
+            .expect("renamed conversation");
+        hook_state.update_cached_conversation(&renamed);
+    }));
+
+    handle_reveal_message(&state, conversation_id, hit.id, 0).await;
+
+    assert!(
+        state
+            .after_tree_load_hook
+            .lock()
+            .expect("lock hook")
+            .is_none(),
+        "the changes must have happened during the jump"
+    );
+    let revealed = last_loaded_tree(&mut event_rx);
+    assert_eq!(revealed.conversation().active_leaf, Some(hit.id));
+    assert_reply_complete(revealed.get(reply_id), "revealed tree");
+
+    // The outdated snapshot was not cached, so going back shows the finished reply and title.
+    handle_switch_branch(&state, conversation_id, hit.id, -1).await;
+    let shown = last_loaded_tree(&mut event_rx);
+    assert_eq!(shown.conversation().active_leaf, Some(reply_id));
+    assert_eq!(shown.conversation().title, "Newest title");
+    assert_reply_complete(shown.get(reply_id), "after going back");
+}
+
+/// On a cache miss, a search jump must wait for a running checkpoint. Otherwise the tree it
+/// caches already holds text that the checkpoint then appends a second time.
+#[tokio::test]
+async fn reveal_on_cache_miss_waits_for_stream_checkpoint() {
+    let (state, _event_rx) = test_engine_state();
+    let reply = StreamingReply::new(&state);
+    let conversation_id = reply.conversation_id;
+    let reply_id = reply.streaming.id;
+    let persist_lock = state
+        .active_stream_persist_lock(conversation_id)
+        .expect("live stream");
+
+    let checkpoint = persist_lock.lock().await;
+    // A real checkpoint also writes SQLite before it updates the cache.
+    state
+        .store
+        .append_message_content(reply_id, "MORE", None)
+        .expect("checkpoint");
+    let reveal_state = Arc::clone(&state);
+    let user_id = reply.user_id;
+    let reveal = tokio::spawn(async move {
+        handle_reveal_message(&reveal_state, conversation_id, user_id, 0).await;
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!reveal.is_finished(), "the jump must wait");
+    state.append_cached_message_content(conversation_id, reply_id, "MORE", None);
+    drop(checkpoint);
+    reveal.await.expect("reveal task");
+
+    let cached = state
+        .cached_tree_clone(conversation_id)
+        .expect("tree is cached");
+    assert_eq!(
+        cached.get(reply_id).expect("reply").content,
+        format!("{PARTIAL_REPLY}MORE")
+    );
+}
+
+/// Issue #481: `ForkConversation` caches its source tree and had the same race.
+#[tokio::test]
+async fn fork_cache_miss_racing_stream_finish_keeps_completed_reply() {
+    let (state, _event_rx) = test_engine_state();
+    let reply = StreamingReply::new(&state);
+    let conversation_id = reply.conversation_id;
+    let reply_id = reply.streaming.id;
+    let pivot_id = reply.user_id;
+    reply.finish_after_next_tree_load();
+
+    handle_fork_conversation(&state, conversation_id, pivot_id, None).await;
+
+    assert!(
+        state
+            .after_tree_load_hook
+            .lock()
+            .expect("lock hook")
+            .is_none(),
+        "the finish must have run"
+    );
+    if let Some(cached) = state.cached_tree_clone(conversation_id) {
+        assert_reply_complete(cached.get(reply_id), "fork source");
+    }
+    assert_next_send_keeps_reply(&state, conversation_id, reply_id, "fork").await;
+}
+
+/// Even when a stale tree is in the cache, Send and Stop must not cancel a reply that the
+/// stream registry knows has finished.
+#[tokio::test]
+async fn reconciliation_restores_finished_reply_instead_of_cancelling_it() {
+    for stop_first in [false, true] {
+        let context = format!("stop_first={stop_first}");
+        let (state, mut event_rx) = test_engine_state();
+        let reply = StreamingReply::new(&state);
+        let conversation_id = reply.conversation_id;
+        let reply_id = reply.streaming.id;
+        let stale = state.store.load_tree(conversation_id).expect("load tree");
+        reply.finish();
+        state.cache_tree(stale);
+
+        if stop_first {
+            reconcile_orphaned_streaming_messages(&state, conversation_id, None).await;
+            while let Ok(event) = event_rx.try_recv() {
+                assert!(
+                    !matches!(
+                        event,
+                        CoreEvent::StreamFinished {
+                            status: MessageStatus::Cancelled,
+                            ..
+                        }
+                    ),
+                    "{context}: a finished reply must not be reported as cancelled"
+                );
+            }
+            let stored = state.store.load_tree(conversation_id).expect("reload");
+            assert_reply_complete(stored.get(reply_id), &context);
+        }
+        assert_next_send_keeps_reply(&state, conversation_id, reply_id, &context).await;
+    }
+}
+
+/// A tree changed by its own task (as in compaction) that loses the race must also evict the
+/// older cached entry, which lacks the change already written to SQLite.
+#[test]
+fn rejected_tree_insert_drops_outdated_cache_entry() {
+    let (state, _event_rx) = test_engine_state();
+    let tree = ConversationTree::new(Conversation::new("Versioned"));
+    let conversation_id = tree.conversation().id;
+    state.cache_tree(tree.clone());
+
+    // An unchanged conversation keeps its tree.
+    let stamp = state.tree_cache_stamp(conversation_id);
+    state.cache_loaded_tree_if_fresh(tree.clone(), stamp);
+    assert!(state.cached_tree_clone(conversation_id).is_some());
+
+    // A change to another conversation does not matter.
+    state.append_cached_message_content(ConversationId::new(), MessageId::new(), "x", None);
+    state.cache_loaded_tree_if_fresh(tree.clone(), stamp);
+    assert!(state.cached_tree_clone(conversation_id).is_some());
+
+    state.append_cached_message_content(conversation_id, MessageId::new(), "x", None);
+    state.cache_loaded_tree_if_fresh(tree, stamp);
+    assert!(state.cached_tree_clone(conversation_id).is_none());
+}
+
+#[test]
+fn embedding_refusals_are_told_apart_from_unavailable_endpoints() {
+    use shale_providers::ProviderError;
+    use shale_store::EmbedError;
+
+    let http = |status| ProviderError::Http {
+        status,
+        message: "failed".into(),
+    };
+    for refused in [
+        http(400),
+        http(413),
+        http(500),
+        ProviderError::Protocol("empty embedding".into()),
+    ] {
+        let error = super::knowledge::embed_error(&refused);
+        assert!(matches!(error, EmbedError::Rejected(_)), "{refused:?}");
+    }
+    for unavailable in [
+        ProviderError::Network("request timed out".into()),
+        ProviderError::Network("connection refused".into()),
+        http(503),
+        ProviderError::RateLimit {
+            retry_after_secs: None,
+            message: "slow down".into(),
+        },
+    ] {
+        let error = super::knowledge::embed_error(&unavailable);
+        assert!(
+            matches!(error, EmbedError::Unavailable(_)),
+            "{unavailable:?}"
+        );
+    }
+}
+
+/// Every way a tree leaves the cache must also give back its bytes. Otherwise the total
+/// drifts up until the budget only leaves room for one tree.
+#[test]
+fn tree_cache_byte_total_returns_to_zero_when_trees_leave() {
+    let (state, _event_rx) = test_engine_state();
+    let total_bytes = || state.tree_cache.lock().expect("lock cache").total_bytes();
+    let (conversation_id, message_id, tree) = make_sized_tree("Accounted", 64 * 1024);
+
+    // Refused insert: the conversation changed after the stamp was taken.
+    let stamp = state.tree_cache_stamp(conversation_id);
+    state.cache_tree(tree.clone());
+    assert_eq!(total_bytes(), estimate_tree_bytes(&tree));
+    state.append_cached_message_content(conversation_id, message_id, "x", None);
+    state.cache_loaded_tree_if_fresh(tree.clone(), stamp);
+    assert!(state.cached_tree_clone(conversation_id).is_none());
+    assert_eq!(total_bytes(), 0, "refused insert");
+
+    state.cache_tree(tree.clone());
+    assert!(state.take_cached_tree(conversation_id).0.is_some());
+    assert_eq!(total_bytes(), 0, "take");
+
+    state.cache_tree(tree.clone());
+    state.invalidate_cached_tree(conversation_id);
+    assert_eq!(total_bytes(), 0, "remove");
+
+    state.cache_tree(tree.clone());
+    state.set_cached_active_branch(conversation_id, MessageId::new());
+    assert!(state.cached_tree_clone(conversation_id).is_none());
+    assert_eq!(total_bytes(), 0, "unknown branch");
+
+    state.cache_tree(tree);
+    state.clear_tree_cache();
+    assert_eq!(total_bytes(), 0, "clear");
+}
+
+/// Evicting a tree must not forget that it changed, or a tree read before the change
+/// could be cached again (issue #481).
+#[test]
+fn eviction_keeps_the_conversation_version() {
+    let (state, _event_rx) = test_engine_state();
+    let (conversation_id, message_id, stale) = make_sized_tree("Evicted", 1024);
+    let stamp = state.tree_cache_stamp(conversation_id);
+    state.cache_tree(stale.clone());
+    state.append_cached_message_content(conversation_id, message_id, "newer", None);
+
+    let (_, _, oversized) = make_sized_tree("Oversized", MAX_CACHED_TREE_BYTES);
+    state.cache_tree(oversized);
+    assert!(state.cached_tree_clone(conversation_id).is_none());
+
+    state.cache_loaded_tree_if_fresh(stale, stamp);
+    assert!(state.cached_tree_clone(conversation_id).is_none());
+}
+
+/// The branch that was viewed below another branch must be the same after a tree is evicted.
+#[tokio::test]
+async fn eviction_keeps_the_last_viewed_nested_branch() {
+    let (state, _event_rx) = test_engine_state();
+    let conversation = Conversation::new("Nested branches");
+    let conversation_id = conversation.id;
+    let mut tree = ConversationTree::new(conversation);
+    let started_at = chrono::Utc::now();
+    let mut add = |parent, text: &str| {
+        let mut message = Message::user(conversation_id, parent, text);
+        // Distinct times keep the sibling order the same after a reload.
+        message.created_at = started_at + chrono::Duration::seconds(tree.len() as i64);
+        tree.insert_message(message).expect("insert message")
+    };
+    let root = add(None, "root");
+    let first = add(Some(root), "first");
+    let viewed = add(Some(first), "first, older reply");
+    let newest = add(Some(first), "first, newest reply");
+    let second = add(Some(root), "second");
+    state.store.save_tree(&tree).expect("save tree");
+    state.cache_tree(tree);
+
+    let evict = || {
+        let (_, _, oversized) = make_sized_tree("Oversized", MAX_CACHED_TREE_BYTES);
+        state.cache_tree(oversized);
+        assert!(state.cached_tree_clone(conversation_id).is_none());
+    };
+    let active_leaf = || {
+        let stored = state.store.get_conversation(conversation_id);
+        stored.expect("load conversation").active_leaf
+    };
+
+    handle_select_branch_node(&state, conversation_id, viewed).await;
+    handle_select_branch_node(&state, conversation_id, second).await;
+
+    // The branch switch itself reads the evicted tree.
+    evict();
+    handle_switch_branch(&state, conversation_id, second, -1).await;
+    assert_eq!(active_leaf(), Some(viewed));
+
+    // The chat is opened again first, and the switch then uses the cached tree.
+    handle_select_branch_node(&state, conversation_id, second).await;
+    evict();
+    let selection_seq = state.next_selection_seq();
+    handle_select_conversation(&state, conversation_id, selection_seq).await;
+    handle_switch_branch(&state, conversation_id, second, -1).await;
+    assert_eq!(active_leaf(), Some(viewed));
+
+    // A later choice replaces the remembered one.
+    handle_select_branch_node(&state, conversation_id, newest).await;
+    handle_select_branch_node(&state, conversation_id, second).await;
+    evict();
+    handle_switch_branch(&state, conversation_id, second, -1).await;
+    assert_eq!(active_leaf(), Some(newest));
+}
+
+/// Tool payloads are often the largest part of a message, so the byte budget must see them.
+#[test]
+fn tree_byte_estimate_counts_tool_call_payloads() {
+    const PAYLOAD_BYTES: usize = 50 * 1024;
+    let estimate_with = |edit: &dyn Fn(&mut ToolCallRecord)| {
+        let (_, message_id, mut tree) = make_sized_tree("Tools", 16);
+        let mut call = ToolCallRecord::pending("server", "tool", serde_json::Value::Null);
+        call.output = Some(ToolCallOutput {
+            content: String::new(),
+            is_error: false,
+            structured_content: None,
+        });
+        edit(&mut call);
+        tree.get_mut(message_id).expect("message").tool_calls = vec![call];
+        estimate_tree_bytes(&tree)
+    };
+    let payload = || serde_json::json!({ "items": ["x".repeat(PAYLOAD_BYTES)] });
+    let baseline = estimate_with(&|_| {});
+
+    let arguments = estimate_with(&|call| call.arguments = payload());
+    let provider_state = estimate_with(&|call| call.provider_state = Some(payload()));
+    let structured_content = estimate_with(&|call| {
+        call.output.as_mut().expect("output").structured_content = Some(payload());
+    });
+    for (field, estimate) in [
+        ("arguments", arguments),
+        ("provider_state", provider_state),
+        ("structured_content", structured_content),
+    ] {
+        assert!(estimate >= baseline + PAYLOAD_BYTES, "{field} not counted");
+    }
+}
+
+/// The background title may replace only default or derived titles, also when the tree is
+/// not cached and the manual-rename set is empty, as after a restart.
+#[tokio::test]
+async fn background_auto_title_keeps_user_titles_when_tree_is_not_cached() {
+    const PROMPT: &str = "Please explain how lifetimes work in Rust closures";
+    // (stored title, title the user types while the model answers, expected title)
+    let cases = [
+        ("My own title", None, "My own title"),
+        ("New Chat", Some("Typed meanwhile"), "Typed meanwhile"),
+        // The mock provider answers "ok", which proves that refinement really ran.
+        ("New Chat", None, "ok"),
+    ];
+    for (stored_title, typed_meanwhile, expected) in cases {
+        let (state, _event_rx) = test_engine_state();
+        let conversation = Conversation::new(stored_title);
+        let conversation_id = conversation.id;
+        state
+            .store
+            .create_conversation(&conversation)
+            .expect("create conversation");
+        let prompt = Message::user(conversation_id, None, PROMPT);
+        let answer = Message::assistant(
+            conversation_id,
+            Some(prompt.id),
+            ProviderKind::OpenAiCompatible,
+            "mock-model",
+            "An answer",
+            MessageStatus::Complete,
+        );
+        state
+            .store
+            .insert_messages(&[prompt.clone(), answer.clone()])
+            .expect("insert messages");
+        assert!(state.cached_tree_clone(conversation_id).is_none());
+
+        let store = Arc::clone(&state.store);
+        let provider = capture_next_chat_request_then(&state, move || {
+            if let Some(title) = typed_meanwhile {
+                store
+                    .rename_conversation(conversation_id, title)
+                    .expect("rename conversation");
+            }
+        })
+        .await;
+        maybe_spawn_background_auto_title(
+            Arc::clone(&state),
+            conversation_id,
+            None,
+            ProviderKind::OpenAiCompatible,
+            "mock-model".into(),
+            &prompt,
+            &answer,
+        )
+        .expect("prompt is long enough to refine")
+        .await
+        .expect("auto-title task");
+        provider.abort();
+
+        let title = state
+            .store
+            .get_conversation(conversation_id)
+            .expect("load conversation")
+            .title;
+        assert_eq!(title, expected, "stored title {stored_title:?}");
+    }
+}
+
+/// Writes `tree` as a Shale export and imports it the way the settings page does.
+async fn import_exported_tree(state: &Arc<EngineState>, tree: &ConversationTree) {
+    let dir = tempfile::tempdir().expect("temp import dir");
+    let path = dir.path().join("chat.json");
+    let json = shale_store::export_conversation_json(tree).expect("export");
+    std::fs::write(&path, json).expect("write export");
+    let cancel = BackgroundTaskCancel::new(&state.shutdown);
+    handle_import_auto(state, path.to_string_lossy().into_owned(), cancel).await;
+}
+
+/// A second run skips the chats that are saved, so what the first run left out must be
+/// reported even when it fails.
+#[tokio::test]
+async fn interrupted_chatgpt_import_reports_what_was_kept_and_left_out() {
+    let (state, mut event_rx) = test_engine_state();
+    let conversation = serde_json::json!({
+        "conversation_id": "kept",
+        "mapping": { "node": { "parent": null, "children": [], "message": {
+            "author": { "role": "user" },
+            "content": { "content_type": "text", "parts": ["Hello"] }
+        }}}
+    });
+    let dir = tempfile::tempdir().expect("temp import dir");
+    let path = dir.path().join("conversations.json");
+    // Puts the damage behind the part of the file that is read to detect the format.
+    let padding = " ".repeat(shale_store::FORMAT_SNIFF_PREFIX_BYTES);
+    std::fs::write(&path, format!("[{conversation}, 7,{padding}{{\"cut")).expect("write export");
+    let cancel = BackgroundTaskCancel::new(&state.shutdown);
+    handle_import_auto(&state, path.to_string_lossy().into_owned(), cancel).await;
+
+    let (mut summary, mut error) = (None, None);
+    while let Ok(event) = event_rx.try_recv() {
+        match event {
+            CoreEvent::ImportCompleted { summary: partial } => summary = Some(partial),
+            CoreEvent::Notification { title, message, .. } if title == "Import Failed" => {
+                error = Some(message);
+            }
+            _ => {}
+        }
+    }
+    let summary = summary.expect("the partial result is shown");
+    assert_eq!((summary.conversations_imported, summary.skipped), (1, 1));
+    assert!(summary.warnings[0].starts_with("the import stopped early: "));
+    assert_eq!(
+        summary.warnings[1],
+        "skipped malformed ChatGPT conversation entry"
+    );
+    let error = error.expect("the failure is shown");
+    assert!(error.contains("1 conversation imported before the error was kept"));
+}
+
+/// An imported copy of a deleted chat has the same IDs, so whatever the deleted chat left
+/// running must stay locked out once the deletion mark is gone (#563).
+#[tokio::test]
+async fn deleted_chat_imported_again_opens_and_ignores_late_writes_of_the_old_one() {
+    let (state, mut event_rx) = test_engine_state();
+    let reply = StreamingReply::new(&state);
+    let conversation_id = reply.conversation_id;
+    let reply_id = reply.streaming.id;
+    let exported = state.store.load_tree(conversation_id).expect("load");
+    let stale_stamp = state.tree_cache_stamp(conversation_id);
+
+    let still_deleted = ConversationTree::new(Conversation::new("Not in the file"));
+    let still_deleted_id = still_deleted.conversation().id;
+    state.store.save_tree(&still_deleted).expect("save");
+    handle_delete_conversation(&state, still_deleted_id).await;
+
+    // The mock stream never reports that it stopped, so the deletion gives up on it.
+    handle_delete_conversation(&state, conversation_id).await;
+    assert!(state.is_conversation_deleted(conversation_id));
+    import_exported_tree(&state, &exported).await;
+
+    // Late events, writes and snapshots of the deleted chat.
+    while event_rx.try_recv().is_ok() {}
+    assert!(!state.record_stream_delta_and_emit(conversation_id, reply_id, "late".into(), None));
+    let mut late = reply.streaming.clone();
+    late.content = FULL_REPLY.into();
+    finalize_cancelled(
+        &state,
+        &mut late,
+        None,
+        &TurnProgress::new(None),
+        &reply.suppress,
+        &AsyncMutex::new(()),
+    )
+    .await;
+    state.flush_dirty_active_streams().await;
+    state.cache_loaded_tree_if_fresh(exported, stale_stamp);
+    // Only the spending totals may change: the old stream was billed.
+    while let Ok(event) = event_rx.try_recv() {
+        assert!(
+            matches!(
+                event,
+                CoreEvent::CostSummaryUpdated { .. } | CoreEvent::UsageByDayUpdated { .. }
+            ),
+            "{event:?}"
+        );
+    }
+
+    handle_select_conversation(&state, conversation_id, 0).await;
+    let Ok(CoreEvent::ConversationLoaded { tree }) = event_rx.try_recv() else {
+        panic!("the imported chat must open");
+    };
+    let shown = tree.get(reply_id).expect("imported reply");
+    assert_eq!(shown.status, MessageStatus::Cancelled);
+    assert_eq!(shown.content, PARTIAL_REPLY);
+    let stored = state.store.get_message(reply_id).expect("stored reply");
+    assert_eq!(stored.content, PARTIAL_REPLY);
+
+    // A deleted chat that the file does not hold stays deleted.
+    assert!(state.is_conversation_deleted(still_deleted_id));
+    state.cache_tree(still_deleted);
+    assert!(state.cached_tree_clone(still_deleted_id).is_none());
+    assert!(state.store.get_conversation(still_deleted_id).is_err());
+}
+
+#[tokio::test]
+async fn background_title_of_a_deleted_chat_does_not_rename_its_imported_copy() {
+    let (state, _event_rx) = test_engine_state();
+    state
+        .preferences
+        .lock()
+        .expect("lock preferences")
+        .auto_title_mode = AutoTitleMode::ActiveModel;
+    let mut tree = ConversationTree::new(Conversation::new("New Chat"));
+    let conversation_id = tree.conversation().id;
+    let prompt = Message::user(
+        conversation_id,
+        None,
+        "Please explain how the borrow checker works",
+    );
+    let answer = Message::assistant(
+        conversation_id,
+        Some(prompt.id),
+        ProviderKind::OpenAiCompatible,
+        "mock-model",
+        "It tracks references.",
+        MessageStatus::Complete,
+    );
+    for message in [&prompt, &answer] {
+        tree.insert_message(message.clone())
+            .expect("insert message");
+    }
+    state.store.save_tree(&tree).expect("save");
+
+    let title_request = capture_next_chat_request(&state).await;
+    let start_title_task = || {
+        maybe_spawn_background_auto_title(
+            Arc::clone(&state),
+            conversation_id,
+            None,
+            ProviderKind::OpenAiCompatible,
+            "mock-model".into(),
+            &prompt,
+            &answer,
+        );
+    };
+    start_title_task();
+    handle_delete_conversation(&state, conversation_id).await;
+    import_exported_tree(&state, &tree).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!title_request.is_finished(), "the old task must give up");
+
+    // The imported chat gets a title like any other chat.
+    start_title_task();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while state
+            .store
+            .get_conversation(conversation_id)
+            .expect("imported chat")
+            .title
+            == "New Chat"
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("title of the imported chat in time");
+}
+
+/// Every user-facing stream must take its response-header deadline from
+/// preferences, so a server that accepts and never answers ends each one.
+#[tokio::test]
+async fn silent_server_ends_chat_arena_and_quick_ask_at_the_preferred_header_deadline() {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback listener");
+    let addr = listener.local_addr().expect("local_addr");
+    let server = tokio::spawn(async move {
+        // Hold every socket open without ever writing to it.
+        let mut held = Vec::new();
+        while let Ok((sock, _)) = listener.accept().await {
+            held.push(sock);
+        }
+    });
+
+    let (state, mut rx) = test_engine_state();
+    let mut cfg = ProviderConfig::for_kind(ProviderKind::LmStudio);
+    cfg.base_url = format!("http://{addr}/v1");
+    cfg.enabled = true;
+    state
+        .store
+        .upsert_provider_config(&cfg)
+        .expect("save provider");
+    // Below the range `sanitize` accepts, so that the test stays fast.
+    state.set_cached_preferences(&AppPreferences {
+        response_header_timeout_secs: 1,
+        ..AppPreferences::default()
+    });
+
+    let conversation = Conversation::new("Silent server");
+    let conversation_id = conversation.id;
+    state
+        .store
+        .create_conversation(&conversation)
+        .expect("create conversation");
+    super::turns::handle_send_message(
+        &state,
+        super::turns::SendMessageParams {
+            conversation_id,
+            parent_id: None,
+            content: "ping".into(),
+            attachments: Vec::new(),
+            provider_id: Some(cfg.id),
+            provider: cfg.kind,
+            model_id: "local".into(),
+            params: ModelParams::default(),
+            use_knowledge: false,
+        },
+    )
+    .await;
+    super::arena::handle_run_arena(
+        &state,
+        "ping".into(),
+        vec![shale_core::ArenaTarget {
+            provider_id: Some(cfg.id),
+            provider_kind: cfg.kind,
+            model_id: "local".into(),
+            params: ModelParams::default(),
+        }],
+        None,
+    )
+    .await;
+    super::quick_ask::dispatch_run_quick_ask(
+        &state,
+        super::quick_ask::QuickAskStreamRequest {
+            window_id: WindowId::new(),
+            request_id: 7,
+            prompt: "ping".into(),
+            provider_id: Some(cfg.id),
+            provider: cfg.kind,
+            model_id: "local".into(),
+            params: ModelParams::default(),
+        },
+    );
+
+    let (mut chat, mut arena, mut quick_ask) = (None, None, None);
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while chat.is_none() || arena.is_none() || quick_ask.is_none() {
+            match rx.recv().await.expect("event channel open") {
+                CoreEvent::StreamError { error, .. } => chat = Some(error),
+                CoreEvent::ArenaColumnFinished { status, .. } => {
+                    arena = Some(format!("{status:?}"))
+                }
+                CoreEvent::QuickAskError { error, .. } => quick_ask = Some(error),
+                _ => {}
+            }
+        }
+    })
+    .await
+    .expect("a stream ignored the preferred header deadline");
+    for error in [chat, arena, quick_ask].into_iter().flatten() {
+        assert!(
+            error.contains("no response headers within 1s"),
+            "unexpected error: {error}"
+        );
+        assert!(
+            error.contains("Wait for a model server to respond")
+                && error.contains("Settings → General"),
+            "the error must say where to raise the limit: {error}"
+        );
+    }
+    server.abort();
+}
+
+#[tokio::test]
+async fn url_context_with_little_text_is_attached_and_warned_about() {
+    let (state, mut rx) = test_engine_state();
+    let source_url = "https://example.com/app".to_owned();
+    let window_id = WindowId::new();
+    let mut fetched = shale_providers::FetchedUrlContext {
+        url: source_url.clone(),
+        label: "example.com/app".into(),
+        content: "App".into(),
+        size_bytes: 3,
+        truncated: false,
+        warning: Some("little readable text".into()),
+    };
+
+    super::attachments::publish_url_context(&state, window_id, fetched.clone(), source_url.clone());
+    let Ok(CoreEvent::ContextAttachmentReady {
+        window_id: target,
+        attachment,
+        source_url: emitted_url,
+    }) = rx.try_recv()
+    else {
+        panic!("the page must be attached");
+    };
+    assert_eq!(target, window_id);
+    assert_eq!(emitted_url.as_deref(), Some(source_url.as_str()));
+    // The rest of the address can be a secret link, so only the host is kept.
+    assert_eq!(attachment.path.as_deref(), Some("https://example.com"));
+    assert_eq!(attachment.name, "example.com/…");
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(CoreEvent::WindowNotification { window_id: target, level: NotificationLevel::Warning, message, .. })
+            if target == window_id && message == "little readable text"
+    ));
+
+    fetched.warning = None;
+    super::attachments::publish_url_context(&state, window_id, fetched, source_url);
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(CoreEvent::ContextAttachmentReady { .. })
+    ));
+    assert!(
+        rx.try_recv().is_err(),
+        "a normal page must not raise a notification"
+    );
+}
+
+#[test]
+fn fast_model_titles_use_current_models_with_room_for_reasoning() {
+    for (provider, model) in [
+        (
+            ProviderKind::Anthropic,
+            shale_core::DEFAULT_ANTHROPIC_FAST_MODEL_ID,
+        ),
+        (
+            ProviderKind::OpenAi,
+            shale_core::DEFAULT_OPENAI_FAST_MODEL_ID,
+        ),
+        (
+            ProviderKind::Google,
+            shale_core::DEFAULT_GOOGLE_FAST_MODEL_ID,
+        ),
+    ] {
+        assert_eq!(
+            AutoTitleMode::FastModel.title_model_id(provider, "active-model"),
+            model
+        );
+        // Reasoning counts against the cap, so the 24 tokens that fit a bare title could
+        // run out before any title text.
+        let params = title_request_params(AutoTitleMode::FastModel, provider);
+        assert!(params.max_tokens.is_some_and(|cap| cap >= 1_024));
+        assert!(!matches!(
+            params.reasoning_effort,
+            Some(ReasoningEffort::Medium | ReasoningEffort::High)
+        ));
+    }
+
+    // Providers without a fast model keep the user's model and the tight cap.
+    assert_eq!(
+        AutoTitleMode::FastModel.title_model_id(ProviderKind::OpenAiCompatible, "active-model"),
+        "active-model"
+    );
+    for (mode, provider) in [
+        (AutoTitleMode::FastModel, ProviderKind::OpenAiCompatible),
+        (AutoTitleMode::ActiveModel, ProviderKind::OpenAi),
+    ] {
+        assert_eq!(title_request_params(mode, provider).max_tokens, Some(24));
+    }
+}
+
+/// The quick-add cards in `shale-ui` repeat each preset's default model because that crate
+/// cannot depend on `shale-providers`, so check here that the two lists agree.
+#[test]
+fn ui_preset_cards_match_provider_preset_defaults() {
+    for card in shale_ui::BUILTIN_PROVIDER_PRESETS {
+        let preset = shale_providers::find_provider_preset(card.id)
+            .unwrap_or_else(|| panic!("no provider preset for card {}", card.id));
+        assert_eq!(
+            card.default_model, preset.default_models[0].id,
+            "{}",
+            card.id
+        );
+        assert_eq!(card.base_url, preset.base_url, "{}", card.id);
+    }
+}
+
+/// Refreshing the curated list must not rewrite a model the user already chose, even one
+/// that the provider has retired: enterprise Groq accounts can still call this id.
+#[tokio::test]
+async fn reinstalling_a_preset_keeps_the_users_saved_model_choice() {
+    let (state, _events) = test_engine_state();
+    let chosen = "llama-3.3-70b-versatile";
+    let saved = AssistantPreset {
+        id: PresetId::new(),
+        name: "My Groq assistant".into(),
+        description: String::new(),
+        icon: String::new(),
+        system_prompt: "Be brief.".into(),
+        default_provider: Some(ProviderKind::OpenAiCompatible),
+        default_model: Some(chosen.into()),
+        default_params: ModelParams::default(),
+        enabled_mcp_servers: Vec::new(),
+        hotkey_slot: None,
+    };
+    state.store.upsert_preset(&saved).expect("save preset");
+
+    handle_install_provider_preset(&state, "groq".into()).await;
+    let installed = state.store.list_provider_configs().expect("configs");
+    handle_install_provider_preset(&state, "groq".into()).await;
+
+    let presets = state.store.list_presets().expect("presets");
+    let reloaded = presets.iter().find(|p| p.id == saved.id).expect("kept");
+    assert_eq!(reloaded.default_model.as_deref(), Some(chosen));
+    // The provider row is reused, so conversations stay attached to the same provider.
+    let reinstalled = state.store.list_provider_configs().expect("configs");
+    assert_eq!(reinstalled, installed);
+}
+
+#[tokio::test]
+async fn live_spend_total_prices_a_tool_loop_like_the_stored_message() {
+    let (state, mut event_rx) = test_engine_state();
+    let conversation = Conversation::new("Tool loop spend");
+    state
+        .store
+        .create_conversation(&conversation)
+        .expect("create conversation");
+    *state.active_cost_period.lock().expect("period") = CostPeriod::Last30Days;
+    // Fill the summary cache so the next update is incremental.
+    state
+        .emit_cost_summary_for_period(CostPeriod::Last30Days)
+        .await;
+    while event_rx.try_recv().is_ok() {}
+
+    // Two 200k-token requests: neither reaches gpt-6.2-sol's 272k long-prompt threshold.
+    let mut turn = Message::assistant(
+        conversation.id,
+        None,
+        ProviderKind::OpenAi,
+        "gpt-6.2-sol",
+        "done",
+        MessageStatus::Complete,
+    );
+    let mut call = shale_core::ToolCallRecord::pending("fs", "read", serde_json::json!({}));
+    call.round_index = Some(0);
+    turn.tool_calls.push(call);
+    turn.usage = Some(TokenUsage {
+        input_tokens: 400_000,
+        output_tokens: 1_000,
+        ..TokenUsage::default()
+    });
+    state.store.insert_message(&turn).expect("insert turn");
+    state
+        .record_message_cost(&turn, RunUsage::WholeMessage)
+        .await;
+
+    let live = loop {
+        match event_rx.recv().await.expect("cost update") {
+            CoreEvent::CostSummaryUpdated { summary, .. } => break summary,
+            _ => continue,
+        }
+    };
+    assert!(
+        (live.total_cost_usd - 0.81).abs() < 1e-9,
+        "got {}",
+        live.total_cost_usd
+    );
+    let stored = state.store.compute_cost_summary().expect("stored summary");
+    assert!((live.total_cost_usd - stored.total_cost_usd).abs() < 1e-9);
+}
+
+/// The live totals must match what the ledger says after a restart: each request is
+/// priced at the rates of its own date and counted only in the periods it falls into.
+#[tokio::test]
+async fn live_totals_price_and_place_requests_by_their_own_date() {
+    let (state, _events) = test_engine_state();
+    let change = Utc
+        .with_ymd_and_hms(2026, 12, 1, 0, 0, 0)
+        .single()
+        .expect("valid UTC date");
+    let last_month = CostPeriod::ThisMonth
+        .since(Utc::now())
+        .expect("a month has a start")
+        - chrono::Duration::microseconds(1);
+    state
+        .emit_cost_summary_for_period(CostPeriod::AllTime)
+        .await;
+    *state.active_cost_period.lock().unwrap() = CostPeriod::AllTime;
+
+    let record = |occurred_at| shale_core::UsageRecord {
+        source: shale_core::UsageSource::Title,
+        provider_kind: ProviderKind::Google,
+        model_id: "gemini-2.5-pro".into(),
+        occurred_at,
+        usage: TokenUsage {
+            input_tokens: 1_000_000,
+            ..TokenUsage::default()
+        },
+        cost_usd: None,
+    };
+    for occurred_at in [change - chrono::Duration::microseconds(1), change] {
+        state.record_ledger_usage(record(occurred_at)).await;
+    }
+    let live = |period| {
+        let cache = state.cost_cache.lock().unwrap();
+        cache.as_ref().unwrap().summaries[&period].clone()
+    };
+    // One request at $1.25 and one at $0.75.
+    assert!((live(CostPeriod::AllTime).total_cost_usd - 2.00).abs() < 1e-9);
+
+    let this_month = live(CostPeriod::ThisMonth);
+    state.record_ledger_usage(record(last_month)).await;
+    assert_eq!(live(CostPeriod::ThisMonth), this_month);
+    assert_eq!(live(CostPeriod::AllTime).total_requests, 3);
+    assert_eq!(
+        live(CostPeriod::AllTime),
+        state.store.compute_cost_summary().unwrap()
+    );
+}
+
+#[tokio::test]
+async fn folder_turned_off_but_not_saved_stays_out_of_retrieval_and_forks() {
+    let (state, mut rx) = test_engine_state();
+    let dir = tempfile::tempdir().unwrap();
+    let folder = state
+        .store
+        .add_knowledge_folder("docs", dir.path())
+        .unwrap();
+    let conversation = Conversation::new("Chat");
+    let fork = Conversation::new("Fork");
+    for c in [&conversation, &fork] {
+        state.store.create_conversation(c).unwrap();
+    }
+    let selected = |id| state.selected_knowledge_folder_ids_blocking(id).unwrap();
+    assert_eq!(selected(conversation.id), std::slice::from_ref(&folder.id));
+
+    state.track_unsaved_knowledge_exclusion(conversation.id, folder.id.clone(), Some(false), false);
+    assert!(selected(conversation.id).is_empty());
+    assert_eq!(selected(fork.id), std::slice::from_ref(&folder.id));
+    state.copy_unsaved_knowledge_exclusions(conversation.id, fork.id);
+    assert!(selected(fork.id).is_empty());
+
+    // The UI is told about the exclusion, so it shows what retrieval does.
+    state.emit_knowledge_overrides_updated().await;
+    let Some(CoreEvent::ConversationKnowledgeOverridesUpdated { overrides }) = rx.recv().await
+    else {
+        panic!("expected the override snapshot");
+    };
+    assert_eq!(overrides.len(), 2);
+    assert!(overrides.iter().all(|o| !o.enabled));
+
+    // A later choice that is saved replaces the exclusion.
+    state.track_unsaved_knowledge_exclusion(conversation.id, folder.id.clone(), None, true);
+    assert_eq!(selected(conversation.id), [folder.id]);
+}
+
+#[tokio::test]
+async fn engine_samples_rss_only_after_a_window_asks_for_it() {
+    let store = Arc::new(
+        Store::open_in_memory(Arc::new(MemorySecretStore::new())).expect("in-memory store"),
+    );
+    let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+    let config = EngineConfig {
+        auto_detect_local: false,
+        ..EngineConfig::default()
+    };
+    let (handle, _event_rx) =
+        ShaleEngine::spawn_on(&tokio::runtime::Handle::current(), store, secrets, config);
+    let mut rss_rx = handle.subscribe_rss();
+    assert!(!handle.is_rss_polling_active());
+
+    handle.rss_telemetry_control().activate_and_refresh();
+    assert!(handle.is_rss_polling_active());
+    tokio::time::timeout(Duration::from_secs(20), rss_rx.changed())
+        .await
+        .expect("activation must publish a reading")
+        .unwrap();
+    let snapshot = *rss_rx.borrow_and_update();
+    assert_eq!(
+        snapshot.seq, 1,
+        "nothing may be published before activation"
+    );
+    assert!(snapshot.bytes > 0);
+
+    handle.rss_telemetry_control().set_active(false);
+    assert!(!handle.is_rss_polling_active());
+    handle.shutdown_and_wait().await;
+}
+
+/// The broadcast channel takes most of a megabyte, which one window never uses (#360).
+#[tokio::test]
+async fn broadcast_channel_is_created_by_the_first_extra_window() {
+    let secrets: Arc<dyn SecretStore> = Arc::new(shale_store::MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(Arc::clone(&secrets)).expect("in-memory store"));
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store,
+        secrets,
+        EngineConfig {
+            auto_detect_local: false,
+            ..EngineConfig::default()
+        },
+    );
+
+    tokio::time::timeout(Duration::from_secs(20), async {
+        // Startup sends events, and none of them may create the channel.
+        while !matches!(
+            rx.recv().await.expect("event channel open"),
+            CoreEvent::CostSummaryUpdated { .. }
+        ) {}
+    })
+    .await
+    .expect("startup did not finish");
+
+    let broadcaster = handle.event_broadcaster();
+    assert!(!broadcaster.is_initialized());
+
+    // The first extra window creates the channel and gets every later event.
+    let mut second_window = broadcaster.subscribe();
+    handle
+        .send(AppCommand::CreateConversation {
+            title: Some("Second window".into()),
+            folder_id: None,
+            preset_id: None,
+            request_id: None,
+        })
+        .expect("send CreateConversation");
+    tokio::time::timeout(Duration::from_secs(20), async {
+        while !matches!(
+            second_window.recv().await.expect("broadcast channel open"),
+            CoreEvent::ConversationCreated { tree, .. }
+                if tree.conversation().title == "Second window"
+        ) {}
+    })
+    .await
+    .expect("the second window missed the event");
+    handle.shutdown();
 }

@@ -1,10 +1,23 @@
 name: Fuzz
 
 on:
+  pull_request:
+    # fuzz/ is excluded from the root workspace, so ci.yml never compiles it. Replay
+    # the corpora when a pull request touches the harness, a crate that it links, or
+    # the root manifest and toolchain that those crates inherit from.
+    paths:
+      - "fuzz/**"
+      - "crates/shale-core/**"
+      - "crates/shale-net/**"
+      - "crates/shale-store/**"
+      - "crates/shale-providers/**"
+      - "crates/shale-mcp/**"
+      - "Cargo.toml"
+      - "rust-toolchain.toml"
+      - ".github/workflows/fuzz.yml"
   schedule:
-    # Weekly time-bounded fuzz smoke run once the repository is public.
-    # Skipped on private repos to preserve Actions minutes; trigger manually via
-    # workflow_dispatch on demand.
+    # Weekly corpus replay and time-bounded fuzz smoke run. Private copies of this
+    # repository skip it to save Actions minutes; use workflow_dispatch there.
     - cron: "37 4 * * 0"
   workflow_dispatch:
     inputs:
@@ -14,7 +27,7 @@ on:
         required: false
         default: "60"
       target:
-        description: "Specific fuzz target name, or 'all' to run all 9 targets"
+        description: "Specific fuzz target name, or 'all' to run all 10 targets"
         type: string
         required: false
         default: "all"
@@ -66,7 +79,8 @@ jobs:
 
   libfuzzer-smoke:
     name: Coverage-Guided Fuzz Smoke (nightly)
-    if: ${{ github.event_name != 'schedule' || !github.event.repository.private }}
+    # Too slow for pull requests, which run only the stable corpus replay above.
+    if: ${{ github.event_name != 'pull_request' && (github.event_name != 'schedule' || !github.event.repository.private) }}
     runs-on: ubuntu-latest
     timeout-minutes: 120
     steps:

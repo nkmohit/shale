@@ -87,6 +87,7 @@ async fn openai_split_multibyte_utf8_empty_choices_usage_and_parallel_tools() {
     while let Some(item) = stream.next().await {
         match item.expect("stream part") {
             StreamPart::Text(t) => text.push_str(&t),
+            StreamPart::Refusal(r) => panic!("unexpected refusal: {r}"),
             StreamPart::ToolCall {
                 provider_call_id,
                 name,
@@ -94,8 +95,10 @@ async fn openai_split_multibyte_utf8_empty_choices_usage_and_parallel_tools() {
                 ..
             } => calls.push((provider_call_id, name, arguments)),
             StreamPart::Usage(u) => usage = Some(u),
+            StreamPart::WebCitation(page) => panic!("unexpected citation: {page:?}"),
+            StreamPart::ReplayState { state, .. } => panic!("unexpected replay state: {state}"),
             StreamPart::Finish(f) => finish = Some(f),
-            StreamPart::Reasoning(_) => {}
+            StreamPart::TextWasReasoning | StreamPart::Reasoning(_) => {}
         }
     }
 
@@ -167,6 +170,7 @@ async fn openai_reasoning_model_request_shape_and_stream_options_fallback() {
             max_tokens: Some(4096),
             reasoning_effort: Some(ReasoningEffort::High),
             system_prompt: None,
+            tools_enabled: true,
         },
     );
 
@@ -186,8 +190,9 @@ async fn openai_reasoning_model_request_shape_and_stream_options_fallback() {
     let sent = last_body.lock().await.clone().expect("body");
     assert_eq!(sent["max_completion_tokens"], 4096);
     assert!(sent.get("max_tokens").is_none());
-    assert!(sent.get("temperature").is_none());
-    assert!(sent.get("top_p").is_none());
+    // This is not OpenAI's own address, and the server did not reject them.
+    assert!(sent.get("temperature").is_some());
+    assert!(sent.get("top_p").is_some());
     assert!(sent.get("stream_options").is_none());
     assert_eq!(sent["reasoning_effort"], "high");
 }
@@ -446,4 +451,646 @@ async fn openai_list_models_excludes_responses_only_models() {
             "o4-mini",
         ]
     );
+}
+
+/// Streams one answer that ends with `usage` and returns what the decoder reports.
+async fn decoded_usage(
+    kind: ProviderKind,
+    model: &str,
+    usage: Value,
+) -> shale_core::provider::TokenUsage {
+    let sse = format!(
+        "data: {}\n\ndata: {}\n\ndata: [DONE]\n\n",
+        json!({"choices": [{"index": 0, "delta": {"content": "ok"}, "finish_reason": "stop"}]}),
+        json!({"choices": [], "usage": usage}),
+    );
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            let sse = sse.clone();
+            async move { sse_response(vec![Bytes::from(sse)]) }
+        }),
+    );
+    let base = spawn_mock(app).await;
+    let provider = build_provider(
+        &provider_cfg(kind, format!("{base}/v1")),
+        Some(SecretKey::new("sk-usage-test")),
+    )
+    .expect("build");
+    let mut stream = provider
+        .stream_chat(
+            ChatRequest::new(model, vec![sample_user_msg("hi")], ModelParams::default()),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("stream_chat");
+    let mut reported = None;
+    while let Some(part) = stream.next().await {
+        if let StreamPart::Usage(usage) = part.expect("stream part") {
+            reported = Some(usage);
+        }
+    }
+    reported.expect("usage reported")
+}
+
+#[tokio::test]
+async fn reasoning_tokens_are_billed_once_whether_or_not_completion_tokens_include_them() {
+    // The sample answer of xAI's Chat Completions reference: 32 + 9 + 94 = 135.
+    let xai = decoded_usage(
+        ProviderKind::OpenAiCompatible,
+        "grok-4.7",
+        json!({
+            "prompt_tokens": 32,
+            "completion_tokens": 9,
+            "total_tokens": 135,
+            "prompt_tokens_details": {"cached_tokens": 6},
+            "completion_tokens_details": {"reasoning_tokens": 94}
+        }),
+    )
+    .await;
+    assert_eq!(xai.input_tokens, 32);
+    assert_eq!(xai.output_tokens, 103);
+    assert_eq!(xai.reasoning_tokens, 94);
+    let cost = shale_core::provider::estimate_cost_for_model(
+        ProviderKind::OpenAiCompatible,
+        "grok-4.7",
+        &xai,
+    )
+    .expect("grok-4.7 is priced");
+    assert!((cost - 0.000_673).abs() < 1e-12, "got {cost}");
+
+    // Every other server includes reasoning in `completion_tokens`, also for Grok through
+    // OpenRouter. Without a total there is no evidence of separate counting.
+    for (kind, model, total) in [
+        (ProviderKind::OpenAi, "gpt-6.2-sol", Some(135)),
+        (ProviderKind::OpenRouter, "x-ai/grok-4.7", Some(135)),
+        (
+            ProviderKind::OpenAiCompatible,
+            "deepseek-reasoner",
+            Some(135),
+        ),
+        (ProviderKind::OpenAiCompatible, "deepseek-reasoner", None),
+    ] {
+        let mut usage = json!({
+            "prompt_tokens": 32,
+            "completion_tokens": 103,
+            "completion_tokens_details": {"reasoning_tokens": 94}
+        });
+        if let Some(total) = total {
+            usage["total_tokens"] = json!(total);
+        }
+        let decoded = decoded_usage(kind, model, usage).await;
+        assert_eq!(decoded.output_tokens, 103, "{model}, total {total:?}");
+        assert_eq!(decoded.reasoning_tokens, 94, "{model}, total {total:?}");
+    }
+}
+
+/// xAI reports reasoning beside `completion_tokens`. The numbers are from its API reference.
+#[tokio::test]
+async fn reasoning_reported_beside_the_completion_counts_as_output() {
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(|| async {
+            let raw_sse = concat!(
+                "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Hi\"},\"finish_reason\":\"stop\"}]}\n\n",
+                "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":32,\"completion_tokens\":9,\"total_tokens\":151,\"prompt_tokens_details\":{\"cached_tokens\":8},\"completion_tokens_details\":{\"reasoning_tokens\":110}}}\n\n",
+                "data: [DONE]\n\n",
+            );
+            ([("content-type", "text/event-stream")], raw_sse)
+        }),
+    );
+
+    let base = spawn_mock(app).await;
+    let provider = build_provider(
+        &provider_cfg(ProviderKind::OpenAi, format!("{base}/v1")),
+        Some(SecretKey::new("sk-test-openai-key")),
+    )
+    .expect("build openai");
+
+    let req = ChatRequest::new(
+        "grok-4",
+        vec![sample_user_msg("Hi")],
+        ModelParams::default(),
+    );
+    let mut stream = provider
+        .stream_chat(req, CancellationToken::new())
+        .await
+        .expect("stream_chat");
+    let mut usage = None;
+    while let Some(item) = stream.next().await {
+        if let StreamPart::Usage(u) = item.expect("stream part") {
+            usage = Some(u);
+        }
+    }
+    let usage = usage.expect("usage present");
+    assert_eq!((usage.input_tokens, usage.cached_tokens), (32, 8));
+    assert_eq!((usage.output_tokens, usage.reasoning_tokens), (119, 110));
+    assert_eq!(usage.visible_output_tokens(), 9);
+    assert_eq!(usage.total_tokens(), 151);
+}
+
+const MAX_TOKENS_REJECTED: &str = "Unsupported parameter: 'max_tokens' is not supported with this model. Use 'max_completion_tokens' instead.";
+
+/// A chat server that answers 400 with the message `reject` returns for a
+/// request body, or streams "ok". Records every body.
+async fn spawn_picky_server(
+    reject: fn(&Value) -> Option<&'static str>,
+) -> (String, Arc<Mutex<Vec<Value>>>) {
+    let bodies: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let recorded = Arc::clone(&bodies);
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move |body: String| {
+            let recorded = Arc::clone(&recorded);
+            async move {
+                let body: Value = serde_json::from_str(&body).expect("json body");
+                let rejection = reject(&body);
+                recorded.lock().await.push(body);
+                match rejection {
+                    Some(message) => (
+                        StatusCode::BAD_REQUEST,
+                        axum::Json(json!({ "error": { "message": message } })),
+                    )
+                        .into_response(),
+                    None => sse_response(vec![Bytes::from_static(
+                        b"data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                    )]),
+                }
+            }
+        }),
+    );
+    (format!("{}/v1", spawn_mock(app).await), bodies)
+}
+
+/// Sends one message with the params that a new chat has, and returns the
+/// request bodies that it took.
+async fn send_with_default_params(
+    provider: &dyn shale_providers::LlmProvider,
+    bodies: &Mutex<Vec<Value>>,
+    model: &str,
+    reasoning_effort: Option<ReasoningEffort>,
+) -> (Result<(), ProviderError>, Vec<Value>) {
+    let params = ModelParams {
+        temperature: Some(0.5),
+        top_p: Some(0.75),
+        max_tokens: Some(8192),
+        reasoning_effort,
+        system_prompt: None,
+        tools_enabled: true,
+    };
+    let request = ChatRequest::new(model, vec![sample_user_msg("hi")], params);
+    let result = match provider
+        .stream_chat(request, CancellationToken::new())
+        .await
+    {
+        Ok(mut stream) => {
+            while let Some(part) = stream.next().await {
+                part.expect("clean part");
+            }
+            Ok(())
+        }
+        Err(err) => Err(err),
+    };
+    (result, std::mem::take(&mut *bodies.lock().await))
+}
+
+/// The optional parameters in `body`, in a fixed order.
+fn sent_params(body: &Value) -> Vec<&'static str> {
+    [
+        "max_tokens",
+        "max_completion_tokens",
+        "temperature",
+        "top_p",
+        "reasoning_effort",
+    ]
+    .into_iter()
+    .filter(|name| body.get(name).is_some())
+    .collect()
+}
+
+#[tokio::test]
+async fn openai_reasoning_models_behind_gateways_get_max_completion_tokens_at_once() {
+    let (base, bodies) = spawn_picky_server(|_| None).await;
+    // Only the name of the limit follows from the model name. What the user set
+    // is sent, and the server decides.
+    let reasoning = [
+        "max_completion_tokens",
+        "temperature",
+        "top_p",
+        "reasoning_effort",
+    ]
+    .as_slice();
+    let ordinary = ["max_tokens", "temperature", "top_p", "reasoning_effort"].as_slice();
+    for (kind, model, expected) in [
+        (ProviderKind::OpenAiCompatible, "o4-mini", reasoning),
+        (ProviderKind::OpenAiCompatible, "azure/gpt-5", reasoning),
+        (ProviderKind::OpenRouter, "openai/o3", reasoning),
+        (ProviderKind::OpenAiCompatible, "gpt-4o", ordinary),
+        (ProviderKind::OpenAiCompatible, "mistral-large", ordinary),
+        // A local model with such a name is not one of OpenAI's hosted models.
+        (ProviderKind::LmStudio, "o1-tune", ordinary),
+    ] {
+        let provider = build_provider(
+            &provider_cfg(kind, base.clone()),
+            Some(SecretKey::new("sk-gateway-test")),
+        )
+        .expect("build");
+        let effort = Some(ReasoningEffort::Low);
+        let (result, sent) = send_with_default_params(&*provider, &bodies, model, effort).await;
+        result.expect("accepted");
+        assert_eq!(sent.len(), 1, "{model}");
+        assert_eq!(sent_params(&sent[0]), expected, "{model}");
+    }
+}
+
+#[tokio::test]
+async fn unknown_deployment_learns_max_completion_tokens_from_the_400_and_remembers_it() {
+    let (base, bodies) = spawn_picky_server(|body| {
+        if body["model"] == "plain" {
+            None
+        } else if body.get("max_tokens").is_some() {
+            Some(MAX_TOKENS_REJECTED)
+        } else if body.get("temperature").is_some() && body.get("reasoning_effort").is_some() {
+            Some("Unsupported value: 'temperature' does not support 0.5 with this model. Only the default (1) value is supported.")
+        } else {
+            None
+        }
+    })
+    .await;
+    let provider = build_provider(&provider_cfg(ProviderKind::OpenAiCompatible, base), None)
+        .expect("build compat");
+
+    let (result, sent) = send_with_default_params(&*provider, &bodies, "my-deployment", None).await;
+    result.expect("one retry fixes the request");
+    assert_eq!(sent.len(), 2);
+    assert_eq!(sent[0]["max_tokens"], 8192);
+    assert_eq!(sent[1]["max_completion_tokens"], 8192);
+    // Only the rejected parameter changes.
+    let accepted = ["max_completion_tokens", "temperature", "top_p"];
+    assert_eq!(sent_params(&sent[1]), accepted);
+
+    let (result, sent) = send_with_default_params(&*provider, &bodies, "my-deployment", None).await;
+    result.expect("accepted");
+    assert_eq!(sent.len(), 1, "the accepted name is remembered");
+    assert_eq!(sent_params(&sent[0]), accepted);
+
+    // With reasoning on, this model also rejects `temperature`.
+    let effort = Some(ReasoningEffort::High);
+    let accepted = ["max_completion_tokens", "top_p", "reasoning_effort"];
+    for attempts in [3, 1] {
+        let (result, sent) =
+            send_with_default_params(&*provider, &bodies, "my-deployment", effort).await;
+        result.expect("accepted");
+        assert_eq!(sent.len(), attempts);
+        assert_eq!(sent_params(&sent[attempts - 1]), accepted);
+    }
+
+    // What one model needs says nothing about another one, nor about the same
+    // one without reasoning.
+    let (_, sent) = send_with_default_params(&*provider, &bodies, "plain", None).await;
+    assert_eq!(sent.len(), 1);
+    assert_eq!(
+        sent_params(&sent[0]),
+        ["max_tokens", "temperature", "top_p"]
+    );
+    let (_, sent) = send_with_default_params(&*provider, &bodies, "my-deployment", None).await;
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].get("temperature").is_some());
+}
+
+#[tokio::test]
+async fn sampling_parameter_that_an_error_lists_as_supported_is_not_dropped_for_good() {
+    let (base, bodies) = spawn_picky_server(|body| {
+        body.get("stream_options")
+            .map(|_| "Unknown parameter: stream_options. Supported: model, max_tokens, temperature")
+    })
+    .await;
+    let provider = build_provider(&provider_cfg(ProviderKind::OpenAiCompatible, base), None)
+        .expect("build compat");
+    for _ in 0..2 {
+        let (result, sent) = send_with_default_params(&*provider, &bodies, "m", None).await;
+        result.expect("accepted");
+        assert_eq!(sent.len(), 2);
+        assert_eq!(
+            sent_params(&sent[0]),
+            ["max_tokens", "temperature", "top_p"]
+        );
+        assert_eq!(sent[1]["max_tokens"], 8192);
+    }
+}
+
+#[tokio::test]
+async fn server_that_knows_only_max_tokens_gets_it_for_a_reasoning_model_name() {
+    let (base, bodies) = spawn_picky_server(|body| {
+        body.get("max_completion_tokens")
+            .map(|_| "[{'type': 'extra_forbidden', 'loc': ('body', 'max_completion_tokens'), 'msg': 'Extra inputs are not permitted', 'input': 8192}]")
+    })
+    .await;
+    let provider = build_provider(&provider_cfg(ProviderKind::OpenAiCompatible, base), None)
+        .expect("build compat");
+    for attempts in [2, 1] {
+        let (result, sent) = send_with_default_params(&*provider, &bodies, "gpt-5", None).await;
+        result.expect("accepted");
+        assert_eq!(sent.len(), attempts);
+        let accepted = ["max_tokens", "temperature", "top_p"];
+        assert_eq!(sent_params(&sent[attempts - 1]), accepted);
+    }
+}
+
+#[tokio::test]
+async fn gateway_keeps_temperature_for_a_model_that_accepts_it_and_reports_a_refusal_once() {
+    let (base, bodies) = spawn_picky_server(|body| {
+        if body.get("reasoning_effort").is_none() {
+            None
+        } else if body.get("temperature").is_some() {
+            Some("Unsupported parameter: 'temperature' is not supported with this model.")
+        } else if body.get("top_p").is_some() {
+            Some("Unsupported parameter: 'top_p' is not supported with this model.")
+        } else {
+            None
+        }
+    })
+    .await;
+    let provider = build_provider(&provider_cfg(ProviderKind::OpenAiCompatible, base), None)
+        .expect("build compat");
+    let params = |reasoning_effort| ModelParams {
+        temperature: Some(0.5),
+        top_p: Some(0.75),
+        reasoning_effort,
+        ..ModelParams::default()
+    };
+
+    let (result, sent) = send_with_default_params(&*provider, &bodies, "gpt-5.4", None).await;
+    result.expect("accepted");
+    assert_eq!(sent.len(), 1);
+    assert_eq!(sent[0]["temperature"], 0.5);
+    assert_eq!(sent[0]["top_p"], 0.75);
+    let ignored = provider.take_ignored_params("gpt-5.4", &params(None));
+    assert!(ignored.is_empty(), "{ignored:?}");
+
+    let effort = Some(ReasoningEffort::High);
+    for (attempts, reported) in [(3, ["Temperature", "Top-p"].as_slice()), (1, &[])] {
+        let (result, sent) = send_with_default_params(&*provider, &bodies, "gpt-5.4", effort).await;
+        result.expect("accepted");
+        assert_eq!(sent.len(), attempts);
+        let ignored = provider.take_ignored_params("gpt-5.4", &params(effort));
+        assert_eq!(ignored, reported);
+    }
+}
+
+#[tokio::test]
+async fn rejected_limit_is_renamed_before_parameters_that_the_error_lists_as_supported() {
+    let (base, bodies) = spawn_picky_server(|body| {
+        body.get("max_tokens").map(|_| {
+            "Unsupported parameter: 'max_tokens'. Supported parameters: max_completion_tokens, temperature, top_p"
+        })
+    })
+    .await;
+    let provider = build_provider(&provider_cfg(ProviderKind::OpenAiCompatible, base), None)
+        .expect("build compat");
+    for attempts in [2, 1] {
+        let (result, sent) = send_with_default_params(&*provider, &bodies, "m", None).await;
+        result.expect("accepted");
+        assert_eq!(sent.len(), attempts);
+        let accepted = ["max_completion_tokens", "temperature", "top_p"];
+        assert_eq!(sent_params(&sent[attempts - 1]), accepted);
+    }
+}
+
+#[tokio::test]
+async fn first_error_is_shown_when_the_renamed_limit_is_rejected_too() {
+    const FIRST: &str = "max_tokens is not supported for this deployment";
+    let (base, bodies) = spawn_picky_server(|body| {
+        if body.get("max_tokens").is_some() {
+            Some(FIRST)
+        } else {
+            Some("Unrecognized request argument supplied: max_completion_tokens. Supported: max_tokens, temperature")
+        }
+    })
+    .await;
+    let provider = build_provider(&provider_cfg(ProviderKind::OpenAiCompatible, base), None)
+        .expect("build compat");
+    // The failed rename must not be remembered either.
+    for _ in 0..2 {
+        let (result, sent) = send_with_default_params(&*provider, &bodies, "m", None).await;
+        let err = result.expect_err("both names are rejected").to_string();
+        assert!(err.contains(FIRST), "{err}");
+        assert_eq!(sent.len(), 2);
+        assert_eq!(sent[0]["max_tokens"], 8192);
+    }
+}
+
+#[tokio::test]
+async fn token_limit_is_not_renamed_unless_the_server_rejects_its_name() {
+    for message in [
+        // Sent after the model has already generated tokens.
+        "Could not finish the message because max_tokens or model output limit was reached. Please try again with higher max_tokens.",
+        // vLLM
+        "'max_tokens' or 'max_completion_tokens' is too large: 8192. This model's maximum context length is 4096 tokens.",
+        "max_tokens is too large: 8192. This model supports at most 4096 completion tokens.",
+        "max_tokens 8192 is not supported by this model, the maximum is 4096",
+        "Unsupported value: max_tokens must be between 1 and 4096",
+        "Unknown parameter: 'messages[0].name'.",
+    ] {
+        assert_eq!(attempts_until_error(message).await, 1, "{message}");
+    }
+    // A server that keeps rejecting the request must not cause a loop.
+    assert_eq!(attempts_until_error(MAX_TOKENS_REJECTED).await, 2);
+}
+
+/// Requests sent to a server that answers every one with `message`.
+async fn attempts_until_error(message: &'static str) -> usize {
+    let attempts = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&attempts);
+    let app = Router::new().route(
+        "/v1/chat/completions",
+        post(move || {
+            counter.fetch_add(1, Ordering::SeqCst);
+            async move {
+                (
+                    StatusCode::BAD_REQUEST,
+                    axum::Json(json!({ "error": { "message": message } })),
+                )
+            }
+        }),
+    );
+    let base = format!("{}/v1", spawn_mock(app).await);
+    let provider = build_provider(&provider_cfg(ProviderKind::OpenAiCompatible, base), None)
+        .expect("build compat");
+    let (result, _) =
+        send_with_default_params(&*provider, &Mutex::default(), "my-deployment", None).await;
+    let err = result.expect_err("every attempt is rejected");
+    assert!(err.to_string().contains(message), "{err}");
+    attempts.load(Ordering::SeqCst)
+}
+
+#[tokio::test]
+async fn openai_refusal_only_stream_split_chunks_usage_frame_and_normal_content_control() {
+    let app = Router::new()
+        .route(
+            "/refusal-split/v1/chat/completions",
+            post(|| async {
+                let events = [
+                    r#"{"id":"cmpl_ref_1","choices":[{"index":0,"delta":{"role":"assistant","content":null,"refusal":""},"finish_reason":null}],"usage":null}"#,
+                    r#"{"id":"cmpl_ref_1","choices":[{"index":0,"delta":{"refusal":"I can’t "},"finish_reason":null}],"usage":null}"#,
+                    r#"{"id":"cmpl_ref_1","choices":[{"index":0,"delta":{"refusal":"help with "},"finish_reason":null}],"usage":null}"#,
+                    r#"{"id":"cmpl_ref_1","choices":[{"index":0,"delta":{"refusal":"that."},"finish_reason":"stop"}],"usage":null}"#,
+                    r#"{"id":"cmpl_ref_1","choices":[],"usage":{"prompt_tokens":23,"completion_tokens":7,"total_tokens":30}}"#,
+                    "[DONE]",
+                ];
+                let chunks: Vec<Bytes> = events
+                    .iter()
+                    .map(|e| Bytes::from(format!("data: {e}\n\n")))
+                    .collect();
+                sse_response(chunks)
+            }),
+        )
+        .route(
+            "/content-control/v1/chat/completions",
+            post(|| async {
+                let events = [
+                    r#"{"id":"cmpl_ok_1","choices":[{"index":0,"delta":{"role":"assistant","content":"Normal ","refusal":null},"finish_reason":null}],"usage":null}"#,
+                    r#"{"id":"cmpl_ok_1","choices":[{"index":0,"delta":{"content":"reply.","refusal":null},"finish_reason":"stop"}],"usage":null}"#,
+                    r#"{"id":"cmpl_ok_1","choices":[],"usage":{"prompt_tokens":15,"completion_tokens":4,"total_tokens":19}}"#,
+                    "[DONE]",
+                ];
+                let chunks: Vec<Bytes> = events
+                    .iter()
+                    .map(|e| Bytes::from(format!("data: {e}\n\n")))
+                    .collect();
+                sse_response(chunks)
+            }),
+        )
+        .route(
+            "/mixed/v1/chat/completions",
+            post(|| async {
+                let events = [
+                    r#"{"id":"cmpl_mix_1","choices":[{"index":0,"delta":{"content":"First part. "},"finish_reason":null}]}"#,
+                    r#"{"id":"cmpl_mix_1","choices":[{"index":0,"delta":{"content":"Second part. ","refusal":"Refusal tail."},"finish_reason":"stop"}]}"#,
+                    r#"{"id":"cmpl_mix_1","choices":[],"usage":{"prompt_tokens":19,"completion_tokens":8,"total_tokens":27}}"#,
+                    "[DONE]",
+                ];
+                let chunks: Vec<Bytes> = events
+                    .iter()
+                    .map(|e| Bytes::from(format!("data: {e}\n\n")))
+                    .collect();
+                sse_response(chunks)
+            }),
+        );
+
+    let base = spawn_mock(app).await;
+
+    // 1. Refusal-only stream split across chunks + final usage-only frame + [DONE].
+    let refusal_provider = build_provider(
+        &provider_cfg(ProviderKind::OpenAi, format!("{base}/refusal-split/v1")),
+        Some(SecretKey::new("sk-test-refusal")),
+    )
+    .expect("build openai provider");
+    let mut stream = refusal_provider
+        .stream_chat(
+            ChatRequest::new(
+                "gpt-4.1",
+                vec![sample_user_msg("refusal prompt")],
+                ModelParams::default(),
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("refusal stream");
+
+    let mut refusal_parts = Vec::new();
+    let mut usage = None;
+    let mut finish = None;
+    while let Some(item) = stream.next().await {
+        match item.expect("clean refusal part") {
+            StreamPart::Refusal(t) => refusal_parts.push(t),
+            StreamPart::Usage(u) => usage = Some(u),
+            StreamPart::Finish(f) => finish = Some(f),
+            other => panic!("unexpected stream part in refusal stream: {other:?}"),
+        }
+    }
+    assert_eq!(refusal_parts, vec!["I can’t ", "help with ", "that."]);
+    assert_eq!(refusal_parts.concat(), "I can’t help with that.");
+    let usage = usage.expect("usage-only frame preserved");
+    assert_eq!(usage.input_tokens, 23);
+    assert_eq!(usage.output_tokens, 7);
+    assert_eq!(finish, Some(FinishReason::Stop));
+
+    // 2. Normal content stream control case (with `"refusal": null`).
+    let content_provider = build_provider(
+        &provider_cfg(ProviderKind::OpenAi, format!("{base}/content-control/v1")),
+        Some(SecretKey::new("sk-test-content")),
+    )
+    .expect("build openai provider");
+    let mut stream = content_provider
+        .stream_chat(
+            ChatRequest::new(
+                "gpt-4.1",
+                vec![sample_user_msg("normal prompt")],
+                ModelParams::default(),
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("content stream");
+
+    let mut content_parts = Vec::new();
+    let mut content_usage = None;
+    let mut content_finish = None;
+    while let Some(item) = stream.next().await {
+        match item.expect("clean content part") {
+            StreamPart::Text(t) => content_parts.push(t),
+            StreamPart::Usage(u) => content_usage = Some(u),
+            StreamPart::Finish(f) => content_finish = Some(f),
+            other => panic!("unexpected stream part in normal stream: {other:?}"),
+        }
+    }
+    assert_eq!(content_parts, vec!["Normal ", "reply."]);
+    assert_eq!(content_parts.concat(), "Normal reply.");
+    let content_usage = content_usage.expect("normal stream usage");
+    assert_eq!(content_usage.input_tokens, 15);
+    assert_eq!(content_usage.output_tokens, 4);
+    assert_eq!(content_finish, Some(FinishReason::Stop));
+
+    // 3. Mixed `content` and `refusal` stream preserves both in order.
+    let mixed_provider = build_provider(
+        &provider_cfg(ProviderKind::OpenAi, format!("{base}/mixed/v1")),
+        Some(SecretKey::new("sk-test-mixed")),
+    )
+    .expect("build openai provider");
+    let mut stream = mixed_provider
+        .stream_chat(
+            ChatRequest::new(
+                "gpt-4.1",
+                vec![sample_user_msg("mixed prompt")],
+                ModelParams::default(),
+            ),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("mixed stream");
+
+    let mut mixed_parts = Vec::new();
+    let mut mixed_usage = None;
+    let mut mixed_finish = None;
+    while let Some(item) = stream.next().await {
+        match item.expect("clean mixed part") {
+            part @ (StreamPart::Text(_) | StreamPart::Refusal(_)) => mixed_parts.push(part),
+            StreamPart::Usage(u) => mixed_usage = Some(u),
+            StreamPart::Finish(f) => mixed_finish = Some(f),
+            other => panic!("unexpected stream part in mixed stream: {other:?}"),
+        }
+    }
+    assert_eq!(
+        mixed_parts,
+        vec![
+            StreamPart::Text("First part. ".into()),
+            StreamPart::Text("Second part. ".into()),
+            StreamPart::Refusal("Refusal tail.".into()),
+        ]
+    );
+    let mixed_usage = mixed_usage.expect("mixed stream usage");
+    assert_eq!(mixed_usage.input_tokens, 19);
+    assert_eq!(mixed_usage.output_tokens, 8);
+    assert_eq!(mixed_finish, Some(FinishReason::Stop));
 }

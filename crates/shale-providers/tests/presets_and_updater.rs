@@ -27,6 +27,10 @@ use shale_providers::{
 use tokio::sync::Mutex;
 use tokio_util::sync::CancellationToken;
 
+#[path = "support/release_signer.rs"]
+mod release_signer;
+use release_signer::ReleaseSigner;
+
 async fn spawn_mock(app: Router) -> String {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
@@ -112,70 +116,201 @@ fn builtin_presets_cover_groq_deepseek_together_and_mistral_with_valid_metadata(
         }
     }
 
-    // Verify exact curated models & reasoning flags.
-    let groq = find_provider_preset("GROQ").expect("case-insensitive lookup");
-    for model_id in [
-        "llama-3.3-70b-versatile",
-        "llama-3.1-8b-instant",
-        "deepseek-r1-distill-llama-70b",
-        "qwen-qwq-32b",
-    ] {
-        assert!(
-            groq.find_model(model_id).is_some(),
-            "missing Groq {model_id}"
-        );
-    }
     assert!(
-        groq.find_model("deepseek-r1-distill-llama-70b")
-            .expect("groq r1")
-            .supports_reasoning
+        find_provider_preset("GROQ").is_some(),
+        "lookup ignores case"
     );
-    assert!(
-        groq.find_model("qwen-qwq-32b")
-            .expect("groq qwq")
-            .supports_reasoning
-    );
-
-    let deepseek = find_provider_preset("DeepSeek").expect("deepseek");
-    assert!(deepseek.find_model("deepseek-chat").is_some());
-    assert!(
-        deepseek
-            .find_model("deepseek-reasoner")
-            .expect("deepseek-reasoner")
-            .supports_reasoning
-    );
-
-    let together = find_provider_preset("together-ai").expect("together alias");
-    for model_id in [
-        "meta-llama/Llama-3.3-70B-Instruct-Turbo",
-        "deepseek-ai/DeepSeek-R1",
-        "Qwen/Qwen2.5-Coder-32B-Instruct",
-    ] {
-        assert!(
-            together.find_model(model_id).is_some(),
-            "missing Together {model_id}"
-        );
-    }
-    assert!(
-        together
-            .find_model("deepseek-ai/DeepSeek-R1")
-            .expect("together r1")
-            .supports_reasoning
-    );
-
-    let mistral = find_provider_preset("mistral_ai").expect("mistral alias");
-    for model_id in [
-        "mistral-large-latest",
-        "codestral-latest",
-        "mistral-small-latest",
-    ] {
-        assert!(
-            mistral.find_model(model_id).is_some(),
-            "missing Mistral {model_id}"
-        );
-    }
-
+    assert!(find_provider_preset("together-ai").is_some());
+    assert!(find_provider_preset("mistral_ai").is_some());
     assert!(find_provider_preset("unknown-provider").is_none());
+}
+
+/// The first model of a preset is its default: the Zed importer picks it when a config
+/// names no model. A change here should be a deliberate, re-verified choice.
+#[test]
+fn every_preset_lists_its_documented_default_model_first() {
+    let expected = [
+        ("groq", "openai/gpt-oss-120b"),
+        ("deepseek", "deepseek-flash"),
+        ("together", "moonshotai/Kimi-K3.1-Pro"),
+        ("mistral", "mistral-large-latest"),
+        ("perplexity", "sonar-pro"),
+        ("xai", "grok-3"),
+        ("fireworks", "accounts/fireworks/models/deepseek-r1"),
+        ("cerebras", "gpt-oss-120b"),
+        ("sambanova", "Meta-Llama-3.3-70B-Instruct"),
+        ("cohere", "command-a-03-2025"),
+        ("github-models", "gpt-4o"),
+        ("huggingface", "Qwen/Qwen2.5-72B-Instruct"),
+        ("nvidia-nim", "meta/llama-3.3-70b-instruct"),
+        ("hyperbolic", "deepseek-ai/DeepSeek-R1"),
+        ("nebius", "deepseek-ai/DeepSeek-R1"),
+        ("siliconflow", "deepseek-ai/DeepSeek-V3"),
+        ("novita", "deepseek/deepseek-r1"),
+        ("litellm", "gpt-6.2-sol"),
+        ("azure-openai", "gpt-6.3-astra"),
+        ("vercel-ai-gateway", "openai/gpt-6.2-sol"),
+        ("cloudflare-ai-gateway", "openai/gpt-6.2-sol"),
+        ("ollama", "qwen4:35b-a3b"),
+        ("lm-studio", "qwen2.5-coder-14b-instruct"),
+        ("llamacpp", "default"),
+        ("vllm", "meta-llama/Llama-3.3-70B-Instruct"),
+        ("jan", "llama3.2-3b-instruct"),
+        ("localai", "llama-3.2-3b-instruct"),
+        ("mlx-lm", "mlx-community/Qwen2.5-Coder-14B-Instruct-4bit"),
+        ("koboldcpp", "koboldcpp-local"),
+    ];
+    let presets = builtin_provider_presets();
+    let actual: Vec<(&str, &str)> = presets
+        .iter()
+        .map(|p| (p.id.as_str(), p.default_models[0].id.as_str()))
+        .collect();
+    assert_eq!(actual, expected);
+}
+
+/// Pins limits, capabilities, and prices to the provider pages checked on 2026-12-23.
+#[test]
+fn refreshed_presets_match_published_limits_and_prices() {
+    // (id, context, max output, vision, input, output, cached input)
+    type Row = (&'static str, u32, u32, bool, f64, f64, Option<f64>);
+    let expected: [(&str, &[Row]); 5] = [
+        (
+            "groq",
+            &[
+                (
+                    "openai/gpt-oss-120b",
+                    131_072,
+                    65_536,
+                    false,
+                    0.33,
+                    0.71,
+                    Some(0.17),
+                ),
+                (
+                    "openai/gpt-oss-20b",
+                    131_072,
+                    65_536,
+                    false,
+                    0.17,
+                    0.36,
+                    Some(0.09),
+                ),
+            ],
+        ),
+        (
+            "deepseek",
+            &[
+                (
+                    "deepseek-flash",
+                    1_000_000,
+                    384_000,
+                    true,
+                    0.30,
+                    1.20,
+                    Some(0.006),
+                ),
+                (
+                    "deepseek-v4-pro",
+                    1_000_000,
+                    384_000,
+                    false,
+                    1.32,
+                    3.96,
+                    Some(0.044),
+                ),
+            ],
+        ),
+        (
+            "together",
+            &[
+                (
+                    "moonshotai/Kimi-K3.1-Pro",
+                    1_048_576,
+                    16_384,
+                    true,
+                    2.00,
+                    10.00,
+                    Some(0.20),
+                ),
+                (
+                    "zai-org/GLM-5.3",
+                    1_048_575,
+                    16_384,
+                    false,
+                    1.26,
+                    3.96,
+                    Some(0.234),
+                ),
+                (
+                    "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+                    1_000_000,
+                    16_384,
+                    false,
+                    0.30,
+                    1.20,
+                    Some(0.006),
+                ),
+                ("Qwen/Qwen3.5-9B", 262_144, 16_384, true, 0.17, 0.25, None),
+            ],
+        ),
+        (
+            "mistral",
+            &[
+                (
+                    "mistral-large-latest",
+                    1_000_000,
+                    16_384,
+                    true,
+                    0.70,
+                    2.10,
+                    Some(0.07),
+                ),
+                (
+                    "mistral-small-latest",
+                    256_000,
+                    16_384,
+                    true,
+                    0.15,
+                    0.60,
+                    None,
+                ),
+            ],
+        ),
+        (
+            "cerebras",
+            &[
+                ("gpt-oss-120b", 131_072, 40_960, false, 0.35, 0.75, None),
+                ("qwen-3.8-27b", 131_072, 40_960, true, 0.99, 1.49, None),
+            ],
+        ),
+    ];
+
+    for (preset_id, rows) in expected {
+        let preset = find_provider_preset(preset_id).expect("preset must exist");
+        let actual: Vec<Row> = rows
+            .iter()
+            .map(|row| {
+                let model = preset
+                    .find_model(row.0)
+                    .unwrap_or_else(|| panic!("{preset_id} misses {}", row.0));
+                assert!(model.supports_tools, "{} supports tools", row.0);
+                assert!(model.supports_reasoning, "{} supports reasoning", row.0);
+                let pricing = model.pricing.expect("published price");
+                (
+                    row.0,
+                    model.context_window,
+                    model.max_output_tokens,
+                    model.supports_vision == Some(true),
+                    pricing.input_per_million_usd,
+                    pricing.output_per_million_usd,
+                    pricing.cached_input_per_million_usd,
+                )
+            })
+            .collect();
+        assert_eq!(actual, rows, "{preset_id}");
+        // No other model is listed, so a retired id cannot linger in the picker.
+        assert_eq!(preset.default_models.len(), rows.len(), "{preset_id}");
+    }
 }
 
 #[test]
@@ -226,7 +361,7 @@ async fn all_presets_stream_cleanly_through_openai_compatible_sse_transport() {
                 let model = parsed["model"].as_str().unwrap_or("").to_owned();
                 seen_srv.lock().await.push((auth, model.clone()));
 
-                let sse = if model == "deepseek-reasoner" {
+                let sse = if model == "deepseek-flash" {
                     concat!(
                         "data: {\"id\":\"cmpl_r1\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_content\":\"Step 1. \"}}]}\n\n",
                         "data: {\"id\":\"cmpl_r1\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"Final answer.\"}}]}\n\n",
@@ -258,11 +393,7 @@ async fn all_presets_stream_cleanly_through_openai_compatible_sse_transport() {
         let provider = build_provider(&cfg, Some(SecretKey::new(api_key.clone())))
             .expect("build provider for local mock");
 
-        let model_id = if preset.id == "deepseek" {
-            "deepseek-reasoner".to_owned()
-        } else {
-            preset.default_models[0].id.clone()
-        };
+        let model_id = preset.default_models[0].id.clone();
 
         let req = ChatRequest::new(
             model_id.clone(),
@@ -306,21 +437,21 @@ async fn all_presets_stream_cleanly_through_openai_compatible_sse_transport() {
         recorded[0],
         (
             "Bearer sk-preset-groq".to_owned(),
-            "llama-3.3-70b-versatile".to_owned()
+            "openai/gpt-oss-120b".to_owned()
         )
     );
     assert_eq!(
         recorded[1],
         (
             "Bearer sk-preset-deepseek".to_owned(),
-            "deepseek-reasoner".to_owned()
+            "deepseek-flash".to_owned()
         )
     );
     assert_eq!(
         recorded[2],
         (
             "Bearer sk-preset-together".to_owned(),
-            "meta-llama/Llama-3.3-70B-Instruct-Turbo".to_owned()
+            "moonshotai/Kimi-K3.1-Pro".to_owned()
         )
     );
     assert_eq!(
@@ -601,6 +732,8 @@ async fn updater_detects_update_matches_platform_assets_and_verifies_sha256sums(
          {linux_hex}  shale-v0.2.0-{TARGET_LINUX_X86_64}.tar.gz\n\
          {win_hex} *shale-v0.2.0-{TARGET_WINDOWS_X86_64}.zip\n"
     );
+    let signer = ReleaseSigner::new();
+    let signature = signer.sign(&sums_body, "v0.2.0");
 
     let base_holder: Arc<Mutex<String>> = Arc::new(Mutex::new(String::new()));
     let base_for_handler = Arc::clone(&base_holder);
@@ -638,10 +771,21 @@ async fn updater_detects_update_matches_platform_assets_and_verifies_sha256sums(
                             {
                                 "name": "SHA256SUMS.txt",
                                 "browser_download_url": format!("{base}/dl/SHA256SUMS.txt")
+                            },
+                            {
+                                "name": "SHA256SUMS.txt.minisig",
+                                "browser_download_url": format!("{base}/dl/SHA256SUMS.txt.minisig")
                             }
                         ]
                     }))
                 }
+            }),
+        )
+        .route(
+            "/dl/SHA256SUMS.txt.minisig",
+            get(move || {
+                let body = signature.clone();
+                async move { body }
             }),
         )
         .route(
@@ -679,6 +823,8 @@ async fn updater_detects_update_matches_platform_assets_and_verifies_sha256sums(
     for (target, expected_asset, valid_bytes, expected_hex) in cases {
         let checker = UpdateChecker::with_endpoint(format!("{base}/releases/latest"))
             .expect("checker")
+            .with_release_public_key(&signer.public_key())
+            .expect("release key")
             .with_target(target);
         let status = checker
             .check_latest_release("0.1.0")

@@ -248,6 +248,18 @@ impl ApprovalPreviewCache {
             preview,
         });
     }
+
+    /// Drops all cached argument previews (called on conversation switch).
+    pub(crate) fn clear(&mut self) {
+        self.entries.clear();
+        self.entries.shrink_to_fit();
+    }
+
+    /// Number of cached argument previews currently stored.
+    #[must_use]
+    pub(crate) fn len(&self) -> usize {
+        self.entries.len()
+    }
 }
 
 /// Borrows the view cache, returning a fresh preview on a miss.

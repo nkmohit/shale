@@ -13,11 +13,16 @@ rust-version.workspace = true
 workspace = true
 
 [dependencies]
+chardetng.workspace = true
 chrono.workspace = true
+encoding_rs.workspace = true
+icu_normalizer.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 thiserror.workspace = true
+unicode-segmentation.workspace = true
 uuid.workspace = true
 
 [dev-dependencies]
+markdown = "1.0.0"
 proptest = "1.12.0"

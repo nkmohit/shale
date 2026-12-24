@@ -1,24 +1,36 @@
 //! Message CRUD, streaming checkpoints, usage updates, and crash recovery.
 
-use std::collections::HashMap;
+use std::collections::HashSet;
 
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use shale_core::{
-    ConversationId, Message, MessageId, MessageStatus, ProviderKind, ResponseLatency, Role,
-    TokenUsage, ToolCallRecord,
+    ConversationId, KnowledgeCitation, Message, MessageId, MessageStatus, ProviderKind,
+    ResponseLatency, Role, TokenUsage, ToolCallRecord, UsageRecord,
 };
 
 use crate::db::Store;
 use crate::error::{StoreError, StoreResult};
 
+use super::conversations::{
+    keep_branch_choices_before_insert_tx, move_active_leaf_tx, record_branch_choice_tx,
+};
+use super::usage_ledger::{insert_entry, mark_message_usage_counted_tx, sync_message_usage_tx};
 use super::{
     bump_updated_at, enum_from_string, enum_to_string, expect_one, from_micros, opt_to_json,
     parse_id, parse_json, parse_opt_id, parse_opt_json, to_micros, validate_parent_in_conversation,
 };
 
 pub(super) const MESSAGE_COLUMNS: &str = "id, conversation_id, parent_id, role, content, reasoning, model_id, \
-     provider_id, attachments_json, tool_calls_json, usage_json, latency_json, status_json, created_at";
+     provider_id, attachments_json, tool_calls_json, usage_json, latency_json, status_json, created_at, reasoning_origin, citations_json";
+
+/// Collects message `?1` and all of its descendants. `UNION` (not `UNION ALL`) terminates
+/// even if a corrupt database contains a parent cycle.
+const SUBTREE_CTE: &str = "WITH RECURSIVE subtree(id) AS (
+     SELECT id FROM messages WHERE id = ?1
+     UNION
+     SELECT child.id FROM messages child JOIN subtree ON child.parent_id = subtree.id
+ )";
 
 pub(super) struct MessageRow {
     id: String,
@@ -35,6 +47,8 @@ pub(super) struct MessageRow {
     latency_json: Option<String>,
     status_json: String,
     created_at: i64,
+    reasoning_origin: Option<String>,
+    citations_json: String,
 }
 
 impl MessageRow {
@@ -54,6 +68,8 @@ impl MessageRow {
             latency_json: r.get(11)?,
             status_json: r.get(12)?,
             created_at: r.get(13)?,
+            reasoning_origin: r.get(14)?,
+            citations_json: r.get(15)?,
         })
     }
 
@@ -75,6 +91,20 @@ impl MessageRow {
         } else {
             parse_json("message tool calls", &self.tool_calls_json)?
         };
+        let citations = if self.citations_json == "[]" {
+            Vec::new()
+        } else {
+            // Sources are extra information, so damaged ones must not keep the
+            // conversation from opening. The error text could quote the sources.
+            serde_json::from_str(&self.citations_json).unwrap_or_else(|err| {
+                tracing::warn!(
+                    message_id = %self.id,
+                    category = ?err.classify(),
+                    "left out the unreadable sources of a message"
+                );
+                Vec::new()
+            })
+        };
         let status = match self.status_json.as_str() {
             r#"{"status":"complete"}"# => MessageStatus::Complete,
             r#"{"status":"pending"}"# => MessageStatus::Pending,
@@ -89,6 +119,7 @@ impl MessageRow {
             role,
             content: self.content,
             reasoning: self.reasoning,
+            reasoning_origin: self.reasoning_origin,
             model_id: self.model_id,
             provider_id: self
                 .provider_id
@@ -96,6 +127,7 @@ impl MessageRow {
                 .transpose()?,
             attachments,
             tool_calls,
+            citations,
             usage: parse_opt_json("message usage", self.usage_json)?,
             latency: parse_opt_json("message latency", self.latency_json)?,
             created_at: from_micros("message created_at", self.created_at)?,
@@ -110,11 +142,12 @@ fn message_status_kind(status: &MessageStatus) -> &'static str {
         MessageStatus::Streaming => "streaming",
         MessageStatus::Complete => "complete",
         MessageStatus::Cancelled => "cancelled",
+        MessageStatus::EndedEarly(_) => "ended_early",
         MessageStatus::Error(_) => "error",
     }
 }
 
-type UsageColumns = (
+pub(super) type UsageColumns = (
     Option<i64>,
     Option<i64>,
     Option<i64>,
@@ -122,7 +155,7 @@ type UsageColumns = (
     Option<i64>,
 );
 
-fn usage_columns(usage: Option<&TokenUsage>) -> UsageColumns {
+pub(super) fn usage_columns(usage: Option<&TokenUsage>) -> UsageColumns {
     match usage {
         Some(u) => (
             Some(i64::try_from(u.input_tokens).unwrap_or(i64::MAX)),
@@ -135,15 +168,38 @@ fn usage_columns(usage: Option<&TokenUsage>) -> UsageColumns {
     }
 }
 
+/// Inserts a message and records its usage, if any, in the usage ledger.
+///
+/// When the conversation is already stored, call [`keep_branch_choices_before_insert_tx`]
+/// first.
 pub(crate) fn insert_message_tx(conn: &Connection, m: &Message) -> StoreResult<()> {
+    insert_message_row(conn, m)?;
+    if m.usage.is_some() {
+        sync_message_usage_tx(conn, m.id)?;
+    }
+    Ok(())
+}
+
+/// Inserts a message whose usage is shown but never added to the usage ledger,
+/// now or by a later save: promoted Quick Ask answers and imported messages.
+pub(crate) fn insert_message_without_spend_tx(conn: &Connection, m: &Message) -> StoreResult<()> {
+    insert_message_row(conn, m)?;
+    if m.usage.is_some() {
+        mark_message_usage_counted_tx(conn, m.id)?;
+    }
+    Ok(())
+}
+
+fn insert_message_row(conn: &Connection, m: &Message) -> StoreResult<()> {
     let (in_tok, out_tok, reason_tok, cache_tok, cache_create_tok) =
         usage_columns(m.usage.as_ref());
     conn.prepare_cached(
         "INSERT INTO messages (id, conversation_id, parent_id, role, content, reasoning, model_id,
              provider_id, attachments_json, tool_calls_json, usage_json, latency_json, status_json,
              created_at, status, usage_input_tokens, usage_output_tokens, usage_reasoning_tokens,
-             usage_cached_tokens, usage_cache_creation_tokens)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+             usage_cached_tokens, usage_cache_creation_tokens, reasoning_origin,
+             citations_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21, ?22)",
     )?
     .execute(params![
         m.id.to_string(),
@@ -166,14 +222,60 @@ pub(crate) fn insert_message_tx(conn: &Connection, m: &Message) -> StoreResult<(
         reason_tok,
         cache_tok,
         cache_create_tok,
+        m.reasoning_origin,
+        serde_json::to_string(&m.citations)?,
     ])?;
+    Ok(())
+}
+
+/// Overwrites the mutable fields of a message row without touching the usage ledger.
+fn write_message_tx(conn: &Connection, m: &Message) -> StoreResult<()> {
+    let (in_tok, out_tok, reason_tok, cache_tok, cache_create_tok) =
+        usage_columns(m.usage.as_ref());
+    let n = conn
+        .prepare_cached(
+            "UPDATE messages SET content = ?2, reasoning = ?3, model_id = ?4, provider_id = ?5,
+                         attachments_json = ?6, tool_calls_json = ?7, usage_json = ?8,
+                         latency_json = ?9, status_json = ?10, status = ?11,
+                         usage_input_tokens = ?12, usage_output_tokens = ?13,
+                         usage_reasoning_tokens = ?14, usage_cached_tokens = ?15,
+                         usage_cache_creation_tokens = ?16, reasoning_origin = ?17,
+                         citations_json = ?18
+                     WHERE id = ?1",
+        )?
+        .execute(params![
+            m.id.to_string(),
+            m.content,
+            m.reasoning,
+            m.model_id,
+            m.provider_id.as_ref().map(enum_to_string).transpose()?,
+            serde_json::to_string(&m.attachments)?,
+            serde_json::to_string(&m.tool_calls)?,
+            opt_to_json(&m.usage)?,
+            opt_to_json(&m.latency)?,
+            serde_json::to_string(&m.status)?,
+            message_status_kind(&m.status),
+            in_tok,
+            out_tok,
+            reason_tok,
+            cache_tok,
+            cache_create_tok,
+            m.reasoning_origin,
+            serde_json::to_string(&m.citations)?,
+        ])?;
+    expect_one(n, "message", m.id)?;
     Ok(())
 }
 
 /// Messages.
 impl Store {
-    /// Inserts one message and bumps the conversation's `updated_at`.
-    pub fn insert_message(&self, message: &Message) -> StoreResult<()> {
+    /// Inserts one message, marks the conversation as active now, and returns its new
+    /// `updated_at`.
+    ///
+    /// That is the current time, or slightly more than the next conversation in the
+    /// sidebar if the clock moved back. A caller that keeps the conversation in memory
+    /// must take over the returned value, or the two would sort differently.
+    pub fn insert_message(&self, message: &Message) -> StoreResult<DateTime<Utc>> {
         self.with_tx(|tx| {
             if let Some(parent_id) = message.parent_id {
                 validate_parent_in_conversation(
@@ -183,29 +285,29 @@ impl Store {
                     parent_id,
                 )?;
             }
+            keep_branch_choices_before_insert_tx(tx, [message])?;
             insert_message_tx(tx, message)?;
-            bump_updated_at(tx, message.conversation_id, message.created_at)
+            bump_updated_at(tx, message.conversation_id)
         })
     }
 
-    /// Inserts many messages atomically (parents may appear after children).
+    /// Inserts many messages atomically (parents may appear after children) and marks
+    /// each affected conversation as active now.
     pub fn insert_messages(&self, messages: &[Message]) -> StoreResult<()> {
         self.with_tx(|tx| {
-            let mut latest: HashMap<ConversationId, DateTime<Utc>> = HashMap::new();
+            keep_branch_choices_before_insert_tx(tx, messages)?;
+            let mut touched: HashSet<ConversationId> = HashSet::new();
             for m in messages {
                 insert_message_tx(tx, m)?;
-                latest
-                    .entry(m.conversation_id)
-                    .and_modify(|t| *t = (*t).max(m.created_at))
-                    .or_insert(m.created_at);
+                touched.insert(m.conversation_id);
             }
             for m in messages {
                 if let Some(parent_id) = m.parent_id {
                     validate_parent_in_conversation(tx, m.conversation_id, m.id, parent_id)?;
                 }
             }
-            for (id, at) in latest {
-                bump_updated_at(tx, id, at)?;
+            for id in touched {
+                bump_updated_at(tx, id)?;
             }
             Ok(())
         })
@@ -222,42 +324,83 @@ impl Store {
         })
     }
 
-    /// Overwrites every mutable field (content, reasoning, model, provider,
-    /// attachments, tool calls, usage, latency, status) of an existing message.
+    /// Overwrites every mutable field (content, reasoning and its origin, model, provider,
+    /// attachments, tool calls, citations, usage, latency, status) of an existing message.
     /// Identity, parent, role, conversation, and `created_at` never change.
     pub fn update_message(&self, m: &Message) -> StoreResult<()> {
+        self.with_tx(|conn| {
+            write_message_tx(conn, m)?;
+            if m.usage.is_some() {
+                sync_message_usage_tx(conn, m.id)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Like [`Store::update_message`], for a run that continued a reply whose earlier usage
+    /// is already counted. `m.usage` is the sum of both parts, so only `added` goes into the
+    /// usage ledger, as an entry of its own with its own date.
+    pub fn update_continued_message(
+        &self,
+        m: &Message,
+        added: Option<&UsageRecord>,
+    ) -> StoreResult<()> {
+        self.with_tx(|conn| {
+            write_message_tx(conn, m)?;
+            if let Some(added) = added {
+                insert_entry(conn, added)?;
+                // Later saves must not raise the first entry to the sum.
+                mark_message_usage_counted_tx(conn, m.id)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Settles a message whose task died, but only if it is still `pending` or
+    /// `streaming`. Returns `false`, without changing anything, when the message
+    /// already has a final status.
+    ///
+    /// The status check is part of the `UPDATE`, so a finished reply can never be
+    /// overwritten. `m` may also be older than the row, because replies are saved
+    /// while they stream: its text, reasoning and tool calls are each used only
+    /// when they are longer than what is stored.
+    pub fn settle_interrupted_message(&self, m: &Message) -> StoreResult<bool> {
         self.with_conn(|conn| {
-            let (in_tok, out_tok, reason_tok, cache_tok, cache_create_tok) =
-                usage_columns(m.usage.as_ref());
-            let n = conn
-                .prepare_cached(
-                    "UPDATE messages SET content = ?2, reasoning = ?3, model_id = ?4, provider_id = ?5,
-                         attachments_json = ?6, tool_calls_json = ?7, usage_json = ?8,
-                         latency_json = ?9, status_json = ?10, status = ?11,
-                         usage_input_tokens = ?12, usage_output_tokens = ?13,
-                         usage_reasoning_tokens = ?14, usage_cached_tokens = ?15,
-                         usage_cache_creation_tokens = ?16
-                     WHERE id = ?1",
-                )?
-                .execute(params![
-                    m.id.to_string(),
+            let id = m.id.to_string();
+            // Lengths are compared as blobs because `length` of a text value stops
+            // at the first NUL character.
+            let updated = conn.execute(
+                "UPDATE messages
+                 SET content = CASE
+                         WHEN length(CAST(?2 AS BLOB)) > length(CAST(content AS BLOB))
+                         THEN ?2 ELSE content END,
+                     reasoning = CASE
+                         WHEN COALESCE(length(CAST(?3 AS BLOB)), 0)
+                             > COALESCE(length(CAST(reasoning AS BLOB)), 0)
+                         THEN ?3 ELSE reasoning END,
+                     tool_calls_json = CASE
+                         WHEN json_array_length(?4) > json_array_length(tool_calls_json)
+                         THEN ?4 ELSE tool_calls_json END,
+                     status_json = ?5,
+                     status = ?6
+                 WHERE id = ?1 AND status IN ('pending', 'streaming')",
+                params![
+                    id,
                     m.content,
                     m.reasoning,
-                    m.model_id,
-                    m.provider_id.as_ref().map(enum_to_string).transpose()?,
-                    serde_json::to_string(&m.attachments)?,
                     serde_json::to_string(&m.tool_calls)?,
-                    opt_to_json(&m.usage)?,
-                    opt_to_json(&m.latency)?,
                     serde_json::to_string(&m.status)?,
                     message_status_kind(&m.status),
-                    in_tok,
-                    out_tok,
-                    reason_tok,
-                    cache_tok,
-                    cache_create_tok,
-                ])?;
-            expect_one(n, "message", m.id)
+                ],
+            )?;
+            if updated == 0 {
+                conn.query_row("SELECT 1 FROM messages WHERE id = ?1", params![id], |_| {
+                    Ok(())
+                })
+                .optional()?
+                .ok_or_else(|| StoreError::not_found("message", m.id))?;
+            }
+            Ok(updated > 0)
         })
     }
 
@@ -284,7 +427,7 @@ impl Store {
     /// While the message's status is `pending` or `streaming`, the FTS5 update
     /// trigger is bypassed so periodic checkpoints do not churn the search
     /// index; the full text is indexed once when the message transitions to a
-    /// finalized status (`complete`, `cancelled`, or `error`).
+    /// finalized status (`complete`, `cancelled`, `ended_early`, or `error`).
     pub fn append_message_content(
         &self,
         id: MessageId,
@@ -346,7 +489,7 @@ impl Store {
         id: MessageId,
         usage: Option<&TokenUsage>,
     ) -> StoreResult<()> {
-        self.with_conn(|conn| {
+        self.with_tx(|conn| {
             let (in_tok, out_tok, reason_tok, cache_tok, cache_create_tok) = usage_columns(usage);
             let n = conn.execute(
                 "UPDATE messages
@@ -367,7 +510,8 @@ impl Store {
                     cache_create_tok,
                 ],
             )?;
-            expect_one(n, "message", id)
+            expect_one(n, "message", id)?;
+            sync_message_usage_tx(conn, id)
         })
     }
 
@@ -401,6 +545,83 @@ impl Store {
                 params![id.to_string(), serde_json::to_string(tool_calls)?],
             )?;
             expect_one(n, "message", id)
+        })
+    }
+
+    /// Replaces the sources of a message.
+    pub fn update_message_citations(
+        &self,
+        id: MessageId,
+        citations: &[KnowledgeCitation],
+    ) -> StoreResult<()> {
+        self.with_conn(|conn| {
+            let n = conn.execute(
+                "UPDATE messages SET citations_json = ?2 WHERE id = ?1",
+                params![id.to_string(), serde_json::to_string(citations)?],
+            )?;
+            expect_one(n, "message", id)
+        })
+    }
+
+    /// Deletes a message and every descendant in one transaction, and points the
+    /// conversation's `active_leaf` at `next_active_leaf`.
+    ///
+    /// The caller passes the leaf chosen by [`shale_core::ConversationTree::remove_subtree`],
+    /// because the remembered branch preferences that decide it exist only in memory. It must
+    /// be a surviving message of the same conversation, otherwise nothing is deleted.
+    ///
+    /// `parent_choice` is the choice that the tree now remembers at the parent of `id`, if
+    /// any. Without it, a reload would open the newest child there.
+    ///
+    /// When the title was made from a deleted message, `replacement_title` replaces it in the
+    /// same transaction. It pairs the new title with the message it was made from, if any.
+    ///
+    /// Existing triggers drop the FTS5 rows and refresh `message_count` / `last_preview`.
+    /// The usage ledger keeps the spend of the deleted messages. Returns their number.
+    pub fn delete_message_subtree(
+        &self,
+        id: MessageId,
+        next_active_leaf: Option<MessageId>,
+        parent_choice: Option<(MessageId, MessageId)>,
+        replacement_title: Option<(&str, Option<MessageId>)>,
+    ) -> StoreResult<usize> {
+        self.with_tx(|tx| {
+            let root = id.to_string();
+            let conversation: String = tx
+                .prepare_cached("SELECT conversation_id FROM messages WHERE id = ?1")?
+                .query_row(params![root], |r| r.get(0))
+                .optional()?
+                .ok_or_else(|| StoreError::not_found("message", id))?;
+            let conversation_id: ConversationId = parse_id("message conversation", &conversation)?;
+
+            // `parent_id` is DEFERRABLE INITIALLY DEFERRED, so rows may go in any order.
+            let deleted = tx
+                .prepare_cached(&format!(
+                    "{SUBTREE_CTE}
+                     DELETE FROM messages WHERE id IN (SELECT id FROM subtree)"
+                ))?
+                .execute(params![root])?;
+
+            tx.prepare_cached(
+                "DELETE FROM branch_choices WHERE conversation_id = ?1
+                   AND child_id NOT IN (SELECT id FROM messages WHERE conversation_id = ?1)",
+            )?
+            .execute(params![conversation])?;
+            if let Some((parent, child)) = parent_choice {
+                record_branch_choice_tx(tx, conversation_id, parent, child)?;
+            }
+            move_active_leaf_tx(tx, conversation_id, next_active_leaf)?;
+            if let Some((title, source)) = replacement_title {
+                tx.prepare_cached(
+                    "UPDATE conversations SET title = ?2, title_source = ?3 WHERE id = ?1",
+                )?
+                .execute(params![
+                    conversation,
+                    title,
+                    source.map(|message| message.to_string())
+                ])?;
+            }
+            Ok(deleted)
         })
     }
 

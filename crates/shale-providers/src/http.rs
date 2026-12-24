@@ -1,26 +1,38 @@
 //! Shared HTTP plumbing: hardened clients, base-URL validation, sensitive
 //! headers, status/error mapping with bounded transient retries (`Retry-After`
 //! and jittered exponential backoff), strict JSON body reading, and the generic
-//! SSE → [`StreamPart`] driver with idle timeout and cancellation.
+//! SSE → [`StreamPart`] driver with idle timeout, cancellation, and replay of
+//! streams in which the server reports a transient error before any output.
+//! Streaming requests also get a response-header deadline, since the idle
+//! timeout only starts once headers have arrived.
 
 use std::collections::VecDeque;
+use std::error::Error as StdError;
 use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
-use reqwest::dns::{Addrs, Name, Resolve, Resolving};
-use reqwest::header::{HeaderMap, HeaderValue, RETRY_AFTER};
+use reqwest::dns::Resolve;
+use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue, RETRY_AFTER};
+use serde_json::Value;
 use shale_core::provider::{ProviderKind, SecretKey};
+use shale_net::{
+    DnsPolicy, DnsProxyGuard, PreflightError, ProxyCheck, SystemDnsResolver, SystemProxySnapshot,
+    ValidatingDnsResolver, authority_has_at, has_control_chars, is_blocked_host,
+    is_loopback_host_name, is_loopback_ip, is_private_ip, proxy_host,
+};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
-use crate::error::{ProviderError, from_reqwest, redact, status_error};
-use crate::proxy_dns::{DnsProxyGuard, PreflightError, ProxyCheck, SystemProxySnapshot};
+use crate::error::{
+    ProviderError, extract_error_message, from_reqwest, is_transient_status, redact, status_error,
+    truncate_message,
+};
 use crate::sse::{SseEvent, SseParser};
 use crate::traits::{PartStream, StreamPart};
 
@@ -38,10 +50,16 @@ pub const MAX_JSON_BODY_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_AUTO_RETRY_WAIT_SECS: u64 = 10;
 /// Upper bound applied to parsed `Retry-After` values (24 hours).
 pub const MAX_RETRY_AFTER_SECS: u64 = 86_400;
-/// Maximum number of automatic retries for transient HTTP errors (`429`, `500`, `502`, `503`, `504`, `529`).
+/// Maximum number of automatic retries per request for transient failures: HTTP
+/// `429`, `500`, `502`, `503`, `504` and `529`, connections dropped before a
+/// response, and streams in which the server reports such an error before any
+/// output.
 pub const MAX_TRANSIENT_RETRIES: u32 = 3;
 /// Base delay (milliseconds) for exponential backoff when `Retry-After` is absent.
 const INITIAL_RETRY_BACKOFF_MS: u64 = 250;
+/// Most bytes kept from a `200` response that has not produced an SSE event, used
+/// to explain what the server sent instead of a stream.
+const MAX_UNDECODED_BODY_BYTES: usize = 1024 * 1024;
 /// Total timeout for non-streaming metadata requests (model listing, health).
 pub const METADATA_TIMEOUT: Duration = Duration::from_secs(30);
 
@@ -51,50 +69,6 @@ pub(crate) enum HostClass {
     Loopback,
     Private,
     Public,
-}
-
-/// Connect-time IP validation policy enforced by [`ValidatingDnsResolver`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum DnsPolicy {
-    /// Allow only globally routable public IPs: blocks metadata/special-use
-    /// ranges ([`is_blocked_ip`]), RFC 1918 / ULA private IPs ([`is_private_ip`]),
-    /// and loopback IPs ([`is_loopback_ip`]).
-    ///
-    /// Used for cloud provider endpoints and remote release update checks.
-    PublicOnly,
-    /// Allow only loopback IPs (`127.0.0.0/8`, `::1`, `::ffff:127.0.0.0/104`).
-    ///
-    /// Used for explicit loopback URLs (local discovery, loopback mocks,
-    /// `http://localhost:...`).
-    LoopbackOnly,
-    /// Allow loopback and private LAN IPs (`10/8`, `172.16/12`, `192.168/16`,
-    /// `fc00::/7` excluding `fd00:ec2::/32`), while blocking public IPs and all
-    /// metadata/special-use ranges ([`is_blocked_ip`]).
-    ///
-    /// Used for local providers (Ollama / LM Studio) on LAN networks.
-    LocalNetwork,
-    /// Allow private LAN and public IPs while blocking loopback and all
-    /// metadata/special-use ranges ([`is_blocked_ip`]).
-    ///
-    /// Used for explicit `https://` private/LAN custom endpoints on non-local
-    /// providers.
-    PrivateOrPublic,
-}
-
-impl DnsPolicy {
-    /// Returns `true` if `ip` is permitted by this connect-time DNS policy.
-    #[must_use]
-    pub fn allows(self, ip: IpAddr) -> bool {
-        if is_blocked_ip(ip) {
-            return false;
-        }
-        match self {
-            Self::PublicOnly => !is_loopback_ip(ip) && !is_private_ip(ip),
-            Self::LoopbackOnly => is_loopback_ip(ip),
-            Self::LocalNetwork => is_loopback_ip(ip) || is_private_ip(ip),
-            Self::PrivateOrPublic => !is_loopback_ip(ip),
-        }
-    }
 }
 
 /// A validated, normalized (no trailing `/`) base URL.
@@ -126,211 +100,16 @@ impl BaseUrl {
     }
 }
 
-fn has_control_chars(s: &str) -> bool {
-    s.bytes().any(|b| b < 0x20 || b == 0x7f)
-}
-
-fn authority_has_at(raw: &str) -> bool {
-    let Some((_, rest)) = raw.split_once("://") else {
-        return false;
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
-    authority.contains('@')
-}
-
-/// Returns `true` if `ip` is a loopback address (`127.0.0.0/8`, `::1`, or
-/// IPv4-mapped `::ffff:127.0.0.0/104`).
-#[must_use]
-pub fn is_loopback_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => v4.is_loopback(),
-        IpAddr::V6(v6) => {
-            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
-        }
-    }
-}
-
-/// Returns `true` if `ip` belongs to an unconditionally blocked metadata,
-/// link-local, unspecified/"this network", shared/CGNAT, multicast, reserved,
-/// broadcast, deprecated IPv4-compatible IPv6, or IPv6 transition range.
-///
-/// IPv6 loopback (`::1`) and IPv4-mapped loopback (`::ffff:127.0.0.1`) return
-/// `false` here so loopback-allowed clients can explicitly permit them via
-/// [`DnsPolicy::LoopbackOnly`] or [`DnsPolicy::LocalNetwork`], while
-/// [`DnsPolicy::PublicOnly`] and [`DnsPolicy::PrivateOrPublic`] block them.
-#[must_use]
-pub fn is_blocked_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let octets = v4.octets();
-            // 0.0.0.0/8 ("this network"), 169.254.0.0/16 (link-local / IMDS),
-            // 100.64.0.0/10 (RFC 6598 CGNAT / Alibaba Cloud IMDS),
-            // 224.0.0.0/4 (multicast), 240.0.0.0/4 (reserved + broadcast).
-            octets[0] == 0
-                || v4.is_link_local()
-                || (octets[0] == 100 && (octets[1] & 0xc0) == 64)
-                || v4.is_broadcast()
-                || v4.is_multicast()
-                || octets[0] >= 240
-        }
-        IpAddr::V6(v6) => {
-            // Explicitly preserve IPv6 loopback (`::1`) before inspecting
-            // `to_ipv4()`, which maps `::1` to `0.0.0.1`.
-            if v6.is_loopback() {
-                return false;
-            }
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_blocked_ip(IpAddr::V4(v4));
-            }
-            // Deprecated IPv4-compatible IPv6 (`::a.b.c.d`, including `::`).
-            if v6.to_ipv4().is_some() {
-                return true;
-            }
-            let segs = v6.segments();
-            // Unspecified (`::`), link-local (`fe80::/10`), multicast (`ff00::/8`),
-            // AWS EC2 IPv6 IMDS/DNS (`fd00:ec2::/32`),
-            // NAT64 (`64:ff9b::/96` and `64:ff9b:1::/48`),
-            // 6to4 (`2002::/16`), Teredo (`2001:0000::/32`).
-            v6.is_unspecified()
-                || (segs[0] & 0xffc0) == 0xfe80
-                || v6.is_multicast()
-                || (segs[0] == 0xfd00 && segs[1] == 0x0ec2)
-                || (segs[0] == 0x0064
-                    && segs[1] == 0xff9b
-                    && segs[2] == 0
-                    && segs[3] == 0
-                    && segs[4] == 0
-                    && segs[5] == 0)
-                || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001)
-                || segs[0] == 0x2002
-                || (segs[0] == 0x2001 && segs[1] == 0x0000)
-        }
-    }
-}
-
-/// Returns `true` if `ip` is a non-blocked RFC 1918 IPv4 address (direct or
-/// IPv4-mapped IPv6) or IPv6 Unique Local Address (`fc00::/7`, excluding the
-/// unconditionally blocked AWS EC2 IMDS range `fd00:ec2::/32`).
-#[must_use]
-pub fn is_private_ip(ip: IpAddr) -> bool {
-    if is_blocked_ip(ip) {
-        return false;
-    }
-    match ip {
-        IpAddr::V4(v4) => v4.is_private(),
-        IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return v4.is_private();
-            }
-            (v6.segments()[0] & 0xfe00) == 0xfc00
-        }
-    }
-}
-
-/// Default system DNS resolver backed by `tokio::net::lookup_host`.
-struct SystemDnsResolver;
-
-impl Resolve for SystemDnsResolver {
-    fn resolve(&self, name: Name) -> Resolving {
-        let host = name.as_str().to_owned();
-        Box::pin(async move {
-            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
-                .await
-                .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)?
-                .collect();
-            Ok(Box::new(addrs.into_iter()) as Addrs)
-        })
-    }
-}
-
-/// Connect-time DNS resolver that validates every resolved IP address against a
-/// [`DnsPolicy`] before handing the pinned `SocketAddr`s to `reqwest`,
-/// preventing DNS-based SSRF and DNS rebinding.
-pub struct ValidatingDnsResolver {
-    inner: Arc<dyn Resolve>,
-    policy: DnsPolicy,
-}
-
-impl ValidatingDnsResolver {
-    /// Creates a validating resolver backed by the OS DNS resolver.
-    #[must_use]
-    pub fn new(policy: DnsPolicy) -> Self {
-        Self {
-            inner: Arc::new(SystemDnsResolver),
-            policy,
-        }
-    }
-
-    /// Wraps a custom [`Resolve`] implementation (useful for testing).
-    #[must_use]
-    pub fn with_resolver(inner: Arc<dyn Resolve>, policy: DnsPolicy) -> Self {
-        Self { inner, policy }
-    }
-
-    /// Returns the active [`DnsPolicy`] enforced by this resolver.
-    #[must_use]
-    pub const fn policy(&self) -> DnsPolicy {
-        self.policy
-    }
-}
-
-impl Resolve for ValidatingDnsResolver {
-    fn resolve(&self, name: Name) -> Resolving {
-        let inner = Arc::clone(&self.inner);
-        let policy = self.policy;
-        Box::pin(async move {
-            let resolved = inner.resolve(name).await?;
-            let addrs: Vec<SocketAddr> = resolved.collect();
-            if addrs.is_empty() {
-                return Err(Box::new(io::Error::new(
-                    io::ErrorKind::AddrNotAvailable,
-                    "DNS resolution returned no addresses",
-                ))
-                    as Box<dyn std::error::Error + Send + Sync>);
-            }
-            for addr in &addrs {
-                let ip = addr.ip();
-                if !policy.allows(ip) {
-                    return Err(Box::new(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        format!("resolved IP `{ip}` is blocked by SSRF policy ({policy:?})"),
-                    ))
-                        as Box<dyn std::error::Error + Send + Sync>);
-                }
-            }
-            Ok(Box::new(addrs.into_iter()) as Addrs)
-        })
-    }
-}
-
-pub(crate) fn is_blocked_host(url: &Url) -> bool {
-    match url.host() {
-        Some(url::Host::Ipv4(ip)) => is_blocked_ip(IpAddr::V4(ip)),
-        Some(url::Host::Ipv6(ip)) => is_blocked_ip(IpAddr::V6(ip)),
-        Some(url::Host::Domain(d)) => {
-            let norm = d.trim_end_matches('.').to_ascii_lowercase();
-            matches!(
-                norm.as_str(),
-                "metadata.google.internal"
-                    | "metadata.goog"
-                    | "metadata.aws.internal"
-                    | "instance-data"
-                    | "169.254.169.254"
-            )
-        }
-        None => true,
-    }
-}
-
-fn classify_host(url: &Url) -> HostClass {
+pub(crate) fn classify_host(url: &Url) -> HostClass {
     match url.host() {
         Some(url::Host::Ipv4(ip)) => classify_ip(IpAddr::V4(ip)),
         Some(url::Host::Ipv6(ip)) => classify_ip(IpAddr::V6(ip)),
         Some(url::Host::Domain(d)) => {
+            if is_loopback_host_name(d) {
+                return HostClass::Loopback;
+            }
             let d = d.trim_end_matches('.').to_ascii_lowercase();
-            if d == "localhost" || d.ends_with(".localhost") {
-                HostClass::Loopback
-            } else if d.ends_with(".local") || d.ends_with(".lan") || !d.contains('.') {
+            if d.ends_with(".local") || d.ends_with(".lan") || !d.contains('.') {
                 HostClass::Private
             } else {
                 HostClass::Public
@@ -430,6 +209,15 @@ pub(crate) fn validate_base_url(
     })
 }
 
+/// Whether this provider base URL points to a program on this machine. That
+/// program may still pass requests on, as a LiteLLM gateway does. An empty `raw`
+/// means the provider's default URL. Invalid URLs return `false`, as do LAN
+/// hosts, which are a different machine even for Ollama and LM Studio.
+#[must_use]
+pub fn is_loopback_base_url(kind: ProviderKind, raw: &str) -> bool {
+    validate_base_url(kind, raw, false).is_ok_and(|base| base.host_class == HostClass::Loopback)
+}
+
 /// Whether outbound requests may traverse a proxy.
 ///
 /// `Direct` installs `.no_proxy()` so connect-time DNS validation sees the
@@ -440,7 +228,10 @@ pub(crate) fn validate_base_url(
 pub(crate) enum ProxyMode {
     Direct,
     System(SystemProxySnapshot),
-    Explicit(reqwest::Proxy),
+    Explicit {
+        proxy: reqwest::Proxy,
+        host: Option<String>,
+    },
 }
 
 impl ProxyMode {
@@ -461,7 +252,10 @@ impl ProxyMode {
     pub(crate) fn explicit(raw: &str) -> Result<Self, ProviderError> {
         let proxy = reqwest::Proxy::all(raw)
             .map_err(|_| ProviderError::InvalidConfig("proxy URL is not valid".to_owned()))?;
-        Ok(Self::Explicit(proxy))
+        Ok(Self::Explicit {
+            proxy,
+            host: proxy_host(raw),
+        })
     }
 }
 
@@ -474,6 +268,10 @@ impl ProxyMode {
 #[derive(Clone)]
 pub(crate) struct HardenedClient {
     client: reqwest::Client,
+    /// Sends the proxied requests when the proxy is configured by name. Only
+    /// this client's resolver accepts the proxy's hostname on loopback or a
+    /// private address, so a direct request to that hostname stays restricted.
+    proxied_client: Option<reqwest::Client>,
     guard: DnsProxyGuard,
     /// Bounds proxied target DNS. Total request timeout when the client has
     /// one, otherwise the connect timeout.
@@ -600,7 +398,11 @@ impl HardenedClient {
                 .await
                 .map_err(HttpSendError::Preflight)?;
         }
-        self.client
+        let client = match &self.proxied_client {
+            Some(proxied) if self.guard.is_proxied(request.url()) => proxied,
+            _ => &self.client,
+        };
+        client
             .execute(request)
             .await
             .map_err(HttpSendError::Transport)
@@ -748,6 +550,9 @@ pub struct HttpClientPool {
     entries: std::sync::Mutex<
         std::collections::HashMap<ClientPoolKey, (HardenedClient, HardenedClient)>,
     >,
+    /// Which URL form answered, for each [`FallbackUrl`] whose client is rebuilt
+    /// for every use and so cannot remember it itself.
+    url_forms: std::sync::Mutex<std::collections::HashMap<(String, String), Arc<AtomicU8>>>,
 }
 
 impl HttpClientPool {
@@ -805,6 +610,22 @@ impl HttpClientPool {
         let entry = guard.entry(key).or_insert(built);
         Ok((entry.0.clone(), entry.1.clone()))
     }
+
+    /// Makes `url` share what earlier clients from this pool learned about the
+    /// same pair of URLs.
+    pub(crate) fn share_url_form(&self, url: &mut FallbackUrl) {
+        let Some(as_typed) = url.as_typed.clone() else {
+            return;
+        };
+        let mut forms = self
+            .url_forms
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let shared = forms
+            .entry((url.preferred.clone(), as_typed))
+            .or_insert_with(|| Arc::clone(&url.answered));
+        url.answered = Arc::clone(shared);
+    }
 }
 
 /// Builds a hardened client with an explicit [`ProxyMode`].
@@ -819,35 +640,39 @@ pub(crate) fn build_hardened_client(
         Some(resolver) => resolver,
         None => Arc::new(SystemDnsResolver),
     };
-    let validating = Arc::new(ValidatingDnsResolver::with_resolver(inner, policy));
-    let mut builder = reqwest::Client::builder()
-        .connect_timeout(connect_timeout)
-        .redirect(reqwest::redirect::Policy::none())
-        .dns_resolver(Arc::clone(&validating))
-        .user_agent(concat!("Shale/", env!("CARGO_PKG_VERSION")));
-    if let Some(timeout) = total_timeout {
-        builder = builder.timeout(timeout);
-    }
     let check = match &mode {
-        ProxyMode::Direct => {
-            builder = builder.no_proxy();
-            ProxyCheck::Never
-        }
+        ProxyMode::Direct => ProxyCheck::Never,
         ProxyMode::System(snapshot) => ProxyCheck::System(snapshot.clone()),
-        ProxyMode::Explicit(proxy) => {
-            builder = builder.proxy(proxy.clone());
-            ProxyCheck::Always
-        }
+        ProxyMode::Explicit { host, .. } => ProxyCheck::Always {
+            proxy_host: host.clone(),
+        },
     };
-    let client = builder.build().map_err(|err| {
-        ProviderError::InvalidConfig(format!(
-            "failed to build HTTP client: {}",
-            err.without_url()
-        ))
-    })?;
+    let guard = DnsProxyGuard::new(inner, policy, check);
+    let build = |resolver: Arc<ValidatingDnsResolver>| {
+        let mut builder = reqwest::Client::builder()
+            .connect_timeout(connect_timeout)
+            .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(resolver)
+            .user_agent(concat!("Shale/", env!("CARGO_PKG_VERSION")));
+        if let Some(timeout) = total_timeout {
+            builder = builder.timeout(timeout);
+        }
+        match &mode {
+            ProxyMode::Direct => builder = builder.no_proxy(),
+            ProxyMode::System(_) => {}
+            ProxyMode::Explicit { proxy, .. } => builder = builder.proxy(proxy.clone()),
+        }
+        builder.build().map_err(|err| {
+            ProviderError::InvalidConfig(format!(
+                "failed to build HTTP client: {}",
+                err.without_url()
+            ))
+        })
+    };
     Ok(HardenedClient {
-        client,
-        guard: DnsProxyGuard::new(validating, check),
+        client: build(guard.target_resolver())?,
+        proxied_client: guard.proxy_resolver().map(build).transpose()?,
+        guard,
         dns_timeout: total_timeout.unwrap_or(connect_timeout),
     })
 }
@@ -1126,8 +951,68 @@ pub(crate) fn retry_after_secs(headers: &HeaderMap) -> Option<u64> {
     retry_after_secs_at(headers, SystemTime::now())
 }
 
-fn is_transient_status(status: u16) -> bool {
-    matches!(status, 429 | 500 | 502 | 503 | 504 | 529)
+/// Reads Google's `RetryInfo` wait from an error object:
+/// `details[].retryDelay`, a protobuf Duration such as `"37s"` or `"0.5s"`.
+/// Gemini sends the wait only here, never in a `Retry-After` header.
+fn retry_info_delay(error: &Value) -> Option<Duration> {
+    error
+        .get("details")?
+        .as_array()?
+        .iter()
+        .find_map(|detail| detail.get("retryDelay")?.as_str())
+        .and_then(|raw| raw.trim().strip_suffix('s')?.parse::<f64>().ok())
+        .and_then(clamp_secs_f64)
+}
+
+/// [`retry_info_delay`] in whole seconds, rounded up.
+pub(crate) fn retry_info_secs(error: &Value) -> Option<u64> {
+    retry_info_delay(error).map(duration_to_ceil_secs)
+}
+
+/// Finds a `RetryInfo` wait in an HTTP error body, which Gemini may wrap in an array.
+fn body_retry_delay(body: &str) -> Option<Duration> {
+    let value: Value = serde_json::from_str(body.trim()).ok()?;
+    let value = value.get(0).unwrap_or(&value);
+    retry_info_delay(value.get("error")?)
+}
+
+/// Whether a send failure is worth repeating: the connection timed out, was
+/// reset, or closed before any response arrived.
+///
+/// Failures that would only repeat, such as a refused connection, a bad
+/// certificate, a DNS error or an address blocked by policy, are reported at
+/// once. So is a total request timeout, which already used its whole budget.
+///
+/// `retry_connect_timeout` is false for metadata requests, see [`send_request`].
+fn is_retryable_transport_error(err: &reqwest::Error, retry_connect_timeout: bool) -> bool {
+    if err.is_timeout() {
+        return retry_connect_timeout && err.is_connect();
+    }
+    let mut source = StdError::source(err);
+    while let Some(cause) = source {
+        if let Some(io_err) = cause.downcast_ref::<io::Error>()
+            && matches!(
+                io_err.kind(),
+                io::ErrorKind::ConnectionReset
+                    | io::ErrorKind::ConnectionAborted
+                    | io::ErrorKind::BrokenPipe
+                    | io::ErrorKind::NotConnected
+                    | io::ErrorKind::UnexpectedEof
+            )
+        {
+            return true;
+        }
+        // hyper reports a clean close before the response head without an
+        // `io::Error`, and its error type is not re-exported by reqwest.
+        if cause
+            .to_string()
+            .starts_with("connection closed before message completed")
+        {
+            return true;
+        }
+        source = cause.source();
+    }
+    false
 }
 
 /// Returns a uniform pseudo-random value in `[0.0, 1.0)` for retry jitter.
@@ -1153,6 +1038,38 @@ fn retry_backoff_delay(attempt: u32) -> Duration {
     let factor = 0.75 + 0.5 * jitter_unit();
     let jittered_ms = ((capped_ms as f64) * factor).round() as u64;
     Duration::from_millis(jittered_ms.clamp(1, max_ms))
+}
+
+/// Takes one retry from the request's budget and returns how long to wait first.
+///
+/// The provider's own delay is used as given, except that zero counts as no
+/// stated delay, so that the retries are not all used up within an instant.
+/// Returns `None` when the budget is spent or that delay is longer than
+/// [`MAX_AUTO_RETRY_WAIT_SECS`].
+fn take_retry(attempts: &mut u32, provider_delay: Option<Duration>) -> Option<Duration> {
+    if *attempts >= MAX_TRANSIENT_RETRIES {
+        return None;
+    }
+    let wait = provider_delay
+        .filter(|delay| !delay.is_zero())
+        .unwrap_or_else(|| retry_backoff_delay(*attempts));
+    if wait > Duration::from_secs(MAX_AUTO_RETRY_WAIT_SECS) {
+        return None;
+    }
+    *attempts += 1;
+    Some(wait)
+}
+
+/// Sleeps for `wait`, returning early with an error if `cancel` fires.
+async fn wait_before_retry(
+    wait: Duration,
+    cancel: &CancellationToken,
+) -> Result<(), ProviderError> {
+    tokio::select! {
+        biased;
+        () = cancel.cancelled() => Err(ProviderError::Cancelled),
+        () = tokio::time::sleep(wait) => Ok(()),
+    }
 }
 
 /// Reads at most `limit` bytes of a response body as lossy UTF-8 (best-effort).
@@ -1248,32 +1165,72 @@ pub(crate) struct ReqCtx<'a> {
 /// Sends a request, mapping non-success statuses to scrubbed errors.
 ///
 /// Retries transient HTTP statuses (`429`, `500`, `502`, `503`, `504`, `529`)
-/// up to [`MAX_TRANSIENT_RETRIES`] times. Honours `Retry-After` /
-/// `retry-after-ms` when present and at most [`MAX_AUTO_RETRY_WAIT_SECS`],
-/// otherwise applies bounded exponential backoff with jitter. Both error-body
-/// reads and retry sleeps respect `cancel`.
+/// and connections dropped before a response until `attempts` reaches
+/// [`MAX_TRANSIENT_RETRIES`]. Honours `Retry-After` / `retry-after-ms`, or the
+/// `RetryInfo` delay in a `429`/`503` body, when at most
+/// [`MAX_AUTO_RETRY_WAIT_SECS`], otherwise applies bounded exponential backoff
+/// with jitter. Both error-body reads and retry sleeps respect `cancel`.
+///
+/// `attempts` counts retries already used. Callers that send the same request
+/// more than once pass the same counter so the limit covers all of them.
+///
+/// `header_timeout` bounds each attempt from the start of the send until the
+/// response headers arrive, and expiry is not retried. Streaming clients have
+/// no total timeout, so callers must pass `Some` for them: a server that
+/// accepts the connection and never answers would otherwise hang the turn.
+/// `None` is for metadata requests (model lists, health checks, embeddings),
+/// whose clients already carry a total timeout. Their connect timeouts are not
+/// retried either: they often delay something else, and Ollama tries two URLs.
 pub(crate) async fn send_request<F>(
     make: F,
     ctx: &ReqCtx<'_>,
     cancel: &CancellationToken,
+    attempts: &mut u32,
+    header_timeout: Option<Duration>,
 ) -> Result<reqwest::Response, ProviderError>
 where
     F: Fn() -> HardenedRequest,
 {
-    let max_auto_wait = Duration::from_secs(MAX_AUTO_RETRY_WAIT_SECS);
-    let mut attempt: u32 = 0;
     loop {
-        let fut = make().send();
+        let send = make().send();
+        let fut = async {
+            match header_timeout {
+                Some(limit) => tokio::time::timeout(limit, send).await.map_err(|_| {
+                    ProviderError::Network(format!(
+                        "{}: no response headers within {}s. If the server needs longer, raise \
+                         \"Wait for a model server to respond\" in Settings → General.",
+                        ctx.label,
+                        limit.as_secs()
+                    ))
+                }),
+                None => Ok(send.await),
+            }
+        };
         let resp = tokio::select! {
             biased;
             () = cancel.cancelled() => return Err(ProviderError::Cancelled),
-            result = fut => match result {
+            result = fut => match result? {
                 Ok(resp) => resp,
                 Err(HttpSendError::Preflight(err)) => {
                     return Err(ProviderError::Network(format!("{}: {err}", ctx.label)));
                 }
                 Err(HttpSendError::Transport(err)) => {
-                    return Err(from_reqwest(err, ctx.label, ctx.secret));
+                    let retry = is_retryable_transport_error(&err, header_timeout.is_some())
+                        .then(|| take_retry(attempts, None))
+                        .flatten();
+                    let err = from_reqwest(err, ctx.label, ctx.secret);
+                    let Some(wait) = retry else {
+                        return Err(err);
+                    };
+                    tracing::debug!(
+                        provider = ctx.label,
+                        error = %err,
+                        attempt = *attempts,
+                        wait_ms = wait.as_millis(),
+                        "retrying request after a dropped connection"
+                    );
+                    wait_before_retry(wait, cancel).await?;
+                    continue;
                 }
             },
         };
@@ -1282,45 +1239,44 @@ where
             return Ok(resp);
         }
         let status_code = status.as_u16();
-        let retry_after_dur = retry_after_duration(resp.headers());
-        let retry_after = retry_after_dur.map(duration_to_ceil_secs);
-
-        if attempt < MAX_TRANSIENT_RETRIES && is_transient_status(status_code) {
-            let wait = match retry_after_dur {
-                Some(d) if d <= max_auto_wait => Some(d),
-                Some(_) => None,
-                None => Some(retry_backoff_delay(attempt)),
-            };
-            if let Some(wait) = wait {
-                drop(resp);
-                attempt += 1;
-                tracing::debug!(
-                    provider = ctx.label,
-                    status = status_code,
-                    attempt,
-                    wait_ms = wait.as_millis(),
-                    "retrying transient HTTP error"
-                );
-                if !wait.is_zero() {
-                    tokio::select! {
-                        biased;
-                        () = cancel.cancelled() => return Err(ProviderError::Cancelled),
-                        () = tokio::time::sleep(wait) => {}
-                    }
-                } else if cancel.is_cancelled() {
-                    return Err(ProviderError::Cancelled);
-                }
-                continue;
-            }
+        let mut retry_after = retry_after_duration(resp.headers());
+        let mut unread = Some(resp);
+        let mut body = String::new();
+        // Gemini states its wait in the body of these two statuses. Other errors
+        // are retried without waiting for a body that may be slow to arrive.
+        if retry_after.is_none()
+            && matches!(status_code, 429 | 503)
+            && let Some(resp) = unread.take()
+        {
+            body = read_error_body_capped(resp, MAX_ERROR_BODY_BYTES, ERROR_BODY_TIMEOUT, cancel)
+                .await?;
+            retry_after = body_retry_delay(&body);
         }
 
-        let body =
-            read_error_body_capped(resp, MAX_ERROR_BODY_BYTES, ERROR_BODY_TIMEOUT, cancel).await?;
+        if is_transient_status(status_code)
+            && let Some(wait) = take_retry(attempts, retry_after)
+        {
+            drop(unread);
+            tracing::debug!(
+                provider = ctx.label,
+                status = status_code,
+                attempt = *attempts,
+                wait_ms = wait.as_millis(),
+                "retrying transient HTTP error"
+            );
+            wait_before_retry(wait, cancel).await?;
+            continue;
+        }
+
+        if let Some(resp) = unread {
+            body = read_error_body_capped(resp, MAX_ERROR_BODY_BYTES, ERROR_BODY_TIMEOUT, cancel)
+                .await?;
+        }
         return Err(status_error(
             ctx.label,
             status_code,
             &body,
-            retry_after,
+            retry_after.map(duration_to_ceil_secs),
             ctx.secret,
         ));
     }
@@ -1336,7 +1292,14 @@ where
     F: Fn() -> HardenedRequest,
 {
     let cancel = CancellationToken::new();
-    let resp = send_request(make, ctx, &cancel).await?;
+    let resp = send_request(make, ctx, &cancel, &mut 0, None).await?;
+    parse_json_body(resp, ctx).await
+}
+
+async fn parse_json_body(
+    resp: reqwest::Response,
+    ctx: &ReqCtx<'_>,
+) -> Result<serde_json::Value, ProviderError> {
     let body = read_body_strict(resp, MAX_JSON_BODY_BYTES, ctx).await?;
     serde_json::from_slice(&body).map_err(|e| {
         ProviderError::Protocol(format!(
@@ -1345,6 +1308,149 @@ where
             redact(&e.to_string(), ctx.secret)
         ))
     })
+}
+
+/// No form of a [`FallbackUrl`] is known to work yet.
+const FORM_UNKNOWN: u8 = 0;
+/// The preferred form answered.
+const FORM_PREFERRED: u8 = 1;
+/// Only the form the user typed answered.
+const FORM_AS_TYPED: u8 = 2;
+
+/// A URL that Shale completed (for example with `/v1`), plus the form the user
+/// typed for servers that do not use the completed one.
+///
+/// Requests go to the preferred form first. Only if that answers 404 is the
+/// typed form tried, once. The form that worked is remembered, so later requests
+/// go straight to it. A 404 carries no part of an answer, and both forms must
+/// come from the same validated base URL, so the second request cannot repeat
+/// output or send the key to another host.
+#[derive(Debug, Clone)]
+pub(crate) struct FallbackUrl {
+    preferred: String,
+    as_typed: Option<String>,
+    answered: Arc<AtomicU8>,
+}
+
+impl FallbackUrl {
+    pub(crate) fn new(preferred: String, as_typed: &str) -> Self {
+        let as_typed = as_typed.trim_end_matches('/');
+        Self {
+            as_typed: (as_typed != preferred).then(|| as_typed.to_owned()),
+            preferred,
+            answered: Arc::new(AtomicU8::new(FORM_UNKNOWN)),
+        }
+    }
+
+    /// The same two forms with their own memory. A gateway can serve one
+    /// endpoint with a version and another without, so chat and the model list
+    /// must not decide for each other.
+    pub(crate) fn for_other_endpoint(&self) -> Self {
+        Self {
+            preferred: self.preferred.clone(),
+            as_typed: self.as_typed.clone(),
+            answered: Arc::new(AtomicU8::new(FORM_UNKNOWN)),
+        }
+    }
+
+    /// The form that requests currently go to first.
+    pub(crate) fn current(&self) -> &str {
+        match &self.as_typed {
+            Some(typed) if self.answered.load(Ordering::Relaxed) == FORM_AS_TYPED => typed,
+            _ => &self.preferred,
+        }
+    }
+
+    /// Like [`send_request`]; `make` builds the request for the given form.
+    pub(crate) async fn send_request<F>(
+        &self,
+        make: F,
+        ctx: &ReqCtx<'_>,
+        cancel: &CancellationToken,
+        attempts: &mut u32,
+        header_timeout: Option<Duration>,
+    ) -> Result<reqwest::Response, ProviderError>
+    where
+        F: Fn(&str) -> HardenedRequest,
+    {
+        let Some(as_typed) = &self.as_typed else {
+            return send_request(
+                || make(&self.preferred),
+                ctx,
+                cancel,
+                attempts,
+                header_timeout,
+            )
+            .await;
+        };
+        let known_form = self.answered.load(Ordering::Relaxed);
+        let first = if known_form == FORM_AS_TYPED {
+            as_typed
+        } else {
+            &self.preferred
+        };
+        let not_found =
+            match send_request(|| make(first), ctx, cancel, attempts, header_timeout).await {
+                Ok(resp) => {
+                    if known_form == FORM_UNKNOWN {
+                        self.answered.store(FORM_PREFERRED, Ordering::Relaxed);
+                    }
+                    return Ok(resp);
+                }
+                Err(err) if !is_route_missing(&err, &[404]) => return Err(err),
+                Err(err) => err,
+            };
+        if known_form != FORM_UNKNOWN {
+            // Usually an unknown model. The server may also have been replaced,
+            // so let the next request find the right form again.
+            self.answered.store(FORM_UNKNOWN, Ordering::Relaxed);
+            return Err(not_found);
+        }
+
+        tracing::debug!(
+            provider = ctx.label,
+            "completed base URL answered 404; trying the base URL as typed"
+        );
+        match send_request(|| make(as_typed), ctx, cancel, attempts, header_timeout).await {
+            // A web app that serves its page for every path is not the API.
+            Ok(resp) if is_html(&resp) => Err(not_found),
+            Ok(resp) => {
+                self.answered.store(FORM_AS_TYPED, Ordering::Relaxed);
+                Ok(resp)
+            }
+            // Neither form exists, so report the one that was expected to.
+            Err(err) if is_route_missing(&err, &[404, 405]) => Err(not_found),
+            // The typed form exists and explains what is wrong. Callers also
+            // need its 400 errors to drop parameters that the server rejects.
+            Err(err) => Err(err),
+        }
+    }
+
+    /// Like [`get_json`]; `make` builds the request for the given form.
+    pub(crate) async fn get_json<F>(
+        &self,
+        make: F,
+        ctx: &ReqCtx<'_>,
+    ) -> Result<serde_json::Value, ProviderError>
+    where
+        F: Fn(&str) -> HardenedRequest,
+    {
+        let resp = self
+            .send_request(make, ctx, &CancellationToken::new(), &mut 0, None)
+            .await?;
+        parse_json_body(resp, ctx).await
+    }
+}
+
+fn is_route_missing(err: &ProviderError, statuses: &[u16]) -> bool {
+    matches!(err, ProviderError::Http { status, .. } if statuses.contains(status))
+}
+
+fn is_html(resp: &reqwest::Response) -> bool {
+    resp.headers()
+        .get(CONTENT_TYPE)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.trim().to_ascii_lowercase().starts_with("text/html"))
 }
 
 /// Boxed stream of raw body bytes with errors already scrubbed.
@@ -1371,6 +1477,10 @@ pub(crate) enum Flow {
 
 /// Provider-specific translation of SSE events into [`StreamPart`]s.
 pub(crate) trait SseDecoder: Send + 'static {
+    /// Added to "Check the base URL" when the server did not answer with a
+    /// stream. Empty for providers whose API version Shale adds by itself.
+    const BASE_URL_HINT: &'static str = "";
+
     /// Handles one SSE event. Returning `Flow::Done` ends the stream (the
     /// decoder must have emitted its final parts).
     fn on_event(
@@ -1381,15 +1491,86 @@ pub(crate) trait SseDecoder: Send + 'static {
 
     /// Called once at EOF if the decoder never returned `Flow::Done`.
     fn on_eof(&mut self, out: &mut VecDeque<StreamPart>) -> Result<(), ProviderError>;
+
+    /// Whether the model has produced anything: text, reasoning, any part of a
+    /// tool call, or billed output tokens. This must include output the decoder
+    /// is still buffering or does not display, because a stream that fails
+    /// after this point is never sent again.
+    fn saw_output(&self) -> bool;
+
+    /// Called once when the stream fails or is cancelled before the decoder
+    /// finished, so that content it was still holding back is delivered ahead of
+    /// the error.
+    fn on_abort(&mut self, _out: &mut VecDeque<StreamPart>) {}
+}
+
+/// Whether a body starts like an HTML or XML page. No event stream does. The
+/// `Content-Type` is no proof, because small relays label streams `text/html`.
+fn starts_with_markup(body: &[u8]) -> bool {
+    let body = body.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(body);
+    body.trim_ascii_start().starts_with(b"<")
+}
+
+/// A streaming request that can be sent again unchanged.
+pub(crate) struct StreamRequest {
+    pub client: HardenedClient,
+    pub url: String,
+    pub headers: HeaderMap,
+    pub body: Value,
+    pub label: &'static str,
+    pub secret: Option<SecretKey>,
+    /// Retries already used from [`MAX_TRANSIENT_RETRIES`].
+    pub attempts: u32,
+    /// Response-header deadline, applied afresh to every attempt.
+    pub header_timeout: Duration,
+}
+
+impl StreamRequest {
+    async fn resend(
+        &mut self,
+        wait: Duration,
+        cancel: &CancellationToken,
+    ) -> Result<reqwest::Response, ProviderError> {
+        wait_before_retry(wait, cancel).await?;
+        let ctx = ReqCtx {
+            label: self.label,
+            secret: self.secret.as_ref(),
+        };
+        send_request(
+            || {
+                self.client
+                    .post(&self.url)
+                    .headers(self.headers.clone())
+                    .json(&self.body)
+            },
+            &ctx,
+            cancel,
+            &mut self.attempts,
+            Some(self.header_timeout),
+        )
+        .await
+    }
 }
 
 struct DriveState<D> {
+    request: StreamRequest,
+    new_decoder: Box<dyn Fn() -> D + Send>,
     bytes: ByteStream,
+    /// Media type of the response, lowercase and without parameters.
+    media_type: Option<String>,
+    /// Body received so far, kept only until the first SSE event arrives.
+    undecoded: Vec<u8>,
+    saw_event: bool,
+    /// Cleared once a part has been passed on, because a repeat could duplicate it.
+    replayable: bool,
+    /// Set when the server itself reported the failure in its response. Any
+    /// other failure after the headers (a lost connection, silence, an early
+    /// end) leaves open whether the model ran, so a repeat could be billed twice.
+    server_reported: bool,
     parser: SseParser,
     decoder: D,
     cancel: CancellationToken,
     idle: Duration,
-    label: &'static str,
     queue: VecDeque<StreamPart>,
     pending_err: Option<ProviderError>,
     done: bool,
@@ -1403,6 +1584,154 @@ enum Step {
 }
 
 impl<D: SseDecoder> DriveState<D> {
+    fn new(
+        resp: reqwest::Response,
+        request: StreamRequest,
+        new_decoder: Box<dyn Fn() -> D + Send>,
+        cancel: CancellationToken,
+        idle: Duration,
+    ) -> Self {
+        let media_type = resp
+            .headers()
+            .get(CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.split(';').next())
+            .map(|v| v.trim().to_ascii_lowercase())
+            .filter(|v| !v.is_empty());
+        Self {
+            bytes: byte_stream(resp, request.label, request.secret.clone()),
+            decoder: new_decoder(),
+            done: false,
+            pending_err: None,
+            request,
+            new_decoder,
+            media_type,
+            undecoded: Vec::new(),
+            saw_event: false,
+            replayable: true,
+            server_reported: false,
+            parser: SseParser::new(),
+            cancel,
+            idle,
+            queue: VecDeque::new(),
+            events: Vec::new(),
+        }
+    }
+
+    /// Takes a retry for `err` if sending the request again is safe: the server
+    /// reported a transient error itself, and nothing the model produced has
+    /// arrived yet.
+    fn take_replay(&mut self, err: &ProviderError) -> Option<Duration> {
+        if !self.server_reported
+            || !self.replayable
+            || self.decoder.saw_output()
+            || !err.is_transient()
+        {
+            return None;
+        }
+        let provider_delay = err.retry_after_secs().map(Duration::from_secs);
+        take_retry(&mut self.request.attempts, provider_delay)
+    }
+
+    /// Tells the user why a response that broke off without any output was not
+    /// requested again.
+    fn explain_no_replay(&self, err: ProviderError) -> ProviderError {
+        if !self.replayable || self.decoder.saw_output() {
+            return err;
+        }
+        let explain = |msg: String| {
+            format!(
+                "{msg}. No reply had arrived yet. Shale did not send the request again, because \
+                 the provider may already have billed it"
+            )
+        };
+        match err {
+            ProviderError::Network(msg) => ProviderError::Network(explain(msg)),
+            ProviderError::Truncated(msg) => ProviderError::Truncated(explain(msg)),
+            other => other,
+        }
+    }
+
+    fn html_page_error(&self) -> ProviderError {
+        ProviderError::InvalidConfig(format!(
+            "{}: base URL returned an HTML page, not an API stream. Check the base URL{}",
+            self.request.label,
+            D::BASE_URL_HINT
+        ))
+    }
+
+    /// Explains a `200` body that ended without a single SSE event, or returns
+    /// `None` if it looks like an event stream that was cut off.
+    fn non_stream_error(&mut self) -> Option<ProviderError> {
+        let label = self.request.label;
+        let body = String::from_utf8_lossy(&self.undecoded).into_owned();
+        let text = body.trim();
+        match serde_json::from_str::<Value>(text) {
+            Ok(value @ (Value::Object(_) | Value::Array(_))) => {
+                Some(self.json_body_error(text, &value))
+            }
+            _ => self
+                .media_type
+                .as_deref()
+                .filter(|media_type| *media_type != "text/event-stream")
+                .map(|media_type| {
+                    ProviderError::InvalidConfig(format!(
+                        "{label}: base URL returned {}, not an API stream. Check the base URL{}",
+                        truncate_message(&redact(media_type, self.request.secret.as_ref())),
+                        D::BASE_URL_HINT
+                    ))
+                }),
+        }
+    }
+
+    fn json_body_error(&mut self, text: &str, value: &Value) -> ProviderError {
+        let label = self.request.label;
+        // Gemini wraps error bodies in a one-element array.
+        let object = value.get(0).unwrap_or(value);
+        if object.get("error").is_some_and(|e| !e.is_null()) {
+            // The decoder already knows how this provider encodes auth, rate
+            // limit and overload errors, so let it classify the body. It reports
+            // shapes it does not know as protocol errors, which are less
+            // specific than the message extracted below.
+            let event = SseEvent {
+                event: None,
+                data: object.to_string(),
+                id: None,
+            };
+            if let Err(err) = self.decoder.on_event(event, &mut VecDeque::new())
+                && !matches!(err, ProviderError::Protocol(_))
+            {
+                self.server_reported = true;
+                return err;
+            }
+        } else if ["choices", "content", "candidates"]
+            .iter()
+            .any(|key| object.get(key).is_some())
+        {
+            return ProviderError::InvalidConfig(format!(
+                "{label}: server ignored streaming and returned a complete JSON response. Shale \
+                 needs an endpoint that supports streaming"
+            ));
+        }
+        match extract_error_message(text) {
+            Some(msg) => ProviderError::Protocol(format!(
+                "{label}: {}",
+                truncate_message(&redact(&msg, self.request.secret.as_ref()))
+            )),
+            None => ProviderError::InvalidConfig(format!(
+                "{label}: base URL returned JSON, not an API stream. Check the base URL{}",
+                D::BASE_URL_HINT
+            )),
+        }
+    }
+
+    /// Ends the stream with `err` after releasing content held by the decoder.
+    fn abort(&mut self, err: ProviderError) {
+        self.decoder.on_abort(&mut self.queue);
+        self.pending_err = Some(err);
+        self.done = true;
+    }
+
     fn handle_events(&mut self) {
         let events = std::mem::take(&mut self.events);
         for ev in events {
@@ -1413,8 +1742,8 @@ impl<D: SseDecoder> DriveState<D> {
                     return;
                 }
                 Err(e) => {
-                    self.pending_err = Some(e);
-                    self.done = true;
+                    self.server_reported = true;
+                    self.abort(e);
                     return;
                 }
             }
@@ -1424,6 +1753,7 @@ impl<D: SseDecoder> DriveState<D> {
     fn handle_eof(&mut self) {
         match self.parser.finish() {
             Ok(Some(ev)) => {
+                self.saw_event = true;
                 self.events.push(ev);
                 self.handle_events();
                 if self.done {
@@ -1432,50 +1762,73 @@ impl<D: SseDecoder> DriveState<D> {
             }
             Ok(None) => {}
             Err(e) => {
-                self.pending_err = Some(e);
-                self.done = true;
+                self.abort(e);
                 return;
             }
         }
+        if !self.saw_event
+            && let Some(err) = self.non_stream_error()
+        {
+            self.pending_err = Some(err);
+            self.done = true;
+            return;
+        }
         if let Err(e) = self.decoder.on_eof(&mut self.queue) {
-            self.pending_err = Some(e);
+            self.pending_err = Some(self.explain_no_replay(e));
         }
         self.done = true;
     }
 }
 
-/// Drives an SSE byte stream through `decoder`, yielding [`StreamPart`]s.
+/// Drives an SSE response through a decoder, yielding [`StreamPart`]s.
 ///
 /// Ends after the decoder signals completion, at EOF, on the first error, on
 /// cancellation (yielding [`ProviderError::Cancelled`]), or after `idle`
 /// without bytes. Dropping the returned stream closes the connection.
+///
+/// A transient error that the server reports before any model output is not
+/// yielded: `request` is sent again with a fresh decoder, within its retry
+/// budget. A lost connection, silence or an early end is always yielded, because
+/// the model may have run and been billed without anything reaching Shale.
 pub(crate) fn drive_sse<D: SseDecoder>(
-    bytes: ByteStream,
-    decoder: D,
+    resp: reqwest::Response,
+    request: StreamRequest,
+    new_decoder: impl Fn() -> D + Send + 'static,
     cancel: CancellationToken,
     idle: Duration,
-    label: &'static str,
 ) -> PartStream {
-    let state = DriveState {
-        bytes,
-        parser: SseParser::new(),
-        decoder,
-        cancel,
-        idle,
-        label,
-        queue: VecDeque::new(),
-        pending_err: None,
-        done: false,
-        events: Vec::new(),
-    };
+    let state = DriveState::new(resp, request, Box::new(new_decoder), cancel, idle);
     Box::pin(futures::stream::unfold(state, |mut st| async move {
         loop {
             if let Some(part) = st.queue.pop_front() {
+                if st.replayable {
+                    st.replayable = false;
+                    // It can hold megabytes of attachments and is not needed again.
+                    st.request.body = Value::Null;
+                }
                 return Some((Ok(part), st));
             }
             if let Some(err) = st.pending_err.take() {
                 st.done = true;
-                return Some((Err(err), st));
+                let Some(wait) = st.take_replay(&err) else {
+                    return Some((Err(err), st));
+                };
+                tracing::debug!(
+                    provider = st.request.label,
+                    error = %err,
+                    attempt = st.request.attempts,
+                    wait_ms = wait.as_millis(),
+                    "retrying stream after the server reported an error before any output"
+                );
+                // Close the failed response before waiting.
+                st.bytes = Box::pin(futures::stream::empty());
+                match st.request.resend(wait, &st.cancel).await {
+                    Ok(resp) => {
+                        st = DriveState::new(resp, st.request, st.new_decoder, st.cancel, st.idle);
+                        continue;
+                    }
+                    Err(err) => return Some((Err(err), st)),
+                }
             }
             if st.done {
                 return None;
@@ -1490,35 +1843,43 @@ pub(crate) fn drive_sse<D: SseDecoder>(
                 },
             };
             match step {
-                Step::Cancelled => {
-                    st.queue.clear();
-                    st.pending_err = Some(ProviderError::Cancelled);
-                    st.done = true;
-                }
+                Step::Cancelled => st.abort(ProviderError::Cancelled),
                 Step::IdleTimeout => {
-                    st.pending_err = Some(ProviderError::Network(format!(
+                    let err = ProviderError::Network(format!(
                         "{}: no data received for {}s",
-                        st.label,
+                        st.request.label,
                         st.idle.as_secs()
-                    )));
-                    st.done = true;
+                    ));
+                    let err = st.explain_no_replay(err);
+                    st.abort(err);
                 }
                 Step::Chunk(Some(Ok(bytes))) => {
+                    if !st.saw_event {
+                        let room = MAX_UNDECODED_BODY_BYTES.saturating_sub(st.undecoded.len());
+                        st.undecoded
+                            .extend_from_slice(&bytes[..bytes.len().min(room)]);
+                        if starts_with_markup(&st.undecoded) {
+                            st.pending_err = Some(st.html_page_error());
+                            st.done = true;
+                            continue;
+                        }
+                    }
                     let mut events = std::mem::take(&mut st.events);
                     match st.parser.push_into(&bytes, &mut events) {
                         Ok(()) => {
+                            if !st.saw_event && !events.is_empty() {
+                                st.saw_event = true;
+                                st.undecoded = Vec::new();
+                            }
                             st.events = events;
                             st.handle_events();
                         }
-                        Err(e) => {
-                            st.pending_err = Some(e);
-                            st.done = true;
-                        }
+                        Err(e) => st.abort(e),
                     }
                 }
                 Step::Chunk(Some(Err(e))) => {
-                    st.pending_err = Some(e);
-                    st.done = true;
+                    let err = st.explain_no_replay(e);
+                    st.abort(err);
                 }
                 Step::Chunk(None) => st.handle_eof(),
             }
@@ -1535,9 +1896,78 @@ pub(crate) fn join_url(base: &str, path: &str) -> String {
     )
 }
 
+/// Whether a URL path segment names an API version (`v1`, `v1beta`, `v0`, ...).
+pub(crate) fn is_api_version_segment(segment: &str) -> bool {
+    let Some(rest) = segment.strip_prefix('v') else {
+        return false;
+    };
+    rest.starts_with(|c: char| c.is_ascii_digit())
+        && rest.chars().all(|c| c.is_ascii_alphanumeric() || c == '.')
+}
+
+/// Appends `version` to a validated `base` whose path does not already end in
+/// an API version segment, so `https://host` and `https://host/anthropic` work
+/// like `https://host/v1` and `https://host/anthropic/v1`.
+///
+/// Only the last segment counts: gateways may carry their own version earlier
+/// in the path (`https://gateway.example/v1/<account>/anthropic`).
+pub(crate) fn with_api_version(base: &str, version: &str) -> String {
+    let base = base.trim_end_matches('/');
+    let is_versioned = Url::parse(base).is_ok_and(|url| {
+        url.path_segments()
+            .and_then(|mut segments| segments.next_back())
+            .is_some_and(is_api_version_segment)
+    });
+    if is_versioned {
+        base.to_owned()
+    } else {
+        join_url(base, version)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use std::net::SocketAddr;
+
+    use reqwest::dns::{Addrs, Name, Resolving};
+
     use super::*;
+
+    #[test]
+    fn api_version_is_appended_only_when_the_last_segment_lacks_one() {
+        for (base, expected) in [
+            ("https://api.anthropic.com", "https://api.anthropic.com/v1"),
+            ("https://api.anthropic.com/", "https://api.anthropic.com/v1"),
+            (
+                "https://api.anthropic.com/v1",
+                "https://api.anthropic.com/v1",
+            ),
+            (
+                "https://api.anthropic.com/v1/",
+                "https://api.anthropic.com/v1",
+            ),
+            (
+                "https://gw.example.com/anthropic",
+                "https://gw.example.com/anthropic/v1",
+            ),
+            (
+                "https://gw.example.com/v1/account/anthropic",
+                "https://gw.example.com/v1/account/anthropic/v1",
+            ),
+            // A host or path that merely resembles a version is not one.
+            ("https://v1", "https://v1/v1"),
+            (
+                "https://gw.example.com/vertex",
+                "https://gw.example.com/vertex/v1",
+            ),
+            (
+                "https://gw.example.com/v1beta",
+                "https://gw.example.com/v1beta",
+            ),
+        ] {
+            assert_eq!(with_api_version(base, "v1"), expected, "base {base}");
+        }
+    }
 
     #[test]
     fn base_url_validation() {
@@ -1983,13 +2413,8 @@ mod tests {
             )],
             calls: Arc::clone(&calls),
         });
-        let snapshot = crate::proxy_dns::SystemProxySnapshot::from_values(
-            "",
-            "http://127.0.0.1:9",
-            "",
-            "",
-            false,
-        );
+        let snapshot =
+            shale_net::SystemProxySnapshot::from_values("", "http://127.0.0.1:9", "", "", false);
         let client = build_hardened_client(
             ProxyMode::System(snapshot),
             Some(Duration::from_secs(1)),
@@ -2028,6 +2453,54 @@ mod tests {
         assert_eq!(quiet.load(Ordering::SeqCst), 0);
     }
 
+    #[tokio::test]
+    async fn direct_request_to_the_proxy_hostname_keeps_the_target_policy() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind canary");
+        let port = listener.local_addr().expect("canary addr").port();
+        // `NO_PROXY` sends this target straight to the host that also runs the
+        // proxy, so the proxy's exemption must not apply.
+        let snapshot = shale_net::SystemProxySnapshot::from_values(
+            "",
+            &format!("http://gateway.example.com:{port}"),
+            "",
+            "gateway.example.com",
+            false,
+        );
+        let client = build_hardened_client(
+            ProxyMode::System(snapshot),
+            Some(Duration::from_secs(2)),
+            Duration::from_secs(2),
+            DnsPolicy::PublicOnly,
+            Some(Arc::new(FixedResolver {
+                addrs: vec![SocketAddr::new(
+                    IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                    0,
+                )],
+                calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            })),
+        )
+        .expect("client");
+        assert!(client.proxied_client.is_some());
+
+        let err = client
+            .get(format!("https://gateway.example.com:{port}/v1"))
+            .send()
+            .await
+            .expect_err("loopback target");
+        assert!(
+            format!("{err:?}").contains("blocked by SSRF policy"),
+            "{err:?}"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err(),
+            "blocked target was dialled"
+        );
+    }
+
     struct HangResolver;
 
     impl Resolve for HangResolver {
@@ -2038,13 +2511,8 @@ mod tests {
 
     #[tokio::test]
     async fn preflight_uses_the_client_timeout_when_dns_stalls() {
-        let snapshot = crate::proxy_dns::SystemProxySnapshot::from_values(
-            "",
-            "http://127.0.0.1:9",
-            "",
-            "",
-            false,
-        );
+        let snapshot =
+            shale_net::SystemProxySnapshot::from_values("", "http://127.0.0.1:9", "", "", false);
         let client = build_hardened_client(
             ProxyMode::System(snapshot),
             Some(Duration::from_millis(40)),
@@ -2057,7 +2525,7 @@ mod tests {
         let started = tokio::time::Instant::now();
         let err = client.preflight(&url).await.expect_err("stalled DNS");
         assert!(
-            matches!(err, crate::proxy_dns::PreflightError::TimedOut { .. }),
+            matches!(err, shale_net::PreflightError::TimedOut { .. }),
             "unexpected error: {err}"
         );
         assert!(started.elapsed() < Duration::from_millis(500));
@@ -2229,6 +2697,69 @@ mod tests {
         );
     }
 
+    /// A server that accepts the connection but never finishes the TLS handshake
+    /// runs into the connect timeout without any external network access.
+    #[tokio::test]
+    async fn connect_timeouts_are_repeated_for_streams_but_not_for_metadata() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind loopback");
+        let url = format!("https://{}/v1", listener.local_addr().expect("addr"));
+        let connections = Arc::new(AtomicU64::new(0));
+        let counter = Arc::clone(&connections);
+        let server = tokio::spawn(async move {
+            let mut open = Vec::new();
+            while let Ok((sock, _)) = listener.accept().await {
+                counter.fetch_add(1, Ordering::SeqCst);
+                open.push(sock);
+            }
+        });
+        let client = build_client(
+            true,
+            None,
+            Duration::from_millis(200),
+            DnsPolicy::LoopbackOnly,
+        )
+        .expect("client");
+        let ctx = ReqCtx {
+            label: "Test",
+            secret: None,
+        };
+
+        let err = get_json(|| client.get(&url), &ctx)
+            .await
+            .expect_err("no handshake");
+        assert!(matches!(err, ProviderError::Network(_)), "{err:?}");
+        assert_eq!(connections.swap(0, Ordering::SeqCst), 1);
+
+        let err = send_request(
+            || client.post(&url),
+            &ctx,
+            &CancellationToken::new(),
+            &mut 0,
+            Some(Duration::from_secs(30)),
+        )
+        .await
+        .expect_err("no handshake");
+        assert!(matches!(err, ProviderError::Network(_)), "{err:?}");
+        assert_eq!(
+            connections.load(Ordering::SeqCst),
+            u64::from(MAX_TRANSIENT_RETRIES) + 1
+        );
+        server.abort();
+    }
+
+    #[test]
+    fn zero_provider_delay_uses_the_normal_backoff() {
+        for stated in [None, Some(Duration::ZERO)] {
+            let mut attempts = 0;
+            let wait = take_retry(&mut attempts, stated).expect("retry");
+            assert!(wait >= Duration::from_millis(150), "{stated:?}: {wait:?}");
+        }
+        let stated = Duration::from_millis(30);
+        assert_eq!(take_retry(&mut 0, Some(stated)), Some(stated));
+    }
+
     #[tokio::test]
     async fn hardened_request_timeout_bounds_proxied_dns_preflight_and_transport() {
         use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -2236,13 +2767,8 @@ mod tests {
 
         // 1. Proxied DNS preflight respects per-request `.timeout(...)` even when the
         //    shared client itself has no total timeout and a long connect timeout.
-        let snapshot = crate::proxy_dns::SystemProxySnapshot::from_values(
-            "",
-            "http://127.0.0.1:9",
-            "",
-            "",
-            false,
-        );
+        let snapshot =
+            shale_net::SystemProxySnapshot::from_values("", "http://127.0.0.1:9", "", "", false);
         let proxied_client = build_hardened_client(
             ProxyMode::System(snapshot),
             None,
@@ -2262,7 +2788,7 @@ mod tests {
         assert!(
             matches!(
                 err,
-                HttpSendError::Preflight(crate::proxy_dns::PreflightError::TimedOut { timeout })
+                HttpSendError::Preflight(shale_net::PreflightError::TimedOut { timeout })
                     if timeout == Duration::from_millis(50)
             ),
             "expected preflight timeout with 50ms budget, got {err:?}"

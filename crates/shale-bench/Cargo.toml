@@ -28,10 +28,10 @@ chrono.workspace = true
 flate2.workspace = true
 futures.workspace = true
 gpui-kit = { workspace = true, features = ["test-support"] }
-reqwest.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+shale-app.workspace = true
 shale-core.workspace = true
 shale-providers.workspace = true
 shale-store.workspace = true
@@ -42,3 +42,6 @@ tokio-util.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
 uuid.workspace = true
+
+[dev-dependencies]
+reqwest.workspace = true

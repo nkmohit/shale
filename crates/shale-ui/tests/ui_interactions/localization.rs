@@ -2,13 +2,40 @@ use super::helpers::*;
 use super::*;
 
 use gpui_kit::base::LayoutDirection;
-use shale_core::{AppPreferences, LanguagePreference, UiLocale};
+use shale_core::{AppPreferences, UiLocale};
 use shale_ui::i18n::Translate as _;
+use std::sync::{MutexGuard, PoisonError};
 
-fn localized_state(locale: UiLocale) -> shale_ui::ShaleUiState {
+/// `gpui-kit` keeps its label language per process, and tests share a process. Tests
+/// that apply a language hold this, and leave English behind.
+struct AppliedLanguage(#[allow(dead_code)] MutexGuard<'static, ()>);
+
+impl AppliedLanguage {
+    fn lock() -> Self {
+        static LOCK: Mutex<()> = Mutex::new(());
+        Self(LOCK.lock().unwrap_or_else(PoisonError::into_inner))
+    }
+}
+
+impl Drop for AppliedLanguage {
+    fn drop(&mut self) {
+        gpui_kit::component::set_locale(UiLocale::En.tag());
+    }
+}
+
+fn localized_state(language: UiLocale) -> shale_ui::ShaleUiState {
     let mut state = demo_showcase_state();
-    state.system_locale = locale;
+    state.language = language;
     state
+}
+
+fn preferences_event(language: UiLocale) -> CoreEvent {
+    CoreEvent::PreferencesLoaded {
+        preferences: AppPreferences {
+            language,
+            ..AppPreferences::default()
+        },
+    }
 }
 
 fn composer_placeholder(view: &Entity<ShaleRootView>, cx: &gpui_kit::App) -> String {
@@ -17,73 +44,73 @@ fn composer_placeholder(view: &Entity<ShaleRootView>, cx: &gpui_kit::App) -> Str
 }
 
 #[gpui_kit::test]
-fn system_locale_is_displayed_until_a_language_is_chosen(cx: &mut TestAppContext) {
-    let mut state = localized_state(UiLocale::De);
+fn english_is_displayed_until_a_language_is_chosen(cx: &mut TestAppContext) {
+    let _language = AppliedLanguage::lock();
+    let mut state = demo_showcase_state();
     state.mode = AppMode::Settings;
     state.settings_tab = SettingsTab::General;
     let (handle, view, commands) = mount_window(cx, state);
 
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
-        let nav = |window: &mut gpui_kit::Window| {
+        let label = |id: &'static str, window: &mut gpui_kit::Window| {
             window
-                .find("settings-nav-Appearance")
+                .find(id)
                 .label()
-                .expect("nav entry has a label")
+                .expect("control has a label")
                 .to_string()
         };
-        assert_eq!(nav(window), "Darstellung");
+        assert_eq!(label("settings-nav-Appearance", window), "Appearance");
+        assert_eq!(composer_placeholder(&view, cx), "Ask anything");
+
+        // Only English comes from its source language. The others say so.
+        assert_eq!(label("language-en", window), "English");
         assert_eq!(
-            composer_placeholder(&view, cx),
-            "Stell eine beliebige Frage"
+            label("language-de", window),
+            "Deutsch (not checked by a native speaker)"
         );
+        for id in ["language-zh-CN", "language-ja", "language-es"] {
+            assert!(label(id, window).contains("not checked by a native speaker"));
+        }
 
         window.click("language-es", cx);
         window.render_frame(cx);
-        assert_eq!(nav(window), "Apariencia");
+        assert_eq!(label("settings-nav-Appearance", window), "Apariencia");
         assert_eq!(composer_placeholder(&view, cx), "Pregunta lo que quieras");
         assert!(
             commands.lock().unwrap().iter().any(|c| matches!(
                 c,
                 AppCommand::SavePreferences { preferences }
-                    if preferences.language == LanguagePreference::Fixed(UiLocale::Es)
+                    if preferences.language == UiLocale::Es
             )),
             "choosing a language must persist it"
         );
 
-        window.click("language-system", cx);
+        window.click("language-en", cx);
         window.render_frame(cx);
-        assert_eq!(nav(window), "Darstellung");
+        assert_eq!(label("settings-nav-Appearance", window), "Appearance");
     })
     .unwrap();
 }
 
 #[gpui_kit::test]
 fn saved_language_is_applied_when_preferences_load(cx: &mut TestAppContext) {
+    let _language = AppliedLanguage::lock();
     let (handle, view, commands) = mount_window(cx, localized_state(UiLocale::En));
 
     cx.update_window(handle.into(), |_, window, cx| {
-        // An Arabic system would make gpui-kit mirror its components although no
-        // right-to-left catalog is displayed.
+        // As on an Arabic or Hebrew system. The direction also decides how the user's own
+        // right-to-left text is aligned and edited, so a left-to-right interface keeps it.
         LayoutDirection::Rtl.set_global(cx);
         view.update(cx, |v, cx| {
-            v.apply_core_event(
-                CoreEvent::PreferencesLoaded {
-                    preferences: AppPreferences {
-                        language: LanguagePreference::Fixed(UiLocale::ZhCn),
-                        ..AppPreferences::default()
-                    },
-                },
-                window,
-                cx,
-            );
+            v.apply_core_event(preferences_event(UiLocale::ZhCn), window, cx);
         });
         window.render_frame(cx);
 
-        assert_eq!(view.read(cx).state().ui_locale(), UiLocale::ZhCn);
+        assert_eq!(view.read(cx).state().language, UiLocale::ZhCn);
         assert_eq!(window.find("shale-sidebar").label(), Some("对话侧边栏"));
         assert_eq!(composer_placeholder(&view, cx), "随便问点什么");
-        assert_eq!(LayoutDirection::global(cx), LayoutDirection::Ltr);
+        assert_eq!(LayoutDirection::global(cx), LayoutDirection::Rtl);
         assert!(
             !commands
                 .lock()
@@ -96,15 +123,82 @@ fn saved_language_is_applied_when_preferences_load(cx: &mut TestAppContext) {
     .unwrap();
 }
 
-/// Translated labels differ a lot in length, so the controls that must stay
-/// reachable are measured in every language at the compact breakpoint.
 #[gpui_kit::test]
-fn every_locale_fits_the_1024x700_compact_layout(cx: &mut TestAppContext) {
+fn new_window_follows_the_active_language_without_changing_it(cx: &mut TestAppContext) {
+    let _language = AppliedLanguage::lock();
+    let (first, first_view, _) = mount_window(cx, localized_state(UiLocale::En));
+    cx.update_window(first.into(), |_, window, cx| {
+        first_view.update(cx, |v, cx| v.set_language(UiLocale::Es, window, cx));
+    })
+    .unwrap();
+
+    // The state that the desktop binary builds for "New Window", before any event arrives.
+    let mut state = shale_ui::ShaleUiState::default();
+    state.multi_window_scoped = true;
+    state.inherit_global_theme = true;
+    let (second, second_view, commands) = mount_window(cx, state);
+    assert_eq!(&*gpui_kit::component::locale(), "es");
+    cx.update_window(second.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(second_view.read(cx).state().language, UiLocale::Es);
+        assert_eq!(
+            composer_placeholder(&second_view, cx),
+            "Pregunta lo que quieras"
+        );
+        assert!(
+            !commands
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| matches!(c, AppCommand::SavePreferences { .. }))
+        );
+    })
+    .unwrap();
+    cx.update_window(first.into(), |_, _, cx| {
+        assert_eq!(first_view.read(cx).state().language, UiLocale::Es);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn warning_that_keys_are_not_saved_stays_in_english(cx: &mut TestAppContext) {
+    let mut state = shale_ui::ShaleUiState::default();
+    state.language = UiLocale::De;
+    let (handle, view, _) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let description = |window: &mut gpui_kit::Window| {
+            let description = window.find("empty-state-description");
+            let label = description.label();
+            label.expect("description has a label").to_string()
+        };
+        assert_eq!(
+            description(window),
+            UiLocale::De.t("empty-subtitle").as_ref()
+        );
+
+        view.update(cx, |v, cx| {
+            v.state_mut().secret_store_volatile = true;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(description(window).contains("this session only"));
+    })
+    .unwrap();
+}
+
+/// Translated labels differ a lot in length, so the controls that must stay
+/// reachable are measured in every language at the compact breakpoint and at the
+/// smallest window that can be opened.
+#[gpui_kit::test]
+fn every_locale_fits_compact_windows(cx: &mut TestAppContext) {
     cx.update(|cx| {
         gpui_kit::init(cx);
         register_keybindings(cx);
     });
-    for &locale in UiLocale::ALL {
+    for (locale, (width, height)) in UiLocale::ALL.iter().flat_map(|&locale| {
+        [(1024_f32, 700_f32), (900., 600.)].map(|window_size| (locale, window_size))
+    }) {
         for (mode, tab, ids) in [
             (
                 AppMode::Chat,
@@ -150,7 +244,7 @@ fn every_locale_fits_the_1024x700_compact_layout(cx: &mut TestAppContext) {
             state.mode = mode;
             state.settings_tab = tab;
             let mut content = None;
-            let handle = cx.open_window(size(px(1024.), px(700.)), |window, cx| {
+            let handle = cx.open_window(size(px(width), px(height)), |window, cx| {
                 let view =
                     cx.new(|cx| ShaleRootView::with_state(state, Arc::new(|_| {}), window, cx));
                 content = Some(view.clone());
@@ -162,8 +256,8 @@ fn every_locale_fits_the_1024x700_compact_layout(cx: &mut TestAppContext) {
                     let bounds = window.find(id).bounds();
                     let (left, right): (f32, f32) = (bounds.left().into(), bounds.right().into());
                     assert!(
-                        left >= 0.0 && right <= 1024.5 && right > left,
-                        "{}: {id} is cut off ({left}..{right})",
+                        left >= 0.0 && right <= width + 0.5 && right > left,
+                        "{} at {width}x{height}: {id} is cut off ({left}..{right})",
                         locale.tag()
                     );
                 }
@@ -176,11 +270,12 @@ fn every_locale_fits_the_1024x700_compact_layout(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 fn sidebar_relative_times_follow_a_language_change(cx: &mut TestAppContext) {
+    let _language = AppliedLanguage::lock();
     let (handle, view, _) = mount_window(cx, localized_state(UiLocale::En));
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
         view.update(cx, |v, cx| {
-            v.set_language(LanguagePreference::Fixed(UiLocale::Ja), window, cx);
+            v.set_language(UiLocale::Ja, window, cx);
         });
         window.render_frame(cx);
         let rows = view.read(cx).state().sidebar_display_rows();

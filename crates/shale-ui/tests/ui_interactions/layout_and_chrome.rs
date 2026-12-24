@@ -369,7 +369,7 @@ fn issue_163_titlebar_does_not_shift_horizontally_when_model_or_perf_chip_change
         display_name: "M1".into(),
         context_window: 128_000,
         max_output_tokens: 4096,
-        supports_vision: false,
+        supports_vision: Some(false),
         supports_tools: true,
         supports_reasoning: false,
         pricing: None,
@@ -380,7 +380,7 @@ fn issue_163_titlebar_does_not_shift_horizontally_when_model_or_perf_chip_change
         display_name: "Shale Ultra Long Benchmark Model Name (Extended Context Preview)".into(),
         context_window: 200_000,
         max_output_tokens: 8192,
-        supports_vision: true,
+        supports_vision: Some(true),
         supports_tools: true,
         supports_reasoning: true,
         pricing: None,
@@ -455,7 +455,7 @@ fn titlebar_mode_tabs_and_composer_chips_stay_stable_across_model_name_lengths(
             max_output_tokens: 16_384,
             pricing: None,
             supports_tools: true,
-            supports_vision: true,
+            supports_vision: Some(true),
             supports_reasoning: true,
         },
         shale_core::ModelInfo {
@@ -466,7 +466,7 @@ fn titlebar_mode_tabs_and_composer_chips_stay_stable_across_model_name_lengths(
             max_output_tokens: 16_384,
             pricing: None,
             supports_tools: true,
-            supports_vision: true,
+            supports_vision: Some(true),
             supports_reasoning: true,
         },
         shale_core::ModelInfo {
@@ -477,7 +477,7 @@ fn titlebar_mode_tabs_and_composer_chips_stay_stable_across_model_name_lengths(
             max_output_tokens: 8_192,
             pricing: None,
             supports_tools: true,
-            supports_vision: false,
+            supports_vision: Some(false),
             supports_reasoning: true,
         },
     ];
@@ -590,7 +590,7 @@ fn titlebar_and_composer_widths_stay_stable_at_compact_viewport(cx: &mut TestApp
             max_output_tokens: 16_384,
             pricing: None,
             supports_tools: true,
-            supports_vision: true,
+            supports_vision: Some(true),
             supports_reasoning: true,
         },
         shale_core::ModelInfo {
@@ -601,7 +601,7 @@ fn titlebar_and_composer_widths_stay_stable_at_compact_viewport(cx: &mut TestApp
             max_output_tokens: 8_192,
             pricing: None,
             supports_tools: true,
-            supports_vision: false,
+            supports_vision: Some(false),
             supports_reasoning: true,
         },
     ];
@@ -685,4 +685,104 @@ fn panel_transitions_and_reduced_motion_snap_cleanly(cx: &mut TestAppContext) {
         assert!(window.try_find("shale-sidebar").is_some());
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn issue_364_titlebar_preserves_platform_leading_inset_across_widths_and_fullscreen(
+    cx: &mut TestAppContext,
+) {
+    use shale_ui::views::titlebar::{
+        MACOS_TRAFFIC_LIGHTS_INSET, effective_titlebar_left_inset, titlebar_left_inset_override,
+    };
+
+    // macOS reserves explicit clearance past both traffic lights and the purple
+    // window-sharing indicator; non-macOS leaves gpui-kit's native inset intact.
+    assert_eq!(
+        titlebar_left_inset_override(true, false, 16.0),
+        Some(MACOS_TRAFFIC_LIGHTS_INSET)
+    );
+    assert_eq!(
+        titlebar_left_inset_override(true, true, 16.0),
+        Some(MACOS_TRAFFIC_LIGHTS_INSET)
+    );
+    assert_eq!(titlebar_left_inset_override(false, false, 16.0), None);
+    assert_eq!(titlebar_left_inset_override(false, true, 16.0), None);
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        register_keybindings(cx);
+    });
+
+    for (vw, vh) in [(1440.0_f32, 900.0_f32), (1024.0, 700.0), (900.0, 600.0)] {
+        let mut content = None;
+        let handle = cx.open_window(size(px(vw), px(vh)), |window, cx| {
+            let view = cx.new(|cx| {
+                ShaleRootView::with_state(demo_showcase_state(), Arc::new(|_| {}), window, cx)
+            });
+            content = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = content.expect("root view mounted");
+
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+
+            let assert_chrome_clear = |window: &gpui_kit::Window, is_fullscreen: bool| {
+                let rem_px: f32 = window.rem_size().into();
+                let expected_left =
+                    effective_titlebar_left_inset(cfg!(target_os = "macos"), is_fullscreen, rem_px);
+
+                let toggle = window.find("toggle-sidebar").bounds();
+                let brand = window.find("titlebar-brand").bounds();
+                let switcher = window.find("mode-switcher").bounds();
+
+                let toggle_left: f32 = toggle.left().into();
+                let toggle_right: f32 = toggle.right().into();
+                let brand_left: f32 = brand.left().into();
+                let brand_right: f32 = brand.right().into();
+                let switcher_left: f32 = switcher.left().into();
+
+                assert!(
+                    (toggle_left - expected_left).abs() < 0.5,
+                    "viewport {vw}x{vh} (fullscreen={is_fullscreen}): toggle-sidebar left ({toggle_left}) must match expected platform inset ({expected_left})"
+                );
+                assert!(
+                    brand_left >= toggle_right - 0.5,
+                    "viewport {vw}x{vh} (fullscreen={is_fullscreen}): Shale wordmark ({brand_left}) must sit cleanly after toggle-sidebar ({toggle_right})"
+                );
+                assert!(
+                    brand_right - brand_left > 40.0,
+                    "viewport {vw}x{vh} (fullscreen={is_fullscreen}): Shale wordmark must remain fully visible (width {})",
+                    brand_right - brand_left
+                );
+                assert!(
+                    brand_right <= switcher_left + 0.5,
+                    "viewport {vw}x{vh} (fullscreen={is_fullscreen}): Shale wordmark ({brand_right}) must not overlap mode switcher ({switcher_left})"
+                );
+            };
+
+            // Windowed state: inset is honored and sidebar toggle is clickable.
+            assert_chrome_clear(window, false);
+            assert!(!view.read(cx).state().sidebar_collapsed);
+            window.click("toggle-sidebar", cx);
+            window.render_frame(cx);
+            assert!(view.read(cx).state().sidebar_collapsed);
+
+            // Fullscreen transition: platform fullscreen inset is preserved and toggle stays clickable.
+            window.toggle_fullscreen();
+            window.refresh();
+            window.render_frame(cx);
+            assert_chrome_clear(window, true);
+            window.click("toggle-sidebar", cx);
+            window.render_frame(cx);
+            assert!(!view.read(cx).state().sidebar_collapsed);
+
+            // Exit fullscreen: returns cleanly to windowed inset.
+            window.toggle_fullscreen();
+            window.refresh();
+            window.render_frame(cx);
+            assert_chrome_clear(window, false);
+        })
+        .unwrap();
+    }
 }

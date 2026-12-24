@@ -5,7 +5,7 @@
 use std::sync::Arc;
 
 use rusqlite::{Connection, params};
-use shale_core::{Conversation, Message, MessageId, MessageStatus, ProviderKind};
+use shale_core::{Conversation, Message, MessageId, MessageStatus, ProviderKind, StopReason};
 use shale_store::{MemorySecretStore, Store, StoreError, migrations};
 use tempfile::tempdir;
 
@@ -215,6 +215,41 @@ fn stop_cancel_and_error_transitions_index_streamed_content_in_fts5() {
     let (hits, _) = store.search_messages("pending_narwhal", 10).unwrap();
     assert_eq!(hits.len(), 1);
     assert_eq!(hits[0].message_id, pending_msg.id);
+
+    // 4. A reply that ended early is searchable, and Continue re-indexes the longer text.
+    let ended_early = MessageStatus::EndedEarly(StopReason::OutputLimit);
+    let mut truncated_msg = Message::assistant(
+        conv.id,
+        Some(pending_msg.id),
+        ProviderKind::Anthropic,
+        "claude-sonnet-4",
+        "truncated_walrus",
+        ended_early.clone(),
+    );
+    store.insert_message(&truncated_msg).unwrap();
+    assert_eq!(
+        store.get_message(truncated_msg.id).unwrap().status,
+        ended_early
+    );
+    assert_eq!(
+        store
+            .search_messages("truncated_walrus", 10)
+            .unwrap()
+            .0
+            .len(),
+        1
+    );
+    store
+        .update_message_status(truncated_msg.id, &MessageStatus::Streaming)
+        .unwrap();
+    truncated_msg.content.push_str(" resumed_ibex");
+    truncated_msg.status = MessageStatus::Complete;
+    store.update_message(&truncated_msg).unwrap();
+    for word in ["truncated_walrus", "resumed_ibex"] {
+        let (hits, _) = store.search_messages(word, 10).unwrap();
+        assert_eq!(hits.len(), 1, "{word}");
+        assert_eq!(hits[0].message_id, truncated_msg.id);
+    }
 }
 
 #[test]

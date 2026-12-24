@@ -1,48 +1,56 @@
 # Localization
 
-Shale's interface language follows the operating system. **Settings → General → Language** overrides it, and the choice is saved with the other preferences.
+Shale starts in English on every computer, whatever language the operating system uses. The user can choose another language under **Settings → General → Language**. The choice is saved with the other preferences and applies to all windows, including new ones.
 
 | Language | Catalog | Status |
 | --- | --- | --- |
 | English | `en.ftl` | Source language |
-| Simplified Chinese | `zh-CN.ftl` | Machine-written, needs native review |
-| Japanese | `ja.ftl` | Machine-written, needs native review |
-| Spanish | `es.ftl` | Machine-written, needs native review |
-| German | `de.ftl` | Machine-written, needs native review |
+| Simplified Chinese | `zh-CN.ftl` | Machine-written, not checked by a native speaker |
+| Japanese | `ja.ftl` | Machine-written, not checked by a native speaker |
+| Spanish | `es.ftl` | Machine-written, not checked by a native speaker |
+| German | `de.ftl` | Machine-written, not checked by a native speaker |
 
-If the operating system lists several preferred languages, Shale uses the first one it ships. Traditional Chinese readers are not given Simplified Chinese automatically, but can choose it in Settings.
+Settings marks every language that no native speaker has checked.
 
 ## What is translated
 
-The title bar, sidebar, empty state, Settings navigation, Settings → General, Settings → Appearance, and the main input placeholders are translated. Amounts, decimals, percentages, and relative times on those surfaces follow the language too. Everything else is still in English.
+- The title bar, the sidebar, and the welcome screen of a new chat
+- The Settings navigation, **Settings → General**, and **Settings → Appearance**
+- The placeholders of the search, composer, Arena, Quick Ask, Command Palette, model filter, find, folder name, and rename inputs
+
+Amounts, decimals, percentages, and relative times on those surfaces follow the language too. Everything else is in English, including the preset names on the welcome screen and error messages. Labels that `gpui-kit` components bring themselves, such as the entries of a text field's context menu, are translated by `gpui-kit`. It has no German texts, so they stay English in German.
+
+A text about money, privacy, deleting, or permissions stays in English unless its translation is complete and unambiguous. For example, the warning that API keys are kept for this session only is not translated.
 
 ## How it works
 
-Catalogs are [Fluent](https://projectfluent.org) files in `crates/shale-ui/locales/`, embedded in the binary. A key that a catalog lacks is shown in English.
+Catalogs are [Fluent](https://projectfluent.org) files in `crates/shale-ui/locales/`, embedded in the binary. If a message cannot be read from a catalog, it is shown in English.
 
 ```rust
-let l = self.state.ui_locale();
+let l = self.state.language;
 div().child(l.t("new-chat"));
 l.t_with("appearance-builtin", &[("count", theme_count.into())]);
 ```
 
-`shale-core` defines the shipped locales (`UiLocale`) and the saved preference (`LanguagePreference`). `shale-app` reads the operating system's languages at startup. `shale-ui` holds the catalogs and the lookup in `src/i18n/`.
+`shale-core` defines the shipped languages (`UiLocale`), and `AppPreferences` stores the chosen one. `shale-ui` holds the catalogs and the lookup in `src/i18n/`.
 
 ## Improving a translation
 
-Edit the catalog and run `cargo test -p shale-ui --lib i18n`. Keep every `{ $argument }` that the English message uses. Remove the notice at the top of the file once a native speaker has reviewed all of it.
+Edit the catalog and run `cargo test -p shale-ui --lib i18n`. Keep every `{ $placeholder }` that the English message uses. Once a native speaker has checked all of a catalog, remove the notice at its top, change `UiLocale::is_reviewed`, and update the table above.
 
-## Moving a view to the catalogs
+## Translating more text
 
-1. Add each text to `en.ftl` and look it up by key. Keep element ids as they are, because tests and focus handling use them.
-2. Lower the view's number in `REMAINING_LITERALS` in `src/i18n/lint.rs`. The lint fails when a view has more hard-coded text than its number.
+New text can be a plain English literal in the view, and it then stays English in every language. To translate it:
 
-The lint only sees literals passed directly to calls such as `.child(…)`, `.label(…)`, and `.tooltip(…)`. It does not see text that reaches them through a variable.
+1. Replace the literal with a lookup such as `l.t("new-key")`. Keep element ids as they are, because tests and focus handling use them.
+2. Add the key to `en.ftl` and to every other catalog.
+
+The `i18n` tests fail when a catalog lacks a key that English has, when the placeholders differ, when the code uses a key that does not exist, and when a key is no longer used.
 
 ## Adding a language
 
-1. Add a variant to `UiLocale` in `crates/shale-core/src/locale.rs`. The compiler lists the matches to extend.
+1. Add a variant to `UiLocale` in `crates/shale-core/src/locale.rs`. The compiler lists the matches to extend. Add it to `UiLocale::ALL` too.
 2. Add `locales/<tag>.ftl` and its entries in `src/i18n/mod.rs`.
 3. Check the number, currency, and percentage rules in `src/i18n/format.rs`.
 
-The layout direction of the `gpui-kit` components already follows the language. Before a right-to-left language ships, Shale's own views must move from physical styles such as `pl`, `left`, and `border_r_1` to the logical ones in `gpui_kit::base::LogicalStyledExt`.
+The chosen language does not change the layout direction. `gpui-kit` takes the direction from the operating system, and it also controls how Arabic, Hebrew, and other right-to-left text in messages and inputs is aligned and edited. Before a right-to-left language ships, the direction must follow that language as well, Shale's own views must move from physical styles such as `pl`, `left`, and `border_r_1` to the logical ones in `gpui_kit::base::LogicalStyledExt`, and `build_catalog` must turn on Fluent's isolation marks.

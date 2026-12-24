@@ -2,12 +2,12 @@
 //! fallback, and locale-aware number, currency, and relative-time formatting.
 //!
 //! Catalogs are embedded with `include_str!`, so this crate still performs no
-//! disk I/O. The active locale lives in
-//! [`ShaleUiState`](crate::state::ShaleUiState::ui_locale); views read it once per
-//! render and look messages up by key:
+//! disk I/O. The chosen language is
+//! [`ShaleUiState::language`](crate::state::ShaleUiState::language); views read it
+//! once per render and look messages up by key:
 //!
 //! ```ignore
-//! let l = self.state.ui_locale();
+//! let l = self.state.language;
 //! div().child(l.t("new-chat"))
 //! ```
 
@@ -20,7 +20,7 @@ use std::sync::OnceLock;
 
 use fluent_bundle::concurrent::FluentBundle;
 use fluent_bundle::{FluentArgs, FluentResource};
-use gpui_kit::{App, SharedString};
+use gpui_kit::{App, Global, SharedString};
 use shale_core::UiLocale;
 
 pub use fluent_bundle::FluentValue;
@@ -58,10 +58,9 @@ fn catalog(locale: UiLocale) -> &'static FluentBundle<FluentResource> {
 fn build_catalog(tag: &str, source: &str) -> FluentBundle<FluentResource> {
     // The tag selects the plural rules. The unit tests check that every tag parses.
     let mut bundle = FluentBundle::new_concurrent(tag.parse().into_iter().collect());
-    // Fluent wraps arguments in invisible Unicode isolation marks by default. They
-    // only matter when text of both directions is mixed, and they would otherwise
-    // end up in accessibility labels.
-    bundle.set_use_isolating(is_rtl(tag));
+    // Fluent wraps arguments in invisible Unicode isolation marks by default, which
+    // would end up in accessibility labels. A right-to-left catalog would need them.
+    bundle.set_use_isolating(false);
     // On a syntax error Fluent still returns every message that did parse, and the
     // broken ones fall back to English. The unit tests reject broken catalogs.
     let resource = FluentResource::try_new(source.replace("\r\n", "\n")).unwrap_or_else(
@@ -131,22 +130,29 @@ impl Translate for UiLocale {
     }
 }
 
-fn is_rtl(tag: &str) -> bool {
-    gpui_kit::base::LayoutDirection::from_locale(tag).is_rtl()
+/// The language of the whole app, once a saved or chosen one has been applied.
+struct ActiveLanguage(UiLocale);
+
+impl Global for ActiveLanguage {}
+
+/// The language that is displayed in the windows that are already open, or `None`
+/// while no window has applied one.
+pub(crate) fn active_language(cx: &App) -> Option<UiLocale> {
+    cx.try_global::<ActiveLanguage>().map(|active| active.0)
 }
 
-/// Points the process-wide `gpui-kit` settings at `locale`: the language of the
-/// labels its own components render, and the layout direction.
+/// Makes `locale` the language of the whole app: of windows opened later, and of the
+/// labels that `gpui-kit` components render themselves.
 ///
-/// `gpui-kit` otherwise derives the direction from the operating system, which
-/// would mirror its components around left-to-right text on, for example, an
-/// Arabic system for which Shale has no catalog yet.
-pub(crate) fn apply_component_locale(locale: UiLocale, cx: &mut App) {
+/// The layout direction is left alone. `gpui-kit` takes it from the operating system,
+/// and it also decides how right-to-left text that the user reads and writes is
+/// aligned and how the arrow keys move in it.
+pub(crate) fn set_active_language(locale: UiLocale, cx: &mut App) {
+    cx.set_global(ActiveLanguage(locale));
     let tag = locale.tag();
     if &*gpui_kit::component::locale() != tag {
         gpui_kit::component::set_locale(tag);
     }
-    gpui_kit::base::LayoutDirection::from_locale(tag).set_global(cx);
 }
 
 #[cfg(test)]
@@ -184,8 +190,10 @@ mod tests {
         out
     }
 
+    /// A new English text needs a translation in every catalog, or stays a literal
+    /// in the view until somebody translates it.
     #[test]
-    fn catalogs_parse_and_only_use_english_keys_and_arguments() {
+    fn every_catalog_has_the_english_keys_and_placeholders() {
         let english = messages(UiLocale::En);
         assert!(!english.is_empty());
         for &locale in UiLocale::ALL {
@@ -193,12 +201,40 @@ mod tests {
             FluentResource::try_new(catalog_source(locale).replace("\r\n", "\n"))
                 .unwrap_or_else(|(_, errors)| panic!("{tag}: {errors:?}"));
             assert_eq!(catalog(locale).locales.len(), 1, "{tag}: tag must parse");
-            for (key, args) in messages(locale) {
+            let translated = messages(locale);
+            let missing: Vec<_> = english
+                .keys()
+                .filter(|key| !translated.contains_key(*key))
+                .collect();
+            assert!(missing.is_empty(), "{tag}.ftl lacks {missing:?}");
+            for (key, placeholders) in translated {
                 let expected = english
                     .get(&key)
                     .unwrap_or_else(|| panic!("{tag}: {key} does not exist in en.ftl"));
-                assert_eq!(&args, expected, "{tag}: arguments of {key}");
+                assert_eq!(&placeholders, expected, "{tag}: placeholders of {key}");
                 assert!(catalog(locale).has_message(&key), "{tag}: {key}");
+            }
+        }
+    }
+
+    /// The Settings navigation cuts a label off after about 104 px at 13 px text size
+    /// in windows narrower than 1100 px. The test text system has no real glyph widths,
+    /// so this uses an average: a full em for a Chinese or Japanese character, and a
+    /// little more than half an em for a Latin one.
+    #[test]
+    fn settings_navigation_labels_fit_the_compact_width() {
+        for &locale in UiLocale::ALL {
+            for tab in crate::state::SettingsTab::ALL {
+                let label = locale.t(tab.message_key());
+                let width: f32 = label
+                    .chars()
+                    .map(|c| if c >= '\u{2e80}' { 13.0 } else { 7.2 })
+                    .sum();
+                assert!(
+                    width <= 104.0,
+                    "{}: {label:?} is about {width} px wide",
+                    locale.tag()
+                );
             }
         }
     }

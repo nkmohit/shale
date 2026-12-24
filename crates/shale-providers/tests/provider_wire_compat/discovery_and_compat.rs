@@ -182,12 +182,12 @@ async fn openai_compat_list_models_together_groq_mistral_deepseek_discovery() {
         .find(|m| m.id == "mistral-large-latest")
         .expect("mistral large");
     assert_eq!(m_large.context_window, 131_072);
-    assert!(!m_large.supports_vision);
+    assert_eq!(m_large.supports_vision, Some(false));
     let pixtral = m_models
         .iter()
         .find(|m| m.id == "pixtral-large-latest")
         .expect("pixtral");
-    assert!(pixtral.supports_vision);
+    assert_eq!(pixtral.supports_vision, Some(true));
 
     // DeepSeek
     let deepseek = build_provider(
@@ -277,9 +277,13 @@ async fn openai_compat_422_retry_deepseek_cache_usage_and_structured_reasoning_p
         match part.expect("ok") {
             StreamPart::Reasoning(r) => reasoning.push_str(&r),
             StreamPart::Text(t) => text.push_str(&t),
+            StreamPart::Refusal(r) => panic!("unexpected refusal: {r}"),
             StreamPart::Usage(u) => usage = Some(u),
             StreamPart::Finish(f) => finish = Some(f),
-            StreamPart::ToolCall { .. } => {}
+            StreamPart::TextWasReasoning
+            | StreamPart::ToolCall { .. }
+            | StreamPart::WebCitation(_)
+            | StreamPart::ReplayState { .. } => {}
         }
     }
 
@@ -302,7 +306,7 @@ async fn anthropic_and_gemini_list_models_stop_on_repeating_cursors_without_dupl
 
     let app = Router::new()
         .route(
-            "/anthropic/models",
+            "/anthropic/v1/models",
             get(move || {
                 let hits = Arc::clone(&ant_hits_srv);
                 async move {
@@ -318,7 +322,7 @@ async fn anthropic_and_gemini_list_models_stop_on_repeating_cursors_without_dupl
             }),
         )
         .route(
-            "/gemini/models",
+            "/gemini/v1beta/models",
             get(move || {
                 let hits = Arc::clone(&gem_hits_srv);
                 async move {

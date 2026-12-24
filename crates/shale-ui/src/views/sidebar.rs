@@ -17,7 +17,7 @@ use shale_core::{AppCommand, FolderId};
 use crate::actions::NewChat;
 use crate::i18n::{LocaleFormat as _, Translate as _};
 use crate::motion::{SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_EXPANDED_WIDTH, panel_spring};
-use crate::state::{AppMode, SettingsTab, SidebarDisplayRow};
+use crate::state::{AppMode, SettingsTab, SidebarDisplayRow, SidebarEmptyState};
 use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, focus_ring_shadow, tabular_mono_features,
 };
@@ -76,7 +76,7 @@ impl ShaleRootView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let p = ShalePalette::from_app(cx);
-        let l = self.state.ui_locale();
+        let l = self.state.language;
         let mono = cx.theme().mono_font_family.clone();
         let compact = self.state.compact_density;
         let row_h = if compact { px(24.) } else { px(30.) };
@@ -164,6 +164,11 @@ impl ShaleRootView {
 
         let rows = self.state.sidebar_display_rows();
         self.sync_sidebar_list_state(rows.len());
+
+        let empty_state = self
+            .state
+            .sidebar_empty_state()
+            .map(|reason| self.render_sidebar_empty_state(reason, p, cx));
 
         let view = cx.entity();
         let list_el = list(self.sidebar_list_state.clone(), move |ix, window, cx| {
@@ -262,8 +267,8 @@ impl ShaleRootView {
                                 this.state.creating_folder = !this.state.creating_folder;
                                 this.state.bump_sidebar_generation();
                                 if this.state.creating_folder {
-                                    this.new_folder_input
-                                        .update(cx, |s, cx| s.focus(window, cx));
+                                    let input = this.ensure_new_folder_input(window, cx);
+                                    input.update(cx, |s, cx| s.focus(window, cx));
                                 }
                                 cx.notify();
                             })),
@@ -285,6 +290,9 @@ impl ShaleRootView {
                             .aria_label(l.t("sidebar-filter")),
                     ),
             )
+            // Sits above the list instead of replacing it: folder rows and the new-folder
+            // input can still be present when no conversation is.
+            .children(empty_state)
             .child(
                 // Virtualized scrollable conversation list
                 div()
@@ -402,6 +410,73 @@ impl ShaleRootView {
             )
             .into_any_element()
     }
+
+    fn render_sidebar_empty_state(
+        &self,
+        reason: SidebarEmptyState,
+        p: ShalePalette,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let l = self.state.language;
+        let (id, title, hint) = match reason {
+            SidebarEmptyState::NoConversations => (
+                "sidebar-empty-state",
+                l.t("sidebar-empty"),
+                l.t("sidebar-empty-hint"),
+            ),
+            SidebarEmptyState::NoMatches => (
+                "sidebar-no-matches",
+                l.t_with(
+                    "sidebar-no-matches",
+                    &[("query", self.state.sidebar_search_query.trim().into())],
+                ),
+                l.t("sidebar-no-matches-hint"),
+            ),
+        };
+
+        v_flex()
+            .id(id)
+            .test_support()
+            .aria_label(format!("{title}. {hint}"))
+            // Laid out at the resting width and clipped by the sidebar, so the text does not
+            // rewrap on every frame while the sidebar animates open.
+            .w(px(SIDEBAR_EXPANDED_WIDTH))
+            .flex_shrink_0()
+            .px(px(16.))
+            .py(px(16.))
+            .gap(px(6.))
+            .items_center()
+            .text_center()
+            .child(
+                // A pasted query can be arbitrarily long, so cap how far it can push the list.
+                div()
+                    .w_full()
+                    .text_size(px(13.))
+                    .text_color(p.muted_foreground)
+                    .line_clamp(3)
+                    .text_ellipsis()
+                    .child(title),
+            )
+            .child(
+                div()
+                    .w_full()
+                    .text_size(px(11.5))
+                    .text_color(p.tertiary)
+                    .child(hint),
+            )
+            .when(reason == SidebarEmptyState::NoMatches, |this| {
+                this.child(
+                    Button::new("sidebar-clear-search")
+                        .outline()
+                        .xsmall()
+                        .label(l.t("sidebar-clear-search"))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.clear_sidebar_search(window, cx);
+                        })),
+                )
+            })
+            .into_any_element()
+    }
 }
 
 /// Message key for the stable id carried by [`SidebarDisplayRow::SectionHeader`].
@@ -428,7 +503,7 @@ fn render_sidebar_row(
     let p = ShalePalette::from_app(cx);
     let mono = cx.theme().mono_font_family.clone();
     let root = view.read(cx);
-    let l = root.state.ui_locale();
+    let l = root.state.language;
     let compact = root.state.compact_density;
     let row_h = if compact { px(24.) } else { px(30.) };
     let folder_h = if compact { px(24.) } else { px(28.) };
@@ -438,7 +513,7 @@ fn render_sidebar_row(
 
     match row {
         SidebarDisplayRow::CreateFolderInput => {
-            let new_folder_input = root.new_folder_input.clone();
+            let new_folder_input = root.new_folder_input().clone();
             let view_confirm = view.clone();
             let view_cancel = view.clone();
             h_flex()
@@ -529,8 +604,8 @@ fn render_sidebar_row(
                             view_add.update(cx, |this, cx| {
                                 this.state.creating_folder = true;
                                 this.state.bump_sidebar_generation();
-                                this.new_folder_input
-                                    .update(cx, |s, cx| s.focus(window, cx));
+                                let input = this.ensure_new_folder_input(window, cx);
+                                input.update(cx, |s, cx| s.focus(window, cx));
                                 cx.notify();
                             });
                         }),
@@ -551,9 +626,9 @@ fn render_sidebar_row(
             let folder_name = name.clone();
             let folder_name_for_rename = name.clone();
             let is_renaming_folder = root.state.renaming_folder_id == Some(folder_id);
-            let rename_input = root.rename_input.clone();
 
             if is_renaming_folder {
+                let rename_input = root.rename_input().clone();
                 let view_confirm = view.clone();
                 return h_flex()
                     .mx(px(6.))
@@ -689,7 +764,8 @@ fn render_sidebar_row(
                                     view_rename.update(cx, |this, cx| {
                                         this.state.renaming_conversation_id = None;
                                         this.state.renaming_folder_id = Some(folder_id);
-                                        this.rename_input.update(cx, |s, cx| {
+                                        let rename_input = this.ensure_rename_input(window, cx);
+                                        rename_input.update(cx, |s, cx| {
                                             s.set_value(folder_name_for_rename, window, cx);
                                             s.focus(window, cx);
                                         });
@@ -803,7 +879,6 @@ fn render_sidebar_row(
             let title_for_rename = conv.title.clone();
             let rel = relative_time.clone();
             let row_group: SharedString = format!("sidebar-row-grp-{row_idx}").into();
-            let rename_input = root.rename_input.clone();
             let folders_snapshot: Vec<(FolderId, String)> = if is_menu_open && !is_renaming {
                 root.state
                     .folders
@@ -815,6 +890,7 @@ fn render_sidebar_row(
             };
 
             let row_main = if is_renaming {
+                let rename_input = root.rename_input().clone();
                 let view_confirm = view.clone();
                 let view_cancel = view.clone();
                 h_flex()
@@ -916,7 +992,8 @@ fn render_sidebar_row(
                             this.state.sidebar_focused_index = Some(row_idx);
                             this.sidebar_list_focus.focus(window, cx);
                             this.state.pending_conversation_id = Some(conv_id);
-                            this.emit_command(AppCommand::SelectConversation {
+                            this.state.pending_create_request_id = None;
+                            this.emit_navigation(AppCommand::SelectConversation {
                                 conversation_id: conv_id,
                             });
                             if this.state.active_tree.as_ref().map(|t| t.conversation().id)
@@ -1098,7 +1175,8 @@ fn render_sidebar_row(
                                 view_rename.update(cx, |this, cx| {
                                     this.state.renaming_folder_id = None;
                                     this.state.renaming_conversation_id = Some(conv_id);
-                                    this.rename_input.update(cx, |s, cx| {
+                                    let rename_input = this.ensure_rename_input(window, cx);
+                                    rename_input.update(cx, |s, cx| {
                                         s.set_value(title_for_rename, window, cx);
                                         s.focus(window, cx);
                                     });
@@ -1153,25 +1231,9 @@ fn render_sidebar_row(
                         .xsmall()
                         .icon(IconName::Delete)
                         .label(l.t("delete"))
-                        .on_click(move |_, _, cx| {
+                        .on_click(move |_, window, cx| {
                             view_delete.update(cx, |this, cx| {
-                                this.state.conversations.retain(|c| c.id != conv_id);
-                                this.state.bump_sidebar_generation();
-                                if this
-                                    .state
-                                    .active_tree
-                                    .as_ref()
-                                    .is_some_and(|t| t.conversation().id == conv_id)
-                                {
-                                    this.state.active_tree = None;
-                                    this.state.invalidate_active_path_cache();
-                                    this.scroller.update(cx, |s, cx| s.reset(0, cx));
-                                }
-                                this.state.active_thread_menu_id = None;
-                                this.emit_command(AppCommand::DeleteConversation {
-                                    conversation_id: conv_id,
-                                });
-                                cx.notify();
+                                this.request_delete_conversation(conv_id, window, cx);
                             });
                         }),
                 );

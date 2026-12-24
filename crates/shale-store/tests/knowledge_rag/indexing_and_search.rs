@@ -323,6 +323,7 @@ fn line_aware_chunking_and_unicode_citation_formatting() {
             end_line: 78,
             excerpt: "fn render_utf8() { println!(\"café 🚀 日本語 — citation\"); }".into(),
             score: 0.95,
+            content_hash: String::new(),
         },
         CitedPassage {
             citation_index: 2,
@@ -332,24 +333,126 @@ fn line_aware_chunking_and_unicode_citation_formatting() {
             end_line: 10,
             excerpt: "Single-line note with multi-byte symbols: αβγδ.".into(),
             score: 0.72,
+            content_hash: String::new(),
         },
     ];
 
-    let full = format_cited_context(&passages, 2_000);
+    let full = format_cited_context(&passages, 2_000).text;
     assert!(full.contains("[1] src/engine.rs:42-78"));
     assert!(full.contains("[2] docs/spec.md:10"));
     assert!(full.contains("Cite sources inline"));
 
     // Tight max_chars budgets with multi-byte UTF-8 must never panic or exceed limit.
     for budget in [0, 1, 5, 16, 40, 120, 220, 260] {
-        let formatted = format_cited_context(&passages, budget);
+        let formatted = format_cited_context(&passages, budget).text;
         assert!(
             formatted.chars().count() <= budget,
             "budget {budget} exceeded: {} chars",
             formatted.chars().count()
         );
     }
-    assert!(format_cited_context(&[], 500).is_empty());
+    assert!(format_cited_context(&[], 500).text.is_empty());
+}
+
+/// `(citation_index, header line range)` for every passage header in a prompt block.
+fn prompt_headers(text: &str) -> Vec<(usize, String)> {
+    text.lines()
+        .filter_map(|line| {
+            let (index, location) = line.strip_prefix('[')?.split_once("] src/")?;
+            let (_, range) = location.rsplit_once(':')?;
+            Some((index.parse().ok()?, range.to_owned()))
+        })
+        .collect()
+}
+
+#[test]
+fn cited_context_reports_only_emitted_passages_with_their_real_ranges() {
+    // Forty 50-character lines per passage, with characters that grow when escaped.
+    let excerpt = (0..40)
+        .map(|n| format!("line {n:02} <T> && {}", "x".repeat(35)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(excerpt.chars().count() >= 2_000);
+    let passages: Vec<CitedPassage> = (1..=6)
+        .map(|index| CitedPassage {
+            citation_index: index,
+            folder_id: "f1".into(),
+            relative_path: format!("src/file{index}.rs"),
+            start_line: 101,
+            end_line: 140,
+            excerpt: excerpt.clone(),
+            score: 0.5,
+            content_hash: String::new(),
+        })
+        .collect();
+
+    for budget in [1_000, 3_000, 5_500, 8_000] {
+        let cited = format_cited_context(&passages, budget);
+        assert!(cited.text.chars().count() <= budget);
+        assert!(!cited.passages.is_empty() && cited.passages.len() < passages.len());
+
+        let reported: Vec<(usize, String)> = cited
+            .passages
+            .iter()
+            .map(|p| (p.citation_index, format!("{}-{}", p.start_line, p.end_line)))
+            .collect();
+        assert_eq!(prompt_headers(&cited.text), reported, "budget {budget}");
+
+        let (last, whole) = cited.passages.split_last().unwrap();
+        assert_eq!(whole, &passages[..whole.len()]);
+        if last.excerpt != excerpt {
+            assert!(last.excerpt.ends_with('…'));
+            assert_eq!(
+                last.end_line,
+                101 + last.excerpt.lines().count() - 1,
+                "range must match the shortened excerpt"
+            );
+            // The text cut never leaves a partial entity such as `&am` behind.
+            let body = cited.text.split("…\n</retrieved_document>").next().unwrap();
+            let tail = &body[body.rfind('&').unwrap()..];
+            assert!(tail.contains(';'), "split entity: {tail}");
+        }
+    }
+
+    // A small budget holds only the first few lines of the first passage.
+    assert!(format_cited_context(&passages, 1_000).passages[0].end_line < 115);
+
+    let all = format_cited_context(&passages, 100_000);
+    assert_eq!(all.passages, passages);
+}
+
+#[test]
+fn query_narrows_line_range_when_a_stored_chunk_exceeds_the_excerpt_cap() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("wide");
+    fs::create_dir_all(&root).unwrap();
+    // 30 lines of about 200 characters: one 6,000-character chunk, over the 4,000 cap.
+    let doc = (1..=30)
+        .map(|n| format!("L{n:02} zirconium {}", "y".repeat(185)))
+        .collect::<Vec<_>>()
+        .join("\n");
+    fs::write(root.join("wide.md"), &doc).unwrap();
+
+    let store = mem_store();
+    let folder = store.add_knowledge_folder("Wide", &root).unwrap();
+    assert_eq!(
+        store
+            .index_knowledge_folder(&folder.id)
+            .unwrap()
+            .chunks_written,
+        1
+    );
+
+    let result = store.query_knowledge(None, "zirconium", 5).unwrap();
+    let passage = &result.passages[0];
+    let last_line = passage.excerpt.lines().last().unwrap();
+    assert_eq!(passage.start_line, 1);
+    assert!(passage.end_line < 30);
+    assert!(
+        last_line.starts_with(&format!("L{:02} ", passage.end_line)),
+        "end_line {} does not match last excerpt line {last_line}",
+        passage.end_line
+    );
 }
 
 #[test]
@@ -571,4 +674,225 @@ fn issue_294_out_of_domain_queries_rejected_while_preserving_vector_recall() {
         .unwrap();
     assert_eq!(morph.passages.len(), 1);
     assert_eq!(morph.passages[0].relative_path, "scorer.rs");
+}
+
+#[test]
+fn cancelled_index_keeps_committed_files_and_prunes_nothing()
+-> Result<(), Box<dyn std::error::Error>> {
+    let db = tempdir()?;
+    let docs = tempdir()?;
+    let db_path = db.path().join("k.db");
+    let store = Store::open(&db_path, Arc::new(MemorySecretStore::new()))?;
+    let folder = store.add_knowledge_folder("Docs", docs.path())?;
+    fs::write(docs.path().join("zz_deleted.md"), "Obsolete appendix.\n")?;
+    store.index_knowledge_folder(&folder.id)?;
+    fs::remove_file(docs.path().join("zz_deleted.md"))?;
+    for i in 0..100 {
+        fs::write(
+            docs.path().join(format!("doc_{i:03}.md")),
+            format!("Chapter {i}.\n"),
+        )?;
+    }
+
+    // Cancel after 50 files, recording how many documents were already visible
+    // to other connections: batches are committed while the run is going.
+    let done = std::cell::Cell::new(0);
+    let committed_midway = std::cell::Cell::new(0);
+    let stats = store.index_knowledge_folder_with_control(
+        &folder.id,
+        None,
+        &shale_store::IndexControl {
+            is_cancelled: &|| done.get() >= 50,
+            on_progress: &|files_done, total| {
+                assert_eq!(total, 100);
+                done.set(files_done);
+                if files_done == 49 {
+                    let visible = store
+                        .list_indexed_files("doc_0", 200)
+                        .map_or(0, |f| f.len());
+                    committed_midway.set(visible);
+                }
+            },
+            ..Default::default()
+        },
+    )?;
+    assert!(stats.cancelled);
+    assert_eq!(stats.files_removed, 0);
+    assert_eq!(committed_midway.get(), 32);
+
+    let after_cancel = store.get_knowledge_folder(&folder.id)?;
+    let listed = store.list_indexed_files("", 200)?;
+    assert_eq!(stats.files_indexed + 1, listed.len());
+    assert_eq!(after_cancel.doc_count, listed.len() as u64);
+    assert_eq!(after_cancel.chunk_count, listed.len() as u64);
+    assert!(listed.iter().any(|f| f.relative_path == "zz_deleted.md"));
+    verify_fts_integrity(&db_path);
+
+    let resumed = store.index_knowledge_folder(&folder.id)?;
+    assert!(!resumed.cancelled);
+    assert_eq!(resumed.files_indexed, 100 - stats.files_indexed);
+    assert_eq!(resumed.files_removed, 1);
+    assert_eq!(store.get_knowledge_folder(&folder.id)?.doc_count, 100);
+    Ok(())
+}
+
+/// A run that stops halfway without reaching its end, as in a crash, must not leave
+/// searchable files in a folder that claims to have none (#461).
+#[test]
+fn folder_counts_match_the_stored_files_after_every_batch() -> Result<(), Box<dyn std::error::Error>>
+{
+    let dir = tempdir()?;
+    let (root, away) = (dir.path().join("docs"), dir.path().join("away"));
+    fs::create_dir_all(&root)?;
+    for i in 0..80 {
+        fs::write(root.join(format!("doc_{i:03}.md")), format!("Part {i}.\n"))?;
+    }
+    let store = mem_store();
+    let folder = store.add_knowledge_folder("Docs", &root)?;
+    let counts = || {
+        let folder = store.get_knowledge_folder(&folder.id).unwrap();
+        (folder.doc_count, folder.chunk_count)
+    };
+
+    let seen = std::cell::RefCell::new(Vec::new());
+    let result = store.index_knowledge_folder_with_control(
+        &folder.id,
+        None,
+        &shale_store::IndexControl {
+            on_commit: &|| {
+                seen.borrow_mut().push(counts());
+                if seen.borrow().len() == 2 {
+                    fs::rename(&root, &away).unwrap();
+                }
+            },
+            ..Default::default()
+        },
+    );
+    assert!(result.is_err(), "the folder disappeared during the run");
+    assert_eq!(*seen.borrow(), [(32, 32), (64, 64)]);
+    assert_eq!(counts(), (64, 64));
+    assert_eq!(store.list_indexed_files("", 200)?.len(), 64);
+    let folder = store.get_knowledge_folder(&folder.id)?;
+    assert_eq!(folder.last_indexed_at, None);
+    assert_eq!(folder.index_report, None);
+    Ok(())
+}
+
+#[test]
+fn files_that_cannot_be_indexed_are_reported_with_reasons() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("docs");
+    fs::create_dir_all(&root).unwrap();
+    let oversized = vec![b'x'; MAX_INDEXABLE_FILE_BYTES as usize + 1];
+    fs::write(root.join("a.md"), "the zanzibar passage\n").unwrap();
+    fs::write(root.join("unchanged.md"), "stays the same\n").unwrap();
+    fs::write(root.join("big.md"), &oversized).unwrap();
+    fs::write(root.join("blank.md"), " \n").unwrap();
+    fs::write(root.join("data.txt"), b"\x00\x01\x02\xff").unwrap();
+    fs::write(root.join("scan.pdf"), b"%PDF-1.4\nno text here\n%%EOF\n").unwrap();
+    fs::write(root.join("zero.md"), "").unwrap();
+
+    let store = mem_store();
+    let folder = store.add_knowledge_folder("docs", &root).unwrap();
+    assert!(folder.index_report.is_none());
+    let reasons = |files: &[shale_core::KnowledgeSkippedFile]| -> Vec<(String, _)> {
+        files
+            .iter()
+            .map(|f| (f.relative_path.clone(), f.reason))
+            .collect()
+    };
+
+    let first = store.index_knowledge_folder(&folder.id).unwrap();
+    assert_eq!((first.files_indexed, first.files_unchanged), (2, 0));
+    let expected: Vec<(String, _)> = [
+        ("big.md", KnowledgeSkipReason::TooLarge),
+        ("data.txt", KnowledgeSkipReason::Binary),
+        ("scan.pdf", KnowledgeSkipReason::ExtractFailed),
+        ("blank.md", KnowledgeSkipReason::Empty),
+        ("zero.md", KnowledgeSkipReason::Empty),
+    ]
+    .map(|(path, reason)| (path.to_owned(), reason))
+    .to_vec();
+    assert_eq!(reasons(&first.skipped_files), expected);
+
+    // An indexed file that outgrows the cap loses its passages, but not silently.
+    fs::write(root.join("a.md"), &oversized).unwrap();
+    let second = store.index_knowledge_folder(&folder.id).unwrap();
+    assert_eq!((second.files_unchanged, second.files_removed), (1, 1));
+    assert_eq!(second.files_skipped, 1 + second.skipped_files.len());
+    assert!(
+        second
+            .skipped_files
+            .iter()
+            .any(|f| { f.relative_path == "a.md" && f.reason == KnowledgeSkipReason::TooLarge })
+    );
+    assert!(
+        second
+            .skipped_files
+            .iter()
+            .all(|f| f.relative_path != "unchanged.md")
+    );
+    let hits = store.query_knowledge(None, "zanzibar", 5).unwrap();
+    assert!(hits.passages.is_empty());
+
+    // The report survives for the folder list.
+    let report = store.list_knowledge_folders().unwrap()[0]
+        .index_report
+        .clone()
+        .unwrap();
+    assert_eq!(report.failed_count, 6);
+    assert_eq!(report.online_only_count, 0);
+    assert!(!report.truncated);
+    assert_eq!(report.skipped_files, second.skipped_files);
+}
+
+#[test]
+fn utf16_bom_and_legacy_encoded_files_are_indexed_as_clean_text() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let text = "# Turbine manual\nCalibrate the turbine “quoted” valve.\n";
+    let utf16 = |bom: [u8; 2], to_bytes: fn(u16) -> [u8; 2]| -> Vec<u8> {
+        bom.into_iter()
+            .chain(text.encode_utf16().flat_map(to_bytes))
+            .collect()
+    };
+    let fixtures = [
+        ("utf16le.txt", utf16([0xFF, 0xFE], u16::to_le_bytes)),
+        ("utf16be.txt", utf16([0xFE, 0xFF], u16::to_be_bytes)),
+        ("utf8bom.md", [b"\xEF\xBB\xBF", text.as_bytes()].concat()),
+        (
+            "windows1252.md",
+            b"# Turbine manual\nCalibrate the turbine \x93quoted\x94 valve.\n".to_vec(),
+        ),
+    ];
+    for (name, bytes) in &fixtures {
+        fs::write(root.join(name), bytes).unwrap();
+    }
+    // Neither the NUL pattern nor a leading byte-order mark makes these text.
+    fs::write(root.join("binary.txt"), b"turbine\0\x01\x02\xFFvalve").unwrap();
+    fs::write(root.join("marked_binary.txt"), b"\xFF\xFE\x01\0\0\0\x02\0").unwrap();
+
+    let store = mem_store();
+    let folder = store.add_knowledge_folder("Manuals", root).unwrap();
+    let stats = store.index_knowledge_folder(&folder.id).unwrap();
+    assert_eq!(stats.files_indexed, fixtures.len());
+    assert_eq!(stats.files_skipped, 2);
+    // Only the legacy encoding is a guess; the others are announced by a mark.
+    assert_eq!(stats.doubtful_files, ["windows1252.md"]);
+
+    let hits = store
+        .query_knowledge(None, "calibrate turbine valve", 10)
+        .unwrap();
+    for (name, _) in &fixtures {
+        let passage = hits
+            .passages
+            .iter()
+            .find(|p| p.relative_path == *name)
+            .unwrap_or_else(|| panic!("no passage for {name}: {:?}", hits.passages));
+        assert!(
+            passage.excerpt.starts_with("# Turbine manual") && passage.excerpt.contains("“quoted”"),
+            "{name}: {:?}",
+            passage.excerpt
+        );
+    }
 }

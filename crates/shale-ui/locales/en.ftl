@@ -75,6 +75,11 @@ sidebar-unpin = Unpin
 sidebar-fork = Fork
 sidebar-open-window = Open in New Window
 sidebar-unfile = Unfile
+sidebar-empty = No conversations yet
+sidebar-empty-hint = Start one with New Chat. Your conversations will be listed here.
+sidebar-no-matches = No conversations match “{ $query }”
+sidebar-no-matches-hint = This field filters titles. To search message text, choose “Search conversations” in the Command Palette.
+sidebar-clear-search = Clear search
 
 ## Input placeholders
 
@@ -111,6 +116,7 @@ empty-arena-desc = Compare Claude, GPT, Gemini & local Llama side-by-side
 ## Settings navigation
 
 settings-label = Settings workspace
+settings-content = Settings content pane
 settings-nav-heading = SETTINGS
 settings-tab-general = General
 settings-tab-providers = Providers
@@ -127,7 +133,7 @@ settings-tab-data = Data
 general-subtitle = Composer send behavior, density, typography scale, and privacy-first updates.
 general-language = Language
 general-language-desc = Language of the interface. Parts that are not translated yet stay in English.
-general-language-system = System ({ $language })
+general-language-unreviewed = { $language } (not checked by a native speaker)
 general-send = Composer send shortcut
 general-send-desc = Choose whether Enter sends immediately or inserts a newline.
 general-send-with = { $shortcut } sends
@@ -145,10 +151,12 @@ general-auto-title-desc = Automatically summarize your first message into a shor
 general-auto-title-off = Off
 general-auto-title-active = Active model
 general-auto-title-fast = Fast utility model
+general-response-wait = Wait for a model server to respond
+general-response-wait-desc = Stop a request if the server has not started its response in this time. Slow local models may need longer. Once a response has started, 60 seconds without data still stops it.
 general-updates-label = Software updates
 general-updates = Updates
-general-updates-local = 100% local
-general-updates-local-desc = 100% local · Zero background telemetry or automatic update pings.
+general-updates-local = No update check run
+general-updates-local-desc = No background telemetry or automatic update checks.
 general-updates-check = Check for updates
 general-updates-checking = Checking GitHub releases (SHA-256 verified)...
 general-updates-current = You are up to date (Shale v{ $version } · SHA-256 verified release channel).

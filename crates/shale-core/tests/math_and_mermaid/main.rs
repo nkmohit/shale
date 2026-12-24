@@ -1,10 +1,11 @@
 use shale_core::{
-    DiagramKind, EdgeStyle, FlowDirection, LayoutGraph, MAX_MATH_DEPTH, MAX_MATH_INPUT_BYTES,
-    MAX_MATRIX_CELLS, MAX_MERMAID_EDGES, MAX_MERMAID_INPUT_BYTES, MAX_MERMAID_NESTING,
-    MAX_MERMAID_NODES, MarkdownBlockKind, MathNode, MathSegment, MatrixStyle, MermaidError,
-    NodeShape, RichBlock, find_math_spans, parse_and_layout_mermaid, parse_latex,
-    parse_latex_detailed, render_inline_math_unicode, render_latex_unicode, split_frozen_and_tail,
-    split_inline_math, split_markdown_blocks, split_rich_blocks, split_rich_frozen_and_tail,
+    DiagramKind, EdgeStyle, FlowDirection, LayoutGraph, LayoutGroup, MAX_MATH_DEPTH,
+    MAX_MATH_INPUT_BYTES, MAX_MATRIX_CELLS, MAX_MERMAID_EDGES, MAX_MERMAID_INPUT_BYTES,
+    MAX_MERMAID_NESTING, MAX_MERMAID_NODES, MarkdownBlockKind, MathNode, MathSegment, MatrixStyle,
+    MermaidError, NodeShape, RichBlock, escape_math_fences, find_math_spans,
+    parse_and_layout_mermaid, parse_latex, parse_latex_detailed, render_inline_math_unicode,
+    render_latex_unicode, split_finished_rich_blocks, split_frozen_and_tail, split_inline_math,
+    split_markdown_blocks, split_rich_blocks, split_rich_frozen_and_tail,
 };
 
 mod math;
@@ -48,11 +49,73 @@ fn assert_graph_invariants(g: &LayoutGraph) {
         assert!(node.y + node.h <= g.height + 0.01);
     }
 
+    for group in &g.groups {
+        assert!(group.x >= 0.0 && group.x + group.w <= g.width + 0.01);
+        assert!(group.y >= 0.0 && group.y + group.h <= g.height + 0.01);
+    }
+
     for edge in &g.edges {
         assert!(edge.points.len() >= 2);
         for pt in &edge.points {
             assert!(pt.x.is_finite() && pt.x >= 0.0 && pt.x <= g.width + 0.01);
             assert!(pt.y.is_finite() && pt.y >= 0.0 && pt.y <= g.height + 0.01);
+        }
+    }
+}
+
+fn is_within<'a>(g: &'a LayoutGraph, mut parent: Option<&'a str>, ancestor: &str) -> bool {
+    while let Some(id) = parent {
+        if id == ancestor {
+            return true;
+        }
+        let group = g.groups.iter().find(|group| group.id == id);
+        parent = group.and_then(|group| group.parent.as_deref());
+    }
+    false
+}
+
+/// Every node lies inside the groups it belongs to and outside all others, and groups are
+/// either nested as declared or disjoint.
+fn assert_groups_enclose_exactly_their_members(g: &LayoutGraph) {
+    type Bounds = (f32, f32, f32, f32);
+    let contains = |a: Bounds, b: Bounds| {
+        a.0 < b.0 && a.1 < b.1 && b.0 + b.2 < a.0 + a.2 && b.1 + b.3 < a.1 + a.3
+    };
+    let disjoint = |a: Bounds, b: Bounds| {
+        a.0 + a.2 <= b.0 || b.0 + b.2 <= a.0 || a.1 + a.3 <= b.1 || b.1 + b.3 <= a.1
+    };
+    for outer in &g.groups {
+        let outer_bounds = (outer.x, outer.y, outer.w, outer.h);
+        let nodes = g.nodes.iter().map(|node| {
+            let owner = g
+                .groups
+                .iter()
+                .find(|group| group.members.contains(&node.id));
+            let owner = owner.map(|group| group.id.as_str());
+            (&node.id, owner, (node.x, node.y, node.w, node.h))
+        });
+        let inner_groups = g
+            .groups
+            .iter()
+            .filter(|group| group.id != outer.id)
+            .map(|group| {
+                let bounds = (group.x, group.y, group.w, group.h);
+                (&group.id, group.parent.as_deref(), bounds)
+            });
+        for (id, parent, bounds) in nodes.chain(inner_groups) {
+            if is_within(g, parent, &outer.id) {
+                assert!(
+                    contains(outer_bounds, bounds),
+                    "`{id}` leaves `{}`",
+                    outer.id
+                );
+            } else if !is_within(g, outer.parent.as_deref(), id) {
+                assert!(
+                    disjoint(outer_bounds, bounds),
+                    "`{id}` overlaps `{}`",
+                    outer.id
+                );
+            }
         }
     }
 }

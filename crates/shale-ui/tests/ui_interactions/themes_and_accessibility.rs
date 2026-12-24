@@ -168,7 +168,12 @@ fn custom_controls_expose_focus_handles_for_keyboard_accessibility(cx: &mut Test
             v.set_mode(AppMode::Settings, window, cx);
         });
         window.render_frame(cx);
-        for id in ["cost-period-7d", "cost-period-30d", "cost-period-All"] {
+        for id in [
+            "cost-period-7d",
+            "cost-period-30d",
+            "cost-period-Month",
+            "cost-period-All",
+        ] {
             let node = window
                 .try_find(id)
                 .unwrap_or_else(|| panic!("expected cost-period chip `{id}` to be painted"));
@@ -479,4 +484,1148 @@ fn issue_57_zoom_5_percent_focus_rings_and_markdown_typography_wiring(cx: &mut T
         assert!((view.read(cx).state().line_height - 1.80).abs() < 1e-6);
     })
     .unwrap();
+}
+
+/// Renders a Markdown table inside a `Root` window with Shale's real theme and
+/// `build_markdown_style_with_typography` at `(prose_size_px, ui_font_scale)` and returns
+/// `(row_heights_px, max_row_width_px)` measured from the painted cell quads.
+fn measure_markdown_table_layout(
+    cx: &mut TestAppContext,
+    markdown: &str,
+    container_width: f32,
+    prose_size_px: f32,
+    ui_font_scale: f32,
+) -> (Vec<f32>, f32) {
+    use gpui_kit::component::text::TextView;
+    use gpui_kit::{
+        Context, IntoElement, ParentElement as _, Render, Styled as _, Window, div, rgb,
+    };
+
+    const SENTINEL_CELL_BG: u32 = 0x13_89_5B;
+
+    struct TableHarness {
+        markdown: gpui_kit::SharedString,
+        container_width: f32,
+        prose_size_px: f32,
+    }
+
+    impl Render for TableHarness {
+        fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+            let p = shale_ui::ShalePalette::from_app(cx);
+            let mut style = shale_ui::views::thread::build_markdown_style_with_typography(
+                p,
+                self.prose_size_px,
+                1.55,
+            );
+            style.table_cell = style.table_cell.bg(rgb(SENTINEL_CELL_BG));
+            div().w(px(self.container_width)).child(
+                TextView::markdown("issue-354-table", self.markdown.clone())
+                    .style(style)
+                    .selectable(true),
+            )
+        }
+    }
+
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        let dark = shale_ui::shale_dark_tokens();
+        shale_ui::apply_shale_theme_with_typography(&dark, ui_font_scale, prose_size_px, 13.0, cx);
+    });
+
+    let md: gpui_kit::SharedString = markdown.to_owned().into();
+    let handle = cx.open_window(size(px(900.), px(600.)), |window, cx| {
+        let view = cx.new(|_| TableHarness {
+            markdown: md,
+            container_width,
+            prose_size_px,
+        });
+        Root::new(view, window, cx)
+    });
+
+    // Two frames ensure Root::render sets window.rem_size(theme.font_size) and TextView
+    // settles its async/cached Markdown table layout.
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.render_frame(cx);
+        let sentinel: gpui_kit::Background = rgb(SENTINEL_CELL_BG).into();
+        let mut cell_bounds: Vec<_> = window
+            .painted_quads()
+            .into_iter()
+            .filter(|quad| quad.background == sentinel)
+            .map(|quad| quad.bounds)
+            .collect();
+        let scale_factor = window.scale_factor();
+        cell_bounds.sort_by(|a, b| {
+            a.origin
+                .y
+                .0
+                .total_cmp(&b.origin.y.0)
+                .then_with(|| a.origin.x.0.total_cmp(&b.origin.x.0))
+        });
+
+        let mut rows: Vec<(f32, f32, f32, f32)> = Vec::new();
+        for b in cell_bounds {
+            let y = b.origin.y.0 / scale_factor;
+            let h = b.size.height.0 / scale_factor;
+            let left = b.origin.x.0 / scale_factor;
+            let right = left + b.size.width.0 / scale_factor;
+            if let Some(last) = rows.last_mut()
+                && (last.0 - y).abs() < 1.0
+            {
+                last.1 = last.1.max(h);
+                last.2 = last.2.min(left);
+                last.3 = last.3.max(right);
+            } else {
+                rows.push((y, h, left, right));
+            }
+        }
+
+        let row_heights = rows.iter().map(|r| r.1).collect::<Vec<_>>();
+        let max_row_width = rows.iter().map(|r| r.3 - r.2).fold(0.0_f32, f32::max);
+        (row_heights, max_row_width)
+    })
+    .unwrap()
+}
+
+#[gpui_kit::test]
+fn issue_354_markdown_tables_preserve_short_words_and_numbers_at_140_scale(
+    cx: &mut TestAppContext,
+) {
+    // Exact metrics table from `benchmark_10k_state()` turn #9999.
+    let metrics_table = "\
+| Metric | Value | Budget | Status |
+| --- | --- | --- | --- |
+| Frame p50 | 2.1 ms | 8.3 ms | Pass |
+| RSS | 39 MB | 50 MB | Pass |
+| Row | #9999 | 10,000 | Active |";
+
+    let single_line_ref = "\
+| a | b | c | d |
+| --- | --- | --- | --- |
+| x | y | z | w |";
+
+    // Test at 100%, 140% (default 14px prose -> 19.6px rem), and 140% with max 20px prose (28px rem)
+    // inside a 600px chat column (matching 900x600 window with sidebar open).
+    for (prose_px, scale) in [(14.0_f32, 1.0_f32), (14.0, 1.4), (20.0, 1.4)] {
+        let (ref_heights, _) =
+            measure_markdown_table_layout(cx, single_line_ref, 600.0, prose_px, scale);
+        assert_eq!(ref_heights.len(), 2, "reference table must render 2 rows");
+        let single_line_h = ref_heights[0];
+
+        let (metrics_heights, _) =
+            measure_markdown_table_layout(cx, metrics_table, 600.0, prose_px, scale);
+        assert_eq!(
+            metrics_heights.len(),
+            4,
+            "metrics table must render 4 rows at prose={prose_px}, scale={scale}"
+        );
+        for (row_ix, &h) in metrics_heights.iter().enumerate() {
+            assert!(
+                (h - single_line_h).abs() <= 1.0,
+                "row {row_ix} wrapped unexpectedly at prose={prose_px}, scale={scale}: \
+                 got height {h:.1}px vs single-line {single_line_h:.1}px (all rows: {metrics_heights:?})"
+            );
+        }
+    }
+
+    // Mixed short values and long prose together at both 100% and 140% scale:
+    // short cells stay intact on a single line while the prose cell wraps cleanly.
+    let mixed_table = "\
+| Metric | Value | Budget | Notes |
+| --- | --- | --- | --- |
+| Frame p50 | 2.1 ms | 8.3 ms | Virtualized SumTree rendering keeps frame times stable across ten thousand variable height conversation turns without squeezing adjacent metric columns. |
+| Row | #9999 | 10,000 | Active |";
+
+    for scale in [1.0_f32, 1.4_f32] {
+        let (ref_heights, _) =
+            measure_markdown_table_layout(cx, single_line_ref, 600.0, 14.0, scale);
+        let single_line_h = ref_heights[0];
+
+        let (mixed_heights, _) = measure_markdown_table_layout(cx, mixed_table, 600.0, 14.0, scale);
+        assert_eq!(mixed_heights.len(), 3);
+        assert!(
+            (mixed_heights[0] - single_line_h).abs() <= 1.0,
+            "header row wrapped at scale={scale}: {mixed_heights:?} vs {single_line_h:.1}px"
+        );
+        assert!(
+            mixed_heights[1] > single_line_h + 10.0,
+            "long prose row should wrap across multiple lines at scale={scale}: {mixed_heights:?}"
+        );
+        assert!(
+            (mixed_heights[2] - single_line_h).abs() <= 1.0,
+            "short metric row (#9999 / 10,000 / Active) wrapped alongside prose column at scale={scale}: \
+             got {:.1}px vs single-line {single_line_h:.1}px",
+            mixed_heights[2]
+        );
+    }
+
+    // Genuine horizontal overflow: many short metric columns at 140% inside a narrow 500px column
+    // stay single-line and expand the scrollable row track beyond the viewport instead of
+    // splitting numbers mid-digit.
+    let wide_metrics_table = "\
+| Metric | Value | Budget | P95 | P99 | Row | Status |
+| --- | --- | --- | --- | --- | --- | --- |
+| Frame | 2.1 ms | 8.3 ms | 4.2 ms | 6.8 ms | #9999 | Active |
+| Memory | 39 MB | 50 MB | 44 MB | 48 MB | 10,000 | Pass |";
+
+    let (ref_heights_140, _) = measure_markdown_table_layout(cx, single_line_ref, 500.0, 14.0, 1.4);
+    let single_line_140 = ref_heights_140[0];
+    let (wide_heights, wide_row_width) =
+        measure_markdown_table_layout(cx, wide_metrics_table, 500.0, 14.0, 1.4);
+    assert_eq!(wide_heights.len(), 3);
+    for (row_ix, &h) in wide_heights.iter().enumerate() {
+        assert!(
+            (h - single_line_140).abs() <= 1.0,
+            "overflowing metric row {row_ix} split instead of scrolling horizontally: \
+             got {h:.1}px vs single-line {single_line_140:.1}px"
+        );
+    }
+    assert!(
+        wide_row_width > 500.0,
+        "wide metrics table should exceed 500px viewport for horizontal scrolling, got {wide_row_width:.1}px"
+    );
+
+    // Inline code and bold formatted short values/identifiers stay intact at 140% scale.
+    let formatted_table = "\
+| **Metric** | **Value** | **Budget** | **Status** |
+| --- | --- | --- | --- |
+| `Frame p50` | `2.1 ms` | `8.3 ms` | **Pass** |
+| `Row` | `#9999` | `10,000` | **Active** |";
+    let (fmt_ref_140, _) = measure_markdown_table_layout(cx, single_line_ref, 600.0, 14.0, 1.4);
+    let (fmt_heights, _) = measure_markdown_table_layout(cx, formatted_table, 600.0, 14.0, 1.4);
+    assert_eq!(fmt_heights.len(), 3);
+    for (row_ix, &h) in fmt_heights.iter().enumerate() {
+        assert!(
+            (h - fmt_ref_140[0]).abs() <= 2.0,
+            "formatted metric row {row_ix} wrapped unexpectedly at 140%: \
+             got {h:.1}px vs single-line {:.1}px (all rows: {fmt_heights:?})",
+            fmt_ref_140[0]
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn issue_354_benchmark_10k_turn_9999_table_at_900x600_with_sidebar_open_at_140_scale(
+    cx: &mut TestAppContext,
+) {
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        register_keybindings(cx);
+    });
+
+    let state = benchmark_10k_state();
+    assert!(
+        !state.sidebar_collapsed,
+        "issue #354 repro requires sidebar open at 900x600"
+    );
+
+    let captured: Arc<Mutex<Vec<AppCommand>>> = Arc::new(Mutex::new(Vec::new()));
+    let cb: CommandCallback = Arc::new(move |cmd| {
+        if let Ok(mut guard) = captured.lock() {
+            guard.push(cmd);
+        }
+    });
+
+    let mut content = None;
+    let handle = cx.open_window(size(px(900.), px(600.)), |window, cx| {
+        let view = cx.new(|cx| ShaleRootView::with_state(state, cb, window, cx));
+        content = Some(view.clone());
+        Root::new(view, window, cx)
+    });
+    let view = content.expect("root view constructed");
+
+    // Extracts `(frame_w, frame_h, header_h)` for the visible turn #9999 metrics table.
+    // The table frame is a rounded-8px 1px-bordered box whose inner top strip is the
+    // 1px-inset header row (`border_b_1`, `w == frame_w - 2`). Checking both `header_h`
+    // and `frame_h ≈ 4 * header_h` verifies that neither the header nor any of the 3 data
+    // rows wrapped onto a second line.
+    let extract_table_metrics = |window: &gpui_kit::Window| -> (f32, f32, f32) {
+        let scale_factor = window.scale_factor();
+        let quads = window.painted_quads();
+        let header_candidates: Vec<(f32, f32, f32, f32)> = quads
+            .iter()
+            .filter_map(|q| {
+                let b = q.border_widths.bottom.0 / scale_factor;
+                let t = q.border_widths.top.0 / scale_factor;
+                let w = q.bounds.size.width.0 / scale_factor;
+                let h = q.bounds.size.height.0 / scale_factor;
+                if (b - 1.0).abs() < 0.25 && t < 0.1 && w >= 250.0 && h >= 20.0 {
+                    Some((
+                        q.bounds.origin.x.0 / scale_factor,
+                        q.bounds.origin.y.0 / scale_factor,
+                        w,
+                        h,
+                    ))
+                } else {
+                    None
+                }
+            })
+            .collect();
+
+        quads
+            .iter()
+            .filter_map(|q| {
+                let r = q.corner_radii.top_left.0 / scale_factor;
+                let bw = q.border_widths.top.0 / scale_factor;
+                let fx = q.bounds.origin.x.0 / scale_factor;
+                let fy = q.bounds.origin.y.0 / scale_factor;
+                let fw = q.bounds.size.width.0 / scale_factor;
+                let fh = q.bounds.size.height.0 / scale_factor;
+                if (r - 8.0).abs() >= 0.5 || (bw - 1.0).abs() >= 0.25 || fw < 250.0 || fh < 80.0 {
+                    return None;
+                }
+                let header_h = header_candidates.iter().find_map(|&(hx, hy, hw, hh)| {
+                    if (hx - (fx + 1.0)).abs() <= 1.5
+                        && (hy - (fy + 1.0)).abs() <= 1.5
+                        && (hw - (fw - 2.0)).abs() <= 2.0
+                    {
+                        Some(hh)
+                    } else {
+                        None
+                    }
+                })?;
+                Some((fy, fw, fh, header_h))
+            })
+            .max_by(|a, b| a.0.total_cmp(&b.0))
+            .map(|(_, fw, fh, hh)| (fw, fh, hh))
+            .expect("turn #9999 metrics table frame + header row should be painted at 900x600")
+    };
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let scroller = view.read(cx).scroller().clone();
+        scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+        window.render_frame(cx);
+        window.render_frame(cx);
+
+        // 100% scale: all 4 rows of turn #9999 metrics table have uniform single-line height.
+        let (frame_w_100, frame_h_100, header_h_100) = extract_table_metrics(window);
+        assert!(
+            (400.0..=700.0).contains(&frame_w_100),
+            "expected metrics table inside 900px window with sidebar open, got width {frame_w_100:.1}px"
+        );
+        let expected_h_100 = 4.0 * header_h_100 + 1.0;
+        assert!(
+            (frame_h_100 - expected_h_100).abs() <= 4.0,
+            "turn #9999 table rows should all be single-line at 100% scale: \
+             frame_h={frame_h_100:.1}px, header_h={header_h_100:.1}px (expected ~{expected_h_100:.1}px)"
+        );
+
+        // Live switch to 140% scale (exact issue #354 repro: 900x600, sidebar open, turn #9999).
+        view.update(cx, |v, cx| {
+            v.set_ui_font_scale(1.40, cx);
+        });
+        window.render_frame(cx);
+        scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+        window.render_frame(cx);
+        window.render_frame(cx);
+
+        assert!((view.read(cx).state().ui_font_scale - 1.40).abs() < 1e-4);
+        assert!(
+            (f32::from(window.rem_size()) - 19.6).abs() < 0.05,
+            "expected 19.6px rem_size at 140% scale, got {:?}",
+            window.rem_size()
+        );
+
+        let (_frame_w_140, frame_h_140, header_h_140) = extract_table_metrics(window);
+        // Header row must scale up smoothly without wrapping to 2 lines (~73px vs ~43.5px).
+        assert!(
+            header_h_140 > header_h_100 && header_h_140 < header_h_100 * 1.55,
+            "header row wrapped at 140% scale: header_h_100={header_h_100:.1}px, header_h_140={header_h_140:.1}px"
+        );
+        // Total 4-row table frame height must equal 4 uniform single-line rows (no body row wrap).
+        let expected_h_140 = 4.0 * header_h_140 + 1.0;
+        assert!(
+            (frame_h_140 - expected_h_140).abs() <= 4.0,
+            "turn #9999 metrics table body row wrapped at 140% scale (900x600 with sidebar open): \
+             frame_h={frame_h_140:.1}px, header_h={header_h_140:.1}px (expected ~{expected_h_140:.1}px)"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn issue_351_theme_mono_and_prose_fonts_stay_resolved_across_switches_and_diffs(
+    cx: &mut TestAppContext,
+) {
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Arena;
+    let (handle, view, _) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // Toggle Arena diff mode so both markdown code blocks and Myers diff rows render.
+        if window.try_find("arena-diff-toggle").is_some() {
+            window.click("arena-diff-toggle", cx);
+            window.render_frame(cx);
+        }
+
+        let initial_mono = cx.theme().mono_font_family.clone();
+        let initial_sans = cx.theme().font_family.clone();
+        assert!(!initial_mono.is_empty());
+        assert!(!initial_sans.is_empty());
+        assert_ne!(initial_mono.as_ref(), "Helvetica");
+        assert_eq!(
+            gpui_kit::base::Theme::global(cx).tokens.typography.mono,
+            initial_mono
+        );
+        assert_eq!(
+            gpui_kit::base::Theme::global(cx).tokens.typography.sans,
+            initial_sans
+        );
+
+        // Applying a custom theme with a missing mono/prose font resolves to fallbacks
+        // and propagates to both Theme and Base typography tokens.
+        let mut missing_font_theme = shale_ui::shale_light_tokens();
+        missing_font_theme.typography.mono_font = "Nonexistent Monospace Family".into();
+        missing_font_theme.typography.sans_font = "Nonexistent Prose Family".into();
+        view.update(cx, |v, cx| {
+            v.apply_named_theme(missing_font_theme, cx);
+        });
+        window.render_frame(cx);
+
+        assert_ne!(
+            cx.theme().mono_font_family.as_ref(),
+            "Nonexistent Monospace Family"
+        );
+        assert_ne!(cx.theme().mono_font_family.as_ref(), "Helvetica");
+        assert_ne!(cx.theme().font_family.as_ref(), "Nonexistent Prose Family");
+        assert_eq!(
+            gpui_kit::base::Theme::global(cx).tokens.typography.mono,
+            cx.theme().mono_font_family
+        );
+        assert_eq!(
+            gpui_kit::base::Theme::global(cx).tokens.typography.sans,
+            cx.theme().font_family
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn issue_358_all_builtin_themes_satisfy_wcag_aa_contrast_on_composited_surfaces(
+    cx: &mut TestAppContext,
+) {
+    const WCAG_AA: f64 = 4.5;
+    const WCAG_AAA: f64 = 7.0;
+
+    let (handle, view, _) = mount_window(cx, demo_showcase_state());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let themes = shale_ui::builtin_all_themes();
+        assert_eq!(themes.len(), 8, "expected all 8 built-in themes");
+
+        for theme_tokens in themes {
+            let theme_name = theme_tokens.name.clone();
+            let is_high_contrast = shale_ui::is_high_contrast_theme_name(&theme_name);
+
+            view.update(cx, |v, cx| {
+                v.apply_named_theme(theme_tokens.clone(), cx);
+            });
+            window.render_frame(cx);
+
+            let t = cx.theme();
+            let p = shale_ui::ShalePalette::from_app(cx);
+            let surfaces = [
+                ("background", p.background),
+                ("surface/sidebar", p.surface),
+                ("elevated", p.elevated),
+                ("sidebar_hover", p.sidebar_hover),
+                ("popover", p.popover),
+                ("muted/code_bg", p.muted),
+            ];
+
+            // 1. Primary, muted, tertiary, accent, and semantic status text on every UI surface.
+            let palette_foregrounds = [
+                ("foreground", p.foreground),
+                ("muted_foreground", p.muted_foreground),
+                ("tertiary", p.tertiary),
+                ("primary", p.primary),
+                ("success", p.success),
+                ("warning", p.warning),
+                ("danger", p.danger),
+                ("info", p.info),
+            ];
+            for (fg_name, fg) in palette_foregrounds {
+                for (surf_name, surf) in surfaces {
+                    let ratio = shale_ui::hsla_contrast_ratio_over(fg, surf);
+                    assert!(
+                        ratio >= WCAG_AA,
+                        "{theme_name}: {fg_name} ({}) on {surf_name} ({}) contrast {ratio:.2}:1 < {WCAG_AA:.1}:1",
+                        shale_ui::hsla_to_core_rgba(fg),
+                        shale_ui::hsla_to_core_rgba(surf),
+                    );
+                }
+            }
+
+            // 2. JSON / inline syntax palette colors on code/card surfaces.
+            let code_surfaces = [
+                ("background", p.background),
+                ("surface", p.surface),
+                ("muted/code_bg", p.muted),
+                ("elevated", p.elevated),
+            ];
+            let palette_syntax = [
+                ("syntax_key", p.syntax_key),
+                ("syntax_string", p.syntax_string),
+                ("syntax_number", p.syntax_number),
+                ("syntax_punct", p.syntax_punct),
+            ];
+            for (tok_name, fg) in palette_syntax {
+                for (surf_name, surf) in code_surfaces {
+                    let ratio = shale_ui::hsla_contrast_ratio_over(fg, surf);
+                    assert!(
+                        ratio >= WCAG_AA,
+                        "{theme_name}: {tok_name} ({}) on {surf_name} ({}) contrast {ratio:.2}:1 < {WCAG_AA:.1}:1",
+                        shale_ui::hsla_to_core_rgba(fg),
+                        shale_ui::hsla_to_core_rgba(surf),
+                    );
+                }
+            }
+
+            // 3. HighlightTheme syntax tokens (comments, keywords, strings, etc.) on editor & code block surfaces.
+            let hl = &t.highlight_theme.style;
+            let editor_bg = hl.editor_background.unwrap_or(p.surface);
+            let highlight_surfaces = [
+                ("editor.background", editor_bg),
+                ("surface", p.surface),
+                ("muted/code_bg", p.muted),
+                ("background", p.background),
+                ("elevated", p.elevated),
+            ];
+            for token_name in [
+                "comment",
+                "comment.doc",
+                "keyword",
+                "string",
+                "function",
+                "type",
+                "number",
+                "operator",
+                "constant",
+                "variable",
+                "punctuation",
+            ] {
+                let fg = hl
+                    .syntax
+                    .style(token_name)
+                    .and_then(|s| s.color)
+                    .unwrap_or_else(|| {
+                        panic!("{theme_name}: missing highlight syntax color for `{token_name}`")
+                    });
+                for (surf_name, surf) in highlight_surfaces {
+                    let ratio = shale_ui::hsla_contrast_ratio_over(fg, surf);
+                    assert!(
+                        ratio >= WCAG_AA,
+                        "{theme_name}: highlight `{token_name}` ({}) on {surf_name} ({}) contrast {ratio:.2}:1 < {WCAG_AA:.1}:1",
+                        shale_ui::hsla_to_core_rgba(fg),
+                        shale_ui::hsla_to_core_rgba(surf),
+                    );
+                }
+            }
+
+            // 4. Diff text on its translucent tint, composited over the surface the view paints
+            // behind it: the artifact pane uses `surface`, Arena columns use `background`.
+            for (base_name, base) in [
+                ("artifact/surface", p.surface),
+                ("arena/background", p.background),
+            ] {
+                for (row_name, row) in [
+                    ("added", p.diff_row_colors(p.success, base)),
+                    ("removed", p.diff_row_colors(p.danger, base)),
+                    ("active hunk", p.active_hunk_colors(base)),
+                ] {
+                    assert!(row.tint.a < 1.0, "{theme_name}: {row_name} tint is opaque");
+                    let painted = base.blend(row.tint);
+                    for (text_name, text) in [
+                        ("accent text", row.accent_text),
+                        ("line number", row.muted_text),
+                        ("content", p.foreground),
+                    ] {
+                        let ratio = shale_ui::hsla_contrast_ratio_over(text, painted);
+                        assert!(
+                            ratio >= WCAG_AA,
+                            "{theme_name}: {row_name} {text_name} ({}) on {base_name} tint ({}) contrast {ratio:.2}:1 < {WCAG_AA:.1}:1",
+                            shale_ui::hsla_to_core_rgba(text),
+                            shale_ui::hsla_to_core_rgba(painted),
+                        );
+                    }
+                }
+            }
+
+            // 5. Find-in-chat text on the inactive match highlight, over an assistant message,
+            // a user message and a code block, and warning text on its own tints.
+            for (surf_name, base) in [
+                ("background", p.background),
+                ("surface", p.surface),
+                ("popover", p.popover),
+                ("muted/code_bg", p.muted),
+            ] {
+                let mut pairs = vec![("find match", p.foreground, p.find_match_tint())];
+                for opacity in [0.10, 0.12, 0.14] {
+                    pairs.push(("warning badge", p.warning_on_tint, p.warning_tint(opacity)));
+                    // Secondary line of the command palette's "no match" notice.
+                    pairs.push(("warning notice", p.muted_foreground, p.warning_tint(opacity)));
+                }
+                for (pair_name, text, tint) in pairs {
+                    let painted = base.blend(tint);
+                    let ratio = shale_ui::hsla_contrast_ratio_over(text, painted);
+                    assert!(
+                        ratio >= WCAG_AA,
+                        "{theme_name}: {pair_name} text ({}) on {surf_name} tint ({}) contrast {ratio:.2}:1 < {WCAG_AA:.1}:1",
+                        shale_ui::hsla_to_core_rgba(text),
+                        shale_ui::hsla_to_core_rgba(painted),
+                    );
+                }
+            }
+
+            // 6. Primary fill and semantic tag foregrounds on their filled backgrounds. Filled
+            // danger buttons read the separate `button_danger*` tokens, which are not covered here.
+            for (pair_name, fg, bg) in [
+                ("primary_foreground/primary", t.primary_foreground, t.primary),
+                ("success_foreground/success", t.success_foreground, t.success),
+                ("warning_foreground/warning", t.warning_foreground, t.warning),
+                ("danger_foreground/danger", t.danger_foreground, t.danger),
+                ("info_foreground/info", t.info_foreground, t.info),
+            ] {
+                let ratio = shale_ui::hsla_contrast_ratio_over(fg, bg);
+                assert!(
+                    ratio >= WCAG_AA,
+                    "{theme_name}: {pair_name} ({} on {}) contrast {ratio:.2}:1 < {WCAG_AA:.1}:1",
+                    shale_ui::hsla_to_core_rgba(fg),
+                    shale_ui::hsla_to_core_rgba(bg),
+                );
+            }
+
+            // 7. High-contrast themes preserve WCAG AAA primary text & border contrast.
+            if is_high_contrast {
+                for (surf_name, surf) in surfaces {
+                    let ratio = shale_ui::hsla_contrast_ratio_over(p.foreground, surf);
+                    assert!(
+                        ratio >= WCAG_AAA,
+                        "{theme_name}: high-contrast foreground on {surf_name} contrast {ratio:.2}:1 < {WCAG_AAA:.1}:1"
+                    );
+                }
+                let border_ratio = shale_ui::hsla_contrast_ratio_over(p.border, p.background);
+                assert!(
+                    border_ratio >= WCAG_AA,
+                    "{theme_name}: high-contrast border on background contrast {border_ratio:.2}:1 < {WCAG_AA:.1}:1"
+                );
+                for (surf_name, surf) in surfaces {
+                    let ratio = shale_ui::hsla_contrast_ratio_over(p.input_border, surf);
+                    assert!(
+                        ratio >= WCAG_AA,
+                        "{theme_name}: text field border on {surf_name} contrast {ratio:.2}:1 < {WCAG_AA:.1}:1"
+                    );
+                }
+                let primary_fg_ratio =
+                    shale_ui::hsla_contrast_ratio_over(p.primary_foreground, p.primary);
+                assert!(
+                    primary_fg_ratio >= WCAG_AAA,
+                    "{theme_name}: high-contrast primary_foreground on primary contrast {primary_fg_ratio:.2}:1 < {WCAG_AAA:.1}:1"
+                );
+            }
+        }
+    })
+    .unwrap();
+}
+
+fn assert_all_controls_have_distinct_names(
+    controls: &[gpui_kit::test::ElementSnapshot],
+    expected_role: gpui_kit::Role,
+    context: &str,
+) {
+    let mut seen = std::collections::HashSet::new();
+    for control in controls {
+        assert_eq!(
+            control.role(),
+            Some(expected_role),
+            "{context}: expected role {expected_role:?} for {:?}",
+            control.path()
+        );
+        let label = control
+            .label()
+            .map(str::trim)
+            .filter(|label| !label.is_empty())
+            .unwrap_or_else(|| {
+                panic!(
+                    "{context}: control {:?} with role {expected_role:?} is missing an accessible name",
+                    control.path()
+                )
+            });
+        assert!(
+            seen.insert(label.to_owned()),
+            "{context}: duplicate accessible name {label:?} on {:?}",
+            control.path()
+        );
+    }
+}
+
+#[gpui_kit::test]
+fn issue_365_settings_switches_expose_accessible_names_and_keyboard_state(cx: &mut TestAppContext) {
+    use gpui_kit::test::TestQueryExt as _;
+
+    let (handle, view, _) = mount_window(cx, demo_showcase_state());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // 1. Open Settings -> General and verify every rendered switch has a distinct,
+        // non-empty accessible name and exposes its current toggled state.
+        window.click("sidebar-settings", cx);
+        window.click("settings-nav-General", cx);
+        window.render_frame(cx);
+
+        let general_switches = window.find_all_by_role(gpui_kit::Role::Switch);
+        assert_eq!(
+            general_switches.len(),
+            3,
+            "expected all 3 Settings -> General switches to be observed"
+        );
+        assert_all_controls_have_distinct_names(
+            &general_switches,
+            gpui_kit::Role::Switch,
+            "Settings -> General",
+        );
+
+        let expected_general = [
+            (
+                "general-compact-density",
+                "Compact row density",
+                view.read(cx).state().compact_density,
+            ),
+            (
+                "general-perf-chip",
+                "Show live performance chip in title bar",
+                view.read(cx).state().show_perf_chip,
+            ),
+            (
+                "general-show-timestamps",
+                "Show message timestamps",
+                view.read(cx).state().show_timestamps,
+            ),
+        ];
+
+        for (id, expected_label, expected_checked) in expected_general {
+            let by_id = window.find(id);
+            assert_eq!(by_id.role(), Some(gpui_kit::Role::Switch));
+            assert_eq!(by_id.label(), Some(expected_label));
+            assert_eq!(by_id.checked(), Some(expected_checked));
+
+            let by_label = window.find_by_label(expected_label);
+            assert_eq!(by_label.path(), by_id.path());
+            assert_eq!(by_label.checked(), Some(expected_checked));
+        }
+
+        // Verify keyboard toggling updates both model state and the accessibility tree.
+        let initial_compact = view.read(cx).state().compact_density;
+        window.click("general-compact-density", cx);
+        assert_eq!(view.read(cx).state().compact_density, !initial_compact);
+        assert_eq!(
+            window.find_by_label("Compact row density").checked(),
+            Some(!initial_compact)
+        );
+        window.press("space", cx);
+        assert_eq!(view.read(cx).state().compact_density, initial_compact);
+        assert_eq!(
+            window.find_by_label("Compact row density").checked(),
+            Some(initial_compact)
+        );
+        window.press("enter", cx);
+        assert_eq!(view.read(cx).state().compact_density, !initial_compact);
+        assert_eq!(
+            window.find_by_label("Compact row density").checked(),
+            Some(!initial_compact)
+        );
+
+        // Toggle remaining General switches via keyboard and confirm accessibility state updates.
+        let initial_perf = view.read(cx).state().show_perf_chip;
+        window.click("general-perf-chip", cx);
+        assert_eq!(
+            window
+                .find_by_label("Show live performance chip in title bar")
+                .checked(),
+            Some(!initial_perf)
+        );
+        window.press("space", cx);
+        assert_eq!(view.read(cx).state().show_perf_chip, initial_perf);
+        assert_eq!(
+            window
+                .find_by_label("Show live performance chip in title bar")
+                .checked(),
+            Some(initial_perf)
+        );
+
+        let initial_timestamps = view.read(cx).state().show_timestamps;
+        window.click("general-show-timestamps", cx);
+        assert_eq!(
+            window.find_by_label("Show message timestamps").checked(),
+            Some(!initial_timestamps)
+        );
+        window.press("space", cx);
+        assert_eq!(view.read(cx).state().show_timestamps, initial_timestamps);
+        assert_eq!(
+            window.find_by_label("Show message timestamps").checked(),
+            Some(initial_timestamps)
+        );
+
+        // 2. Audit switches on every Settings tab so no unlabeled switch slips through. The match
+        // is exhaustive, so a new tab must state how many switches it is expected to show.
+        for &tab in SettingsTab::ALL {
+            let min_switches = match tab {
+                SettingsTab::General => 3,
+                SettingsTab::Appearance | SettingsTab::Data => 2,
+                SettingsTab::Mcp
+                | SettingsTab::Prompts
+                | SettingsTab::Keybindings
+                | SettingsTab::UsageCost => 1,
+                SettingsTab::Providers | SettingsTab::Presets => 0,
+            };
+            view.update(cx, |v, cx| {
+                v.state.settings_tab = tab;
+                cx.notify();
+            });
+            window.render_frame(cx);
+            let switches = window.find_all_by_role(gpui_kit::Role::Switch);
+            assert!(
+                switches.len() >= min_switches,
+                "expected at least {min_switches} switches on Settings::{tab:?}, got {}",
+                switches.len()
+            );
+            assert_all_controls_have_distinct_names(
+                &switches,
+                gpui_kit::Role::Switch,
+                &format!("Settings::{tab:?}"),
+            );
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn issue_365_inspector_sliders_and_switches_expose_accessible_names_and_keyboard_values(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::test::TestQueryExt as _;
+
+    let mut state = demo_showcase_state();
+    state.inspector_collapsed = false;
+    let (handle, view, _) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // 1. Every inspector parameter slider must expose a distinct, non-empty accessible name,
+        // Slider role, and numeric value matching its model state.
+        let sliders = window.find_all_by_role(gpui_kit::Role::Slider);
+        assert_eq!(
+            sliders.len(),
+            2,
+            "expected Temperature and Top-p sliders in inspector"
+        );
+        assert_all_controls_have_distinct_names(
+            &sliders,
+            gpui_kit::Role::Slider,
+            "Chat Inspector",
+        );
+
+        let temp_entity_id = view.read(cx).temp_slider().entity_id();
+        let top_p_entity_id = view.read(cx).top_p_slider().entity_id();
+
+        let temp_before = view.read(cx).temp_slider().read(cx).value().end() as f64;
+        let top_p_before = view.read(cx).top_p_slider().read(cx).value().end() as f64;
+
+        let temp_snap = window.find(("slider", temp_entity_id));
+        assert_eq!(temp_snap.role(), Some(gpui_kit::Role::Slider));
+        assert_eq!(temp_snap.label(), Some("Temperature"));
+        assert!(
+            (temp_snap
+                .numeric_value()
+                .expect("Temperature numeric value")
+                - temp_before)
+                .abs()
+                < 1e-4
+        );
+        assert_eq!(window.find_by_label("Temperature").path(), temp_snap.path());
+
+        let top_p_snap = window.find(("slider", top_p_entity_id));
+        assert_eq!(top_p_snap.role(), Some(gpui_kit::Role::Slider));
+        assert_eq!(top_p_snap.label(), Some("Top-p"));
+        assert!(
+            (top_p_snap.numeric_value().expect("Top-p numeric value") - top_p_before).abs() < 1e-4
+        );
+        assert_eq!(window.find_by_label("Top-p").path(), top_p_snap.path());
+
+        // 2. Tab-focus each slider and step it with arrow keys; verify both the model value and
+        // the accessibility tree's numeric value update.
+        let focus_slider_by_label = |label: &str, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
+            for _ in 0..200 {
+                window.focus_next(cx);
+                window.render_frame(cx);
+                if window.find_by_label(label).focused() == Some(true) {
+                    return;
+                }
+            }
+            panic!("could not reach slider {label:?} via keyboard focus traversal");
+        };
+
+        focus_slider_by_label("Temperature", window, cx);
+        window.press("right", cx);
+        let temp_after_inc = view.read(cx).temp_slider().read(cx).value().end() as f64;
+        assert!(
+            (temp_after_inc - (temp_before + 0.05)).abs() < 1e-3,
+            "expected Temperature to step +0.05 from {temp_before} via Right arrow, got {temp_after_inc}"
+        );
+        let temp_a11y_after_inc = window
+            .find_by_label("Temperature")
+            .numeric_value()
+            .expect("updated Temperature numeric value");
+        assert!((temp_a11y_after_inc - temp_after_inc).abs() < 1e-4);
+
+        window.press("left", cx);
+        let temp_after_dec = view.read(cx).temp_slider().read(cx).value().end() as f64;
+        assert!((temp_after_dec - temp_before).abs() < 1e-3);
+        assert!(
+            (window
+                .find_by_label("Temperature")
+                .numeric_value()
+                .expect("restored Temperature numeric value")
+                - temp_after_dec)
+                .abs()
+                < 1e-4
+        );
+
+        focus_slider_by_label("Top-p", window, cx);
+        window.press("left", cx);
+        let top_p_after_dec = view.read(cx).top_p_slider().read(cx).value().end() as f64;
+        assert!(
+            (top_p_after_dec - (top_p_before - 0.01)).abs() < 1e-3,
+            "expected Top-p to step -0.01 from {top_p_before} via Left arrow, got {top_p_after_dec}"
+        );
+        let top_p_a11y_after_dec = window
+            .find_by_label("Top-p")
+            .numeric_value()
+            .expect("updated Top-p numeric value");
+        assert!((top_p_a11y_after_dec - top_p_after_dec).abs() < 1e-4);
+
+        // 3. Every Switch rendered in the Chat + Inspector view (including knowledge folder and
+        // MCP server switches) must also have a distinct, non-empty accessible name.
+        let inspector_switches = window.find_all_by_role(gpui_kit::Role::Switch);
+        assert!(
+            !inspector_switches.is_empty(),
+            "expected inspector knowledge/MCP switches to be rendered"
+        );
+        assert_all_controls_have_distinct_names(
+            &inspector_switches,
+            gpui_kit::Role::Switch,
+            "Chat + Inspector",
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn issue_365_same_named_folders_and_servers_show_and_announce_distinct_names(
+    cx: &mut TestAppContext,
+) {
+    use gpui_kit::test::TestQueryExt as _;
+
+    let mut state = demo_showcase_state();
+    state.inspector_collapsed = false;
+    let docs = state.knowledge_folders[0].clone();
+    // The engine sends canonical absolute roots, which the Inspector must not reveal.
+    for path in ["/home/alice/work/notes", "/home/alice/personal/notes"] {
+        let mut folder = docs.clone();
+        folder.id = path.into();
+        folder.name = "notes".into();
+        folder.path = path.into();
+        state.knowledge_folders.push(folder);
+    }
+    let first_server = state.mcp_servers[0].clone();
+    state.mcp_servers.truncate(1);
+    for id in ["memory", "memory-2"] {
+        let mut server = first_server.clone();
+        server.0.id = id.into();
+        server.0.name = "Memory".into();
+        state.mcp_servers.push(server);
+    }
+    let (handle, view, _) = mount_window(cx, state);
+
+    let folders = ["docs", "notes (work)", "notes (personal)"];
+    let servers = ["filesystem", "Memory (1)", "Memory (2)"];
+    cx.update_window(handle.into(), |_, window, cx| {
+        for (tab, switch_id, prefix, names) in [
+            (
+                None,
+                "inspector-knowledge-switch",
+                "Enable knowledge folder",
+                folders,
+            ),
+            (None, "inspector-mcp-switch", "Enable MCP server", servers),
+            (
+                Some(SettingsTab::Data),
+                "settings-knowledge-toggle",
+                "Enable knowledge folder",
+                folders,
+            ),
+            (
+                Some(SettingsTab::Mcp),
+                "settings-mcp-switch",
+                "Enable MCP server",
+                servers,
+            ),
+        ] {
+            window.render_frame(cx);
+            if let Some(tab) = tab {
+                if window.try_find("settings-nav-General").is_none() {
+                    window.click("sidebar-settings", cx);
+                }
+                view.update(cx, |v, cx| {
+                    v.state.settings_tab = tab;
+                    cx.notify();
+                });
+                window.render_frame(cx);
+            }
+
+            let painted: Vec<String> = gpui_kit::base::test_support::texts(window)
+                .iter()
+                .map(|text| text.text().trim_end_matches('/').to_owned())
+                .collect();
+            for (idx, name) in names.into_iter().enumerate() {
+                assert_eq!(
+                    window.find((switch_id, idx)).label(),
+                    Some(format!("{prefix} {name}").as_str()),
+                    "{switch_id} {idx}"
+                );
+                assert!(
+                    painted.iter().any(|text| text == name),
+                    "{switch_id} {idx}: {name:?} is announced but not shown in {painted:?}"
+                );
+            }
+            let switches = window.find_all_by_role(gpui_kit::Role::Switch);
+            assert_all_controls_have_distinct_names(&switches, gpui_kit::Role::Switch, switch_id);
+            for switch in &switches {
+                let label = switch.label().unwrap_or_default();
+                assert!(
+                    !label.contains("alice"),
+                    "{switch_id}: {label:?} reveals the full path"
+                );
+            }
+        }
+    })
+    .unwrap();
+}
+
+fn imported_theme_549() -> shale_core::ShaleThemeTokens {
+    let mut theme = shale_core::ShaleThemeTokens::shale_dark();
+    theme.name = "My Imported Theme".into();
+    theme.background = shale_core::RgbaColor::rgb(0x2E, 0x34, 0x40);
+    theme
+}
+
+fn themes_event_549() -> CoreEvent {
+    CoreEvent::ThemesImported {
+        themes: vec![
+            shale_core::ShaleThemeTokens::gruvbox_dark(),
+            imported_theme_549(),
+        ],
+    }
+}
+
+fn preferences_event_549(theme_name: &str, is_dark: bool) -> CoreEvent {
+    CoreEvent::PreferencesLoaded {
+        preferences: shale_core::AppPreferences {
+            active_theme_name: theme_name.into(),
+            is_dark,
+            ..Default::default()
+        },
+    }
+}
+
+#[gpui_kit::test]
+fn issue_549_imported_theme_is_restored_in_either_event_order(cx: &mut TestAppContext) {
+    let imported_bg = shale_ui::theme::core_rgba_to_hsla(imported_theme_549().background);
+    let preferences = || preferences_event_549("My Imported Theme", true);
+    for events in [
+        [preferences(), themes_event_549()],
+        [themes_event_549(), preferences()],
+    ] {
+        let (handle, view, _) = mount_window(cx, shale_ui::ShaleUiState::default());
+        cx.update_window(handle.into(), |_, window, cx| {
+            assert_ne!(cx.theme().background, imported_bg);
+            for event in events {
+                view.update(cx, |v, cx| v.apply_core_event(event, window, cx));
+            }
+            assert_eq!(cx.theme().background, imported_bg);
+            assert_eq!(
+                view.read(cx).state().effective_theme().name,
+                "My Imported Theme"
+            );
+        })
+        .unwrap();
+    }
+}
+
+#[gpui_kit::test]
+fn issue_549_unavailable_theme_falls_back_to_matching_builtin(cx: &mut TestAppContext) {
+    let (handle, view, _) = mount_window(cx, shale_ui::ShaleUiState::default());
+    cx.update_window(handle.into(), |_, window, cx| {
+        let event = preferences_event_549("Gone Theme", false);
+        view.update(cx, |v, cx| v.apply_core_event(event, window, cx));
+        assert!(!cx.theme().is_dark());
+        let state = view.read(cx).state();
+        assert_eq!(state.effective_theme().name, "Shale Light");
+        // The saved choice is kept, so it returns once the theme is readable again.
+        assert_eq!(state.active_theme_name, "Gone Theme");
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn issue_549_new_window_inherits_the_global_theme(cx: &mut TestAppContext) {
+    let (first, view, _) = mount_window(cx, shale_ui::ShaleUiState::default());
+    cx.update_window(first.into(), |_, window, cx| {
+        let event = preferences_event_549("Shale Light", false);
+        view.update(cx, |v, cx| v.apply_core_event(event, window, cx));
+        assert!(!cx.theme().is_dark());
+    })
+    .unwrap();
+
+    let mut secondary_state = shale_ui::ShaleUiState::default();
+    secondary_state.multi_window_scoped = true;
+    secondary_state.inherit_global_theme = true;
+    let (second, second_view, _) = mount_window(cx, secondary_state);
+    cx.update_window(second.into(), |_, window, cx| {
+        assert!(
+            !cx.theme().is_dark(),
+            "opening a window must not restyle the app"
+        );
+
+        // Preferences naming a theme this window has not received yet must not reset it either.
+        let event = preferences_event_549("My Imported Theme", true);
+        second_view.update(cx, |v, cx| v.apply_core_event(event, window, cx));
+        assert!(!cx.theme().is_dark());
+
+        second_view.update(cx, |v, cx| {
+            v.apply_core_event(themes_event_549(), window, cx);
+        });
+        assert_eq!(
+            cx.theme().background,
+            shale_ui::theme::core_rgba_to_hsla(imported_theme_549().background)
+        );
+    })
+    .unwrap();
+}
+
+#[test]
+fn issue_549_core_and_ui_agree_on_builtin_theme_names() {
+    for theme in shale_ui::theme::builtin_all_themes() {
+        assert!(
+            shale_core::is_builtin_theme_name(&theme.name),
+            "{}",
+            theme.name
+        );
+    }
+    assert!(!shale_core::is_builtin_theme_name("My Imported Theme"));
 }

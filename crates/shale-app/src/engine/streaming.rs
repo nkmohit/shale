@@ -1,19 +1,59 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
 
+use futures::StreamExt as _;
 use shale_core::{
     ConversationId, ConversationTree, CoreEvent, Message, MessageId, MessageStatus, ToolCallRecord,
+    move_text_to_reasoning,
 };
-use tokio::sync::{Mutex as AsyncMutex, watch};
+use shale_providers::CoalescedStream;
+use tokio::sync::{Mutex as AsyncMutex, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::mcp::upsert_tool_call_record;
+use super::scheduler::BackgroundTaskKey;
+use super::stream_recovery::recover_panicked_stream;
 use super::tree_cache::reconcile_orphaned_streaming_messages;
 use super::*;
 
+/// Identifies one streaming run.
+///
+/// **Continue** starts a second run for the same message, so the message id alone
+/// cannot tell whether a registry entry belongs to the run that is cleaning up.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) struct StreamRun(u64);
+
+/// Longest wait after Stop for text that the provider stream still holds.
+const STOP_DRAIN_TIMEOUT: Duration = Duration::from_millis(250);
+
+/// Returns the next event of a response, or `None` at its end.
+///
+/// After Stop, the provider stream ends by itself with
+/// [`ProviderError::Cancelled`](shale_providers::ProviderError::Cancelled). It is
+/// read up to that point, because it first releases text that was still in the
+/// coalescing window or waiting for the end of a `</think>` tag.
+pub(super) async fn next_stream_event(
+    stream: &mut CoalescedStream,
+    cancel: &CancellationToken,
+) -> Option<<CoalescedStream as futures::Stream>::Item> {
+    if !cancel.is_cancelled() {
+        tokio::select! {
+            biased;
+            () = cancel.cancelled() => {}
+            item = stream.next() => return item,
+        }
+    }
+    tokio::time::timeout(STOP_DRAIN_TIMEOUT, stream.next())
+        .await
+        .ok()
+        .flatten()
+}
+
 /// Live in-memory state for an actively streaming assistant message.
 pub(super) struct ActiveStream {
+    run: StreamRun,
     message_id: MessageId,
     pub(super) cancel: CancellationToken,
     pub(super) done_tx: watch::Sender<bool>,
@@ -37,7 +77,13 @@ pub(super) struct StreamRegistry {
     pub(super) active: HashMap<ConversationId, ActiveStream>,
     pub(super) last_terminal: HashMap<ConversationId, TerminalStreamSnapshot>,
     pub(super) deleted_conversations: HashSet<ConversationId>,
+    /// How often each conversation was deleted, see [`EngineState::deletion_count`].
+    deletion_counts: HashMap<ConversationId, u64>,
+    /// Replies of deleted conversations whose stream did not stop in time. Their late events
+    /// must not reach the conversation, not even after it was imported again.
+    abandoned_replies: HashSet<MessageId>,
     next_terminal_seq: u64,
+    next_run: u64,
 }
 
 impl StreamRegistry {
@@ -46,7 +92,35 @@ impl StreamRegistry {
             active: HashMap::new(),
             last_terminal: HashMap::new(),
             deleted_conversations: HashSet::new(),
+            deletion_counts: HashMap::new(),
+            abandoned_replies: HashSet::new(),
             next_terminal_seq: 0,
+            next_run: 0,
+        }
+    }
+
+    /// Overlays the live (or just finished) stream message onto a possibly older snapshot.
+    fn overlay_onto_tree(&self, conversation_id: ConversationId, tree: &mut ConversationTree) {
+        if let Some(active) = self.active.get(&conversation_id)
+            && let Some(msg) = tree.get_mut(active.message_id)
+        {
+            msg.content.clone_from(&active.content);
+            msg.reasoning.clone_from(&active.reasoning);
+            msg.tool_calls.clone_from(&active.tool_calls);
+            msg.status = MessageStatus::Streaming;
+        } else if let Some(term) = self.last_terminal.get(&conversation_id)
+            && let Some(msg) = tree.get_mut(term.message.id)
+            && msg.status.is_in_progress()
+        {
+            msg.content.clone_from(&term.message.content);
+            msg.reasoning.clone_from(&term.message.reasoning);
+            msg.reasoning_origin
+                .clone_from(&term.message.reasoning_origin);
+            msg.tool_calls.clone_from(&term.message.tool_calls);
+            msg.citations.clone_from(&term.message.citations);
+            msg.usage = term.message.usage;
+            msg.latency = term.message.latency;
+            msg.status = term.message.status.clone();
         }
     }
 
@@ -72,14 +146,53 @@ impl StreamRegistry {
 pub(super) struct ActiveStreamGuard {
     pub(super) state: Arc<EngineState>,
     pub(super) conversation_id: ConversationId,
-    pub(super) message_id: MessageId,
+    pub(super) run: StreamRun,
     pub(super) done_tx: watch::Sender<bool>,
+    /// The message as it was when streaming began, used to rebuild it after a panic.
+    pub(super) initial_message: Message,
+    pub(super) suppress_events: Arc<AtomicBool>,
+    pub(super) persist_lock: Arc<AsyncMutex<()>>,
+}
+
+impl ActiveStreamGuard {
+    /// Settles the message after a panic, unless it was already finished.
+    ///
+    /// Without this the message would stay in its streaming state until restart.
+    /// The registry entry is kept until then so that a follow-up command still
+    /// waits for this message to settle.
+    fn finish_after_panic(&self, runtime: &tokio::runtime::Handle) {
+        let state = Arc::clone(&self.state);
+        let run = self.run;
+        let mut message = self.initial_message.clone();
+        let was_live = state.copy_active_stream_into(&mut message);
+        let suppress_events = Arc::clone(&self.suppress_events);
+        let persist_lock = Arc::clone(&self.persist_lock);
+        let done_tx = self.done_tx.clone();
+        runtime.spawn(async move {
+            recover_panicked_stream(
+                &state,
+                &mut message,
+                was_live,
+                &suppress_events,
+                &persist_lock,
+            )
+            .await;
+            state.remove_active_stream(message.conversation_id, run);
+            let _ = done_tx.send(true);
+        });
+    }
 }
 
 impl Drop for ActiveStreamGuard {
     fn drop(&mut self) {
+        if std::thread::panicking()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            self.finish_after_panic(&runtime);
+            return;
+        }
         self.state
-            .remove_active_stream(self.conversation_id, self.message_id);
+            .remove_active_stream(self.conversation_id, self.run);
         let _ = self.done_tx.send(true);
     }
 }
@@ -103,6 +216,17 @@ pub(super) fn dispatch_stop_generation(
     state.enqueue_conversation_task(conversation_id, async move {
         reconcile_orphaned_streaming_messages(&s, conversation_id, message_id).await;
     });
+
+    // With no reply to stop, Stop applies to the background work of this conversation. This comes
+    // after the reconcile step, which would otherwise cancel a turn released by the compaction.
+    state.stop_compaction(conversation_id);
+    if state.cancel_background_task(BackgroundTaskKey::RegenerateTitle(conversation_id)) {
+        state.notify(
+            NotificationLevel::Info,
+            "Title Regeneration Stopped",
+            "Generating a new title was stopped.",
+        );
+    }
 }
 
 impl EngineState {
@@ -111,6 +235,34 @@ impl EngineState {
             .lock()
             .ok()
             .map_or(0, |reg| reg.next_terminal_seq)
+    }
+
+    pub(super) fn has_active_stream(&self, conversation_id: ConversationId) -> bool {
+        self.streams
+            .lock()
+            .is_ok_and(|reg| reg.active.contains_key(&conversation_id))
+    }
+
+    /// Returns the assistant message currently being streamed into `conversation_id`, if any.
+    pub(super) fn active_stream_message_id(
+        &self,
+        conversation_id: ConversationId,
+    ) -> Option<MessageId> {
+        let reg = self.streams.lock().ok()?;
+        reg.active
+            .get(&conversation_id)
+            .map(|active| active.message_id)
+    }
+
+    /// Final state of a recently finished stream message, if it is still retained.
+    pub(super) fn terminal_message(
+        &self,
+        conversation_id: ConversationId,
+        message_id: MessageId,
+    ) -> Option<Message> {
+        let reg = self.streams.lock().ok()?;
+        let message = &reg.last_terminal.get(&conversation_id)?.message;
+        (message.id == message_id && !message.status.is_in_progress()).then(|| message.clone())
     }
 
     pub(super) fn cancel_conversation_stream(
@@ -141,6 +293,7 @@ impl EngineState {
             };
             if mark_deleted {
                 reg.deleted_conversations.insert(conversation_id);
+                *reg.deletion_counts.entry(conversation_id).or_insert(0) += 1;
                 reg.last_terminal.remove(&conversation_id);
             }
             match reg.active.get(&conversation_id) {
@@ -149,7 +302,7 @@ impl EngineState {
                         active.suppress_events.store(true, Ordering::SeqCst);
                     }
                     active.cancel.cancel();
-                    Some((active.message_id, active.done_tx.subscribe()))
+                    Some((active.run, active.message_id, active.done_tx.subscribe()))
                 }
                 _ => None,
             }
@@ -158,7 +311,7 @@ impl EngineState {
         self.mcp
             .cancel_pending_for_conversation(conversation_id, cancel_reason);
 
-        if let Some((mid, mut done_rx)) = waiter {
+        if let Some((run, mid, mut done_rx)) = waiter {
             let drained =
                 tokio::time::timeout(STREAM_DRAIN_TIMEOUT, done_rx.wait_for(|&done| done)).await;
             if drained.is_err() {
@@ -167,47 +320,153 @@ impl EngineState {
                     message_id = %mid,
                     "timed out waiting for superseded stream to finish draining"
                 );
-                self.remove_active_stream(conversation_id, mid);
+                if mark_deleted && let Ok(mut reg) = self.streams.lock() {
+                    reg.abandoned_replies.insert(mid);
+                }
+                self.remove_active_stream(conversation_id, run);
             }
         }
     }
 
+    /// Number of times the conversation was deleted in this session.
+    ///
+    /// An import can store a deleted conversation again under the same ID, which clears its
+    /// deletion mark. A background task that outlives a deletion therefore compares this
+    /// count with the one at its start, so that it does not write to the imported copy.
+    pub(super) fn deletion_count(&self, conversation_id: ConversationId) -> u64 {
+        self.streams.lock().map_or(0, |reg| {
+            reg.deletion_counts
+                .get(&conversation_id)
+                .copied()
+                .unwrap_or(0)
+        })
+    }
+
+    /// Clears the deletion mark of every conversation that an import has stored again.
+    /// Until then the conversation is listed but cannot be opened. Call this before the
+    /// new list is emitted.
+    ///
+    /// Each check runs on the conversation's command lane. A deletion in progress has then
+    /// finished, so a row that still exists was stored after it, and
+    /// [`CoreEvent::ConversationDeleted`] cannot follow the new list and hide the chat.
+    pub(super) async fn clear_deletion_marks_of_stored_conversations(self: &Arc<Self>) {
+        let marked: Vec<ConversationId> = self.streams.lock().map_or_else(
+            |_| Vec::new(),
+            |reg| reg.deleted_conversations.iter().copied().collect(),
+        );
+        let checks: Vec<_> = marked
+            .into_iter()
+            .map(|conversation_id| {
+                let (done_tx, done_rx) = oneshot::channel();
+                let state = Arc::clone(self);
+                self.enqueue_conversation_task(conversation_id, async move {
+                    let store = Arc::clone(&state.store);
+                    let stored = tokio::task::spawn_blocking(move || {
+                        store.get_conversation(conversation_id)
+                    })
+                    .await;
+                    match stored {
+                        Ok(Ok(_)) => state.clear_conversation_deleted(conversation_id),
+                        Ok(Err(shale_store::StoreError::NotFound { .. })) => {}
+                        Ok(Err(err)) => state.report_persistence_error(
+                            "Failed to check for an imported conversation",
+                            err,
+                        ),
+                        Err(err) => {
+                            tracing::error!(error = %err, "imported conversation check panicked");
+                        }
+                    }
+                    let _ = done_tx.send(());
+                });
+                done_rx
+            })
+            .collect();
+        for check in checks {
+            // An error means that the engine is shutting down.
+            let _ = check.await;
+        }
+    }
+
+    /// Makes `message` the conversation's live stream and returns the new run's identity.
     pub(super) fn register_conversation_stream(
         &self,
         conversation_id: ConversationId,
-        message_id: MessageId,
+        message: &Message,
         cancel: CancellationToken,
         done_tx: watch::Sender<bool>,
         suppress_events: Arc<AtomicBool>,
         persist_lock: Arc<AsyncMutex<()>>,
-    ) {
+    ) -> StreamRun {
+        // A poisoned lock holds no entry, so this value never matches one.
+        let mut run = StreamRun(0);
         if let Ok(mut reg) = self.streams.lock() {
+            reg.next_run += 1;
+            run = StreamRun(reg.next_run);
             reg.deleted_conversations.remove(&conversation_id);
+            // The snapshot of an earlier run of this message is out of date from here on.
+            // Settling the message from it would drop the text that this run adds.
+            if reg
+                .last_terminal
+                .get(&conversation_id)
+                .is_some_and(|earlier| earlier.message.id == message.id)
+            {
+                reg.last_terminal.remove(&conversation_id);
+            }
+            reg.abandoned_replies.remove(&message.id);
             let entry = ActiveStream {
-                message_id,
+                run,
+                message_id: message.id,
                 cancel,
                 done_tx,
                 suppress_events,
                 persist_lock,
-                content: String::new(),
-                reasoning: None,
-                tool_calls: Vec::new(),
-                persisted_content_len: 0,
-                persisted_reasoning_len: 0,
+                // A resumed reply starts with text that is already stored.
+                content: message.content.clone(),
+                reasoning: message.reasoning.clone(),
+                tool_calls: message.tool_calls.clone(),
+                persisted_content_len: message.content.len(),
+                persisted_reasoning_len: message.reasoning.as_deref().map_or(0, str::len),
             };
             if let Some(prev) = reg.active.insert(conversation_id, entry) {
                 prev.cancel.cancel();
             }
         }
+        run
     }
 
-    pub(super) fn remove_active_stream(
+    /// Overwrites `message` with the content streamed for it so far.
+    ///
+    /// Returns `false` and leaves `message` alone if its stream is not registered
+    /// any more, so the caller cannot mistake an outdated copy for the live text.
+    fn copy_active_stream_into(&self, message: &mut Message) -> bool {
+        if let Ok(reg) = self.streams.lock()
+            && let Some(active) = reg.active.get(&message.conversation_id)
+            && active.message_id == message.id
+        {
+            message.content.clone_from(&active.content);
+            message.reasoning.clone_from(&active.reasoning);
+            message.tool_calls.clone_from(&active.tool_calls);
+            return true;
+        }
+        false
+    }
+
+    pub(super) fn is_message_streaming(
         &self,
         conversation_id: ConversationId,
         message_id: MessageId,
-    ) {
+    ) -> bool {
+        self.streams.lock().is_ok_and(|reg| {
+            reg.active
+                .get(&conversation_id)
+                .is_some_and(|active| active.message_id == message_id)
+        })
+    }
+
+    /// Clears the entry of `run`. Does nothing if another run has taken its place.
+    pub(super) fn remove_active_stream(&self, conversation_id: ConversationId, run: StreamRun) {
         if let Ok(mut reg) = self.streams.lock()
-            && matches!(reg.active.get(&conversation_id), Some(active) if active.message_id == message_id)
+            && matches!(reg.active.get(&conversation_id), Some(active) if active.run == run)
         {
             reg.active.remove(&conversation_id);
         }
@@ -223,7 +482,9 @@ impl EngineState {
         let Ok(mut reg) = self.streams.lock() else {
             return false;
         };
-        if reg.deleted_conversations.contains(&conversation_id) {
+        if reg.deleted_conversations.contains(&conversation_id)
+            || reg.abandoned_replies.contains(&message_id)
+        {
             return false;
         }
         if let Some(active) = reg.active.get_mut(&conversation_id)
@@ -250,6 +511,44 @@ impl EngineState {
         true
     }
 
+    /// Moves live text from `content_start` on to the reasoning and tells the UI.
+    ///
+    /// Returns `true` if storage already holds some of that text, so the caller
+    /// must rewrite the stored message. The caller holds the stream's persist lock.
+    pub(super) fn move_stream_text_to_reasoning_and_emit(
+        &self,
+        conversation_id: ConversationId,
+        message_id: MessageId,
+        content_start: usize,
+    ) -> bool {
+        let Ok(mut reg) = self.streams.lock() else {
+            return false;
+        };
+        if reg.deleted_conversations.contains(&conversation_id) {
+            return false;
+        }
+        let mut must_rewrite = false;
+        if let Some(active) = reg.active.get_mut(&conversation_id)
+            && active.message_id == message_id
+        {
+            if active.suppress_events.load(Ordering::SeqCst) {
+                return false;
+            }
+            move_text_to_reasoning(&mut active.content, &mut active.reasoning, content_start);
+            must_rewrite = active.persisted_content_len > content_start;
+            if must_rewrite {
+                active.persisted_content_len = active.content.len();
+                active.persisted_reasoning_len = active.reasoning.as_deref().map_or(0, str::len);
+            }
+        }
+        self.emit(CoreEvent::StreamTextWasReasoning {
+            conversation_id,
+            message_id,
+            content_start,
+        });
+        must_rewrite
+    }
+
     pub(super) fn record_tool_call_and_emit(
         &self,
         conversation_id: ConversationId,
@@ -260,7 +559,9 @@ impl EngineState {
         let Ok(mut reg) = self.streams.lock() else {
             return false;
         };
-        if reg.deleted_conversations.contains(&conversation_id) {
+        if reg.deleted_conversations.contains(&conversation_id)
+            || reg.abandoned_replies.contains(&message_id)
+        {
             return false;
         }
         if let Some(active) = reg.active.get_mut(&conversation_id)
@@ -415,24 +716,43 @@ impl EngineState {
         let Ok(reg) = self.streams.lock() else {
             return;
         };
-        if let Some(active) = reg.active.get(&conversation_id)
-            && let Some(msg) = tree.get_mut(active.message_id)
-        {
-            msg.content.clone_from(&active.content);
-            msg.reasoning.clone_from(&active.reasoning);
-            msg.tool_calls.clone_from(&active.tool_calls);
-            msg.status = MessageStatus::Streaming;
-        } else if let Some(term) = reg.last_terminal.get(&conversation_id)
-            && let Some(msg) = tree.get_mut(term.message.id)
-            && msg.status.is_in_progress()
-        {
-            msg.content.clone_from(&term.message.content);
-            msg.reasoning.clone_from(&term.message.reasoning);
-            msg.tool_calls.clone_from(&term.message.tool_calls);
-            msg.usage = term.message.usage;
-            msg.latency = term.message.latency;
-            msg.status = term.message.status.clone();
+        reg.overlay_onto_tree(conversation_id, tree);
+    }
+
+    /// Emits a tree whose viewed branch was just changed, with live stream content overlaid.
+    ///
+    /// The stream may still be running, so (as in
+    /// [`Self::overlay_and_emit_selected_conversation`]) the snapshot is built and emitted under
+    /// the registry lock: a delta is either contained in it or delivered after it, never both.
+    pub(super) fn overlay_and_emit_activated_branch(
+        &self,
+        conversation_id: ConversationId,
+        mut tree: ConversationTree,
+    ) {
+        let Ok(reg) = self.streams.lock() else {
+            return;
+        };
+        if reg.deleted_conversations.contains(&conversation_id) {
+            return;
         }
+        reg.overlay_onto_tree(conversation_id, &mut tree);
+        self.emit(CoreEvent::ConversationUpdated {
+            conversation: tree.conversation().clone(),
+        });
+        self.emit(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree),
+        });
+    }
+
+    /// Returns the lock serializing SQLite writes of the conversation's live stream, if any.
+    pub(super) fn active_stream_persist_lock(
+        &self,
+        conversation_id: ConversationId,
+    ) -> Option<Arc<AsyncMutex<()>>> {
+        let reg = self.streams.lock().ok()?;
+        reg.active
+            .get(&conversation_id)
+            .map(|active| Arc::clone(&active.persist_lock))
     }
 
     pub(super) fn overlay_and_emit_selected_conversation(
@@ -466,7 +786,10 @@ impl EngineState {
         {
             msg.content.clone_from(&term.message.content);
             msg.reasoning.clone_from(&term.message.reasoning);
+            msg.reasoning_origin
+                .clone_from(&term.message.reasoning_origin);
             msg.tool_calls.clone_from(&term.message.tool_calls);
+            msg.citations.clone_from(&term.message.citations);
             msg.usage = term.message.usage;
             msg.latency = term.message.latency;
             msg.status = term.message.status.clone();

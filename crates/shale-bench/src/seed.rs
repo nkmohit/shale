@@ -736,10 +736,12 @@ fn make_message(
             role: Role::User,
             content,
             reasoning: None,
+            reasoning_origin: None,
             model_id: None,
             provider_id: None,
             attachments: Vec::new(),
             tool_calls: Vec::new(),
+            citations: Vec::new(),
             usage: None,
             latency: None,
             created_at,
@@ -775,10 +777,12 @@ fn make_message(
             role: Role::Assistant,
             content,
             reasoning,
+            reasoning_origin: None,
             model_id: Some(model_id.to_owned()),
             provider_id: Some(provider),
             attachments: Vec::new(),
             tool_calls: Vec::new(),
+            citations: Vec::new(),
             usage: Some(TokenUsage {
                 input_tokens,
                 output_tokens,
@@ -1057,9 +1061,9 @@ pub fn open_configured_sqlite(path: &Path) -> Result<Connection> {
          PRAGMA journal_mode = WAL;
          PRAGMA synchronous = NORMAL;
          PRAGMA busy_timeout = 5000;
-         PRAGMA cache_size = -64000;
+         PRAGMA cache_size = -8000;
          PRAGMA temp_store = MEMORY;
-         PRAGMA mmap_size = 268435456;",
+         PRAGMA mmap_size = 0;",
     )
     .context("failed to apply SQLite WAL and safety pragmas")?;
     Ok(conn)

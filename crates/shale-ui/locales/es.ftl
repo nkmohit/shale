@@ -74,6 +74,11 @@ sidebar-unpin = No fijar
 sidebar-fork = Bifurcar
 sidebar-open-window = Abrir en una ventana nueva
 sidebar-unfile = Sacar de la carpeta
+sidebar-empty = Aún no hay conversaciones
+sidebar-empty-hint = Empieza una con «Nuevo chat». Tus conversaciones aparecerán aquí.
+sidebar-no-matches = Ninguna conversación coincide con «{ $query }»
+sidebar-no-matches-hint = Este campo filtra por título. Para buscar en el texto de los mensajes, elige «Search conversations» en la paleta de comandos (Command Palette).
+sidebar-clear-search = Borrar la búsqueda
 
 ## Input placeholders
 
@@ -110,6 +115,7 @@ empty-arena-desc = Compara Claude, GPT, Gemini y Llama local en paralelo
 ## Settings navigation
 
 settings-label = Espacio de ajustes
+settings-content = Contenido de los ajustes
 settings-nav-heading = AJUSTES
 settings-tab-general = General
 settings-tab-providers = Proveedores
@@ -126,7 +132,7 @@ settings-tab-data = Datos
 general-subtitle = Envío de mensajes, densidad, tamaño de letra y actualizaciones que respetan tu privacidad.
 general-language = Idioma
 general-language-desc = Idioma de la interfaz. Lo que aún no está traducido aparece en inglés.
-general-language-system = Sistema ({ $language })
+general-language-unreviewed = { $language } (sin revisar por un hablante nativo)
 general-send = Atajo para enviar
 general-send-desc = Elige si Enter envía el mensaje o inserta un salto de línea.
 general-send-with = { $shortcut } envía
@@ -144,10 +150,12 @@ general-auto-title-desc = Resume tu primer mensaje en un título corto para la b
 general-auto-title-off = No
 general-auto-title-active = Modelo activo
 general-auto-title-fast = Modelo auxiliar rápido
+general-response-wait = Tiempo de espera del servidor del modelo
+general-response-wait-desc = Detiene una solicitud si el servidor no ha empezado a responder en este tiempo. Los modelos locales lentos pueden necesitar más. Una vez empezada la respuesta, se sigue deteniendo tras 60 segundos sin datos.
 general-updates-label = Actualizaciones de software
 general-updates = Actualizaciones
-general-updates-local = 100 % local
-general-updates-local-desc = 100 % local · Sin telemetría en segundo plano ni búsqueda automática de actualizaciones.
+general-updates-local = Aún no se han buscado actualizaciones
+general-updates-local-desc = Sin telemetría en segundo plano ni búsqueda automática de actualizaciones.
 general-updates-check = Buscar actualizaciones
 general-updates-checking = Consultando las versiones de GitHub (verificadas con SHA-256)...
 general-updates-current = Todo está al día (Shale v{ $version } · canal de versiones verificado con SHA-256).

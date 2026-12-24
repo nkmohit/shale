@@ -355,7 +355,10 @@ async fn content_filter_with_tool_fragments_is_not_a_tool_call_finish() {
     let base = spawn_mock(app).await;
     let got = collect(ProviderKind::OpenAi, format!("{base}/v1"), "gpt-4.1").await;
 
-    assert_eq!(got.finish, Some(FinishReason::ContentFilter));
+    assert_eq!(
+        got.finish,
+        Some(FinishReason::ContentFilter("content_filter".into()))
+    );
     assert_eq!(got.calls.len(), 1);
     assert_eq!(got.calls[0].1, json!({"path": "notes.txt"}));
 }
@@ -387,7 +390,10 @@ async fn anthropic_refusal_with_tool_use_stays_content_filter() {
     )
     .await;
 
-    assert_eq!(got.finish, Some(FinishReason::ContentFilter));
+    assert_eq!(
+        got.finish,
+        Some(FinishReason::ContentFilter("refusal".into()))
+    );
     assert_eq!(
         got.calls,
         vec![("write_file".into(), json!({"path": "notes.txt"}))]
@@ -413,7 +419,10 @@ async fn gemini_safety_in_a_later_chunk_stays_content_filter() {
     )
     .await;
 
-    assert_eq!(got.finish, Some(FinishReason::ContentFilter));
+    assert_eq!(
+        got.finish,
+        Some(FinishReason::ContentFilter("SAFETY".into()))
+    );
     assert_eq!(
         got.calls,
         vec![("write_file".into(), json!({"path": "notes.txt"}))]
@@ -421,7 +430,7 @@ async fn gemini_safety_in_a_later_chunk_stays_content_filter() {
 }
 
 #[tokio::test]
-async fn anthropic_context_window_exceeded_with_valid_tool_use_stays_length() {
+async fn anthropic_context_window_exceeded_with_valid_tool_use_stays_truncated() {
     let app = Router::new().route(
         "/v1/messages",
         post(|| async {
@@ -447,7 +456,7 @@ async fn anthropic_context_window_exceeded_with_valid_tool_use_stays_length() {
     )
     .await;
 
-    assert_eq!(got.finish, Some(FinishReason::Length));
+    assert_eq!(got.finish, Some(FinishReason::ContextWindow));
     assert_eq!(
         got.calls,
         vec![("write_file".into(), json!({"path": "notes.txt"}))]
@@ -479,7 +488,7 @@ async fn anthropic_empty_tool_input_cut_off_by_context_window_is_not_an_object()
     )
     .await;
 
-    assert_eq!(got.finish, Some(FinishReason::Length));
+    assert_eq!(got.finish, Some(FinishReason::ContextWindow));
     assert_eq!(
         got.calls,
         vec![("write_file".into(), Value::String(String::new()))]
@@ -487,7 +496,7 @@ async fn anthropic_empty_tool_input_cut_off_by_context_window_is_not_an_object()
 }
 
 #[tokio::test]
-async fn anthropic_context_window_exceeded_text_only_finishes_as_length() {
+async fn anthropic_context_window_exceeded_text_only_finishes_as_truncated() {
     let app = Router::new().route(
         "/v1/messages",
         post(|| async {
@@ -513,7 +522,7 @@ async fn anthropic_context_window_exceeded_text_only_finishes_as_length() {
     )
     .await;
 
-    assert_eq!(got.finish, Some(FinishReason::Length));
+    assert_eq!(got.finish, Some(FinishReason::ContextWindow));
     assert_eq!(got.text, "Partial answer before window limit");
     assert!(got.calls.is_empty());
 }
@@ -553,7 +562,7 @@ async fn anthropic_completed_tool_use_still_finishes_as_tool_calls() {
 }
 
 #[tokio::test]
-async fn openai_compat_context_window_exceeded_maps_to_length() {
+async fn openai_compat_context_window_exceeded_is_not_an_output_limit() {
     let app = Router::new().route(
         "/v1/chat/completions",
         post(|| async {
@@ -572,7 +581,7 @@ async fn openai_compat_context_window_exceeded_maps_to_length() {
     )
     .await;
 
-    assert_eq!(got.finish, Some(FinishReason::Length));
+    assert_eq!(got.finish, Some(FinishReason::ContextWindow));
     assert_eq!(
         got.calls,
         vec![("write_file".into(), json!({"path": "notes.txt"}))]

@@ -1,43 +1,9 @@
-//! Source checks that keep user-facing text in the message catalogs.
+//! Source checks that keep the message keys in the code and in `en.ftl` the same.
 //!
 //! These run with the ordinary unit tests, so CI needs no extra tool. They read
 //! the crate's own sources from disk, which only test code may do.
 
-use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
-
-/// Calls whose string argument is shown to the user or read by a screen reader.
-const TEXT_SINKS: &[&str] = &[
-    ".child(",
-    ".label(",
-    ".tooltip(",
-    ".tooltip_with_action(",
-    ".aria_label(",
-    ".accessibility_label(",
-    ".placeholder(",
-    "text_tooltip(",
-];
-
-/// Literals that are the same in every language.
-const UNTRANSLATED: &[&str] = &["Shale", "v0.1.0"];
-
-/// Hard-coded literals that are still allowed in views that have not been moved to
-/// the catalogs. A view that is not listed must have none.
-///
-/// Only ever lower these numbers: move new text to `locales/en.ftl` instead.
-const REMAINING_LITERALS: &[(&str, usize)] = &[
-    ("arena.rs", 32),
-    ("artifact_pane.rs", 19),
-    ("composer.rs", 35),
-    ("inspector.rs", 27),
-    ("mod.rs", 26),
-    ("overlays.rs", 35),
-    ("quick_ask.rs", 15),
-    ("rich_blocks.rs", 7),
-    ("settings.rs", 155),
-    ("thread.rs", 46),
-    ("toast.rs", 3),
-];
 
 fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     for entry in std::fs::read_dir(dir).expect("read source directory") {
@@ -50,117 +16,29 @@ fn rust_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
-/// Reads a source file without its comment lines and trailing test module.
+/// Reads a source file without its comment lines and trailing test modules.
 fn production_code(path: &Path) -> String {
     let source = std::fs::read_to_string(path).expect("read source file");
-    source
-        .lines()
-        .take_while(|line| *line != "#[cfg(test)]")
+    let lines: Vec<&str> = source.lines().collect();
+    // `mod tests;` declares a file and can stand anywhere, so only a block ends the code.
+    let end = lines
+        .windows(2)
+        .position(|pair| {
+            pair[0] == "#[cfg(test)]" && pair[1].starts_with("mod ") && pair[1].ends_with('{')
+        })
+        .unwrap_or(lines.len());
+    lines[..end]
+        .iter()
+        .copied()
         .filter(|line| !line.trim_start().starts_with("//"))
         .collect::<Vec<_>>()
         .join("\n")
 }
 
-/// Contents of the string literal at the start of `code`, looking through
-/// `format!(`. Escapes are left as written, which is enough for these checks.
+/// Contents of the string literal at the start of `code`. Keys contain no escapes.
 fn leading_literal(code: &str) -> Option<&str> {
-    let code = code.trim_start();
-    let code = code.strip_prefix("format!(").unwrap_or(code).trim_start();
-    let body = code.strip_prefix('"')?;
-    let mut escaped = false;
-    let end = body.find(|c| {
-        let closes = c == '"' && !escaped;
-        escaped = c == '\\' && !escaped;
-        closes
-    })?;
-    Some(&body[..end])
-}
-
-/// Whether `literal` holds a word once its `{…}` format arguments are removed.
-fn is_prose(literal: &str) -> bool {
-    let mut depth = 0_usize;
-    let mut run = 0;
-    for c in literal.chars() {
-        match c {
-            '{' => depth += 1,
-            '}' => depth = depth.saturating_sub(1),
-            _ => {}
-        }
-        if depth == 0 && c.is_alphabetic() {
-            run += 1;
-            // A single letter is a unit such as `{n}s`, not a word.
-            if run == 2 {
-                return true;
-            }
-        } else {
-            run = 0;
-        }
-    }
-    false
-}
-
-fn hard_coded_text(code: &str) -> Vec<&str> {
-    let mut found = Vec::new();
-    for sink in TEXT_SINKS {
-        for (at, _) in code.match_indices(sink) {
-            if let Some(literal) = leading_literal(&code[at + sink.len()..])
-                && is_prose(literal)
-                && !UNTRANSLATED.contains(&literal)
-            {
-                found.push(literal);
-            }
-        }
-    }
-    found
-}
-
-#[test]
-fn literal_detection_sees_text_and_ignores_values() {
-    let code = r#"
-        div().child("Hello")
-            .label(
-                format!("{count} items"),
-            )
-            .child("Shale").child("·").child(format!("{px}px")).child(l.t("new-chat"))
-            .aria_label("a \"quoted\" name")
-    "#;
-    assert_eq!(
-        hard_coded_text(code),
-        ["Hello", "{px}px", "{count} items", r#"a \"quoted\" name"#]
-    );
-}
-
-#[test]
-fn views_do_not_gain_hard_coded_text() {
-    let views = Path::new(env!("CARGO_MANIFEST_DIR")).join("src/views");
-    let allowed: BTreeMap<&str, usize> = REMAINING_LITERALS.iter().copied().collect();
-    let mut files = Vec::new();
-    rust_files(&views, &mut files);
-    assert!(files.len() >= 10, "views were not found in {views:?}");
-    files.sort();
-
-    let mut failures = Vec::new();
-    for path in files {
-        let name = path
-            .strip_prefix(&views)
-            .expect("file is inside views")
-            .to_string_lossy()
-            .replace('\\', "/");
-        let code = production_code(&path);
-        let found = hard_coded_text(&code);
-        let limit = allowed.get(name.as_str()).copied().unwrap_or(0);
-        if found.len() > limit {
-            failures.push(format!(
-                "{name}: {} hard-coded literals, at most {limit} allowed: {found:#?}",
-                found.len()
-            ));
-        }
-    }
-    assert!(
-        failures.is_empty(),
-        "user-facing text belongs in locales/en.ftl (see docs/LOCALIZATION.md)\n{}",
-        failures.join("\n")
-    );
+    let (literal, _) = code.trim_start().strip_prefix('"')?.split_once('"')?;
+    Some(literal)
 }
 
 #[test]

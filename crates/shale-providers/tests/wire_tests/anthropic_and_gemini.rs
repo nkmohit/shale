@@ -152,6 +152,7 @@ async fn anthropic_full_sse_thinking_signature_tool_use_cache_accounting_and_rep
         match part.expect("ok") {
             StreamPart::Reasoning(r) => reasoning.push_str(&r),
             StreamPart::Text(t) => text.push_str(&t),
+            StreamPart::Refusal(r) => panic!("unexpected refusal: {r}"),
             StreamPart::ToolCall {
                 provider_call_id,
                 name,
@@ -162,6 +163,9 @@ async fn anthropic_full_sse_thinking_signature_tool_use_cache_accounting_and_rep
             }
             StreamPart::Usage(u) => usage = Some(u),
             StreamPart::Finish(f) => finish = Some(f),
+            StreamPart::WebCitation(page) => panic!("unexpected citation: {page:?}"),
+            StreamPart::ReplayState { state, .. } => panic!("unexpected replay state: {state}"),
+            StreamPart::TextWasReasoning => {}
         }
     }
 
@@ -185,7 +189,7 @@ async fn anthropic_full_sse_thinking_signature_tool_use_cache_accounting_and_rep
     // Verify Turn 1 request omitted temperature (thinking enabled) and sent top-level system
     {
         let bodies = captured_bodies.lock().await;
-        assert_eq!(bodies[0]["system"], "Be concise.");
+        assert_eq!(bodies[0]["system"][0]["text"], "Be concise.");
         assert!(bodies[0].get("temperature").is_none());
         assert_eq!(bodies[0]["thinking"]["type"], "enabled");
         assert!(
@@ -203,6 +207,7 @@ async fn anthropic_full_sse_thinking_signature_tool_use_cache_accounting_and_rep
         "Reading now.",
         MessageStatus::Complete,
     );
+    asst.reasoning_origin = provider.reasoning_origin();
     let mut rec = ToolCallRecord::pending("fs", "read", json!({"path": "a.rs"}));
     rec.provider_call_id = Some(cid.clone());
     rec.approval = ToolApprovalState::Approved;
@@ -383,6 +388,7 @@ async fn gemini_crlf_sse_thought_function_call_usage_and_no_key_in_uri() {
         match part.expect("ok") {
             StreamPart::Reasoning(r) => reasoning.push_str(&r),
             StreamPart::Text(t) => text.push_str(&t),
+            StreamPart::Refusal(r) => panic!("unexpected refusal: {r}"),
             StreamPart::ToolCall {
                 provider_call_id,
                 name,
@@ -391,6 +397,9 @@ async fn gemini_crlf_sse_thought_function_call_usage_and_no_key_in_uri() {
             } => call = Some((provider_call_id, name, arguments, provider_state)),
             StreamPart::Usage(u) => usage = Some(u),
             StreamPart::Finish(f) => finish = Some(f),
+            StreamPart::WebCitation(page) => panic!("unexpected citation: {page:?}"),
+            StreamPart::ReplayState { state, .. } => panic!("unexpected replay state: {state}"),
+            StreamPart::TextWasReasoning => {}
         }
     }
 
@@ -460,6 +469,7 @@ async fn fallback_catalogs_for_missing_keys_and_gemini_signature_replay() {
         "",
         MessageStatus::Complete,
     );
+    asst.reasoning_origin = gem.reasoning_origin();
     let mut tc = ToolCallRecord::pending("wx", "get_weather", json!({"city": "Paris"}));
     tc.provider_call_id = Some("call_g1".into());
     tc.approval = ToolApprovalState::Approved;
@@ -755,4 +765,489 @@ async fn anthropic_cache_write_and_opus_4_8_coalesced_cost_billing() {
     //         + 400k cache-write ($6.25/M = $2.50) + 50k output ($25/M = $1.25) = $4.35.
     let cost = summary.cost_usd.expect("cost_usd");
     assert!((cost - 4.35).abs() < 1e-9, "expected $4.35, got {cost}");
+}
+
+/// Anthropic rejects an image over its limit, or one whose `media_type` does not match
+/// the bytes, and replays make either failure permanent for the conversation.
+#[tokio::test]
+async fn anthropic_image_blocks_respect_size_limit_and_carry_the_sniffed_media_type() {
+    use base64::Engine as _;
+    use base64::engine::general_purpose::STANDARD;
+    use shale_core::ids::AttachmentId;
+    use shale_core::tree::{Attachment, AttachmentKind};
+
+    let limit = shale_providers::image_limits(ProviderKind::Anthropic).max_bytes;
+    // The documented limit is 10 MB for the base64 text, not for the decoded bytes.
+    assert_eq!(limit.div_ceil(3) * 4, 10_000_000);
+
+    let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_srv = Arc::clone(&captured);
+    let app = Router::new()
+        .route(
+            "/v1/messages",
+            post(move |body: String| {
+                let captured_srv = Arc::clone(&captured_srv);
+                async move {
+                    let parsed = serde_json::from_str(&body).expect("valid json");
+                    captured_srv.lock().await.push(parsed);
+                    sse_response(vec![Bytes::from(
+                        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+                    )])
+                }
+            }),
+        )
+        .layer(axum::extract::DefaultBodyLimit::disable());
+    let base = spawn_mock(app).await;
+    let anthropic = build_provider(
+        &provider_cfg(ProviderKind::Anthropic, format!("{base}/v1")),
+        Some(SecretKey::new("sk-ant-test")),
+    )
+    .expect("build anthropic");
+
+    for (size, accepted) in [(limit, true), (limit + 1, false)] {
+        let mut webp = b"RIFF\0\0\0\0WEBP".to_vec();
+        webp.resize(size, 0);
+        let mut user = Message::user(ConversationId::new(), None, "describe");
+        user.attachments.push(Attachment {
+            id: AttachmentId::new(),
+            name: "photo.jpg".to_owned(),
+            mime_type: "image/jpeg".to_owned(),
+            kind: AttachmentKind::Image,
+            size_bytes: size as u64,
+            path: None,
+            data_base64: Some(STANDARD.encode(&webp)),
+        });
+        let result = anthropic
+            .stream_chat(
+                ChatRequest::new("claude-sonnet-4-5", vec![user], ModelParams::default()),
+                CancellationToken::new(),
+            )
+            .await;
+        match result {
+            Ok(mut stream) => {
+                assert!(accepted, "{size} bytes must be rejected before sending");
+                while stream.next().await.is_some() {}
+            }
+            Err(ProviderError::InvalidConfig(message)) => {
+                assert!(!accepted, "{size} bytes must be accepted: {message}");
+                assert!(message.contains("7.5 MB limit for Anthropic"), "{message}");
+            }
+            Err(other) => panic!("unexpected error: {other:?}"),
+        }
+    }
+
+    let requests = captured.lock().await;
+    assert_eq!(requests.len(), 1);
+    let source = &requests[0]["messages"][0]["content"][0]["source"];
+    assert_eq!(source["media_type"], "image/webp");
+    let sent = STANDARD
+        .decode(source["data"].as_str().expect("image data"))
+        .expect("valid base64");
+    assert!(sent.len() <= limit);
+}
+
+/// Every JSON pointer in `value` that carries an ephemeral `cache_control` marker.
+fn cache_breakpoints(value: &Value) -> Vec<String> {
+    fn walk(value: &Value, path: &str, found: &mut Vec<String>) {
+        match value {
+            Value::Object(map) => {
+                if let Some(marker) = map.get("cache_control") {
+                    assert_eq!(marker, &json!({"type": "ephemeral"}));
+                    found.push(path.to_owned());
+                }
+                for (key, child) in map {
+                    walk(child, &format!("{path}/{key}"), found);
+                }
+            }
+            Value::Array(items) => {
+                for (idx, child) in items.iter().enumerate() {
+                    walk(child, &format!("{path}/{idx}"), found);
+                }
+            }
+            _ => {}
+        }
+    }
+    let mut found = Vec::new();
+    walk(value, "", &mut found);
+    found.sort();
+    found
+}
+
+/// Mock of Anthropic's prefix cache: remembers the prefix ending at each marked
+/// block and reports the longest remembered prefix of a request as cache reads,
+/// using bytes as tokens.
+#[derive(Default)]
+struct MockPromptCache {
+    entries: std::collections::HashSet<String>,
+}
+
+impl MockPromptCache {
+    /// Returns `(input, cache_creation, cache_read)` token counts for `body`.
+    fn process(&mut self, body: &Value) -> (usize, usize, usize) {
+        let mut blocks: Vec<Value> = Vec::new();
+        for section in ["tools", "system"] {
+            blocks.extend(body[section].as_array().cloned().unwrap_or_default());
+        }
+        for message in body["messages"].as_array().expect("messages") {
+            for block in message["content"].as_array().expect("content blocks") {
+                let mut block = block.clone();
+                block["role"] = message["role"].clone();
+                blocks.push(block);
+            }
+        }
+
+        let mut prefix = String::new();
+        let (mut read, mut cached_end) = (0, 0);
+        let mut written = Vec::new();
+        for mut block in blocks {
+            let marker = block
+                .as_object_mut()
+                .expect("block object")
+                .remove("cache_control");
+            prefix.push_str(&block.to_string());
+            if self.entries.contains(&prefix) {
+                read = prefix.len();
+            }
+            if marker.is_some() {
+                cached_end = prefix.len();
+                written.push(prefix.clone());
+            }
+        }
+        self.entries.extend(written);
+        let cached_end = cached_end.max(read);
+        (prefix.len() - cached_end, cached_end - read, read)
+    }
+}
+
+fn anthropic_text_sse(text: &str, (input, creation, read): (usize, usize, usize)) -> Response {
+    let events = [
+        json!({"type": "message_start", "message": {"id": "msg", "usage": {
+            "input_tokens": input,
+            "cache_creation_input_tokens": creation,
+            "cache_read_input_tokens": read,
+            "output_tokens": 1
+        }}}),
+        json!({"type": "content_block_start", "index": 0, "content_block": {"type": "text", "text": ""}}),
+        json!({"type": "content_block_delta", "index": 0, "delta": {"type": "text_delta", "text": text}}),
+        json!({"type": "content_block_stop", "index": 0}),
+        json!({"type": "message_delta", "delta": {"stop_reason": "end_turn"}, "usage": {"output_tokens": 5}}),
+        json!({"type": "message_stop"}),
+    ];
+    let sse: String = events
+        .iter()
+        .map(|e| {
+            format!(
+                "event: {}\ndata: {e}\n\n",
+                e["type"].as_str().expect("type")
+            )
+        })
+        .collect();
+    sse_response(vec![Bytes::from(sse)])
+}
+
+async fn final_usage(
+    provider: &dyn shale_providers::LlmProvider,
+    req: ChatRequest,
+) -> shale_core::provider::TokenUsage {
+    let mut stream = provider
+        .stream_chat(req, CancellationToken::new())
+        .await
+        .expect("stream");
+    let mut usage = None;
+    while let Some(part) = stream.next().await {
+        if let StreamPart::Usage(u) = part.expect("stream part") {
+            usage = Some(u);
+        }
+    }
+    usage.expect("usage reported")
+}
+
+fn cache_test_tools() -> Vec<McpToolSpec> {
+    ["read", "write"]
+        .into_iter()
+        .map(|name| McpToolSpec {
+            server_id: "fs".into(),
+            name: name.into(),
+            description: format!("{name} a file"),
+            input_schema: json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+        })
+        .collect()
+}
+
+#[tokio::test]
+async fn anthropic_cache_breakpoints_make_follow_up_requests_read_the_cache() {
+    type Shared = Arc<Mutex<(MockPromptCache, Vec<Value>)>>;
+    let shared: Shared = Arc::default();
+    let shared_srv = Arc::clone(&shared);
+    let app = Router::new().route(
+        "/v1/messages",
+        post(move |axum::Json(body): axum::Json<Value>| {
+            let shared = Arc::clone(&shared_srv);
+            async move {
+                let mut guard = shared.lock().await;
+                let counts = guard.0.process(&body);
+                guard.1.push(body);
+                anthropic_text_sse("ok", counts)
+            }
+        }),
+    );
+    let base = spawn_mock(app).await;
+    let provider = build_provider(
+        &provider_cfg(ProviderKind::Anthropic, format!("{base}/v1")),
+        Some(SecretKey::new("sk-ant-cache-test")),
+    )
+    .expect("build anthropic");
+
+    let conv_id = ConversationId::new();
+    let params = ModelParams {
+        system_prompt: Some("Be concise.".into()),
+        ..ModelParams::default()
+    };
+    let assistant = |text: &str| {
+        Message::assistant(
+            conv_id,
+            None,
+            ProviderKind::Anthropic,
+            "claude-opus-5-6",
+            text,
+            MessageStatus::Complete,
+        )
+    };
+    let request = |history: &[Message]| {
+        ChatRequest::new("claude-opus-5-6", history.to_vec(), params.clone())
+            .with_tools(cache_test_tools())
+    };
+
+    let mut history = vec![Message::user(conv_id, None, "first question")];
+    let first = final_usage(provider.as_ref(), request(&history)).await;
+    assert_eq!(first.cached_tokens, 0);
+    assert!(first.cache_creation_tokens > 0);
+
+    // The next turn ends with a tool result, the shape sent inside a tool loop.
+    let mut tool_round = assistant("Reading it.");
+    let mut call = ToolCallRecord::pending("fs", "read", json!({"path": "a.rs"}));
+    call.approval = ToolApprovalState::Approved;
+    call.output = Some(ToolCallOutput {
+        content: "fn main() {}".into(),
+        is_error: false,
+        structured_content: None,
+    });
+    tool_round.tool_calls.push(call);
+    history.extend([
+        assistant("ok"),
+        Message::user(conv_id, None, "second question"),
+        tool_round,
+    ]);
+    let second = final_usage(provider.as_ref(), request(&history)).await;
+    assert!(
+        second.cached_tokens > 0,
+        "second request must hit the cache"
+    );
+    // Everything the first request sent is read back, not only tools and system.
+    assert_eq!(second.cached_tokens, first.input_tokens);
+
+    let guard = shared.lock().await;
+    let bodies = &guard.1;
+    assert_eq!(
+        cache_breakpoints(&bodies[0]),
+        ["/messages/0/content/0", "/system/0", "/tools/1"]
+    );
+    // The message breakpoint rolls forward instead of accumulating markers.
+    assert_eq!(
+        cache_breakpoints(&bodies[1]),
+        ["/messages/4/content/0", "/system/0", "/tools/1"]
+    );
+    assert_eq!(
+        bodies[1]["messages"][4]["content"][0]["type"],
+        "tool_result"
+    );
+}
+
+#[tokio::test]
+async fn anthropic_marks_only_prefixes_that_a_later_request_can_read() {
+    let bodies: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let bodies_srv = Arc::clone(&bodies);
+    let app = Router::new().route(
+        "/v1/messages",
+        post(move |axum::Json(body): axum::Json<Value>| {
+            let bodies = Arc::clone(&bodies_srv);
+            async move {
+                bodies.lock().await.push(body);
+                anthropic_text_sse("ok", (10, 0, 0))
+            }
+        }),
+    );
+    let base = spawn_mock(app).await;
+    let provider = build_provider(
+        &provider_cfg(ProviderKind::Anthropic, format!("{base}/v1")),
+        Some(SecretKey::new("sk-ant-cache-test")),
+    )
+    .expect("build anthropic");
+
+    let own_prompt = "Be concise.";
+    let turn = |stable_system_bytes, cache_messages| PromptReuse::Turn {
+        stable_system_bytes,
+        cache_messages,
+    };
+    for reuse in [
+        turn(own_prompt.len(), false),
+        turn(own_prompt.len(), true),
+        turn(0, false),
+        PromptReuse::OneOff,
+    ] {
+        let req = ChatRequest::new(
+            "claude-opus-5-6",
+            vec![sample_user_msg("hello")],
+            ModelParams {
+                system_prompt: Some(format!("{own_prompt}\n\nretrieved passages")),
+                ..ModelParams::default()
+            },
+        )
+        .with_tools(cache_test_tools())
+        .with_prompt_reuse(reuse);
+        final_usage(provider.as_ref(), req).await;
+    }
+
+    let bodies = bodies.lock().await;
+    assert_eq!(cache_breakpoints(&bodies[0]), ["/system/0", "/tools/1"]);
+    assert_eq!(bodies[0]["system"][0]["text"], own_prompt);
+    assert_eq!(bodies[0]["system"][1]["text"], "\n\nretrieved passages");
+    assert_eq!(
+        cache_breakpoints(&bodies[1]),
+        ["/messages/0/content/0", "/system/0", "/tools/1"]
+    );
+    assert_eq!(cache_breakpoints(&bodies[2]), ["/tools/1"]);
+    assert!(cache_breakpoints(&bodies[3]).is_empty());
+}
+
+#[tokio::test]
+async fn anthropic_retries_without_cache_control_when_server_rejects_it() {
+    let bodies: Arc<Mutex<Vec<Value>>> = Arc::default();
+    let bodies_srv = Arc::clone(&bodies);
+    let app = Router::new().route(
+        "/v1/messages",
+        post(move |axum::Json(body): axum::Json<Value>| {
+            let bodies = Arc::clone(&bodies_srv);
+            async move {
+                let rejected = !cache_breakpoints(&body).is_empty();
+                bodies.lock().await.push(body);
+                if rejected {
+                    let error = json!({"type": "error", "error": {
+                        "type": "invalid_request_error",
+                        "message": "system.0.cache_control: Extra inputs are not permitted"
+                    }});
+                    return (StatusCode::BAD_REQUEST, axum::Json(error)).into_response();
+                }
+                anthropic_text_sse("ok", (10, 0, 0))
+            }
+        }),
+    );
+    let base = spawn_mock(app).await;
+    let provider = build_provider(
+        &provider_cfg(ProviderKind::Anthropic, format!("{base}/v1")),
+        Some(SecretKey::new("sk-ant-cache-test")),
+    )
+    .expect("build anthropic");
+
+    let req = ChatRequest::new(
+        "claude-opus-5-6",
+        vec![sample_user_msg("hello")],
+        ModelParams {
+            system_prompt: Some("Be concise.".into()),
+            ..ModelParams::default()
+        },
+    )
+    .with_tools(cache_test_tools());
+    final_usage(provider.as_ref(), req).await;
+
+    let bodies = bodies.lock().await;
+    assert_eq!(bodies.len(), 2);
+    assert_eq!(bodies[1]["system"], "Be concise.");
+}
+
+#[tokio::test]
+async fn anthropic_native_web_search_sends_server_tool_and_reports_citations() {
+    let captured: Arc<Mutex<Option<Value>>> = Arc::default();
+    let captured_srv = Arc::clone(&captured);
+    let app = Router::new().route(
+        "/v1/messages",
+        post(move |body: String| {
+            let captured = Arc::clone(&captured_srv);
+            async move {
+                *captured.lock().await = Some(serde_json::from_str(&body).expect("json"));
+                let sse = concat!(
+                    "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"server_tool_use\",\"id\":\"srvtoolu_1\",\"name\":\"web_search\"}}\n\n",
+                    "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"input_json_delta\",\"partial_json\":\"{\\\"query\\\":\\\"news\\\"}\"}}\n\n",
+                    "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n",
+                    "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"web_search_tool_result\",\"tool_use_id\":\"srvtoolu_1\",\"content\":[]}}\n\n",
+                    "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n",
+                    "data: {\"type\":\"content_block_start\",\"index\":2,\"content_block\":{\"type\":\"text\",\"text\":\"\",\"citations\":[]}}\n\n",
+                    "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"citations_delta\",\"citation\":{\"type\":\"web_search_result_location\",\"url\":\"https://example.com/news\",\"title\":\"News\",\"cited_text\":\"Headline\"}}}\n\n",
+                    "data: {\"type\":\"content_block_delta\",\"index\":2,\"delta\":{\"type\":\"text_delta\",\"text\":\"Today.\"}}\n\n",
+                    "data: {\"type\":\"content_block_stop\",\"index\":2}\n\n",
+                    "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"pause_turn\"},\"usage\":{\"output_tokens\":3}}\n\n",
+                    "data: {\"type\":\"message_stop\"}\n\n",
+                );
+                sse_response(vec![Bytes::from_static(sse.as_bytes())])
+            }
+        }),
+    );
+    let base = spawn_mock(app).await;
+    let mut cfg = ProviderConfig::for_kind(ProviderKind::Anthropic);
+    cfg.base_url = format!("{base}/v1");
+    let provider =
+        shale_providers::AnthropicProvider::new(&cfg, Some(SecretKey::new("sk-ant-test-key")))
+            .unwrap();
+    use shale_providers::LlmProvider as _;
+    assert!(
+        !provider.supports_native_web_search("claude-opus-5-6"),
+        "custom endpoints must not be assumed to run server tools"
+    );
+
+    let req = ChatRequest::new(
+        "claude-opus-5-6",
+        vec![Message::user(ConversationId::new(), None, "news?")],
+        ModelParams::default(),
+    )
+    .with_native_web_search(true);
+    let parts: Vec<StreamPart> = provider
+        .stream_chat(req, CancellationToken::new())
+        .await
+        .unwrap()
+        .map(Result::unwrap)
+        .collect()
+        .await;
+
+    let body = captured.lock().await.take().unwrap();
+    assert_eq!(body["tools"].as_array().unwrap().len(), 1);
+    assert_eq!(body["tools"][0]["type"], "web_search_20250305");
+    assert!(parts.iter().any(|p| matches!(
+        p,
+        StreamPart::WebCitation(page)
+            if page.url == "https://example.com/news" && page.title == "News" && page.snippet == "Headline"
+    )));
+    assert!(
+        !parts
+            .iter()
+            .any(|p| matches!(p, StreamPart::ToolCall { .. }))
+    );
+    assert_eq!(
+        parts.last(),
+        Some(&StreamPart::Finish(FinishReason::Other(
+            shale_providers::PAUSED_TURN_REASON.into()
+        )))
+    );
+}
+
+#[test]
+fn native_web_search_is_limited_to_the_official_api_and_supported_models() {
+    use shale_providers::LlmProvider as _;
+    let official = shale_providers::AnthropicProvider::new(
+        &ProviderConfig::for_kind(ProviderKind::Anthropic),
+        Some(SecretKey::new("sk-ant-test-key")),
+    )
+    .unwrap();
+    assert!(official.supports_native_web_search("claude-opus-5-6"));
+    assert!(official.supports_native_web_search("claude-haiku-4-5-20251001"));
+    assert!(!official.supports_native_web_search("claude-3-haiku-20240307"));
 }

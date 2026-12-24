@@ -13,8 +13,11 @@ use std::time::{Duration, Instant};
 use futures::{Stream, StreamExt};
 use serde_json::Value;
 use shale_core::provider::{
-    ModelPricing, ProviderKind, ResponseLatency, TokenUsage, estimate_cost_for_model,
+    ModelPricing, ProviderKind, ResponseLatency, TokenUsage, default_model_pricing,
+    estimate_cost_for_model,
 };
+use shale_core::throughput::GenerationMeter;
+use shale_core::web_search::WebSearchResult;
 
 use crate::error::ProviderError;
 use crate::traits::{FinishReason, PartStream, StreamPart};
@@ -36,6 +39,9 @@ pub struct CoalesceConfig {
     pub pricing: Option<ModelPricing>,
     /// Monotonic timestamp when the request was initiated (for TTFT / total_ms).
     pub started_at: Instant,
+    /// Set when the response extends answer text the user already sees: whether that text
+    /// ends with a newline. A refusal is then set apart from it.
+    pub open_text_ends_with_newline: Option<bool>,
 }
 
 impl CoalesceConfig {
@@ -48,6 +54,7 @@ impl CoalesceConfig {
             model_id: model_id.into(),
             pricing: None,
             started_at: Instant::now(),
+            open_text_ends_with_newline: None,
         }
     }
 
@@ -69,6 +76,13 @@ impl CoalesceConfig {
     #[must_use]
     pub const fn with_started_at(mut self, started_at: Instant) -> Self {
         self.started_at = started_at;
+        self
+    }
+
+    /// Tells the stream that its text is appended to unfinished answer text.
+    #[must_use]
+    pub const fn with_open_text(mut self, ends_with_newline: bool) -> Self {
+        self.open_text_ends_with_newline = Some(ends_with_newline);
         self
     }
 }
@@ -96,12 +110,22 @@ pub struct StreamSummary {
 pub enum CoalescedEvent {
     /// A coalesced batch of text and/or reasoning deltas.
     Delta(CoalescedDelta),
+    /// All text of the earlier deltas was reasoning
+    /// (see [`StreamPart::TextWasReasoning`]).
+    TextWasReasoning,
     /// A complete tool call (flushed immediately after any preceding text).
     ToolCall {
         provider_call_id: String,
         name: String,
         arguments: Value,
         provider_state: Option<Value>,
+    },
+    /// A web page cited by the provider's own server-side search.
+    WebCitation(WebSearchResult),
+    /// Turn-scoped replay metadata, see [`StreamPart::ReplayState`].
+    ReplayState {
+        provider_call_id: String,
+        state: Value,
     },
     /// Token usage update (flushed immediately after any preceding text).
     Usage(TokenUsage),
@@ -113,14 +137,23 @@ pub enum CoalescedEvent {
 pub type CoalescedStream =
     Pin<Box<dyn Stream<Item = Result<CoalescedEvent, ProviderError>> + Send>>;
 
+/// The end of the visible text so far, used to set a refusal apart from the answer.
+#[derive(Clone, Copy)]
+struct VisibleTail {
+    is_refusal: bool,
+    ends_with_newline: bool,
+}
+
 struct CoalesceState {
     inner: PartStream,
     config: CoalesceConfig,
     pending_text: String,
     pending_reasoning: String,
+    visible_tail: Option<VisibleTail>,
     timer: Pin<Box<tokio::time::Sleep>>,
     timer_active: bool,
     ttft_ms: Option<u64>,
+    generation: GenerationMeter,
     last_usage: Option<TokenUsage>,
     ready: VecDeque<Result<CoalescedEvent, ProviderError>>,
     done: bool,
@@ -131,10 +164,21 @@ impl CoalesceState {
         !self.pending_text.is_empty() || !self.pending_reasoning.is_empty()
     }
 
-    fn record_first_token(&mut self) {
-        if self.ttft_ms.is_none() {
-            self.ttft_ms = Some(self.config.started_at.elapsed().as_millis() as u64);
-        }
+    fn elapsed_ms(&self) -> u64 {
+        self.config.started_at.elapsed().as_millis() as u64
+    }
+
+    fn record_delta(&mut self, has_text: bool, has_reasoning: bool) {
+        let now_ms = self.elapsed_ms();
+        self.ttft_ms.get_or_insert(now_ms);
+        self.generation
+            .record_delta(now_ms, has_text, has_reasoning);
+    }
+
+    fn record_tool_call(&mut self) {
+        let now_ms = self.elapsed_ms();
+        self.ttft_ms.get_or_insert(now_ms);
+        self.generation.record_tool_call(now_ms);
     }
 
     fn flush_pending(&mut self) {
@@ -178,21 +222,45 @@ impl CoalesceState {
         }
     }
 
+    /// Adds visible text, with a paragraph break where the stream changes between answer and
+    /// refusal. Providers send the two separately and put no space between them.
+    fn push_visible(&mut self, text: &str, is_refusal: bool) {
+        if text.is_empty() {
+            return;
+        }
+        self.record_delta(true, false);
+        if self
+            .visible_tail
+            .is_some_and(|tail| tail.is_refusal != is_refusal && !tail.ends_with_newline)
+            && !text.starts_with('\n')
+        {
+            self.pending_text.push_str("\n\n");
+        }
+        self.pending_text.push_str(text);
+        self.visible_tail = Some(VisibleTail {
+            is_refusal,
+            ends_with_newline: text.ends_with('\n'),
+        });
+        self.arm_timer_if_needed();
+    }
+
     fn handle_item(&mut self, item: Option<Result<StreamPart, ProviderError>>) {
         match item {
-            Some(Ok(StreamPart::Text(s))) => {
-                if !s.is_empty() {
-                    self.record_first_token();
-                    self.pending_text.push_str(&s);
-                    self.arm_timer_if_needed();
-                }
-            }
+            Some(Ok(StreamPart::Text(s))) => self.push_visible(&s, false),
+            // A refusal is what the user should read, so it joins the visible text.
+            Some(Ok(StreamPart::Refusal(s))) => self.push_visible(&s, true),
             Some(Ok(StreamPart::Reasoning(s))) => {
                 if !s.is_empty() {
-                    self.record_first_token();
+                    self.record_delta(false, true);
                     self.pending_reasoning.push_str(&s);
                     self.arm_timer_if_needed();
                 }
+            }
+            Some(Ok(StreamPart::TextWasReasoning)) => {
+                self.generation.record_text_was_reasoning();
+                self.flush_pending();
+                self.visible_tail = None;
+                self.ready.push_back(Ok(CoalescedEvent::TextWasReasoning));
             }
             Some(Ok(StreamPart::ToolCall {
                 provider_call_id,
@@ -200,13 +268,28 @@ impl CoalesceState {
                 arguments,
                 provider_state,
             })) => {
-                self.record_first_token();
+                self.record_tool_call();
                 self.flush_pending();
                 self.ready.push_back(Ok(CoalescedEvent::ToolCall {
                     provider_call_id,
                     name,
                     arguments,
                     provider_state,
+                }));
+            }
+            Some(Ok(StreamPart::WebCitation(citation))) => {
+                self.flush_pending();
+                self.ready
+                    .push_back(Ok(CoalescedEvent::WebCitation(citation)));
+            }
+            Some(Ok(StreamPart::ReplayState {
+                provider_call_id,
+                state,
+            })) => {
+                self.flush_pending();
+                self.ready.push_back(Ok(CoalescedEvent::ReplayState {
+                    provider_call_id,
+                    state,
                 }));
             }
             Some(Ok(StreamPart::Usage(usage))) => {
@@ -216,10 +299,10 @@ impl CoalesceState {
             }
             Some(Ok(StreamPart::Finish(reason))) => {
                 self.flush_pending();
-                let total_ms = self.config.started_at.elapsed().as_millis() as u64;
+                let total_ms = self.elapsed_ms();
                 let ttft_ms = self.ttft_ms.unwrap_or(total_ms).min(total_ms);
-                let output_tokens = self.last_usage.map_or(0, |u| u.output_tokens);
-                let latency = ResponseLatency::from_metrics(ttft_ms, total_ms, output_tokens);
+                let generation = self.last_usage.and_then(|u| self.generation.sample(&u));
+                let latency = ResponseLatency::from_generation(ttft_ms, total_ms, generation);
                 let cost_usd = self.estimate_cost(self.last_usage);
                 self.ready
                     .push_back(Ok(CoalescedEvent::Finished(StreamSummary {
@@ -245,15 +328,28 @@ impl CoalesceState {
 
 /// Wraps a [`PartStream`] in a frame-coalescing batcher that computes exact
 /// [`ResponseLatency`] and `cost_usd`.
-pub fn coalesce_stream(inner: PartStream, config: CoalesceConfig) -> CoalescedStream {
+pub fn coalesce_stream(inner: PartStream, mut config: CoalesceConfig) -> CoalescedStream {
+    // Fix the rates when the request starts, so a price change during a long stream does
+    // not apply to a request made before it.
+    if config.pricing.is_none() && !config.provider_kind.is_local() {
+        config.pricing = default_model_pricing(&config.model_id);
+    }
+    let visible_tail = config
+        .open_text_ends_with_newline
+        .map(|ends_with_newline| VisibleTail {
+            is_refusal: false,
+            ends_with_newline,
+        });
     let state = CoalesceState {
         inner,
         config,
         pending_text: String::new(),
         pending_reasoning: String::new(),
+        visible_tail,
         timer: Box::pin(tokio::time::sleep(Duration::ZERO)),
         timer_active: false,
         ttft_ms: None,
+        generation: GenerationMeter::default(),
         last_usage: None,
         ready: VecDeque::new(),
         done: false,
@@ -289,6 +385,48 @@ pub fn coalesce_stream(inner: PartStream, config: CoalesceConfig) -> CoalescedSt
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn refusal_after_answer_text_starts_a_new_paragraph() {
+        let text = |s: &str| StreamPart::Text(s.to_owned());
+        let refusal = |s: &str| StreamPart::Refusal(s.to_owned());
+        let cases = [
+            (vec![refusal("I can't "), refusal("help.")], "I can't help."),
+            (
+                vec![
+                    text("Partial "),
+                    text("answer"),
+                    refusal("I can't "),
+                    refusal("continue."),
+                ],
+                "Partial answer\n\nI can't continue.",
+            ),
+            (
+                vec![text("Partial answer\n"), refusal("No.")],
+                "Partial answer\nNo.",
+            ),
+        ];
+        for (parts, expected) in cases {
+            // With no window every part is flushed at once, so the break must not depend on
+            // the answer text still being pending.
+            for window in [Duration::ZERO, DEFAULT_COALESCE_WINDOW] {
+                let parts = parts.clone().into_iter().map(Ok).collect::<Vec<_>>();
+                let config =
+                    CoalesceConfig::new(ProviderKind::OpenAi, "gpt-4.1").with_window(window);
+                let visible: String =
+                    coalesce_stream(Box::pin(futures::stream::iter(parts)), config)
+                        .filter_map(|event| async move {
+                            match event {
+                                Ok(CoalescedEvent::Delta(delta)) => Some(delta.text),
+                                _ => None,
+                            }
+                        })
+                        .collect()
+                        .await;
+                assert_eq!(visible, expected);
+            }
+        }
+    }
 
     #[tokio::test]
     async fn flushes_immediately_before_tool_call_and_computes_metrics() {
@@ -339,10 +477,79 @@ mod tests {
                 // gpt-4.1: $2/1M input + $8/1M output => 0.002 + 0.004 = 0.006
                 let cost = summary.cost_usd.unwrap();
                 assert!((cost - 0.006).abs() < 1e-9, "cost={cost}");
-                assert!(summary.latency.tokens_per_sec > 0.0);
+                // Everything arrived at once, so there is no generation time to measure.
+                assert_eq!(summary.latency.measured_tokens_per_sec(), None);
                 assert!(summary.latency.ttft_ms <= summary.latency.total_ms);
             }
             other => panic!("unexpected: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn hidden_reasoning_does_not_inflate_throughput() {
+        // 4,000 hidden reasoning tokens, then 20 visible ones over at least 200 ms.
+        let parts = futures::stream::iter(0..5).then(|i| async move {
+            if i > 0 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Ok(StreamPart::Text(format!("part {i} ")))
+        });
+        let tail = futures::stream::iter(vec![
+            Ok(StreamPart::Usage(TokenUsage {
+                output_tokens: 4_020,
+                reasoning_tokens: 4_000,
+                ..TokenUsage::default()
+            })),
+            Ok(StreamPart::Finish(FinishReason::Stop)),
+        ]);
+        let events: Vec<_> = coalesce_stream(
+            Box::pin(parts.chain(tail)),
+            CoalesceConfig::new(ProviderKind::OpenAi, "o4-mini"),
+        )
+        .collect()
+        .await;
+        let Some(Ok(CoalescedEvent::Finished(summary))) = events.last() else {
+            panic!("expected a summary, got {events:?}");
+        };
+        // A slow machine can only lower the rate below 20 tokens / 200 ms.
+        let rate = summary
+            .latency
+            .measured_tokens_per_sec()
+            .expect("streamed text has a rate");
+        assert!(rate <= 100.0, "rate={rate}");
+    }
+
+    /// The correction must arrive between the text it is about and the answer,
+    /// even if all of them fall into one window.
+    #[tokio::test]
+    async fn text_was_reasoning_keeps_its_place_between_deltas() {
+        let stream: PartStream = Box::pin(futures::stream::iter([
+            Ok(StreamPart::Text("step 1".into())),
+            Ok(StreamPart::TextWasReasoning),
+            Ok(StreamPart::Text("Answer".into())),
+            Ok(StreamPart::Finish(FinishReason::Stop)),
+        ]));
+        let cfg = CoalesceConfig::new(ProviderKind::OpenAiCompatible, "deepseek-r1-0528")
+            .with_window(Duration::from_secs(5));
+        let events: Vec<CoalescedEvent> = coalesce_stream(stream, cfg)
+            .map(Result::unwrap)
+            .collect()
+            .await;
+
+        let delta = |text: &str| {
+            CoalescedEvent::Delta(CoalescedDelta {
+                text: text.into(),
+                reasoning: None,
+            })
+        };
+        assert_eq!(
+            events[..3],
+            [
+                delta("step 1"),
+                CoalescedEvent::TextWasReasoning,
+                delta("Answer"),
+            ]
+        );
+        assert!(matches!(events[3], CoalescedEvent::Finished(_)));
     }
 }

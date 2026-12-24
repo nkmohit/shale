@@ -70,6 +70,8 @@ proptest! {
                 Just("</think>".to_owned()),
                 Just("<th".to_owned()),
                 Just("ink>".to_owned()),
+                Just("\n".to_owned()),
+                Just("```\n".to_owned()),
                 Just("hello 🦀 ".to_owned()),
                 ".{0,32}",
             ],
@@ -77,7 +79,6 @@ proptest! {
         )
     ) {
         let full = parts.concat();
-
         let mut single = ThinkTagSplitter::new();
         let mut single_out = Vec::new();
         single.push(&full, &mut single_out);
@@ -92,14 +93,19 @@ proptest! {
 
         let flatten = |segs: Vec<ThinkSegment>| -> (String, String) {
             let mut text = String::new();
-            let mut think = String::new();
+            let mut think = None;
             for s in segs {
                 match s {
                     ThinkSegment::Text(c) => text.push_str(&c),
-                    ThinkSegment::Reasoning(r) => think.push_str(&r),
+                    ThinkSegment::Reasoning(r) => {
+                        think.get_or_insert_with(String::new).push_str(&r);
+                    }
+                    ThinkSegment::TextWasReasoning => {
+                        shale_core::move_text_to_reasoning(&mut text, &mut think, 0);
+                    }
                 }
             }
-            (text, think)
+            (text, think.unwrap_or_default())
         };
 
         prop_assert_eq!(flatten(single_out), flatten(inc_out));

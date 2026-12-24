@@ -29,7 +29,7 @@ impl ShaleRootView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let p = ShalePalette::from_app(cx);
-        let l = self.state.ui_locale();
+        let l = self.state.language;
         let ollama_detected = self.state.local_ollama_detected;
         let online_local_count = self
             .state
@@ -125,7 +125,8 @@ impl ShaleRootView {
                                         .text_sm()
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(p.foreground)
-                                        .truncate()
+                                        // Translated titles can be longer than the card, so wrap.
+                                        .min_w_0()
                                         .child(title),
                                 )
                                 .when(status_dot, |this| {
@@ -349,11 +350,40 @@ impl ShaleRootView {
                                                                     )
                                                                     .child(l.t("empty-title")),
                                                             )
-                                                            .description(
+                                                            .description({
+                                                                // The warning that keys are not saved
+                                                                // stays in English: its exact meaning
+                                                                // matters, and no speaker of the other
+                                                                // languages has checked them.
+                                                                let empty_desc =
+                                                                    if self.state.secret_store_volatile {
+                                                                        self.state.empty_state_description().into()
+                                                                    } else {
+                                                                        l.t("empty-subtitle")
+                                                                    };
                                                                 EmptyDescription::new()
                                                                     .text_center()
-                                                                    .child(l.t("empty-subtitle")),
-                                                            ),
+                                                                    .when(
+                                                                        self.state
+                                                                            .secret_store_volatile,
+                                                                        |d| {
+                                                                            d.child(
+                                                                                h_flex().justify_center().child(
+                                                                                    Icon::new(IconName::TriangleAlert)
+                                                                                        .small()
+                                                                                        .text_color(p.warning),
+                                                                                ),
+                                                                            )
+                                                                        },
+                                                                    )
+                                                                    .child(
+                                                                        div()
+                                                                            .id("empty-state-description")
+                                                                            .test_support()
+                                                                            .aria_label(empty_desc.clone())
+                                                                            .child(empty_desc),
+                                                                    )
+                                                            }),
                                                     ),
                                             )
                                             .child(cards_row)

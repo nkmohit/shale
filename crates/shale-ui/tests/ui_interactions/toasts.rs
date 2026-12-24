@@ -247,7 +247,7 @@ fn settings_refresh_models_toast_resolves_on_models_updated_and_on_error(cx: &mu
                 provider_kind: ProviderKind::OpenAi,
                 context_window: 128_000,
                 max_output_tokens: 4_096,
-                supports_vision: false,
+                supports_vision: Some(false),
                 supports_tools: true,
                 supports_reasoning: false,
                 pricing: None,
@@ -614,4 +614,122 @@ fn toast_hover_pause_and_resume_survives_eviction_coalesce_and_expiry_shifts(
         assert!(window.try_find("shale-toast-stack").is_none());
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn long_toast_message_is_bounded_instead_of_growing_past_the_window(cx: &mut TestAppContext) {
+    let (handle, view, _) = mount_window(cx, demo_showcase_state());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let message = (0..60)
+            .map(|idx| format!("MCP server `server-{idx}`: warning"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::Notification {
+                    level: NotificationLevel::Warning,
+                    title: "Imported Cursor Config".into(),
+                    message,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        let toast = window
+            .try_find("shale-toast-0")
+            .expect("toast should be visible")
+            .bounds();
+        assert!(toast.top() >= gpui_kit::px(0.), "{toast:?}");
+        assert!(toast.size.height <= gpui_kit::px(300.), "{toast:?}");
+        // The close button stays reachable.
+        window.click("toast-dismiss-0", cx);
+        assert!(view.read(cx).state().notifications.is_empty());
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn dismissing_a_startup_notice_records_it(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.push_startup_notice(
+        Some("legacy-database:old.db"),
+        NotificationLevel::Warning,
+        "Older Database Found",
+        "old.db",
+    );
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.background_executor
+        .advance_clock(std::time::Duration::from_secs(120));
+    cx.run_until_parked();
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().notifications.len(), 1);
+        window.click("toast-dismiss-0", cx);
+        assert!(view.read(cx).state().notifications.is_empty());
+    })
+    .unwrap();
+    assert!(commands.lock().unwrap().iter().any(|command| matches!(
+        command,
+        AppCommand::AcknowledgeStartupNotice { id } if id == "legacy-database:old.db"
+    )));
+}
+
+#[gpui_kit::test]
+fn issue_460_knowledge_disclosure_stays_until_closed_and_records_it(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.notifications.clear();
+    let (handle, view, commands) = mount_window(cx, state);
+    let notice = |provider_name: &str| CoreEvent::KnowledgeDisclosureRequired {
+        provider_name: provider_name.into(),
+    };
+    let acknowledgements = || {
+        let commands = commands.lock().unwrap();
+        commands
+            .iter()
+            .filter(|c| matches!(c, AppCommand::AcknowledgeKnowledgeDisclosure))
+            .count()
+    };
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |v, cx| {
+            // Repeated for a second message: still one notice.
+            v.apply_core_event(notice("First"), window, cx);
+            v.apply_core_event(notice("Second"), window, cx);
+            assert_eq!(v.state().notifications.len(), 1);
+            let message = &v.state().notifications[0].message;
+            assert!(message.contains("Second"));
+            assert!(message.contains("only for the open chat"));
+
+            // Neither time nor newer toasts remove it.
+            assert!(!v.state_mut().advance_notification_timers(3_600_000));
+            for n in 0..4 {
+                v.state_mut().push_notification(
+                    NotificationLevel::Info,
+                    format!("Other {n}"),
+                    "message",
+                );
+            }
+            cx.notify();
+        });
+        window.render_frame(cx);
+        let notifications = &view.read(cx).state().notifications;
+        assert_eq!(notifications.len(), 3);
+        assert_eq!(
+            notifications[0].title,
+            "Knowledge Excerpts Leave This Device"
+        );
+
+        // Closing another toast does not count as closing the notice.
+        window.click("toast-dismiss-2", cx);
+        assert_eq!(acknowledgements(), 0);
+        window.click("toast-dismiss-0", cx);
+        assert_eq!(view.read(cx).state().notifications.len(), 1);
+    })
+    .unwrap();
+    assert_eq!(acknowledgements(), 1);
 }

@@ -1,0 +1,10 @@
+#!/usr/bin/env bash
+# AppImage entry point.
+#
+# Everything exported here is inherited by the programs that Shale starts, such
+# as the browser that xdg-open launches for a link. Do not set LD_LIBRARY_PATH or
+# PATH: host programs would then load the libraries bundled for Shale. The rpath
+# that build-appimage.sh writes makes Shale itself find them.
+set -euo pipefail
+HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+exec "${HERE}/usr/bin/shale" "$@"

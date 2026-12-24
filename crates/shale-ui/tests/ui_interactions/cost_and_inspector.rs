@@ -1,5 +1,6 @@
 use super::helpers::*;
 use super::*;
+use shale_core::{ProviderId, ToolRefusal};
 
 #[gpui_kit::test]
 fn cost_period_filter_7d_30d_all_updates_displayed_metrics(cx: &mut TestAppContext) {
@@ -192,6 +193,33 @@ fn cost_period_filter_7d_30d_all_updates_displayed_metrics(cx: &mut TestAppConte
     );
 }
 
+/// The hint is far wider than a small window when it is laid out on one line.
+#[gpui_kit::test]
+fn issue_447_reasoning_tooltip_wraps_inside_a_narrow_window(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.inspector_collapsed = false;
+    state.inspector_user_pinned_open = true;
+    let window_width = 900.;
+    let (handle, _view, _) = mount_window_with_size(cx, state, size(px(window_width), px(600.)));
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.hover("inspector-reasoning-label", cx);
+    })
+    .unwrap();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let bounds =
+            assert_in_horizontal_bounds(window, "text-tooltip", 0., window_width, "900 px window");
+        assert!(bounds.size.width <= px(320.5), "{bounds:?}");
+        assert!(bounds.size.height > px(30.), "must wrap: {bounds:?}");
+    })
+    .unwrap();
+}
+
 #[gpui_kit::test]
 fn inspector_knowledge_actions_and_reasoning_effort_emit_commands(cx: &mut TestAppContext) {
     let mut state = demo_showcase_state();
@@ -212,6 +240,7 @@ fn inspector_knowledge_actions_and_reasoning_effort_emit_commands(cx: &mut TestA
         // Inspector Local Knowledge Reindex and Remove emit typed commands
         window.click("inspector-knowledge-reindex-0", cx);
         window.click("inspector-knowledge-remove-0", cx);
+        window.click("delete-confirm-accept", cx);
         assert!(view.read(cx).state().knowledge_folders.is_empty());
     })
     .unwrap();
@@ -230,6 +259,103 @@ fn inspector_knowledge_actions_and_reasoning_effort_emit_commands(cx: &mut TestA
         cmds.iter()
             .any(|c| matches!(c, AppCommand::RemoveKnowledgeFolder { .. }))
     );
+}
+
+#[gpui_kit::test]
+fn composer_explains_why_mcp_tools_are_not_sent(cx: &mut TestAppContext) {
+    const CHIP: &str = "composer-tools-not-sent-chip";
+    const INSPECTOR_NOTICE: &str = "inspector-tools-not-sent";
+    let mut state = demo_showcase_state();
+    state.inspector_collapsed = false;
+    let active_model = state.active_model_id.clone();
+    let tool_count = state.connected_mcp_tool_count();
+    let provider_id = ProviderId::new();
+    let lacks_tools = format!(
+        "This model can't use tools; {tool_count} MCP tools are not sent. \
+         If you updated the model, refresh the provider's models in Settings."
+    );
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find(CHIP).is_none());
+
+        // The toggle keeps the servers connected and only affects the request.
+        window.click("inspector-send-tools-switch", cx);
+        window.render_frame(cx);
+        assert!(window.find(CHIP).visible());
+        assert_eq!(
+            view.read(cx).state().unsent_mcp_tools_notice(),
+            Some(format!(
+                "Tools are off; {tool_count} MCP tools are not sent"
+            ))
+        );
+        assert_eq!(view.read(cx).state().connected_mcp_tool_count(), tool_count);
+        window.click("inspector-send-tools-switch", cx);
+        window.render_frame(cx);
+        assert!(window.try_find(CHIP).is_none());
+
+        view.update(cx, |view, cx| {
+            for model in &mut view.state_mut().models {
+                if model.id == active_model {
+                    model.supports_tools = false;
+                }
+            }
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.find(CHIP).visible());
+        assert_eq!(
+            view.read(cx).state().unsent_mcp_tools_notice(),
+            Some(lacks_tools.clone())
+        );
+
+        // After a refusal the model may be in no loaded list, for example after a restart.
+        view.update(cx, |view, cx| {
+            let state = view.state_mut();
+            state.active_provider = ProviderKind::Ollama;
+            state.active_provider_id = Some(provider_id);
+            state.active_model_id = "unlisted-model".into();
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find(CHIP).is_none());
+        for (refused_by, shown) in [(ProviderId::new(), false), (provider_id, true)] {
+            view.update(cx, |view, cx| {
+                let _ = view
+                    .state_mut()
+                    .apply_core_event(CoreEvent::ToolRefusalsUpdated {
+                        refusals: vec![ToolRefusal {
+                            provider_id: refused_by,
+                            provider: ProviderKind::Ollama,
+                            model_id: "unlisted-model".into(),
+                        }],
+                    });
+                cx.notify();
+            });
+            window.render_frame(cx);
+            assert_eq!(window.try_find(CHIP).is_some(), shown);
+            assert_eq!(window.try_find(INSPECTOR_NOTICE).is_some(), shown);
+        }
+        assert_eq!(
+            view.read(cx).state().unsent_mcp_tools_notice(),
+            Some(lacks_tools)
+        );
+    })
+    .unwrap();
+
+    let saved: Vec<bool> = commands
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|command| match command {
+            AppCommand::SavePreferences { preferences } => {
+                Some(preferences.model_params.tools_enabled)
+            }
+            _ => None,
+        })
+        .collect();
+    assert_eq!(saved, [false, true]);
 }
 
 #[gpui_kit::test]
@@ -376,6 +502,214 @@ fn issue_122_inspector_session_usage_prices_per_turn_across_model_switches(
             window.find("inspector-session-cost").label(),
             Some(expected_aria.as_str())
         );
+    })
+    .unwrap();
+}
+
+/// Issue #657: days, provider subtotals, unknown cost, the text form, and the CSV button.
+#[gpui_kit::test]
+fn usage_by_day_shows_chart_table_subtotals_and_unknown_cost(cx: &mut TestAppContext) {
+    use shale_core::usage_by_day::{DailyUsageRow, UsageByDay, UsageTotals};
+
+    let row = |date: &str, provider_kind, model_id: &str, cost_usd| DailyUsageRow {
+        date: date.parse().unwrap(),
+        provider_kind,
+        model_id: model_id.into(),
+        totals: UsageTotals::of_requests(
+            2,
+            TokenUsage {
+                input_tokens: 500,
+                ..TokenUsage::default()
+            },
+            cost_usd,
+        ),
+    };
+    let rows = [
+        row("2026-12-22", ProviderKind::OpenAi, "gpt-5.4", Some(2.5)),
+        row("2026-12-23", ProviderKind::Anthropic, "unlisted", None),
+        row("2026-12-24", ProviderKind::OpenAi, "gpt-4o", Some(1.0)),
+    ];
+    let usage = UsageByDay::from_rows(&rows, None, "2026-12-24".parse().unwrap());
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::UsageCost;
+    state.apply_core_event(CoreEvent::CostSummaryUpdated {
+        period: CostPeriod::Last30Days,
+        summary: CostSummary::from_daily_rows(&rows),
+        monthly_summary: None,
+    });
+    state.apply_core_event(CoreEvent::UsageByDayUpdated {
+        period: CostPeriod::Last30Days,
+        usage,
+    });
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        macro_rules! label {
+            ($id:expr) => {
+                window.find($id).label().expect($id).to_owned()
+            };
+        }
+        let total = label!("cost-total-value");
+        assert!(total.contains("≥ $3.50"), "{total}");
+        // Four of the six requests have a price.
+        assert!(label!("cost-avg-value").contains("$0.88"));
+        let chart = label!("usage-chart");
+        assert!(chart.contains("at least $3.50"), "{chart}");
+        assert!(chart.contains("Highest: Tue, Dec 22, 2026"), "{chart}");
+        assert!(window.try_find("usage-unknown-cost-note").is_some());
+
+        let openai = label!("usage-provider-OpenAI");
+        assert!(openai.contains("$3.50, 4 requests, 2 models"), "{openai}");
+        let anthropic = label!("usage-provider-Anthropic");
+        assert!(anthropic.contains("Unknown"), "{anthropic}");
+
+        assert!(window.try_find("usage-table").is_none());
+        window.click("usage-table-toggle", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            label!("usage-row-2026-12-23"),
+            "Wed, Dec 23, 2026: unknown cost, 2 requests, 500 tokens. Anthropic unknown cost."
+        );
+        window.click("usage-export-csv", cx);
+        window.click("usage-table-toggle", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("usage-table").is_none());
+
+        // Provider rows hide and show their models.
+        assert!(window.try_find("usage-model-OpenAI-gpt-4o").is_some());
+        view.update(cx, |v, cx| {
+            v.state_mut()
+                .collapsed_usage_providers
+                .insert(ProviderKind::OpenAi);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("usage-model-OpenAI-gpt-4o").is_none());
+        assert!(window.try_find("usage-model-Anthropic-unlisted").is_some());
+    })
+    .unwrap();
+
+    assert!(commands.lock().unwrap().iter().any(|command| matches!(
+        command,
+        AppCommand::ExportUsageCsv {
+            period: CostPeriod::Last30Days
+        }
+    )));
+}
+
+/// Review of #881: every window has its own period, so one that has no chart must ask for it,
+/// and a failed query must end in a message with a way to try again.
+#[gpui_kit::test]
+fn usage_page_asks_for_a_missing_chart_and_offers_a_retry_after_a_failure(cx: &mut TestAppContext) {
+    use shale_core::usage_by_day::UsageByDay;
+
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Chat;
+    state.settings_tab = SettingsTab::UsageCost;
+    state.usage_charts.clear();
+    let (handle, view, commands) = mount_window(cx, state);
+    let requested = || -> Vec<CostPeriod> {
+        let commands = commands.lock().unwrap();
+        let periods = commands.iter().filter_map(|command| match command {
+            AppCommand::RequestCostSummary { period } => Some(*period),
+            _ => None,
+        });
+        periods.collect()
+    };
+    let days = |period| CoreEvent::UsageByDayUpdated {
+        period,
+        usage: UsageByDay::from_rows(&[], None, "2026-12-24".parse().unwrap()),
+    };
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        macro_rules! apply {
+            ($event:expr) => {
+                view.update(cx, |v, cx| v.apply_core_event($event, window, cx));
+                window.render_frame(cx);
+            };
+        }
+        window.render_frame(cx);
+        assert!(requested().is_empty(), "the page is not open");
+
+        // Opening the page asks once, not on every frame.
+        view.update(cx, |v, cx| {
+            v.state_mut().mode = AppMode::Settings;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.render_frame(cx);
+        assert_eq!(requested(), [CostPeriod::Last30Days]);
+
+        // The answer for another window is not the one this window waits for.
+        apply!(days(CostPeriod::Last7Days));
+        assert_eq!(requested().len(), 2);
+
+        apply!(CoreEvent::UsageByDayFailed {
+            period: CostPeriod::Last30Days
+        });
+        assert!(window.try_find("usage-failure").is_some());
+        apply!(days(CostPeriod::Last7Days));
+        assert_eq!(requested().len(), 2, "a failure must not repeat by itself");
+
+        window.click("usage-retry", cx);
+        window.render_frame(cx);
+        assert_eq!(requested().len(), 3);
+        assert!(window.try_find("usage-failure").is_none());
+
+        // The page stays quiet once its chart is there, whatever other windows ask for.
+        apply!(days(CostPeriod::Last30Days));
+        apply!(days(CostPeriod::AllTime));
+        assert_eq!(requested(), [CostPeriod::Last30Days; 3]);
+
+        // Totals of another window's period leave the chart of the month alone.
+        apply!(days(CostPeriod::ThisMonth));
+        apply!(CoreEvent::CostSummaryUpdated {
+            period: CostPeriod::Last7Days,
+            summary: CostSummary::default(),
+            monthly_summary: Some(CostSummary::default()),
+        });
+        let charts = &view.read(cx).state().usage_charts;
+        assert!(charts.contains_key(&CostPeriod::ThisMonth));
+    })
+    .unwrap();
+}
+
+/// Review of #881: in the smallest window, one line had no room for the providers, so their
+/// text broke after every character.
+#[gpui_kit::test]
+fn usage_table_rows_stay_short_in_the_smallest_window(cx: &mut TestAppContext) {
+    use shale_core::usage_by_day::{DailyUsageRow, UsageByDay, UsageTotals};
+
+    let rows: Vec<DailyUsageRow> = [ProviderKind::OpenAi, ProviderKind::Anthropic]
+        .into_iter()
+        .map(|provider_kind| DailyUsageRow {
+            date: "2026-12-24".parse().unwrap(),
+            provider_kind,
+            model_id: "model".into(),
+            totals: UsageTotals::of_requests(2, TokenUsage::default(), Some(2.5)),
+        })
+        .collect();
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::UsageCost;
+    state.sidebar_collapsed = false;
+    state.usage_table_open = true;
+    state.apply_core_event(CoreEvent::UsageByDayUpdated {
+        period: CostPeriod::Last30Days,
+        usage: UsageByDay::from_rows(&rows, None, "2026-12-24".parse().unwrap()),
+    });
+    let (handle, _view, _commands) = mount_window_with_size(
+        cx,
+        state,
+        gpui_kit::size(gpui_kit::px(900.), gpui_kit::px(600.)),
+    );
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let row = window.find("usage-row-2026-12-24").bounds();
+        // Two lines of text, or three if the second one wraps.
+        assert!(row.size.height < gpui_kit::px(80.), "{row:?}");
     })
     .unwrap();
 }

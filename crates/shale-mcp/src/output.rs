@@ -1,7 +1,7 @@
 //! Conversion of `tools/call` results into [`ToolCallOutput`].
 
 use serde_json::Value;
-use shale_core::{Message, ToolCallOutput};
+use shale_core::{Message, Role, ToolCallOutput};
 
 /// Maximum size of `ToolCallOutput.content` stored for audit/display.
 pub const MAX_OUTPUT_BYTES: usize = 512 * 1024;
@@ -15,14 +15,37 @@ pub const DEFAULT_MODEL_TOOL_OUTPUT_TOTAL_BYTES: usize = 128 * 1024;
 /// Minimum total tool-output budget when derived from a small model context window.
 const MIN_CONTEXT_TOOL_OUTPUT_TOTAL_BYTES: usize = 4 * 1024;
 
-/// Maximum total tool-output budget when derived from a large model context window.
-const MAX_CONTEXT_TOOL_OUTPUT_TOTAL_BYTES: usize = 256 * 1024;
-
 /// Minimum per-call tool-output budget when derived from a small model context window.
 const MIN_CONTEXT_TOOL_OUTPUT_PER_CALL_BYTES: usize = 2 * 1024;
 
 /// Maximum per-call tool-output budget when derived from a large model context window.
 const MAX_CONTEXT_TOOL_OUTPUT_PER_CALL_BYTES: usize = 64 * 1024;
+
+/// Rough bytes per token used to turn token counts into byte budgets.
+const ESTIMATED_BYTES_PER_TOKEN: usize = 4;
+
+/// Most tokens of tool output, by estimate, sent back to a model however large its
+/// context window is.
+///
+/// Some models with large windows charge a higher rate for the whole request once
+/// the prompt passes a threshold (five times the rate above 100,000 tokens on Claude
+/// Haiku 5.5, for example). A plain share of a 1M-token window would let tool output
+/// alone cross that step. This leaves room below it for the rest of the prompt.
+const MAX_CONTEXT_TOOL_OUTPUT_TOTAL_TOKENS: usize = 50_000;
+
+/// Most shortened outputs that share the budget: older ones are omitted rather than
+/// cutting each below this fraction of the total.
+const MAX_SHORTENED_OUTPUTS: usize = 32;
+
+/// Smallest size worth shortening an output to, since the notice takes about 100 bytes.
+const MIN_SHORTENED_OUTPUT_BYTES: usize = 256;
+
+/// Bytes that providers add around each imported tool row: the line that marks it as
+/// untrusted, and its `<tool_result>` tags.
+///
+/// Counted per row, because a chat with many small rows would otherwise send far more
+/// framing than text.
+const IMPORTED_OUTPUT_FRAME_BYTES: usize = 192;
 
 /// Marker appended to truncated output.
 pub const TRUNCATION_MARKER: &str = "[truncated]";
@@ -71,17 +94,18 @@ impl ToolOutputBudget {
     /// (in tokens). Falls back to [`Self::default`] when unknown or zero.
     ///
     /// Reserves roughly 25% of the context window (~4 bytes/token) for cumulative
-    /// tool outputs and roughly 1/12 of the context window per individual call,
-    /// clamped to conservative floor and ceiling bounds.
+    /// tool outputs, but never more than 50,000 estimated tokens, because of price
+    /// steps on models with large windows. Each individual call gets roughly 1/12
+    /// of the context window. Both have conservative floor and ceiling bounds.
     #[must_use]
     pub fn for_context_window(context_window_tokens: Option<u32>) -> Self {
         let Some(tokens) = context_window_tokens.filter(|&t| t > 0) else {
             return Self::default();
         };
-        let window_bytes = (tokens as usize).saturating_mul(4);
+        let window_bytes = (tokens as usize).saturating_mul(ESTIMATED_BYTES_PER_TOKEN);
         let total_bytes = (window_bytes / 4).clamp(
             MIN_CONTEXT_TOOL_OUTPUT_TOTAL_BYTES,
-            MAX_CONTEXT_TOOL_OUTPUT_TOTAL_BYTES,
+            MAX_CONTEXT_TOOL_OUTPUT_TOTAL_TOKENS * ESTIMATED_BYTES_PER_TOKEN,
         );
         let per_call_bytes = (window_bytes / 12)
             .clamp(
@@ -108,6 +132,7 @@ pub struct ToolOutputBudgetReport {
     /// Total UTF-8 bytes across all tool outputs before budgeting.
     pub original_bytes: usize,
     /// Total UTF-8 bytes across all tool outputs after budgeting (excluding omission notices).
+    /// Imported tool rows count at the size they are sent, with framing and escaping.
     pub kept_bytes: usize,
 }
 
@@ -141,23 +166,13 @@ fn floor_char_boundary(text: &str, max_bytes: usize) -> usize {
     cut
 }
 
-/// Truncates `text` so that `prefix + suffix` is at most `max_bytes` bytes and
-/// ends on a UTF-8 character boundary. Returns `None` if `max_bytes` cannot fit
-/// at least one character of `text` plus `suffix`.
-#[must_use]
-fn truncate_utf8_with_suffix(text: &str, max_bytes: usize, suffix: &str) -> Option<String> {
-    if max_bytes <= suffix.len() {
-        return None;
+/// Bytes that `c` takes in an imported tool row, which providers XML-escape.
+fn escaped_len(c: char) -> usize {
+    match c {
+        '&' => "&amp;".len(),
+        '<' | '>' => "&lt;".len(),
+        _ => c.len_utf8(),
     }
-    let payload_budget = max_bytes - suffix.len();
-    let cut = floor_char_boundary(text, payload_budget);
-    if cut == 0 {
-        return None;
-    }
-    let mut out = String::with_capacity(cut + suffix.len());
-    out.push_str(&text[..cut]);
-    out.push_str(suffix);
-    Some(out)
 }
 
 fn format_per_call_truncation_notice(per_call_bytes: usize, original_bytes: usize) -> String {
@@ -178,17 +193,341 @@ fn format_omitted_notice(total_bytes: usize, original_bytes: usize) -> String {
     )
 }
 
-/// Enforces `budget` in place across all tool outputs in `messages` before
-/// sending them to a model provider.
+fn format_omitted_imports_notice(total_bytes: usize, rows: usize, original_bytes: usize) -> String {
+    format!(
+        "{TOOL_OUTPUT_OMITTED_PREFIX}{rows} imported tool output(s), {original_bytes} bytes in total, exceeded the total tool output budget of {total_bytes} bytes]"
+    )
+}
+
+/// Where the text of a tool output lives in the history.
+enum OutputSource<'a> {
+    /// Result of a tool call that Shale ran.
+    Native(&'a mut ToolCallOutput),
+    /// Content of a [`Role::Tool`] row, which comes from an imported chat.
+    Imported(&'a mut String),
+}
+
+impl OutputSource<'_> {
+    fn text(&self) -> &str {
+        match self {
+            Self::Native(output) => &output.content,
+            Self::Imported(content) => content,
+        }
+    }
+
+    /// Replaces the text. The structured copy is dropped, since it would still hold
+    /// everything that was cut.
+    fn set_text(&mut self, text: String) {
+        match self {
+            Self::Native(output) => {
+                output.content = text;
+                output.structured_content = None;
+            }
+            Self::Imported(content) => **content = text,
+        }
+    }
+
+    /// Bytes this output adds to a request.
+    fn sent_bytes(&self) -> usize {
+        match self {
+            Self::Native(output) => output.content.len(),
+            Self::Imported(content) => {
+                IMPORTED_OUTPUT_FRAME_BYTES + content.chars().map(escaped_len).sum::<usize>()
+            }
+        }
+    }
+
+    /// Longest prefix of the first `text_bytes` bytes that takes at most `max_bytes`
+    /// in a request, ending on a UTF-8 character boundary.
+    fn prefix_that_fits(&self, text_bytes: usize, max_bytes: usize) -> &str {
+        let text = &self.text()[..text_bytes];
+        match self {
+            Self::Native(_) => &text[..floor_char_boundary(text, max_bytes)],
+            Self::Imported(_) => {
+                let mut remaining = max_bytes.saturating_sub(IMPORTED_OUTPUT_FRAME_BYTES);
+                let cut = text.char_indices().find_map(|(index, c)| {
+                    let Some(left) = remaining.checked_sub(escaped_len(c)) else {
+                        return Some(index);
+                    };
+                    remaining = left;
+                    None
+                });
+                &text[..cut.unwrap_or(text.len())]
+            }
+        }
+    }
+}
+
+/// One tool output inside a [`BudgetRound`], with its size before budgeting.
+struct BudgetedOutput<'a> {
+    source: OutputSource<'a>,
+    original_bytes: usize,
+    /// Leading bytes of the text that are still the tool's own rather than a
+    /// truncation notice.
+    text_bytes: usize,
+    /// Current size in a request, see [`OutputSource::sent_bytes`].
+    sent_bytes: usize,
+    fit: OutputFit,
+}
+
+/// How a tool output was adjusted to fit the budget.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum OutputFit {
+    Kept,
+    Truncated,
+    Omitted,
+}
+
+/// Tool outputs that were first sent to the model together, in call order, or
+/// imported tool rows that directly follow each other.
+struct BudgetRound<'a> {
+    outputs: Vec<BudgetedOutput<'a>>,
+}
+
+/// Splits tool outputs into chronological rounds.
 ///
-/// Walks messages from newest to oldest (preserving forward call order within
-/// each message), capping each output to `budget.per_call_bytes` and the
-/// cumulative kept bytes to `budget.total_bytes`. Prioritizing newer messages
-/// ensures fresh tool rounds and subsequent user turns retain budget while
-/// older turns yield space. Outputs that exceed the per-call or remaining total
-/// budget are truncated on a UTF-8 character boundary with a clear annotation;
-/// older or later outputs after the total budget is exhausted are replaced with
-/// an omission notice.
+/// The live tool loop appends one message per round, while a persisted turn holds
+/// all of its rounds in one message, told apart by `round_index`. Both shapes must
+/// give the same rounds, otherwise the prefix would change when a turn is reloaded.
+/// Consecutive imported [`Role::Tool`] rows form one round.
+fn tool_output_rounds(messages: &mut [Message]) -> Vec<BudgetRound<'_>> {
+    let mut rounds: Vec<BudgetRound<'_>> = Vec::new();
+    let mut previous_was_tool_row = false;
+    for msg in messages.iter_mut() {
+        let is_tool_row = msg.role == Role::Tool;
+        let has_text = !msg.content.trim().is_empty();
+        if is_tool_row && has_text {
+            let output = BudgetedOutput::new(OutputSource::Imported(&mut msg.content));
+            match rounds.last_mut().filter(|_| previous_was_tool_row) {
+                Some(round) => round.outputs.push(output),
+                None => rounds.push(BudgetRound {
+                    outputs: vec![output],
+                }),
+            }
+        }
+        // An empty row is not sent, so it neither starts nor ends a round.
+        previous_was_tool_row = is_tool_row && (previous_was_tool_row || has_text);
+        for calls in msg
+            .tool_calls
+            .chunk_by_mut(|a, b| a.round_index == b.round_index)
+        {
+            let outputs: Vec<BudgetedOutput<'_>> = calls
+                .iter_mut()
+                .filter_map(|tc| tc.output.as_mut())
+                .map(|output| BudgetedOutput::new(OutputSource::Native(output)))
+                .collect();
+            if !outputs.is_empty() {
+                rounds.push(BudgetRound { outputs });
+            }
+        }
+    }
+    rounds
+}
+
+impl BudgetRound<'_> {
+    /// Fits this round into `budget` on its own, spending bytes in call order.
+    fn fit_to_budget(&mut self, budget: ToolOutputBudget) {
+        let effective_per_call = budget.per_call_bytes.min(budget.total_bytes);
+        let mut remaining = budget.total_bytes;
+
+        for entry in &mut self.outputs {
+            let allowed = effective_per_call.min(remaining);
+            if remaining > 0 && entry.sent_bytes <= allowed {
+                remaining -= entry.sent_bytes;
+                continue;
+            }
+
+            let notice = if remaining < effective_per_call {
+                format_total_truncation_notice(budget.total_bytes, entry.original_bytes)
+            } else {
+                format_per_call_truncation_notice(effective_per_call, entry.original_bytes)
+            };
+            if entry.shorten(allowed, &notice) {
+                remaining -= entry.kept_bytes();
+            } else {
+                remaining = 0;
+                entry.omit(budget);
+            }
+        }
+    }
+
+    fn kept_bytes(&self) -> usize {
+        self.outputs.iter().map(BudgetedOutput::kept_bytes).sum()
+    }
+}
+
+impl<'a> BudgetedOutput<'a> {
+    fn new(source: OutputSource<'a>) -> Self {
+        Self {
+            original_bytes: source.text().len(),
+            text_bytes: source.text().len(),
+            sent_bytes: source.sent_bytes(),
+            source,
+            fit: OutputFit::Kept,
+        }
+    }
+
+    /// Bytes this output takes from the budget. Omission notices are not counted.
+    fn kept_bytes(&self) -> usize {
+        match self.fit {
+            OutputFit::Omitted => 0,
+            OutputFit::Kept | OutputFit::Truncated => self.sent_bytes,
+        }
+    }
+
+    /// Cuts this output to at most `max_bytes` including `notice`. Returns `false`,
+    /// changing nothing, when not even one character would fit.
+    fn shorten(&mut self, max_bytes: usize, notice: &str) -> bool {
+        let payload_bytes = max_bytes.saturating_sub(notice.len());
+        let text = self.source.prefix_that_fits(self.text_bytes, payload_bytes);
+        if text.is_empty() {
+            return false;
+        }
+        self.text_bytes = text.len();
+        let shortened = format!("{text}{notice}");
+        self.source.set_text(shortened);
+        self.sent_bytes = self.source.sent_bytes();
+        self.fit = OutputFit::Truncated;
+        true
+    }
+
+    /// Removes this output. A native result keeps a notice, because every call needs a
+    /// result. An imported row is cleared, and [`note_omitted_imports`] writes one notice
+    /// for all of them.
+    fn omit(&mut self, budget: ToolOutputBudget) {
+        let replacement = match self.source {
+            OutputSource::Native(_) => {
+                format_omitted_notice(budget.total_bytes, self.original_bytes)
+            }
+            OutputSource::Imported(_) => String::new(),
+        };
+        self.source.set_text(replacement);
+        self.text_bytes = 0;
+        self.fit = OutputFit::Omitted;
+    }
+}
+
+/// Leaves a single notice, in place of the first omitted imported row, for all of them.
+///
+/// Providers skip the other rows. A notice in each could fill a small context window on
+/// its own, since an imported chat can hold any number of rows.
+fn note_omitted_imports(rounds: &mut [BudgetRound<'_>], budget: ToolOutputBudget) {
+    let mut omitted: Vec<&mut BudgetedOutput<'_>> = rounds
+        .iter_mut()
+        .flat_map(|round| &mut round.outputs)
+        .filter(|entry| {
+            entry.fit == OutputFit::Omitted && matches!(entry.source, OutputSource::Imported(_))
+        })
+        .collect();
+    let rows = omitted.len();
+    let original_bytes = omitted.iter().map(|entry| entry.original_bytes).sum();
+    if let Some(first) = omitted.first_mut() {
+        first.source.set_text(format_omitted_imports_notice(
+            budget.total_bytes,
+            rows,
+            original_bytes,
+        ));
+    }
+}
+
+/// Size to which the largest of `sizes` must be cut so that all of them together
+/// fit `target_bytes`, or `None` when they already do. Smaller ones stay whole.
+fn largest_size_that_fits(mut sizes: Vec<usize>, target_bytes: usize) -> Option<usize> {
+    sizes.sort_unstable();
+    let mut remaining = target_bytes;
+    for (index, &size) in sizes.iter().enumerate() {
+        let equal_share = remaining / (sizes.len() - index);
+        if size > equal_share {
+            return Some(equal_share);
+        }
+        remaining -= size;
+    }
+    None
+}
+
+/// Shortens the outputs of `older` rounds, largest first, until they use at most
+/// `target_bytes`.
+///
+/// Outputs are omitted, oldest first, only when there are so many that the
+/// shortened ones would be too small to be of use.
+fn shrink_older_rounds(
+    older: &mut [BudgetRound<'_>],
+    target_bytes: usize,
+    budget: ToolOutputBudget,
+) {
+    let mut min_shortened_bytes =
+        (budget.total_bytes / MAX_SHORTENED_OUTPUTS).max(MIN_SHORTENED_OUTPUT_BYTES);
+    let mut kept: Vec<&mut BudgetedOutput<'_>> = older
+        .iter_mut()
+        .flat_map(|round| &mut round.outputs)
+        .filter(|entry| entry.fit != OutputFit::Omitted)
+        .collect();
+    if kept
+        .iter()
+        .any(|entry| matches!(entry.source, OutputSource::Imported(_)))
+    {
+        // The framing of an imported row must not use up the room for its text.
+        min_shortened_bytes += IMPORTED_OUTPUT_FRAME_BYTES;
+    }
+
+    while let Some(max_bytes) =
+        largest_size_that_fits(kept.iter().map(|e| e.kept_bytes()).collect(), target_bytes)
+    {
+        if max_bytes >= min_shortened_bytes {
+            for entry in &mut kept {
+                if entry.kept_bytes() > max_bytes {
+                    let notice =
+                        format_total_truncation_notice(budget.total_bytes, entry.original_bytes);
+                    if !entry.shorten(max_bytes, &notice) {
+                        entry.omit(budget);
+                    }
+                }
+            }
+            return;
+        }
+        // Outputs within the limit stay: dropping them would not help the large ones.
+        let Some(oldest_too_large) = kept.iter().position(|e| e.kept_bytes() > max_bytes) else {
+            return;
+        };
+        kept.remove(oldest_too_large).omit(budget);
+    }
+}
+
+/// Bytes that the older rounds may keep once a new round of `newest_bytes` made the
+/// history exceed `total_bytes`.
+///
+/// Shrinking to exactly the budget would rewrite the history again on every
+/// following round. Leaving room for three more rounds like the new one, and for at
+/// least an eighth of the budget, keeps the prompt prefix stable in between. A small
+/// result therefore costs older ones little. A quarter of what the new round leaves
+/// over always stays with the older rounds.
+fn older_rounds_target(newest_bytes: usize, total_bytes: usize) -> usize {
+    let available = total_bytes.saturating_sub(newest_bytes);
+    let headroom = newest_bytes
+        .saturating_mul(3)
+        .max(total_bytes / 8)
+        .min(available - available / 4);
+    available - headroom
+}
+
+/// Enforces `budget` in place across all tool outputs in `messages` before
+/// sending them to a model provider: the results of native tool calls and the
+/// [`Role::Tool`] rows of imported chats.
+///
+/// Each tool round is first fitted on its own: outputs are capped to
+/// `budget.per_call_bytes` and, in call order, to `budget.total_bytes`, being
+/// truncated on a UTF-8 character boundary with a clear annotation or replaced
+/// with an omission notice. Rounds are then added oldest to newest. When the next
+/// one would exceed `budget.total_bytes`, the largest older outputs are shortened to
+/// make room, so the newest round is never starved by older ones and a small new
+/// result does not cost the model a whole earlier round.
+///
+/// Providers cache prompts by exact prefix, so rewriting an early output makes
+/// everything after it uncached. Each shrink therefore leaves room for further
+/// rounds that change nothing before them (see [`older_rounds_target`]). The outcome
+/// for a history depends only on that history and `budget`, and appending a round
+/// never restores removed text, so no decision has to be stored between requests,
+/// turns or app restarts.
 ///
 /// Intended to be called on a request-local clone of conversation history so
 /// stored/in-memory history remains unmodified. Never panics on any UTF-8 input
@@ -197,56 +536,36 @@ pub fn apply_tool_output_budget(
     messages: &mut [Message],
     budget: ToolOutputBudget,
 ) -> ToolOutputBudgetReport {
-    let effective_per_call = budget.per_call_bytes.min(budget.total_bytes);
-    let mut remaining = budget.total_bytes;
-    let mut report = ToolOutputBudgetReport::default();
+    let mut rounds = tool_output_rounds(messages);
+    let mut kept_bytes = 0usize;
 
-    for msg in messages.iter_mut().rev() {
-        for tc in msg.tool_calls.iter_mut() {
-            let Some(out) = tc.output.as_mut() else {
-                continue;
-            };
-            report.outputs_seen += 1;
-            let orig_len = out.content.len();
-            report.original_bytes = report.original_bytes.saturating_add(orig_len);
-
-            if remaining == 0 {
-                out.content = format_omitted_notice(budget.total_bytes, orig_len);
-                out.structured_content = None;
-                report.outputs_omitted += 1;
-                continue;
-            }
-
-            let allowed = effective_per_call.min(remaining);
-            if orig_len <= allowed {
-                remaining = remaining.saturating_sub(orig_len);
-                report.kept_bytes = report.kept_bytes.saturating_add(orig_len);
-                continue;
-            }
-
-            let hit_total = remaining < effective_per_call;
-            let notice = if hit_total {
-                format_total_truncation_notice(budget.total_bytes, orig_len)
-            } else {
-                format_per_call_truncation_notice(effective_per_call, orig_len)
-            };
-
-            if let Some(truncated) = truncate_utf8_with_suffix(&out.content, allowed, &notice) {
-                let kept = truncated.len();
-                remaining = remaining.saturating_sub(kept);
-                report.kept_bytes = report.kept_bytes.saturating_add(kept);
-                out.content = truncated;
-                out.structured_content = None;
-                report.outputs_truncated += 1;
-            } else {
-                remaining = 0;
-                out.content = format_omitted_notice(budget.total_bytes, orig_len);
-                out.structured_content = None;
-                report.outputs_omitted += 1;
-            }
+    for newest in 0..rounds.len() {
+        rounds[newest].fit_to_budget(budget);
+        let newest_bytes = rounds[newest].kept_bytes();
+        kept_bytes = kept_bytes.saturating_add(newest_bytes);
+        if kept_bytes > budget.total_bytes {
+            let older = &mut rounds[..newest];
+            let target_bytes = older_rounds_target(newest_bytes, budget.total_bytes);
+            shrink_older_rounds(older, target_bytes, budget);
+            kept_bytes = newest_bytes + older.iter().map(BudgetRound::kept_bytes).sum::<usize>();
         }
     }
 
+    note_omitted_imports(&mut rounds, budget);
+
+    let mut report = ToolOutputBudgetReport {
+        kept_bytes,
+        ..ToolOutputBudgetReport::default()
+    };
+    for entry in rounds.iter().flat_map(|round| &round.outputs) {
+        report.outputs_seen += 1;
+        report.original_bytes = report.original_bytes.saturating_add(entry.original_bytes);
+        match entry.fit {
+            OutputFit::Kept => {}
+            OutputFit::Truncated => report.outputs_truncated += 1,
+            OutputFit::Omitted => report.outputs_omitted += 1,
+        }
+    }
     report
 }
 
@@ -427,9 +746,11 @@ mod tests {
         let huge = ToolOutputBudget::for_context_window(Some(2_000_000));
         assert!(small.total_bytes < medium.total_bytes);
         assert!(medium.total_bytes < large.total_bytes);
-        assert!(large.total_bytes <= huge.total_bytes);
         assert!(small.per_call_bytes <= small.total_bytes);
-        assert_eq!(huge.total_bytes, MAX_CONTEXT_TOOL_OUTPUT_TOTAL_BYTES);
+        // A quarter of the window at ~4 bytes per token, up to 50,000 tokens.
+        assert_eq!(medium.total_bytes, 32_768);
+        assert_eq!(large.total_bytes, 200_000);
+        assert_eq!(huge.total_bytes, 200_000);
         assert_eq!(huge.per_call_bytes, MAX_CONTEXT_TOOL_OUTPUT_PER_CALL_BYTES);
     }
 
@@ -597,6 +918,256 @@ mod tests {
                 .content,
             follow_up
         );
+    }
+
+    /// Runs a tool loop that appends one round of `round_bytes` per request and
+    /// returns the rounds whose request rewrote something sent in the previous one.
+    fn rounds_that_rewrite_history(
+        budget: ToolOutputBudget,
+        rounds: usize,
+        round_bytes: usize,
+    ) -> Vec<usize> {
+        let mut history: Vec<Message> = Vec::new();
+        let mut previous_request = String::new();
+        let mut rewrites = Vec::new();
+        for round in 0..rounds {
+            history.push(assistant_msg_with_outputs(vec!["x".repeat(round_bytes)]));
+            let mut request = history.clone();
+            let report = apply_tool_output_budget(&mut request, budget);
+            assert!(report.kept_bytes <= budget.total_bytes);
+            let newest = request[round].tool_calls[0].output.as_ref();
+            assert_eq!(newest.expect("output").content.len(), round_bytes);
+
+            let before_newest = serde_json::to_string(&request[..round]).expect("serialize");
+            if round > 0 && before_newest != previous_request {
+                rewrites.push(round);
+            }
+            previous_request = serde_json::to_string(&request).expect("serialize");
+        }
+        rewrites
+    }
+
+    #[test]
+    fn budget_keeps_request_prefix_stable_across_tool_rounds() {
+        const ROUND_BYTES: usize = 30 * 1024;
+        let rewrites = |budget| rounds_that_rewrite_history(budget, 10, ROUND_BYTES);
+
+        // 10 x 30 KiB overflows the budget of 200k-token and larger windows once.
+        for window in [200_000, 1_000_000] {
+            let budget = ToolOutputBudget::for_context_window(Some(window));
+            assert_eq!(rewrites(budget), vec![6]);
+        }
+
+        // The 128 KiB default holds only four such rounds, so ten need two shrinks.
+        assert_eq!(rewrites(ToolOutputBudget::default()), vec![4, 7]);
+    }
+
+    fn output_text(msg: &Message, call: usize) -> &str {
+        &msg.tool_calls[call]
+            .output
+            .as_ref()
+            .expect("output")
+            .content
+    }
+
+    #[test]
+    fn tiny_result_shortens_a_budget_filling_round_instead_of_evicting_it() {
+        // Three 60 KB files read in parallel fill the budget of a 128k-token window.
+        let budget = ToolOutputBudget::for_context_window(Some(128_000));
+        let mut msgs = vec![
+            assistant_msg_with_outputs(vec!["f".repeat(60_000); 3]),
+            assistant_msg_with_outputs(vec!["twenty bytes of text".to_owned()]),
+        ];
+        let report = apply_tool_output_budget(&mut msgs, budget);
+
+        assert_eq!(report.outputs_omitted, 0);
+        assert!(report.kept_bytes <= budget.total_bytes);
+        assert_eq!(output_text(&msgs[1], 0), "twenty bytes of text");
+        for call in 0..3 {
+            let text = output_text(&msgs[0], call);
+            assert!(text.starts_with("ffff"));
+            assert_eq!(text.matches("[truncated:").count(), 1);
+            assert!(
+                text.len() > budget.per_call_bytes * 4 / 5,
+                "file {call} was cut to {} bytes",
+                text.len()
+            );
+        }
+    }
+
+    #[test]
+    fn largest_outputs_are_shortened_first_and_smaller_ones_stay_whole() {
+        let budget = ToolOutputBudget::new(8_000, 16_000);
+        let small = "s".repeat(1_500);
+        let mut msgs = vec![
+            assistant_msg_with_outputs(vec![small.clone()]),
+            assistant_msg_with_outputs(vec!["a".repeat(8_000), "b".repeat(6_000)]),
+            assistant_msg_with_outputs(vec![small.clone()]),
+        ];
+        let report = apply_tool_output_budget(&mut msgs, budget);
+
+        assert_eq!((report.outputs_truncated, report.outputs_omitted), (2, 0));
+        assert_eq!(output_text(&msgs[0], 0), small);
+        assert_eq!(output_text(&msgs[2], 0), small);
+        // 14,500 bytes are left for older rounds, less three rounds of headroom.
+        let (a, b) = (output_text(&msgs[1], 0), output_text(&msgs[1], 1));
+        assert_eq!((a.len(), b.len()), (4_250, 4_250));
+    }
+
+    #[test]
+    fn outputs_are_omitted_oldest_first_when_too_many_to_shorten() {
+        let budget = ToolOutputBudget::new(1_000, 8_000);
+        let mut msgs: Vec<Message> = (0..200)
+            .map(|_| assistant_msg_with_outputs(vec!["x".repeat(900)]))
+            .collect();
+        let report = apply_tool_output_budget(&mut msgs, budget);
+
+        assert!(report.kept_bytes <= budget.total_bytes);
+        let omitted: Vec<bool> = msgs
+            .iter()
+            .map(|m| output_text(m, 0).starts_with(TOOL_OUTPUT_OMITTED_PREFIX))
+            .collect();
+        assert!(omitted[0]);
+        assert!(omitted.is_sorted_by(|older, newer| older >= newer));
+        for msg in msgs.iter().filter(|m| output_text(m, 0).starts_with('x')) {
+            assert!(output_text(msg, 0).len() >= MIN_SHORTENED_OUTPUT_BYTES);
+        }
+    }
+
+    #[test]
+    fn budget_decisions_match_between_live_rounds_and_persisted_turn() {
+        let budget = ToolOutputBudget::new(512, 2048);
+        let mut live: Vec<Message> = (0..12)
+            .map(|i| assistant_msg_with_outputs(vec![format!("{i}").repeat(700); 1 + i % 2]))
+            .collect();
+        let mut persisted = assistant_msg_with_outputs(Vec::new());
+        for (round, msg) in live.iter().enumerate() {
+            for tc in &msg.tool_calls {
+                let mut tc = tc.clone();
+                tc.round_index = u32::try_from(round).ok();
+                persisted.tool_calls.push(tc);
+            }
+        }
+        let mut persisted = vec![persisted];
+
+        let live_report = apply_tool_output_budget(&mut live, budget);
+        let persisted_report = apply_tool_output_budget(&mut persisted, budget);
+
+        assert!(live_report.outputs_omitted > 0);
+        assert_eq!(live_report, persisted_report);
+        let contents = |messages: &[Message]| -> Vec<String> {
+            messages
+                .iter()
+                .flat_map(|m| &m.tool_calls)
+                .map(|tc| tc.output.as_ref().expect("output").content.clone())
+                .collect()
+        };
+        assert_eq!(contents(&live), contents(&persisted));
+    }
+
+    fn tool_row(text: impl Into<String>) -> Message {
+        Message::tool(ConversationId::new(), None, text)
+    }
+
+    /// Bytes that the imported rows add to a request, without the omission notice.
+    fn sent_row_bytes(messages: &mut [Message]) -> usize {
+        messages
+            .iter_mut()
+            .filter(|m| m.role == Role::Tool && !m.content.is_empty())
+            .filter(|m| !m.content.starts_with(TOOL_OUTPUT_OMITTED_PREFIX))
+            .map(|m| OutputSource::Imported(&mut m.content).sent_bytes())
+            .sum()
+    }
+
+    #[test]
+    fn oversized_imported_row_is_shortened_like_a_native_output() {
+        // A 40 KB row on a model with an 8,192-token window.
+        let budget = ToolOutputBudget::for_context_window(Some(8_192));
+        let mut msgs = vec![tool_row("é".repeat(20_000))];
+        let report = apply_tool_output_budget(&mut msgs, budget);
+
+        assert_eq!((report.outputs_seen, report.outputs_truncated), (1, 1));
+        assert!(msgs[0].content.starts_with('é'));
+        assert!(msgs[0].content.contains("[truncated: tool output exceeded"));
+        assert!(sent_row_bytes(&mut msgs) <= budget.per_call_bytes);
+        assert!(msgs[0].content.len() > budget.per_call_bytes / 2);
+    }
+
+    #[test]
+    fn imported_rows_and_native_outputs_share_one_budget() {
+        let budget = ToolOutputBudget::for_context_window(Some(8_192));
+        let mut msgs = vec![
+            tool_row("i".repeat(40_000)),
+            tool_row("j".repeat(40_000)),
+            assistant_msg_with_outputs(vec!["n".repeat(40_000); 2]),
+            tool_row("k".repeat(40_000)),
+        ];
+        let report = apply_tool_output_budget(&mut msgs, budget);
+
+        assert_eq!(report.outputs_seen, 5);
+        let native: usize = (0..2).map(|call| output_text(&msgs[2], call).len()).sum();
+        let sent = sent_row_bytes(&mut msgs) + native;
+        assert_eq!(sent, report.kept_bytes);
+        assert!(sent <= budget.total_bytes, "{sent}");
+        assert!(msgs[3].content.starts_with('k'));
+    }
+
+    #[test]
+    fn escaping_and_framing_of_imported_rows_count_against_the_budget() {
+        let budget = ToolOutputBudget::new(4_000, 8_000);
+        for text in ["<&>".repeat(3_000), "ok".to_owned()] {
+            let mut msgs = vec![tool_row(text); 500];
+            let report = apply_tool_output_budget(&mut msgs, budget);
+            assert!(report.outputs_omitted > 0);
+            assert_eq!(sent_row_bytes(&mut msgs), report.kept_bytes);
+            assert!(report.kept_bytes <= budget.total_bytes);
+        }
+    }
+
+    #[test]
+    fn omitted_imported_rows_share_one_notice() {
+        let budget = ToolOutputBudget::for_context_window(Some(8_192));
+        let mut msgs: Vec<Message> = (0..300)
+            .flat_map(|_| {
+                [
+                    tool_row("x".repeat(5_000)),
+                    assistant_msg_with_outputs(Vec::new()),
+                ]
+            })
+            .collect();
+        let report = apply_tool_output_budget(&mut msgs, budget);
+
+        assert!(report.outputs_omitted > 250);
+        assert!(report.outputs_omitted < report.outputs_seen);
+        assert!(msgs[0].content.starts_with(&format!(
+            "{TOOL_OUTPUT_OMITTED_PREFIX}{} imported tool output(s)",
+            report.outputs_omitted
+        )));
+        let cleared = msgs
+            .iter()
+            .filter(|m| m.role == Role::Tool && m.content.is_empty())
+            .count();
+        assert_eq!(cleared, report.outputs_omitted - 1);
+        // The newest row is never starved by the older ones.
+        assert!(msgs[598].content.starts_with('x'));
+    }
+
+    #[test]
+    fn imported_rows_keep_the_request_prefix_stable_across_tool_rounds() {
+        let budget = ToolOutputBudget::for_context_window(Some(128_000));
+        let mut history = vec![tool_row("i".repeat(120_000)); 5];
+        let mut previous = String::new();
+        let mut rewrites = 0;
+        for round in 0..8 {
+            history.push(assistant_msg_with_outputs(vec!["n".repeat(1_000)]));
+            let mut request = history.clone();
+            apply_tool_output_budget(&mut request, budget);
+            let before_newest =
+                serde_json::to_string(&request[..request.len() - 1]).expect("serialize");
+            rewrites += usize::from(round > 0 && before_newest != previous);
+            previous = serde_json::to_string(&request).expect("serialize");
+        }
+        assert_eq!(rewrites, 0);
     }
 
     #[test]

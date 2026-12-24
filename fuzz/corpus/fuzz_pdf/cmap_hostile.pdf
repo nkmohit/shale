@@ -1,0 +1,22 @@
+%PDF-1.7
+1 0 obj
+<< /Type /Page /Contents 2 0 R /Resources << /Font << /F1 3 0 R >> >> >>
+endobj
+2 0 obj
+<<  /Length 29 >>
+stream
+BT /F1 12 Tf <FFFF00FF> Tj ET
+endstream
+endobj
+3 0 obj
+<< /Type /Font /Subtype /Type0 /Encoding /Identity-H /DescendantFonts [<< /Subtype /CIDFontType2 /DW 500 /W [3 [250] 20 40 600] >>] /ToUnicode 4 0 R >>
+endobj
+4 0 obj
+<<  /Length 219 >>
+stream
+begincodespacerange <00> <FFFFFFFF> <0000000000> <FF> endcodespacerange beginbfrange <00000000> <FFFFFFFF> <DBFFDFFF> <09> <01> <0041> <01> <02> [[[[<0041> endbfrange beginbfchar <01> <0000> <02 <D800> /x usecmap <<<<((
+endstream
+endobj
+trailer
+<< /Root 9 0 R >>
+%%EOF

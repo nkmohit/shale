@@ -74,6 +74,11 @@ sidebar-unpin = Lösen
 sidebar-fork = Abzweigen
 sidebar-open-window = In neuem Fenster öffnen
 sidebar-unfile = Aus Ordner entfernen
+sidebar-empty = Noch keine Unterhaltungen
+sidebar-empty-hint = Beginne eine mit „Neuer Chat“. Deine Unterhaltungen werden hier aufgelistet.
+sidebar-no-matches = Keine Unterhaltung passt zu „{ $query }“
+sidebar-no-matches-hint = Dieses Feld filtert Titel. Um den Text von Nachrichten zu durchsuchen, wähle „Search conversations“ in der Befehlspalette (Command Palette).
+sidebar-clear-search = Suche löschen
 
 ## Input placeholders
 
@@ -110,6 +115,7 @@ empty-arena-desc = Claude, GPT, Gemini und lokales Llama direkt vergleichen
 ## Settings navigation
 
 settings-label = Einstellungsbereich
+settings-content = Inhalt der Einstellungen
 settings-nav-heading = EINSTELLUNGEN
 settings-tab-general = Allgemein
 settings-tab-providers = Anbieter
@@ -118,7 +124,7 @@ settings-tab-appearance = Darstellung
 settings-tab-presets = Vorlagen
 settings-tab-prompts = Prompts
 settings-tab-keybindings = Tastenkürzel
-settings-tab-usage = Nutzung & Kosten
+settings-tab-usage = Kosten
 settings-tab-data = Daten
 
 ## Settings: General
@@ -126,7 +132,7 @@ settings-tab-data = Daten
 general-subtitle = Senden von Nachrichten, Zeilendichte, Schriftgröße und datensparsame Updates.
 general-language = Sprache
 general-language-desc = Sprache der Oberfläche. Noch nicht übersetzte Teile erscheinen auf Englisch.
-general-language-system = System ({ $language })
+general-language-unreviewed = { $language } (nicht von Muttersprachlern geprüft)
 general-send = Tastenkürzel zum Senden
 general-send-desc = Lege fest, ob Enter sofort sendet oder eine neue Zeile einfügt.
 general-send-with = { $shortcut } sendet
@@ -144,10 +150,12 @@ general-auto-title-desc = Fasst deine erste Nachricht als kurzen Titel für die 
 general-auto-title-off = Aus
 general-auto-title-active = Aktives Modell
 general-auto-title-fast = Schnelles Hilfsmodell
+general-response-wait = Auf die Antwort eines Modellservers warten
+general-response-wait-desc = Bricht eine Anfrage ab, wenn der Server in dieser Zeit nicht mit der Antwort beginnt. Langsame lokale Modelle brauchen eventuell länger. Hat eine Antwort begonnen, wird sie weiterhin nach 60 Sekunden ohne Daten abgebrochen.
 general-updates-label = Softwareupdates
 general-updates = Updates
-general-updates-local = 100 % lokal
-general-updates-local-desc = 100 % lokal · Keine Telemetrie im Hintergrund und keine automatische Updatesuche.
+general-updates-local = Noch nicht nach Updates gesucht
+general-updates-local-desc = Keine Telemetrie im Hintergrund und keine automatische Suche nach Updates.
 general-updates-check = Nach Updates suchen
 general-updates-checking = GitHub-Releases werden geprüft (SHA-256-verifiziert)...
 general-updates-current = Alles aktuell (Shale v{ $version } · SHA-256-verifizierter Releasekanal).

@@ -207,9 +207,9 @@ fn copyleft_licenses_are_not_allow_listed() {
 fn cargo_deny_job_runs_full_check() {
     let ci = read_repo(".github/workflows/ci.yml");
     assert!(
-        ci.lines()
-            .any(|line| line.trim() == "run: cargo deny check licenses advisories bans sources"),
-        "CI must run cargo deny check licenses advisories bans sources"
+        ci.lines().any(|line| line.trim()
+            == "run: cargo deny check -D advisory-not-detected licenses advisories bans sources"),
+        "CI must run every cargo-deny check and reject stale advisory exemptions"
     );
     let installer = read_repo("packaging/scripts/install-pinned-crate-tool.sh");
     assert!(installer.contains("f035cdae94653ba549241b4ef9e442b35649e9f7f5c1ee462381571763a9ff8c"));
@@ -258,6 +258,8 @@ fn release_artifacts_include_third_party_notices() {
     assert!(wxs.contains("$(var.ThirdPartyLicensesPath)"));
     assert!(template.contains("{{{text}}}"));
     assert!(template.contains("{{{name}}}"));
+    // Data files are not crates, so cargo-about does not list their licenses.
+    assert!(template.contains("Copyright 2002-2019 Adobe"));
 }
 
 #[test]

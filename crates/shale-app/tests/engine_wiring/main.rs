@@ -16,9 +16,9 @@ use shale_app::{EngineConfig, ShaleEngine};
 
 use shale_core::{
     AppCommand, AppPreferences, AssistantPreset, ConversationId, CoreEvent, ExportFormat,
-    McpServerConfig, McpServerStatus, McpTransport, MessageStatus, ModelParams, NotificationLevel,
-    PresetId, ProviderConfig, ProviderId, ProviderKind, SecretKey, SecretStore, SendMode,
-    UpdateCheckStatus,
+    KnowledgeIndexState, McpServerConfig, McpServerStatus, McpTransport, MessageStatus,
+    ModelParams, NotificationLevel, PresetId, ProviderConfig, ProviderId, ProviderKind, SecretKey,
+    SecretStore, SendMode, UpdateCheckStatus,
 };
 
 use shale_providers::{LocalProbeKind, LocalRuntimeTarget, current_platform_target, sha256_hex};
@@ -33,6 +33,11 @@ use tokio::net::TcpListener;
 
 use tokio::sync::mpsc;
 
+mod global_hotkey;
+mod imported_themes;
+mod knowledge_scope;
+mod knowledge_sources;
+mod mcp_grant_schema_binding;
 mod mcp_security;
 mod preferences_and_import_export;
 mod providers_and_rag;

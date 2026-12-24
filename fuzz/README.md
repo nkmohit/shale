@@ -1,6 +1,6 @@
 # Shale Parser Fuzzing (`cargo-fuzz`)
 
-This standalone crate (`shale-fuzz`, excluded from the default workspace via `exclude = ["fuzz"]` in the root `Cargo.toml`) provides coverage-guided `libFuzzer` harnesses and minimal seed corpora for all nine untrusted input parsers in Shale:
+This standalone crate (`shale-fuzz`, excluded from the default workspace via `exclude = ["fuzz"]` in the root `Cargo.toml`) provides coverage-guided `libFuzzer` harnesses and minimal seed corpora for all ten untrusted input parsers in Shale:
 
 | Target | Crate | Parser / Attack Surface |
 | --- | --- | --- |
@@ -8,11 +8,12 @@ This standalone crate (`shale-fuzz`, excluded from the default workspace via `ex
 | `fuzz_markdown` | `shale-core` | Streaming Markdown & rich block splitters (`split_markdown_blocks`, `split_frozen_and_tail`, `split_rich_blocks`, `split_rich_frozen_and_tail`) |
 | `fuzz_math` | `shale-core` | LaTeX math span detection, lexer/parser AST, and Unicode rendering |
 | `fuzz_mermaid` | `shale-core` | Mermaid (`flowchart`, `sequenceDiagram`, `stateDiagram-v2`) parser and deterministic layered layout |
-| `fuzz_pdf` | `shale-store` | Pure-Rust PDF text extractor (uncompressed & bounded `FlateDecode` streams) |
+| `fuzz_pdf` | `shale-store` | Pure-Rust PDF text extractor (uncompressed & bounded `FlateDecode` streams, object streams, font encodings, `ToUnicode` CMaps, and embedded Type 1 / CFF encodings) |
 | `fuzz_importers` | `shale-store` | 8-format universal chat history detector/importer (`import_auto`) and streaming ChatGPT importer (`import_chatgpt_reader`) |
 | `fuzz_config_import` | `shale-providers` | External IDE/app JSON & JSONC config importers (Claude Desktop, Cursor, VS Code, Zed, Continue) |
 | `fuzz_theme_json` | `shale-core` | Zed theme family JSON importer and `RgbaColor::from_hex` parser |
 | `fuzz_mcp_jsonrpc` | `shale-mcp` | JSON-RPC 2.0 single/batch classification, stdio line framing, Streamable HTTP SSE framing, notification bounds, and tool output formatting |
+| `fuzz_url_context` | `shale-providers` | `@url` HTML-to-text extraction (`strip_html_to_text`) and SSRF URL validation (`validate_context_url`) |
 
 ## Prerequisites (Coverage-Guided Fuzzing)
 

@@ -74,6 +74,11 @@ sidebar-unpin = 取消置顶
 sidebar-fork = 创建分支
 sidebar-open-window = 在新窗口中打开
 sidebar-unfile = 移出文件夹
+sidebar-empty = 还没有对话
+sidebar-empty-hint = 点击“新建对话”开始。你的对话会显示在这里。
+sidebar-no-matches = 没有与“{ $query }”匹配的对话
+sidebar-no-matches-hint = 此处仅筛选标题。要搜索消息内容，请在命令面板（Command Palette）中选择“Search conversations”。
+sidebar-clear-search = 清除搜索
 
 ## Input placeholders
 
@@ -106,6 +111,7 @@ empty-arena-desc = 并排比较 Claude、GPT、Gemini 和本地 Llama
 ## Settings navigation
 
 settings-label = 设置工作区
+settings-content = 设置内容
 settings-nav-heading = 设置
 settings-tab-general = 通用
 settings-tab-providers = 提供商
@@ -122,7 +128,7 @@ settings-tab-data = 数据
 general-subtitle = 输入框发送方式、界面密度、字体大小和注重隐私的更新。
 general-language = 语言
 general-language-desc = 界面语言。尚未翻译的部分仍显示英文。
-general-language-system = 跟随系统（{ $language }）
+general-language-unreviewed = { $language }（未经母语者检查）
 general-send = 发送快捷键
 general-send-desc = 选择按 Enter 时立即发送还是换行。
 general-send-with = { $shortcut } 发送
@@ -140,10 +146,12 @@ general-auto-title-desc = 自动将第一条消息概括为简短的侧边栏标
 general-auto-title-off = 关闭
 general-auto-title-active = 当前模型
 general-auto-title-fast = 快速辅助模型
+general-response-wait = 等待模型服务器响应的时间
+general-response-wait-desc = 如果服务器在此时间内没有开始响应，则停止请求。较慢的本地模型可能需要更长时间。响应开始后，如果 60 秒没有收到数据，仍会停止。
 general-updates-label = 软件更新
 general-updates = 更新
-general-updates-local = 完全本地
-general-updates-local-desc = 完全本地 · 没有后台遥测，也不会自动检查更新。
+general-updates-local = 尚未检查更新
+general-updates-local-desc = 没有后台遥测，也不会自动检查更新。
 general-updates-check = 检查更新
 general-updates-checking = 正在检查 GitHub 发布版本（SHA-256 校验）…
 general-updates-current = 已是最新版本（Shale v{ $version } · 发布渠道经 SHA-256 校验）。

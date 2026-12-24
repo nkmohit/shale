@@ -185,6 +185,8 @@ async fn commands_process_immediately_while_bootstrap_keychain_probe_blocks() {
 
     handle
         .send(AppCommand::SearchConversations {
+            window_id: shale_core::WindowId::new(),
+            request_seq: 1,
             query: "searchable_bootstrap_needle_107".to_owned(),
             limit: 10,
         })
@@ -211,6 +213,7 @@ async fn commands_process_immediately_while_bootstrap_keychain_probe_blocks() {
             title: Some("Created While Keychain Blocked".to_owned()),
             folder_id: None,
             preset_id: None,
+            request_id: None,
         })
         .expect("send CreateConversation");
 
@@ -219,7 +222,7 @@ async fn commands_process_immediately_while_bootstrap_keychain_probe_blocks() {
             saw_providers_while_blocked = true;
             None
         }
-        CoreEvent::ConversationLoaded { tree }
+        CoreEvent::ConversationCreated { tree, .. }
             if tree.conversation().title == "Created While Keychain Blocked" =>
         {
             Some(tree)

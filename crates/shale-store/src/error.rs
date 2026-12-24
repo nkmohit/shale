@@ -1,6 +1,10 @@
 //! Typed errors for the storage layer.
 
+use std::path::PathBuf;
+
 use thiserror::Error;
+
+use crate::importers::ImportReport;
 
 /// Storage layer errors.
 ///
@@ -38,13 +42,57 @@ pub enum StoreError {
     #[error("database schema version {found} is newer than supported version {supported}")]
     SchemaTooNew { found: i64, supported: i64 },
 
+    /// Another connection has the database open.
+    #[error("the database {} is in use; quit Shale and every other program that has it open, then try again", .0.display())]
+    InUse(std::path::PathBuf),
+
+    /// It is unknown whether a database exists at `location`, so no new one was
+    /// created that would hide it.
+    #[error("cannot tell whether a database exists at {location}: {reason}")]
+    DatabaseUnreachable { location: String, reason: String },
+
+    /// Another process is moving or opening the default database.
+    #[error("another Shale is still preparing the database at {}", target.display())]
+    DatabaseMoveInProgress { target: PathBuf },
+
     /// An import source could not be read or parsed.
     #[error("import error: {0}")]
     Import(String),
 
-    /// The internal connection lock was poisoned by a panicking thread.
+    /// An import stopped after some of its conversations were already saved.
+    #[error("{source}{}", kept_conversations_note(.report))]
+    ImportInterrupted {
+        source: Box<StoreError>,
+        /// What was saved or skipped before the error.
+        report: Box<ImportReport>,
+    },
+
+    /// A JSON export would be larger than the importer accepts.
+    #[error(
+        "the JSON export would be {bytes} bytes, but Shale can import at most {limit} bytes; \
+         export as Markdown instead, which leaves out the attachments"
+    )]
+    ExportTooLarge { bytes: usize, limit: usize },
+
+    /// A JSON export would be refused by the importer for its content.
+    #[error(
+        "Shale could not import this JSON export again: {reason}; \
+         export as Markdown instead, which leaves out the attachments"
+    )]
+    ExportNotImportable { reason: String },
+
+    /// A thread panicked while using the connection and its transaction could not
+    /// be rolled back.
     #[error("database connection lock poisoned")]
     LockPoisoned,
+}
+
+fn kept_conversations_note(report: &ImportReport) -> String {
+    match report.conversations_imported {
+        0 => String::new(),
+        1 => " (1 conversation imported before the error was kept)".to_owned(),
+        kept => format!(" ({kept} conversations imported before the error were kept)"),
+    }
 }
 
 /// Result alias for `shale-store`.

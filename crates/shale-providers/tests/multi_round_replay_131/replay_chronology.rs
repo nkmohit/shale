@@ -98,7 +98,7 @@ async fn anthropic_replays_multi_round_tool_turn_and_persisted_thinking_blocks()
     let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let app = Router::new()
         .route(
-            "/messages",
+            "/v1/messages",
             post(
                 |State(cap): State<Arc<Mutex<Vec<Value>>>>, Json(body): Json<Value>| async move {
                     cap.lock().await.push(body);
@@ -144,7 +144,7 @@ async fn anthropic_replays_multi_round_tool_turn_and_persisted_thinking_blocks()
             { "type": "thinking", "thinking": "Round 1 thought", "signature": "sig_a1" }
         ]
     });
-    let a1 = build_multi_round_assistant_msg(
+    let mut a1 = build_multi_round_assistant_msg(
         conv,
         u1.id,
         ProviderKind::Anthropic,
@@ -152,6 +152,7 @@ async fn anthropic_replays_multi_round_tool_turn_and_persisted_thinking_blocks()
         Some(thinking_r0),
         Some(thinking_r1),
     );
+    a1.reasoning_origin = provider.reasoning_origin();
     let u2 = Message::user(conv, Some(a1.id), "Follow-up question");
 
     // Note: req.replay_state is intentionally EMPTY to simulate a subsequent user turn.
@@ -233,7 +234,7 @@ async fn gemini3_replays_multi_round_tool_turn_with_persisted_thought_signatures
     let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
     let app = Router::new()
         .route(
-            "/models/{model_action}",
+            "/v1beta/models/{model_action}",
             post(
                 |State(cap): State<Arc<Mutex<Vec<Value>>>>, Json(body): Json<Value>| async move {
                     cap.lock().await.push(body);
@@ -262,7 +263,7 @@ async fn gemini3_replays_multi_round_tool_turn_with_persisted_thought_signatures
 
     let conv = ConversationId::new();
     let u1 = Message::user(conv, None, "Read Cargo.toml then grep");
-    let a1 = build_multi_round_assistant_msg(
+    let mut a1 = build_multi_round_assistant_msg(
         conv,
         u1.id,
         ProviderKind::Google,
@@ -270,6 +271,7 @@ async fn gemini3_replays_multi_round_tool_turn_with_persisted_thought_signatures
         Some(json!({ "thoughtSignature": "sig_gem_r0" })),
         Some(json!({ "thoughtSignature": "sig_gem_r1" })),
     );
+    a1.reasoning_origin = provider.reasoning_origin();
     let u2 = Message::user(conv, Some(a1.id), "Follow-up question");
 
     // Empty req.replay_state: signatures must come from persisted ToolCallRecord.provider_state.

@@ -11,7 +11,7 @@ use serde_json::Value;
 use shale_app::{EngineConfig, ShaleEngine, ToolOutputBudget};
 use shale_core::{
     AppCommand, ConversationId, CoreEvent, McpServerConfig, McpServerStatus, McpTransport,
-    MessageStatus, ModelParams, ProviderConfig, ProviderKind, SecretKey,
+    MessageStatus, ModelParams, ProviderConfig, ProviderKind, SecretKey, TokenMeasurement,
 };
 use shale_mcp::TOOL_OUTPUT_OMITTED_PREFIX;
 use shale_store::{MemorySecretStore, Store};
@@ -192,12 +192,14 @@ async fn parallel_tool_calls_enforce_model_budget_while_preserving_full_stored_o
                         "{\"index\":3,\"id\":\"call_3\",\"type\":\"function\",\"function\":{\"name\":\"bulk__read_file\",\"arguments\":\"{\\\"path\\\":\\\"d.txt\\\"}\"}}",
                         "]},\"finish_reason\":null}]}\n\n",
                         "data: {\"id\":\"c1\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                        "data: {\"id\":\"c1\",\"choices\":[],\"usage\":{\"prompt_tokens\":2000,\"completion_tokens\":5,\"total_tokens\":2005}}\n\n",
                         "data: [DONE]\n\n"
                     )
                 } else {
                     concat!(
                         "data: {\"id\":\"c2\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"content\":\"Done summarizing.\"},\"finish_reason\":null}]}\n\n",
                         "data: {\"id\":\"c2\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n",
+                        "data: {\"id\":\"c2\",\"choices\":[],\"usage\":{\"prompt_tokens\":2000,\"completion_tokens\":5,\"total_tokens\":2005}}\n\n",
                         "data: [DONE]\n\n"
                     )
                 };
@@ -293,6 +295,7 @@ async fn parallel_tool_calls_enforce_model_budget_while_preserving_full_stored_o
 
     // Approve all 4 tool calls as they arrive, and wait for stream finish.
     let mut approved_count = 0usize;
+    let mut estimates = Vec::new();
     let final_msg_id = recv_until(&mut rx, Duration::from_secs(15), |ev| match ev {
         CoreEvent::ToolApprovalRequested {
             conversation_id,
@@ -313,12 +316,27 @@ async fn parallel_tool_calls_enforce_model_budget_while_preserving_full_stored_o
             status: MessageStatus::Complete,
             ..
         } if conversation_id == conv_id => Some(message_id),
+        CoreEvent::TokensMeasured(TokenMeasurement::Request {
+            estimated_tokens,
+            reported_input_tokens,
+            ..
+        }) => {
+            assert_eq!(reported_input_tokens, 2_000);
+            estimates.push(estimated_tokens);
+            None
+        }
         CoreEvent::StreamError { error, .. } => panic!("stream error: {error}"),
         _ => None,
     })
     .await;
 
     assert_eq!(approved_count, 4);
+
+    // Each round is compared with its own usage (#607). The second estimate must describe the
+    // shortened outputs that were sent, not the 4 x 1,000 tokens that are stored.
+    assert_eq!(estimates.len(), 2, "one measurement per round");
+    assert!(estimates[1] > estimates[0]);
+    assert!(estimates[1] - estimates[0] < 1_500, "{estimates:?}");
 
     // Full outputs (> 4096 bytes each) must remain intact in SQLite for UI display.
     let stored = store
@@ -660,6 +678,181 @@ async fn multi_round_and_multi_turn_preserve_newest_tool_outputs_over_older_turn
         kept_bytes <= budget.total_bytes,
         "kept bytes {kept_bytes} exceeded total budget {}",
         budget.total_bytes
+    );
+
+    handle.shutdown();
+    server_task.abort();
+}
+
+/// Length of the shared byte prefix of two serialized prompts.
+fn common_prefix_len(a: &str, b: &str) -> usize {
+    a.bytes().zip(b.bytes()).take_while(|(x, y)| x == y).count()
+}
+
+/// Issue #529: once the budget is exceeded, consecutive rounds must still share
+/// their prompt prefix, so that provider-side prefix caching keeps working.
+#[tokio::test]
+async fn long_tool_loop_keeps_prompt_prefix_cacheable_after_budget_is_exceeded() {
+    const TOOL_ROUNDS: usize = 10;
+
+    let prompts: Arc<Mutex<Vec<String>>> = Arc::default();
+    let prompts_srv = Arc::clone(&prompts);
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock openai");
+    let addr = listener.local_addr().expect("mock openai addr");
+
+    // Mock with automatic prefix caching: `cached_tokens` is the part of the prompt
+    // that is byte-identical to the previous request, counting bytes as tokens.
+    let server_task = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let body = read_http_json_body(&mut socket).await;
+            let prompt = body["messages"].to_string();
+            let mut prompts = prompts_srv.lock().await;
+            let round = prompts.len();
+            let cached = prompts
+                .last()
+                .map_or(0, |previous| common_prefix_len(previous, &prompt));
+            let delta = if round < TOOL_ROUNDS {
+                serde_json::json!({"tool_calls": [{
+                    "index": 0,
+                    "id": format!("call_{round}"),
+                    "type": "function",
+                    "function": {
+                        "name": "bulk__read_file",
+                        "arguments": format!("{{\"path\":\"file_{round}.txt\"}}"),
+                    }
+                }]})
+            } else {
+                serde_json::json!({"content": "Done."})
+            };
+            let finish = if round < TOOL_ROUNDS {
+                "tool_calls"
+            } else {
+                "stop"
+            };
+            let event = serde_json::json!({
+                "id": "c",
+                "choices": [{"index": 0, "delta": delta, "finish_reason": finish}],
+                "usage": {
+                    "prompt_tokens": prompt.len(),
+                    "completion_tokens": 1,
+                    "prompt_tokens_details": {"cached_tokens": cached}
+                }
+            });
+            prompts.push(prompt);
+            drop(prompts);
+            let sse = format!("data: {event}\n\ndata: [DONE]\n\n");
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
+                sse.len(),
+            );
+            let _ = socket.write_all(resp.as_bytes()).await;
+        }
+    });
+
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).expect("in-memory store"));
+    // Each output is about 4 KiB, so the total holds four of the ten rounds.
+    let engine_cfg = EngineConfig {
+        auto_detect_local: false,
+        max_tool_rounds: TOOL_ROUNDS + 1,
+        coalesce_window: Duration::from_millis(5),
+        rss_poll_interval: Duration::from_secs(60),
+        ..EngineConfig::default()
+    }
+    .with_tool_output_budget(ToolOutputBudget::new(5_000, 17_000));
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store,
+        secrets,
+        engine_cfg,
+    );
+    wait_bootstrap(&mut rx).await;
+
+    let mut cfg = ProviderConfig::for_kind(ProviderKind::OpenAi);
+    cfg.base_url = format!("http://{addr}");
+    cfg.enabled = true;
+    let provider_id = cfg.id;
+    let account = cfg.keychain_account.clone();
+    handle
+        .send(AppCommand::SaveProviderConfig { config: cfg })
+        .expect("save provider");
+    handle
+        .send(AppCommand::SaveApiKey {
+            provider_id: Some(provider_id),
+            provider: ProviderKind::OpenAi,
+            account,
+            api_key: SecretKey::new("sk-test-prefix"),
+        })
+        .expect("set api key");
+    handle
+        .send(AppCommand::SaveMcpServer {
+            config: large_output_mcp_config("bulk"),
+        })
+        .expect("save mcp");
+    recv_until(&mut rx, Duration::from_secs(10), |ev| match ev {
+        CoreEvent::McpServersUpdated { tools, .. } if !tools.is_empty() => Some(()),
+        _ => None,
+    })
+    .await;
+
+    let conv_id = ConversationId::new();
+    handle
+        .send(AppCommand::SendMessage {
+            conversation_id: conv_id,
+            parent_id: None,
+            provider_id: None,
+            provider: ProviderKind::OpenAi,
+            model_id: "gpt-4o".to_owned(),
+            content: "Read ten files".to_owned(),
+            attachments: vec![],
+            params: ModelParams::default(),
+            use_knowledge: false,
+        })
+        .expect("send message");
+    let usage = recv_until(&mut rx, Duration::from_secs(30), |ev| match ev {
+        CoreEvent::ToolApprovalRequested {
+            conversation_id,
+            message_id,
+            tool_call,
+        } => {
+            let _ = handle.send(AppCommand::ApproveToolCall {
+                conversation_id,
+                message_id,
+                tool_call_id: tool_call.id,
+            });
+            None
+        }
+        CoreEvent::StreamFinished {
+            conversation_id,
+            usage,
+            ..
+        } if conversation_id == conv_id => Some(usage.expect("usage")),
+        CoreEvent::StreamError { error, .. } => panic!("stream error: {error}"),
+        _ => None,
+    })
+    .await;
+
+    let cached_percent = usage.cached_tokens * 100 / usage.input_tokens;
+    println!("cached share of the tool loop: {cached_percent}%");
+
+    // Without the closing bracket, an append-only prompt extends the previous one.
+    // Later requests on the same mock (auto-title) are not part of the loop.
+    let prompts = prompts.lock().await;
+    let rewritten: Vec<usize> = prompts[..=TOOL_ROUNDS]
+        .windows(2)
+        .enumerate()
+        .filter(|(_, pair)| !pair[1].starts_with(pair[0].trim_end_matches(']')))
+        .map(|(idx, _)| idx + 1)
+        .collect();
+    assert_eq!(rewritten, [5, 8], "requests that rewrote earlier history");
+
+    // Counting only full-size tool outputs, the ten rounds send 1+2+3+4+2+3+4+2+3+4 = 28 of them
+    // and 16 are unchanged (57%). Shrinking the oldest output every round gives 17%.
+    assert!(
+        cached_percent >= 50,
+        "cached share of the tool loop is only {cached_percent}%"
     );
 
     handle.shutdown();

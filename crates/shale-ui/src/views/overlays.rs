@@ -16,7 +16,8 @@ use shale_core::{
 };
 
 use crate::state::{
-    AppMode, ModelPickerTarget, SendMode, SettingsTab, relative_time_short, search_hit_has_code,
+    AppMode, ModelPickerTarget, SendMode, SettingsTab, ShaleUiState, relative_time_short,
+    search_hit_has_code,
 };
 use crate::theme::{
     ShalePalette, builtin_all_themes, kbd_chip, platform_shortcut, popover_shadow, provider_dot,
@@ -109,6 +110,71 @@ fn is_fuzzy_subsequence(needle: &str, haystack: &str) -> bool {
     false
 }
 
+/// Label, subtitle, and search text of one model in the Command Palette.
+pub(crate) struct PaletteModelRow {
+    provider_kind: ProviderKind,
+    model_id: String,
+    label: String,
+    subtitle: String,
+    label_lower: String,
+    subtitle_lower: String,
+    /// Model ID, display name, and provider names.
+    terms_lower: Vec<String>,
+}
+
+/// Prepares the model rows, so that a frame or a keystroke only has to search them.
+fn build_palette_model_rows(state: &ShaleUiState) -> Vec<PaletteModelRow> {
+    let mut provider_names_by_model: HashMap<(ProviderKind, &str), Vec<&str>> = HashMap::new();
+    for cfg in &state.providers {
+        if let Some(list) = state.models_by_provider_id.get(&cfg.id) {
+            for m in list {
+                let names = provider_names_by_model
+                    .entry((m.provider_kind, m.id.as_str()))
+                    .or_default();
+                if !names.contains(&cfg.display_name.as_str()) {
+                    names.push(cfg.display_name.as_str());
+                }
+            }
+        }
+    }
+
+    state
+        .models
+        .iter()
+        .map(|model| {
+            let kind_name = model.provider_kind.display_name();
+            let mapped_names = provider_names_by_model
+                .get(&(model.provider_kind, model.id.as_str()))
+                .map(Vec::as_slice)
+                .unwrap_or(&[]);
+            let primary_provider = mapped_names.first().copied().unwrap_or(kind_name);
+            let mut search_terms = Vec::with_capacity(mapped_names.len() + 3);
+            search_terms.push(model.id.as_str());
+            search_terms.push(model.display_name.as_str());
+            search_terms.extend_from_slice(mapped_names);
+            if !mapped_names.contains(&kind_name) {
+                search_terms.push(kind_name);
+            }
+
+            let label = format!("Model: {}", model.display_name);
+            let subtitle = if model.id.eq_ignore_ascii_case(&model.display_name) {
+                primary_provider.to_owned()
+            } else {
+                format!("{primary_provider} · {}", model.id)
+            };
+            PaletteModelRow {
+                provider_kind: model.provider_kind,
+                model_id: model.id.clone(),
+                label_lower: label.to_lowercase(),
+                subtitle_lower: subtitle.to_lowercase(),
+                terms_lower: search_terms.iter().map(|s| s.to_lowercase()).collect(),
+                label,
+                subtitle,
+            }
+        })
+        .collect()
+}
+
 fn palette_match_score(
     group: &str,
     label: &str,
@@ -119,16 +185,30 @@ fn palette_match_score(
     if query.raw.is_empty() {
         return Some(0);
     }
-    let label_l = label.to_lowercase();
-    if label_l.contains(query.raw) {
+    let terms_l: Vec<String> = search_terms.iter().map(|s| s.to_lowercase()).collect();
+    palette_match_score_lowercase(
+        &group.to_lowercase(),
+        &label.to_lowercase(),
+        &subtitle.map(str::to_lowercase).unwrap_or_default(),
+        &terms_l,
+        query,
+    )
+}
+
+/// [`palette_match_score`] for text that is already lowercase. Does not allocate.
+fn palette_match_score_lowercase(
+    group_l: &str,
+    label_l: &str,
+    subtitle_l: &str,
+    terms_l: &[String],
+    query: &PaletteQuery<'_>,
+) -> Option<u8> {
+    if query.raw.is_empty() || label_l.contains(query.raw) {
         return Some(0);
     }
-    let terms_l: Vec<String> = search_terms.iter().map(|s| s.to_lowercase()).collect();
     if terms_l.iter().any(|t| t.contains(query.raw)) {
         return Some(0);
     }
-    let group_l = group.to_lowercase();
-    let subtitle_l = subtitle.map(str::to_lowercase).unwrap_or_default();
     if subtitle_l.contains(query.raw) || group_l.contains(query.raw) {
         return Some(1);
     }
@@ -143,7 +223,7 @@ fn palette_match_score(
         return Some(2);
     }
     if query.allow_fuzzy
-        && (is_fuzzy_subsequence(query.raw, &label_l)
+        && (is_fuzzy_subsequence(query.raw, label_l)
             || terms_l.iter().any(|t| is_fuzzy_subsequence(query.raw, t)))
     {
         return Some(3);
@@ -192,7 +272,11 @@ fn rank_and_group_palette_matches(
 
 impl ShaleRootView {
     pub(crate) fn filtered_palette_entries(&self, cx: &Context<Self>) -> Vec<PaletteEntry> {
-        let query_str = self.palette_input.read(cx).value().trim().to_lowercase();
+        let query_str = self
+            .palette_input
+            .as_ref()
+            .map(|i| i.read(cx).value().trim().to_lowercase())
+            .unwrap_or_else(|| self.state.command_palette_query.trim().to_lowercase());
         let query = PaletteQuery::new(&query_str);
         let is_empty_query = query.raw.is_empty();
         let limit = if is_empty_query { 10 } else { 20 };
@@ -376,60 +460,31 @@ impl ShaleRootView {
         }
 
         if !is_empty_query || matched.len() < limit {
-            let mut provider_names_by_model: HashMap<(shale_core::ProviderKind, &str), Vec<&str>> =
-                HashMap::new();
-            for cfg in &self.state.providers {
-                if let Some(list) = self.state.models_by_provider_id.get(&cfg.id) {
-                    for m in list {
-                        let names = provider_names_by_model
-                            .entry((m.provider_kind, m.id.as_str()))
-                            .or_default();
-                        if !names.contains(&cfg.display_name.as_str()) {
-                            names.push(cfg.display_name.as_str());
-                        }
-                    }
-                }
-            }
-
-            for model in &self.state.models {
+            let model_rows = self
+                .palette_model_rows
+                .get_or_init(|| build_palette_model_rows(&self.state));
+            for row in model_rows {
                 if is_empty_query && matched.len() >= limit {
                     break;
                 }
-                let kind_name = model.provider_kind.display_name();
-                let mapped_names = provider_names_by_model
-                    .get(&(model.provider_kind, model.id.as_str()))
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                let primary_provider = mapped_names.first().copied().unwrap_or(kind_name);
-                let mut search_terms = Vec::with_capacity(mapped_names.len() + 3);
-                search_terms.push(model.id.as_str());
-                search_terms.push(model.display_name.as_str());
-                search_terms.extend_from_slice(mapped_names);
-                if !mapped_names.contains(&kind_name) {
-                    search_terms.push(kind_name);
-                }
-
-                let label = format!("Model: {}", model.display_name);
-                let subtitle = if model.id.eq_ignore_ascii_case(&model.display_name) {
-                    primary_provider.to_owned()
-                } else {
-                    format!("{primary_provider} · {}", model.id)
-                };
-
-                if let Some(score) =
-                    palette_match_score("MODELS", &label, Some(&subtitle), &search_terms, &query)
-                {
+                if let Some(score) = palette_match_score_lowercase(
+                    "models",
+                    &row.label_lower,
+                    &row.subtitle_lower,
+                    &row.terms_lower,
+                    &query,
+                ) {
                     matched.push((
                         score,
                         PaletteEntry {
                             group: "MODELS",
                             icon: IconName::Bot,
-                            label,
-                            subtitle: Some(subtitle),
+                            label: row.label.clone(),
+                            subtitle: Some(row.subtitle.clone()),
                             shortcut: None,
                             action: PaletteAction::SelectModel(
-                                model.provider_kind,
-                                model.id.clone(),
+                                row.provider_kind,
+                                row.model_id.clone(),
                             ),
                         },
                     ));
@@ -463,7 +518,7 @@ impl ShaleRootView {
             }
         }
 
-        // All 6 built-in themes + any user-imported Zed themes
+        // All built-in themes + any user-imported Zed themes
         if !is_empty_query || matched.len() < limit {
             for theme in builtin_all_themes() {
                 if is_empty_query && matched.len() >= limit {
@@ -546,9 +601,14 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.state.command_palette_open {
+            return;
+        }
         let entries = self.filtered_palette_entries(cx);
         if entries.is_empty() {
-            self.state.command_palette_query = self.palette_input.read(cx).value().to_string();
+            if let Some(palette_input) = &self.palette_input {
+                self.state.command_palette_query = palette_input.read(cx).value().to_string();
+            }
             self.state.command_palette_no_match_feedback = true;
             cx.notify();
             return;
@@ -577,6 +637,9 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.state.global_search_open {
+            return;
+        }
         let hits = self.state.filtered_search_hits();
         if hits.is_empty() {
             return;
@@ -601,17 +664,29 @@ impl ShaleRootView {
         self.state.highlighted_message_id = Some(msg_id);
         self.state.pending_scroll_message_id = Some(msg_id);
         self.state.pending_conversation_id = Some(conv_id);
-        self.emit_command(AppCommand::SelectConversation {
-            conversation_id: conv_id,
-        });
-        if self
+        self.state.pending_create_request_id = None;
+        // Rows exist only for the active branch, but search also returns messages on inactive
+        // ones. When the conversation is not loaded yet, `ConversationLoaded` settles this.
+        let loaded_tree = self
             .state
             .active_tree
             .as_ref()
-            .is_some_and(|tree| tree.conversation().id == conv_id)
-            && let Some(row_ix) = self.state.active_row_index(msg_id)
-        {
-            self.state.pending_scroll_message_id = None;
+            .filter(|tree| tree.conversation().id == conv_id);
+        let known_message = loaded_tree.is_some_and(|tree| tree.get(msg_id).is_some());
+        let active_row = loaded_tree.and_then(|_| self.state.active_row_index(msg_id));
+        self.state.pending_scroll_may_switch_branch = active_row.is_none();
+        if known_message && active_row.is_none() {
+            self.emit_command(AppCommand::RevealMessage {
+                conversation_id: conv_id,
+                message_id: msg_id,
+            });
+        } else {
+            self.emit_command(AppCommand::SelectConversation {
+                conversation_id: conv_id,
+            });
+        }
+        // The scroll target stays pending so that the reload keeps the highlight and position.
+        if let Some(row_ix) = active_row {
             self.scroller.update(cx, |s, cx| {
                 s.scroll_to_item(row_ix, cx);
             });
@@ -638,7 +713,8 @@ impl ShaleRootView {
 
         if filtered.is_empty() {
             let no_match_feedback = self.state.command_palette_no_match_feedback
-                && self.palette_input.read(cx).value().as_ref() == self.state.command_palette_query;
+                && self.palette_input().read(cx).value().as_ref()
+                    == self.state.command_palette_query;
             list = list.child(if no_match_feedback {
                 v_flex()
                     .id("palette-no-match-feedback")
@@ -650,7 +726,7 @@ impl ShaleRootView {
                     .py(px(12.))
                     .gap(px(6.))
                     .rounded(px(8.))
-                    .bg(p.warning.opacity(0.12))
+                    .bg(p.warning_tint(0.12))
                     .border_1()
                     .border_color(p.warning.opacity(0.45))
                     .items_center()
@@ -667,7 +743,7 @@ impl ShaleRootView {
                                 div()
                                     .text_size(px(13.))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.warning)
+                                    .text_color(p.warning_on_tint)
                                     .child("No matching command to run."),
                             ),
                     )
@@ -845,7 +921,7 @@ impl ShaleRootView {
                             )
                             .child(
                                 div().flex_1().min_w_0().child(
-                                    Input::new(&self.palette_input)
+                                    Input::new(self.palette_input())
                                         .id("palette-search-input")
                                         .appearance(false)
                                         .aria_label("Type a command or search"),
@@ -926,7 +1002,7 @@ impl ShaleRootView {
             .state
             .model_picker_target
             .unwrap_or(ModelPickerTarget::ActiveChat);
-        let query = self.model_picker_input.read(cx).value().to_string();
+        let query = self.model_picker_input().read(cx).value().to_string();
         let filtered = self.state.filtered_model_picker_options(&query);
         let selected_idx = if filtered.is_empty() {
             0
@@ -935,12 +1011,15 @@ impl ShaleRootView {
         };
 
         let (current_pid, current_provider, current_model_id, heading) = match target {
-            ModelPickerTarget::ActiveChat => (
-                self.state.active_provider_id,
-                self.state.active_provider,
-                self.state.active_model_id.clone(),
-                "Select Model".to_owned(),
-            ),
+            ModelPickerTarget::ActiveChat => {
+                let model = self.state.composer_model();
+                (
+                    model.provider_id,
+                    model.provider,
+                    model.model_id,
+                    "Select Model".to_owned(),
+                )
+            }
             ModelPickerTarget::ArenaSlot(slot_idx) => {
                 let current_targets = self.state.resolved_arena_targets();
                 let (pid, kind, mid) = current_targets
@@ -993,12 +1072,12 @@ impl ShaleRootView {
             for (idx, opt) in filtered.iter().enumerate() {
                 let group_key = (opt.provider_id, opt.provider, opt.provider_label.clone());
                 if last_group.as_ref() != Some(&group_key) {
-                    let badge_color = if opt.is_configured {
-                        p.success
+                    let (badge_color, badge_text) = if opt.is_configured {
+                        (p.success, p.success)
                     } else if opt.provider.is_local() {
-                        p.tertiary
+                        (p.tertiary, p.tertiary)
                     } else {
-                        p.warning
+                        (p.warning, p.warning_on_tint)
                     };
                     list = list.child(
                         h_flex()
@@ -1037,7 +1116,7 @@ impl ShaleRootView {
                                     .text_size(px(10.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .font_family(mono.clone())
-                                    .text_color(badge_color)
+                                    .text_color(badge_text)
                                     .whitespace_nowrap()
                                     .child(opt.status_label),
                             ),
@@ -1052,14 +1131,18 @@ impl ShaleRootView {
                     && (opt.provider_id == current_pid || current_pid.is_none());
                 let opt_cloned = opt.clone();
                 let show_raw_id = opt.display_name != opt.model_id;
+                let has_vision = opt.supports_vision == Some(true);
 
                 list = list.child(
                     div()
                         .id(SharedString::from(format!("model-picker-option-{idx}")))
                         .test_support()
                         .aria_label(format!(
-                            "{} · {} · {}",
-                            opt.display_name, opt.provider_label, opt.status_label
+                            "{} · {} · {}{}",
+                            opt.display_name,
+                            opt.provider_label,
+                            opt.status_label,
+                            if has_vision { " · Vision" } else { "" }
                         ))
                         .cursor_pointer()
                         .h(px(36.))
@@ -1109,12 +1192,35 @@ impl ShaleRootView {
                                     )
                                 }),
                         )
-                        .child(h_flex().gap(px(6.)).items_center().flex_shrink_0().when(
-                            is_active,
-                            |row| {
-                                row.child(Icon::new(IconName::Check).xsmall().text_color(p.primary))
-                            },
-                        )),
+                        .child(
+                            h_flex()
+                                .gap(px(6.))
+                                .items_center()
+                                .flex_shrink_0()
+                                .when(has_vision, |row| {
+                                    row.child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "model-picker-vision-{idx}"
+                                            )))
+                                            .test_support()
+                                            .px(px(6.))
+                                            .py(px(1.))
+                                            .rounded(px(4.))
+                                            .bg(p.primary.opacity(0.12))
+                                            .text_size(px(10.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.primary)
+                                            .whitespace_nowrap()
+                                            .child("Vision"),
+                                    )
+                                })
+                                .when(is_active, |row| {
+                                    row.child(
+                                        Icon::new(IconName::Check).xsmall().text_color(p.primary),
+                                    )
+                                }),
+                        ),
                 );
             }
         }
@@ -1197,7 +1303,7 @@ impl ShaleRootView {
                             )
                             .child(
                                 div().flex_1().min_w_0().child(
-                                    Input::new(&self.model_picker_input)
+                                    Input::new(self.model_picker_input())
                                         .id("model-picker-search-input")
                                         .appearance(false)
                                         .aria_label("Filter models or providers"),
@@ -1405,9 +1511,14 @@ impl ShaleRootView {
             .child("Has Code");
 
         let mut results = v_flex().w_full().p(px(8.)).gap(px(6.));
-        if hits.is_empty() {
+        let incomplete_notice = self.state.search_incomplete_notice();
+        if hits.is_empty() && incomplete_notice.is_some() {
+            // The notice stands in for "No matching messages found.", which may be untrue.
+        } else if hits.is_empty() {
             results = results.child(
                 div()
+                    .id("search-no-matches")
+                    .test_support()
                     .py(px(32.))
                     .w_full()
                     .text_center()
@@ -1576,7 +1687,7 @@ impl ShaleRootView {
                             .child(Icon::new(IconName::Search).small().text_color(p.primary))
                             .child(
                                 div().flex_1().min_w_0().child(
-                                    Input::new(&self.global_search_input)
+                                    Input::new(self.global_search_input())
                                         .id("global-search-input")
                                         .appearance(false)
                                         .aria_label("Search all conversations"),
@@ -1617,6 +1728,17 @@ impl ShaleRootView {
                             ))
                             .child(code_pill),
                     )
+                    .children(incomplete_notice.map(|notice| {
+                        div()
+                            .id("search-incomplete-notice")
+                            .test_support()
+                            .aria_label(notice.clone())
+                            .px(px(14.))
+                            .py(px(8.))
+                            .text_size(px(12.))
+                            .text_color(p.muted_foreground)
+                            .child(notice)
+                    }))
                     .child(
                         div().max_h(px(400.)).w_full().overflow_hidden().child(
                             v_flex()
@@ -1946,8 +2068,8 @@ impl ShaleRootView {
             PaletteAction::OpenInNewWindow(conversation_id) => {
                 self.open_new_window(Some(conversation_id), cx);
             }
-            PaletteAction::CompactBranch => self.compact_active_branch(cx),
-            PaletteAction::RegenerateTitle => self.regenerate_active_title(cx),
+            PaletteAction::CompactBranch => self.compact_active_branch(window, cx),
+            PaletteAction::RegenerateTitle => self.regenerate_active_title(window, cx),
             PaletteAction::ToggleContextBudget => self.toggle_context_budget_popover(cx),
             PaletteAction::ApplyTheme(tokens) => self.apply_named_theme(tokens, cx),
             PaletteAction::SelectConversation(conversation_id) => {
@@ -1955,7 +2077,8 @@ impl ShaleRootView {
                 self.active_prompt_vars = None;
                 self.state.mode = AppMode::Chat;
                 self.state.pending_conversation_id = Some(conversation_id);
-                self.emit_command(AppCommand::SelectConversation { conversation_id });
+                self.state.pending_create_request_id = None;
+                self.emit_navigation(AppCommand::SelectConversation { conversation_id });
             }
             PaletteAction::SelectModel(provider, model_id) => {
                 if self.state.quick_ask_open {

@@ -71,10 +71,12 @@ fn compute_cost_summary_aggregates_per_model_and_handles_local_and_cached() {
         role: Role::User,
         content: "hi".into(),
         reasoning: None,
+        reasoning_origin: None,
         model_id: None,
         provider_id: None,
         attachments: Vec::new(),
         tool_calls: Vec::new(),
+        citations: Vec::new(),
         usage: None,
         latency: None,
         created_at: Utc::now(),
@@ -108,6 +110,32 @@ fn compute_cost_summary_aggregates_per_model_and_handles_local_and_cached() {
         estimate_cost_for_model(ProviderKind::Anthropic, "claude-opus-4-20250514", &u_claude)
             .unwrap();
     assert!((summary.total_cost_usd - (expected_gpt + expected_claude)).abs() < 1e-9);
+}
+
+#[test]
+fn cost_summary_prices_openrouter_free_variants_at_zero() {
+    let store = mem_store();
+    let conv = Conversation::new("OpenRouter free variant");
+    store.create_conversation(&conv).unwrap();
+    let mut reply = Message::assistant(
+        conv.id,
+        None,
+        ProviderKind::OpenRouter,
+        "deepseek/deepseek-r1:free",
+        "free reply",
+        MessageStatus::Complete,
+    );
+    reply.usage = Some(TokenUsage {
+        input_tokens: 1_000_000,
+        output_tokens: 1_000_000,
+        ..Default::default()
+    });
+    store.insert_messages(&[reply]).unwrap();
+
+    let summary = store.compute_cost_summary().unwrap();
+    assert_eq!(summary.total_requests, 1);
+    assert_eq!(summary.unpriced_requests, 0);
+    assert_eq!(summary.total_cost_usd, 0.0);
 }
 
 #[test]
@@ -474,11 +502,11 @@ fn compute_cost_summary_includes_arena_columns_and_merges_with_messages() {
     assert_eq!(after_promote.total_requests, 4);
     assert!((after_promote.total_cost_usd - 6.10).abs() < 1e-9);
 
-    // 4. Deleting the arena session removes its spend while keeping the chat message.
+    // 4. Deleting the arena session keeps its spend: the money was already spent.
     assert!(store.delete_arena_session(session.id).unwrap());
     let after_delete = store.compute_cost_summary().unwrap();
-    assert_eq!(after_delete.total_requests, 1);
-    assert!((after_delete.total_cost_usd - 2.50).abs() < 1e-9);
+    assert_eq!(after_delete.total_requests, 4);
+    assert!((after_delete.total_cost_usd - 6.10).abs() < 1e-9);
 }
 
 #[test]
@@ -618,10 +646,12 @@ fn load_tree_call_count_and_fast_path_message_decoding() {
         role: Role::System,
         content: "System prompt".into(),
         reasoning: None,
+        reasoning_origin: None,
         model_id: None,
         provider_id: None,
         attachments: Vec::new(),
         tool_calls: Vec::new(),
+        citations: Vec::new(),
         usage: None,
         latency: None,
         created_at: chrono::Utc::now(),
@@ -695,10 +725,12 @@ fn load_tree_call_count_and_fast_path_message_decoding() {
         role: Role::Tool,
         content: "tool output".into(),
         reasoning: None,
+        reasoning_origin: None,
         model_id: None,
         provider_id: None,
         attachments: Vec::new(),
         tool_calls: Vec::new(),
+        citations: Vec::new(),
         usage: None,
         latency: None,
         created_at: chrono::Utc::now(),
@@ -722,4 +754,143 @@ fn load_tree_call_count_and_fast_path_message_decoding() {
 
     let _ = store.load_tree(conv_id).unwrap();
     assert_eq!(store.load_tree_call_count(), 2);
+}
+
+#[test]
+fn retried_arena_columns_and_their_branches_are_counted_once() {
+    let store = Store::open_in_memory(Arc::new(MemorySecretStore::new())).unwrap();
+    let usage = TokenUsage {
+        input_tokens: 1_000,
+        output_tokens: 100,
+        ..TokenUsage::default()
+    };
+    let conv = Conversation::new("Arena");
+    store.create_conversation(&conv).unwrap();
+    let leaf = Message::user(conv.id, None, "earlier");
+    store.insert_message(&leaf).unwrap();
+
+    let column = ArenaColumn::new(ProviderKind::OpenAi, "gpt-4o", ModelParams::default());
+    let mut session = ArenaSession::new("Prompt", vec![column])
+        .unwrap()
+        .with_context(shale_core::ArenaContext {
+            conversation_id: conv.id,
+            leaf_id: leaf.id,
+            user_message_id: shale_core::MessageId::new(),
+            use_knowledge: false,
+        });
+    session.columns[0].status = MessageStatus::Cancelled;
+    session.columns[0].usage = Some(usage);
+    session.columns[0].cost_usd = Some(1.0);
+    session
+        .restart_column(0, ProviderKind::OpenAi, "gpt-4o", ModelParams::default())
+        .unwrap();
+    session.columns[0].status = MessageStatus::Complete;
+    session.columns[0].content = "answer".into();
+    session.columns[0].usage = Some(usage);
+    session.columns[0].cost_usd = Some(2.0);
+    store.save_arena_session(&session).unwrap();
+    let stored = store.load_arena_session(session.id).unwrap();
+    // `created_at` is left out: SQLite keeps microseconds and some clocks are finer.
+    assert_eq!(
+        (&stored.columns, stored.context, stored.winner),
+        (&session.columns, session.context, session.winner)
+    );
+
+    let messages = session.branch_messages(Utc::now(), |_| false);
+    let answer_id = messages[1].id;
+    store
+        .insert_arena_branches(conv.id, &messages, Some(answer_id))
+        .unwrap();
+    let tree = store.load_tree(conv.id).unwrap();
+    assert_eq!(tree.conversation().active_leaf, Some(answer_id));
+    assert_eq!(tree.get(answer_id).unwrap().usage, Some(usage));
+    assert!(
+        session
+            .branch_messages(Utc::now(), |id| tree.get(id).is_some())
+            .is_empty()
+    );
+
+    let summary = store.compute_cost_summary().unwrap();
+    assert_eq!(summary.total_requests, 2);
+    assert!((summary.total_cost_usd - 3.0).abs() < 1e-9);
+    assert!(store.delete_conversation(conv.id).unwrap());
+    let summary = store.compute_cost_summary().unwrap();
+    assert_eq!(summary.total_requests, 2);
+    assert!((summary.total_cost_usd - 3.0).abs() < 1e-9);
+}
+
+/// Gemini 2.5 Pro got cheaper on 2026-12-01. Usage must be costed at the rates of
+/// its own date, whenever the summary is computed, and not from one summed group.
+#[test]
+fn compute_cost_summary_prices_usage_at_the_rates_of_its_own_date() {
+    let store = mem_store();
+    let conv = Conversation::new("Price change");
+    store.create_conversation(&conv).unwrap();
+
+    let change = Utc.with_ymd_and_hms(2026, 12, 1, 0, 0, 0).unwrap();
+    let usage = TokenUsage {
+        input_tokens: 1_000_000,
+        output_tokens: 1_000_000,
+        ..TokenUsage::default()
+    };
+    for created_at in [
+        change - Duration::days(1),
+        change - Duration::microseconds(1),
+        change,
+    ] {
+        let mut msg = Message::assistant(
+            conv.id,
+            None,
+            ProviderKind::Google,
+            "gemini-2.5-pro",
+            "reply",
+            MessageStatus::Complete,
+        );
+        msg.created_at = created_at;
+        msg.usage = Some(usage);
+        store.insert_message(&msg).unwrap();
+    }
+
+    // The clock at which the summaries are computed: all of this usage is in the past.
+    let now = change + Duration::days(7);
+    // Two requests at $1.25 + $10.00 and one at $0.75 + $3.75, still one row per model.
+    let summary = store
+        .compute_cost_summary_for_period(shale_core::CostPeriod::AllTime, now)
+        .unwrap();
+    assert_eq!(summary.by_model.len(), 1);
+    assert_eq!(summary.total_requests, 3);
+    assert!((summary.total_cost_usd - 27.00).abs() < 1e-9);
+
+    let since_change = store
+        .compute_cost_summary_for_period(shale_core::CostPeriod::Last7Days, now)
+        .unwrap();
+    assert_eq!(since_change.total_requests, 1);
+    assert!((since_change.total_cost_usd - 4.50).abs() < 1e-9);
+
+    // An Arena column without a recorded cost uses the date of its session.
+    for (created_at, expected_total) in [(change - Duration::days(1), 38.25), (change, 42.75)] {
+        let mut column = ArenaColumn::new(
+            ProviderKind::Google,
+            "gemini-2.5-pro",
+            ModelParams::default(),
+        );
+        column.usage = Some(usage);
+        let mut session = ArenaSession::new("Compare", vec![column]).unwrap();
+        session.created_at = created_at;
+        store.save_arena_session(&session).unwrap();
+        let total = store
+            .compute_cost_summary_for_period(shale_core::CostPeriod::AllTime, now)
+            .unwrap()
+            .total_cost_usd;
+        assert!((total - expected_total).abs() < 1e-9, "got {total}");
+    }
+    // Before the change, the usage dated after it is priced at the old rates.
+    let total = store
+        .compute_cost_summary_for_period(
+            shale_core::CostPeriod::AllTime,
+            change - Duration::hours(1),
+        )
+        .unwrap()
+        .total_cost_usd;
+    assert!((total - 56.25).abs() < 1e-9, "got {total}");
 }

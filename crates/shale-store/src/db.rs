@@ -3,16 +3,18 @@
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 
+use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use shale_core::SecretStore;
 
 use crate::error::{StoreError, StoreResult};
 use crate::migrations;
+use crate::profile::{ProfileStorage, profile_storage};
 
 /// SQLite sidecar suffixes that may exist alongside the main database file.
-const SQLITE_SIDECAR_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
+pub(crate) const SQLITE_SIDECAR_SUFFIXES: [&str; 3] = ["-wal", "-shm", "-journal"];
 
 /// Returns the platform-specific `O_NOFOLLOW` open flag on Unix targets so
 /// `OpenOptionsExt::custom_flags` rejects trailing symlinks atomically in the
@@ -71,13 +73,13 @@ pub(crate) const fn o_nofollow_flag() -> i32 {
     }
 }
 
-fn sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
+pub(crate) fn sidecar_path(db_path: &Path, suffix: &str) -> PathBuf {
     let mut os = db_path.as_os_str().to_os_string();
     os.push(suffix);
     PathBuf::from(os)
 }
 
-fn reject_symlink_or_non_file(path: &Path) -> StoreResult<()> {
+pub(crate) fn reject_symlink_or_non_file(path: &Path) -> StoreResult<()> {
     match std::fs::symlink_metadata(path) {
         Ok(meta) if meta.file_type().is_symlink() => Err(StoreError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -93,7 +95,20 @@ fn reject_symlink_or_non_file(path: &Path) -> StoreResult<()> {
     }
 }
 
-fn ensure_private_dir(dir: &Path) -> StoreResult<()> {
+/// Whether `dir` is Shale's own data directory, the parent of
+/// [`default_db_path`], rather than a directory chosen with `--db`.
+#[cfg(unix)]
+fn is_app_data_dir(dir: &Path) -> bool {
+    default_db_path().is_some_and(|default_path| default_path.parent() == Some(dir))
+}
+
+/// Ensures the database directory `dir` exists and is not a symlink.
+///
+/// On Unix, a directory created here and Shale's own data directory are made
+/// owner-only (`0o700`). Any other existing directory belongs to the user (for
+/// example `$HOME` or a group-shared folder), so its mode is left alone and the
+/// `0o600` mode of the database files keeps their contents private.
+pub(crate) fn ensure_private_dir(dir: &Path) -> StoreResult<()> {
     match std::fs::symlink_metadata(dir) {
         Ok(meta) => {
             if meta.file_type().is_symlink() {
@@ -116,7 +131,7 @@ fn ensure_private_dir(dir: &Path) -> StoreResult<()> {
                 use std::os::unix::fs::PermissionsExt;
                 let mode = meta.permissions().mode();
                 // Do not chmod shared sticky directories such as /tmp.
-                if mode & 0o1000 == 0 && (mode & 0o777) != 0o700 {
+                if mode & 0o1000 == 0 && (mode & 0o777) != 0o700 && is_app_data_dir(dir) {
                     std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
                 }
             }
@@ -264,8 +279,163 @@ pub fn write_private_file(path: impl AsRef<Path>, contents: &[u8]) -> StoreResul
 ///
 /// Guarantees that concurrent readers or crashes never observe a truncated file
 /// and that the file is never world-readable at any point during creation.
+///
+/// Replaces an existing regular file. Use [`write_private_file_unique`] unless the user
+/// confirmed that.
 pub fn write_private_file_atomic(path: impl AsRef<Path>, contents: &[u8]) -> StoreResult<()> {
     let path = path.as_ref();
+    let tmp = write_private_temp_sibling(path, contents)?;
+    // Re-check destination right before atomic rename to reject symlink races.
+    reject_symlink_or_non_file(path)?;
+    tmp.persist(path)
+}
+
+/// Highest number that [`write_private_file_unique`] tries before it gives up.
+const MAX_NUMBERED_NAME: u32 = 9_999;
+
+/// Longest file name, in bytes, that common file systems accept.
+const MAX_FILE_NAME_BYTES: usize = 255;
+
+/// Like [`write_private_file_atomic`], but never replaces an existing file.
+///
+/// If `path` is taken, tries `name (2).ext`, `name (3).ext` and so on. Returns the path
+/// that was written. A symbolic link or non-regular file at `path` itself is an error.
+///
+/// The file gets its final name only when it is complete. The exception is where the system
+/// refuses both the no-replace rename and its replacement, if any: there, an empty file
+/// briefly holds the name. `persist_over_placeholder` lists these cases.
+pub fn write_private_file_unique(path: impl AsRef<Path>, contents: &[u8]) -> StoreResult<PathBuf> {
+    let path = path.as_ref();
+    let mut tmp = write_private_temp_sibling(path, contents)?;
+
+    for number in 1..=MAX_NUMBERED_NAME {
+        let candidate = if number == 1 {
+            path.to_path_buf()
+        } else {
+            numbered_path(path, number)
+        };
+        match tmp.persist_new(&candidate) {
+            Ok(()) => return Ok(candidate),
+            Err(e) if is_name_taken(&e, &candidate) => {}
+            // The systems report "not supported" with different errors, so every other
+            // error leads to the second method. It fails too if the problem is real, and
+            // that ends the export: only a taken name may lead to the next number.
+            Err(_) => {
+                if tmp.persist_over_placeholder(&candidate)? {
+                    return Ok(candidate);
+                }
+            }
+        }
+    }
+    Err(StoreError::Io(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!("no free file name left for {}", path.display()),
+    )))
+}
+
+/// Returns `true` if creating `path` failed with `error` because something has that name.
+///
+/// Windows reports a folder with that name as "access denied", not as "already exists".
+/// Without anything at `path`, "access denied" is a real permission problem.
+pub(crate) fn is_name_taken(error: &std::io::Error, path: &Path) -> bool {
+    match error.kind() {
+        std::io::ErrorKind::AlreadyExists => true,
+        std::io::ErrorKind::PermissionDenied => std::fs::symlink_metadata(path).is_ok(),
+        _ => false,
+    }
+}
+
+/// Returns `path` with ` (number)` before its extension, shortening the stem if the name
+/// would otherwise be too long for the file system.
+fn numbered_path(path: &Path, number: u32) -> PathBuf {
+    let stem = path.file_stem().unwrap_or_default().to_string_lossy();
+    let mut suffix = format!(" ({number})");
+    if let Some(extension) = path.extension() {
+        suffix.push('.');
+        suffix.push_str(&extension.to_string_lossy());
+    }
+    let stem_limit = MAX_FILE_NAME_BYTES.saturating_sub(suffix.len());
+    let stem = &stem[..stem.floor_char_boundary(stem_limit)];
+    path.with_file_name(format!("{stem}{suffix}"))
+}
+
+/// Deletes the file at `path` on drop while armed.
+pub(crate) struct TempFileGuard {
+    path: PathBuf,
+    armed: bool,
+}
+
+impl TempFileGuard {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
+    /// Moves the file to `destination`, replacing a regular file there.
+    pub(crate) fn persist(mut self, destination: &Path) -> StoreResult<()> {
+        std::fs::rename(&self.path, destination)?;
+        self.armed = false;
+        Ok(())
+    }
+
+    /// Moves the file to `destination` in one step that fails if the name is taken.
+    ///
+    /// Uses a no-replace rename. On Linux, `tempfile` tries a hard link where that is not
+    /// supported. On macOS it does not, because macOS reports that with another error.
+    pub(crate) fn persist_new(&mut self, destination: &Path) -> std::io::Result<()> {
+        let mut tmp = tempfile::TempPath::try_from_path(&self.path)?;
+        // This guard deletes the file. It must survive a taken name for the next attempt.
+        tmp.disable_cleanup(true);
+        tmp.persist_noclobber(destination).map_err(|e| e.error)?;
+        self.armed = false;
+        Ok(())
+    }
+
+    /// Like [`Self::persist_new`], for the cases where that does not work: on macOS a file
+    /// system without a no-replace rename (exFAT, NFS), on Linux one that has no hard links
+    /// either, and on Windows a temporary or final path that is too long for `tempfile`.
+    ///
+    /// Returns `false` if the name is taken. An error never means that: a folder can allow
+    /// creating files but not renaming or deleting them, and then the placeholder itself
+    /// stays and would look like a taken name.
+    ///
+    /// Claims the name with an exclusive create, so parallel exports cannot pick the same
+    /// one, and then replaces that empty placeholder. Between these two steps a crash leaves
+    /// the empty file behind, and a file that another program puts there is replaced.
+    pub(crate) fn persist_over_placeholder(&mut self, destination: &Path) -> std::io::Result<bool> {
+        let mut reserve = std::fs::OpenOptions::new();
+        reserve.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            reserve.mode(0o600);
+        }
+        match reserve.open(destination) {
+            Ok(file) => drop(file),
+            Err(e) if is_name_taken(&e, destination) => return Ok(false),
+            Err(e) => return Err(e),
+        }
+        let mut placeholder = TempFileGuard {
+            path: destination.to_path_buf(),
+            armed: true,
+        };
+        std::fs::rename(&self.path, destination)?;
+        placeholder.armed = false;
+        self.armed = false;
+        Ok(true)
+    }
+}
+
+impl Drop for TempFileGuard {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = std::fs::remove_file(&self.path);
+        }
+    }
+}
+
+/// Checks the export destination `path`, creates its folder if needed, and writes
+/// `contents` to a new private temporary file next to it.
+fn write_private_temp_sibling(path: &Path, contents: &[u8]) -> StoreResult<TempFileGuard> {
     let file_name = path.file_name().ok_or_else(|| {
         StoreError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -314,21 +484,9 @@ pub fn write_private_file_atomic(path: impl AsRef<Path>, contents: &[u8]) -> Sto
         Err(e) => return Err(StoreError::Io(e)),
     }
 
-    struct TempGuard {
-        path: PathBuf,
-        armed: bool,
-    }
-    impl Drop for TempGuard {
-        fn drop(&mut self) {
-            if self.armed {
-                let _ = std::fs::remove_file(&self.path);
-            }
-        }
-    }
-
     let tmp_name = format!(".shale-export-{}.tmp", uuid::Uuid::now_v7());
     let tmp_path = parent.join(tmp_name);
-    let mut guard = TempGuard {
+    let guard = TempFileGuard {
         path: tmp_path.clone(),
         armed: true,
     };
@@ -348,21 +506,24 @@ pub fn write_private_file_atomic(path: impl AsRef<Path>, contents: &[u8]) -> Sto
     }
     file.write_all(contents)?;
     file.sync_all()?;
-    drop(file);
-
-    // Re-check destination right before atomic rename to reject symlink races.
-    reject_symlink_or_non_file(path)?;
-    std::fs::rename(&tmp_path, path)?;
-    guard.armed = false;
-    Ok(())
+    Ok(guard)
 }
 
-/// Non-journal pragmas applied after `busy_timeout` and `journal_mode = WAL`.
+/// Pragmas applied before `journal_mode = WAL` so transient lock contention
+/// waits cleanly and first-run WAL creation avoids an unnecessary FULL fsync.
+const PRE_WAL_PRAGMAS: &str = "PRAGMA busy_timeout = 5000;
+PRAGMA synchronous = NORMAL;";
+
+/// Non-journal pragmas applied after `journal_mode = WAL`.
+///
+/// `cache_size = -8000` bounds the primary writer connection's private page
+/// cache to ~8 MiB, and `mmap_size = 0` keeps file-backed database pages in
+/// the OS buffer cache rather than faulting duplicate per-connection `mmap`
+/// mappings into process RSS across large multi-conversation profiles.
 const POST_WAL_PRAGMAS: &str = "PRAGMA foreign_keys = ON;
-PRAGMA synchronous = NORMAL;
-PRAGMA cache_size = -64000;
+PRAGMA cache_size = -8000;
 PRAGMA temp_store = MEMORY;
-PRAGMA mmap_size = 268435456;";
+PRAGMA mmap_size = 0;";
 
 /// Number of read-only SQLite connections kept in the WAL read pool for
 /// file-backed databases.
@@ -372,23 +533,26 @@ const READ_POOL_SIZE: usize = 4;
 ///
 /// `busy_timeout` is set first so concurrent opens/checkpoints wait cleanly;
 /// `query_only = ON` enforces read-only semantics at the SQLite layer in
-/// addition to `SQLITE_OPEN_READ_ONLY`.
+/// addition to `SQLITE_OPEN_READ_ONLY`. Each read connection caps its private
+/// page cache to ~4 MiB and disables `mmap` so switching across dozens of
+/// conversations does not pin duplicate file mappings or 64 MiB caches per
+/// pool connection in process RSS.
 const READ_ONLY_PRAGMAS: &str = "PRAGMA busy_timeout = 5000;
 PRAGMA query_only = ON;
 PRAGMA foreign_keys = ON;
-PRAGMA cache_size = -64000;
+PRAGMA cache_size = -4000;
 PRAGMA temp_store = MEMORY;
-PRAGMA mmap_size = 268435456;";
+PRAGMA mmap_size = 0;";
 
 /// Applies connection pragmas safely under concurrent first-run opens.
 ///
-/// Sets `busy_timeout` first, then retries `PRAGMA journal_mode = WAL` on
-/// transient `SQLITE_BUSY` / `SQLITE_LOCKED` errors (SQLite can return
-/// `SQLITE_BUSY` immediately without invoking the busy handler when multiple
-/// connections simultaneously attempt a `DELETE -> WAL` journal transition on
-/// a brand-new database file).
+/// Sets `busy_timeout` and `synchronous = NORMAL` first, then retries
+/// `PRAGMA journal_mode = WAL` on transient `SQLITE_BUSY` / `SQLITE_LOCKED`
+/// errors (SQLite can return `SQLITE_BUSY` immediately without invoking the
+/// busy handler when multiple connections simultaneously attempt a
+/// `DELETE -> WAL` journal transition on a brand-new database file).
 fn apply_connection_pragmas(conn: &Connection) -> StoreResult<()> {
-    conn.execute_batch("PRAGMA busy_timeout = 5000;")?;
+    conn.execute_batch(PRE_WAL_PRAGMAS)?;
 
     const MAX_WAL_RETRIES: usize = 100;
     for attempt in 0..MAX_WAL_RETRIES {
@@ -410,59 +574,187 @@ fn apply_connection_pragmas(conn: &Connection) -> StoreResult<()> {
     Ok(())
 }
 
-/// Fixed-size pool of read-only SQLite connections for concurrent WAL reads.
+/// Controls whether SQLite may write WAL frames back into the main database file.
 ///
-/// Checkout starts at a round-robin slot and scans for an uncontended
-/// connection via `try_lock` before falling back to a blocking `lock`, so a
-/// single slow FTS5 or vector scan does not stall fast sidebar/tree reads.
+/// While `false`, neither the automatic checkpoint nor closing the last
+/// connection touches the main file or deletes the `-wal`. A failed
+/// [`Store::open`] therefore leaves a damaged database and its WAL as evidence
+/// that recovery can still read.
+fn set_checkpointing(conn: &Connection, enabled: bool) -> StoreResult<()> {
+    // SQLite's compiled-in default for `wal_autocheckpoint`.
+    const DEFAULT_AUTOCHECKPOINT_PAGES: i64 = 1000;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, !enabled)?;
+    let pages = if enabled {
+        DEFAULT_AUTOCHECKPOINT_PAGES
+    } else {
+        0
+    };
+    conn.query_row(&format!("PRAGMA wal_autocheckpoint = {pages}"), [], |_| {
+        Ok(())
+    })?;
+    Ok(())
+}
+
+/// Fixed-capacity pool of read-only SQLite connections for concurrent WAL reads.
+///
+/// Connections are opened lazily on demand so cold startup never pays to open
+/// and configure `READ_POOL_SIZE` read-only handles before the first UI frame.
+/// Checkout scans slots `0..len` in order via `try_lock` so uncontended
+/// sequential UI reads (e.g., switching conversations) reuse slot 0's warm
+/// page cache instead of populating duplicate page caches across every
+/// connection. When all open connections are busy (for example during a slow
+/// FTS5 or vector scan), a concurrent read opens another slot without blocking,
+/// falling back to a round-robin blocking `lock` only if every slot is busy.
 struct ReadPool {
-    conns: Vec<Mutex<Connection>>,
+    path: PathBuf,
+    slots: Vec<Mutex<Option<Connection>>>,
+    open_count: AtomicUsize,
     next: AtomicUsize,
 }
 
 impl ReadPool {
-    fn open(path: &Path, size: usize) -> StoreResult<Self> {
+    fn new(path: PathBuf, size: usize) -> Self {
         let count = size.max(1);
-        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
-        let mut conns = Vec::with_capacity(count);
+        let mut slots = Vec::with_capacity(count);
         for _ in 0..count {
-            let conn = Connection::open_with_flags(path, flags)?;
-            conn.execute_batch(READ_ONLY_PRAGMAS)?;
-            conns.push(Mutex::new(conn));
+            slots.push(Mutex::new(None));
         }
-        Ok(Self {
-            conns,
+        Self {
+            path,
+            slots,
+            open_count: AtomicUsize::new(0),
             next: AtomicUsize::new(0),
-        })
+        }
+    }
+
+    fn open_connection(&self) -> StoreResult<Connection> {
+        let flags = OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX;
+        let conn = Connection::open_with_flags(&self.path, flags)?;
+        conn.execute_batch(READ_ONLY_PRAGMAS)?;
+        Ok(conn)
     }
 
     fn len(&self) -> usize {
-        self.conns.len()
+        self.slots.len()
     }
 
-    fn checkout(&self) -> StoreResult<MutexGuard<'_, Connection>> {
-        let len = self.conns.len();
-        let start = self.next.fetch_add(1, Ordering::Relaxed) % len;
-        for offset in 0..len {
-            let idx = (start + offset) % len;
-            match self.conns[idx].try_lock() {
-                Ok(guard) => return Ok(guard),
-                Err(TryLockError::WouldBlock) => continue,
-                Err(TryLockError::Poisoned(_)) => return Err(StoreError::LockPoisoned),
+    fn open_count(&self) -> usize {
+        self.open_count.load(Ordering::Relaxed)
+    }
+
+    fn with_conn<T>(&self, f: impl FnOnce(&Connection) -> StoreResult<T>) -> StoreResult<T> {
+        // Pass 1: prefer an already-open uncontended connection so light read
+        // workloads do not open unnecessary SQLite handles.
+        // Pass 2: open a connection in an uncontended empty slot.
+        for may_open in [false, true] {
+            for slot in &self.slots {
+                let mut guard = match slot.try_lock() {
+                    Ok(guard) => guard,
+                    Err(TryLockError::WouldBlock) => continue,
+                    Err(TryLockError::Poisoned(poisoned)) => recover_connection(slot, poisoned)?,
+                };
+                if guard.is_some() || may_open {
+                    return f(self.connection_in(&mut guard)?);
+                }
             }
         }
-        self.conns[start]
-            .lock()
-            .map_err(|_| StoreError::LockPoisoned)
+
+        // Pass 3: all slots are busy; wait for one of them.
+        let idx = self.next.fetch_add(1, Ordering::Relaxed) % self.slots.len();
+        let mut guard = lock_connection(&self.slots[idx])?;
+        f(self.connection_in(&mut guard)?)
+    }
+
+    /// Returns the connection of a locked slot and opens it first if needed.
+    fn connection_in<'a>(&self, slot: &'a mut Option<Connection>) -> StoreResult<&'a Connection> {
+        if slot.is_none() {
+            *slot = Some(self.open_connection()?);
+            self.open_count.fetch_add(1, Ordering::Relaxed);
+        }
+        slot.as_ref().ok_or(StoreError::LockPoisoned)
+    }
+
+    fn shrink_memory(&self) -> StoreResult<()> {
+        for slot in &self.slots {
+            shrink_connection_memory(slot)?;
+        }
+        Ok(())
     }
 }
 
+/// A connection, or a read-pool slot whose connection may not be open yet.
+trait ConnectionSlot {
+    fn connection(&self) -> Option<&Connection>;
+}
+
+impl ConnectionSlot for Connection {
+    fn connection(&self) -> Option<&Connection> {
+        Some(self)
+    }
+}
+
+impl ConnectionSlot for Option<Connection> {
+    fn connection(&self) -> Option<&Connection> {
+        self.as_ref()
+    }
+}
+
+fn lock_connection<C: ConnectionSlot>(connection: &Mutex<C>) -> StoreResult<MutexGuard<'_, C>> {
+    connection
+        .lock()
+        .or_else(|poisoned| recover_connection(connection, poisoned))
+}
+
+/// Releases clean cached pages of a connection, unless it is busy.
+fn shrink_connection_memory<C: ConnectionSlot>(connection: &Mutex<C>) -> StoreResult<()> {
+    let guard = match connection.try_lock() {
+        Ok(guard) => guard,
+        Err(TryLockError::WouldBlock) => return Ok(()),
+        Err(TryLockError::Poisoned(poisoned)) => recover_connection(connection, poisoned)?,
+    };
+    if let Some(conn) = guard.connection() {
+        conn.execute_batch("PRAGMA shrink_memory;")?;
+    }
+    Ok(())
+}
+
+/// Makes a connection usable again after a panic while it was locked.
+///
+/// SQLite itself is unaffected by the unwinding; the only state that can be left
+/// behind is an open transaction, which is rolled back. Without this, one panic
+/// would make every later database call fail until restart.
+fn recover_connection<'a, C: ConnectionSlot>(
+    connection: &'a Mutex<C>,
+    poisoned: PoisonError<MutexGuard<'a, C>>,
+) -> StoreResult<MutexGuard<'a, C>> {
+    let guard = poisoned.into_inner();
+    if let Some(conn) = guard.connection()
+        && !conn.is_autocommit()
+        && conn.execute_batch("ROLLBACK").is_err()
+    {
+        return Err(StoreError::LockPoisoned);
+    }
+    connection.clear_poison();
+    Ok(guard)
+}
+
 /// Setting flag recording that built-in presets were seeded once.
-const SEED_PRESETS_FLAG: &str = "seed.builtin_presets.v1";
+pub(crate) const SEED_PRESETS_FLAG: &str = "seed.builtin_presets.v1";
 /// Setting flag recording that default provider configs were seeded once.
-const SEED_PROVIDERS_FLAG: &str = "seed.default_providers.v1";
+pub(crate) const SEED_PROVIDERS_FLAG: &str = "seed.default_providers.v1";
 /// Setting flag recording that built-in `/` prompt templates were seeded once.
-const SEED_PROMPT_TEMPLATES_FLAG: &str = "seed.prompt_templates.v1";
+pub(crate) const SEED_PROMPT_TEMPLATES_FLAG: &str = "seed.prompt_templates.v1";
+/// Setting flag recording that the seeded "Local Private" text was corrected once.
+pub(crate) const LOCAL_PRIVATE_TEXT_FLAG: &str = "seed.local_private_text.v2";
+/// Name under which the built-in local preset ships.
+const LOCAL_PRIVATE_PRESET_NAME: &str = "Local Private";
+/// Setting that holds the saved `AppPreferences`, including the active system prompt.
+const PREFERENCES_SETTING_KEY: &str = "ui.preferences.v1";
+/// "Local Private" text seeded by earlier versions. It promised offline use, which
+/// is wrong while web search is on.
+const OLD_LOCAL_PRIVATE_DESCRIPTION: &str =
+    "100% offline assistant running against a local Ollama model.";
+const OLD_LOCAL_PRIVATE_PROMPT: &str = "You are a fast, private, local assistant running completely offline. Keep answers concise, practical, and directly actionable.";
 
 /// Handle to the local Shale database.
 ///
@@ -477,6 +769,10 @@ pub struct Store {
     conn: Mutex<Connection>,
     read_pool: Option<ReadPool>,
     secrets: Arc<dyn SecretStore>,
+    /// Serializes changes to MCP servers, which span SQLite and the secret store.
+    /// Always taken before `conn`, and the only lock of this type that may be
+    /// held while the OS keychain waits for the user.
+    pub(crate) mcp_change_lock: Mutex<()>,
     path: Option<PathBuf>,
     load_tree_calls: AtomicU64,
 }
@@ -490,21 +786,85 @@ impl std::fmt::Debug for Store {
     }
 }
 
-/// Returns the default database location (`<data dir>/shale/shale.db`).
+/// Where an earlier start may have left the default database.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FormerLocation {
+    /// The platform has a single default location.
+    None,
+    /// The other default location.
+    At(PathBuf),
+    /// Another location exists, but the system did not say where it is, for
+    /// example because `%APPDATA%` is on a server that cannot be reached.
+    Unresolved { location: String },
+}
+
+/// Returns the default database location (`<local data dir>/shale/shale.db`).
+///
+/// On Windows this is `%LOCALAPPDATA%\shale\shale.db`, because `%APPDATA%` can
+/// be redirected to a network share, where WAL mode is unsafe. If the user has a
+/// roaming, mandatory or temporary profile, it is `%APPDATA%\shale\shale.db`
+/// instead: Windows can delete the local directory of such a profile at
+/// sign-out, which would destroy the only copy of the history.
 ///
 /// Returns `None` when the platform exposes no per-user data directory.
 #[must_use]
 pub fn default_db_path() -> Option<PathBuf> {
-    dirs::data_dir().map(|d| d.join("shale").join("shale.db"))
+    default_database_locations()
+        .ok()
+        .flatten()
+        .map(|(path, _)| path)
+}
+
+/// Returns [`default_db_path`] and the location that another version, or the same
+/// version under another kind of profile, uses by default.
+///
+/// Fails when Windows does not name the directory that should hold the database.
+pub(crate) fn default_database_locations() -> StoreResult<Option<(PathBuf, FormerLocation)>> {
+    let (local, roaming) = (dirs::data_local_dir(), dirs::data_dir());
+    if cfg!(windows) {
+        windows_database_locations(local, roaming, profile_storage()).map(Some)
+    } else {
+        Ok(local.map(|dir| (database_in(&dir), FormerLocation::None)))
+    }
+}
+
+fn database_in(data_dir: &Path) -> PathBuf {
+    data_dir.join("shale").join("shale.db")
+}
+
+fn windows_database_locations(
+    local: Option<PathBuf>,
+    roaming: Option<PathBuf>,
+    profile: ProfileStorage,
+) -> StoreResult<(PathBuf, FormerLocation)> {
+    let local = (local, "%LOCALAPPDATA%");
+    let roaming = (roaming, "%APPDATA%");
+    let ((current, current_name), (former, former_name)) = match profile {
+        ProfileStorage::KeepsLocalFiles => (local, roaming),
+        ProfileStorage::MayDeleteLocalFiles => (roaming, local),
+    };
+    let current = current.ok_or_else(|| StoreError::DatabaseUnreachable {
+        location: format!("{current_name}\\shale\\shale.db"),
+        reason: "Windows did not return this folder".to_owned(),
+    })?;
+    let former = match former {
+        Some(dir) if dir == current => FormerLocation::None,
+        Some(dir) => FormerLocation::At(database_in(&dir)),
+        None => FormerLocation::Unresolved {
+            location: format!("{former_name}\\shale\\shale.db"),
+        },
+    };
+    Ok((database_in(&current), former))
 }
 
 impl Store {
     /// Opens (creating if needed) the database at `path` and migrates it.
     ///
     /// The special path `:memory:` opens a private in-memory database.
-    /// On Unix, parent directories are hardened to `0o700`, the database file
-    /// and any WAL/SHM sidecars are hardened to `0o600`, and symlink targets
-    /// are rejected.
+    /// On Unix, the database file and any WAL/SHM sidecars are hardened to
+    /// `0o600`, and symlink targets are rejected. The parent directory is
+    /// hardened to `0o700` only when it is created here or is Shale's own data
+    /// directory; the mode of any other existing directory is left unchanged.
     pub fn open(path: impl AsRef<Path>, secrets: Arc<dyn SecretStore>) -> StoreResult<Self> {
         let path = path.as_ref();
         if path.as_os_str() == ":memory:" {
@@ -513,9 +873,12 @@ impl Store {
         if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
             ensure_private_dir(parent)?;
         }
-        reject_symlink_or_non_file(path)?;
-        for suffix in SQLITE_SIDECAR_SUFFIXES {
-            reject_symlink_or_non_file(&sidecar_path(path, suffix))?;
+        #[cfg(not(unix))]
+        {
+            reject_symlink_or_non_file(path)?;
+            for suffix in SQLITE_SIDECAR_SUFFIXES {
+                reject_symlink_or_non_file(&sidecar_path(path, suffix))?;
+            }
         }
         #[cfg(unix)]
         prepare_private_db_file(path)?;
@@ -532,15 +895,17 @@ impl Store {
         Self::init(Connection::open_in_memory()?, secrets, None)
     }
 
-    /// Opens the database at [`default_db_path`].
+    /// Opens the database at [`default_db_path`], first moving one left at the
+    /// other default location (see [`crate::relocate`]).
     pub fn open_default(secrets: Arc<dyn SecretStore>) -> StoreResult<Self> {
-        let path = default_db_path().ok_or_else(|| {
+        let prepared = crate::relocate::prepare_default_database()?.ok_or_else(|| {
             StoreError::Io(std::io::Error::new(
                 std::io::ErrorKind::NotFound,
                 "no per-user data directory available on this platform",
             ))
         })?;
-        Self::open(path, secrets)
+        // `prepared` keeps other processes from moving the file until it is open.
+        Self::open(&prepared.database.path, secrets)
     }
 
     fn init(
@@ -548,21 +913,24 @@ impl Store {
         secrets: Arc<dyn SecretStore>,
         path: Option<PathBuf>,
     ) -> StoreResult<Self> {
+        set_checkpointing(&conn, false)?;
         apply_connection_pragmas(&conn)?;
         migrations::run(&mut conn)?;
-        let read_pool = match &path {
-            Some(db_path) => Some(ReadPool::open(db_path, READ_POOL_SIZE)?),
-            None => None,
-        };
-        let store = Self {
+        seed_defaults_on_conn(&mut conn)?;
+        // On every earlier failure `conn`, which must not checkpoint, is the only
+        // connection being closed.
+        set_checkpointing(&conn, true)?;
+        let read_pool = path
+            .as_ref()
+            .map(|db_path| ReadPool::new(db_path.clone(), READ_POOL_SIZE));
+        Ok(Self {
             conn: Mutex::new(conn),
             read_pool,
             secrets,
+            mcp_change_lock: Mutex::new(()),
             path,
             load_tree_calls: AtomicU64::new(0),
-        };
-        store.seed_defaults()?;
-        Ok(store)
+        })
     }
 
     /// Filesystem path of the database, or `None` for in-memory stores.
@@ -571,11 +939,17 @@ impl Store {
         self.path.as_deref()
     }
 
-    /// Number of dedicated read-only WAL connections in the read pool (`0` for
-    /// in-memory stores, which fall back to the primary connection).
+    /// Maximum number of dedicated read-only WAL connections in the read pool
+    /// (`0` for in-memory stores, which fall back to the primary connection).
     #[must_use]
     pub fn read_pool_size(&self) -> usize {
         self.read_pool.as_ref().map_or(0, ReadPool::len)
+    }
+
+    /// Number of read-only WAL pool connections currently opened lazily.
+    #[must_use]
+    pub fn open_read_pool_connections(&self) -> usize {
+        self.read_pool.as_ref().map_or(0, ReadPool::open_count)
     }
 
     /// The secret store used for API keys and MCP secret values.
@@ -599,8 +973,19 @@ impl Store {
         self.with_read_conn(migrations::current_version)
     }
 
+    /// Asks SQLite to release clean cached pages across the primary writer
+    /// connection and every currently idle read-pool connection via
+    /// `PRAGMA shrink_memory`. Busy connections are skipped without blocking.
+    pub fn shrink_memory(&self) -> StoreResult<()> {
+        shrink_connection_memory(&self.conn)?;
+        if let Some(pool) = &self.read_pool {
+            pool.shrink_memory()?;
+        }
+        Ok(())
+    }
+
     fn lock(&self) -> StoreResult<MutexGuard<'_, Connection>> {
-        self.conn.lock().map_err(|_| StoreError::LockPoisoned)
+        lock_connection(&self.conn)
     }
 
     /// Runs `f` with exclusive access to the primary (writer) connection.
@@ -620,8 +1005,7 @@ impl Store {
         f: impl FnOnce(&Connection) -> StoreResult<T>,
     ) -> StoreResult<T> {
         if let Some(pool) = &self.read_pool {
-            let guard = pool.checkout()?;
-            f(&guard)
+            pool.with_conn(f)
         } else {
             let guard = self.lock()?;
             f(&guard)
@@ -660,51 +1044,127 @@ impl Store {
             Ok(out)
         })
     }
+}
 
-    /// Seeds built-in presets and default provider configs exactly once.
-    ///
-    /// A flag in `app_settings` records completion so presets or providers the
-    /// user later deletes are never resurrected. Each flag is re-checked inside
-    /// a `BEGIN IMMEDIATE` transaction so concurrent first-run opens never race.
-    fn seed_defaults(&self) -> StoreResult<()> {
-        if self.get_setting(SEED_PRESETS_FLAG)?.is_none() {
-            self.with_tx(|tx| {
-                if crate::repo::get_setting_tx(tx, SEED_PRESETS_FLAG)?.is_some() {
-                    return Ok(());
-                }
-                for (idx, preset) in shale_core::builtin_presets().iter().enumerate() {
-                    crate::repo::upsert_preset_tx(tx, preset, idx as i64)?;
-                }
-                crate::repo::set_setting_tx(tx, SEED_PRESETS_FLAG, "1")
-            })?;
+/// One-time seed flags that are already recorded in `app_settings`.
+#[derive(Default)]
+struct SeedFlags {
+    presets: bool,
+    providers: bool,
+    prompts: bool,
+    local_private_text: bool,
+}
+
+/// Reads all seed flags using a single query on the primary connection.
+fn existing_seed_flags(conn: &Connection) -> StoreResult<SeedFlags> {
+    let mut stmt = conn.prepare("SELECT key FROM app_settings WHERE key IN (?1, ?2, ?3, ?4)")?;
+    let mut rows = stmt.query(rusqlite::params![
+        SEED_PRESETS_FLAG,
+        SEED_PROVIDERS_FLAG,
+        SEED_PROMPT_TEMPLATES_FLAG,
+        LOCAL_PRIVATE_TEXT_FLAG
+    ])?;
+    let mut flags = SeedFlags::default();
+    while let Some(row) = rows.next()? {
+        match row.get::<_, String>(0)?.as_str() {
+            SEED_PRESETS_FLAG => flags.presets = true,
+            SEED_PROVIDERS_FLAG => flags.providers = true,
+            SEED_PROMPT_TEMPLATES_FLAG => flags.prompts = true,
+            LOCAL_PRIVATE_TEXT_FLAG => flags.local_private_text = true,
+            _ => {}
         }
-        if self.get_setting(SEED_PROVIDERS_FLAG)?.is_none() {
-            self.with_tx(|tx| {
-                if crate::repo::get_setting_tx(tx, SEED_PROVIDERS_FLAG)?.is_some() {
-                    return Ok(());
-                }
-                for (idx, cfg) in shale_core::ProviderConfig::default_configs()
-                    .iter()
-                    .enumerate()
-                {
-                    crate::repo::upsert_provider_config_tx(tx, cfg, idx as i64)?;
-                }
-                crate::repo::set_setting_tx(tx, SEED_PROVIDERS_FLAG, "1")
-            })?;
-        }
-        if self.get_setting(SEED_PROMPT_TEMPLATES_FLAG)?.is_none() {
-            self.with_tx(|tx| {
-                if crate::repo::get_setting_tx(tx, SEED_PROMPT_TEMPLATES_FLAG)?.is_some() {
-                    return Ok(());
-                }
-                for template in shale_core::builtin_prompt_templates() {
-                    crate::repo::upsert_prompt_template_tx(tx, &template)?;
-                }
-                crate::repo::set_setting_tx(tx, SEED_PROMPT_TEMPLATES_FLAG, "1")
-            })?;
-        }
-        Ok(())
     }
+    Ok(flags)
+}
+
+/// Seeds built-in presets, default provider configs, and starter `/` prompt
+/// templates exactly once directly on the open writer connection.
+///
+/// Existing databases complete with a single read query and zero write
+/// transactions; fresh databases seed all missing sets inside a single
+/// `BEGIN IMMEDIATE` transaction (re-checking flags inside the transaction so
+/// concurrent first-run opens never race).
+fn seed_defaults_on_conn(conn: &mut Connection) -> StoreResult<()> {
+    let flags = existing_seed_flags(conn)?;
+    if flags.presets && flags.providers && flags.prompts && flags.local_private_text {
+        return Ok(());
+    }
+
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let flags = existing_seed_flags(&tx)?;
+    if !flags.presets {
+        for (idx, preset) in shale_core::builtin_presets().iter().enumerate() {
+            crate::repo::upsert_preset_tx(&tx, preset, idx as i64)?;
+        }
+        crate::repo::set_setting_tx(&tx, SEED_PRESETS_FLAG, "1")?;
+    }
+    if !flags.providers {
+        for (idx, cfg) in shale_core::ProviderConfig::default_configs()
+            .iter()
+            .enumerate()
+        {
+            crate::repo::upsert_provider_config_tx(&tx, cfg, idx as i64)?;
+        }
+        crate::repo::set_setting_tx(&tx, SEED_PROVIDERS_FLAG, "1")?;
+    }
+    if !flags.prompts {
+        for template in shale_core::builtin_prompt_templates() {
+            crate::repo::upsert_prompt_template_tx(&tx, &template)?;
+        }
+        crate::repo::set_setting_tx(&tx, SEED_PROMPT_TEMPLATES_FLAG, "1")?;
+    }
+    if !flags.local_private_text {
+        correct_local_private_text(&tx)?;
+    }
+    tx.commit()?;
+    Ok(())
+}
+
+/// Replaces the old "Local Private" text in databases seeded by earlier versions.
+/// Text that the user changed is kept.
+fn correct_local_private_text(tx: &rusqlite::Transaction<'_>) -> StoreResult<()> {
+    let current = shale_core::builtin_presets()
+        .into_iter()
+        .find(|preset| preset.name == LOCAL_PRIVATE_PRESET_NAME);
+    if let Some(current) = current {
+        // `CASE` keeps a damaged row from failing the whole update, and with it
+        // the opening of the database.
+        for (field, old, new) in [
+            (
+                "$.description",
+                OLD_LOCAL_PRIVATE_DESCRIPTION,
+                &current.description,
+            ),
+            (
+                "$.system_prompt",
+                OLD_LOCAL_PRIVATE_PROMPT,
+                &current.system_prompt,
+            ),
+        ] {
+            tx.execute(
+                "UPDATE presets SET data_json = json_set(data_json, ?1, ?2)
+                 WHERE id = ?3
+                   AND CASE WHEN json_valid(data_json)
+                       THEN json_extract(data_json, ?1) = ?4 ELSE 0 END",
+                rusqlite::params![field, new, current.id.to_string(), old],
+            )?;
+        }
+        // Choosing a preset copies its prompt into the preferences, and that copy
+        // is what the next message sends.
+        tx.execute(
+            "UPDATE app_settings SET value = json_set(value, ?1, ?2)
+             WHERE key = ?3
+               AND CASE WHEN json_valid(value)
+                   THEN json_extract(value, ?1) = ?4 ELSE 0 END",
+            rusqlite::params![
+                "$.model_params.system_prompt",
+                current.system_prompt,
+                PREFERENCES_SETTING_KEY,
+                OLD_LOCAL_PRIVATE_PROMPT
+            ],
+        )?;
+    }
+    crate::repo::set_setting_tx(tx, LOCAL_PRIVATE_TEXT_FLAG, "1")
 }
 
 #[cfg(test)]
@@ -713,11 +1173,215 @@ mod tests {
     use std::thread;
     use std::time::Duration;
 
-    use shale_core::{Conversation, Message, MessageStatus, ProviderKind, TokenUsage};
+    use shale_core::{
+        AppPreferences, Conversation, Message, MessageStatus, ProviderKind, TokenUsage,
+    };
     use tempfile::tempdir;
 
-    use super::Store;
-    use crate::MemorySecretStore;
+    use super::{
+        FormerLocation, ProfileStorage, Store, database_in, default_database_locations,
+        default_db_path, is_name_taken, profile_storage, windows_database_locations,
+        write_private_temp_sibling,
+    };
+    use crate::{MemorySecretStore, StoreError, StoreResult};
+
+    #[test]
+    fn default_database_locations_follow_the_platform() {
+        let local = dirs::data_local_dir().expect("local data directory");
+        let roaming = dirs::data_dir().expect("data directory");
+        let expected = if cfg!(windows) {
+            assert_ne!(local, roaming);
+            match profile_storage() {
+                ProfileStorage::KeepsLocalFiles => (local, FormerLocation::At(roaming)),
+                ProfileStorage::MayDeleteLocalFiles => (roaming, FormerLocation::At(local)),
+            }
+        } else {
+            assert_eq!(profile_storage(), ProfileStorage::KeepsLocalFiles);
+            (local, FormerLocation::None)
+        };
+        let former = match expected.1 {
+            FormerLocation::At(dir) => FormerLocation::At(database_in(&dir)),
+            other => other,
+        };
+        let current = database_in(&expected.0);
+        assert_eq!(default_db_path(), Some(current.clone()));
+        assert_eq!(
+            default_database_locations().unwrap(),
+            Some((current, former))
+        );
+    }
+
+    #[test]
+    fn windows_default_never_uses_a_folder_that_sign_out_may_delete() {
+        let local = std::path::PathBuf::from("AppData/Local");
+        let roaming = std::path::PathBuf::from("AppData/Roaming");
+        let locations = |local: Option<&std::path::PathBuf>, roaming: Option<&_>, profile| {
+            windows_database_locations(local.cloned(), roaming.cloned(), profile)
+        };
+
+        assert_eq!(
+            locations(
+                Some(&local),
+                Some(&roaming),
+                ProfileStorage::KeepsLocalFiles
+            )
+            .unwrap(),
+            (
+                database_in(&local),
+                FormerLocation::At(database_in(&roaming))
+            )
+        );
+        assert_eq!(
+            locations(
+                Some(&local),
+                Some(&roaming),
+                ProfileStorage::MayDeleteLocalFiles
+            )
+            .unwrap(),
+            (
+                database_in(&roaming),
+                FormerLocation::At(database_in(&local))
+            )
+        );
+
+        // Windows names no folder while its server is unreachable. That is not
+        // the same as having no such folder.
+        let (current, former) =
+            locations(Some(&local), None, ProfileStorage::KeepsLocalFiles).unwrap();
+        assert_eq!(current, database_in(&local));
+        assert!(matches!(former, FormerLocation::Unresolved { .. }));
+        assert!(matches!(
+            locations(Some(&local), None, ProfileStorage::MayDeleteLocalFiles),
+            Err(StoreError::DatabaseUnreachable { .. })
+        ));
+    }
+
+    #[test]
+    fn access_denied_means_taken_only_if_the_name_exists_491() {
+        use std::io::{Error, ErrorKind};
+
+        let dir = tempdir().unwrap();
+        // Windows answers an exclusive create over a folder with "access denied".
+        let folder = dir.path().join("main (2).py");
+        std::fs::create_dir(&folder).unwrap();
+        let free = dir.path().join("main (3).py");
+        let denied = Error::from(ErrorKind::PermissionDenied);
+        assert!(is_name_taken(&denied, &folder));
+        assert!(!is_name_taken(&denied, &free), "a real permission error");
+        assert!(is_name_taken(&ErrorKind::AlreadyExists.into(), &folder));
+        assert!(!is_name_taken(&ErrorKind::NotFound.into(), &folder));
+    }
+
+    /// Checks both ways to give an export its final name. Each must refuse a taken name,
+    /// keep the temporary file for the next attempt, and then move it to a free name.
+    #[test]
+    fn exports_get_their_final_name_without_replacing_anything_491() {
+        for use_placeholder in [false, true] {
+            let dir = tempdir().unwrap();
+            let file = dir.path().join("notes.md");
+            std::fs::write(&file, "original").unwrap();
+            let folder = dir.path().join("notes (2).md");
+            std::fs::create_dir(&folder).unwrap();
+            let free = dir.path().join("notes (3).md");
+
+            let mut tmp = write_private_temp_sibling(&free, b"export").unwrap();
+            let tmp_path = tmp.path.clone();
+            let mut persist = |destination: &std::path::Path| {
+                if use_placeholder {
+                    return tmp.persist_over_placeholder(destination).unwrap();
+                }
+                match tmp.persist_new(destination) {
+                    Ok(()) => true,
+                    Err(err) => {
+                        assert!(is_name_taken(&err, destination), "{err:?}");
+                        false
+                    }
+                }
+            };
+            for taken in [&file, &folder] {
+                assert!(!persist(taken));
+                assert!(tmp_path.exists());
+            }
+            assert!(persist(&free));
+            drop(tmp);
+
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "original");
+            assert!(folder.is_dir());
+            assert_eq!(std::fs::read_to_string(&free).unwrap(), "export");
+            assert!(!tmp_path.exists());
+        }
+    }
+
+    /// In a folder that allows creating files but not deleting them, the placeholder cannot
+    /// be removed. It must not count as a taken name, or every number leaves an empty file.
+    /// Only macOS can set up such a folder without root, with an access control list.
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn export_stops_in_a_folder_that_forbids_deleting_491() {
+        let dir = tempdir().unwrap();
+        std::fs::write(dir.path().join("notes.md"), "original").unwrap();
+        let chmod = |args: &[&str]| {
+            let status = std::process::Command::new("/bin/chmod")
+                .args(args)
+                .arg(dir.path())
+                .status()
+                .unwrap();
+            assert!(status.success());
+        };
+
+        chmod(&["+a", "everyone deny delete_child"]);
+        let result = super::write_private_file_unique(dir.path().join("notes.md"), b"export");
+        // Lets the temporary folder be deleted, also if an assertion below fails.
+        chmod(&["-N"]);
+
+        let Err(crate::StoreError::Io(err)) = result else {
+            panic!("expected an I/O error, got {result:?}");
+        };
+        assert_eq!(err.kind(), std::io::ErrorKind::PermissionDenied);
+        let original = std::fs::read_to_string(dir.path().join("notes.md")).unwrap();
+        assert_eq!(original, "original");
+        assert!(dir.path().join("notes (2).md").exists());
+        // The original, one placeholder and the temporary file.
+        assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 3);
+    }
+
+    #[test]
+    fn a_panic_while_using_a_connection_does_not_disable_the_store() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = Store::open(
+            dir.path().join("panic.db"),
+            Arc::new(MemorySecretStore::new()),
+        )
+        .expect("open store");
+        store.set_setting("kept", "1").expect("write before panic");
+
+        let write_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            store.with_conn(|conn| -> StoreResult<()> {
+                conn.execute_batch("BEGIN IMMEDIATE; DELETE FROM app_settings;")?;
+                std::panic::resume_unwind(Box::new("importer bug"));
+            })
+        }));
+        assert!(write_panic.is_err());
+        let read_panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            store.with_read_conn(|_| -> StoreResult<()> {
+                std::panic::resume_unwind(Box::new("reader bug"));
+            })
+        }));
+        assert!(read_panic.is_err());
+
+        assert_eq!(
+            store
+                .get_setting("kept")
+                .expect("read after panic")
+                .as_deref(),
+            Some("1"),
+            "the interrupted transaction must be rolled back"
+        );
+        store.set_setting("later", "2").expect("write after panic");
+        for _ in 0..8 {
+            store.schema_version().expect("every pooled reader works");
+        }
+    }
 
     #[test]
     fn reads_proceed_while_store_write_mutex_and_tx_are_held() {
@@ -914,6 +1578,97 @@ mod tests {
     }
 
     #[test]
+    fn local_private_offline_claim_is_corrected_once_and_user_text_is_kept() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("shale.db");
+        let open = || Store::open(&path, Arc::new(MemorySecretStore::new())).unwrap();
+        let builtin = shale_core::builtin_presets()
+            .into_iter()
+            .find(|p| p.name == "Local Private")
+            .unwrap();
+
+        let store = open();
+        let mut old = builtin.clone();
+        old.description = super::OLD_LOCAL_PRIVATE_DESCRIPTION.into();
+        old.system_prompt = "My own prompt".into();
+        store.upsert_preset(&old).unwrap();
+        store
+            .with_tx(|tx| {
+                tx.execute(
+                    "DELETE FROM app_settings WHERE key = ?1",
+                    [super::LOCAL_PRIVATE_TEXT_FLAG],
+                )?;
+                Ok(())
+            })
+            .unwrap();
+        drop(store);
+
+        let corrected = open().get_preset(builtin.id).unwrap();
+        assert_eq!(corrected.description, builtin.description);
+        assert_eq!(corrected.system_prompt, "My own prompt");
+    }
+
+    #[test]
+    fn local_private_prompt_in_saved_preferences_is_corrected_once_unless_changed() {
+        let dir = tempdir().unwrap();
+        let path = dir.path().join("shale.db");
+        let open = || Store::open(&path, Arc::new(MemorySecretStore::new())).unwrap();
+        let save_prompt = |store: &Store, prompt: &str| {
+            let mut preferences = AppPreferences::default();
+            preferences.model_params.system_prompt = Some(prompt.to_owned());
+            store
+                .set_setting_json(super::PREFERENCES_SETTING_KEY, &preferences)
+                .unwrap();
+            preferences
+        };
+        let saved = |store: &Store| {
+            store
+                .get_setting_json::<AppPreferences>(super::PREFERENCES_SETTING_KEY)
+                .unwrap()
+                .unwrap()
+        };
+        let old = super::OLD_LOCAL_PRIVATE_PROMPT;
+        let builtin = shale_core::builtin_presets()
+            .into_iter()
+            .find(|p| p.name == super::LOCAL_PRIVATE_PRESET_NAME)
+            .unwrap();
+
+        // Only the exact old text is replaced, and every other preference stays.
+        let edited = format!("{old} Answer in French.");
+        for (before, after) in [
+            (old, builtin.system_prompt.as_str()),
+            (edited.as_str(), edited.as_str()),
+        ] {
+            let store = open();
+            let mut expected = save_prompt(&store, before);
+            store
+                .delete_setting(super::LOCAL_PRIVATE_TEXT_FLAG)
+                .unwrap();
+            drop(store);
+            expected.model_params.system_prompt = Some(after.to_owned());
+            assert_eq!(saved(&open()), expected);
+        }
+
+        // After the one correction, old text that the user puts back is kept.
+        save_prompt(&open(), old);
+        assert_eq!(
+            saved(&open()).model_params.system_prompt.as_deref(),
+            Some(old)
+        );
+
+        // Preferences that cannot be read must not stop the database from opening.
+        let store = open();
+        store
+            .set_setting(super::PREFERENCES_SETTING_KEY, "{broken")
+            .unwrap();
+        store
+            .delete_setting(super::LOCAL_PRIVATE_TEXT_FLAG)
+            .unwrap();
+        drop(store);
+        open();
+    }
+
+    #[test]
     fn prompt_templates_migration_upgrades_v2_database() {
         let dir = tempdir().unwrap();
         let db_path = dir.path().join("legacy_v2.db");
@@ -960,5 +1715,85 @@ mod tests {
             prompts.len() >= 6,
             "expected seeded starter prompt templates after v2 -> v7 upgrade"
         );
+    }
+
+    #[test]
+    fn memory_pragmas_and_shrink_memory_bound_sqlite_retention() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("bounded_cache.db");
+        let store = Store::open(&db_path, Arc::new(MemorySecretStore::new())).unwrap();
+
+        let (writer_cache_size, writer_mmap_size): (i64, i64) = store
+            .with_conn(|conn| {
+                let cache_size: i64 = conn.query_row("PRAGMA cache_size;", [], |row| row.get(0))?;
+                let mmap_size: i64 = conn.query_row("PRAGMA mmap_size;", [], |row| row.get(0))?;
+                Ok((cache_size, mmap_size))
+            })
+            .unwrap();
+        assert_eq!(writer_cache_size, -8000);
+        assert_eq!(writer_mmap_size, 0);
+
+        let (reader_cache_size, reader_mmap_size): (i64, i64) = store
+            .with_read_conn(|conn| {
+                let cache_size: i64 = conn.query_row("PRAGMA cache_size;", [], |row| row.get(0))?;
+                let mmap_size: i64 = conn.query_row("PRAGMA mmap_size;", [], |row| row.get(0))?;
+                Ok((cache_size, mmap_size))
+            })
+            .unwrap();
+        assert_eq!(reader_cache_size, -4000);
+        assert_eq!(reader_mmap_size, 0);
+
+        store.shrink_memory().unwrap();
+    }
+
+    #[test]
+    fn lazy_read_pool_opens_on_demand_and_scales_under_concurrency() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("lazy_pool.db");
+
+        // Fresh open: migrations and default seeding run on the writer connection
+        // without eagerly opening any WAL read-pool connections.
+        let store = Arc::new(Store::open(&db_path, Arc::new(MemorySecretStore::new())).unwrap());
+        assert_eq!(store.read_pool_size(), super::READ_POOL_SIZE);
+        assert_eq!(store.open_read_pool_connections(), 0);
+
+        // Sequential reads lazily open and reuse a single read-pool connection.
+        assert!(!store.list_presets().unwrap().is_empty());
+        assert!(!store.list_provider_configs().unwrap().is_empty());
+        assert!(!store.list_prompt_templates().unwrap().is_empty());
+        assert_eq!(store.open_read_pool_connections(), 1);
+
+        // Concurrent readers scale up by opening a second slot without blocking.
+        let (entered_tx, entered_rx) = mpsc::channel();
+        let (release_tx, release_rx) = mpsc::channel();
+        let s1 = Arc::clone(&store);
+        let holder = thread::spawn(move || {
+            s1.with_read_conn(|conn| {
+                entered_tx.send(()).unwrap();
+                release_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .expect("release holder");
+                let _: i64 = conn.query_row("SELECT 1", [], |r| r.get(0))?;
+                Ok(())
+            })
+            .unwrap();
+        });
+        entered_rx
+            .recv_timeout(Duration::from_secs(5))
+            .expect("first reader entered");
+        assert_eq!(store.count_messages().unwrap(), 0);
+        assert_eq!(store.open_read_pool_connections(), 2);
+        release_tx.send(()).unwrap();
+        holder.join().unwrap();
+        drop(store);
+
+        // Reopening an existing database also starts with 0 read-pool connections.
+        let reopened = Store::open(&db_path, Arc::new(MemorySecretStore::new())).unwrap();
+        assert_eq!(reopened.open_read_pool_connections(), 0);
+        assert_eq!(
+            reopened.schema_version().unwrap(),
+            crate::migrations::latest_version()
+        );
+        assert_eq!(reopened.open_read_pool_connections(), 1);
     }
 }

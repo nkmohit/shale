@@ -60,6 +60,9 @@ fn concept_vector(text: &str) -> [f32; 3] {
     v
 }
 
+/// Longer inputs are rejected with HTTP 400, like a model's token limit.
+const MOCK_MAX_INPUT_BYTES: usize = 6_000;
+
 async fn spawn_mock_embedding_http_server()
 -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
     let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
@@ -123,6 +126,17 @@ async fn spawn_mock_embedding_http_server()
                     .unwrap_or_default();
 
                 hits_req.fetch_add(1, Ordering::SeqCst);
+
+                if inputs.iter().any(|t| t.len() > MOCK_MAX_INPUT_BYTES) {
+                    let body = r#"{"error":{"message":"input is too long"}}"#;
+                    let resp = format!(
+                        "HTTP/1.1 400 Bad Request\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                    let _ = stream.shutdown().await;
+                    return;
+                }
 
                 let data: Vec<Value> = inputs
                     .iter()
@@ -223,6 +237,27 @@ async fn engine_indexes_and_retrieves_paraphrased_docs_via_mock_http_embeddings_
     .await
     .expect("timed out waiting for SavePreferences persistence");
 
+    // Dropping the folder must not send its text to the endpoint before the user confirms.
+    handle
+        .send(AppCommand::AttachFiles {
+            window_id: shale_core::WindowId::new(),
+            paths: vec![docs_dir.to_string_lossy().into_owned()],
+        })
+        .expect("send AttachFiles");
+    let proposal = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::KnowledgeFolderProposed { proposal, .. } => Some(proposal),
+        _ => None,
+    })
+    .await;
+    assert_eq!(proposal.file_count, 2);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    assert!(
+        store
+            .list_knowledge_folders()
+            .expect("list folders")
+            .is_empty()
+    );
+
     // 2. Add & index folder through ShaleEngine.
     handle
         .send(AppCommand::AddKnowledgeFolder {
@@ -300,6 +335,96 @@ async fn engine_indexes_and_retrieves_paraphrased_docs_via_mock_http_embeddings_
     assert_eq!(lex_res.passages[0].relative_path, "fallback_doc.md");
 
     handle.shutdown();
+}
+
+/// Issue #459: a chunk the endpoint rejects must be reported, and must not cost
+/// later files their semantic vectors.
+#[tokio::test]
+async fn rejected_chunk_is_reported_and_later_files_keep_semantic_vectors() {
+    let dir = TempDir::new().expect("tempdir");
+    let docs_dir = dir.path().join("knowledge");
+    fs::create_dir_all(&docs_dir).expect("mkdir");
+    fs::write(docs_dir.join("a.md"), "Login flow.\n").expect("write");
+    fs::write(docs_dir.join("b.json"), "x".repeat(7_000)).expect("write");
+    fs::write(docs_dir.join("c.md"), "Billing flow.\n").expect("write");
+
+    let (embed_url, _hits, server) = spawn_mock_embedding_http_server().await;
+    let secrets: Arc<dyn shale_core::SecretStore> = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(
+        Store::open(dir.path().join("shale.db"), Arc::clone(&secrets)).expect("open store"),
+    );
+    let preferences = |enabled| AppPreferences {
+        knowledge_embeddings: KnowledgeEmbeddingConfig {
+            enabled,
+            endpoint_url: embed_url.clone(),
+            model: "mock-embed-v1".into(),
+        },
+        ..AppPreferences::default()
+    };
+    // Stored before the engine starts: saving through the engine would queue a
+    // folder refresh that could run at any point relative to the commands below.
+    store
+        .set_setting_json("ui.preferences.v1", &preferences(true))
+        .expect("store preferences");
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        Arc::clone(&store),
+        secrets,
+        EngineConfig {
+            auto_detect_local: false,
+            rss_poll_interval: Duration::from_secs(60),
+            ..EngineConfig::default()
+        },
+    );
+    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::PreferencesLoaded { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+
+    handle
+        .send(AppCommand::AddKnowledgeFolder {
+            path: docs_dir.to_string_lossy().into_owned(),
+        })
+        .expect("send AddKnowledgeFolder");
+
+    let counts = recv_until(&mut rx, Duration::from_secs(10), |ev| match ev {
+        CoreEvent::KnowledgeFolderIndexed {
+            semantic_chunks_embedded,
+            semantic_chunks_failed,
+            ..
+        } => Some((semantic_chunks_embedded, semantic_chunks_failed)),
+        _ => None,
+    })
+    .await;
+    assert_eq!(counts, (2, 1));
+
+    let coverage = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::KnowledgeFoldersUpdated { folders } => folders
+            .first()
+            .map(|f| (f.chunk_count, f.semantic_chunk_count)),
+        _ => None,
+    })
+    .await;
+    assert_eq!(coverage, (3, Some(2)));
+
+    // Turning embeddings off refreshes the cards without a reindex.
+    handle
+        .send(AppCommand::SavePreferences {
+            preferences: preferences(false),
+        })
+        .expect("send SavePreferences");
+    let coverage = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::KnowledgeFoldersUpdated { folders } => {
+            folders.first().map(|f| f.semantic_chunk_count)
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!(coverage, None);
+
+    handle.shutdown();
+    server.abort();
 }
 
 async fn spawn_mock_chat_sse_server() -> (String, tokio::task::JoinHandle<()>) {
@@ -404,10 +529,11 @@ async fn stream_skips_embeddings_http_when_no_enabled_or_matching_semantic_chunk
             title: None,
             folder_id: None,
             preset_id: None,
+            request_id: None,
         })
         .expect("create conv");
     let conv_id = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
-        CoreEvent::ConversationLoaded { tree } => Some(tree.conversation().id),
+        CoreEvent::ConversationCreated { tree, .. } => Some(tree.conversation().id),
         _ => None,
     })
     .await;
@@ -596,10 +722,11 @@ async fn stream_cancel_aborts_hanging_embedding_request_immediately() {
             title: None,
             folder_id: None,
             preset_id: None,
+            request_id: None,
         })
         .expect("create conv");
     let conv_id = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
-        CoreEvent::ConversationLoaded { tree } => Some(tree.conversation().id),
+        CoreEvent::ConversationCreated { tree, .. } => Some(tree.conversation().id),
         _ => None,
     })
     .await;
@@ -783,6 +910,119 @@ async fn resolve_knowledge_embedder_attaches_keychain_secret_for_full_embeddings
         Some("Bearer sk-full-url-secret"),
         "resolve_knowledge_embedder must strip /embeddings when matching provider base_url and attach keychain Bearer token"
     );
+
+    server.abort();
+    handle.shutdown();
+}
+
+#[tokio::test]
+async fn test_embeddings_command_reports_dimensions_or_the_error_without_saving() {
+    use shale_core::NotificationLevel;
+
+    let (embed_url, _hits, server) = spawn_mock_embedding_http_server().await;
+    let server_root = embed_url.trim_end_matches("/v1").to_owned();
+
+    let dir = TempDir::new().expect("tempdir");
+    let docs_dir = dir.path().join("docs");
+    fs::create_dir_all(&docs_dir).expect("mkdir");
+    fs::write(docs_dir.join("doc.md"), "Indexed without vectors.\n").expect("write");
+    let secrets: Arc<dyn shale_core::SecretStore> = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(
+        Store::open(dir.path().join("shale.db"), Arc::clone(&secrets)).expect("open store"),
+    );
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        Arc::clone(&store),
+        secrets,
+        EngineConfig {
+            auto_detect_local: false,
+            rss_poll_interval: Duration::from_secs(60),
+            ..EngineConfig::default()
+        },
+    );
+    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::PreferencesLoaded { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+
+    // Rejected while building the client, so nothing contacts this port.
+    let native_api = "http://127.0.0.1:11434/api";
+    let config = |endpoint_url: &str| KnowledgeEmbeddingConfig {
+        enabled: true,
+        endpoint_url: endpoint_url.to_owned(),
+        model: "mock-embed-v1".into(),
+    };
+    for (endpoint, level, expected) in [
+        // The server root is enough: `/v1/embeddings` is filled in.
+        (
+            server_root.clone(),
+            NotificationLevel::Success,
+            format!("3-dimensional vectors from {server_root}/v1/embeddings"),
+        ),
+        (
+            native_api.to_owned(),
+            NotificationLevel::Error,
+            "`/v1`".to_owned(),
+        ),
+    ] {
+        handle
+            .send(AppCommand::TestKnowledgeEmbeddings {
+                config: config(&endpoint),
+            })
+            .expect("send TestKnowledgeEmbeddings");
+        let (got_level, message) = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+            CoreEvent::Notification {
+                level,
+                title,
+                message,
+                ..
+            } if title.starts_with("Embeddings Test") => Some((level, message)),
+            _ => None,
+        })
+        .await;
+        assert_eq!(got_level, level, "{endpoint}: {message}");
+        assert!(message.contains(&expected), "{endpoint}: {message}");
+    }
+    let saved = store
+        .get_setting_json::<AppPreferences>("ui.preferences.v1")
+        .expect("read preferences")
+        .unwrap_or_default();
+    assert!(saved.knowledge_embeddings.endpoint_url.is_empty());
+
+    // Indexing with a rejected endpoint says so instead of silently producing
+    // no vectors, and still indexes lexically.
+    handle
+        .send(AppCommand::SavePreferences {
+            preferences: AppPreferences {
+                knowledge_embeddings: config(native_api),
+                ..AppPreferences::default()
+            },
+        })
+        .expect("save prefs");
+    wait_for_preferences_endpoint(&store, native_api).await;
+    handle
+        .send(AppCommand::AddKnowledgeFolder {
+            path: docs_dir.to_string_lossy().into_owned(),
+        })
+        .expect("add folder");
+    let warning = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::Notification { title, message, .. }
+            if title == "Semantic Embeddings Unavailable" =>
+        {
+            Some(message)
+        }
+        _ => None,
+    })
+    .await;
+    assert!(warning.contains("/v1"), "{warning}");
+    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::KnowledgeFolderIndexed {
+            files_indexed: 1, ..
+        } => Some(()),
+        _ => None,
+    })
+    .await;
 
     server.abort();
     handle.shutdown();

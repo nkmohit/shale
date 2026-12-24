@@ -179,6 +179,104 @@ async fn ci_suite_executes_all_gates_and_formats_honest_reports() {
     assert!(csv.contains("gate9a_cold_start_first_frame"));
     assert!(csv.contains("gate9b_idle_rss"));
     assert!(csv.contains("gate9c_idle_cpu"));
+
+    assert_published_docs_cover_every_gate(&report);
+}
+
+fn read_repo_doc(rel_path: &str) -> String {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../..")
+        .join(rel_path);
+    fs::read_to_string(&path)
+        .unwrap_or_else(|err| panic!("read {rel_path}: {err}"))
+        .replace("\r\n", "\n")
+}
+
+/// Returns every gate count a document states, such as `13` in "13-gate CI", "runs 13 gates"
+/// and "all 13 CI gates".
+fn stated_gate_counts(doc: &str) -> Vec<usize> {
+    let words: Vec<&str> = doc
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|word| !word.is_empty())
+        .collect();
+    let mut counts = Vec::new();
+    for (ix, word) in words.iter().enumerate() {
+        // Up to three words may sit between the number and "gates" ("7 deterministic headless CI").
+        let Ok(count) = word.parse::<usize>() else {
+            continue;
+        };
+        let follows = &words[ix + 1..words.len().min(ix + 5)];
+        let is_total = follows.first() == Some(&"gate")
+            || follows.first() == Some(&"gates")
+            || (ix > 0 && words[ix - 1] == "all" && follows.contains(&"gates"));
+        if is_total {
+            counts.push(count);
+        }
+    }
+    counts
+}
+
+fn assert_published_docs_cover_every_gate(report: &shale_bench::CiSuiteReport) {
+    let readme = read_repo_doc("README.md");
+    let benchmarks = read_repo_doc("BENCHMARKS.md");
+    for (name, doc) in [("README.md", &readme), ("BENCHMARKS.md", &benchmarks)] {
+        let counts = stated_gate_counts(doc);
+        assert!(!counts.is_empty(), "{name} must state the gate count");
+        assert!(
+            counts.iter().all(|count| *count == report.gates.len()),
+            "{name} states gate counts {counts:?}, but `shale-bench ci` runs {} gates",
+            report.gates.len()
+        );
+        assert!(
+            doc.lines()
+                .filter(|line| line.contains("shale-bench") && line.contains(" ci "))
+                .filter(|line| line.contains("--fail-on-budget"))
+                .all(|line| line.contains("--app-gates")),
+            "{name} must pass --app-gates, otherwise gates 9a-9c are skipped"
+        );
+    }
+
+    // `gate_id` is the sixth column, and no column before it can contain a quoted comma.
+    let published_csv = read_repo_doc("benchmarks/ci_results.csv");
+    let published_ids: Vec<&str> = published_csv
+        .lines()
+        .skip(1)
+        .filter_map(|row| row.split(',').nth(5))
+        .collect();
+    let report_ids: Vec<&str> = report.gates.iter().map(|g| g.gate_id.as_str()).collect();
+    assert_eq!(published_ids, report_ids);
+
+    let section_1 = benchmarks
+        .split("\n## ")
+        .find(|section| section.starts_with("1. "))
+        .expect("BENCHMARKS.md section 1");
+    let published_rows = section_1
+        .lines()
+        .filter(|line| line.starts_with("| **"))
+        .count();
+    assert_eq!(published_rows, report.gates.len());
+}
+
+#[test]
+fn stated_gate_counts_finds_totals_only() {
+    assert_eq!(
+        stated_gate_counts(
+            "Reproduce all 7 deterministic headless CI gates, the 13-gate CI, and gates 8a and 9."
+        ),
+        [7, 13]
+    );
+}
+
+#[test]
+fn readme_gallery_caption_matches_the_builtin_presets() {
+    use shale_providers::presets::{PresetCategory, builtin_provider_presets, presets_by_category};
+
+    let total = builtin_provider_presets().len();
+    let local = presets_by_category(PresetCategory::Local).len();
+    let readme = read_repo_doc("README.md");
+    assert!(readme.contains(&format!("{total} Provider Presets")));
+    assert!(readme.contains(&format!("{local} local runtimes")));
+    assert!(readme.contains(&format!("({} cloud + {local} local)", total - local)));
 }
 
 #[test]
@@ -529,6 +627,7 @@ fn assert_partial_crash_after_ready_in_dir(mock_dir: &std::path::Path) {
         pass_db_flag: false,
         extra_args: extra_args.clone(),
         software_rasterizer: true,
+        log_dir: None,
     };
 
     let budgets = CiBudgets {
@@ -594,6 +693,16 @@ fn assert_partial_crash_after_ready_in_dir(mock_dir: &std::path::Path) {
         "Gate 9c notes must report 1/2 surviving runs: {}",
         gates[2].notes
     );
+
+    for gate in &gates[1..] {
+        assert!(
+            gate.notes.contains("; run 2 was ready after")
+                && gate.notes.contains("then exited by itself"),
+            "{} notes must name the launch that exited after readiness: {}",
+            gate.gate_id,
+            gate.notes
+        );
+    }
 
     // Directly verify that once the sibling marker exists, a subsequent run writes
     // SHALE_BENCH_READY_FILE and exits immediately instead of entering the keep-alive sleep.
@@ -685,6 +794,7 @@ time.sleep(10)
         pass_db_flag: false,
         extra_args,
         software_rasterizer: true,
+        log_dir: None,
     };
 
     let mut budgets = CiBudgets {
@@ -807,6 +917,7 @@ fn app_runtime_gates_fail_all_gates_on_startup_timeout_without_sleeping_settle()
         pass_db_flag: false,
         extra_args,
         software_rasterizer: true,
+        log_dir: None,
     };
 
     let budgets = CiBudgets {
@@ -842,7 +953,218 @@ fn app_runtime_gates_fail_all_gates_on_startup_timeout_without_sleeping_settle()
             "gate {} must not record bogus samples on missed startup",
             gate.gate_id
         );
+        assert!(
+            gate.notes
+                .contains("; run 1 was still running at the 120 ms timeout"),
+            "gate {} must report that the app hung: {}",
+            gate.gate_id,
+            gate.notes
+        );
     }
+}
+
+/// Builds a mock app that prints 45 numbered lines and a final error to stderr, then exits
+/// with code 7 without writing `SHALE_BENCH_READY_FILE`.
+fn write_early_exit_mock(dir: &std::path::Path) -> (PathBuf, Vec<String>) {
+    #[cfg(not(target_os = "windows"))]
+    {
+        let script = dir.join("mock_early_exit.py");
+        fs::write(
+            &script,
+            r#"import sys
+print("mock stdout log line", flush=True)
+for n in range(1, 46):
+    print(f"startup line {n:02}", file=sys.stderr)
+print("vulkan | init failed", file=sys.stderr)
+sys.exit(7)
+"#,
+        )
+        .expect("write mock early-exit script");
+        (
+            PathBuf::from("python3"),
+            vec![script.to_string_lossy().into_owned()],
+        )
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let script = dir.join("mock_early_exit.cmd");
+        fs::write(
+            &script,
+            "@echo off\r\n\
+             echo mock stdout log line\r\n\
+             for /L %%n in (101,1,145) do echo startup line %%n 1>&2\r\n\
+             echo vulkan ^| init failed 1>&2\r\n\
+             exit 7\r\n",
+        )
+        .expect("write mock early-exit cmd script");
+        (
+            windows_cmd_exe(),
+            vec![
+                "/D".to_owned(),
+                "/C".to_owned(),
+                script.to_string_lossy().into_owned(),
+            ],
+        )
+    }
+}
+
+#[test]
+fn app_runtime_gates_report_exit_code_and_stderr_tail_when_the_app_exits_early() {
+    let dir = TempDir::new().expect("tempdir");
+    let (binary, extra_args) = write_early_exit_mock(dir.path());
+    let log_dir = dir.path().join("logs");
+    let opts = AppRuntimeGateOptions {
+        runs: 2,
+        settle_ms: 0,
+        idle_cpu_window_ms: 250,
+        startup_timeout_ms: MOCK_APP_STARTUP_TIMEOUT_MS,
+        pass_db_flag: false,
+        extra_args,
+        software_rasterizer: true,
+        log_dir: Some(log_dir.clone()),
+    };
+
+    let gates = bench_app_runtime_gates_with_binary(
+        &binary,
+        &opts,
+        &CiBudgets::default(),
+        &DesktopBudgets::default(),
+    )
+    .expect("run app runtime gates with early-exit mock binary");
+
+    for gate in &gates {
+        assert_eq!(gate.status, GateStatus::Fail, "{}", gate.gate_id);
+        // `ExitStatus` displays as "exit status: 7" on Unix and "exit code: 7" on Windows.
+        assert!(
+            gate.notes.contains("; run 2 exited after") && gate.notes.contains(": 7)"),
+            "{} notes must contain the exit code: {}",
+            gate.gate_id,
+            gate.notes
+        );
+    }
+
+    let cold_start_notes = &gates[0].notes;
+    assert!(cold_start_notes.contains("2/2 runs missed SHALE_BENCH_READY_FILE"));
+    assert!(
+        cold_start_notes.contains("vulkan | init failed"),
+        "cold start notes must quote the stderr tail: {cold_start_notes}"
+    );
+    assert_eq!(
+        cold_start_notes.matches("startup line").count(),
+        2 * 39,
+        "each launch must quote its last 40 lines: {cold_start_notes}"
+    );
+    for gate in &gates[1..] {
+        assert!(
+            !gate.notes.contains("startup line"),
+            "only the cold start gate should quote the output of a missed launch"
+        );
+    }
+
+    for run in 1..=2 {
+        let log = fs::read_to_string(log_dir.join(format!("run_{run}.log"))).expect("launch log");
+        assert!(log.starts_with(&format!("# run {run} exited after")));
+        assert!(log.contains("mock stdout log line"));
+        assert_eq!(log.matches("startup line").count(), 45);
+    }
+}
+
+/// Mock app whose first launch exits with code 3 before readiness, and whose later launches
+/// signal readiness and then exit with code 9.
+fn write_miss_then_crash_mock(dir: &std::path::Path) -> (PathBuf, Vec<String>) {
+    #[cfg(not(target_os = "windows"))]
+    {
+        let script = dir.join("mock_miss_then_crash.py");
+        fs::write(
+            &script,
+            r#"import os, sys
+marker = os.path.join(os.path.dirname(os.path.abspath(__file__)), "first_launch_done")
+if not os.path.exists(marker):
+    open(marker, "w").close()
+    sys.exit(3)
+with open(os.environ["SHALE_BENCH_READY_FILE"], "w", encoding="utf-8") as f:
+    f.write("ready\n")
+print("crashed after ready", file=sys.stderr)
+sys.exit(9)
+"#,
+        )
+        .expect("write mock miss-then-crash script");
+        (
+            PathBuf::from("python3"),
+            vec![script.to_string_lossy().into_owned()],
+        )
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let script = dir.join("mock_miss_then_crash.cmd");
+        fs::write(
+            &script,
+            "@echo off\r\n\
+             if exist \"%~dp0first_launch_done\" goto ready\r\n\
+             echo done> \"%~dp0first_launch_done\"\r\n\
+             exit 3\r\n\
+             :ready\r\n\
+             echo ready> \"%SHALE_BENCH_READY_FILE%\"\r\n\
+             echo crashed after ready 1>&2\r\n\
+             exit 9\r\n",
+        )
+        .expect("write mock miss-then-crash cmd script");
+        (
+            windows_cmd_exe(),
+            vec![
+                "/D".to_owned(),
+                "/C".to_owned(),
+                script.to_string_lossy().into_owned(),
+            ],
+        )
+    }
+}
+
+#[test]
+fn app_runtime_gates_report_a_crash_after_ready_even_when_another_launch_was_missed() {
+    let dir = TempDir::new().expect("tempdir");
+    let (binary, extra_args) = write_miss_then_crash_mock(dir.path());
+    let opts = AppRuntimeGateOptions {
+        runs: 2,
+        settle_ms: 250,
+        idle_cpu_window_ms: 250,
+        startup_timeout_ms: MOCK_APP_STARTUP_TIMEOUT_MS,
+        pass_db_flag: false,
+        extra_args,
+        software_rasterizer: true,
+        log_dir: None,
+    };
+
+    let gates = bench_app_runtime_gates_with_binary(
+        &binary,
+        &opts,
+        &CiBudgets::default(),
+        &DesktopBudgets::default(),
+    )
+    .expect("run app runtime gates with miss-then-crash mock binary");
+
+    for gate in &gates[1..] {
+        assert_eq!(gate.status, GateStatus::Fail, "{}", gate.gate_id);
+        assert!(
+            gate.notes.contains("; run 1 exited after") && gate.notes.contains(": 3)"),
+            "{} notes must describe the missed launch: {}",
+            gate.gate_id,
+            gate.notes
+        );
+        assert!(
+            gate.notes.contains("; run 2 was ready after") && gate.notes.contains(": 9)"),
+            "{} notes must describe the crash after readiness: {}",
+            gate.gate_id,
+            gate.notes
+        );
+    }
+    assert!(
+        gates[1].notes.contains("crashed after ready"),
+        "gate 9b must quote the output of the crash: {}",
+        gates[1].notes
+    );
 }
 
 #[test]
@@ -875,4 +1197,530 @@ fn app_runtime_gates_partial_crash_mock_handles_non_ascii_directory() {
     let non_ascii_dir = dir.path().join("Tést");
     fs::create_dir_all(&non_ascii_dir).expect("create non-ASCII mock directory");
     assert_partial_crash_after_ready_in_dir(&non_ascii_dir);
+}
+
+fn build_fixture_native_capture(passing: bool) -> shale_ui::NativeLatencyCapture {
+    let keystroke_present: Vec<f64> = if passing {
+        [6.4, 7.2, 7.9, 8.3, 9.1].repeat(4)
+    } else {
+        [21.5, 22.1, 23.8, 26.3, 24.0].repeat(4)
+    };
+    let continuous_intervals: Vec<f64> = if passing {
+        vec![1_000.0 / 120.0; 120]
+    } else {
+        let mut intervals = vec![8.3; 120];
+        intervals[2] = 18.9;
+        intervals[4] = 25.1;
+        intervals
+    };
+
+    let keystroke_samples: Vec<shale_ui::NativeLatencySample> = keystroke_present
+        .iter()
+        .enumerate()
+        .map(|(i, &present_ms)| shale_ui::NativeLatencySample {
+            index: i,
+            cpu_dispatch_ms: 0.14,
+            frame_cpu_ms: 0.88,
+            input_to_paint_ms: (present_ms - 4.0).max(0.6),
+            input_to_present_ms: present_ms,
+            display_wait_ms: (present_ms - 5.0).clamp(0.0, 8.333),
+            skipped_unrelated_frames: usize::from(i == 0),
+            correlated: true,
+            detail: "s".to_owned(),
+        })
+        .collect();
+    let discrete_scroll_samples: Vec<shale_ui::NativeLatencySample> = (0..30)
+        .map(|i| shale_ui::NativeLatencySample {
+            index: i,
+            cpu_dispatch_ms: 0.22,
+            frame_cpu_ms: 1.35,
+            input_to_paint_ms: 3.1,
+            input_to_present_ms: 9.4,
+            display_wait_ms: 6.0,
+            skipped_unrelated_frames: 0,
+            correlated: true,
+            detail: format!("{}->{}", 9900 - i * 10, 9890 - i * 10),
+        })
+        .collect();
+    let active_stalls: Vec<shale_ui::ActiveScrollStall> = continuous_intervals
+        .iter()
+        .enumerate()
+        .filter(|(_, ms)| **ms > 12.0)
+        .map(|(idx, &ms)| shale_ui::ActiveScrollStall {
+            frame_index: idx,
+            interval_ms: ms,
+            frame_cpu_ms: 1.4,
+            scroll_top_item_ix: 5000 - idx * 2,
+        })
+        .collect();
+    let stalls_over = active_stalls.len();
+
+    shale_ui::NativeLatencyCapture {
+        schema_version: shale_ui::NATIVE_LATENCY_SCHEMA_VERSION,
+        captured_at_utc: "2026-01-02T03:04:05Z".to_owned(),
+        clock_domain: "std::time::Instant".to_owned(),
+        present_boundary_method: shale_ui::PRESENT_BOUNDARY_METHOD.to_owned(),
+        platform: std::env::consts::OS.to_owned(),
+        arch: std::env::consts::ARCH.to_owned(),
+        build_profile: "release".to_owned(),
+        message_count: 10_000,
+        viewport_width_px: 1440.0,
+        viewport_height_px: 900.0,
+        display_refresh_interval_ms: Some(8.333),
+        display_refresh_hz: Some(120.0),
+        system_frame_limits: Vec::new(),
+        keystroke_dispatch_mode: "window_dispatch_keystroke".to_owned(),
+        scroll_dispatch_mode: "window_scroll_event".to_owned(),
+        config: shale_ui::NativeLatencyBenchConfig::default(),
+        expected_typed_text: "shales".to_owned(),
+        observed_typed_text: "shales".to_owned(),
+        characters_in_order: true,
+        keystroke_samples,
+        discrete_scroll_samples,
+        continuous_scroll: shale_ui::ContinuousScrollCapture {
+            frames_driven: continuous_intervals.len(),
+            frame_intervals_ms: continuous_intervals,
+            frame_cpu_ms: vec![1.1; 120],
+            stall_threshold_ms: 12.0,
+            dropped_frame_threshold_ms: 12.5,
+            stalls_over_threshold: stalls_over,
+            estimated_dropped_frames: stalls_over,
+            scroll_position_changes: 120,
+            active_stalls,
+        },
+    }
+}
+
+#[test]
+fn native_latency_harness_seeds_isolated_db_passes_env_vars_and_evaluates_capture() {
+    let dir = TempDir::new().expect("tempdir");
+    let fixture = build_fixture_native_capture(true);
+    let fixture_path = dir.path().join("fixture_capture.json");
+    fs::write(
+        &fixture_path,
+        serde_json::to_vec_pretty(&fixture).expect("serialize fixture"),
+    )
+    .expect("write fixture");
+
+    #[cfg(not(target_os = "windows"))]
+    let mock_bin = {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.path().join("mock_shale_latency.sh");
+        fs::write(
+            &script,
+            format!(
+                "#!/bin/sh\nset -e\n[ -n \"$SHALE_BENCH_READY_FILE\" ]\n[ -n \"$SHALE_BENCH_LATENCY_OUT\" ]\n[ -n \"$SHALE_BENCH_LATENCY_CONFIG\" ]\nprintf 'ready\\n' > \"$SHALE_BENCH_READY_FILE\"\ncp '{}' \"$SHALE_BENCH_LATENCY_OUT\"\n",
+                fixture_path.display()
+            ),
+        )
+        .expect("write mock script");
+        let mut perms = fs::metadata(&script).expect("meta").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).expect("chmod +x");
+        script
+    };
+
+    #[cfg(target_os = "windows")]
+    let mock_bin = {
+        let script = dir.path().join("mock_shale_latency.cmd");
+        fs::write(
+            &script,
+            "@echo off\r\nif \"%SHALE_BENCH_READY_FILE%\"==\"\" exit /b 2\r\nif \"%SHALE_BENCH_LATENCY_OUT%\"==\"\" exit /b 3\r\nif \"%SHALE_BENCH_LATENCY_CONFIG%\"==\"\" exit /b 4\r\necho ready> \"%SHALE_BENCH_READY_FILE%\"\r\ncopy /Y \"%~dp0fixture_capture.json\" \"%SHALE_BENCH_LATENCY_OUT%\" >nul\r\nexit /b 0\r\n",
+        )
+        .expect("write mock cmd");
+        script
+    };
+
+    let cfg = NativeLatencyHarnessConfig {
+        messages: 100,
+        per_chat: 100,
+        probe: shale_ui::NativeLatencyBenchConfig {
+            min_messages: 100,
+            ..Default::default()
+        },
+        // Only a safety limit: the run ends when the mock exits, but a busy machine starts it late.
+        timeout_ms: 30_000,
+        ..Default::default()
+    };
+
+    let report = run_native_latency_with_binary(&mock_bin, &cfg)
+        .expect("run native latency harness with mock binary");
+    assert!(report.evaluation.passed);
+    assert!(report.cold_start_first_frame_ms.is_some());
+    assert_eq!(report.capture.message_count, 10_000);
+    assert_eq!(report.metrics.keystroke_correlated, 20);
+    assert_eq!(report.metrics.discrete_scroll_correlated, 30);
+
+    let json = format_native_latency_json(&report).expect("json report");
+    let decoded: NativeLatencyReport = serde_json::from_str(&json).expect("decode json report");
+    assert_eq!(decoded.evaluation, report.evaluation);
+
+    let md = format_native_latency_markdown(&report);
+    assert!(md.contains("Keystroke -> Frame Presented"));
+    assert!(md.contains("Continuous Scroll Frame Interval, 10000 Messages (Active Only)"));
+    assert!(md.contains("CPU-Only Timing Breakdown (Strictly Separate from Presentation)"));
+}
+
+#[test]
+fn native_latency_harness_errors_honestly_when_capture_is_missing() {
+    let dir = TempDir::new().expect("tempdir");
+
+    #[cfg(not(target_os = "windows"))]
+    let mock_bin = {
+        use std::os::unix::fs::PermissionsExt;
+        let script = dir.path().join("mock_shale_no_output.sh");
+        fs::write(&script, "#!/bin/sh\necho 'capture write failed'\nexit 0\n")
+            .expect("write mock script");
+        let mut perms = fs::metadata(&script).expect("meta").permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&script, perms).expect("chmod +x");
+        script
+    };
+
+    #[cfg(target_os = "windows")]
+    let mock_bin = {
+        let script = dir.path().join("mock_shale_no_output.cmd");
+        fs::write(
+            &script,
+            "@echo off\r\necho capture write failed\r\nexit /b 0\r\n",
+        )
+        .expect("write mock cmd");
+        script
+    };
+
+    let cfg = NativeLatencyHarnessConfig {
+        messages: 20,
+        per_chat: 20,
+        probe: shale_ui::NativeLatencyBenchConfig {
+            min_messages: 20,
+            ..Default::default()
+        },
+        // Only a safety limit: the run ends when the mock exits, but a busy machine starts it late.
+        timeout_ms: 30_000,
+        ..Default::default()
+    };
+
+    let err = run_native_latency_with_binary(&mock_bin, &cfg)
+        .expect_err("missing capture file must return explicit error");
+    assert!(
+        err.to_string().contains("was not written"),
+        "unexpected error: {err}"
+    );
+    // The app logs to stdout, so the reason must survive from there.
+    assert!(
+        err.to_string().contains("capture write failed"),
+        "unexpected error: {err}"
+    );
+}
+
+#[test]
+fn native_latency_cli_from_capture_writes_reports_and_enforces_budget() {
+    let dir = TempDir::new().expect("tempdir");
+    let bench_bin = PathBuf::from(env!("CARGO_BIN_EXE_shale-bench"));
+
+    // 1. Passing capture -> exits 0 and writes JSON + Markdown.
+    let pass_capture_path = dir.path().join("pass_capture.json");
+    fs::write(
+        &pass_capture_path,
+        serde_json::to_vec_pretty(&build_fixture_native_capture(true)).expect("serialize pass"),
+    )
+    .expect("write pass capture");
+    let pass_json = dir.path().join("reports").join("pass.json");
+    let pass_md = dir.path().join("reports").join("pass.md");
+
+    let pass_out = std::process::Command::new(&bench_bin)
+        .args(["native-latency", "--from-capture"])
+        .arg(&pass_capture_path)
+        .arg("--out-json")
+        .arg(&pass_json)
+        .arg("--out-md")
+        .arg(&pass_md)
+        .arg("--fail-on-budget")
+        .output()
+        .expect("run shale-bench native-latency pass");
+    assert!(
+        pass_out.status.success(),
+        "expected pass exit 0, stderr: {}",
+        String::from_utf8_lossy(&pass_out.stderr)
+    );
+    let parsed_pass: NativeLatencyReport =
+        serde_json::from_str(&fs::read_to_string(&pass_json).expect("read pass json"))
+            .expect("parse pass json");
+    assert!(parsed_pass.evaluation.passed);
+    let pass_md_text = fs::read_to_string(&pass_md).expect("read pass md");
+    assert!(pass_md_text.contains("Overall Hardware Target Verdict | **PASS**"));
+
+    // Offline library helper also loads and evaluates cleanly.
+    let loaded = load_and_evaluate_capture_file(&pass_capture_path, DesktopBudgets::default())
+        .expect("load_and_evaluate_capture_file");
+    assert!(loaded.evaluation.passed);
+
+    // 2. Failing capture -> exits non-zero with --fail-on-budget while still writing reports.
+    let fail_capture_path = dir.path().join("fail_capture.json");
+    fs::write(
+        &fail_capture_path,
+        serde_json::to_vec_pretty(&build_fixture_native_capture(false)).expect("serialize fail"),
+    )
+    .expect("write fail capture");
+    let fail_json = dir.path().join("reports").join("fail.json");
+    let fail_md = dir.path().join("reports").join("fail.md");
+
+    let fail_out = std::process::Command::new(&bench_bin)
+        .args(["native-latency", "--from-capture"])
+        .arg(&fail_capture_path)
+        .arg("--out-json")
+        .arg(&fail_json)
+        .arg("--out-md")
+        .arg(&fail_md)
+        .arg("--fail-on-budget")
+        .output()
+        .expect("run shale-bench native-latency fail");
+    assert!(
+        !fail_out.status.success(),
+        "expected non-zero exit for budget violation with --fail-on-budget"
+    );
+    let parsed_fail: NativeLatencyReport =
+        serde_json::from_str(&fs::read_to_string(&fail_json).expect("read fail json"))
+            .expect("parse fail json");
+    assert!(!parsed_fail.evaluation.passed);
+    assert_eq!(
+        parsed_fail.metrics.continuous_scroll_stalls_over_threshold,
+        2
+    );
+    let fail_md_text = fs::read_to_string(&fail_md).expect("read fail md");
+    assert!(fail_md_text.contains("Overall Hardware Target Verdict | **FAIL**"));
+    assert!(fail_md_text.contains("Active Continuous-Scroll Stalls"));
+}
+
+#[test]
+fn native_app_runtime_gates_markdown_and_csv_report_consistency() {
+    use shale_bench::{
+        ArenaThroughputReport, CiSuiteReport, HardwareInfo, KnowledgeBenchDetail, SummaryStats,
+    };
+
+    let dir = TempDir::new().expect("tempdir");
+
+    #[cfg(not(target_os = "windows"))]
+    let (binary, extra_args) = {
+        let script = dir.path().join("mock_native_shale.py");
+        fs::write(
+            &script,
+            r#"import os, time
+rf = os.environ.get("SHALE_BENCH_READY_FILE")
+if rf:
+    with open(rf, "w", encoding="utf-8") as f:
+        f.write("ready\n")
+time.sleep(10)
+"#,
+        )
+        .expect("write mock python script");
+        (
+            PathBuf::from("python3"),
+            vec![script.to_string_lossy().into_owned()],
+        )
+    };
+
+    #[cfg(target_os = "windows")]
+    let (binary, extra_args) = {
+        let script = dir.path().join("mock_native_shale.cmd");
+        fs::write(&script, windows_ready_mock_cmd_script()).expect("write mock cmd script");
+        (
+            windows_cmd_exe(),
+            vec![
+                "/D".to_owned(),
+                "/C".to_owned(),
+                script.to_string_lossy().into_owned(),
+            ],
+        )
+    };
+
+    let opts = AppRuntimeGateOptions {
+        runs: 2,
+        settle_ms: 150,
+        idle_cpu_window_ms: 350,
+        startup_timeout_ms: MOCK_APP_STARTUP_TIMEOUT_MS,
+        pass_db_flag: false,
+        extra_args,
+        software_rasterizer: false,
+        log_dir: None,
+    };
+
+    let budgets = CiBudgets {
+        idle_cpu_p50_pct: 50.0,
+        idle_cpu_p95_pct: 100.0,
+        ..Default::default()
+    };
+    // Force Gate 9a (cold start) and Gate 9b (idle RSS) to fail their native desktop budgets
+    // while Gate 9c (idle CPU) passes, mirroring real native budget-overrun reports.
+    let failing_desktop_budgets = DesktopBudgets {
+        cold_start_p50_ms: 0.000_1,
+        idle_tree_rss_p50_mib: 0.000_1,
+        ..DesktopBudgets::default()
+    };
+
+    let gates =
+        bench_app_runtime_gates_with_binary(&binary, &opts, &budgets, &failing_desktop_budgets)
+            .expect("run native mock app runtime gates");
+    assert_eq!(gates.len(), 3);
+    assert_eq!(gates[0].status, GateStatus::Fail);
+    assert_eq!(gates[1].status, GateStatus::Fail);
+    assert_eq!(gates[2].status, GateStatus::Pass);
+
+    let cold_p50 = gates[0].stats.expect("gate9a stats").p50;
+    let rss_p50 = gates[1].stats.expect("gate9b stats").p50;
+    let cpu_p50 = gates[2].stats.expect("gate9c stats").p50;
+
+    let report = CiSuiteReport {
+        hardware: HardwareInfo {
+            timestamp_utc: "2026-12-19T18:30:00Z".to_owned(),
+            os: "Desktop OS".to_owned(),
+            kernel: "test".to_owned(),
+            arch: std::env::consts::ARCH.to_owned(),
+            cpu_model: "Native GPU Test Host".to_owned(),
+            logical_cores: 8,
+            total_ram_mb: 32_768,
+            gpu_and_display: "Apple M1 Max (Metal)".to_owned(),
+            rustc_version: "rustc 1.100.1".to_owned(),
+            build_profile: "release".to_owned(),
+        },
+        seed: DEFAULT_SEED,
+        gates,
+        arena_detail: ArenaThroughputReport {
+            columns: Vec::new(),
+            total_tokens_received: 800,
+            expected_total_tokens: 800,
+            dropped_tokens: 0,
+            exact_content_match: true,
+            wall_time_ms: 2_500.0,
+            aggregate_tokens_per_sec: 320.0,
+            flush_cpu_stats_ms: SummaryStats::single(0.01),
+            total_flushes: 320,
+            total_markdown_blocks_parsed: 330,
+        },
+        knowledge_detail: KnowledgeBenchDetail {
+            doc_count: 1_000,
+            files_indexed: 1_000,
+            files_skipped: 0,
+            chunks_written: 1_200,
+            index_elapsed_ms: 1_000.0,
+            index_docs_per_sec: 1_000.0,
+            index_chunks_per_sec: 1_200.0,
+            corpus_bytes: 2_000_000,
+            db_bytes: 12_000_000,
+            query_count: 30,
+            queries_with_hits: 30,
+            total_passages_returned: 240,
+            markdown_docs: 300,
+            rust_docs: 300,
+            typescript_docs: 200,
+            plaintext_docs: 200,
+            query_latency_ms: SummaryStats::single(4.2),
+        },
+        budgets,
+        desktop_budgets: failing_desktop_budgets,
+    };
+
+    let md = format_ci_markdown(&report);
+    let csv = format_ci_csv(&report);
+
+    assert!(csv.contains("gate9a_cold_start_first_frame"));
+    assert!(csv.contains("gate9b_idle_rss"));
+    assert!(csv.contains("gate9c_idle_cpu"));
+    assert!(csv.contains(",2,"));
+    assert!(csv.contains(",FAIL,"));
+    assert!(csv.contains(",PASS,"));
+
+    assert!(md.contains("## 4. Full-GUI Desktop & Cross-Application Targets"));
+    assert!(!md.contains("## 4. Unmeasured Full-GUI Desktop & Cross-Application Targets"));
+
+    let sec4 = md.split("## 4.").nth(1).expect("Section 4 present");
+    let cold_row = sec4
+        .lines()
+        .find(|line| line.starts_with("| Cold start to first frame |"))
+        .expect("Cold start row");
+    assert!(cold_row.contains("**FAIL** (native hardware GPU)"));
+    assert!(cold_row.contains(&format!("p50 {cold_p50:.2} ms")));
+    assert!(cold_row.contains("n=2"));
+    assert!(cold_row.contains("SHALE_BENCH_READY_FILE"));
+    assert!(!cold_row.to_ascii_lowercase().contains("not yet measured"));
+
+    let rss_row = sec4
+        .lines()
+        .find(|line| line.starts_with("| Idle full process-tree RSS / PSS |"))
+        .expect("Idle RSS row");
+    assert!(rss_row.contains("**FAIL** (native hardware GPU, empty window)"));
+    assert!(rss_row.contains(&format!("RSS p50 {rss_p50:.2} MiB")));
+    assert!(rss_row.contains("n=2"));
+
+    let cpu_row = sec4
+        .lines()
+        .find(|line| line.starts_with("| Idle CPU (background) |"))
+        .expect("Idle CPU row");
+    assert!(cpu_row.contains("**PASS** (native hardware GPU)"));
+    assert!(cpu_row.contains(&format!("p50 {cpu_p50:.2}%")));
+    assert!(cpu_row.contains("n=2"));
+
+    // Hardware glyph latency, loaded working-set RAM, and competitor baselines stay unmeasured.
+    let glyph_row = sec4
+        .lines()
+        .find(|line| line.starts_with("| Keystroke to glyph |"))
+        .expect("Keystroke to glyph row");
+    assert!(glyph_row.contains("Not yet measured on hardware GPU"));
+
+    let ws_row = sec4
+        .lines()
+        .find(|line| line.starts_with("| Full-GUI working-set RAM"))
+        .expect("Full-GUI working-set RAM row");
+    assert!(ws_row.contains("| Not yet measured | Not yet measured |"));
+}
+
+/// Issue #361: switching across a 50 x 500 profile must not retain memory per chat.
+///
+/// The probe runs in its own process, so neither the seeding below nor tests running in
+/// parallel count towards the resident memory it reports.
+#[test]
+fn chat_switch_50x500_rss_stays_under_budget_and_bounded_across_chats() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let db_path = dir.path().join("loaded_50x500.db");
+    let cfg = SeedConfig::custom(DEFAULT_SEED ^ 0xABCD_0025, 25_000, 500);
+    assert_eq!(
+        seed_sqlite_database(cfg, &db_path).expect("seed 50x500 db"),
+        (50, 25_000)
+    );
+
+    let output = std::process::Command::new(env!("CARGO_BIN_EXE_shale-bench"))
+        .args(["chat-switch-rss-probe", "--chats", "25", "--cycles", "2"])
+        .arg("--db")
+        .arg(&db_path)
+        .output()
+        .expect("run chat-switch RSS probe");
+    assert!(
+        output.status.success(),
+        "probe failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let probe: ChatSwitchRssProbeResult =
+        serde_json::from_slice(&output.stdout).expect("parse probe JSON");
+    assert_eq!(probe.chats_available, 50);
+    assert_eq!(probe.total_switches, 50);
+    assert!(
+        probe.branch_switches > 0,
+        "the profile must exercise sibling branch switches"
+    );
+    // RSS reads as 0 where the platform cannot report it, which would pass every bound.
+    assert!(probe.rss_before_kb > 0 && probe.rss_after_8_chats_kb > 0);
+
+    let mib = |kb: u64| kb as f64 / 1024.0;
+    let budget_mib = CiBudgets::default().working_set_rss_max_mib;
+    assert!(
+        mib(probe.rss_peak_kb) < budget_mib,
+        "peak RSS exceeded {budget_mib:.0} MiB: {probe:?}"
+    );
+    // Eight chats warm every bounded cache, so the later 42 switches should add almost
+    // nothing. Per-chat retention, as in issue #361, added about 80 MiB here.
+    let growth_mib = mib(probe.rss_peak_kb) - mib(probe.rss_after_8_chats_kb);
+    assert!(
+        growth_mib < 30.0,
+        "RSS grew by {growth_mib:.1} MiB after the first 8 chats: {probe:?}"
+    );
 }

@@ -1,25 +1,36 @@
 //! Conversation CRUD, tree persistence, and sidebar summaries.
 
-use chrono::{DateTime, Utc};
+use std::collections::HashMap;
+
 use rusqlite::{Connection, OptionalExtension, Row, params};
+use shale_core::branch_choice::{BranchChoices, before_active_leaf_moves, before_message_is_added};
 use shale_core::{
     Conversation, ConversationId, ConversationSummary, ConversationTree, FolderId, Message,
-    MessageId, PresetId, ProviderKind, TokenUsage,
+    MessageId, PresetId,
 };
 
 use crate::db::Store;
 use crate::error::{StoreError, StoreResult};
+use crate::knowledge::copy_conversation_knowledge_overrides_tx;
 
-use super::messages::{MESSAGE_COLUMNS, MessageRow, insert_message_tx};
+use super::messages::{
+    MESSAGE_COLUMNS, MessageRow, insert_message_tx, insert_message_without_spend_tx,
+};
+use super::settings::{delete_setting_tx, set_setting_tx};
 use super::{
-    enum_from_string, expect_one, from_micros, parse_id, parse_opt_id, to_micros,
-    validate_message_in_conversation, validate_parent_in_conversation,
+    expect_one, from_micros, parse_id, parse_opt_id, to_micros, validate_message_in_conversation,
+    validate_parent_in_conversation,
 };
 
-const CONVERSATION_COLUMNS: &str =
+pub(super) const CONVERSATION_COLUMNS: &str =
     "id, title, folder_id, pinned, preset_id, created_at, updated_at, active_leaf";
 
-struct ConversationRow {
+/// `app_settings` key of a conversation's unsent composer text.
+fn composer_draft_key(id: ConversationId) -> String {
+    format!("composer_draft:{id}")
+}
+
+pub(super) struct ConversationRow {
     id: String,
     title: String,
     folder_id: Option<String>,
@@ -31,7 +42,7 @@ struct ConversationRow {
 }
 
 impl ConversationRow {
-    fn read(r: &Row<'_>) -> rusqlite::Result<Self> {
+    pub(super) fn read(r: &Row<'_>) -> rusqlite::Result<Self> {
         Ok(Self {
             id: r.get(0)?,
             title: r.get(1)?,
@@ -44,7 +55,7 @@ impl ConversationRow {
         })
     }
 
-    fn into_conversation(self) -> StoreResult<Conversation> {
+    pub(super) fn into_conversation(self) -> StoreResult<Conversation> {
         Ok(Conversation {
             id: parse_id("conversation id", &self.id)?,
             title: self.title,
@@ -69,6 +80,30 @@ pub(crate) fn conversation_exists_tx(conn: &Connection, id: ConversationId) -> S
         .is_some())
 }
 
+/// `insert` stores one message, with or without counting its usage.
+fn save_tree_tx(
+    conn: &Connection,
+    tree: &ConversationTree,
+    insert: impl Fn(&Connection, &Message) -> StoreResult<()>,
+) -> StoreResult<()> {
+    let mut messages: Vec<&Message> = tree.all_messages().collect();
+    messages.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+    let conv = tree.conversation();
+    insert_conversation_tx(conn, conv)?;
+    for m in &messages {
+        insert(conn, m)?;
+    }
+    for m in &messages {
+        if let Some(parent_id) = m.parent_id {
+            validate_parent_in_conversation(conn, m.conversation_id, m.id, parent_id)?;
+        }
+    }
+    if let Some(leaf_id) = conv.active_leaf {
+        validate_message_in_conversation(conn, conv.id, leaf_id)?;
+    }
+    insert_branch_choices_tx(conn, tree)
+}
+
 pub(crate) fn insert_conversation_tx(conn: &Connection, c: &Conversation) -> StoreResult<()> {
     conn.prepare_cached(
         "INSERT INTO conversations (id, title, folder_id, pinned, preset_id, created_at, updated_at, active_leaf)
@@ -87,8 +122,235 @@ pub(crate) fn insert_conversation_tx(conn: &Connection, c: &Conversation) -> Sto
     Ok(())
 }
 
-/// Token usage record returned by [`Store::delete_conversation_returning_usage`].
-pub type DeletedUsageEntry = (DateTime<Utc>, ProviderKind, String, TokenUsage);
+/// Marker in `conversations.title_source` for a title typed by the user.
+const USER_TITLE_SOURCE: &str = "user";
+
+/// Where a conversation title came from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TitleOrigin {
+    /// Not recorded: the title was set on creation or import, or by an older version.
+    Unknown,
+    /// Typed by the user, so it must never be replaced automatically.
+    User,
+    /// Made automatically from this message and possibly the messages above it.
+    Message(MessageId),
+}
+
+/// Moves a stored conversation to `newer`'s active leaf and `updated_at`, unless the
+/// stored one was updated at the same time or later.
+///
+/// The title is kept: renaming does not change `updated_at`, so there is no way to
+/// tell which title is the more recent one.
+pub(crate) fn advance_conversation_tx(conn: &Connection, newer: &Conversation) -> StoreResult<()> {
+    let advanced = conn
+        .prepare_cached(
+            "UPDATE conversations SET updated_at = ?2 WHERE id = ?1 AND updated_at < ?2",
+        )?
+        .execute(params![newer.id.to_string(), to_micros(newer.updated_at)])?;
+    if advanced > 0 {
+        move_active_leaf_tx(conn, newer.id, newer.active_leaf)?;
+    }
+    Ok(())
+}
+
+/// Moves the active leaf down if `new_messages`, sorted by time, continue the branch that
+/// ends there. Otherwise they would be stored below the last visible message.
+pub(crate) fn extend_active_branch_tx(
+    conn: &Connection,
+    id: ConversationId,
+    new_messages: &[&Message],
+) -> StoreResult<()> {
+    let stored_leaf: Option<String> = conn.query_row(
+        "SELECT active_leaf FROM conversations WHERE id = ?1",
+        params![id.to_string()],
+        |r| r.get(0),
+    )?;
+    let Some(stored_leaf) = parse_opt_id("conversation active_leaf", stored_leaf)? else {
+        return Ok(());
+    };
+    // Of several replies to the same message, the newest wins.
+    let next: HashMap<MessageId, MessageId> = new_messages
+        .iter()
+        .filter_map(|m| Some((m.parent_id?, m.id)))
+        .collect();
+    let mut leaf = stored_leaf;
+    while let Some(&child) = next.get(&leaf) {
+        leaf = child;
+    }
+    if leaf != stored_leaf {
+        move_active_leaf_tx(conn, id, Some(leaf))?;
+    }
+    Ok(())
+}
+
+/// Saves every branch choice remembered by a freshly inserted `tree`.
+pub(crate) fn insert_branch_choices_tx(
+    conn: &Connection,
+    tree: &ConversationTree,
+) -> StoreResult<()> {
+    let conversation_id = tree.conversation().id.to_string();
+    let mut stmt = conn.prepare_cached(
+        "INSERT INTO branch_choices (conversation_id, parent_id, child_id) VALUES (?1, ?2, ?3)",
+    )?;
+    for (parent, child) in tree.branch_choices() {
+        stmt.execute(params![
+            conversation_id,
+            parent.to_string(),
+            child.to_string()
+        ])?;
+    }
+    Ok(())
+}
+
+/// The stored messages and branch choices of one conversation, for the rule in
+/// [`shale_core::branch_choice`].
+struct StoredBranchChoices<'a> {
+    conn: &'a Connection,
+    conversation_id: String,
+}
+
+impl StoredBranchChoices<'_> {
+    fn find_id(&self, sql: &str, params: impl rusqlite::Params) -> StoreResult<Option<MessageId>> {
+        let id: Option<Option<String>> = self
+            .conn
+            .prepare_cached(sql)?
+            .query_row(params, |r| r.get(0))
+            .optional()?;
+        parse_opt_id("branch choice message", id.flatten())
+    }
+}
+
+impl BranchChoices for StoredBranchChoices<'_> {
+    type Error = StoreError;
+
+    fn parent_of(&self, id: MessageId) -> StoreResult<Option<MessageId>> {
+        self.find_id(
+            "SELECT parent_id FROM messages WHERE id = ?1",
+            params![id.to_string()],
+        )
+    }
+
+    fn has_other_child(&self, parent: MessageId, child: MessageId) -> StoreResult<bool> {
+        Ok(self
+            .conn
+            .prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM messages WHERE parent_id = ?1 AND id <> ?2)",
+            )?
+            .query_row(params![parent.to_string(), child.to_string()], |r| r.get(0))?)
+    }
+
+    fn newest_child(&self, parent: MessageId) -> StoreResult<Option<MessageId>> {
+        self.find_id(
+            "SELECT id FROM messages WHERE parent_id = ?1
+             ORDER BY created_at DESC, id DESC LIMIT 1",
+            params![parent.to_string()],
+        )
+    }
+
+    fn recorded_choice(&self, parent: MessageId) -> StoreResult<Option<MessageId>> {
+        self.find_id(
+            "SELECT child_id FROM branch_choices WHERE conversation_id = ?1 AND parent_id = ?2",
+            params![self.conversation_id, parent.to_string()],
+        )
+    }
+
+    fn record_choice(&mut self, parent: MessageId, child: MessageId) -> StoreResult<()> {
+        self.conn
+            .prepare_cached(
+                "INSERT INTO branch_choices (conversation_id, parent_id, child_id)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT (conversation_id, parent_id) DO UPDATE
+                     SET child_id = excluded.child_id
+                     WHERE child_id <> excluded.child_id",
+            )?
+            .execute(params![
+                self.conversation_id,
+                parent.to_string(),
+                child.to_string()
+            ])?;
+        Ok(())
+    }
+}
+
+/// Stores the choice that a tree already made at the fork `parent`.
+pub(super) fn record_branch_choice_tx(
+    conn: &Connection,
+    id: ConversationId,
+    parent: MessageId,
+    child: MessageId,
+) -> StoreResult<()> {
+    StoredBranchChoices {
+        conn,
+        conversation_id: id.to_string(),
+    }
+    .record_choice(parent, child)
+}
+
+/// Points conversation `id` at `leaf` and keeps the branch choices.
+///
+/// This is the only place that may update `active_leaf` of a stored conversation.
+pub(crate) fn move_active_leaf_tx(
+    conn: &Connection,
+    id: ConversationId,
+    leaf: Option<MessageId>,
+) -> StoreResult<()> {
+    let previous: Option<String> = conn
+        .prepare_cached("SELECT active_leaf FROM conversations WHERE id = ?1")?
+        .query_row(params![id.to_string()], |r| r.get(0))
+        .optional()?
+        .ok_or_else(|| StoreError::not_found("conversation", id))?;
+    let previous = parse_opt_id("conversation active_leaf", previous)?;
+    if let Some(leaf_id) = leaf {
+        validate_message_in_conversation(conn, id, leaf_id)?;
+    }
+    let mut choices = StoredBranchChoices {
+        conn,
+        conversation_id: id.to_string(),
+    };
+    before_active_leaf_moves(&mut choices, previous, leaf)?;
+    conn.prepare_cached("UPDATE conversations SET active_leaf = ?2 WHERE id = ?1")?
+        .execute(params![id.to_string(), leaf.map(|m| m.to_string())])?;
+    Ok(())
+}
+
+/// Keeps the branch choices of stored conversations that `messages` are about to be
+/// added to. Must run before the first of them is inserted.
+///
+/// A conversation inserted as a whole does not need this, because
+/// [`insert_branch_choices_tx`] writes its choices.
+pub(crate) fn keep_branch_choices_before_insert_tx<'m>(
+    conn: &Connection,
+    messages: impl IntoIterator<Item = &'m Message>,
+) -> StoreResult<()> {
+    for message in messages {
+        if let Some(parent) = message.parent_id {
+            let mut choices = StoredBranchChoices {
+                conn,
+                conversation_id: message.conversation_id.to_string(),
+            };
+            before_message_is_added(&mut choices, parent)?;
+        }
+    }
+    Ok(())
+}
+
+fn load_branch_choices(
+    conn: &Connection,
+    id: ConversationId,
+) -> StoreResult<Vec<(MessageId, MessageId)>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT parent_id, child_id FROM branch_choices WHERE conversation_id = ?1",
+    )?;
+    let mut rows = stmt.query(params![id.to_string()])?;
+    let mut choices = Vec::new();
+    while let Some(row) = rows.next()? {
+        choices.push((
+            parse_id("branch choice parent", &row.get::<_, String>(0)?)?,
+            parse_id("branch choice child", &row.get::<_, String>(1)?)?,
+        ));
+    }
+    Ok(choices)
+}
 
 type RawConversationSummaryRow = (
     String,
@@ -156,10 +418,11 @@ impl Store {
         self.with_read_conn(|conn| load_conversation(conn, id))
     }
 
-    /// Loads the whole conversation (every branch) in one indexed query.
+    /// Loads the whole conversation (every branch) and the branch choices
+    /// remembered at its forks, using two indexed queries over one snapshot.
     pub fn load_tree(&self, id: ConversationId) -> StoreResult<ConversationTree> {
         self.record_load_tree_call();
-        let (conversation, raw_rows) = self.with_read_snapshot(|conn| {
+        let (conversation, raw_rows, branch_choices) = self.with_read_snapshot(|conn| {
             let conversation = load_conversation(conn, id)?;
             let sql = format!(
                 "SELECT {MESSAGE_COLUMNS} FROM messages WHERE conversation_id = ?1 ORDER BY created_at ASC"
@@ -170,37 +433,62 @@ impl Store {
             for row in rows {
                 raw_rows.push(row?);
             }
-            Ok((conversation, raw_rows))
+            Ok((conversation, raw_rows, load_branch_choices(conn, id)?))
         })?;
         let mut messages = Vec::with_capacity(raw_rows.len());
         for row in raw_rows {
             messages.push(row.into_message()?);
         }
-        Ok(ConversationTree::from_messages(conversation, messages)?)
+        let mut tree = ConversationTree::from_messages(conversation, messages)?;
+        tree.restore_branch_choices(branch_choices);
+        Ok(tree)
     }
 
-    /// Persists a complete tree (header and every message) atomically.
+    /// Persists a complete tree (header, every message, and branch choices)
+    /// atomically.
     ///
-    /// Useful for forks produced by [`ConversationTree::fork_from`].
+    /// For forks produced by [`ConversationTree::fork_from`], use [`Store::save_fork`].
     pub fn save_tree(&self, tree: &ConversationTree) -> StoreResult<()> {
-        let mut messages: Vec<&Message> = tree.all_messages().collect();
-        messages.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+        self.with_tx(|tx| save_tree_tx(tx, tree, insert_message_tx))
+    }
+
+    /// Like [`Self::save_tree`], for a tree whose message usage is already in
+    /// the usage ledger (a promoted Quick Ask answer). The usage stays visible
+    /// on the messages but is not counted again.
+    ///
+    /// Stores `draft` as the conversation's unsent composer text in the same transaction.
+    pub fn save_tree_with_counted_usage(
+        &self,
+        tree: &ConversationTree,
+        draft: Option<&str>,
+    ) -> StoreResult<()> {
         self.with_tx(|tx| {
-            let conv = tree.conversation();
-            insert_conversation_tx(tx, conv)?;
-            for m in &messages {
-                insert_message_tx(tx, m)?;
+            save_tree_tx(tx, tree, insert_message_without_spend_tx)?;
+            if let Some(draft) = draft {
+                set_setting_tx(tx, &composer_draft_key(tree.conversation().id), draft)?;
             }
-            for m in &messages {
-                if let Some(parent_id) = m.parent_id {
-                    validate_parent_in_conversation(tx, m.conversation_id, m.id, parent_id)?;
-                }
-            }
-            if let Some(leaf_id) = conv.active_leaf {
-                validate_message_in_conversation(tx, conv.id, leaf_id)?;
-            }
-            Ok(())
+            insert_branch_choices_tx(tx, tree)
         })
+    }
+
+    /// Persists a fork of `source` together with the knowledge folder choices of
+    /// `source`, in one transaction. A fork saved without them would follow the
+    /// folder defaults and could search a folder that was turned off in `source`.
+    pub fn save_fork(&self, fork: &ConversationTree, source: ConversationId) -> StoreResult<()> {
+        self.with_tx(|tx| {
+            save_tree_tx(tx, fork, insert_message_tx)?;
+            copy_conversation_knowledge_overrides_tx(tx, source, fork.conversation().id)
+        })
+    }
+
+    /// Reads the unsent composer text stored with a conversation.
+    pub fn composer_draft(&self, id: ConversationId) -> StoreResult<Option<String>> {
+        self.get_setting(&composer_draft_key(id))
+    }
+
+    /// Forgets the unsent composer text stored with a conversation, if any.
+    pub fn clear_composer_draft(&self, id: ConversationId) -> StoreResult<bool> {
+        self.delete_setting(&composer_draft_key(id))
     }
 
     /// Lists conversations: pinned first, then most recently updated.
@@ -263,14 +551,56 @@ impl Store {
         })
     }
 
-    /// Renames a conversation.
+    /// Renames a conversation to a title typed by the user ([`TitleOrigin::User`]).
     pub fn rename_conversation(&self, id: ConversationId, title: &str) -> StoreResult<()> {
         self.with_conn(|conn| {
             let n = conn.execute(
-                "UPDATE conversations SET title = ?2 WHERE id = ?1",
-                params![id.to_string(), title],
+                "UPDATE conversations SET title = ?2, title_source = ?3 WHERE id = ?1",
+                params![id.to_string(), title, USER_TITLE_SOURCE],
             )?;
             expect_one(n, "conversation", id)
+        })
+    }
+
+    /// Sets a title generated from `source`, the deepest message whose text went into it.
+    ///
+    /// Returns `false` and changes nothing if `source` is no longer in the conversation, so
+    /// a title that was being generated during a deletion cannot bring deleted text back.
+    pub fn set_automatic_title(
+        &self,
+        id: ConversationId,
+        title: &str,
+        source: MessageId,
+    ) -> StoreResult<bool> {
+        self.with_conn(|conn| {
+            let n = conn.execute(
+                "UPDATE conversations SET title = ?2, title_source = ?3
+                 WHERE id = ?1
+                   AND EXISTS (SELECT 1 FROM messages WHERE id = ?3 AND conversation_id = ?1)",
+                params![id.to_string(), title, source.to_string()],
+            )?;
+            Ok(n > 0)
+        })
+    }
+
+    /// Returns where the current title of a conversation came from.
+    pub fn conversation_title_origin(&self, id: ConversationId) -> StoreResult<TitleOrigin> {
+        self.with_read_conn(|conn| {
+            let source: Option<String> = conn
+                .query_row(
+                    "SELECT title_source FROM conversations WHERE id = ?1",
+                    params![id.to_string()],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .ok_or_else(|| StoreError::not_found("conversation", id))?;
+            Ok(match source.as_deref() {
+                None => TitleOrigin::Unknown,
+                Some(USER_TITLE_SOURCE) => TitleOrigin::User,
+                Some(message) => {
+                    TitleOrigin::Message(parse_id("conversation title source", message)?)
+                }
+            })
         })
     }
 
@@ -315,86 +645,38 @@ impl Store {
         })
     }
 
-    /// Updates which leaf message is the active branch tip.
+    /// Updates which leaf message is the active branch tip and remembers the
+    /// path to it, so returning to this branch later restores the same leaf
+    /// even after the tree is reloaded.
     pub fn set_active_leaf(&self, id: ConversationId, leaf: Option<MessageId>) -> StoreResult<()> {
-        self.with_tx(|tx| {
-            if let Some(leaf_id) = leaf {
-                if !conversation_exists_tx(tx, id)? {
-                    return Err(StoreError::not_found("conversation", id));
-                }
-                validate_message_in_conversation(tx, id, leaf_id)?;
-            }
-            let n = tx.execute(
-                "UPDATE conversations SET active_leaf = ?2 WHERE id = ?1",
-                params![id.to_string(), leaf.map(|m| m.to_string())],
-            )?;
-            expect_one(n, "conversation", id)
+        self.with_tx(|tx| move_active_leaf_tx(tx, id, leaf))
+    }
+
+    /// Counts the branches of a conversation, i.e. its messages without a reply, matching
+    /// [`ConversationTree::branch_count`]. Returns `0` if the conversation does not exist.
+    pub fn count_conversation_branches(&self, id: ConversationId) -> StoreResult<usize> {
+        self.with_read_conn(|conn| {
+            let count: i64 = conn
+                .prepare_cached(
+                    "SELECT COUNT(*) FROM messages m
+                     WHERE m.conversation_id = ?1
+                       AND NOT EXISTS (SELECT 1 FROM messages child WHERE child.parent_id = m.id)",
+                )?
+                .query_row(params![id.to_string()], |r| r.get(0))?;
+            Ok(usize::try_from(count).unwrap_or(0))
         })
     }
 
-    /// Deletes a conversation; messages and their FTS rows cascade away.
+    /// Deletes a conversation; messages and their FTS rows cascade away. Spend
+    /// stays in the usage ledger, which holds no link back to the conversation.
     /// Returns `false` if it did not exist.
     pub fn delete_conversation(&self, id: ConversationId) -> StoreResult<bool> {
-        self.with_conn(|conn| {
-            Ok(conn.execute(
+        self.with_tx(|tx| {
+            delete_setting_tx(tx, &composer_draft_key(id))?;
+            Ok(tx.execute(
                 "DELETE FROM conversations WHERE id = ?1",
                 params![id.to_string()],
             )? > 0)
-        })
-    }
-
-    /// Deletes a conversation atomically and returns the token-usage entries
-    /// that belonged to it so callers can update cached cost summaries
-    /// incrementally without rescanning the full `messages` table.
-    pub fn delete_conversation_returning_usage(
-        &self,
-        id: ConversationId,
-    ) -> StoreResult<(bool, Vec<DeletedUsageEntry>)> {
-        self.with_tx(|tx| {
-            let mut stmt = tx.prepare_cached(
-                "SELECT created_at, provider_id, model_id,
-                        usage_input_tokens, usage_output_tokens,
-                        usage_reasoning_tokens, usage_cached_tokens,
-                        usage_cache_creation_tokens
-                 FROM messages
-                 WHERE conversation_id = ?1
-                   AND usage_input_tokens IS NOT NULL
-                   AND provider_id IS NOT NULL
-                   AND model_id IS NOT NULL",
-            )?;
-            let mut rows = stmt.query(params![id.to_string()])?;
-            let mut removed = Vec::new();
-            while let Some(row) = rows.next()? {
-                let created_micros: i64 = row.get(0)?;
-                let provider: String = row.get(1)?;
-                let model: String = row.get(2)?;
-                let Ok(kind) = enum_from_string::<ProviderKind>("message provider", &provider)
-                else {
-                    continue;
-                };
-                let created_at = from_micros("message created_at", created_micros)?;
-                let usage = TokenUsage {
-                    input_tokens: u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
-                    output_tokens: u64::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
-                    reasoning_tokens: u64::try_from(row.get::<_, Option<i64>>(5)?.unwrap_or(0))
-                        .unwrap_or(0),
-                    cached_tokens: u64::try_from(row.get::<_, Option<i64>>(6)?.unwrap_or(0))
-                        .unwrap_or(0),
-                    cache_creation_tokens: u64::try_from(
-                        row.get::<_, Option<i64>>(7)?.unwrap_or(0),
-                    )
-                    .unwrap_or(0),
-                };
-                removed.push((created_at, kind, model, usage));
-            }
-            drop(rows);
-            drop(stmt);
-
-            let deleted = tx.execute(
-                "DELETE FROM conversations WHERE id = ?1",
-                params![id.to_string()],
-            )? > 0;
-            Ok((deleted, removed))
         })
     }
 }

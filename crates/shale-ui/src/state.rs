@@ -3,36 +3,94 @@
 //! `shale-ui` never performs disk or network I/O; all state mutations either stay
 //! strictly local to the view or emit [`shale_core::AppCommand`] via [`CommandCallback`].
 
+use std::borrow::Cow;
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
-use chrono::{Duration, Utc};
+use chrono::{DateTime, Duration, FixedOffset, Local, TimeZone, Utc};
 use serde_json::json;
+use shale_core::late_keychain_note;
 use shale_core::mcp::parse_scoped_tool_key;
+use shale_core::usage_by_day::{UsageByDay, UsageChart, UsageTotals};
+use shale_core::vision::{ModelVisionSupport, vision_support_by_name};
 use shale_core::{
     AppCommand, AppPreferences, ArenaColumn, ArenaSession, ArenaSessionId, ArenaTarget,
     ArtifactHistory, ArtifactRevision, AssistantPreset, Attachment, AttachmentId, AttachmentKind,
-    AutoTitleMode, BudgetStatus, ContextWindowBudget, Conversation, ConversationId,
+    AutoTitleMode, BranchMapRow, BudgetStatus, ContextWindowBudget, Conversation, ConversationId,
     ConversationSummary, ConversationTree, CoreEvent, CostPeriod, CostSummary,
     DEFAULT_DIFF_CONTEXT_LINES, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DEFAULT_MODEL_ID,
     DEFAULT_OPENAI_MODEL_ID, DiscoveredRuntimeSummary, ExportFormat, Folder, FolderId,
-    GlobalHotkeyState, GlobalHotkeyStatus, ImportSummary, IndexedFileEntry, KnowledgePreviewHit,
-    LanguagePreference, MAX_ARENA_COLUMNS, McpServerConfig, McpServerStatus, McpToolSpec,
+    GlobalHotkeyState, GlobalHotkeyStatus, ImageSize, ImageTokenRule, ImportSummary,
+    IndexedFileEntry, KnowledgeFileStatus, KnowledgeIndexReport, KnowledgeIndexState,
+    KnowledgePreviewHit, MAX_ARENA_COLUMNS, McpCatalog, McpPromptSpec, McpRequestId,
+    McpResourceSpec, McpResourceTemplateSpec, McpServerConfig, McpServerStatus, McpToolSpec,
     McpTransport, MentionCategory, MentionTrigger, Message, MessageId, MessageStatus,
     ModelCostBreakdown, ModelInfo, ModelParams, NotificationLevel, PresetId, PromptLibrary,
     PromptTemplate, ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, ResponseLatency,
-    Role, SearchHit, ShaleThemeTokens, SpendGuardrail, SpendScope, SpendStatus, TokenUsage,
-    ToolCallId, ToolCallRecord, UiLocale, UpdateCheckStatus, builtin_model_catalog,
-    builtin_presets, calculate_context_budget_from_history_tokens, estimate_attachment_tokens,
-    estimate_cost_for_model, estimate_message_tokens, estimate_turn_cost_usd,
-    extract_tree_artifacts,
+    Role, SearchHit, SearchIndexStatus, ShaleThemeTokens, SpendGuardrail, SpendScope, SpendStatus,
+    TokenEstimator, TokenMeasurement, TokenUsage, ToolCallId, ToolCallRecord, ToolRefusal,
+    UiLocale, UpdateCheckStatus, WindowId, builtin_model_catalog, builtin_presets,
+    estimate_cost_for_model, estimate_message_tokens, estimate_message_tokens_without_images,
+    estimate_tokens, estimate_tool_schema_tokens, estimate_turn_cost_usd, extract_tree_artifacts,
+    fold_for_match, inline_image_data, is_builtin_theme_name, move_text_to_reasoning,
+    normalize_lowercase_char, reserved_output_tokens,
 };
 
+use crate::context_gauge::{ContextGauge, NextRequest, NextTurnEstimate};
+use crate::distinct_names::distinct_names;
 use crate::i18n::LocaleFormat as _;
 
 pub use shale_core::SendMode;
+
+use crate::theme::{format_bytes, format_number};
+
+/// Item that a [`PendingDelete`] removes once the user confirms it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DeleteTarget {
+    Conversation {
+        conversation_id: ConversationId,
+        message_count: usize,
+        /// `None` until the engine has counted the branches of a thread that is not open.
+        branch_count: Option<usize>,
+    },
+    ApiKey {
+        provider_id: ProviderId,
+        provider: ProviderKind,
+        account: String,
+    },
+    WebSearchKey {
+        backend: shale_core::WebSearchBackend,
+    },
+    ProviderConfig {
+        provider_id: ProviderId,
+    },
+    Preset {
+        preset_id: PresetId,
+    },
+    PromptTemplate {
+        template_id: String,
+        command: String,
+    },
+    KnowledgeFolder {
+        folder_id: String,
+        /// From [`KnowledgeFolder::remove_question`].
+        question: String,
+    },
+    McpServer {
+        server_id: String,
+    },
+}
+
+/// Delete request awaiting confirmation. Nothing is removed and no command is emitted until then.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingDelete {
+    pub target: DeleteTarget,
+    /// User-visible name of the item, shown in the dialog.
+    pub name: String,
+}
 
 /// Callback invoked by the UI whenever user interaction emits a [`shale_core::AppCommand`].
 pub type CommandCallback = Arc<dyn Fn(AppCommand) + Send + Sync>;
@@ -72,7 +130,7 @@ pub struct SlashCommand {
 /// Actionable item shown in the Composer inline `@` context mention popover.
 #[derive(Debug, Clone, PartialEq)]
 pub enum MentionEntry {
-    /// Expands the mention query into a category (`@file `, `@folder `, `@knowledge `, `@url `).
+    /// Expands the mention query into a category (`@file `, `@folder `, `@knowledge `, `@url `, `@mcp `).
     SelectCategory(MentionCategory),
     /// Attaches an indexed local file via [`AppCommand::AttachFiles`].
     AttachIndexedFile(IndexedFileEntry),
@@ -91,7 +149,34 @@ pub enum MentionEntry {
     AttachKnowledgePassage(KnowledgePreviewHit),
     /// Fetches and attaches a public `https://` URL off-thread.
     FetchUrl(String),
+    /// Reads and attaches a resource listed by a connected MCP server.
+    AttachMcpResource(McpResourceSpec),
+    /// Opens the URI variable form of an MCP resource template.
+    FillMcpResourceTemplate(McpResourceTemplateSpec),
 }
+
+/// MCP prompt or resource request whose reply has not arrived yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingMcpRequest {
+    pub id: McpRequestId,
+    /// `"{server}: {prompt or URI}"`, shown while loading and on failure.
+    pub label: String,
+}
+
+/// What to add at the end of `draft` so that `text` follows as its own paragraph.
+pub(crate) fn text_below_draft(draft: &str, text: &str) -> String {
+    let separator = if draft.is_empty() || draft.ends_with("\n\n") {
+        ""
+    } else if draft.ends_with('\n') {
+        "\n"
+    } else {
+        "\n\n"
+    };
+    format!("{separator}{text}")
+}
+
+/// Maximum MCP prompts listed in the `/` menu at once; typing narrows the list.
+const MAX_MCP_PROMPT_MENU_ITEMS: usize = 50;
 
 /// Ordered catalog of built-in Composer `/` slash commands.
 pub const BUILTIN_SLASH_COMMANDS: &[SlashCommand] = &[
@@ -211,8 +296,19 @@ pub const BUILTIN_SLASH_ACTIONS: &[SlashCommand] = &[
 pub enum SlashMenuItem {
     /// Reusable prompt template from [`PromptLibrary`].
     Prompt(PromptTemplate),
+    /// Prompt offered by a connected MCP server.
+    McpPrompt(McpPromptMenuItem),
     /// Built-in workspace command (`/fork`, `/arena`, `/system`, `/export`, `/theme`, `/clear`).
     Action(SlashCommand),
+}
+
+/// MCP server prompt as listed in the Composer `/` menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpPromptMenuItem {
+    /// `/server:prompt`, without whitespace so that it can be typed in full.
+    pub command: String,
+    pub server_name: String,
+    pub prompt: McpPromptSpec,
 }
 
 impl SlashMenuItem {
@@ -221,6 +317,7 @@ impl SlashMenuItem {
     pub fn name(&self) -> &str {
         match self {
             Self::Prompt(tpl) => &tpl.command,
+            Self::McpPrompt(item) => &item.command,
             Self::Action(cmd) => cmd.name,
         }
     }
@@ -242,21 +339,21 @@ pub const BUILTIN_PROVIDER_PRESETS: &[ProviderPreset] = &[
         id: "groq",
         name: "Groq",
         base_url: "https://api.groq.com/openai/v1",
-        default_model: "llama-3.3-70b-versatile",
+        default_model: "openai/gpt-oss-120b",
         tagline: "Ultra-low latency LPU inference",
     },
     ProviderPreset {
         id: "deepseek",
         name: "DeepSeek",
         base_url: "https://api.deepseek.com/v1",
-        default_model: "deepseek-reasoner",
+        default_model: "deepseek-flash",
         tagline: "Reasoning & code generation",
     },
     ProviderPreset {
         id: "together",
         name: "Together AI",
         base_url: "https://api.together.xyz/v1",
-        default_model: "meta-llama/Llama-3.3-70B-Instruct-Turbo",
+        default_model: "moonshotai/Kimi-K3.1-Pro",
         tagline: "Open-weights serverless endpoints",
     },
     ProviderPreset {
@@ -264,7 +361,7 @@ pub const BUILTIN_PROVIDER_PRESETS: &[ProviderPreset] = &[
         name: "Mistral",
         base_url: "https://api.mistral.ai/v1",
         default_model: "mistral-large-latest",
-        tagline: "European frontier & Codestral",
+        tagline: "European frontier models",
     },
     ProviderPreset {
         id: "perplexity",
@@ -284,7 +381,7 @@ pub const BUILTIN_PROVIDER_PRESETS: &[ProviderPreset] = &[
         id: "cerebras",
         name: "Cerebras",
         base_url: "https://api.cerebras.ai/v1",
-        default_model: "llama-3.3-70b",
+        default_model: "gpt-oss-120b",
         tagline: "Wafer-scale high-tok/s inference",
     },
     ProviderPreset {
@@ -304,16 +401,251 @@ pub struct KnowledgeFolder {
     pub path: String,
     pub indexed_files: usize,
     pub chunk_count: usize,
+    /// Chunks with a semantic vector for the configured embedding model, or
+    /// `None` when semantic embeddings are not configured.
+    pub semantic_chunk_count: Option<usize>,
+    /// Default for conversations without their own override. Use
+    /// [`ShaleUiState::is_knowledge_folder_active`] for the open conversation.
     pub enabled: bool,
+    /// What the last index run left out, if the folder has been indexed.
+    pub index_report: Option<KnowledgeIndexReport>,
+    pub index_state: KnowledgeIndexState,
+    pub last_indexed_at: Option<DateTime<Utc>>,
+    /// Approximate database space used by the index, if it was measured.
+    pub storage_bytes: Option<u64>,
+}
+
+impl KnowledgeFolder {
+    /// Short label for an index that is not simply ready to use.
+    #[must_use]
+    pub fn index_badge(&self) -> Option<&'static str> {
+        match self.index_state {
+            KnowledgeIndexState::Never => Some("Needs indexing"),
+            KnowledgeIndexState::Stopped => Some("Indexing stopped"),
+            KnowledgeIndexState::Queued => Some("Waiting to index…"),
+            KnowledgeIndexState::Indexing => Some("Indexing…"),
+            KnowledgeIndexState::Unreachable => Some("Not reachable"),
+            KnowledgeIndexState::Failed(_) => Some("Indexing failed"),
+            KnowledgeIndexState::Ready => None,
+        }
+    }
+
+    /// Age and size of the stored index, as in `Indexed 3h ago · 41.0 MB`.
+    #[must_use]
+    pub fn index_summary(&self) -> Option<String> {
+        let mut summary = match relative_time_short(self.last_indexed_at?).as_str() {
+            "now" => "Indexed just now".to_owned(),
+            age => format!("Indexed {age} ago"),
+        };
+        if let Some(bytes) = self.storage_bytes {
+            summary.push_str(&format!(" · {}", format_bytes(bytes)));
+        }
+        Some(summary)
+    }
+
+    /// Whether an index run of this folder waits or is in progress.
+    #[must_use]
+    pub fn is_being_indexed(&self) -> bool {
+        matches!(
+            self.index_state,
+            KnowledgeIndexState::Queued | KnowledgeIndexState::Indexing
+        )
+    }
+
+    /// Label of the button that starts an index run.
+    #[must_use]
+    pub fn index_action(&self) -> &'static str {
+        match self.index_state {
+            KnowledgeIndexState::Never => "Resume indexing",
+            KnowledgeIndexState::Stopped => "Try again",
+            _ => "Reindex",
+        }
+    }
+
+    /// Whether the user can confirm that the files of an unreachable folder are gone.
+    #[must_use]
+    pub fn can_index_as_is(&self) -> bool {
+        self.index_state == KnowledgeIndexState::Unreachable && self.indexed_files > 0
+    }
+
+    /// What went wrong in the last index run, and what the user can do about it.
+    #[must_use]
+    pub fn index_problem(&self) -> Option<String> {
+        match &self.index_state {
+            KnowledgeIndexState::Unreachable if self.can_index_as_is() => Some(
+                "The folder is missing, empty or holds other files, so its earlier index was kept and chats can still quote it. If its drive or share is away, reconnect it and reindex. If you emptied the folder yourself, choose “Index as it is now” or remove it."
+                    .into(),
+            ),
+            KnowledgeIndexState::Unreachable => Some(
+                "The folder is missing. Reconnect its drive or share and reindex, or remove the folder."
+                    .into(),
+            ),
+            KnowledgeIndexState::Stopped => Some(
+                "The first index of this folder was stopped before it was complete, and does not start by itself again. Try again, or remove the folder."
+                    .into(),
+            ),
+            KnowledgeIndexState::Failed(reason) => Some(reason.clone()),
+            _ => None,
+        }
+    }
+
+    /// Question asked before the folder is removed.
+    #[must_use]
+    pub fn remove_question(&self) -> String {
+        let index = match self.indexed_files {
+            0 => "index".to_owned(),
+            files => format!("{}-file index", format_number(files as u64)),
+        };
+        let alternative = if self.enabled {
+            "To keep the index, turn the folder off instead."
+        } else {
+            "The folder is already turned off, so chats do not use it."
+        };
+        format!(
+            "Remove “{}” and delete its {index}? Your own files stay where they are. {alternative}",
+            self.name
+        )
+    }
+
+    /// One line counting the files the last index run could not use, or `None`
+    /// when there were none.
+    #[must_use]
+    pub fn skipped_files_summary(&self) -> Option<String> {
+        let report = self.index_report.as_ref()?;
+        let files = |count: usize| {
+            let noun = if count == 1 { "file" } else { "files" };
+            (format_number(count as u64), noun)
+        };
+        let mut parts = Vec::new();
+        if report.failed_count > 0 {
+            let (count, noun) = files(report.failed_count);
+            parts.push(format!("{count} {noun} could not be indexed"));
+        }
+        if report.online_only_count > 0 {
+            let (count, noun) = files(report.online_only_count);
+            parts.push(format!("{count} online-only {noun} skipped"));
+        }
+        (!parts.is_empty()).then(|| parts.join(" · "))
+    }
+
+    /// Warning for a folder over the index size limit, or `None` when the whole
+    /// folder was covered.
+    #[must_use]
+    pub fn index_limit_notice(&self) -> Option<String> {
+        let report = self.index_report.as_ref().filter(|r| r.truncated)?;
+        let at_least = if report.scan_incomplete {
+            "at least "
+        } else {
+            ""
+        };
+        Some(format!(
+            "Indexed {} of {at_least}{} files (limit reached). To index the rest, exclude files with a .shaleignore file or add smaller subfolders instead.",
+            format_number(self.indexed_files as u64),
+            format_number(report.eligible_files as u64),
+        ))
+    }
+}
+
+/// Files processed so far by a folder index. `total` is `0` while the index is
+/// queued or still scanning the folder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KnowledgeIndexProgress {
+    pub done: usize,
+    pub total: usize,
+}
+
+impl KnowledgeIndexProgress {
+    /// Short status shown in place of the folder's file count.
+    #[must_use]
+    pub fn label(self) -> String {
+        if self.total == 0 {
+            "Preparing index".to_owned()
+        } else {
+            format!("Indexing {}/{}", self.done, self.total)
+        }
+    }
+}
+
+impl KnowledgeFolder {
+    /// Index size shown on the folder card, with semantic coverage when semantic
+    /// embeddings are configured.
+    #[must_use]
+    pub fn stats_label(&self) -> String {
+        let mut label = format!("{} files", self.indexed_files);
+        if self.chunk_count > 0 {
+            label.push_str(&format!(" · {} chunks", self.chunk_count));
+            if let Some(semantic) = self.semantic_chunk_count {
+                label.push_str(&format!(" · {semantic}/{} semantic", self.chunk_count));
+            }
+        }
+        label
+    }
 }
 
 /// Citation reference displayed as `[1]` pills and in the collapsible `Sources (N)` drawer.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KnowledgeCitation {
     pub index: usize,
+    /// Display name of the knowledge folder that `path` is relative to, or
+    /// `Web` for web citations.
+    pub folder_name: String,
     pub path: String,
-    pub line: usize,
+    /// 1-indexed inclusive line range covered by `excerpt`.
+    pub start_line: usize,
+    pub end_line: usize,
     pub excerpt: String,
+    /// Source page for web citations; `None` for local knowledge passages.
+    pub url: Option<String>,
+    pub file_status: KnowledgeFileStatus,
+}
+
+impl From<shale_core::KnowledgeCitation> for KnowledgeCitation {
+    fn from(citation: shale_core::KnowledgeCitation) -> Self {
+        Self {
+            index: citation.citation_index,
+            folder_name: citation.folder_name,
+            path: citation.relative_path,
+            start_line: citation.start_line,
+            end_line: citation.end_line,
+            excerpt: citation.excerpt,
+            url: citation.url,
+            file_status: citation.file_status,
+        }
+    }
+}
+
+impl KnowledgeCitation {
+    /// Notice for a file that is no longer the one the reply was based on.
+    #[must_use]
+    pub fn status_notice(&self) -> Option<&'static str> {
+        match self.file_status {
+            KnowledgeFileStatus::Unknown | KnowledgeFileStatus::Unchanged => None,
+            KnowledgeFileStatus::Changed => {
+                Some("File differs from the version used for this reply")
+            }
+            KnowledgeFileStatus::Missing => Some("File not found"),
+            KnowledgeFileStatus::FolderRemoved => Some("Folder is not in Local Knowledge"),
+        }
+    }
+
+    /// Formats the path and line range as `path:12` or `path:12-48`. A web
+    /// citation is just its page title.
+    #[must_use]
+    pub fn location(&self) -> String {
+        format!("{}{}", self.path, self.line_suffix())
+    }
+
+    /// Formats only the line range, as `:12` or `:12-48`. Empty for web pages.
+    #[must_use]
+    pub fn line_suffix(&self) -> String {
+        if self.url.is_some() {
+            String::new()
+        } else if self.start_line == self.end_line {
+            format!(":{}", self.start_line)
+        } else {
+            format!(":{}-{}", self.start_line, self.end_line)
+        }
+    }
 }
 
 /// Auto-computed semantic winner badges for a single Arena comparison column.
@@ -324,9 +656,27 @@ pub struct ArenaColumnBadges {
     pub highest_tps: bool,
 }
 
-/// Queued outgoing message awaiting a persisted conversation ID from [`CoreEvent::ConversationLoaded`].
+static NEXT_CREATE_CONVERSATION_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Allocates a process-wide unique request ID for [`AppCommand::CreateConversation`] so
+/// concurrent creates across multiple windows never collide.
+#[must_use]
+pub fn next_create_conversation_request_id() -> u64 {
+    NEXT_CREATE_CONVERSATION_REQUEST_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// A model together with the provider instance that serves it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ModelSelection {
+    pub(crate) provider_id: Option<ProviderId>,
+    pub(crate) provider: ProviderKind,
+    pub(crate) model_id: String,
+}
+
+/// Queued outgoing message awaiting its correlated [`CoreEvent::ConversationCreated`] event.
 #[derive(Debug, Clone)]
 pub struct PendingSend {
+    pub request_id: u64,
     pub content: String,
     pub attachments: Vec<Attachment>,
     pub provider_id: Option<ProviderId>,
@@ -334,6 +684,89 @@ pub struct PendingSend {
     pub model_id: String,
     pub params: ModelParams,
     pub use_knowledge: bool,
+    /// Knowledge folder choices of the blank chat the message was sent from.
+    pub knowledge_overrides: HashMap<String, bool>,
+}
+
+/// Resolved first-message dispatch produced when a window's correlated
+/// [`CoreEvent::ConversationCreated`] arrives.
+#[derive(Debug, Clone)]
+pub struct PendingSendDispatch {
+    pub conversation_id: ConversationId,
+    pub parent_id: Option<MessageId>,
+    pub pending: PendingSend,
+}
+
+/// Conversation action that calls the active model outside the composer's own send path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaidAction {
+    Regenerate,
+    Continue,
+    CompactBranch,
+    RegenerateTitle,
+}
+
+impl PaidAction {
+    /// Button label that confirms the action from the over-budget banner.
+    #[must_use]
+    pub const fn confirm_label(self) -> &'static str {
+        match self {
+            Self::Regenerate => "Regenerate anyway",
+            Self::Continue => "Continue anyway",
+            Self::CompactBranch => "Compact anyway",
+            Self::RegenerateTitle => "Retitle anyway",
+        }
+    }
+
+    /// Notice title shown when the held action is dropped before the user confirms it.
+    #[must_use]
+    pub const fn dropped_title(self) -> &'static str {
+        match self {
+            Self::Regenerate => "Regenerate Cancelled",
+            Self::Continue => "Continue Cancelled",
+            Self::CompactBranch => "Compact Cancelled",
+            Self::RegenerateTitle => "Retitle Cancelled",
+        }
+    }
+}
+
+/// Command held back by the over-budget confirmation, replayed unchanged once confirmed.
+///
+/// The other fields record what the command was built from. It is only valid while they still
+/// match the UI state, so a confirmation never bills a model or branch the user has left.
+#[derive(Debug, Clone)]
+pub struct PendingPaidCommand {
+    pub action: PaidAction,
+    pub conversation_id: ConversationId,
+    pub active_leaf: Option<MessageId>,
+    pub provider_id: Option<ProviderId>,
+    pub provider: ProviderKind,
+    pub model_id: String,
+    pub params: ModelParams,
+    pub use_knowledge: bool,
+    /// Model that `command` will be billed for, as named in the question. It can differ from
+    /// `model_id`, see [`AutoTitleMode::title_model_id`].
+    pub billed_model_id: Option<String>,
+    pub command: AppCommand,
+}
+
+/// Quick Ask request waiting for the over-budget confirmation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuickAskPaidAction {
+    /// Stream the answer in place inside the Quick Ask card.
+    Ask,
+    /// Open a full chat that streams a fresh answer.
+    OpenInChat,
+}
+
+/// Conversation branch that the next Arena runs continue, chosen with "Arena from here".
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ArenaBranchPoint {
+    pub conversation_id: ConversationId,
+    /// Last message sent to the models before the Arena prompt.
+    pub leaf_id: MessageId,
+    pub title: String,
+    pub message_count: usize,
 }
 
 /// Top-level workspace mode shown in the title bar segmented switcher.
@@ -526,6 +959,12 @@ impl FrameTimingTracker {
         }
     }
 
+    /// Forgets the previous frame but keeps the samples, so that the time without frames
+    /// that follows is not measured as one slow frame.
+    pub fn pause(&mut self) {
+        self.last_frame_at = None;
+    }
+
     /// Clears all buffered frame samples and resets timing state.
     pub fn reset(&mut self) {
         self.len = 0;
@@ -645,6 +1084,8 @@ pub struct ModelPickerOption {
     pub display_name: String,
     pub is_configured: bool,
     pub status_label: &'static str,
+    /// Image input support, or `None` when unknown.
+    pub supports_vision: Option<bool>,
 }
 
 /// Ephemeral state for the Spotlight-style Quick Ask overlay or dedicated window.
@@ -663,9 +1104,29 @@ pub struct QuickAskState {
     pub latency: Option<ResponseLatency>,
     pub usage: Option<TokenUsage>,
     pub response_status: Option<MessageStatus>,
+    /// Request this window is waiting on. Unique only together with
+    /// [`ShaleUiState::window_id`], because every window counts from 1.
     pub active_request_id: Option<u64>,
+    /// Request the user stopped, whose last held-back text may still arrive.
+    pub stopped_request_id: Option<u64>,
     pub next_request_id: u64,
     pub error: Option<String>,
+    /// Request held until the user confirms spending past the monthly budget.
+    pub pending_over_budget_confirm: Option<QuickAskPaidAction>,
+}
+
+/// Puts `added` below an unsent `draft`, so neither text is lost. Text that is already there
+/// is not repeated.
+#[must_use]
+pub fn join_drafts(draft: &str, added: &str) -> String {
+    let separator_and_added = format!("\n\n{added}");
+    if draft.trim().is_empty() || draft == added {
+        added.to_owned()
+    } else if draft.ends_with(&separator_and_added) {
+        draft.to_owned()
+    } else {
+        format!("{draft}{separator_and_added}")
+    }
 }
 
 impl QuickAskState {
@@ -677,6 +1138,26 @@ impl QuickAskState {
         self.latency = None;
         self.usage = None;
         self.response_status = None;
+        self.stopped_request_id = None;
+    }
+
+    /// Returns `true` when `prompt` is the question that the current answer state belongs to,
+    /// however far that answer got.
+    #[must_use]
+    pub fn was_asked(&self, prompt: &str) -> bool {
+        self.answered_prompt.as_deref().map(str::trim) == Some(prompt.trim())
+    }
+
+    /// The question whose answer (finished, partial or failed) the card shows right now. The
+    /// input may already hold something else, because edits do not interrupt a running answer.
+    #[must_use]
+    pub fn question_on_screen(&self) -> Option<&str> {
+        let shows_answer = self.is_streaming
+                || !self.response.trim().is_empty()
+                || self.error.is_some()
+                // A reply blocked before any text still shows its notice.
+                || matches!(self.response_status, Some(MessageStatus::EndedEarly(_)));
+        self.answered_prompt.as_deref().filter(|_| shows_answer)
     }
 
     /// Returns `true` only when the current response is a cleanly completed answer
@@ -689,7 +1170,7 @@ impl QuickAskState {
             && self.error.is_none()
             && self.response_status == Some(MessageStatus::Complete)
             && !self.response.trim().is_empty()
-            && self.answered_prompt.as_deref().map(str::trim) == Some(trimmed)
+            && self.was_asked(trimmed)
     }
 }
 
@@ -709,8 +1190,10 @@ impl Default for QuickAskState {
             usage: None,
             response_status: None,
             active_request_id: None,
+            stopped_request_id: None,
             next_request_id: 1,
             error: None,
+            pending_over_budget_confirm: None,
         }
     }
 }
@@ -724,6 +1207,12 @@ pub const TOAST_ERROR_DURATION_MS: u64 = 15_000;
 /// Fallback timeout for in-progress keyed toasts (e.g. model refresh) if no resolution arrives.
 pub const TOAST_PROGRESS_DURATION_MS: u64 = 15_000;
 
+/// Toast key prefix of startup notices whose dismissal is recorded.
+const ACKNOWLEDGED_NOTICE_KEY_PREFIX: &str = "acknowledged-startup-notice:";
+
+/// Correlation key of the sticky notice that knowledge excerpts leave this device.
+const KNOWLEDGE_DISCLOSURE_TOAST_KEY: &str = "knowledge-disclosure";
+
 /// Returns the default auto-dismiss duration in milliseconds for a notification level.
 #[must_use]
 pub const fn default_toast_duration_ms(level: NotificationLevel) -> u64 {
@@ -732,6 +1221,22 @@ pub const fn default_toast_duration_ms(level: NotificationLevel) -> u64 {
         NotificationLevel::Warning => TOAST_WARNING_DURATION_MS,
         NotificationLevel::Error => TOAST_ERROR_DURATION_MS,
     }
+}
+
+/// Correlation key of the toast that shows how far a chat import is.
+const IMPORT_PROGRESS_TOAST_KEY: &str = "import-progress";
+
+/// Whether the engine sent this notification while an import is running.
+fn is_import_progress_title(title: &str) -> bool {
+    title.starts_with("Importing ") && title.ends_with(" Export")
+}
+
+/// Whether the engine sent this notification at the end of a chat import.
+fn is_import_result_title(title: &str) -> bool {
+    matches!(
+        title.strip_prefix("ChatGPT ").unwrap_or(title),
+        "Import Complete" | "Import Cancelled" | "Import Failed"
+    )
 }
 
 /// Transient toast notification displayed in the floating notification stack.
@@ -751,10 +1256,28 @@ pub struct ToastMessage {
     pub paused: bool,
 }
 
+/// Unsent composer contents set aside while Edit & Branch borrows the shared composer.
+#[derive(Debug, Clone, Default)]
+struct ComposerDraft {
+    text: String,
+    attachments: Vec<Attachment>,
+    /// See [`ShaleUiState::composer_draft_model`].
+    model: Option<ModelSelection>,
+    /// `@url` pages still loading for this draft; see [`ShaleUiState::pending_url_fetches`].
+    pending_url_fetches: Vec<String>,
+    /// MCP requests made for this draft whose replies have not arrived yet.
+    pending_mcp_requests: Vec<PendingMcpRequest>,
+    /// Images still being converted; see [`ShaleUiState::pending_image_conversions`].
+    pending_image_conversions: Vec<AttachmentId>,
+}
+
 /// Side effects requested by [`ShaleUiState::apply_core_event`] for the view layer.
 #[derive(Debug, Default)]
 pub struct CoreEventEffect {
     pub reset_scroller: Option<usize>,
+    /// True when the active conversation changed to a different thread or was closed/deleted,
+    /// signaling the view layer to clear per-conversation render and preview caches.
+    pub conversation_changed: bool,
     pub remeasure_row: Option<usize>,
     /// Additional active-timeline row indices to remeasure alongside [`Self::remeasure_row`]
     /// (for example when bounded citation eviction removes an earlier active row's citations
@@ -762,16 +1285,31 @@ pub struct CoreEventEffect {
     pub extra_remeasure_rows: Vec<usize>,
     pub scroll_to_end: bool,
     pub scroll_to_row: Option<usize>,
+    /// Message on an inactive branch that the view must ask the engine to reveal.
+    pub reveal_message: Option<(ConversationId, MessageId)>,
     pub imported_theme: Option<ShaleThemeTokens>,
-    pub apply_preferences_theme: Option<(String, bool, f32)>,
+    pub apply_preferences_theme: bool,
     pub sync_send_mode: Option<SendMode>,
     pub sync_monthly_budget: Option<f64>,
     pub sync_knowledge_embeddings: bool,
+    pub sync_web_search: bool,
     pub sync_provider_urls: bool,
+    pub sync_secret_store_placeholders: bool,
     pub sync_model_params: bool,
-    pub auto_approve_tool_call: Option<(ConversationId, MessageId, ToolCallId)>,
-    pub flush_pending_send: Option<ConversationId>,
+    pub flush_pending_send: Option<PendingSendDispatch>,
+    /// Entry of [`ShaleUiState::failed_sends`] the view may put back into the composer, provided
+    /// the composer (whose text only the view can read) is still empty.
+    pub restore_failed_send: Option<u64>,
+    /// Folder choices made before the conversation existed, to persist for it now.
+    pub persist_knowledge_overrides: Option<(ConversationId, HashMap<String, bool>)>,
     pub open_quick_ask: bool,
+    /// The open conversation changed in storage and must be loaded again.
+    pub reload_conversation: Option<ConversationId>,
+    /// Send [`ShaleUiState::repeat_global_search`], whose results can now be complete.
+    pub repeat_global_search: bool,
+    /// Text the composer must show because the event ended Edit & Branch mode. The matching
+    /// attachments are already back in [`ShaleUiState::composer_attachments`].
+    pub restore_composer_text: Option<String>,
 }
 
 impl CoreEventEffect {
@@ -874,11 +1412,125 @@ struct ActivePathCache {
     first_pending_tool_call: Option<(MessageId, ToolCallId)>,
     active_usage: TokenUsage,
     active_cost_usd: f64,
+    /// Estimate of the path without [`Self::history_images`].
     history_tokens: usize,
+    /// Images on the path that are sent as pixels. Their cost depends on the selected model.
+    history_images: Vec<AttachmentId>,
+    /// Message last known to be generating anywhere in the tree, on or off the active path.
+    /// Readers must re-check its status, which changes in place without a rebuild.
+    generating_message_id: Option<MessageId>,
+    /// Row whose sibling group contains the generating branch, when that branch is not the
+    /// one being viewed.
+    generating_branch_row: Option<usize>,
+    streaming_tokens: Option<StreamingTokenEstimate>,
+    streaming_token_scans: u64,
     rebuild_count: u64,
 }
 
+/// Running token estimate of the message currently receiving stream deltas, so each delta
+/// updates [`ActivePathCache::history_tokens`] in `O(|delta|)` instead of rescanning the message.
+#[derive(Debug, Clone, Copy)]
+struct StreamingTokenEstimate {
+    message_id: MessageId,
+    content: TokenEstimator,
+    reasoning: TokenEstimator,
+}
+
+impl StreamingTokenEstimate {
+    fn scan(msg: &Message) -> Self {
+        Self {
+            message_id: msg.id,
+            content: TokenEstimator::from_text(&msg.content),
+            reasoning: TokenEstimator::from_text(msg.reasoning.as_deref().unwrap_or_default()),
+        }
+    }
+
+    /// Whether this estimate still describes `msg`. The length checks catch text added or
+    /// removed outside the delta path (`active_tree` is public) without rescanning it.
+    fn matches(&self, msg: &Message) -> bool {
+        self.message_id == msg.id
+            && msg.status == MessageStatus::Streaming
+            && self.content.byte_len() == msg.content.len()
+            && self.reasoning.byte_len() == msg.reasoning.as_deref().map_or(0, str::len)
+    }
+
+    fn tokens(&self) -> usize {
+        self.content
+            .tokens()
+            .saturating_add(self.reasoning.tokens())
+    }
+}
+
 impl ActivePathCache {
+    /// Records `message_id` as generating and, if it is off the active path, finds the row
+    /// where its branch leaves the path by walking up its ancestors in `O(depth)` time.
+    fn track_generating_message(&mut self, tree: &ConversationTree, message_id: MessageId) {
+        self.generating_message_id = Some(message_id);
+        self.generating_branch_row = None;
+        if self.row_index_by_id.contains_key(&message_id) {
+            return;
+        }
+        let mut cursor = message_id;
+        for _ in 0..tree.len() {
+            let Some(msg) = tree.get(cursor) else {
+                return;
+            };
+            let sibling_row = match msg.parent_id {
+                // A different root: the branches split at the first row.
+                None => Some(0),
+                Some(parent_id) => self.row_index_by_id.get(&parent_id).map(|row| row + 1),
+            };
+            if let Some(row) = sibling_row {
+                self.generating_branch_row = (row < self.nodes.len()).then_some(row);
+                return;
+            }
+            let Some(parent_id) = msg.parent_id else {
+                return;
+            };
+            cursor = parent_id;
+        }
+    }
+
+    /// Appends a stream delta to `msg`, an active-path message already counted in
+    /// `history_tokens`, and applies the resulting token change.
+    ///
+    /// The first delta scans the existing message once; later ones only scan the delta.
+    fn append_stream_delta(
+        &mut self,
+        msg: &mut Message,
+        text_delta: &str,
+        reasoning_delta: Option<&str>,
+    ) {
+        let mut estimate = match self.streaming_tokens.take() {
+            Some(estimate) if estimate.matches(msg) => estimate,
+            _ => {
+                self.streaming_token_scans = self.streaming_token_scans.saturating_add(1);
+                // Entering `Streaming` can itself change the estimate, because reasoning
+                // only counts while a message is in flight.
+                let before = estimate_message_tokens(msg);
+                msg.status = MessageStatus::Streaming;
+                self.replace_history_tokens(before, estimate_message_tokens(msg));
+                StreamingTokenEstimate::scan(msg)
+            }
+        };
+
+        let before = estimate.tokens();
+        append_delta_text(msg, text_delta, reasoning_delta);
+        estimate.content.push_str(text_delta);
+        estimate
+            .reasoning
+            .push_str(reasoning_delta.unwrap_or_default());
+        self.replace_history_tokens(before, estimate.tokens());
+        self.streaming_tokens = Some(estimate);
+    }
+
+    fn replace_history_tokens(&mut self, before: usize, after: usize) {
+        self.history_tokens = self
+            .history_tokens
+            .saturating_sub(before)
+            .saturating_add(after);
+    }
+
     fn is_fresh_for(&self, tree: Option<&ConversationTree>) -> bool {
         if !self.valid {
             return false;
@@ -903,6 +1555,10 @@ impl ActivePathCache {
         self.active_usage = TokenUsage::default();
         self.active_cost_usd = 0.0;
         self.history_tokens = 0;
+        self.history_images.clear();
+        self.generating_message_id = None;
+        self.generating_branch_row = None;
+        self.streaming_tokens = None;
 
         match tree {
             None => {
@@ -926,7 +1582,13 @@ impl ActivePathCache {
                 for (ix, msg) in path.into_iter().enumerate() {
                     self.history_tokens = self
                         .history_tokens
-                        .saturating_add(estimate_message_tokens(msg));
+                        .saturating_add(estimate_message_tokens_without_images(msg));
+                    self.history_images.extend(
+                        msg.attachments
+                            .iter()
+                            .filter(|attachment| inline_image_data(attachment).is_some())
+                            .map(|attachment| attachment.id),
+                    );
                     let (sibling_index, sibling_count, siblings) = t.sibling_slice(msg.id);
                     let prev_sibling_id = sibling_index
                         .checked_sub(1)
@@ -954,12 +1616,41 @@ impl ActivePathCache {
                     });
                     self.row_index_by_id.insert(msg.id, ix);
                 }
+
+                // The engine runs at most one stream per conversation, so the newest
+                // in-progress message is the live one.
+                if let Some(generating) = t
+                    .all_messages()
+                    .filter(|msg| msg.status.is_in_progress())
+                    .max_by_key(|msg| msg.created_at)
+                {
+                    self.track_generating_message(t, generating.id);
+                }
             }
+        }
+
+        let target_cap = self.nodes.len().max(64);
+        if self.nodes.capacity() > target_cap.saturating_mul(4) {
+            self.nodes.shrink_to(target_cap);
+        }
+        if self.row_index_by_id.capacity() > target_cap.saturating_mul(4) {
+            self.row_index_by_id.shrink_to(target_cap);
         }
 
         self.valid = true;
         self.rebuild_count = self.rebuild_count.saturating_add(1);
     }
+}
+
+/// Appends streamed text to `msg` and marks it as streaming.
+fn append_delta_text(msg: &mut Message, text_delta: &str, reasoning_delta: Option<&str>) {
+    msg.content.push_str(text_delta);
+    if let Some(reasoning_delta) = reasoning_delta {
+        msg.reasoning
+            .get_or_insert_with(String::new)
+            .push_str(reasoning_delta);
+    }
+    msg.status = MessageStatus::Streaming;
 }
 
 /// Cached immutable `Arc<str>` snapshots for a single Arena column so repeated frames
@@ -1036,6 +1727,17 @@ struct MessageTextEntry {
     content_len: usize,
     content_ptr: usize,
     dirty: bool,
+    /// Counts for `content`, computed when first requested and dropped when it changes.
+    counts: Option<MessageTextCounts>,
+    /// Artifacts in `content`, extracted when first requested and dropped when it changes.
+    artifacts: Option<Arc<[ArtifactRevision]>>,
+}
+
+/// Word and estimated token counts of one message body, shown in its hover badge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MessageTextCounts {
+    pub(crate) words: usize,
+    pub(crate) tokens: usize,
 }
 
 /// Bounded per-conversation cache of immutable `Arc<str>` snapshots for thread messages.
@@ -1045,13 +1747,17 @@ struct MessageTextCache {
     entries: HashMap<MessageId, MessageTextEntry>,
     order: VecDeque<MessageId>,
     allocations: u64,
+    count_scans: u64,
+    artifact_scans: u64,
 }
 
 impl MessageTextCache {
     fn clear(&mut self) {
         self.conversation_id = None;
         self.entries.clear();
+        self.entries.shrink_to_fit();
         self.order.clear();
+        self.order.shrink_to_fit();
     }
 
     fn sync_conversation(&mut self, conv_id: Option<ConversationId>) {
@@ -1086,6 +1792,8 @@ impl MessageTextCache {
             entry.content_len = len;
             entry.content_ptr = ptr;
             entry.dirty = false;
+            entry.counts = None;
+            entry.artifacts = None;
             self.allocations = self.allocations.saturating_add(1);
             return Arc::clone(&entry.content);
         }
@@ -1105,11 +1813,59 @@ impl MessageTextCache {
                 content_len: len,
                 content_ptr: ptr,
                 dirty: false,
+                counts: None,
+                artifacts: None,
             },
         );
         self.order.push_back(msg_id);
         self.allocations = self.allocations.saturating_add(1);
         shared
+    }
+
+    fn counts(
+        &mut self,
+        conv_id: Option<ConversationId>,
+        msg_id: MessageId,
+        content: &str,
+    ) -> MessageTextCounts {
+        // Refreshes the entry first, which drops counts of outdated text.
+        self.get_or_insert(conv_id, msg_id, content);
+        let cached = self.entries.get(&msg_id).and_then(|entry| entry.counts);
+        if let Some(counts) = cached {
+            return counts;
+        }
+        let counts = MessageTextCounts {
+            words: word_count(content),
+            tokens: estimate_tokens(content),
+        };
+        self.count_scans = self.count_scans.saturating_add(1);
+        if let Some(entry) = self.entries.get_mut(&msg_id) {
+            entry.counts = Some(counts);
+        }
+        counts
+    }
+
+    fn artifacts(
+        &mut self,
+        conv_id: Option<ConversationId>,
+        message: &Message,
+    ) -> Arc<[ArtifactRevision]> {
+        // Refreshes the entry first, which drops artifacts of outdated text.
+        self.get_or_insert(conv_id, message.id, &message.content);
+        let cached = self
+            .entries
+            .get(&message.id)
+            .and_then(|entry| entry.artifacts.clone());
+        if let Some(artifacts) = cached {
+            return artifacts;
+        }
+        let artifacts: Arc<[ArtifactRevision]> =
+            shale_core::extract_message_artifacts(message).into();
+        self.artifact_scans = self.artifact_scans.saturating_add(1);
+        if let Some(entry) = self.entries.get_mut(&message.id) {
+            entry.artifacts = Some(Arc::clone(&artifacts));
+        }
+        artifacts
     }
 }
 
@@ -1142,6 +1898,15 @@ pub enum SidebarDisplayRow {
     },
 }
 
+/// Why the sidebar has no conversation to list, so the view can explain the gap.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SidebarEmptyState {
+    /// The profile has no conversations yet.
+    NoConversations,
+    /// Conversations exist, but the sidebar filter matches none of their titles.
+    NoMatches,
+}
+
 /// Cached grouped/filtered sidebar display rows and visible conversation IDs.
 ///
 /// Keyed by [`ShaleUiState::sidebar_generation`] and cheap structural guards so
@@ -1159,6 +1924,8 @@ struct SidebarCache {
     search_query: String,
     rows: Arc<Vec<SidebarDisplayRow>>,
     visible_conversation_ids: Vec<ConversationId>,
+    /// Conversations that pass the filter, including those inside collapsed folders.
+    matched_conversation_count: usize,
     flat_to_display_row: Vec<usize>,
     rebuild_count: u64,
 }
@@ -1171,25 +1938,27 @@ impl SidebarCache {
             && self.folders_len == state.folders.len()
             && self.collapsed_folders_len == state.collapsed_folders.len()
             && self.creating_folder == state.creating_folder
-            && self.locale == state.ui_locale()
+            && self.locale == state.language
             && self.search_query == state.sidebar_search_query
     }
 
     fn rebuild_from(&mut self, state: &ShaleUiState) {
         let query = state.sidebar_search_query.trim().to_lowercase();
         let now = Utc::now();
-        let locale = state.ui_locale();
+        let locale = state.language;
 
         let mut pinned: Vec<usize> = Vec::new();
         let mut foldered: HashMap<FolderId, Vec<usize>> = HashMap::new();
         let mut today: Vec<usize> = Vec::new();
         let mut yesterday: Vec<usize> = Vec::new();
         let mut earlier: Vec<usize> = Vec::new();
+        let mut matched_conversation_count = 0usize;
 
         for (conv_idx, conv) in state.conversations.iter().enumerate() {
             if !query.is_empty() && !conv.title.to_lowercase().contains(&query) {
                 continue;
             }
+            matched_conversation_count += 1;
             if conv.pinned {
                 pinned.push(conv_idx);
             } else if let Some(fid) = conv.folder_id {
@@ -1328,16 +2097,18 @@ impl SidebarCache {
         self.search_query = state.sidebar_search_query.clone();
         self.rows = Arc::new(rows);
         self.visible_conversation_ids = visible_ids;
+        self.matched_conversation_count = matched_conversation_count;
         self.flat_to_display_row = flat_to_display;
         self.rebuild_count = self.rebuild_count.saturating_add(1);
     }
 }
 
-/// Cached bounded branch-map layout for the right Inspector panel.
+/// Cached whole-tree branch-map topology for the right Inspector panel.
 ///
-/// Keyed by [`ShaleUiState::branch_map_generation`] and active-tree identity so
-/// streaming token deltas do not walk `ConversationTree::subtree_map()` or allocate
-/// previews and child vectors every frame.
+/// Holds one row per message at every conversation size, so no turn or fork is ever
+/// left out; the Inspector virtualizes the rows and resolves preview text only for the
+/// visible ones. Keyed by [`ShaleUiState::branch_map_generation`] and active-tree
+/// identity so streaming token deltas do not walk the tree every frame.
 #[derive(Debug, Clone, Default)]
 struct BranchMapCache {
     valid: bool,
@@ -1345,15 +2116,25 @@ struct BranchMapCache {
     conversation_id: Option<ConversationId>,
     active_leaf: Option<MessageId>,
     tree_len: usize,
-    limit: usize,
-    nodes: Arc<Vec<shale_core::SubtreeNode>>,
+    rows: Arc<Vec<BranchMapRow>>,
+    active_leaf_row: Option<usize>,
     fork_count: usize,
     rebuild_count: u64,
 }
 
 impl BranchMapCache {
-    fn is_fresh_for(&self, state: &ShaleUiState, limit: usize) -> bool {
-        if !self.valid || self.generation != state.branch_map_generation || self.limit != limit {
+    fn clear(&mut self) {
+        self.valid = false;
+        self.conversation_id = None;
+        self.active_leaf = None;
+        self.tree_len = 0;
+        self.rows = Arc::new(Vec::new());
+        self.active_leaf_row = None;
+        self.fork_count = 0;
+    }
+
+    fn is_fresh_for(&self, state: &ShaleUiState) -> bool {
+        if !self.valid || self.generation != state.branch_map_generation {
             return false;
         }
         match state.active_tree.as_ref() {
@@ -1368,71 +2149,29 @@ impl BranchMapCache {
         }
     }
 
-    fn rebuild_from(&mut self, state: &ShaleUiState, limit: usize) {
-        let (nodes, forks) = match state.active_tree.as_ref() {
+    fn rebuild_from(&mut self, state: &ShaleUiState) {
+        let rows = match state.active_tree.as_ref() {
             None => {
                 self.conversation_id = None;
                 self.active_leaf = None;
                 self.tree_len = 0;
-                (Vec::new(), 0)
+                Vec::new()
             }
             Some(tree) => {
                 self.conversation_id = Some(tree.conversation().id);
                 self.active_leaf = tree.conversation().active_leaf;
                 self.tree_len = tree.len();
 
-                if tree.len() <= 200 {
-                    let mut nodes = tree.subtree_map();
-                    let forks = nodes
-                        .iter()
-                        .filter(|n| n.sibling_count > 1 && n.sibling_index > 0)
-                        .count();
-                    nodes.truncate(limit);
-                    (nodes, forks)
-                } else {
-                    let active_leaf = tree.conversation().active_leaf;
-                    let total = state.active_message_count();
-                    let start = total.saturating_sub(limit);
-                    let mut nodes = Vec::with_capacity(limit.min(total));
-                    let mut forks = 0usize;
-                    for (offset, row_ix) in (start..total).enumerate() {
-                        let Some(cached) = state.active_path_node(row_ix) else {
-                            continue;
-                        };
-                        let Some(msg) = tree.get(cached.message_id) else {
-                            continue;
-                        };
-                        let sib_idx = cached.sibling_index;
-                        let sib_total = cached.sibling_count;
-                        if sib_total > 1 {
-                            forks += sib_total - 1;
-                        }
-                        let preview = format_branch_preview(&msg.content, 56);
-                        nodes.push(shale_core::SubtreeNode {
-                            message_id: msg.id,
-                            parent_id: msg.parent_id,
-                            role: msg.role,
-                            preview,
-                            depth: offset.min(6),
-                            sibling_index: sib_idx,
-                            sibling_count: sib_total,
-                            is_on_active_path: true,
-                            is_active_leaf: active_leaf == Some(msg.id),
-                            model_id: msg.model_id.clone(),
-                            status: msg.status.clone(),
-                            children: tree.children_of(Some(msg.id)).to_vec(),
-                        });
-                    }
-                    (nodes, forks)
-                }
+                tree.branch_map_rows()
             }
         };
 
         self.valid = true;
         self.generation = state.branch_map_generation;
-        self.limit = limit;
-        self.nodes = Arc::new(nodes);
-        self.fork_count = forks;
+        self.active_leaf_row = rows.iter().position(|row| row.is_active_leaf);
+        // Every sibling after the first is one fork, wherever it sits in the tree.
+        self.fork_count = rows.iter().filter(|row| row.sibling_index > 0).count();
+        self.rows = Arc::new(rows);
         self.rebuild_count = self.rebuild_count.saturating_add(1);
     }
 }
@@ -1565,6 +2304,13 @@ impl ArtifactPaneState {
     }
 }
 
+/// Names of one indexed file, folded with [`fold_for_match`] for `@` mention filtering.
+#[derive(Debug, Clone)]
+struct IndexedFileMatchKeys {
+    relative_path: String,
+    folder_name: String,
+}
+
 /// Complete presentation state for [`crate::ShaleRootView`].
 #[derive(Debug, Clone)]
 pub struct ShaleUiState {
@@ -1579,9 +2325,7 @@ pub struct ShaleUiState {
     pub reduced_motion: bool,
     pub always_visible_focus_rings: bool,
     /// Interface language chosen in Settings.
-    pub language: LanguagePreference,
-    /// Locale negotiated from the operating system by the desktop binary.
-    pub system_locale: UiLocale,
+    pub language: UiLocale,
     pub show_perf_chip: bool,
     pub command_palette_open: bool,
     pub command_palette_query: String,
@@ -1593,14 +2337,24 @@ pub struct ShaleUiState {
     pub global_search_selected: usize,
     pub keyboard_cheatsheet_open: bool,
     pub quick_ask_open: bool,
+    /// Destructive action waiting for the user's answer in the confirmation dialog.
+    pub pending_delete: Option<PendingDelete>,
     pub slash_menu_open: bool,
     pub slash_menu_selected: usize,
     pub mention_menu_open: bool,
     pub mention_trigger: Option<MentionTrigger>,
     pub mention_selected: usize,
-    pub indexed_files: Vec<IndexedFileEntry>,
+    /// Written only by the [`CoreEvent::IndexedFilesLoaded`] reducer, which keeps
+    /// `indexed_file_match_keys` in step.
+    pub(crate) indexed_files: Vec<IndexedFileEntry>,
+    /// Folded names of `indexed_files`, index for index, computed once per load because
+    /// [`Self::mention_entries`] runs on every composer render.
+    indexed_file_match_keys: Vec<IndexedFileMatchKeys>,
     pub knowledge_preview_hits: Vec<KnowledgePreviewHit>,
     pub pending_url_fetches: Vec<String>,
+    /// Images pasted into the current composer contents that are still being converted to PNG,
+    /// by the id their attachment will have. Sending waits for them.
+    pub(crate) pending_image_conversions: Vec<AttachmentId>,
     pub preview_attachment_id: Option<AttachmentId>,
     pub in_chat_find_open: bool,
     pub in_chat_find_query: String,
@@ -1616,8 +2370,24 @@ pub struct ShaleUiState {
     pub search_query: String,
     pub search_hits: Vec<SearchHit>,
     pub search_elapsed_ms: u64,
+    /// Monotonic per-window sequence number of the latest Global Search request issued by this window.
+    pub search_request_seq: u64,
+    /// Highest Global Search request sequence applied to this window's search results.
+    pub last_applied_search_seq: u64,
+    /// Whether the engine's search index covers every message.
+    pub search_index_status: SearchIndexStatus,
+    /// Whether `search_hits` can lack messages because the search index was incomplete.
+    /// Stays set after the index is ready until the repeated search has answered.
+    pub search_results_incomplete: bool,
+    /// The search in flight repeats the shown one, so its answer keeps the selected hit.
+    search_is_repeat: bool,
     pub highlighted_message_id: Option<MessageId>,
     pub pending_scroll_message_id: Option<MessageId>,
+    /// Whether the reload may activate another branch to show `pending_scroll_message_id`.
+    ///
+    /// False when the message was on the active branch as the jump started. If it is not there
+    /// any more, the branch changed since (for example by a compaction) and that change stands.
+    pub pending_scroll_may_switch_branch: bool,
     pub is_dark: bool,
     pub active_theme_name: String,
     pub custom_themes: Vec<ShaleThemeTokens>,
@@ -1627,21 +2397,38 @@ pub struct ShaleUiState {
     pub line_height: f32,
     pub compact_density: bool,
     pub send_mode: SendMode,
+    /// Stable per-window scope identifier used to isolate window-local commands and results.
+    pub window_id: WindowId,
     /// When true (multi-window mode), ignores broadcast `ConversationLoaded` events for
     /// conversations this window did not explicitly request.
     pub multi_window_scoped: bool,
+    /// When true (secondary windows), the window takes over the app-wide theme that is already
+    /// applied instead of applying its own defaults, which would restyle every open window.
+    pub inherit_global_theme: bool,
     /// When true on a newly launched primary window, allows the first bootstrap
     /// `ConversationLoaded` event to populate `active_tree` once. Blank secondary
     /// windows keep this `false` so they never hijack clicks from another window.
     pub accept_initial_conversation: bool,
+    /// Set by the first `ConversationsLoaded` event. Until then an empty `conversations`
+    /// list means "still loading", not "this profile has no conversations".
+    pub conversations_loaded: bool,
     /// Tracks whether this window has already hydrated persisted preferences at least once,
     /// so subsequent `PreferencesLoaded` broadcasts do not clobber window-local pane collapse state.
     pub preferences_hydrated: bool,
     pub pending_conversation_id: Option<ConversationId>,
-    pub awaiting_new_conversation: bool,
+    /// Correlation token of the create this window will switch to once it succeeds. Cleared when
+    /// the user opens another chat first; sends in [`Self::pending_sends`] still go out, but
+    /// without switching the window.
+    pub pending_create_request_id: Option<u64>,
     pub auto_title_conversations: bool,
     pub auto_title_mode: AutoTitleMode,
     pub show_timestamps: bool,
+    /// Optional explicit timezone offset for message header timestamps.
+    ///
+    /// When `None` (default), message headers format timestamps in the system's
+    /// local timezone (`chrono::Local`). Setting a fixed offset enables deterministic
+    /// timezone rendering in tests and previews.
+    pub timestamp_offset: Option<FixedOffset>,
     pub update_check_status: Option<String>,
     pub update_check_result: Option<UpdateCheckStatus>,
     pub global_quick_ask_shortcut: String,
@@ -1655,6 +2442,12 @@ pub struct ShaleUiState {
     pub creating_folder: bool,
     pub renaming_folder_id: Option<FolderId>,
     pub active_thread_menu_id: Option<ConversationId>,
+    /// Message whose permanent deletion (with every reply below it) awaits confirmation.
+    pub pending_delete_message_id: Option<MessageId>,
+    /// Deletions confirmed in any window that the engine has not answered yet. Edits and
+    /// "Continue" wait for them, because the message these commands name may be about to
+    /// disappear.
+    pub deleting_messages: HashSet<(ConversationId, MessageId)>,
     pub renaming_conversation_id: Option<ConversationId>,
     pub active_tree: Option<ConversationTree>,
     pub active_provider_id: Option<ProviderId>,
@@ -1663,20 +2456,35 @@ pub struct ShaleUiState {
     pub model_params: ModelParams,
     pub models: Vec<ModelInfo>,
     pub models_by_provider_id: HashMap<ProviderId, Vec<ModelInfo>>,
+    /// Image support that providers reported in an earlier session, used until their model list
+    /// is loaded again.
+    pub saved_model_vision: HashMap<ProviderId, ModelVisionSupport>,
+    /// Models whose server refused tools. They may be in no loaded list.
+    pub tool_refusals: Vec<ToolRefusal>,
     pub providers: Vec<ProviderConfig>,
     pub configured_keys: Vec<ProviderKind>,
     pub configured_provider_ids: Vec<ProviderId>,
+    /// Providers whose key is held in memory only.
+    pub session_only_provider_ids: Vec<ProviderId>,
     pub discovered_runtimes: Vec<DiscoveredRuntimeSummary>,
     pub local_discovery_in_progress: bool,
     pub last_import_summary: Option<ImportSummary>,
     pub last_external_config_import: Option<(String, usize, usize)>,
+    /// A database restore waits for the next start.
+    pub database_restore_prepared: bool,
+    /// Backup that the user chose and has not confirmed yet.
+    pub database_restore_candidate: Option<String>,
     pub presets: Vec<AssistantPreset>,
     pub active_preset_id: Option<PresetId>,
     pub prompt_library: PromptLibrary,
     pub mcp_servers: Vec<(McpServerConfig, McpServerStatus)>,
     pub mcp_tools: Vec<McpToolSpec>,
+    pub mcp_catalog: McpCatalog,
+    pub pending_mcp_requests: Vec<PendingMcpRequest>,
     pub mcp_enabled_in_composer: bool,
     pub mcp_previously_enabled_servers: HashSet<String>,
+    /// Tools shown as always allowed. For display only: this copy can be out of
+    /// date, so the engine alone decides whether a call may run without asking.
     pub always_allow_tools: HashSet<String>,
     pub expanded_reasoning: HashSet<MessageId>,
     pub expanded_tool_outputs: HashSet<ToolCallId>,
@@ -1685,7 +2493,23 @@ pub struct ShaleUiState {
     pub expanded_sources: HashSet<MessageId>,
     pub knowledge_rag_enabled: bool,
     pub knowledge_embeddings: shale_core::KnowledgeEmbeddingConfig,
+    pub web_search: shale_core::WebSearchConfig,
+    /// Search backends with a stored API key.
+    pub web_search_keys: Vec<shale_core::WebSearchBackend>,
+    /// The backends of `web_search_keys` whose key is held in memory only.
+    pub session_only_web_search_keys: Vec<shale_core::WebSearchBackend>,
     pub knowledge_folders: Vec<KnowledgeFolder>,
+    /// Dropped folders waiting for the user to confirm them, oldest first.
+    pub pending_folder_proposals: Vec<shale_core::KnowledgeFolderProposal>,
+    /// Queued and running folder indexes by folder id.
+    pub knowledge_index_progress: HashMap<String, KnowledgeIndexProgress>,
+    /// Knowledge folder ids whose list of skipped files is open in Settings.
+    pub expanded_knowledge_reports: HashSet<String>,
+    /// Per-conversation folder choices by folder ID. Folders without an entry
+    /// follow [`KnowledgeFolder::enabled`].
+    pub conversation_knowledge_overrides: HashMap<ConversationId, HashMap<String, bool>>,
+    /// Folder choices for a new chat that has no persisted conversation yet.
+    pub draft_knowledge_overrides: HashMap<String, bool>,
     pub message_citations: HashMap<MessageId, Vec<KnowledgeCitation>>,
     /// Owning conversation for each cached citation entry so `ConversationDeleted` can prune
     /// inactive conversations' citations without loading their message trees.
@@ -1696,9 +2520,16 @@ pub struct ShaleUiState {
     pub copied_plain_message_id: Option<MessageId>,
     pub editing_message_id: Option<MessageId>,
     pub composer_attachments: Vec<Attachment>,
+    /// Draft replaced by [`Self::begin_message_edit`], restored by [`Self::end_message_edit`].
+    stashed_composer_draft: Option<ComposerDraft>,
+    /// Model the restored draft in the composer was written for. It applies to that one message
+    /// and never changes the window's own model. Read it through [`Self::composer_model`].
+    pub(crate) composer_draft_model: Option<ModelSelection>,
     pub arena_session: Option<ArenaSession>,
     pub arena_slots: Vec<ArenaTarget>,
     pub arena_slots_customized: bool,
+    /// Branch the next run continues, or `None` to send the prompt on its own.
+    pub arena_branch_point: Option<ArenaBranchPoint>,
     pub arena_sync_scroll: bool,
     pub arena_diff_mode: bool,
     pub model_picker_target: Option<ModelPickerTarget>,
@@ -1709,12 +2540,30 @@ pub struct ShaleUiState {
     pub cost_summaries: HashMap<CostPeriod, CostSummary>,
     pub monthly_cost_summary: CostSummary,
     pub cost_period: CostPeriod,
+    /// Spend over time per period, made once per update so that drawing it is cheap.
+    pub usage_charts: HashMap<CostPeriod, Arc<UsageChart>>,
+    /// Periods whose latest request failed.
+    pub usage_failures: HashSet<CostPeriod>,
+    /// Period this window asked for and has no answer to yet.
+    awaited_usage_period: Option<CostPeriod>,
+    /// Whether the chart's figures are also listed as text.
+    pub usage_table_open: bool,
+    /// Providers whose model rows are hidden in the Usage & Cost table.
+    pub collapsed_usage_providers: HashSet<ProviderKind>,
     pub monthly_budget_usd: f64,
     pub budget_warning_pct: f64,
+    /// Seconds a chat request may wait for response headers before it fails.
+    pub response_header_timeout_secs: u32,
     pub confirm_over_budget_send: bool,
     pub context_budget_popover_open: bool,
     pub pending_over_budget_confirm: bool,
+    /// A send was held because the active model is known not to accept the staged images.
+    pub pending_text_only_images_confirm: bool,
     pub pending_arena_over_budget_confirm: bool,
+    /// Regenerate, Continue, compaction, or retitle command awaiting over-budget confirmation.
+    pub pending_paid_command: Option<PendingPaidCommand>,
+    /// Column whose retry the over-budget confirmation is about, or `None` for a whole run.
+    pub pending_arena_retry_column: Option<usize>,
     pub compaction_in_progress: bool,
     pub compacting_conversation_id: Option<ConversationId>,
     pub perf: PerfMetrics,
@@ -1723,13 +2572,19 @@ pub struct ShaleUiState {
     pub standalone_quick_ask: bool,
     pub local_ollama_detected: bool,
     pub secret_store_volatile: bool,
-    pub pending_send: Option<PendingSend>,
+    /// First messages waiting for their conversation to be created, matched by `request_id`.
+    pub pending_sends: Vec<PendingSend>,
+    /// First messages whose create failed, kept until the user restores or discards them.
+    pub failed_sends: Vec<PendingSend>,
     next_toast_id: u64,
     sidebar_generation: u64,
     branch_map_generation: u64,
+    context_gauge: ContextGauge,
     active_path_cache: RefCell<ActivePathCache>,
     arena_text_cache: RefCell<ArenaTextCache>,
     message_text_cache: RefCell<MessageTextCache>,
+    /// Same as `message_text_cache`, for the reasoning text of messages.
+    reasoning_text_cache: RefCell<MessageTextCache>,
     sidebar_cache: RefCell<SidebarCache>,
     branch_map_cache: RefCell<BranchMapCache>,
 }
@@ -1749,8 +2604,7 @@ impl Default for ShaleUiState {
             inspector_system_prompt_open: false,
             reduced_motion: false,
             always_visible_focus_rings: false,
-            language: LanguagePreference::System,
-            system_locale: UiLocale::En,
+            language: UiLocale::En,
             show_perf_chip: false,
             command_palette_open: false,
             command_palette_query: String::new(),
@@ -1762,14 +2616,17 @@ impl Default for ShaleUiState {
             global_search_selected: 0,
             keyboard_cheatsheet_open: false,
             quick_ask_open: false,
+            pending_delete: None,
             slash_menu_open: false,
             slash_menu_selected: 0,
             mention_menu_open: false,
             mention_trigger: None,
             mention_selected: 0,
             indexed_files: Vec::new(),
+            indexed_file_match_keys: Vec::new(),
             knowledge_preview_hits: Vec::new(),
             pending_url_fetches: Vec::new(),
+            pending_image_conversions: Vec::new(),
             preview_attachment_id: None,
             in_chat_find_open: false,
             in_chat_find_query: String::new(),
@@ -1782,8 +2639,14 @@ impl Default for ShaleUiState {
             search_query: String::new(),
             search_hits: Vec::new(),
             search_elapsed_ms: 0,
+            search_request_seq: 0,
+            last_applied_search_seq: 0,
+            search_index_status: SearchIndexStatus::Ready,
+            search_results_incomplete: false,
+            search_is_repeat: false,
             highlighted_message_id: None,
             pending_scroll_message_id: None,
+            pending_scroll_may_switch_branch: false,
             is_dark: true,
             active_theme_name: "Shale Dark".into(),
             custom_themes: Vec::new(),
@@ -1793,14 +2656,18 @@ impl Default for ShaleUiState {
             line_height: 1.55,
             compact_density: false,
             send_mode: SendMode::EnterSends,
+            window_id: WindowId::new(),
             multi_window_scoped: false,
+            inherit_global_theme: false,
             accept_initial_conversation: false,
+            conversations_loaded: false,
             preferences_hydrated: false,
             pending_conversation_id: None,
-            awaiting_new_conversation: false,
+            pending_create_request_id: None,
             auto_title_conversations: true,
             auto_title_mode: AutoTitleMode::ActiveModel,
             show_timestamps: true,
+            timestamp_offset: None,
             update_check_status: None,
             update_check_result: None,
             global_quick_ask_shortcut: DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT.into(),
@@ -1814,6 +2681,8 @@ impl Default for ShaleUiState {
             creating_folder: false,
             renaming_folder_id: None,
             active_thread_menu_id: None,
+            pending_delete_message_id: None,
+            deleting_messages: HashSet::new(),
             renaming_conversation_id: None,
             active_tree: None,
             active_provider_id: None,
@@ -1822,18 +2691,25 @@ impl Default for ShaleUiState {
             model_params: ModelParams::default(),
             models: builtin_model_catalog(),
             models_by_provider_id: HashMap::new(),
+            saved_model_vision: HashMap::new(),
+            tool_refusals: Vec::new(),
             providers: ProviderConfig::default_configs(),
             configured_keys: Vec::new(),
             configured_provider_ids: Vec::new(),
+            session_only_provider_ids: Vec::new(),
             discovered_runtimes: Vec::new(),
             local_discovery_in_progress: false,
             last_import_summary: None,
             last_external_config_import: None,
+            database_restore_prepared: false,
+            database_restore_candidate: None,
             presets,
             active_preset_id,
             prompt_library: PromptLibrary::with_defaults(),
             mcp_servers: Vec::new(),
             mcp_tools: Vec::new(),
+            mcp_catalog: McpCatalog::default(),
+            pending_mcp_requests: Vec::new(),
             mcp_enabled_in_composer: true,
             mcp_previously_enabled_servers: HashSet::new(),
             always_allow_tools: HashSet::new(),
@@ -1843,7 +2719,15 @@ impl Default for ShaleUiState {
             expanded_sources: HashSet::new(),
             knowledge_rag_enabled: true,
             knowledge_embeddings: shale_core::KnowledgeEmbeddingConfig::default(),
+            web_search: shale_core::WebSearchConfig::default(),
+            web_search_keys: Vec::new(),
+            session_only_web_search_keys: Vec::new(),
             knowledge_folders: Vec::new(),
+            pending_folder_proposals: Vec::new(),
+            knowledge_index_progress: HashMap::new(),
+            expanded_knowledge_reports: HashSet::new(),
+            conversation_knowledge_overrides: HashMap::new(),
+            draft_knowledge_overrides: HashMap::new(),
             message_citations: HashMap::new(),
             message_citation_conversations: HashMap::new(),
             message_citation_order: VecDeque::new(),
@@ -1851,9 +2735,12 @@ impl Default for ShaleUiState {
             copied_plain_message_id: None,
             editing_message_id: None,
             composer_attachments: Vec::new(),
+            stashed_composer_draft: None,
+            composer_draft_model: None,
             arena_session: None,
             arena_slots: Vec::new(),
             arena_slots_customized: false,
+            arena_branch_point: None,
             arena_sync_scroll: true,
             arena_diff_mode: false,
             model_picker_target: None,
@@ -1864,12 +2751,21 @@ impl Default for ShaleUiState {
             cost_summaries: HashMap::new(),
             monthly_cost_summary: CostSummary::default(),
             cost_period: CostPeriod::Last30Days,
+            usage_charts: HashMap::new(),
+            usage_failures: HashSet::new(),
+            awaited_usage_period: None,
+            usage_table_open: false,
+            collapsed_usage_providers: HashSet::new(),
             monthly_budget_usd: 25.0,
             budget_warning_pct: 80.0,
+            response_header_timeout_secs: shale_core::DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS,
             confirm_over_budget_send: false,
             context_budget_popover_open: false,
             pending_over_budget_confirm: false,
+            pending_text_only_images_confirm: false,
             pending_arena_over_budget_confirm: false,
+            pending_paid_command: None,
+            pending_arena_retry_column: None,
             compaction_in_progress: false,
             compacting_conversation_id: None,
             perf: PerfMetrics::default(),
@@ -1878,13 +2774,16 @@ impl Default for ShaleUiState {
             standalone_quick_ask: false,
             local_ollama_detected: false,
             secret_store_volatile: false,
-            pending_send: None,
+            pending_sends: Vec::new(),
+            failed_sends: Vec::new(),
             next_toast_id: 1,
             sidebar_generation: 1,
             branch_map_generation: 1,
+            context_gauge: ContextGauge::default(),
             active_path_cache: RefCell::new(ActivePathCache::default()),
             arena_text_cache: RefCell::new(ArenaTextCache::default()),
             message_text_cache: RefCell::new(MessageTextCache::default()),
+            reasoning_text_cache: RefCell::new(MessageTextCache::default()),
             sidebar_cache: RefCell::new(SidebarCache::default()),
             branch_map_cache: RefCell::new(BranchMapCache::default()),
         };
@@ -1894,9 +2793,10 @@ impl Default for ShaleUiState {
 }
 
 impl ShaleUiState {
-    /// Clears cached `Arc<str>` snapshots for thread message bodies.
+    /// Clears cached `Arc<str>` snapshots for thread message bodies and reasoning.
     pub fn invalidate_message_text_cache(&mut self) {
         self.message_text_cache.get_mut().clear();
+        self.reasoning_text_cache.get_mut().clear();
     }
 
     fn mark_message_text_dirty(&mut self, msg_id: MessageId) {
@@ -1911,6 +2811,59 @@ impl ShaleUiState {
         self.message_text_cache
             .borrow_mut()
             .get_or_insert(conv_id, msg_id, content)
+    }
+
+    /// Returns the word and token counts of message `msg_id` on the active conversation,
+    /// scanning `content` only when it changed since the last call.
+    #[must_use]
+    pub(crate) fn message_text_counts(
+        &self,
+        msg_id: MessageId,
+        content: &str,
+    ) -> MessageTextCounts {
+        let conv_id = self.active_tree.as_ref().map(|t| t.conversation().id);
+        self.message_text_cache
+            .borrow_mut()
+            .counts(conv_id, msg_id, content)
+    }
+
+    /// Returns the artifacts in `message` on the active conversation, extracting them only when
+    /// its content changed since the last call.
+    #[must_use]
+    pub(crate) fn message_artifacts_shared(&self, message: &Message) -> Arc<[ArtifactRevision]> {
+        let conv_id = self.active_tree.as_ref().map(|t| t.conversation().id);
+        self.message_text_cache
+            .borrow_mut()
+            .artifacts(conv_id, message)
+    }
+
+    /// Returns a cached `Arc<str>` snapshot of the reasoning text of message `msg_id` on the
+    /// active conversation, like [`Self::message_content_shared`] does for the body.
+    #[must_use]
+    pub(crate) fn message_reasoning_shared(&self, msg_id: MessageId, reasoning: &str) -> Arc<str> {
+        let conv_id = self.active_tree.as_ref().map(|t| t.conversation().id);
+        self.reasoning_text_cache
+            .borrow_mut()
+            .get_or_insert(conv_id, msg_id, reasoning)
+    }
+
+    /// How often visible messages were worked through, for tests of repeated renders:
+    /// `[body copies, count scans, artifact scans, reasoning copies]`.
+    #[cfg(test)]
+    pub(crate) fn message_text_work(&self) -> [u64; 4] {
+        let body = self.message_text_cache.borrow();
+        [
+            body.allocations,
+            body.count_scans,
+            body.artifact_scans,
+            self.reasoning_text_cache.borrow().allocations,
+        ]
+    }
+
+    /// Number of times the token counts of the next request were worked out.
+    #[cfg(test)]
+    pub(crate) fn next_turn_computations(&self) -> u64 {
+        self.context_gauge.computations()
     }
 
     /// Number of times a thread message body `Arc<str>` snapshot was allocated (diagnostic/test metric).
@@ -2030,6 +2983,18 @@ impl ShaleUiState {
         self.invalidate_branch_map_cache();
     }
 
+    fn count_added_message(&mut self, conversation_id: ConversationId) {
+        if let Some(summary) = self
+            .conversations
+            .iter_mut()
+            .find(|c| c.id == conversation_id)
+        {
+            summary.message_count += 1;
+            summary.updated_at = Utc::now();
+            self.bump_sidebar_generation();
+        }
+    }
+
     /// Increments the sidebar generation counter and marks the grouped sidebar cache dirty.
     pub fn bump_sidebar_generation(&mut self) {
         self.sidebar_generation = self.sidebar_generation.saturating_add(1);
@@ -2056,6 +3021,22 @@ impl ShaleUiState {
         Arc::clone(&self.sidebar_cache.borrow().rows)
     }
 
+    /// Returns why the sidebar lists no conversations, or `None` when it has some to show.
+    ///
+    /// Counts matches rather than display rows: folder rows stay visible while filtering, and
+    /// a match inside a collapsed folder is reachable even though it has no row of its own.
+    #[must_use]
+    pub fn sidebar_empty_state(&self) -> Option<SidebarEmptyState> {
+        if self.conversations.is_empty() {
+            return self
+                .conversations_loaded
+                .then_some(SidebarEmptyState::NoConversations);
+        }
+        self.ensure_sidebar_cache();
+        (self.sidebar_cache.borrow().matched_conversation_count == 0)
+            .then_some(SidebarEmptyState::NoMatches)
+    }
+
     /// Maps a flat keyboard-navigation conversation index to its row index in [`Self::sidebar_display_rows`].
     #[must_use]
     pub fn sidebar_display_row_for_flat_index(&self, flat_index: usize) -> Option<usize> {
@@ -2079,21 +3060,60 @@ impl ShaleUiState {
         self.branch_map_cache.get_mut().valid = false;
     }
 
+    /// Drops the cached inspector branch-map nodes immediately (used when switching or
+    /// closing conversations so old `SubtreeNode` allocations are not retained while the
+    /// inspector is closed).
+    pub fn clear_branch_map_cache(&mut self) {
+        self.branch_map_generation = self.branch_map_generation.saturating_add(1);
+        self.branch_map_cache.get_mut().clear();
+    }
+
+    /// Clears per-conversation disclosure sets, stale in-chat find match buffers, and
+    /// cached branch-map nodes when switching away from or closing a conversation.
+    fn clear_per_conversation_ephemeral_state(&mut self) {
+        self.expanded_reasoning.clear();
+        self.expanded_tool_outputs.clear();
+        self.expanded_tool_args.clear();
+        self.in_chat_find_auto_expanded_reasoning.clear();
+        if !self.in_chat_find_open {
+            self.in_chat_find_matches.clear();
+            self.in_chat_find_matches.shrink_to_fit();
+            self.in_chat_find_matches_by_message.clear();
+            self.in_chat_find_matches_by_message.shrink_to_fit();
+            self.in_chat_find_matched_rows.clear();
+            self.in_chat_find_matched_rows.shrink_to_fit();
+            self.in_chat_find_current = 0;
+        }
+        self.clear_branch_map_cache();
+    }
+
     /// Returns the monotonic generation counter for inspector branch-map topology.
     #[must_use]
     pub const fn branch_map_generation(&self) -> u64 {
         self.branch_map_generation
     }
 
-    /// Returns the cached bounded inspector branch map and fork count in `O(1)` time on cache hits.
-    #[must_use]
-    pub fn cached_branch_map(&self, limit: usize) -> (Arc<Vec<shale_core::SubtreeNode>>, usize) {
-        let is_fresh = self.branch_map_cache.borrow().is_fresh_for(self, limit);
+    fn ensure_branch_map_cache(&self) {
+        let is_fresh = self.branch_map_cache.borrow().is_fresh_for(self);
         if !is_fresh {
-            self.branch_map_cache.borrow_mut().rebuild_from(self, limit);
+            self.branch_map_cache.borrow_mut().rebuild_from(self);
         }
+    }
+
+    /// Returns the cached whole-tree inspector branch map and its fork count in `O(1)` time
+    /// on cache hits. Callers must virtualize: there is one row per message in the tree.
+    #[must_use]
+    pub fn cached_branch_map(&self) -> (Arc<Vec<BranchMapRow>>, usize) {
+        self.ensure_branch_map_cache();
         let cache = self.branch_map_cache.borrow();
-        (Arc::clone(&cache.nodes), cache.fork_count)
+        (Arc::clone(&cache.rows), cache.fork_count)
+    }
+
+    /// Row index of the active leaf within [`Self::cached_branch_map`].
+    #[must_use]
+    pub fn branch_map_active_leaf_row(&self) -> Option<usize> {
+        self.ensure_branch_map_cache();
+        self.branch_map_cache.borrow().active_leaf_row
     }
 
     /// Returns how many times the inspector branch-map cache has been rebuilt.
@@ -2161,7 +3181,21 @@ impl ShaleUiState {
     #[must_use]
     pub fn active_history_tokens(&self) -> usize {
         self.ensure_active_path_cache();
-        self.active_path_cache.borrow().history_tokens
+        let cache = self.active_path_cache.borrow();
+        let rule = self.image_token_rule();
+        cache
+            .history_images
+            .iter()
+            .fold(cache.history_tokens, |total, &id| {
+                total.saturating_add(self.context_gauge.image_tokens(id, rule))
+            })
+    }
+
+    /// Number of times a stream delta had to scan a whole message to start its running token
+    /// estimate (diagnostic/test metric). Stays at one per uninterrupted response.
+    #[must_use]
+    pub fn streaming_token_scans(&self) -> u64 {
+        self.active_path_cache.borrow().streaming_token_scans
     }
 
     /// Marks `conversation_id` as actively compacting and updates [`Self::compaction_in_progress`].
@@ -2408,25 +3442,16 @@ impl ShaleUiState {
             .map_or("New chat", |tree| tree.conversation().title.as_str())
     }
 
-    /// Returns `true` if any message on the active path is currently pending or streaming.
+    /// Returns `true` if a reply is pending or streaming on any branch of the active conversation.
     #[must_use]
     pub fn is_streaming(&self) -> bool {
-        let Some(tree) = self.active_tree.as_ref() else {
-            return false;
-        };
-        self.ensure_active_path_cache();
-        let cache = self.active_path_cache.borrow();
-        cache.nodes.iter().rev().any(|node| {
-            tree.get(node.message_id).is_some_and(|msg| {
-                matches!(
-                    msg.status,
-                    MessageStatus::Pending | MessageStatus::Streaming
-                )
-            })
-        })
+        self.streaming_message_id().is_some()
     }
 
     /// Returns the currently streaming message ID, if any.
+    ///
+    /// Prefers a message on the active path, then falls back to a reply still generating on
+    /// another branch so Stop keeps working after the user navigates away from it.
     #[must_use]
     pub fn streaming_message_id(&self) -> Option<MessageId> {
         let tree = self.active_tree.as_ref()?;
@@ -2445,6 +3470,24 @@ impl ShaleUiState {
                 })
             })
             .map(|node| node.message_id)
+            .or_else(|| {
+                cache.generating_message_id.filter(|&message_id| {
+                    tree.get(message_id)
+                        .is_some_and(|msg| msg.status.is_in_progress())
+                })
+            })
+    }
+
+    /// Returns the reply generating on a branch other than the viewed one, with the active-path
+    /// row whose `< 2/3 >` sibling group leads to it.
+    #[must_use]
+    pub fn generating_branch(&self) -> Option<(usize, &Message)> {
+        let tree = self.active_tree.as_ref()?;
+        self.ensure_active_path_cache();
+        let cache = self.active_path_cache.borrow();
+        let row = cache.generating_branch_row?;
+        let msg = tree.get(cache.generating_message_id?)?;
+        msg.status.is_in_progress().then_some((row, msg))
     }
 
     /// Returns `(conversation_id, message_id, tool_call_id)` for the first pending
@@ -2470,6 +3513,7 @@ impl ShaleUiState {
             && !self.command_palette_open
             && !self.global_search_open
             && !self.keyboard_cheatsheet_open
+            && self.pending_delete.is_none()
             && self.model_picker_target.is_none()
             && self.first_pending_tool_call().is_some()
     }
@@ -2477,19 +3521,213 @@ impl ShaleUiState {
     /// Looks up the active [`ModelInfo`] from the loaded catalog.
     #[must_use]
     pub fn active_model_info(&self) -> Option<&ModelInfo> {
+        self.model_info(self.active_provider, &self.active_model_id)
+    }
+
+    fn model_info(&self, provider: ProviderKind, model_id: &str) -> Option<&ModelInfo> {
         self.models
             .iter()
-            .find(|m| m.id == self.active_model_id && m.provider_kind == self.active_provider)
-            .or_else(|| self.models.iter().find(|m| m.id == self.active_model_id))
+            .find(|m| m.id == model_id && m.provider_kind == provider)
+            .or_else(|| self.models.iter().find(|m| m.id == model_id))
+    }
+
+    /// Returns whether the model of the next message accepts images, or `None` when unknown.
+    ///
+    /// Mirrors the engine: only the selected provider's own answers count, from this session or
+    /// an earlier one, and then the model name. `models` mixes several providers, which can serve
+    /// different models under the same id, so it is used only while no provider is selected.
+    #[must_use]
+    pub fn active_model_vision_support(&self) -> Option<bool> {
+        let model = self.composer_model();
+        let model_id = model.model_id.as_str();
+        // Without a matching selection the engine picks the last enabled provider of this kind.
+        let provider_id = model
+            .provider_id
+            .filter(|id| {
+                self.providers
+                    .iter()
+                    .find(|c| c.id == *id)
+                    .is_none_or(|c| c.kind == model.provider)
+            })
+            .or_else(|| {
+                self.providers
+                    .iter()
+                    .filter(|c| c.kind == model.provider)
+                    .max_by_key(|c| {
+                        let has_url = !c.base_url.trim().is_empty();
+                        (has_url, has_url && c.enabled)
+                    })
+                    .map(|c| c.id)
+            });
+        let known = match provider_id {
+            Some(pid) => self
+                .models_by_provider_id
+                .get(&pid)
+                .and_then(|models| models.iter().find(|m| m.id == model_id))
+                .and_then(|m| m.supports_vision)
+                .or_else(|| self.saved_model_vision.get(&pid)?.get(model_id).copied()),
+            None if model.provider != ProviderKind::OpenAiCompatible => self
+                .models
+                .iter()
+                .find(|m| m.id == model_id && m.provider_kind == model.provider)
+                .and_then(|m| m.supports_vision),
+            None => None,
+        };
+        known.or_else(|| vision_support_by_name(model.provider, model_id))
+    }
+
+    /// Returns `true` when images are staged and the active model is known to be text-only.
+    /// Models with unknown vision support never count as text-only.
+    #[must_use]
+    pub fn staged_images_unsupported(&self) -> bool {
+        self.composer_attachments
+            .iter()
+            .any(Attachment::has_image_data)
+            && self.active_model_vision_support() == Some(false)
+    }
+
+    /// Explains why connected MCP tools are not sent with the next message, or returns `None`
+    /// when they are sent or when there are none.
+    #[must_use]
+    pub fn unsent_mcp_tools_notice(&self) -> Option<String> {
+        let count = self.connected_mcp_tool_count();
+        if count == 0 {
+            return None;
+        }
+        let tools = if count == 1 { "tool is" } else { "tools are" };
+        if !self.model_params.tools_enabled {
+            return Some(format!("Tools are off; {count} MCP {tools} not sent"));
+        }
+        self.active_model_lacks_tools().then(|| {
+            format!(
+                "This model can't use tools; {count} MCP {tools} not sent. \
+                 If you updated the model, refresh the provider's models in Settings."
+            )
+        })
+    }
+
+    /// Whether the engine leaves tools out for the selected model: its server refused them, or
+    /// its listing says no. Mirrors the engine's `model_lacks_tools`.
+    fn active_model_lacks_tools(&self) -> bool {
+        let model = self.composer_model();
+        let provider_id = model
+            .provider_id
+            .or_else(|| self.default_provider_id(model.provider));
+        let refused = self.tool_refusals.iter().any(|refusal| {
+            refusal.model_id == model.model_id
+                && provider_id.map_or(refusal.provider == model.provider, |id| {
+                    refusal.provider_id == id
+                })
+        });
+        if refused {
+            return true;
+        }
+        let own = provider_id
+            .and_then(|id| self.models_by_provider_id.get(&id))
+            .and_then(|models| models.iter().find(|m| m.id == model.model_id));
+        // Custom endpoints are different servers, so another one's listing says nothing.
+        own.or_else(|| {
+            self.models.iter().find(|m| {
+                m.id == model.model_id
+                    && m.provider_kind == model.provider
+                    && m.provider_kind != ProviderKind::OpenAiCompatible
+            })
+        })
+        .is_some_and(|listed| !listed.supports_tools)
+    }
+
+    /// The provider the engine uses for a request that names only a kind. Mirrors its
+    /// `select_provider_config`.
+    fn default_provider_id(&self, kind: ProviderKind) -> Option<ProviderId> {
+        // `max_by_key` returns the last of several equal candidates, as the engine does.
+        self.providers
+            .iter()
+            .filter(|c| c.kind == kind)
+            .max_by_key(|c| {
+                let has_url = !c.base_url.trim().is_empty();
+                (has_url, has_url && c.enabled)
+            })
+            .map(|c| c.id)
     }
 
     /// Returns a compact display label for the currently selected model.
     #[must_use]
     pub fn active_model_short_name(&self) -> String {
-        self.active_model_info().map_or_else(
-            || short_model_label(&self.active_model_id),
-            |m| m.display_name.clone(),
-        )
+        self.model_short_name(&self.window_model())
+    }
+
+    /// Returns a compact display label for `model`.
+    pub(crate) fn model_short_name(&self, model: &ModelSelection) -> String {
+        self.model_info(model.provider, &model.model_id)
+            .map_or_else(
+                || short_model_label(&model.model_id),
+                |m| m.display_name.clone(),
+            )
+    }
+
+    /// The model selected for this window.
+    fn window_model(&self) -> ModelSelection {
+        ModelSelection {
+            provider_id: self.active_provider_id,
+            provider: self.active_provider,
+            model_id: self.active_model_id.clone(),
+        }
+    }
+
+    /// The model the message in the composer is sent to: the one a restored draft was written
+    /// for, else the window's.
+    ///
+    /// The active preset is checked on every call rather than once on restore, because another
+    /// window can switch it while the draft waits.
+    pub(crate) fn composer_model(&self) -> ModelSelection {
+        self.composer_draft_model
+            .as_ref()
+            .filter(|model| self.local_preset_blocking(model).is_none())
+            .cloned()
+            .unwrap_or_else(|| self.window_model())
+    }
+
+    /// The active preset, if it promises local models (such as "Local Private") and `model` is
+    /// hosted.
+    fn local_preset_blocking(&self, model: &ModelSelection) -> Option<&AssistantPreset> {
+        self.active_preset().filter(|preset| {
+            preset
+                .default_provider
+                .is_some_and(|provider| provider.is_local())
+                && !model.provider.is_local()
+        })
+    }
+
+    /// Tells the user which model a restored draft goes to when that is not obvious: it differs
+    /// from the window's model, or the active preset does not allow it.
+    pub(crate) fn composer_draft_model_notice(&self) -> Option<String> {
+        let window_model = self.window_model();
+        let draft_model = self
+            .composer_draft_model
+            .as_ref()
+            .filter(|model| **model != window_model)?;
+        let describe = |model: &ModelSelection| {
+            let provider = self
+                .providers
+                .iter()
+                .find(|config| Some(config.id) == model.provider_id)
+                .map_or_else(
+                    || model.provider.display_name(),
+                    |config| config.display_name.as_str(),
+                );
+            format!("{} ({provider})", self.model_short_name(model))
+        };
+        let draft_label = describe(draft_model);
+        let window_label = describe(&window_model);
+        Some(match self.local_preset_blocking(draft_model) {
+            Some(preset) => format!(
+                "{} is on, so this message goes to {window_label}, not to {draft_label}.",
+                preset.name
+            ),
+            None => format!(
+                "Only this message goes to {draft_label}. Later messages go to {window_label}."
+            ),
+        })
     }
 
     /// Returns the currently selected assistant preset, if any.
@@ -2557,6 +3795,7 @@ impl ShaleUiState {
         let next = &self.models[(idx + 1) % self.models.len()];
         self.active_provider = next.provider_kind;
         self.active_model_id = next.id.clone();
+        self.composer_draft_model = None;
         self.sync_quick_ask_model();
     }
 
@@ -2580,6 +3819,8 @@ impl ShaleUiState {
         self.active_provider_id = provider_id;
         self.active_provider = provider;
         self.active_model_id = model_id.into();
+        self.composer_draft_model = None;
+        self.pending_text_only_images_confirm = false;
         self.sync_quick_ask_model();
     }
 
@@ -2597,17 +3838,274 @@ impl ShaleUiState {
     /// Applies an [`AssistantPreset`]'s model and parameters to active UI state.
     pub fn apply_preset(&mut self, preset: &AssistantPreset) {
         self.active_preset_id = Some(preset.id);
+        self.composer_draft_model = None;
         if let Some(provider) = preset.default_provider {
             self.active_provider = provider;
         }
         if let Some(model) = &preset.default_model {
             self.active_model_id = model.clone();
         }
+        self.pending_text_only_images_confirm = false;
         self.model_params = preset.default_params.clone();
         if self.model_params.system_prompt.is_none() && !preset.system_prompt.is_empty() {
             self.model_params.system_prompt = Some(preset.system_prompt.clone());
         }
         self.sync_quick_ask_model();
+    }
+
+    fn apply_loaded_conversation_tree(
+        &mut self,
+        tree: ConversationTree,
+        effect: &mut CoreEventEffect,
+    ) {
+        let loaded_id = tree.conversation().id;
+        let switched_conversation =
+            self.active_tree.as_ref().map(|t| t.conversation().id) != Some(loaded_id);
+        if self.pending_conversation_id == Some(loaded_id) {
+            self.pending_conversation_id = None;
+            // The user opened this chat after any create still in flight, so that create must not
+            // pull the window away when it finishes.
+            self.pending_create_request_id = None;
+        }
+        self.accept_initial_conversation = false;
+        self.draft_knowledge_overrides.clear();
+        self.active_tree = Some(tree);
+        self.invalidate_message_text_cache();
+        self.rebuild_active_path_cache();
+        self.pending_delete_message_id = None;
+        let scroll_target = self.pending_scroll_message_id.take();
+        if let Some(target_id) = scroll_target
+            && self.pending_scroll_may_switch_branch
+            && self.active_row_index(target_id).is_none()
+        {
+            // Search covers every branch, so the target can be on an inactive one. Show
+            // that branch right away and have the engine activate it too. The target
+            // stays pending because the engine answers with another load.
+            let switched = self
+                .active_tree
+                .as_mut()
+                .is_some_and(|tree| tree.switch_to_branch(target_id).is_ok());
+            if switched {
+                self.rebuild_active_path_cache();
+                self.pending_scroll_message_id = Some(target_id);
+                effect.reveal_message = Some((loaded_id, target_id));
+            }
+        }
+        self.touch_active_conversation_citations();
+        if switched_conversation {
+            let _ = self.enforce_message_citations_cap();
+            self.artifact_pane.reset_for_conversation_change();
+            self.clear_per_conversation_ephemeral_state();
+            effect.conversation_changed = true;
+        } else {
+            self.reconcile_artifact_pane_for_active_branch();
+        }
+        let count = self.active_message_count();
+        let target_row = scroll_target.and_then(|target_id| self.active_row_index(target_id));
+        // Reloads of the same conversation (branch switch, finished turn) keep the edit
+        // alive. Otherwise the edit text must leave the composer together with edit
+        // mode, or the next send would post it as a new turn in the loaded chat.
+        let edit_target_exists = self.editing_message_id.is_some_and(|id| {
+            self.active_tree
+                .as_ref()
+                .is_some_and(|tree| tree.get(id).is_some())
+        });
+        if switched_conversation || !edit_target_exists {
+            effect.restore_composer_text = self.end_message_edit();
+        }
+        if let Some(row_ix) = target_row {
+            effect.scroll_to_row = Some(row_ix);
+            effect.scroll_to_end = false;
+        } else {
+            effect.scroll_to_end = true;
+        }
+        self.highlighted_message_id = None;
+        if self.in_chat_find_open {
+            self.recompute_in_chat_find_matches();
+        }
+        // Set last: an open find bar would otherwise move the highlight to its own match.
+        if target_row.is_some() {
+            self.highlighted_message_id = scroll_target;
+        }
+        self.sync_compaction_in_progress();
+        effect.reset_scroller = Some(count);
+    }
+
+    /// Allocates a request ID for a conversation create and makes it this window's latest
+    /// navigation, superseding any earlier create or selection still in flight.
+    pub fn begin_create_conversation(&mut self) -> u64 {
+        let request_id = next_create_conversation_request_id();
+        self.pending_create_request_id = Some(request_id);
+        self.pending_conversation_id = None;
+        self.accept_initial_conversation = false;
+        request_id
+    }
+
+    fn take_pending_send(&mut self, request_id: Option<u64>) -> Option<PendingSend> {
+        let index = self
+            .pending_sends
+            .iter()
+            .position(|pending| Some(pending.request_id) == request_id)?;
+        Some(self.pending_sends.remove(index))
+    }
+
+    /// Removes and returns the failed first message queued under `request_id`.
+    pub fn take_failed_send(&mut self, request_id: u64) -> Option<PendingSend> {
+        let index = self
+            .failed_sends
+            .iter()
+            .position(|failed| failed.request_id == request_id)?;
+        Some(self.failed_sends.remove(index))
+    }
+
+    /// Whether a create event without a request ID may act on this window.
+    fn accepts_uncorrelated_create(&self, request_id: Option<u64>) -> bool {
+        request_id.is_none()
+            && !self.multi_window_scoped
+            && self.pending_create_request_id.is_none()
+            && self.pending_sends.is_empty()
+    }
+
+    /// Returns `true` when a Quick Ask event answers the request this window is waiting on.
+    ///
+    /// Quick Ask events reach every window and request ids repeat across windows, so the
+    /// window id must match too.
+    fn owns_quick_ask_request(&self, window_id: WindowId, request_id: u64) -> bool {
+        window_id == self.window_id && self.quick_ask.active_request_id == Some(request_id)
+    }
+
+    /// Like [`Self::owns_quick_ask_request`], for the request that this window stopped last.
+    fn stopped_quick_ask_request(&self, window_id: WindowId, request_id: u64) -> bool {
+        window_id == self.window_id && self.quick_ask.stopped_request_id == Some(request_id)
+    }
+
+    /// Enters Edit & Branch mode for `target_id`, staging its attachments and setting the
+    /// unsent draft (`current_text` plus the staged attachments) aside.
+    ///
+    /// Returns the text to load into the composer, or `None` when the active conversation has
+    /// no such message. Switching targets while already editing keeps the original draft
+    /// stashed, because the composer then holds edit text rather than a draft.
+    #[must_use]
+    pub fn begin_message_edit(
+        &mut self,
+        target_id: MessageId,
+        current_text: &str,
+    ) -> Option<String> {
+        let target = self.active_tree.as_ref()?.get(target_id)?;
+        let content = target.content.clone();
+        let target_attachments = target.attachments.clone();
+        let previous_attachments =
+            std::mem::replace(&mut self.composer_attachments, target_attachments);
+        let previous_url_fetches = std::mem::take(&mut self.pending_url_fetches);
+        let previous_image_conversions = std::mem::take(&mut self.pending_image_conversions);
+        let previous_mcp_requests = std::mem::take(&mut self.pending_mcp_requests);
+        // The edit itself uses the window's model.
+        let previous_model = self.composer_draft_model.take();
+        if self.editing_message_id.replace(target_id).is_none() {
+            self.stashed_composer_draft = Some(ComposerDraft {
+                text: current_text.to_owned(),
+                attachments: previous_attachments,
+                model: previous_model,
+                pending_url_fetches: previous_url_fetches,
+                pending_mcp_requests: previous_mcp_requests,
+                pending_image_conversions: previous_image_conversions,
+            });
+        }
+        self.reset_composer_transients();
+        Some(content)
+    }
+
+    /// Leaves Edit & Branch mode and puts the stashed attachments back in the composer.
+    ///
+    /// Pages and MCP replies still loading and images still converting for the edit are forgotten,
+    /// so they cannot land in the draft later.
+    ///
+    /// Returns the stashed text to load into the composer, or `None` when no edit was active.
+    #[must_use]
+    pub fn end_message_edit(&mut self) -> Option<String> {
+        self.editing_message_id.take()?;
+        let draft = self.stashed_composer_draft.take().unwrap_or_default();
+        self.composer_attachments = draft.attachments;
+        self.pending_url_fetches = draft.pending_url_fetches;
+        self.pending_image_conversions = draft.pending_image_conversions;
+        self.pending_mcp_requests = draft.pending_mcp_requests;
+        self.composer_draft_model = draft.model;
+        self.reset_composer_transients();
+        Some(draft.text)
+    }
+
+    /// Marks the conversion of pasted image `id` as finished and returns the attachments of the
+    /// draft it was pasted into, which Edit & Branch may have set aside in the meantime.
+    ///
+    /// Returns `None` when that draft no longer exists: it was an edit that has since been
+    /// cancelled, replaced by another edit, or ended by a change of the chat.
+    pub(crate) fn finish_image_conversion(
+        &mut self,
+        id: AttachmentId,
+    ) -> Option<&mut Vec<Attachment>> {
+        let current = (
+            &mut self.pending_image_conversions,
+            &mut self.composer_attachments,
+        );
+        let stashed = self
+            .stashed_composer_draft
+            .as_mut()
+            .map(|draft| (&mut draft.pending_image_conversions, &mut draft.attachments));
+        for (pending, attachments) in stashed.into_iter().chain([current]) {
+            if let Some(index) = pending.iter().position(|pending_id| *pending_id == id) {
+                pending.remove(index);
+                return Some(attachments);
+            }
+        }
+        None
+    }
+
+    /// Adds `text` to the draft that Edit & Branch mode has set aside. Returns `false` when no
+    /// edit is active, so the composer itself holds the draft.
+    #[must_use]
+    pub fn add_to_stashed_draft(&mut self, text: &str) -> bool {
+        let Some(draft) = self.stashed_composer_draft.as_mut() else {
+            return false;
+        };
+        draft.text = join_drafts(&draft.text, text);
+        true
+    }
+
+    /// Closes composer menus, previews, and confirmations that refer to replaced contents.
+    fn reset_composer_transients(&mut self) {
+        self.slash_menu_open = false;
+        self.slash_menu_selected = 0;
+        self.mention_menu_open = false;
+        self.mention_trigger = None;
+        self.mention_selected = 0;
+        self.knowledge_preview_hits.clear();
+        self.preview_attachment_id = None;
+        self.pending_over_budget_confirm = false;
+        self.pending_text_only_images_confirm = false;
+    }
+
+    /// Looks up the theme named by [`Self::active_theme_name`] among the built-in and then the
+    /// imported themes. Returns `None` while an imported theme is not loaded (or unreadable).
+    #[must_use]
+    pub fn active_theme(&self) -> Option<ShaleThemeTokens> {
+        crate::theme::builtin_theme_by_name(&self.active_theme_name).or_else(|| {
+            self.custom_themes
+                .iter()
+                .find(|theme| theme.name == self.active_theme_name)
+                .cloned()
+        })
+    }
+
+    /// Returns [`Self::active_theme`], or Shale Dark or Shale Light when it is not available.
+    #[must_use]
+    pub fn effective_theme(&self) -> ShaleThemeTokens {
+        self.active_theme().unwrap_or_else(|| {
+            if self.is_dark {
+                crate::theme::shale_dark_tokens()
+            } else {
+                crate::theme::shale_light_tokens()
+            }
+        })
     }
 
     /// Applies an incoming [`CoreEvent`] from the background engine.
@@ -2622,62 +4120,92 @@ impl ShaleUiState {
                     self.accept_initial_conversation = false;
                 }
                 self.conversations = conversations;
+                self.conversations_loaded = true;
                 self.folders = folders;
                 self.bump_sidebar_generation();
             }
             CoreEvent::ConversationLoaded { tree } => {
                 let loaded_id = tree.conversation().id;
-                let switched_conversation =
-                    self.active_tree.as_ref().map(|t| t.conversation().id) != Some(loaded_id);
                 if self.multi_window_scoped {
                     let active_matches = self
                         .active_tree
                         .as_ref()
                         .is_some_and(|t| t.conversation().id == loaded_id);
                     let explicitly_requested = self.pending_conversation_id == Some(loaded_id)
-                        || self.awaiting_new_conversation
-                        || self.pending_send.is_some()
-                        || (self.accept_initial_conversation && self.active_tree.is_none());
+                        || (self.accept_initial_conversation
+                            && self.active_tree.is_none()
+                            && self.pending_create_request_id.is_none()
+                            && self.pending_sends.is_empty());
                     if !active_matches && !explicitly_requested {
                         return effect;
                     }
                 }
-                if self.pending_conversation_id == Some(loaded_id) {
-                    self.pending_conversation_id = None;
+                // Never flush `pending_sends` on generic `ConversationLoaded`; only the
+                // correlated `ConversationCreated` for this window's create request may dispatch it.
+                self.apply_loaded_conversation_tree(*tree, &mut effect);
+            }
+            CoreEvent::ConversationCreated { request_id, tree } => {
+                let accepts_uncorrelated = self.accepts_uncorrelated_create(request_id);
+                let is_current_create =
+                    request_id.is_some() && self.pending_create_request_id == request_id;
+                let loaded_id = tree.conversation().id;
+                let pending = self.take_pending_send(request_id);
+                // Folder choices made in a blank chat belong to the conversation created for
+                // it. If the user has opened another chat since, they come with the message.
+                let choices =
+                    if (is_current_create || accepts_uncorrelated) && self.active_tree.is_none() {
+                        std::mem::take(&mut self.draft_knowledge_overrides)
+                    } else {
+                        pending
+                            .as_ref()
+                            .map(|p| p.knowledge_overrides.clone())
+                            .unwrap_or_default()
+                    };
+                if !choices.is_empty() {
+                    self.conversation_knowledge_overrides
+                        .insert(loaded_id, choices.clone());
+                    effect.persist_knowledge_overrides = Some((loaded_id, choices));
                 }
-                self.accept_initial_conversation = false;
-                self.awaiting_new_conversation = false;
-                self.active_tree = Some(*tree);
-                self.invalidate_message_text_cache();
-                self.rebuild_active_path_cache();
-                self.touch_active_conversation_citations();
-                if switched_conversation {
-                    let _ = self.enforce_message_citations_cap();
-                    self.artifact_pane.reset_for_conversation_change();
-                } else {
-                    self.reconcile_artifact_pane_for_active_branch();
+                if let Some(pending) = pending {
+                    effect.flush_pending_send = Some(PendingSendDispatch {
+                        conversation_id: loaded_id,
+                        parent_id: tree.conversation().active_leaf,
+                        pending,
+                    });
                 }
-                let count = self.active_message_count();
-                let target_row = self.pending_scroll_message_id.take().and_then(|target_id| {
-                    self.active_row_index(target_id).map(|ix| (target_id, ix))
-                });
-                self.editing_message_id = None;
-                if let Some((target_id, row_ix)) = target_row {
-                    self.highlighted_message_id = Some(target_id);
-                    effect.scroll_to_row = Some(row_ix);
-                    effect.scroll_to_end = false;
-                } else {
-                    self.highlighted_message_id = None;
-                    effect.scroll_to_end = true;
+                if is_current_create {
+                    self.pending_create_request_id = None;
                 }
-                if self.in_chat_find_open {
-                    self.recompute_in_chat_find_matches();
+                // A superseded create still delivers its message above, but leaves the window on
+                // whatever the user opened since.
+                if is_current_create || accepts_uncorrelated {
+                    self.apply_loaded_conversation_tree(*tree, &mut effect);
                 }
-                if self.pending_send.is_some() {
-                    effect.flush_pending_send = Some(loaded_id);
+            }
+            CoreEvent::ConversationCreateFailed { request_id, error } => {
+                let accepts_uncorrelated = self.accepts_uncorrelated_create(request_id);
+                let is_current_create =
+                    request_id.is_some() && self.pending_create_request_id == request_id;
+                let failed_send = self.take_pending_send(request_id);
+                if failed_send.is_none() && !is_current_create && !accepts_uncorrelated {
+                    return effect;
                 }
-                self.sync_compaction_in_progress();
-                effect.reset_scroller = Some(count);
+                if is_current_create {
+                    self.pending_create_request_id = None;
+                }
+                if let Some(failed) = failed_send {
+                    // Only offer the draft to the composer while the window is still on the blank
+                    // chat it was sent from. Anywhere else it could be sent to the wrong chat.
+                    if is_current_create
+                        && self.active_tree.is_none()
+                        && self.pending_conversation_id.is_none()
+                        && self.composer_attachments.is_empty()
+                    {
+                        effect.restore_failed_send = Some(failed.request_id);
+                    }
+                    self.failed_sends.push(failed);
+                }
+                self.push_notification(NotificationLevel::Error, "Create Failed", error);
             }
             CoreEvent::ConversationUpdated { conversation } => {
                 let mut leaf_changed = false;
@@ -2685,7 +4213,7 @@ impl ShaleUiState {
                     && tree.conversation().id == conversation.id
                 {
                     leaf_changed = tree.conversation().active_leaf != conversation.active_leaf;
-                    *tree.conversation_mut() = conversation.clone();
+                    tree.set_conversation(conversation.clone());
                 }
                 if leaf_changed {
                     self.rebuild_active_path_cache();
@@ -2728,7 +4256,37 @@ impl ShaleUiState {
             }
             CoreEvent::ConversationDeleted { conversation_id } => {
                 self.prune_conversation_citations(conversation_id);
+                // Another window may delete the thread while this one still asks about it.
+                if matches!(
+                    &self.pending_delete,
+                    Some(PendingDelete {
+                        target: DeleteTarget::Conversation { conversation_id: id, .. },
+                        ..
+                    }) if *id == conversation_id
+                ) {
+                    self.pending_delete = None;
+                }
+                self.conversation_knowledge_overrides
+                    .remove(&conversation_id);
+                self.deleting_messages
+                    .retain(|(id, _)| *id != conversation_id);
                 self.conversations.retain(|c| c.id != conversation_id);
+                if self
+                    .arena_branch_point
+                    .as_ref()
+                    .is_some_and(|point| point.conversation_id == conversation_id)
+                {
+                    self.arena_branch_point = None;
+                }
+                if let Some(session) = &mut self.arena_session
+                    && session
+                        .context
+                        .is_some_and(|context| context.conversation_id == conversation_id)
+                {
+                    // The answers can still be continued, but only as a new conversation.
+                    session.context = None;
+                }
+                effect.repeat_global_search = self.drop_search_hits_of(conversation_id);
                 self.bump_sidebar_generation();
                 if self.compacting_conversation_id == Some(conversation_id) {
                     self.compacting_conversation_id = None;
@@ -2739,12 +4297,109 @@ impl ShaleUiState {
                     .is_some_and(|t| t.conversation().id == conversation_id)
                 {
                     self.active_tree = None;
+                    effect.restore_composer_text = self.end_message_edit();
                     self.invalidate_message_text_cache();
-                    self.invalidate_active_path_cache();
+                    self.rebuild_active_path_cache();
                     self.artifact_pane.reset_for_conversation_change();
+                    self.clear_per_conversation_ephemeral_state();
+                    self.in_chat_find_matches.clear();
+                    self.in_chat_find_matches.shrink_to_fit();
+                    self.in_chat_find_matches_by_message.clear();
+                    self.in_chat_find_matches_by_message.shrink_to_fit();
+                    self.in_chat_find_matched_rows.clear();
+                    self.in_chat_find_matched_rows.shrink_to_fit();
+                    self.in_chat_find_current = 0;
+                    effect.conversation_changed = true;
                     effect.reset_scroller = Some(0);
                 }
                 self.sync_compaction_in_progress();
+            }
+            CoreEvent::ConversationBranchesCounted {
+                conversation_id,
+                branch_count: counted,
+            } => {
+                if let Some(PendingDelete {
+                    target:
+                        DeleteTarget::Conversation {
+                            conversation_id: id,
+                            branch_count,
+                            ..
+                        },
+                    ..
+                }) = &mut self.pending_delete
+                    && *id == conversation_id
+                {
+                    *branch_count = Some(counted);
+                }
+            }
+            CoreEvent::MessageDeletePending {
+                conversation_id,
+                message_id,
+            } => {
+                self.deleting_messages.insert((conversation_id, message_id));
+            }
+            CoreEvent::MessageDeleted {
+                conversation_id,
+                message_id,
+                active_leaf,
+            } => {
+                self.deleting_messages
+                    .remove(&(conversation_id, message_id));
+                effect.repeat_global_search = self.drop_search_hits_of(conversation_id);
+                let removed = self
+                    .active_tree
+                    .as_mut()
+                    .filter(|tree| tree.conversation().id == conversation_id)
+                    .and_then(|tree| {
+                        let removed = tree.remove_subtree(message_id).ok()?;
+                        // The engine may remember a different branch below the fallback
+                        // sibling, and its choice is the one that was persisted.
+                        let mut conversation = tree.conversation().clone();
+                        conversation.active_leaf = active_leaf;
+                        tree.set_conversation(conversation);
+                        Some(removed)
+                    });
+                if let Some(removed) = removed {
+                    let removed: HashSet<MessageId> = removed.into_iter().collect();
+                    for &id in &removed {
+                        self.remove_message_citation(id);
+                        self.expanded_reasoning.remove(&id);
+                    }
+                    self.message_citation_order
+                        .retain(|id| !removed.contains(id));
+                    if self
+                        .editing_message_id
+                        .is_some_and(|id| removed.contains(&id))
+                    {
+                        // The draft that the edit replaced comes back into the composer.
+                        effect.restore_composer_text = self.end_message_edit();
+                    }
+                    for slot in [
+                        &mut self.copied_message_id,
+                        &mut self.copied_plain_message_id,
+                        &mut self.highlighted_message_id,
+                        &mut self.pending_delete_message_id,
+                    ] {
+                        if slot.is_some_and(|id| removed.contains(&id)) {
+                            *slot = None;
+                        }
+                    }
+                    self.invalidate_message_text_cache();
+                    self.rebuild_active_path_cache();
+                    self.reconcile_artifact_pane_for_active_branch();
+                    if self.in_chat_find_open {
+                        self.recompute_in_chat_find_matches();
+                    }
+                    effect.reset_scroller = Some(self.active_message_count());
+                    effect.scroll_to_end = true;
+                }
+            }
+            CoreEvent::MessageDeleteFailed {
+                conversation_id,
+                message_id,
+            } => {
+                self.deleting_messages
+                    .remove(&(conversation_id, message_id));
             }
             CoreEvent::MessageAdded {
                 conversation_id,
@@ -2762,15 +4417,32 @@ impl ShaleUiState {
                     effect.reset_scroller = Some(self.active_message_count());
                     effect.scroll_to_end = true;
                 }
-                if let Some(summary) = self
-                    .conversations
-                    .iter_mut()
-                    .find(|c| c.id == conversation_id)
+                self.count_added_message(conversation_id);
+            }
+            CoreEvent::InactiveMessageAdded {
+                conversation_id,
+                message,
+            } => {
+                if let Some(tree) = &mut self.active_tree
+                    && tree.conversation().id == conversation_id
                 {
-                    summary.message_count += 1;
-                    summary.updated_at = Utc::now();
-                    self.bump_sidebar_generation();
+                    let parent_id = message.parent_id;
+                    // `insert_message` opens the new message, so the open branch is put back.
+                    let open_leaf = tree.conversation().active_leaf;
+                    let _ = tree.insert_message(*message);
+                    tree.conversation_mut().active_leaf = open_leaf;
+                    self.rebuild_active_path_cache();
+                    // A visible sibling of the new message may gain its branch switcher.
+                    let sibling_row = match parent_id {
+                        Some(parent_id) => self.active_row_index(parent_id).map(|row| row + 1),
+                        None => Some(0),
+                    };
+                    if let Some(row) = sibling_row.filter(|row| *row < self.active_message_count())
+                    {
+                        effect.push_remeasure_row(row);
+                    }
                 }
+                self.count_added_message(conversation_id);
             }
             CoreEvent::StreamDelta {
                 conversation_id,
@@ -2782,37 +4454,72 @@ impl ShaleUiState {
                 let sample = (delta_tokens * 22.0).clamp(18.0, 140.0);
                 self.push_token_rate_sample(sample);
 
-                let mut matched_active = false;
-                let mut token_delta: Option<(usize, usize)> = None;
-                if let Some(tree) = &mut self.active_tree
-                    && tree.conversation().id == conversation_id
-                {
-                    if let Some(msg) = tree.get_mut(message_id) {
-                        let before = estimate_message_tokens(msg);
-                        msg.content.push_str(&text_delta);
-                        if let Some(r_delta) = reasoning_delta {
-                            msg.reasoning
-                                .get_or_insert_with(String::new)
-                                .push_str(&r_delta);
+                if self.active_conversation_id() == Some(conversation_id) {
+                    // Resolve the row first: this refreshes a stale cache from the message
+                    // as it was before the delta, so the delta is never counted twice.
+                    let row_ix = self.active_row_index(message_id);
+                    if let Some(msg) = self
+                        .active_tree
+                        .as_mut()
+                        .and_then(|tree| tree.get_mut(message_id))
+                    {
+                        if row_ix.is_some() {
+                            self.active_path_cache.get_mut().append_stream_delta(
+                                msg,
+                                &text_delta,
+                                reasoning_delta.as_deref(),
+                            );
+                        } else {
+                            append_delta_text(msg, &text_delta, reasoning_delta.as_deref());
                         }
-                        msg.status = MessageStatus::Streaming;
-                        let after = estimate_message_tokens(msg);
-                        token_delta = Some((before, after));
                     }
-                    matched_active = true;
-                }
-                if matched_active && let Some(ix) = self.active_row_index(message_id) {
+                    // Also for replies on another branch, whose cached text would otherwise be
+                    // stale when the user navigates back.
                     if !text_delta.is_empty() {
                         self.mark_message_text_dirty(message_id);
                     }
-                    if let Some((before, after)) = token_delta {
-                        let cache = self.active_path_cache.get_mut();
-                        cache.history_tokens = cache
-                            .history_tokens
-                            .saturating_sub(before)
-                            .saturating_add(after);
+                    if reasoning_delta.is_some() {
+                        self.reasoning_text_cache.get_mut().mark_dirty(message_id);
                     }
-                    effect.remeasure_row = Some(ix);
+                    let cache = self.active_path_cache.get_mut();
+                    if cache.generating_message_id != Some(message_id)
+                        && let Some(tree) = self.active_tree.as_ref()
+                        && tree.get(message_id).is_some()
+                    {
+                        cache.track_generating_message(tree, message_id);
+                    }
+                    if let Some(ix) = row_ix {
+                        effect.remeasure_row = Some(ix);
+                    }
+                }
+            }
+            CoreEvent::StreamTextWasReasoning {
+                conversation_id,
+                message_id,
+                content_start,
+            } => {
+                if self.active_conversation_id() == Some(conversation_id) {
+                    let row_ix = self.active_row_index(message_id);
+                    if let Some(msg) = self
+                        .active_tree
+                        .as_mut()
+                        .and_then(|tree| tree.get_mut(message_id))
+                    {
+                        let before = estimate_message_tokens(msg);
+                        move_text_to_reasoning(&mut msg.content, &mut msg.reasoning, content_start);
+                        if row_ix.is_some() {
+                            // The next delta notices the new lengths and rescans.
+                            self.active_path_cache
+                                .get_mut()
+                                .replace_history_tokens(before, estimate_message_tokens(msg));
+                        }
+                    }
+                    self.mark_message_text_dirty(message_id);
+                    if self.in_chat_find_open {
+                        // Matches in the moved text now point to the wrong place.
+                        self.recompute_in_chat_find_matches();
+                    }
+                    effect.remeasure_row = row_ix;
                 }
             }
             CoreEvent::StreamFinished {
@@ -2942,6 +4649,17 @@ impl ShaleUiState {
                     }
                 }
             }
+            CoreEvent::ArenaTextWasReasoning {
+                session_id,
+                column_index,
+            } => {
+                if let Some(session) = &mut self.arena_session
+                    && session.id == session_id
+                {
+                    session.move_text_to_reasoning(column_index);
+                    self.mark_arena_column_content_dirty(column_index);
+                }
+            }
             CoreEvent::ArenaColumnFinished {
                 session_id,
                 column_index,
@@ -2964,6 +4682,55 @@ impl ShaleUiState {
                     }
                 }
             }
+            CoreEvent::ArenaColumnRestarted {
+                session_id,
+                column_index,
+                column,
+            } => {
+                if let Some(session) = &mut self.arena_session
+                    && session.id == session_id
+                    && let Some(slot) = session.columns.get_mut(column_index)
+                {
+                    *slot = *column;
+                    if session.winner == Some(column_index) {
+                        session.winner = None;
+                    }
+                    self.mark_arena_column_content_dirty(column_index);
+                    self.mark_arena_column_model_dirty(column_index);
+                }
+            }
+            CoreEvent::BranchesAdded {
+                conversation_id,
+                messages,
+                active_leaf,
+            } => {
+                if let Some(tree) = &mut self.active_tree
+                    && tree.conversation().id == conversation_id
+                {
+                    let parents: HashSet<Option<MessageId>> =
+                        messages.iter().map(|m| m.parent_id).collect();
+                    if let Err(err) = tree.insert_branches(messages, active_leaf) {
+                        tracing::warn!(error = %err, "could not add branches to the open chat");
+                    }
+                    let affected_rows: Vec<MessageId> = parents
+                        .into_iter()
+                        .flat_map(|parent| tree.children_of(parent).to_vec())
+                        .collect();
+                    self.rebuild_active_path_cache();
+                    if active_leaf.is_some() {
+                        self.reconcile_artifact_pane_for_active_branch();
+                        effect.reset_scroller = Some(self.active_message_count());
+                        effect.scroll_to_end = true;
+                    } else {
+                        // Only the branch switchers of existing siblings changed.
+                        for id in affected_rows {
+                            if let Some(ix) = self.active_row_index(id) {
+                                effect.push_remeasure_row(ix);
+                            }
+                        }
+                    }
+                }
+            }
             CoreEvent::ArenaWinnerPicked {
                 session_id,
                 column_index,
@@ -2975,23 +4742,38 @@ impl ShaleUiState {
                 }
             }
             CoreEvent::QuickAskDelta {
+                window_id,
                 request_id,
                 text_delta,
                 reasoning_delta: _,
             } => {
-                if self.quick_ask.active_request_id == Some(request_id) {
+                if self.owns_quick_ask_request(window_id, request_id) {
                     self.quick_ask.response.push_str(&text_delta);
                     self.quick_ask.is_streaming = true;
                     self.quick_ask.error = None;
+                } else if self.stopped_quick_ask_request(window_id, request_id) {
+                    self.quick_ask.response.push_str(&text_delta);
+                }
+            }
+            CoreEvent::QuickAskTextWasReasoning {
+                window_id,
+                request_id,
+            } => {
+                // Quick Ask shows no reasoning, as for providers that send it separately.
+                if self.owns_quick_ask_request(window_id, request_id)
+                    || self.stopped_quick_ask_request(window_id, request_id)
+                {
+                    self.quick_ask.response.clear();
                 }
             }
             CoreEvent::QuickAskCompleted {
+                window_id,
                 request_id,
                 usage,
                 latency,
                 status,
             } => {
-                if self.quick_ask.active_request_id == Some(request_id) {
+                if self.owns_quick_ask_request(window_id, request_id) {
                     self.quick_ask.is_streaming = false;
                     self.quick_ask.active_request_id = None;
                     self.quick_ask.response_status = Some(status.clone());
@@ -3001,35 +4783,35 @@ impl ShaleUiState {
                     if latency.is_some() {
                         self.quick_ask.latency = latency;
                     }
+                    // An `EndedEarly` notice is drawn from `response_status`, so it stays with the
+                    // answer when `error` is cleared or replaced.
                     if let MessageStatus::Error(err) = status {
                         self.quick_ask.error = Some(err);
                     }
                 }
             }
-            CoreEvent::QuickAskError { request_id, error } => {
-                if self.quick_ask.active_request_id == Some(request_id) {
+            CoreEvent::QuickAskError {
+                window_id,
+                request_id,
+                error,
+            } => {
+                if self.owns_quick_ask_request(window_id, request_id) {
                     self.quick_ask.is_streaming = false;
                     self.quick_ask.active_request_id = None;
                     self.quick_ask.response_status = Some(MessageStatus::Error(error.clone()));
                     self.quick_ask.error = Some(error);
                 }
             }
+            // Both are handled by the root view, which owns the composer and the save in progress.
+            CoreEvent::ComposerDraftLoaded { .. } | CoreEvent::QuickAskPromotionFailed { .. } => {}
             CoreEvent::QuickAskTriggered => {
                 effect.open_quick_ask = true;
             }
             CoreEvent::ToolApprovalRequested {
                 conversation_id,
                 message_id,
-                mut tool_call,
+                tool_call,
             } => {
-                let auto_allow = self
-                    .always_allow_tools
-                    .contains(&tool_call.scoped_tool_key());
-                if auto_allow {
-                    tool_call.approval = shale_core::ToolApprovalState::Approved;
-                    effect.auto_approve_tool_call =
-                        Some((conversation_id, message_id, tool_call.id));
-                }
                 let mut matched_active = false;
                 if let Some(tree) = &mut self.active_tree
                     && tree.conversation().id == conversation_id
@@ -3067,18 +4849,61 @@ impl ShaleUiState {
                     }
                 }
             }
+            CoreEvent::TokensMeasured(measurement) => self.context_gauge.apply(measurement),
             CoreEvent::McpServersUpdated { servers, tools } => {
                 self.mcp_servers = servers;
                 self.mcp_tools = tools;
+                // An open edit form may show a server that this changed or removed.
+                effect.sync_secret_store_placeholders = true;
             }
+            CoreEvent::McpCatalogUpdated { catalog } => {
+                self.mcp_catalog = catalog;
+            }
+            // `ShaleRootView` consumes these replies because they edit its inputs.
+            CoreEvent::McpContextReady { .. }
+            | CoreEvent::McpContextFailed { .. }
+            | CoreEvent::McpCompletionsReady { .. } => {}
             CoreEvent::SearchResults {
+                window_id,
+                request_seq,
                 query,
                 hits,
                 elapsed_ms,
             } => {
+                if window_id != self.window_id
+                    || request_seq < self.search_request_seq
+                    || request_seq < self.last_applied_search_seq
+                {
+                    return effect;
+                }
+                let selected = std::mem::take(&mut self.search_is_repeat)
+                    .then(|| self.filtered_search_hits())
+                    .and_then(|shown| Some(shown.get(self.global_search_selected)?.message_id));
+                self.last_applied_search_seq = request_seq;
                 self.search_query = query;
                 self.search_hits = hits;
                 self.search_elapsed_ms = elapsed_ms;
+                self.search_results_incomplete =
+                    self.search_index_status != SearchIndexStatus::Ready;
+                if let Some(selected) = selected {
+                    self.global_search_selected = self
+                        .filtered_search_hits()
+                        .iter()
+                        .position(|hit| hit.message_id == selected)
+                        .unwrap_or(0);
+                }
+            }
+            CoreEvent::SearchIndexStatusChanged { status } => {
+                self.search_index_status = status;
+                if status != SearchIndexStatus::Ready {
+                    self.search_results_incomplete = true;
+                } else if self.search_results_incomplete {
+                    if self.search_query.trim().is_empty() {
+                        self.search_results_incomplete = false;
+                    } else {
+                        effect.repeat_global_search = true;
+                    }
+                }
             }
             CoreEvent::ModelsUpdated {
                 provider_id,
@@ -3088,6 +4913,9 @@ impl ShaleUiState {
                 let model_count = models.len();
                 if let Some(pid) = provider_id {
                     self.models_by_provider_id.insert(pid, models.clone());
+                    // A refresh replaces the saved answers in the engine as well. An old
+                    // "text-only" must not hold images back once the provider stops saying so.
+                    self.saved_model_vision.remove(&pid);
                 }
                 if provider_id.is_some() && provider == ProviderKind::OpenAiCompatible {
                     for model in models {
@@ -3109,14 +4937,20 @@ impl ShaleUiState {
                 self.resolve_refresh_models_toast_on_update(provider_id, provider, model_count);
                 self.sync_default_arena_slots();
             }
+            CoreEvent::ModelVisionSupportLoaded { support } => {
+                self.saved_model_vision = support;
+            }
+            CoreEvent::ToolRefusalsUpdated { refusals } => self.tool_refusals = refusals,
             CoreEvent::ProvidersUpdated {
                 providers,
                 configured_keys,
                 configured_provider_ids,
+                session_only_provider_ids,
             } => {
                 self.providers = providers;
                 self.configured_keys = configured_keys;
                 self.configured_provider_ids = configured_provider_ids;
+                self.session_only_provider_ids = session_only_provider_ids;
                 self.sync_quick_ask_model();
                 self.sync_default_arena_slots();
                 effect.sync_provider_urls = true;
@@ -3153,6 +4987,7 @@ impl ShaleUiState {
                 self.always_visible_focus_rings = preferences.always_visible_focus_rings;
                 self.monthly_budget_usd = preferences.monthly_budget_usd;
                 self.budget_warning_pct = preferences.budget_warning_pct;
+                self.response_header_timeout_secs = preferences.response_header_timeout_secs;
                 self.confirm_over_budget_send = preferences.confirm_over_budget_send;
                 self.auto_title_mode = preferences.auto_title_mode;
                 self.auto_title_conversations = preferences.auto_title_mode != AutoTitleMode::Off;
@@ -3162,6 +4997,7 @@ impl ShaleUiState {
                 self.global_hotkey_status.shortcut =
                     format_global_shortcut_display(&self.global_quick_ask_shortcut);
                 self.knowledge_embeddings = preferences.knowledge_embeddings;
+                self.web_search = preferences.web_search;
                 self.always_allow_tools = preferences
                     .always_allow_tools
                     .into_iter()
@@ -3173,15 +5009,19 @@ impl ShaleUiState {
                 self.model_params = preferences.model_params;
                 self.sync_quick_ask_model();
                 self.sync_default_arena_slots();
-                effect.apply_preferences_theme = Some((
-                    self.active_theme_name.clone(),
-                    self.is_dark,
-                    self.ui_font_scale,
-                ));
+                effect.apply_preferences_theme = true;
                 effect.sync_send_mode = Some(self.send_mode);
                 effect.sync_monthly_budget = Some(self.monthly_budget_usd);
                 effect.sync_knowledge_embeddings = true;
+                effect.sync_web_search = true;
                 effect.sync_model_params = true;
+            }
+            CoreEvent::WebSearchKeysUpdated {
+                configured,
+                session_only,
+            } => {
+                self.web_search_keys = configured;
+                self.session_only_web_search_keys = session_only;
             }
             CoreEvent::KnowledgeFoldersUpdated { folders } => {
                 self.knowledge_folders = folders
@@ -3192,44 +5032,131 @@ impl ShaleUiState {
                         path: f.root_path,
                         indexed_files: usize::try_from(f.doc_count).unwrap_or(usize::MAX),
                         chunk_count: usize::try_from(f.chunk_count).unwrap_or(usize::MAX),
+                        semantic_chunk_count: f
+                            .semantic_chunk_count
+                            .map(|n| usize::try_from(n).unwrap_or(usize::MAX)),
                         enabled: f.enabled,
+                        index_report: f.index_report,
+                        index_state: f.index_state,
+                        last_indexed_at: f.last_indexed_at,
+                        storage_bytes: f.storage_bytes,
                     })
                     .collect();
+                // Confirmed in another window or added from Settings meanwhile.
+                let registered = &self.knowledge_folders;
+                self.pending_folder_proposals
+                    .retain(|proposal| !registered.iter().any(|f| f.path == proposal.path));
+            }
+            CoreEvent::KnowledgeFolderProposed {
+                window_id,
+                proposal,
+            } => {
+                if window_id != self.window_id {
+                    return effect;
+                }
+                match self
+                    .pending_folder_proposals
+                    .iter_mut()
+                    .find(|pending| pending.path == proposal.path)
+                {
+                    Some(pending) => *pending = proposal,
+                    None => self.pending_folder_proposals.push(proposal),
+                }
+            }
+            CoreEvent::KnowledgeIndexProgress {
+                folder_id,
+                done,
+                total,
+            } => {
+                self.knowledge_index_progress
+                    .insert(folder_id, KnowledgeIndexProgress { done, total });
+            }
+            CoreEvent::KnowledgeIndexEnded { folder_id } => {
+                self.knowledge_index_progress.remove(&folder_id);
+            }
+            CoreEvent::KnowledgeIndexesRunning { indexes } => {
+                self.knowledge_index_progress = indexes
+                    .into_iter()
+                    .map(|run| {
+                        let progress = KnowledgeIndexProgress {
+                            done: run.done,
+                            total: run.total,
+                        };
+                        (run.folder_id, progress)
+                    })
+                    .collect();
+            }
+            CoreEvent::ConversationKnowledgeOverridesUpdated { overrides } => {
+                self.conversation_knowledge_overrides.clear();
+                for entry in overrides {
+                    self.conversation_knowledge_overrides
+                        .entry(entry.conversation_id)
+                        .or_default()
+                        .insert(entry.folder_id, entry.enabled);
+                }
+            }
+            CoreEvent::KnowledgeDisclosureRequired { provider_name } => {
+                // No timeout: this stays until the user closes it.
+                self.upsert_keyed_notification(
+                    KNOWLEDGE_DISCLOSURE_TOAST_KEY,
+                    NotificationLevel::Warning,
+                    "Knowledge Excerpts Leave This Device",
+                    format!(
+                        "Matching excerpts from the knowledge folders that are on in a chat are sent to {provider_name} with your messages. To stop this in every chat, turn off Knowledge RAG. The composer changes folders only for the open chat. Settings > Data sets the default for all chats."
+                    ),
+                    None,
+                );
             }
             CoreEvent::KnowledgeFolderIndexed {
                 folder_id,
                 files_indexed,
-                chunks_indexed,
-                elapsed_ms,
+                semantic_chunks_embedded,
+                semantic_chunks_failed,
+                files_skipped,
+                files_removed,
+                doc_count,
+                chunk_count,
+                ..
             } => {
+                let mut title = "Knowledge folder indexed".to_owned();
                 if let Some(folder) = self
                     .knowledge_folders
                     .iter_mut()
                     .find(|f| f.id == folder_id)
                 {
-                    folder.indexed_files = files_indexed;
-                    folder.chunk_count = chunks_indexed;
+                    folder.indexed_files = usize::try_from(doc_count).unwrap_or(usize::MAX);
+                    folder.chunk_count = usize::try_from(chunk_count).unwrap_or(usize::MAX);
+                    title = format!("Indexed “{}”", folder.name);
+                    // Coverage of the whole folder follows in `KnowledgeFoldersUpdated`.
+                    folder.semantic_chunk_count = None;
                 }
-                self.push_notification(
-                    NotificationLevel::Success,
-                    "Knowledge folder indexed",
-                    format!("{files_indexed} files · {chunks_indexed} chunks in {elapsed_ms}ms"),
-                );
+                let mut body =
+                    index_run_summary(doc_count, files_indexed, files_removed, files_skipped);
+                if semantic_chunks_embedded > 0 || semantic_chunks_failed > 0 {
+                    body.push_str(&format!(
+                        " · semantic: {semantic_chunks_embedded} embedded, {semantic_chunks_failed} failed"
+                    ));
+                }
+                let level = if semantic_chunks_failed > 0 {
+                    NotificationLevel::Warning
+                } else {
+                    NotificationLevel::Success
+                };
+                self.push_notification(level, title, body);
             }
             CoreEvent::KnowledgeCitationsLoaded {
                 conversation_id,
                 message_id,
                 citations,
             } => {
-                let mapped: Vec<KnowledgeCitation> = citations
-                    .into_iter()
-                    .map(|c| KnowledgeCitation {
-                        index: c.citation_index,
-                        path: c.relative_path,
-                        line: c.start_line,
-                        excerpt: c.excerpt,
-                    })
-                    .collect();
+                if self.active_tree.as_ref().is_some_and(|tree| {
+                    tree.conversation().id == conversation_id && tree.get(message_id).is_none()
+                }) {
+                    // The message was deleted while its files were being checked.
+                    return effect;
+                }
+                let mapped: Vec<KnowledgeCitation> =
+                    citations.into_iter().map(KnowledgeCitation::from).collect();
                 let evicted_active =
                     self.insert_message_citations(conversation_id, message_id, mapped);
                 if self
@@ -3260,20 +5187,63 @@ impl ShaleUiState {
                 }
             }
             CoreEvent::IndexedFilesLoaded { files } => {
+                self.indexed_file_match_keys = files
+                    .iter()
+                    .map(|file| IndexedFileMatchKeys {
+                        relative_path: fold_for_match(&file.relative_path),
+                        folder_name: fold_for_match(&file.folder_name),
+                    })
+                    .collect();
                 self.indexed_files = files;
             }
             CoreEvent::ContextAttachmentReady {
+                window_id,
                 attachment,
                 source_url,
             } => {
-                if let Some(url) = source_url {
-                    self.pending_url_fetches.retain(|u| u != &url);
+                if window_id != self.window_id {
+                    return effect;
                 }
-                self.composer_attachments.push(attachment);
+                // A page belongs to the composer contents that asked for it, which Edit & Branch
+                // may have set aside or discarded while the page was loading.
+                match source_url {
+                    Some(url) => {
+                        if let Some(draft) = self
+                            .stashed_composer_draft
+                            .as_mut()
+                            .filter(|draft| draft.pending_url_fetches.contains(&url))
+                        {
+                            draft.pending_url_fetches.retain(|u| u != &url);
+                            draft.attachments.push(attachment);
+                        } else if self.pending_url_fetches.contains(&url) {
+                            self.pending_url_fetches.retain(|u| u != &url);
+                            self.composer_attachments.push(attachment);
+                        }
+                    }
+                    None => self.composer_attachments.push(attachment),
+                }
             }
-            CoreEvent::ContextAttachmentFailed { source_url, .. } => {
+            CoreEvent::ContextAttachmentFailed {
+                window_id,
+                label,
+                error,
+                source_url,
+            } => {
+                if window_id != self.window_id {
+                    return effect;
+                }
                 if let Some(url) = source_url {
                     self.pending_url_fetches.retain(|u| u != &url);
+                    if let Some(draft) = self.stashed_composer_draft.as_mut() {
+                        draft.pending_url_fetches.retain(|u| u != &url);
+                    }
+                    self.push_notification(NotificationLevel::Warning, "URL Context Error", error);
+                } else {
+                    self.push_notification(
+                        NotificationLevel::Warning,
+                        "Attachment Skipped",
+                        format!("{label}: {error}"),
+                    );
                 }
             }
             CoreEvent::UpdateCheckCompleted { status } => {
@@ -3318,7 +5288,17 @@ impl ShaleUiState {
                     Some((source_app, mcp_servers_imported, providers_imported));
             }
             CoreEvent::ImportCompleted { summary } => {
+                // The engine follows only the newest selection, so a reload must not
+                // replace a chat that was just clicked or is being created.
+                let creating = self.pending_create_request_id.is_some();
+                effect.reload_conversation = self
+                    .pending_conversation_id
+                    .or_else(|| self.active_tree.as_ref().map(|t| t.conversation().id))
+                    .filter(|id| !creating && summary.merged_conversations.contains(id));
                 self.last_import_summary = Some(summary);
+            }
+            CoreEvent::DatabaseRestoreChanged { prepared } => {
+                self.database_restore_prepared = prepared;
             }
             CoreEvent::CostSummaryUpdated {
                 period,
@@ -3327,8 +5307,8 @@ impl ShaleUiState {
             } => {
                 if let Some(monthly) = monthly_summary {
                     self.monthly_cost_summary = monthly.clone();
-                    self.cost_summaries.insert(CostPeriod::Last30Days, monthly);
-                } else if period == CostPeriod::Last30Days {
+                    self.cost_summaries.insert(CostPeriod::ThisMonth, monthly);
+                } else if period == CostPeriod::ThisMonth {
                     self.monthly_cost_summary = summary.clone();
                 }
                 self.cost_summaries.insert(period, summary.clone());
@@ -3336,8 +5316,24 @@ impl ShaleUiState {
                     self.cost_summary = summary;
                 }
             }
+            CoreEvent::UsageByDayUpdated { period, usage } => {
+                self.usage_charts.insert(period, Arc::new(usage.chart()));
+                self.usage_failures.remove(&period);
+                // An answer for another window can mean that this window's own was lost
+                // with other skipped events, so it may ask again if its chart is missing.
+                self.awaited_usage_period = None;
+            }
+            CoreEvent::UsageByDayFailed { period } => {
+                self.usage_failures.insert(period);
+                self.awaited_usage_period = None;
+            }
             CoreEvent::ThemesImported { themes } => {
                 for theme in themes {
+                    // The preferences may have arrived before the active theme did, or the
+                    // active theme was imported again. Built-in themes win on equal names.
+                    if theme.name == self.active_theme_name && !is_builtin_theme_name(&theme.name) {
+                        effect.imported_theme = Some(theme.clone());
+                    }
                     if let Some(slot) = self.custom_themes.iter_mut().find(|t| t.name == theme.name)
                     {
                         *slot = theme;
@@ -3347,6 +5343,9 @@ impl ShaleUiState {
                 }
             }
             CoreEvent::SecretStoreStatusChanged { volatile, .. } => {
+                if self.secret_store_volatile != volatile {
+                    effect.sync_secret_store_placeholders = true;
+                }
                 self.secret_store_volatile = volatile;
             }
             CoreEvent::BudgetThresholdCrossed {
@@ -3397,9 +5396,32 @@ impl ShaleUiState {
                     && let Some(key) = self.find_refresh_models_toast_key_by_name(provider_name)
                 {
                     self.resolve_keyed_notification(&key, level, title, message);
+                } else if level == NotificationLevel::Info && is_import_progress_title(&title) {
+                    self.show_import_progress(title, message);
                 } else {
-                    self.push_notification(level, title, message);
+                    // The result of an import takes the place of its progress toast.
+                    if !is_import_result_title(&title)
+                        || !self.resolve_keyed_notification(
+                            IMPORT_PROGRESS_TOAST_KEY,
+                            level,
+                            title.as_str(),
+                            message.as_str(),
+                        )
+                    {
+                        self.push_notification(level, title, message);
+                    }
                 }
+            }
+            CoreEvent::WindowNotification {
+                window_id,
+                level,
+                title,
+                message,
+            } => {
+                if window_id != self.window_id {
+                    return effect;
+                }
+                self.push_notification(level, title, message);
             }
         }
         effect
@@ -3420,6 +5442,21 @@ impl ShaleUiState {
         self.message_citations.remove(&message_id);
         self.message_citation_conversations.remove(&message_id);
         self.expanded_sources.remove(&message_id);
+    }
+
+    /// Citations to show with `message`: the cached ones, which know the state of the
+    /// files, or else the ones saved with the message.
+    #[must_use]
+    pub fn citations_for_message(&self, message: &Message) -> Cow<'_, [KnowledgeCitation]> {
+        match self.message_citations.get(&message.id) {
+            Some(cached) if !cached.is_empty() => Cow::Borrowed(cached),
+            _ => message
+                .citations
+                .iter()
+                .cloned()
+                .map(KnowledgeCitation::from)
+                .collect(),
+        }
     }
 
     /// Inserts or replaces RAG citations for `message_id` under `conversation_id`, refreshes
@@ -3599,6 +5636,27 @@ impl ShaleUiState {
         format!("refresh-models:{provider_id}")
     }
 
+    /// Whether a command that names an existing message must wait because a deletion in the open
+    /// conversation is still running. Tells the user why when it must.
+    ///
+    /// Ordinary messages need no hold: the engine queues them behind the deletion and adds them
+    /// to whatever branch is active then.
+    pub fn hold_send_during_deletion(&mut self) -> bool {
+        let deleting = self.active_conversation_id().is_some_and(|active| {
+            self.deleting_messages
+                .iter()
+                .any(|(conversation_id, _)| *conversation_id == active)
+        });
+        if deleting {
+            self.push_notification(
+                NotificationLevel::Info,
+                "Message Not Sent",
+                "A message in this conversation is still being deleted. Try again in a moment.",
+            );
+        }
+        deleting
+    }
+
     /// Appends a transient notification toast, coalescing identical active toasts with a count
     /// badge and capping the visible stack to 3 items.
     pub fn push_notification(
@@ -3620,9 +5678,7 @@ impl ShaleUiState {
             self.notifications.push(existing);
             return;
         }
-        while self.notifications.len() >= 3 {
-            self.notifications.remove(0);
-        }
+        self.make_room_for_notification();
         let id = self.next_toast_id;
         self.next_toast_id = self.next_toast_id.saturating_add(1);
         self.notifications.push(ToastMessage {
@@ -3635,6 +5691,74 @@ impl ShaleUiState {
             remaining_ms: duration,
             paused: false,
         });
+    }
+
+    /// Shows the running totals of an import in one toast that is updated in place.
+    ///
+    /// Progress is less important than anything else on screen, so it never pushes out a
+    /// warning or an error: when only those are visible, it is not shown.
+    fn show_import_progress(&mut self, title: String, message: String) {
+        if let Some(toast) = self
+            .notifications
+            .iter_mut()
+            .find(|t| t.key.as_deref() == Some(IMPORT_PROGRESS_TOAST_KEY))
+        {
+            toast.title = title;
+            toast.message = message;
+            toast.remaining_ms = Some(TOAST_PROGRESS_DURATION_MS);
+            return;
+        }
+        if self.notifications.len() >= 3 {
+            let Some(replaceable) = self.notifications.iter().position(|t| {
+                t.key.is_none()
+                    && matches!(
+                        t.level,
+                        NotificationLevel::Info | NotificationLevel::Success
+                    )
+            }) else {
+                return;
+            };
+            self.notifications.remove(replaceable);
+        }
+        self.upsert_keyed_notification(
+            IMPORT_PROGRESS_TOAST_KEY,
+            NotificationLevel::Info,
+            title,
+            message,
+            Some(TOAST_PROGRESS_DURATION_MS),
+        );
+    }
+
+    /// Drops the oldest toasts above the stack limit. Toasts without a timer stay,
+    /// because only the user may dismiss them.
+    fn make_room_for_notification(&mut self) {
+        while self.notifications.len() >= 3
+            && let Some(oldest) = self
+                .notifications
+                .iter()
+                .position(|toast| toast.remaining_ms.is_some())
+        {
+            self.notifications.remove(oldest);
+        }
+    }
+
+    /// Shows a startup notice that stays until the user dismisses it.
+    ///
+    /// With an `acknowledge_id`, dismissing it also yields a command that records
+    /// the notice as dealt with (see [`Self::dismiss_notification`]).
+    pub fn push_startup_notice(
+        &mut self,
+        acknowledge_id: Option<&str>,
+        level: NotificationLevel,
+        title: impl Into<String>,
+        message: impl Into<String>,
+    ) {
+        let title = title.into();
+        let key = match acknowledge_id {
+            Some(id) => format!("{ACKNOWLEDGED_NOTICE_KEY_PREFIX}{id}"),
+            None => format!("startup-notice:{title}"),
+        };
+        self.upsert_keyed_notification(key, level, title, message, None);
     }
 
     /// Inserts or replaces a keyed progress notification toast in place.
@@ -3664,9 +5788,7 @@ impl ShaleUiState {
             self.notifications.push(existing);
             return;
         }
-        while self.notifications.len() >= 3 {
-            self.notifications.remove(0);
-        }
+        self.make_room_for_notification();
         let id = self.next_toast_id;
         self.next_toast_id = self.next_toast_id.saturating_add(1);
         self.notifications.push(ToastMessage {
@@ -3808,8 +5930,17 @@ impl ShaleUiState {
     }
 
     /// Dismisses a single toast notification by its monotonic identifier.
-    pub fn dismiss_notification(&mut self, id: u64) {
-        self.notifications.retain(|t| t.id != id);
+    ///
+    /// Returns the command that records the dismissal, if the notice asks for one.
+    #[must_use]
+    pub fn dismiss_notification(&mut self, id: u64) -> Option<AppCommand> {
+        let index = self.notifications.iter().position(|t| t.id == id)?;
+        let key = self.notifications.remove(index).key?;
+        if key == KNOWLEDGE_DISCLOSURE_TOAST_KEY {
+            return Some(AppCommand::AcknowledgeKnowledgeDisclosure);
+        }
+        let id = key.strip_prefix(ACKNOWLEDGED_NOTICE_KEY_PREFIX)?.to_owned();
+        Some(AppCommand::AcknowledgeStartupNotice { id })
     }
 
     /// Returns conversation IDs in exact sidebar display order (Pinned -> open Folders -> Today -> Yesterday -> Earlier).
@@ -3817,6 +5948,91 @@ impl ShaleUiState {
     pub fn visible_sidebar_conversation_ids(&self) -> Vec<ConversationId> {
         self.ensure_sidebar_cache();
         self.sidebar_cache.borrow().visible_conversation_ids.clone()
+    }
+
+    /// Advances this window's monotonic Global Search sequence, records the active
+    /// query locally, and returns a window-scoped [`AppCommand::SearchConversations`].
+    #[must_use]
+    pub fn begin_global_search(&mut self, query: String, limit: usize) -> AppCommand {
+        let request_seq = self.search_request_seq.saturating_add(1);
+        self.search_request_seq = request_seq;
+        self.search_query = query.clone();
+        self.global_search_selected = 0;
+        self.search_is_repeat = false;
+        AppCommand::SearchConversations {
+            window_id: self.window_id,
+            request_seq,
+            query,
+            limit,
+        }
+    }
+
+    /// Searches for the current query again, keeping the selected hit.
+    #[must_use]
+    pub fn repeat_global_search(&mut self, limit: usize) -> AppCommand {
+        let selected = self.global_search_selected;
+        // A new query still on its way has no answer yet whose selection could be kept.
+        let is_repeat =
+            self.search_is_repeat || self.last_applied_search_seq == self.search_request_seq;
+        let command = self.begin_global_search(self.search_query.clone(), limit);
+        self.global_search_selected = selected;
+        self.search_is_repeat = is_repeat;
+        command
+    }
+
+    /// Drops the Global Search hits of a conversation in which something was deleted: their
+    /// snippets and titles can hold the deleted text. Returns whether the search must be
+    /// repeated, which brings the hits that still exist back.
+    ///
+    /// The tree of the conversation may not be loaded here, so this cannot tell which of its
+    /// messages are gone.
+    fn drop_search_hits_of(&mut self, conversation_id: ConversationId) -> bool {
+        let selected = self
+            .filtered_search_hits()
+            .get(self.global_search_selected)
+            .map(|hit| hit.message_id);
+        let shown = self.search_hits.len();
+        self.search_hits
+            .retain(|hit| hit.conversation_id != conversation_id);
+        let dropped = self.search_hits.len() != shown;
+        if dropped {
+            self.global_search_selected = self
+                .filtered_search_hits()
+                .iter()
+                .position(|hit| Some(hit.message_id) == selected)
+                .unwrap_or(0);
+        }
+        // An answer still on its way may have been read before the deletion.
+        let answer_on_its_way = self.last_applied_search_seq < self.search_request_seq;
+        (dropped || answer_on_its_way) && !self.search_query.trim().is_empty()
+    }
+
+    /// Forgets what a missed deletion event would have removed. Returns whether Global Search
+    /// must be repeated. The caller then asks the engine for the current state, which also
+    /// announces deletions that are still waiting.
+    pub(crate) fn forget_after_missed_events(&mut self) -> bool {
+        self.deleting_messages.clear();
+        self.search_hits.clear();
+        self.global_search_selected = 0;
+        !self.search_query.trim().is_empty()
+    }
+
+    /// Text that tells the user why Global Search can miss messages, if it can.
+    #[must_use]
+    pub fn search_incomplete_notice(&self) -> Option<String> {
+        if !self.search_results_incomplete {
+            return None;
+        }
+        Some(match self.search_index_status {
+            SearchIndexStatus::Updating { percent } => format!(
+                "Preparing older messages for search ({percent}% done). Results may be incomplete."
+            ),
+            SearchIndexStatus::Paused => "Some older messages are not prepared for search yet, \
+                 so results may be incomplete. Shale continues the next time it starts."
+                .to_owned(),
+            // The repeated search has not answered yet.
+            SearchIndexStatus::Ready => "These results may be missing older messages.".to_owned(),
+        })
     }
 
     /// Returns global search hits filtered by active role and `Has Code` chips.
@@ -3963,13 +6179,118 @@ impl ShaleUiState {
     /// Computes live estimated tokens for the composer draft plus all attached files/images.
     #[must_use]
     pub fn composer_token_estimate(&self, draft_text: &str) -> usize {
-        let draft_tokens = estimate_tokens(draft_text);
-        let attachment_tokens: usize = self
-            .composer_attachments
+        self.next_turn_estimate(draft_text).draft_readout_tokens
+    }
+
+    fn image_token_rule(&self) -> ImageTokenRule {
+        // The engine leaves pictures out of requests to such a model.
+        if self.active_model_vision_support() == Some(false) {
+            return ImageTokenRule::Flat(0);
+        }
+        let model = self.composer_model();
+        ImageTokenRule::for_model(model.provider, &model.model_id)
+    }
+
+    /// Records the size of an image that the UI itself created, such as a pasted one.
+    pub(crate) fn record_image_size(&mut self, id: AttachmentId, size: ImageSize) {
+        self.context_gauge.apply(TokenMeasurement::Images {
+            sizes: vec![(id, size)],
+        });
+    }
+
+    /// Display name of an MCP server, falling back to its id. The id is added
+    /// when another server has the same name.
+    #[must_use]
+    pub fn mcp_server_name(&self, server_id: &str) -> String {
+        let Some(name) = self
+            .mcp_servers
             .iter()
-            .map(estimate_attachment_tokens)
-            .sum();
-        draft_tokens.saturating_add(attachment_tokens)
+            .find(|(cfg, _)| cfg.id == server_id)
+            .map(|(cfg, _)| cfg.name.as_str())
+            .filter(|name| !name.trim().is_empty())
+        else {
+            return server_id.to_owned();
+        };
+        let is_shared = self
+            .mcp_servers
+            .iter()
+            .any(|(cfg, _)| cfg.id != server_id && cfg.name.trim() == name.trim());
+        if is_shared {
+            format!("{name} ({server_id})")
+        } else {
+            name.to_owned()
+        }
+    }
+
+    /// Why prompt or resource lists of a server are missing or outdated, one line
+    /// per list, or `None` when all of them loaded.
+    #[must_use]
+    pub fn mcp_list_failure(&self, server_id: &str) -> Option<String> {
+        let reasons: Vec<String> = self
+            .mcp_catalog
+            .list_failures
+            .iter()
+            .filter(|failure| failure.server_id == server_id)
+            .map(|failure| format!("Could not load {}: {}", failure.list, failure.error))
+            .collect();
+        (!reasons.is_empty()).then(|| reasons.join("\n"))
+    }
+
+    /// Removes a pending MCP request, returning its label if this window made it.
+    pub(crate) fn take_mcp_request(&mut self, id: McpRequestId) -> Option<String> {
+        let idx = self.pending_mcp_requests.iter().position(|p| p.id == id)?;
+        Some(self.pending_mcp_requests.remove(idx).label)
+    }
+
+    /// Adds an MCP reply to the draft that Edit & Branch set aside, if that draft
+    /// asked for it. Returns the label of the request.
+    pub(crate) fn add_mcp_reply_to_stashed_draft(
+        &mut self,
+        id: McpRequestId,
+        text: Option<&str>,
+        attachments: &mut Vec<Attachment>,
+    ) -> Option<String> {
+        let draft = self.stashed_composer_draft.as_mut()?;
+        let idx = draft.pending_mcp_requests.iter().position(|p| p.id == id)?;
+        let label = draft.pending_mcp_requests.remove(idx).label;
+        draft.attachments.append(attachments);
+        if let Some(text) = text {
+            let addition = text_below_draft(&draft.text, text);
+            draft.text.push_str(&addition);
+        }
+        Some(label)
+    }
+
+    /// MCP resources, then templates, matching a filter folded with [`fold_for_match`].
+    fn mcp_mention_entries(
+        &self,
+        filter_key: &str,
+        max_resources: usize,
+        max_templates: usize,
+    ) -> Vec<MentionEntry> {
+        let matches = |server_id: &str, name: &str, title: Option<&str>, uri: &str| {
+            [name, title.unwrap_or(""), uri]
+                .iter()
+                .any(|text| fold_for_match(text).contains(filter_key))
+                || fold_for_match(&self.mcp_server_name(server_id)).contains(filter_key)
+        };
+        let resources = self
+            .mcp_catalog
+            .resources
+            .iter()
+            .filter(|r| matches(&r.server_id, &r.name, r.title.as_deref(), &r.uri))
+            .take(max_resources)
+            .cloned()
+            .map(MentionEntry::AttachMcpResource);
+        let templates = self
+            .mcp_catalog
+            .resource_templates
+            .iter()
+            .filter(|t| matches(&t.server_id, &t.name, t.title.as_deref(), &t.uri_template))
+            .take(max_templates)
+            .cloned()
+            .map(MentionEntry::FillMcpResourceTemplate);
+        resources.chain(templates).collect()
     }
 
     /// Computes the ordered list of entries to display in the composer `@` context
@@ -3979,60 +6300,45 @@ impl ShaleUiState {
         let Some(trigger) = self.mention_trigger.as_ref() else {
             return Vec::new();
         };
-        let filter_lower = trigger.filter.trim().to_ascii_lowercase();
+        let filter_key = fold_for_match(trigger.filter.trim());
 
         match trigger.category {
             None => {
                 let mut entries: Vec<MentionEntry> = MentionCategory::ALL
                     .into_iter()
+                    .filter(|cat| *cat != MentionCategory::Mcp || self.mcp_catalog.has_resources())
                     .filter(|cat| {
-                        filter_lower.is_empty()
-                            || cat.keyword().contains(&filter_lower)
-                            || cat
-                                .description()
-                                .to_ascii_lowercase()
-                                .contains(&filter_lower)
+                        filter_key.is_empty()
+                            || cat.keyword().contains(&filter_key)
+                            || cat.description().to_ascii_lowercase().contains(&filter_key)
                     })
                     .map(MentionEntry::SelectCategory)
                     .collect();
 
-                if !filter_lower.is_empty() {
-                    for file in self
-                        .indexed_files
-                        .iter()
-                        .filter(|f| {
-                            f.relative_path.to_ascii_lowercase().contains(&filter_lower)
-                                || f.folder_name.to_ascii_lowercase().contains(&filter_lower)
-                        })
-                        .take(6)
-                    {
+                if !filter_key.is_empty() {
+                    for file in self.indexed_files_matching(&filter_key).take(6) {
                         entries.push(MentionEntry::AttachIndexedFile(file.clone()));
                     }
                     for folder in self
                         .knowledge_folders
                         .iter()
-                        .filter(|f| f.name.to_ascii_lowercase().contains(&filter_lower))
+                        .filter(|f| fold_for_match(&f.name).contains(&filter_key))
                         .take(4)
                     {
                         entries.push(MentionEntry::AttachKnowledgeFolder {
                             folder_id: folder.id.clone(),
                             name: folder.name.clone(),
                             indexed_files: folder.indexed_files,
-                            enabled: folder.enabled,
+                            enabled: self.is_knowledge_folder_active(folder),
                         });
                     }
+                    entries.extend(self.mcp_mention_entries(&filter_key, 4, 2));
                 }
                 entries
             }
             Some(MentionCategory::File) => {
                 let mut entries: Vec<MentionEntry> = self
-                    .indexed_files
-                    .iter()
-                    .filter(|f| {
-                        filter_lower.is_empty()
-                            || f.relative_path.to_ascii_lowercase().contains(&filter_lower)
-                            || f.folder_name.to_ascii_lowercase().contains(&filter_lower)
-                    })
+                    .indexed_files_matching(&filter_key)
                     .take(8)
                     .cloned()
                     .map(MentionEntry::AttachIndexedFile)
@@ -4045,16 +6351,16 @@ impl ShaleUiState {
                     .knowledge_folders
                     .iter()
                     .filter(|f| {
-                        filter_lower.is_empty()
-                            || f.name.to_ascii_lowercase().contains(&filter_lower)
-                            || f.path.to_ascii_lowercase().contains(&filter_lower)
+                        filter_key.is_empty()
+                            || fold_for_match(&f.name).contains(&filter_key)
+                            || fold_for_match(&f.path).contains(&filter_key)
                     })
                     .take(8)
                     .map(|f| MentionEntry::AttachKnowledgeFolder {
                         folder_id: f.id.clone(),
                         name: f.name.clone(),
                         indexed_files: f.indexed_files,
-                        enabled: f.enabled,
+                        enabled: self.is_knowledge_folder_active(f),
                     })
                     .collect();
                 entries.push(MentionEntry::AddLocalFolder);
@@ -4078,7 +6384,23 @@ impl ShaleUiState {
                 };
                 vec![MentionEntry::FetchUrl(url)]
             }
+            Some(MentionCategory::Mcp) => self.mcp_mention_entries(&filter_key, 6, 4),
         }
+    }
+
+    /// Iterates indexed files whose relative path or folder name contains `filter_key`,
+    /// which must already be folded with [`fold_for_match`]. An empty key matches every file.
+    fn indexed_files_matching<'a>(
+        &'a self,
+        filter_key: &'a str,
+    ) -> impl Iterator<Item = &'a IndexedFileEntry> {
+        self.indexed_files
+            .iter()
+            .zip(&self.indexed_file_match_keys)
+            .filter(move |(_, keys)| {
+                keys.relative_path.contains(filter_key) || keys.folder_name.contains(filter_key)
+            })
+            .map(|(file, _)| file)
     }
 
     /// Cycles the model assigned to an Arena column through the loaded model catalog.
@@ -4132,9 +6454,11 @@ impl ShaleUiState {
 
     /// Selects a Usage & Cost reporting period and switches `cost_summary` to
     /// the latest real database summary cached for that period (or empty until
-    /// the backend responds).
+    /// the backend responds). The caller requests the period from the engine.
     pub fn select_cost_period(&mut self, period: CostPeriod) {
         self.cost_period = period;
+        self.usage_failures.remove(&period);
+        self.awaited_usage_period = Some(period);
         self.cost_summary = self
             .cost_summaries
             .get(&period)
@@ -4142,8 +6466,24 @@ impl ShaleUiState {
             .unwrap_or_default();
     }
 
+    /// Returns the selected period if the Usage & Cost page is open without its chart and
+    /// nobody has asked for it yet, and marks it as requested. Every window has its own
+    /// period, and the engine sends only those that were asked for.
+    pub(crate) fn take_missing_usage_period(&mut self) -> Option<CostPeriod> {
+        let period = self.cost_period;
+        let is_missing = self.mode == AppMode::Settings
+            && self.settings_tab == SettingsTab::UsageCost
+            && !self.usage_charts.contains_key(&period)
+            && !self.usage_failures.contains(&period)
+            && self.awaited_usage_period != Some(period);
+        is_missing.then(|| {
+            self.awaited_usage_period = Some(period);
+            period
+        })
+    }
+
     /// Returns the real database cost summary for the currently selected period
-    /// (`7d`, `30d`, or `All`), with zero fabricated scaling.
+    /// (`7d`, `30d`, `Month`, or `All`), with zero fabricated scaling.
     #[must_use]
     pub fn displayed_cost_summary(&self) -> CostSummary {
         self.cost_summaries
@@ -4152,23 +6492,113 @@ impl ShaleUiState {
             .unwrap_or_else(|| self.cost_summary.clone())
     }
 
-    /// Returns the rolling 30-day ("This month") spend summary for the sidebar
+    /// Returns the calendar-month ("This month") spend summary for the sidebar
     /// meter, independent of the Settings period selector.
     #[must_use]
     pub fn monthly_cost_summary(&self) -> &CostSummary {
         &self.monthly_cost_summary
     }
 
-    /// Returns the currently active knowledge folder, if any is enabled.
+    /// Returns the first knowledge folder used by the open conversation, if any.
     #[must_use]
     pub fn active_knowledge_folder(&self) -> Option<&KnowledgeFolder> {
-        self.knowledge_folders.iter().find(|f| f.enabled)
+        self.active_knowledge_folders().next()
     }
 
-    /// Locale the interface is displayed in.
+    /// Knowledge folders used by the open conversation.
+    pub fn active_knowledge_folders(&self) -> impl Iterator<Item = &KnowledgeFolder> {
+        self.knowledge_folders
+            .iter()
+            .filter(|f| self.is_knowledge_folder_active(f))
+    }
+
+    /// Folder overrides of the open conversation, or of the blank new chat.
     #[must_use]
-    pub const fn ui_locale(&self) -> UiLocale {
-        self.language.resolve(self.system_locale)
+    pub fn current_knowledge_overrides(&self) -> Option<&HashMap<String, bool>> {
+        match self.active_conversation_id() {
+            Some(id) => self.conversation_knowledge_overrides.get(&id),
+            None => Some(&self.draft_knowledge_overrides),
+        }
+        .filter(|overrides| !overrides.is_empty())
+    }
+
+    /// Whether the open conversation uses `folder`: its own override if it has
+    /// one, otherwise the folder's default.
+    #[must_use]
+    pub fn is_knowledge_folder_active(&self, folder: &KnowledgeFolder) -> bool {
+        self.current_knowledge_overrides()
+            .and_then(|overrides| overrides.get(&folder.id).copied())
+            .unwrap_or(folder.enabled)
+    }
+
+    /// Whether the next turn in the open conversation should retrieve knowledge.
+    #[must_use]
+    pub fn uses_knowledge(&self) -> bool {
+        self.knowledge_rag_enabled && self.active_knowledge_folder().is_some()
+    }
+
+    /// Turns a folder on or off for the open conversation only and returns the
+    /// command that persists it. In a blank new chat the choice is kept as a draft
+    /// and persisted once the conversation exists, so there is no command yet.
+    #[must_use]
+    pub fn set_knowledge_folder_active(
+        &mut self,
+        folder_id: &str,
+        enabled: bool,
+    ) -> Option<AppCommand> {
+        let default_enabled = self
+            .knowledge_folders
+            .iter()
+            .find(|f| f.id == folder_id)?
+            .enabled;
+        let conversation_id = self.active_conversation_id();
+        let overrides = match conversation_id {
+            Some(id) => self.conversation_knowledge_overrides.entry(id).or_default(),
+            None => &mut self.draft_knowledge_overrides,
+        };
+        // Only turning a folder on can mean "follow the default again". Turning it
+        // off is always stored: the default shown here may not be saved yet, and
+        // following an older default could search a folder the user turned off.
+        let follows_default = enabled && default_enabled;
+        let choice = (!follows_default).then_some(enabled);
+        match choice {
+            Some(enabled) => overrides.insert(folder_id.to_owned(), enabled),
+            None => overrides.remove(folder_id),
+        };
+        conversation_id.map(
+            |conversation_id| AppCommand::SetConversationKnowledgeFolder {
+                conversation_id,
+                folder_id: folder_id.to_owned(),
+                enabled: choice,
+            },
+        )
+    }
+
+    /// Returns the name to show and announce for each knowledge folder, in list order.
+    ///
+    /// Folder names default to the last path component, so `work/notes` and `personal/notes` are
+    /// both called "notes". Those are told apart as "notes (work)" and "notes (personal)".
+    #[must_use]
+    pub fn distinct_knowledge_folder_names(&self) -> Vec<String> {
+        let items: Vec<_> = self
+            .knowledge_folders
+            .iter()
+            .map(|folder| (folder.name.as_str(), folder.path.as_str()))
+            .collect();
+        distinct_names(&items)
+    }
+
+    /// Returns the name to show and announce for each MCP server, in list order.
+    ///
+    /// Servers have no path, so those that share a name are numbered, such as "Memory (2)".
+    #[must_use]
+    pub fn distinct_mcp_server_names(&self) -> Vec<String> {
+        let items: Vec<_> = self
+            .mcp_servers
+            .iter()
+            .map(|(config, _)| (config.name.as_str(), ""))
+            .collect();
+        distinct_names(&items)
     }
 
     /// Snapshots current workspace settings into a sanitized [`AppPreferences`] ready for persistence.
@@ -4199,13 +6629,17 @@ impl ShaleUiState {
             always_visible_focus_rings: self.always_visible_focus_rings,
             monthly_budget_usd: self.monthly_budget_usd,
             budget_warning_pct: self.budget_warning_pct,
+            response_header_timeout_secs: self.response_header_timeout_secs,
             confirm_over_budget_send: self.confirm_over_budget_send,
             auto_title_mode: self.auto_title_mode,
             knowledge_rag_enabled: self.knowledge_rag_enabled,
             global_quick_ask_shortcut: self.global_quick_ask_shortcut.clone(),
             keep_in_tray: self.keep_in_tray,
             knowledge_embeddings: self.knowledge_embeddings.clone(),
+            web_search: self.web_search.clone(),
             always_allow_tools: always_allow,
+            // Owned by the engine, which fills in its own copy when saving.
+            always_allow_schema_fingerprints: BTreeMap::new(),
             active_provider_id: self.active_provider_id,
             active_provider: self.active_provider,
             active_model_id: self.active_model_id.clone(),
@@ -4218,9 +6652,18 @@ impl ShaleUiState {
     /// Computes the live next-turn [`ContextWindowBudget`] across the active thread's
     /// system prompt (`model_params.system_prompt` with fallback to the active preset),
     /// the `O(1)` cached active conversation path token sum, staged draft attachments,
-    /// and current composer `draft_text`.
+    /// current composer `draft_text`, MCP tool definitions, and knowledge passages, measured
+    /// against the context window minus the output the request reserves, or against the
+    /// largest prompt the provider accepts when that is less.
+    ///
+    /// Repeated calls with unchanged inputs return the previous result.
     #[must_use]
     pub fn next_turn_context_budget(&self, draft_text: &str) -> ContextWindowBudget {
+        self.next_turn_estimate(draft_text).budget
+    }
+
+    /// Every token count that the composer and the inspector show for the next request.
+    pub(crate) fn next_turn_estimate(&self, draft_text: &str) -> Arc<NextTurnEstimate> {
         let system_prompt = self
             .model_params
             .system_prompt
@@ -4231,34 +6674,53 @@ impl ShaleUiState {
                     .map(|p| p.system_prompt.as_str())
                     .filter(|s| !s.trim().is_empty())
             });
-        let ctx_window = self
-            .active_model_info()
-            .map_or(200_000usize, |m| m.context_window as usize);
-        let history_tokens = self.active_history_tokens();
+        let model = self.composer_model();
+        let info = self.model_info(model.provider, &model.model_id);
+        self.ensure_active_path_cache();
+        let path_cache = self.active_path_cache.borrow();
 
-        calculate_context_budget_from_history_tokens(
+        self.context_gauge.estimate(&NextRequest {
+            conversation_id: path_cache.conversation_id,
+            path_rows: &path_cache.row_index_by_id,
+            provider: model.provider,
+            model_id: &model.model_id,
+            context_window: info.map_or(200_000, |m| m.context_window as usize),
+            reserved_output_tokens: reserved_output_tokens(
+                model.provider,
+                &model.model_id,
+                self.model_params.max_tokens,
+                info.map_or(0, |m| m.max_output_tokens),
+            ),
             system_prompt,
-            history_tokens,
+            history_text_tokens: path_cache.history_tokens,
+            history_images: &path_cache.history_images,
             draft_text,
-            &self.composer_attachments,
-            ctx_window,
-        )
+            draft_attachments: &self.composer_attachments,
+            // The engine looks nothing up while no folder of the conversation has indexed text.
+            uses_knowledge: self.knowledge_rag_enabled
+                && self
+                    .active_knowledge_folders()
+                    .any(|folder| folder.chunk_count > 0),
+            offers_tools: self.model_params.tools_enabled && !self.active_model_lacks_tools(),
+            image_rule: self.image_token_rule(),
+        })
     }
 
     /// Estimates the USD cost for the next turn given `estimated_input_tokens` and the
-    /// active model's configured `max_tokens` (falling back to 1024 output tokens).
+    /// composer model's configured `max_tokens` (falling back to 1024 output tokens).
     #[must_use]
     pub fn estimated_next_turn_cost_usd(&self, estimated_input_tokens: usize) -> Option<f64> {
         let max_out = self.model_params.max_tokens.unwrap_or(1024);
+        let model = self.composer_model();
         estimate_turn_cost_usd(
-            self.active_provider,
-            &self.active_model_id,
+            model.provider,
+            &model.model_id,
             estimated_input_tokens,
             max_out,
         )
     }
 
-    /// Evaluates the current rolling-30-day monthly spend against `monthly_budget_usd`
+    /// Evaluates the current calendar month's spend against `monthly_budget_usd`
     /// and `budget_warning_pct`.
     #[must_use]
     pub fn monthly_spend_status(&self) -> SpendStatus {
@@ -4274,6 +6736,133 @@ impl ShaleUiState {
                 0.0,
             )
             .status
+    }
+
+    /// Single budget gate for every action that calls a model: returns `true` when it must
+    /// wait for the user's confirmation. Local providers never cost anything, so they pass.
+    #[must_use]
+    pub fn requires_over_budget_confirm(&self, uses_remote_provider: bool) -> bool {
+        uses_remote_provider
+            && self.confirm_over_budget_send
+            && self.monthly_spend_status() == SpendStatus::HardLimitReached
+    }
+
+    /// The reply that a continue command extends. It is continued with its own model.
+    fn continued_reply(&self, command: &AppCommand) -> Option<&Message> {
+        let AppCommand::ContinueReply {
+            assistant_message_id,
+            ..
+        } = command
+        else {
+            return None;
+        };
+        self.active_tree.as_ref()?.get(*assistant_message_id)
+    }
+
+    /// Returns the provider that the engine will call for a conversation command.
+    pub(crate) fn billed_provider(&self, command: &AppCommand) -> ProviderKind {
+        self.continued_reply(command)
+            .and_then(|reply| reply.provider_id)
+            .unwrap_or(self.active_provider)
+    }
+
+    /// Returns the model that the engine will call, and bill, for a conversation command.
+    fn billed_model_id<'a>(&'a self, command: &'a AppCommand) -> Option<&'a str> {
+        match command {
+            AppCommand::ContinueReply { .. } => self
+                .continued_reply(command)
+                .and_then(|reply| reply.model_id.as_deref()),
+            AppCommand::RegenerateTitle {
+                provider, model_id, ..
+            } => Some(self.auto_title_mode.title_model_id(*provider, model_id)),
+            AppCommand::SendMessage { model_id, .. }
+            | AppCommand::Regenerate { model_id, .. }
+            | AppCommand::CompactBranch { model_id, .. } => Some(model_id),
+            _ => None,
+        }
+    }
+
+    /// Holds `command`, just built from the current state, until the user confirms it.
+    /// Only one over-budget question is open at a time, so this replaces any other.
+    pub fn hold_paid_command(
+        &mut self,
+        action: PaidAction,
+        conversation_id: ConversationId,
+        command: AppCommand,
+    ) {
+        self.clear_over_budget_confirms();
+        self.pending_paid_command = Some(PendingPaidCommand {
+            action,
+            conversation_id,
+            active_leaf: self
+                .active_tree
+                .as_ref()
+                .and_then(|tree| tree.conversation().active_leaf),
+            provider_id: self.active_provider_id,
+            provider: self.active_provider,
+            model_id: self.active_model_id.clone(),
+            params: self.model_params.clone(),
+            use_knowledge: self.uses_knowledge(),
+            billed_model_id: self.billed_model_id(&command).map(str::to_owned),
+            command,
+        });
+    }
+
+    /// Returns the command that is waiting for the over-budget confirmation, if any.
+    ///
+    /// This is the one way to ask whether a command is held. A command whose conversation,
+    /// branch, model or parameters are no longer the active ones, or that no longer needs a
+    /// confirmation, does not count: it must not be shown or confirmed, and
+    /// [`Self::drop_stale_over_budget_confirms`] removes it.
+    #[must_use]
+    pub fn active_pending_paid_command(&self) -> Option<&PendingPaidCommand> {
+        let conversation = self.active_tree.as_ref()?.conversation();
+        self.pending_paid_command.as_ref().filter(|pending| {
+            pending.conversation_id == conversation.id
+                && pending.active_leaf == conversation.active_leaf
+                && pending.provider_id == self.active_provider_id
+                && pending.provider == self.active_provider
+                && pending.model_id == self.active_model_id
+                && pending.params == self.model_params
+                && pending.use_knowledge == self.uses_knowledge()
+                && pending.billed_model_id.as_deref() == self.billed_model_id(&pending.command)
+                && self.requires_over_budget_confirm(
+                    !self.billed_provider(&pending.command).is_local(),
+                )
+        })
+    }
+
+    /// Drops every over-budget question that no longer applies.
+    ///
+    /// Once the budget is raised, no question is needed: drafts stay in their inputs, ready to
+    /// be sent. A held command is also dropped when it no longer matches the active model, chat
+    /// or branch. The user is told, and can start the action again with what is on screen now.
+    pub fn drop_stale_over_budget_confirms(&mut self) {
+        if !self.requires_over_budget_confirm(true) {
+            self.pending_over_budget_confirm = false;
+            self.pending_arena_over_budget_confirm = false;
+            self.pending_arena_retry_column = None;
+            self.quick_ask.pending_over_budget_confirm = None;
+        }
+        if self.active_pending_paid_command().is_some() {
+            return;
+        }
+        if let Some(pending) = self.pending_paid_command.take() {
+            self.push_notification(
+                NotificationLevel::Info,
+                pending.action.dropped_title(),
+                "The model, settings, budget, chat or branch changed before you confirmed. Nothing was sent.",
+            );
+        }
+    }
+
+    /// Drops every request that is waiting for an over-budget confirmation.
+    pub fn clear_over_budget_confirms(&mut self) {
+        self.pending_over_budget_confirm = false;
+        self.pending_arena_over_budget_confirm = false;
+        self.pending_arena_retry_column = None;
+        self.pending_paid_command = None;
+        self.quick_ask.pending_over_budget_confirm = None;
     }
 
     /// Returns a human-readable budget health label (`"healthy"`, `"warning"`, or `"critical"`).
@@ -4298,7 +6887,14 @@ impl ShaleUiState {
         if self.configured_provider_ids.contains(&cfg.id) {
             return true;
         }
-        cfg.kind != ProviderKind::OpenAiCompatible && self.configured_keys.contains(&cfg.kind)
+        // `configured_keys` is per kind, so it says nothing about a provider with a key of its own.
+        Self::uses_default_key_slot(cfg) && self.configured_keys.contains(&cfg.kind)
+    }
+
+    /// Whether the key of `cfg` is the one that stands for its whole [`ProviderKind`].
+    pub(crate) fn uses_default_key_slot(cfg: &ProviderConfig) -> bool {
+        cfg.kind != ProviderKind::OpenAiCompatible
+            && cfg.keychain_account == cfg.kind.default_keychain_account()
     }
 
     /// Returns `true` when an `OpenAiCompatible` provider has a non-empty endpoint `base_url`
@@ -4409,6 +7005,30 @@ impl ShaleUiState {
             Some(_) => None,
             None => Some(pid),
         }
+    }
+
+    /// Returns the configured provider instance to use for another request to the
+    /// model that wrote a message. Messages record only the provider kind, so the
+    /// active selection wins when it is the same model, then an instance that
+    /// lists the model. `None` lets the engine pick by kind.
+    #[must_use]
+    pub fn provider_id_for_model(&self, kind: ProviderKind, model_id: &str) -> Option<ProviderId> {
+        let active = (self.active_provider == kind)
+            .then(|| self.matching_active_provider_id())
+            .flatten();
+        if self.active_model_id == model_id && active.is_some() {
+            return active;
+        }
+        self.providers
+            .iter()
+            .filter(|cfg| cfg.kind == kind)
+            .find(|cfg| {
+                self.models_by_provider_id
+                    .get(&cfg.id)
+                    .is_some_and(|models| models.iter().any(|m| m.id == model_id))
+            })
+            .map(|cfg| cfg.id)
+            .or(active)
     }
 
     /// Returns the first configured/reachable `(provider_id, provider, model_id)` in the workspace.
@@ -4626,6 +7246,7 @@ impl ShaleUiState {
              provider_label: String,
              model_id: String,
              display_name: String,
+             supports_vision: Option<bool>,
              skip_if_seen_kind: bool,
              readiness_override: Option<(bool, &'static str)>| {
                 if skip_if_seen_kind && seen_kind_model.contains(&(provider, model_id.clone())) {
@@ -4660,6 +7281,7 @@ impl ShaleUiState {
                         display_name,
                         is_configured,
                         status_label,
+                        supports_vision,
                     });
                 }
             };
@@ -4673,6 +7295,7 @@ impl ShaleUiState {
                         cfg.display_name.clone(),
                         model.id.clone(),
                         model.display_name.clone(),
+                        model.supports_vision,
                         false,
                         None,
                     );
@@ -4691,6 +7314,7 @@ impl ShaleUiState {
                             cfg.display_name.clone(),
                             model.id.clone(),
                             model.display_name.clone(),
+                            model.supports_vision,
                             false,
                             Some((true, "Local · Online")),
                         );
@@ -4705,6 +7329,7 @@ impl ShaleUiState {
                         cfg.display_name.clone(),
                         model.id.clone(),
                         model.display_name.clone(),
+                        model.supports_vision,
                         true,
                         None,
                     );
@@ -4736,6 +7361,7 @@ impl ShaleUiState {
                     provider_label.clone(),
                     model.id.clone(),
                     model.display_name.clone(),
+                    model.supports_vision,
                     true,
                     Some((true, "Local · Online")),
                 );
@@ -4758,6 +7384,7 @@ impl ShaleUiState {
                 provider_label,
                 model.id.clone(),
                 model.display_name.clone(),
+                model.supports_vision,
                 true,
                 None,
             );
@@ -4928,14 +7555,11 @@ impl ShaleUiState {
                 .iter()
                 .enumerate()
                 .map(|(idx, col)| {
-                    let matched_pid = self
-                        .arena_slots
-                        .get(idx)
-                        .filter(|slot| {
-                            slot.provider_kind == col.provider_kind && slot.model_id == col.model_id
-                        })
-                        .and_then(|slot| slot.provider_id)
-                        .or_else(|| {
+                    let matched_slot = self.arena_slots.get(idx).filter(|slot| {
+                        slot.provider_kind == col.provider_kind && slot.model_id == col.model_id
+                    });
+                    let matched_pid =
+                        matched_slot.and_then(|slot| slot.provider_id).or_else(|| {
                             self.providers
                                 .iter()
                                 .find(|c| c.kind == col.provider_kind)
@@ -4945,7 +7569,13 @@ impl ShaleUiState {
                         provider_id: matched_pid,
                         provider_kind: col.provider_kind,
                         model_id: col.model_id.clone(),
-                        params: col.params.clone(),
+                        params: if sess.context.is_some() {
+                            // These columns ran with the chat's parameters, which must not leak
+                            // into a later standalone run.
+                            matched_slot.map_or_else(ModelParams::default, |s| s.params.clone())
+                        } else {
+                            col.params.clone()
+                        },
                     }
                 })
                 .collect();
@@ -5003,6 +7633,33 @@ impl ShaleUiState {
                 params: ModelParams::default(),
             }
         }
+    }
+
+    /// Makes the next Arena runs continue the open conversation from `leaf_id`.
+    ///
+    /// Clears a finished comparison so its answers are not mistaken for answers in this context.
+    /// Returns `false` if the message is not in the open conversation or is still streaming.
+    pub fn set_arena_branch_point(&mut self, leaf_id: MessageId) -> bool {
+        let Some(tree) = self.active_tree.as_ref() else {
+            return false;
+        };
+        let path = tree.active_path(leaf_id);
+        if path.is_empty() || path.iter().any(|m| m.status.is_in_progress()) {
+            return false;
+        }
+        let point = ArenaBranchPoint {
+            conversation_id: tree.conversation().id,
+            leaf_id,
+            title: tree.conversation().title.clone(),
+            message_count: path.len(),
+        };
+        self.arena_branch_point = Some(point);
+        if self.arena_session.is_some() && !self.is_arena_streaming() {
+            self.arena_slots = self.resolved_arena_targets();
+            self.arena_session = None;
+            self.invalidate_arena_text_cache();
+        }
+        true
     }
 
     /// Returns `true` while any column of the active Arena session is pending or streaming.
@@ -5161,6 +7818,13 @@ impl ShaleUiState {
         self.provider_model_count(cfg)
     }
 
+    /// Returns `true` if a key saved for `cfg` is lost on exit, because the whole
+    /// secret store is volatile or because this key could not be written to it.
+    #[must_use]
+    pub fn is_provider_key_session_only(&self, cfg: &ProviderConfig) -> bool {
+        self.secret_store_volatile || self.session_only_provider_ids.contains(&cfg.id)
+    }
+
     /// Formats the status badge text shown on a provider card in Settings → Providers.
     #[must_use]
     pub fn provider_status_badge(&self, cfg: &ProviderConfig) -> String {
@@ -5172,7 +7836,7 @@ impl ShaleUiState {
                 "Local · Not detected".to_owned()
             }
         } else if self.is_provider_configured(cfg) {
-            let storage_label = if self.secret_store_volatile {
+            let storage_label = if self.is_provider_key_session_only(cfg) {
                 "Session only"
             } else {
                 "Keychain"
@@ -5185,6 +7849,157 @@ impl ShaleUiState {
             "Not configured".to_owned()
         }
     }
+
+    /// Subtitle displayed under the empty chat welcome hero.
+    #[must_use]
+    pub fn empty_state_description(&self) -> &'static str {
+        if self.secret_store_volatile {
+            concat!(
+                "Local-first. Any model. OS keychain unavailable — keys you enter now stay in memory for this session only (cleared on restart). ",
+                late_keychain_note!()
+            )
+        } else {
+            "Local-first. Any model. Your keys stay in the OS keychain."
+        }
+    }
+
+    /// Subtitle displayed under the `Settings → Providers` page heading.
+    #[must_use]
+    pub fn providers_settings_subtitle(&self) -> &'static str {
+        if self.secret_store_volatile {
+            concat!(
+                "OS keychain is unavailable — API keys you enter now are held in volatile memory for this session only (cleared on restart) and are never stored in the database. A key saved in the keychain earlier cannot be read right now, so its provider may show \"Not configured\". ",
+                late_keychain_note!()
+            )
+        } else if self
+            .providers
+            .iter()
+            .any(|cfg| self.is_provider_key_session_only(cfg))
+        {
+            "API keys are never stored in the database. Keys marked \"Session only\" are held in memory and lost on restart."
+        } else {
+            "API keys live exclusively in your OS keychain and are never stored in the database."
+        }
+    }
+
+    /// Compact storage badge shown beside the API key label on each cloud provider card.
+    #[must_use]
+    pub fn provider_key_storage_label(&self, cfg: &ProviderConfig) -> &'static str {
+        if self.is_provider_key_session_only(cfg) {
+            "Session only"
+        } else {
+            "Stored in OS Keychain"
+        }
+    }
+
+    /// Placeholder text shown in empty provider API key inputs.
+    #[must_use]
+    pub fn provider_api_key_placeholder(&self) -> &'static str {
+        if self.secret_store_volatile {
+            "Enter API key (session only — cleared on restart)"
+        } else {
+            "Enter API key (stored in OS keychain)"
+        }
+    }
+
+    /// Help text shown below MCP secret key/value rows in `Settings → MCP Servers`.
+    ///
+    /// While the keychain is unavailable, a secret saved there earlier cannot be
+    /// read, but it still exists and a blank value keeps it.
+    #[must_use]
+    pub fn mcp_secrets_help(&self, form: McpSecretsForm) -> &'static str {
+        match (self.secret_store_volatile, form) {
+            (true, McpSecretsForm::Add) => {
+                concat!(
+                    "OS keychain is unavailable. Values are masked and kept in volatile memory for this session only (cleared on restart); never written to SQLite. ",
+                    late_keychain_note!()
+                )
+            }
+            (true, McpSecretsForm::Edit) => {
+                concat!(
+                    "OS keychain is unavailable. Values you enter now are masked and kept in volatile memory for this session only (cleared on restart); never written to SQLite. A blank value keeps any secret already saved for that key, including one in the OS keychain that Shale cannot read right now. Removing a row cannot delete a secret from the OS keychain while it is unavailable. ",
+                    late_keychain_note!()
+                )
+            }
+            (true, McpSecretsForm::EditOtherTransport) => {
+                concat!(
+                    "Secrets saved for the previous transport are not carried over: enter each value again. OS keychain is unavailable. Values you enter now are masked and kept in volatile memory for this session only (cleared on restart); never written to SQLite. Switching the transport cannot delete a secret from the OS keychain while it is unavailable. ",
+                    late_keychain_note!()
+                )
+            }
+            (false, McpSecretsForm::Add) => {
+                "Values are masked and stored in the OS keychain; never written to SQLite."
+            }
+            (false, McpSecretsForm::Edit) => {
+                "Values are masked and stored in the OS keychain; never written to SQLite. A blank value keeps any secret already saved for that key; remove a row to delete it."
+            }
+            (false, McpSecretsForm::EditOtherTransport) => {
+                "Secrets saved for the previous transport are not carried over and are deleted when you save: enter each value again. Values are masked and stored in the OS keychain; never written to SQLite."
+            }
+        }
+    }
+
+    /// Placeholder text shown in MCP masked secret value inputs.
+    #[must_use]
+    pub fn mcp_secret_value_placeholder(&self, blank: McpBlankValue) -> &'static str {
+        match (self.secret_store_volatile, blank) {
+            (true, McpBlankValue::New) => "Secret value (masked, session only)",
+            (false, McpBlankValue::New) => "Secret value (masked)",
+            (true, McpBlankValue::KeepsSaved) => "Leave blank to keep saved secret",
+            (false, McpBlankValue::KeepsSaved) => "Leave blank to keep existing secret",
+            (_, McpBlankValue::NotCarriedOver) => "Enter this value again",
+        }
+    }
+
+    /// Description text shown on the external MCP config import card in `Settings → MCP Servers`.
+    #[must_use]
+    pub fn mcp_import_description(&self) -> &'static str {
+        if self.secret_store_volatile {
+            concat!(
+                "Import existing MCP server definitions in one click. OS keychain is unavailable — extracted API keys and env secrets are kept in volatile memory for this session only (cleared on restart). A key for a provider that Shale already has is not imported while the keychain is unavailable. ",
+                late_keychain_note!()
+            )
+        } else {
+            "Import existing MCP server definitions in one click. Extracted API keys and env secrets are isolated in the OS keychain."
+        }
+    }
+
+    /// Description text shown on the external IDE/app config import card in `Settings → Data & Portability`.
+    #[must_use]
+    pub fn data_external_config_description(&self) -> &'static str {
+        if self.secret_store_volatile {
+            concat!(
+                "Import MCP servers and provider definitions from existing AI tools. OS keychain is unavailable — extracted secrets stay in volatile memory for this session only (cleared on restart). A key for a provider that Shale already has is not imported while the keychain is unavailable. ",
+                late_keychain_note!()
+            )
+        } else {
+            "Import MCP servers and provider definitions from existing AI tools. Extracted secrets are stored in the OS keychain."
+        }
+    }
+}
+
+/// What the MCP add/edit form does with the secrets it shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpSecretsForm {
+    /// Adds a new server.
+    Add,
+    /// Edits a server without changing between Stdio and HTTP.
+    Edit,
+    /// Edits a server and changes between Stdio and HTTP. Environment variables
+    /// and headers are stored separately, so no saved value is kept.
+    EditOtherTransport,
+}
+
+/// What saving a blank value in an MCP secret row means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpBlankValue {
+    /// The row was added in this form, so there is nothing to keep.
+    New,
+    /// The secret already saved for that key is kept.
+    KeepsSaved,
+    /// The row came from a saved server, but its secret will not be kept, because
+    /// the transport or the name of the row was changed.
+    NotCarriedOver,
 }
 
 /// Formats a model count with grammatically exact singular/plural wording
@@ -5199,11 +8014,15 @@ pub fn format_model_count(count: usize) -> String {
 }
 
 /// Computes automatic semantic winner badges (`Fastest TTFT`, `Lowest Cost`, `Highest tok/s`)
-/// across all eligible (non-failed, non-cancelled) columns of an [`ArenaSession`].
+/// across all eligible (non-failed, non-cancelled, not ended early) columns of an [`ArenaSession`].
 #[must_use]
 pub fn compute_arena_badges(session: &ArenaSession) -> Vec<ArenaColumnBadges> {
-    let is_eligible =
-        |c: &ArenaColumn| !matches!(c.status, MessageStatus::Error(_) | MessageStatus::Cancelled);
+    let is_eligible = |c: &ArenaColumn| {
+        !matches!(
+            c.status,
+            MessageStatus::Error(_) | MessageStatus::Cancelled | MessageStatus::EndedEarly(_)
+        )
+    };
 
     let min_ttft = session
         .columns
@@ -5222,8 +8041,7 @@ pub fn compute_arena_badges(session: &ArenaSession) -> Vec<ArenaColumnBadges> {
         .columns
         .iter()
         .filter(|c| is_eligible(c))
-        .filter_map(|c| c.latency.map(|l| l.tokens_per_sec))
-        .filter(|t| t.is_finite() && *t > 0.0)
+        .filter_map(|c| c.latency.and_then(|l| l.measured_tokens_per_sec()))
         .max_by(|a, b| a.total_cmp(b));
 
     session
@@ -5240,9 +8058,9 @@ pub fn compute_arena_badges(session: &ArenaSession) -> Vec<ArenaColumnBadges> {
                         .is_some_and(|c| c.is_finite() && (c - m).abs() < 1e-9)
                 }),
                 highest_tps: max_tps.is_some_and(|m| {
-                    col.latency.is_some_and(|l| {
-                        l.tokens_per_sec.is_finite() && (l.tokens_per_sec - m).abs() < 0.05
-                    })
+                    col.latency
+                        .and_then(|l| l.measured_tokens_per_sec())
+                        .is_some_and(|t| (t - m).abs() < 0.05)
                 }),
             }
         })
@@ -5258,26 +8076,9 @@ pub fn sanitized_export_filename(title: &str, format: ExportFormat) -> String {
         ExportFormat::Markdown => "md",
         ExportFormat::Json => "json",
     };
-    let mut slug = String::with_capacity(64);
-    let mut last_dash = false;
-    for ch in title.trim().chars() {
-        if slug.len() >= 56 {
-            break;
-        }
-        if ch.is_ascii_alphanumeric() {
-            slug.push(ch.to_ascii_lowercase());
-            last_dash = false;
-        } else if (ch == '-' || ch == '_' || ch.is_whitespace()) && !slug.is_empty() && !last_dash {
-            slug.push('-');
-            last_dash = true;
-        }
-    }
-    let trimmed = slug.trim_matches('-');
-    let stem = if trimmed.is_empty() || trimmed == "conversation" {
-        "shale-thread"
-    } else {
-        trimmed
-    };
+    let stem = shale_core::export_filename_stem(title)
+        .filter(|stem| stem != "conversation")
+        .unwrap_or_else(|| "shale-thread".to_owned());
     format!("{stem}.{ext}")
 }
 
@@ -5521,8 +8322,28 @@ pub fn short_preset_label(name: &str) -> String {
 }
 
 impl ShaleUiState {
-    /// Filters both saved [`PromptTemplate`]s (sorted by fuzzy relevance & `use_count`)
-    /// and built-in slash action commands (`/fork`, `/arena`, `/system`, `/export`, `/theme`, `/clear`).
+    /// Formats a UTC message timestamp as `HH:MM` for display in message headers.
+    ///
+    /// Uses [`Self::timestamp_offset`] when explicitly configured; otherwise converts
+    /// the stored UTC timestamp into the system's local timezone without mutating it.
+    #[must_use]
+    pub fn format_message_timestamp(&self, ts: DateTime<Utc>) -> String {
+        match self.timestamp_offset {
+            Some(offset) => format_message_timestamp_in(ts, &offset),
+            None => format_message_timestamp_local(ts),
+        }
+    }
+
+    /// Lists everything the Composer `/` menu offers for `draft`.
+    ///
+    /// The order decides what `Enter` runs, so nothing an MCP server supplies may
+    /// come before Shale's own entries:
+    /// 1. the built-in action (`/fork`, `/arena`, `/system`, `/export`, `/theme`,
+    ///    `/clear`) whose name was typed in full,
+    /// 2. saved [`PromptTemplate`]s (sorted by fuzzy relevance & `use_count`),
+    /// 3. other matching built-in actions,
+    /// 4. MCP server prompts, always named `/server:prompt`: first the one whose
+    ///    name was typed in full, then the others grouped by server.
     ///
     /// Returns matches only when `draft` starts with `/` and contains no whitespace yet.
     #[must_use]
@@ -5532,23 +8353,83 @@ impl ShaleUiState {
             return Vec::new();
         }
         let needle = trimmed.to_ascii_lowercase();
-        let mut items: Vec<SlashMenuItem> = self
-            .prompt_library
-            .search(trimmed)
-            .into_iter()
-            .map(|m| SlashMenuItem::Prompt(m.template.clone()))
-            .collect();
-
         let rest = needle.trim_start_matches('/');
-        for cmd in BUILTIN_SLASH_ACTIONS {
-            if needle == "/"
-                || cmd.name.to_ascii_lowercase().starts_with(&needle)
-                || cmd.description.to_ascii_lowercase().contains(rest)
-            {
-                items.push(SlashMenuItem::Action(*cmd));
-            }
-        }
+        let exact_action = BUILTIN_SLASH_ACTIONS.iter().find(|cmd| cmd.name == needle);
+        let mut items: Vec<SlashMenuItem> = exact_action
+            .into_iter()
+            .map(|cmd| SlashMenuItem::Action(*cmd))
+            .collect();
+        items.extend(
+            self.prompt_library
+                .search(trimmed)
+                .into_iter()
+                .map(|m| SlashMenuItem::Prompt(m.template.clone())),
+        );
+        items.extend(
+            BUILTIN_SLASH_ACTIONS
+                .iter()
+                .filter(|cmd| exact_action.is_none_or(|exact| exact.name != cmd.name))
+                .filter(|cmd| {
+                    needle == "/"
+                        || cmd.name.to_ascii_lowercase().starts_with(&needle)
+                        || cmd.description.to_ascii_lowercase().contains(rest)
+                })
+                .map(|cmd| SlashMenuItem::Action(*cmd)),
+        );
+        // The catalog lists one server after another, so order gives the groups.
+        let prompts = &self.mcp_catalog.prompts;
+        let exact_prompt = needle
+            .contains(':')
+            .then(|| {
+                prompts.iter().position(|prompt| {
+                    self.mcp_prompt_command(prompt)
+                        .eq_ignore_ascii_case(&needle)
+                })
+            })
+            .flatten();
+        items.extend(
+            exact_prompt
+                .into_iter()
+                .chain((0..prompts.len()).filter(|idx| Some(*idx) != exact_prompt))
+                .filter_map(|idx| {
+                    let prompt = &prompts[idx];
+                    let command = self.mcp_prompt_command(prompt);
+                    let matched = [
+                        command.as_str(),
+                        prompt.title.as_deref().unwrap_or(""),
+                        prompt.description.as_str(),
+                    ]
+                    .iter()
+                    .any(|text| text.to_ascii_lowercase().contains(rest));
+                    matched.then(|| {
+                        SlashMenuItem::McpPrompt(McpPromptMenuItem {
+                            command,
+                            server_name: self.mcp_server_name(&prompt.server_id),
+                            prompt: prompt.clone(),
+                        })
+                    })
+                })
+                .take(MAX_MCP_PROMPT_MENU_ITEMS),
+        );
         items
+    }
+
+    /// Name under which a server prompt is shown and typed: `/server:prompt`.
+    ///
+    /// The prefix is always there, so no prompt name can pass for a built-in
+    /// command, whatever letters or case it uses. Spaces and invisible characters
+    /// become `-`, so a name can neither look blank nor hide a part of itself.
+    #[must_use]
+    pub fn mcp_prompt_command(&self, prompt: &McpPromptSpec) -> String {
+        format!(
+            "/{}:{}",
+            self.mcp_server_name(&prompt.server_id),
+            prompt.name
+        )
+        .replace(
+            |c: char| c.is_whitespace() || c.is_control() || shale_core::is_invisible_char(c),
+            "-",
+        )
     }
 
     /// Returns `(scope_chip_label, is_custom_override)` for the active thread's effective system prompt.
@@ -5705,17 +8586,82 @@ fn normalize_endpoint_url(url: &str) -> String {
     url.trim().trim_end_matches('/').to_ascii_lowercase()
 }
 
-/// Counts whitespace-delimited words in a message body.
+/// Counts words in a message body.
+///
+/// Words are whitespace-delimited, except that each Han, Kana, Bopomofo, Hangul, and Thai
+/// character counts as one word, because most of those scripts put no spaces between words.
 #[must_use]
 pub fn word_count(text: &str) -> usize {
-    text.split_whitespace().count()
+    text.split_whitespace().map(words_in_token).sum()
 }
 
-/// Normalizes Greek final sigma (`'ς'`, U+03C2) to standard lowercase sigma (`'σ'`, U+03C3)
-/// so `"ΟΔΟΣ"`, `"οδος"`, and `"οδοσ"` all match each other under per-character lowercasing.
-#[inline]
-fn normalize_lowercase_char(c: char) -> char {
-    if c == 'ς' { 'σ' } else { c }
+/// Counts the words in one whitespace-delimited `token`.
+///
+/// A token without per-character scripts is one word, whatever its punctuation. In a mixed
+/// token such as `"Rust（语言）"`, each run of other letters or digits is one more word and
+/// punctuation only separates.
+fn words_in_token(token: &str) -> usize {
+    if token.is_ascii() {
+        return 1;
+    }
+    let mut per_character_words = 0usize;
+    let mut other_runs = 0usize;
+    let mut in_other_run = false;
+    for ch in token.chars() {
+        if extends_previous_character(ch) {
+            continue;
+        }
+        if counts_as_own_word(ch) {
+            per_character_words += 1;
+            in_other_run = false;
+        } else if ch.is_alphanumeric() {
+            if !in_other_run {
+                other_runs += 1;
+            }
+            in_other_run = true;
+        } else {
+            in_other_run = false;
+        }
+    }
+    if per_character_words == 0 {
+        1
+    } else {
+        per_character_words + other_runs
+    }
+}
+
+/// Whether [`word_count`] counts `ch` as a word by itself.
+const fn counts_as_own_word(ch: char) -> bool {
+    matches!(
+        ch,
+        // Thai consonants, vowels written on the line, and repetition signs.
+        '\u{0E01}'..='\u{0E30}' | '\u{0E32}' | '\u{0E40}'..='\u{0E46}'
+        // Hangul: leading Jamo (one per decomposed syllable), compatibility Jamo, syllables.
+        | '\u{1100}'..='\u{115F}' | '\u{3131}'..='\u{318E}' | '\u{A960}'..='\u{A97C}'
+        | '\u{AC00}'..='\u{D7A3}'
+        // Hiragana and Katakana, including the prolonged sound mark and halfwidth forms.
+        | '\u{3041}'..='\u{3096}' | '\u{309D}'..='\u{309F}' | '\u{30A1}'..='\u{30FA}'
+        | '\u{30FC}'..='\u{30FF}' | '\u{31F0}'..='\u{31FF}' | '\u{FF66}'..='\u{FF9D}'
+        // Bopomofo.
+        | '\u{3105}'..='\u{312F}' | '\u{31A0}'..='\u{31BF}'
+        // Han ideographs, their iteration and numeral signs, and the supplementary planes.
+        | '\u{3005}'..='\u{3007}' | '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}'
+        | '\u{F900}'..='\u{FAFF}' | '\u{20000}'..='\u{3FFFD}'
+    )
+}
+
+/// Whether `ch` is a mark that [`word_count`] treats as part of the character before it, so
+/// that composed and decomposed forms of the same text have the same count.
+const fn extends_previous_character(ch: char) -> bool {
+    matches!(
+        ch,
+        // Thai vowel signs and tone marks.
+        '\u{0E31}' | '\u{0E33}'..='\u{0E3A}' | '\u{0E47}'..='\u{0E4E}'
+        // Vowel and trailing Jamo of a decomposed Hangul syllable.
+        | '\u{1160}'..='\u{11FF}' | '\u{D7B0}'..='\u{D7FB}'
+        // Combining and halfwidth Kana voicing marks.
+        | '\u{3099}' | '\u{309A}' | '\u{FF9E}' | '\u{FF9F}'
+    )
 }
 
 /// Lowercases a trimmed search query consistently per character (matching the haystack
@@ -5889,13 +8835,6 @@ fn upsert_tool_call(list: &mut Vec<ToolCallRecord>, updated: ToolCallRecord) {
     }
 }
 
-/// Rough client-side token estimate (`~4 chars / token`) for composer feedback.
-#[must_use]
-pub fn estimate_tokens(text: &str) -> usize {
-    let chars = text.chars().count();
-    if chars == 0 { 0 } else { chars.div_ceil(4) }
-}
-
 /// Shortens long model identifiers into compact pill labels.
 #[must_use]
 pub fn short_model_label(model_id: &str) -> String {
@@ -5910,6 +8849,26 @@ pub fn short_model_label(model_id: &str) -> String {
     } else {
         stripped.to_owned()
     }
+}
+
+/// Describes a finished index run: files in the index now, then what the run changed.
+fn index_run_summary(total: u64, updated: usize, removed: usize, skipped: usize) -> String {
+    let noun = if total == 1 { "file" } else { "files" };
+    let changes: Vec<String> = [
+        (updated, "updated"),
+        (removed, "removed"),
+        (skipped, "could not be indexed"),
+    ]
+    .into_iter()
+    .filter(|(count, _)| *count > 0)
+    .map(|(count, what)| format!("{} {what}", format_number(count as u64)))
+    .collect();
+    let changes = if changes.is_empty() {
+        "no changes".to_owned()
+    } else {
+        changes.join(", ")
+    };
+    format!("Up to date: {} {noun} ({changes})", format_number(total))
 }
 
 /// Formats relative elapsed time concisely against an explicit `now` timestamp (`2m`, `2h`, `3d`).
@@ -5931,6 +8890,49 @@ pub fn relative_time_short_at(ts: chrono::DateTime<Utc>, now: chrono::DateTime<U
 #[must_use]
 pub fn relative_time_short(ts: chrono::DateTime<Utc>) -> String {
     relative_time_short_at(ts, Utc::now())
+}
+
+/// Formats a UTC message timestamp as `HH:MM` in an explicit timezone.
+///
+/// Accepting an explicit [`chrono::TimeZone`] (such as [`chrono::FixedOffset`])
+/// keeps timestamp conversion tests deterministic regardless of the host timezone.
+#[must_use]
+pub fn format_message_timestamp_in<Tz: TimeZone>(ts: DateTime<Utc>, tz: &Tz) -> String
+where
+    Tz::Offset: std::fmt::Display,
+{
+    ts.with_timezone(tz).format("%H:%M").to_string()
+}
+
+/// Formats a UTC message timestamp as `HH:MM` in the user's local timezone.
+#[must_use]
+pub fn format_message_timestamp_local(ts: DateTime<Utc>) -> String {
+    format_message_timestamp_in(ts, &Local)
+}
+
+/// Spreads the demo spend over the last 30 days, so the chart adds up to the demo total.
+fn demo_usage_by_day(summary: &CostSummary) -> UsageByDay {
+    const DAYS: u64 = 30;
+    let today = Utc::now().date_naive();
+    let mut by_day = UsageByDay::from_rows(&[], Some(today - Duration::days(29)), today);
+    for model in &summary.by_model {
+        let count = model.request_count;
+        let usage = TokenUsage {
+            input_tokens: model.usage.input_tokens / count,
+            output_tokens: model.usage.output_tokens / count,
+            ..TokenUsage::default()
+        };
+        for request in 0..count {
+            // Squares spread unevenly over the days, as real usage does.
+            let days_ago = (request * request + count) % DAYS;
+            by_day.add(
+                today - Duration::days(days_ago as i64),
+                model.provider_kind,
+                &UsageTotals::of_requests(1, usage, Some(model.cost_usd / count as f64)),
+            );
+        }
+    }
+    by_day
 }
 
 /// Builds a rich, realistic showcase state for demo previews and offscreen visual tests.
@@ -6386,6 +9388,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
             cost_usd: 0.0,
         },
     ]);
+    let usage_chart = demo_usage_by_day(&cost_summary).chart();
 
     // MCP Servers & Tools
     let mcp_servers = vec![
@@ -6457,13 +9460,18 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
         },
     ];
 
+    let mut context_gauge = ContextGauge::default();
+    context_gauge.apply(TokenMeasurement::ToolSchemas {
+        tokens: estimate_tool_schema_tokens(&mcp_tools),
+    });
+
     let composer_attachments = vec![Attachment {
         id: shale_core::AttachmentId::new(),
         name: "shale_architecture.md".into(),
         mime_type: "text/markdown".into(),
         kind: AttachmentKind::File,
         size_bytes: 14_540,
-        path: None,
+        path: Some("docs/shale_architecture.md".into()),
         data_base64: None,
     }];
 
@@ -6481,22 +9489,32 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
         usage: None,
         response_status: Some(MessageStatus::Complete),
         active_request_id: None,
+        stopped_request_id: None,
         next_request_id: 1,
         error: None,
+        pending_over_budget_confirm: None,
     };
 
     let demo_citations = vec![
         KnowledgeCitation {
             index: 1,
+            folder_name: "shale".into(),
             path: "crates/shale-ui/src/views/thread.rs".into(),
-            line: 44,
+            start_line: 44,
+            end_line: 78,
             excerpt: "MessageScroller::new(\"shale-message-scroller\", self.scroller.clone(), ...) with native SumTree variable-height measurement.".into(),
+            url: None,
+            file_status: KnowledgeFileStatus::Unknown,
         },
         KnowledgeCitation {
             index: 2,
-            path: "docs/architecture.md".into(),
-            line: 112,
+            folder_name: "docs".into(),
+            path: "architecture.md".into(),
+            start_line: 112,
+            end_line: 126,
             excerpt: "Coalesce streaming deltas every 8 ms and call remeasure_items(ix..ix+1) so 10,000-message threads hold 120 FPS.".into(),
+            url: None,
+            file_status: KnowledgeFileStatus::Unknown,
         },
     ];
 
@@ -6506,7 +9524,12 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
         path: "./docs".into(),
         indexed_files: 24,
         chunk_count: 148,
+        semantic_chunk_count: None,
         enabled: true,
+        index_report: None,
+        index_state: KnowledgeIndexState::Ready,
+        last_indexed_at: None,
+        storage_bytes: None,
     }];
 
     let search_hits = vec![
@@ -6564,6 +9587,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
                 "You are a senior Rust and systems engineer. Prefer zero-copy, idiomatic, benchmark-backed answers."
                     .into(),
             ),
+            tools_enabled: true,
         },
         configured_keys: vec![
             ProviderKind::Anthropic,
@@ -6574,12 +9598,14 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
         active_preset_id: rust_preset_id,
         mcp_servers,
         mcp_tools,
+        context_gauge,
         mcp_enabled_in_composer: true,
         knowledge_folders,
         composer_attachments,
         arena_session,
         quick_ask,
         monthly_cost_summary: cost_summary.clone(),
+        usage_charts: HashMap::from([(CostPeriod::Last30Days, Arc::new(usage_chart))]),
         cost_summaries: HashMap::from([(CostPeriod::Last30Days, cost_summary.clone())]),
         cost_summary,
         search_query: "virtualized".into(),
@@ -6785,11 +9811,116 @@ mod tests {
             provider_kind,
             context_window: 128_000,
             max_output_tokens: 8_192,
-            supports_vision: false,
+            supports_vision: Some(false),
             supports_tools: true,
             supports_reasoning: false,
             pricing: None,
         }
+    }
+
+    fn mention_names(state: &mut ShaleUiState, draft: &str) -> Vec<String> {
+        state.mention_trigger = shale_core::parse_mention_trigger(draft, draft.len());
+        state
+            .mention_entries()
+            .into_iter()
+            .filter_map(|entry| match entry {
+                MentionEntry::AttachIndexedFile(file) => Some(file.relative_path),
+                MentionEntry::AttachKnowledgeFolder { name, .. } => Some(name),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn mention_entries_ignore_unicode_case_and_normalization_form() {
+        let mut state = ShaleUiState::default();
+        let file = |relative_path: &str| IndexedFileEntry {
+            folder_id: "docs".into(),
+            folder_name: "Über".into(),
+            relative_path: relative_path.into(),
+            absolute_path: format!("docs/{relative_path}"),
+            size_bytes: 1,
+        };
+        state.apply_core_event(CoreEvent::IndexedFilesLoaded {
+            files: vec![
+                file("Résumé.md"),
+                file("cafe\u{301}.md"),
+                file("ОТЧЁТ.md"),
+                file("plain.md"),
+            ],
+        });
+        state.knowledge_folders = vec![KnowledgeFolder {
+            id: "docs".into(),
+            name: "U\u{308}ber".into(),
+            path: "docs".into(),
+            indexed_files: 4,
+            chunk_count: 4,
+            semantic_chunk_count: None,
+            enabled: true,
+            index_report: None,
+            index_state: KnowledgeIndexState::Ready,
+            last_indexed_at: None,
+            storage_bytes: None,
+        }];
+
+        assert_eq!(mention_names(&mut state, "@file résumé"), ["Résumé.md"]);
+        assert_eq!(mention_names(&mut state, "@file café"), ["cafe\u{301}.md"]);
+        assert_eq!(mention_names(&mut state, "@file отчёт"), ["ОТЧЁТ.md"]);
+        assert_eq!(mention_names(&mut state, "@résumé"), ["Résumé.md"]);
+        assert_eq!(mention_names(&mut state, "@file über").len(), 4);
+        assert_eq!(mention_names(&mut state, "@file").len(), 4);
+        assert_eq!(mention_names(&mut state, "@folder über"), ["U\u{308}ber"]);
+        assert!(mention_names(&mut state, "@folder uber").is_empty());
+
+        // A reload replaces the cached keys together with the files.
+        state.apply_core_event(CoreEvent::IndexedFilesLoaded {
+            files: vec![file("Ärger.md")],
+        });
+        assert_eq!(mention_names(&mut state, "@file ärger"), ["Ärger.md"]);
+        assert!(mention_names(&mut state, "@file résumé").is_empty());
+    }
+
+    #[test]
+    fn finished_index_run_shows_totals_and_names_what_changed() {
+        let mut state = ShaleUiState {
+            knowledge_folders: vec![KnowledgeFolder {
+                id: "docs".into(),
+                name: "docs".into(),
+                path: "docs".into(),
+                indexed_files: 3_000,
+                chunk_count: 9_000,
+                semantic_chunk_count: None,
+                enabled: true,
+                index_report: None,
+                index_state: KnowledgeIndexState::Ready,
+                last_indexed_at: None,
+                storage_bytes: None,
+            }],
+            ..ShaleUiState::default()
+        };
+        let mut finish_run = |files_indexed, files_removed, files_skipped| {
+            state.apply_core_event(CoreEvent::KnowledgeFolderIndexed {
+                folder_id: "docs".into(),
+                files_indexed,
+                chunks_indexed: files_indexed,
+                semantic_chunks_embedded: 0,
+                semantic_chunks_failed: 0,
+                files_skipped,
+                files_removed,
+                doc_count: 3_000,
+                chunk_count: 9_000,
+                elapsed_ms: 5,
+            });
+            let folder = &state.knowledge_folders[0];
+            assert_eq!((folder.indexed_files, folder.chunk_count), (3_000, 9_000));
+            state.notifications.last().unwrap().message.clone()
+        };
+
+        assert_eq!(finish_run(0, 0, 0), "Up to date: 3,000 files (no changes)");
+        assert_eq!(
+            finish_run(12, 10, 4),
+            "Up to date: 3,000 files (12 updated, 10 removed, 4 could not be indexed)"
+        );
     }
 
     #[test]
@@ -6935,6 +10066,173 @@ mod tests {
             state.provider_status_badge(&custom_cfg),
             "Keychain · 1 model"
         );
+    }
+
+    #[test]
+    fn secret_store_copy_helpers_reflect_keychain_and_volatile_modes() {
+        let mut state = ShaleUiState::default();
+
+        // Keychain-backed default wording
+        assert!(state.empty_state_description().contains("OS keychain"));
+        assert!(state.providers_settings_subtitle().contains("OS keychain"));
+        let provider = ProviderConfig::for_kind(ProviderKind::OpenAi);
+        assert_eq!(
+            state.provider_key_storage_label(&provider),
+            "Stored in OS Keychain"
+        );
+        assert_eq!(
+            state.provider_api_key_placeholder(),
+            "Enter API key (stored in OS keychain)"
+        );
+        assert!(
+            state
+                .mcp_secrets_help(McpSecretsForm::Add)
+                .contains("OS keychain")
+        );
+        assert!(
+            state
+                .mcp_secrets_help(McpSecretsForm::Edit)
+                .contains("OS keychain")
+        );
+        assert_eq!(
+            state.mcp_secret_value_placeholder(McpBlankValue::New),
+            "Secret value (masked)"
+        );
+        assert_eq!(
+            state.mcp_secret_value_placeholder(McpBlankValue::KeepsSaved),
+            "Leave blank to keep existing secret"
+        );
+        assert!(state.mcp_import_description().contains("OS keychain"));
+        assert!(
+            state
+                .data_external_config_description()
+                .contains("OS keychain")
+        );
+
+        // Transitioning to volatile triggers placeholder sync and updates all copy honestly.
+        let eff = state.apply_core_event(CoreEvent::SecretStoreStatusChanged {
+            volatile: true,
+            reason: Some("no default keychain".into()),
+        });
+        assert!(eff.sync_secret_store_placeholders);
+        assert!(
+            state
+                .empty_state_description()
+                .contains("this session only")
+        );
+        assert!(
+            state
+                .empty_state_description()
+                .contains("cleared on restart")
+        );
+        assert!(
+            state
+                .providers_settings_subtitle()
+                .contains("this session only")
+        );
+        assert_eq!(state.provider_key_storage_label(&provider), "Session only");
+        assert_eq!(
+            state.provider_api_key_placeholder(),
+            "Enter API key (session only — cleared on restart)"
+        );
+        assert!(
+            state
+                .mcp_secrets_help(McpSecretsForm::Add)
+                .contains("this session only")
+        );
+        assert!(
+            state
+                .mcp_secrets_help(McpSecretsForm::Edit)
+                .contains("this session only")
+        );
+        assert!(
+            state
+                .mcp_secrets_help(McpSecretsForm::Edit)
+                .contains("including one in the OS keychain that Shale cannot read right now")
+        );
+        assert_eq!(
+            state.mcp_secret_value_placeholder(McpBlankValue::New),
+            "Secret value (masked, session only)"
+        );
+        assert_eq!(
+            state.mcp_secret_value_placeholder(McpBlankValue::KeepsSaved),
+            "Leave blank to keep saved secret"
+        );
+        assert!(state.mcp_import_description().contains("this session only"));
+        assert!(
+            state
+                .data_external_config_description()
+                .contains("this session only")
+        );
+
+        // "This session only" is not the whole truth if the keychain answers late.
+        for text in [
+            state.empty_state_description(),
+            state.providers_settings_subtitle(),
+            state.mcp_secrets_help(McpSecretsForm::Add),
+            state.mcp_secrets_help(McpSecretsForm::Edit),
+            state.mcp_secrets_help(McpSecretsForm::EditOtherTransport),
+            state.mcp_import_description(),
+            state.data_external_config_description(),
+        ] {
+            assert!(text.ends_with(late_keychain_note!()), "{text}");
+        }
+        assert!(
+            state
+                .providers_settings_subtitle()
+                .contains("cannot be read right now")
+        );
+
+        // Redundant volatile event does not re-trigger placeholder sync.
+        let noop_eff = state.apply_core_event(CoreEvent::SecretStoreStatusChanged {
+            volatile: true,
+            reason: Some("still unavailable".into()),
+        });
+        assert!(!noop_eff.sync_secret_store_placeholders);
+
+        // Restoring keychain triggers placeholder sync.
+        let restore_eff = state.apply_core_event(CoreEvent::SecretStoreStatusChanged {
+            volatile: false,
+            reason: None,
+        });
+        assert!(restore_eff.sync_secret_store_placeholders);
+        assert_eq!(
+            state.provider_api_key_placeholder(),
+            "Enter API key (stored in OS keychain)"
+        );
+    }
+
+    #[test]
+    fn key_kept_in_memory_beside_a_working_keychain_is_labelled_session_only() {
+        let mut state = ShaleUiState::default();
+        let providers: Vec<ProviderConfig> = ["Declined", "Saved"]
+            .into_iter()
+            .map(|name| ProviderConfig {
+                display_name: name.into(),
+                ..ProviderConfig::for_kind(ProviderKind::OpenAiCompatible)
+            })
+            .collect();
+        let ids: Vec<ProviderId> = providers.iter().map(|cfg| cfg.id).collect();
+        for (session_only, expected) in [
+            (
+                vec![ids[0]],
+                ["Session only · 0 models", "Keychain · 0 models"],
+            ),
+            (Vec::new(), ["Keychain · 0 models", "Keychain · 0 models"]),
+        ] {
+            let _ = state.apply_core_event(CoreEvent::ProvidersUpdated {
+                providers: providers.clone(),
+                configured_keys: vec![ProviderKind::OpenAiCompatible],
+                configured_provider_ids: ids.clone(),
+                session_only_provider_ids: session_only,
+            });
+            assert!(!state.secret_store_volatile);
+            let badges: Vec<String> = providers
+                .iter()
+                .map(|cfg| state.provider_status_badge(cfg))
+                .collect();
+            assert_eq!(badges, expected);
+        }
     }
 
     #[test]
@@ -7105,7 +10403,7 @@ mod tests {
                 provider_kind: ProviderKind::OpenAiCompatible,
                 context_window: 200_000,
                 max_output_tokens: 8_192,
-                supports_vision: true,
+                supports_vision: Some(true),
                 supports_tools: true,
                 supports_reasoning: false,
                 pricing: None,
@@ -7151,7 +10449,7 @@ mod tests {
                 provider_kind: ProviderKind::OpenAiCompatible,
                 context_window: 32_768,
                 max_output_tokens: 4_096,
-                supports_vision: false,
+                supports_vision: Some(false),
                 supports_tools: true,
                 supports_reasoning: false,
                 pricing: None,
@@ -7195,7 +10493,7 @@ mod tests {
             provider_kind: ProviderKind::Ollama,
             context_window: 128_000,
             max_output_tokens: 4_096,
-            supports_vision: false,
+            supports_vision: Some(false),
             supports_tools: true,
             supports_reasoning: false,
             pricing: None,
@@ -7251,6 +10549,7 @@ mod tests {
             providers,
             configured_keys: vec![ProviderKind::OpenAi],
             configured_provider_ids: Vec::new(),
+            session_only_provider_ids: Vec::new(),
         });
         assert!(!state.is_quick_ask_provider_missing_key());
         assert_eq!(state.quick_ask.error, None);
@@ -7408,6 +10707,78 @@ mod tests {
     }
 
     #[test]
+    fn import_progress_updates_one_toast_and_never_removes_an_error() {
+        let notify = |state: &mut ShaleUiState, level, title: &str, message: &str| {
+            let _ = state.apply_core_event(CoreEvent::Notification {
+                level,
+                title: title.to_owned(),
+                message: message.to_owned(),
+            });
+        };
+        let titles = |state: &ShaleUiState| -> Vec<String> {
+            state
+                .notifications
+                .iter()
+                .map(|t| t.title.clone())
+                .collect()
+        };
+        let progress = "Importing ChatGPT Export";
+        let mut state = ShaleUiState::default();
+        notify(&mut state, NotificationLevel::Error, "Stream error", "503");
+        for count in 1..=5 {
+            let message = format!("Imported {count}");
+            notify(&mut state, NotificationLevel::Info, progress, &message);
+        }
+        assert_eq!(titles(&state), ["Stream error", progress]);
+        assert_eq!(state.notifications[1].message, "Imported 5");
+
+        // The result replaces the progress and stays as long as any other error.
+        notify(&mut state, NotificationLevel::Error, "Import Failed", "x");
+        assert_eq!(titles(&state), ["Stream error", "Import Failed"]);
+        assert_eq!(state.notifications[1].key, None);
+        assert_eq!(
+            state.notifications[1].remaining_ms,
+            Some(TOAST_ERROR_DURATION_MS)
+        );
+
+        // With a full stack, progress takes the place of a plain notice only.
+        notify(&mut state, NotificationLevel::Success, "Saved", "ok");
+        notify(&mut state, NotificationLevel::Info, progress, "Imported 1");
+        assert_eq!(titles(&state), ["Stream error", "Import Failed", progress]);
+        let _ = state.dismiss_notification(state.notifications[2].id);
+        notify(&mut state, NotificationLevel::Warning, "Budget", "80%");
+        notify(&mut state, NotificationLevel::Info, progress, "Imported 2");
+        assert_eq!(titles(&state), ["Stream error", "Import Failed", "Budget"]);
+    }
+
+    #[test]
+    fn startup_notices_stay_until_dismissed_and_report_the_dismissal() {
+        let mut state = ShaleUiState::default();
+        state.push_startup_notice(
+            Some("legacy-database:old.db"),
+            NotificationLevel::Warning,
+            "Older Database Found",
+            "old.db",
+        );
+        state.push_startup_notice(None, NotificationLevel::Info, "Database Moved", "new.db");
+        // Neither time nor a burst of other toasts may remove them.
+        for index in 0..5 {
+            state.push_notification(NotificationLevel::Error, "Stream error", index.to_string());
+        }
+        assert_eq!(state.notifications.len(), 3);
+        assert!(state.advance_notification_timers(u64::MAX));
+        let ids: Vec<u64> = state.notifications.iter().map(|toast| toast.id).collect();
+        assert_eq!(ids.len(), 2);
+
+        assert!(matches!(
+            state.dismiss_notification(ids[0]),
+            Some(AppCommand::AcknowledgeStartupNotice { id }) if id == "legacy-database:old.db"
+        ));
+        assert!(state.dismiss_notification(ids[1]).is_none());
+        assert!(state.notifications.is_empty());
+    }
+
+    #[test]
     fn toast_coalescing_deduplicates_identical_toasts_and_increments_count() {
         let mut state = ShaleUiState::default();
         for _ in 0..4 {
@@ -7486,7 +10857,7 @@ mod tests {
                 provider_kind: ProviderKind::OpenAi,
                 context_window: 128_000,
                 max_output_tokens: 4_096,
-                supports_vision: false,
+                supports_vision: Some(false),
                 supports_tools: true,
                 supports_reasoning: false,
                 pricing: None,
@@ -7653,6 +11024,7 @@ mod tests {
             providers,
             configured_keys: vec![ProviderKind::Anthropic],
             configured_provider_ids: vec![anthropic_id],
+            session_only_provider_ids: Vec::new(),
         });
         let _ = state.apply_core_event(CoreEvent::LocalRuntimesDiscovered {
             runtimes: vec![DiscoveredRuntimeSummary {
@@ -7742,6 +11114,7 @@ mod tests {
             providers,
             configured_keys: vec![ProviderKind::Anthropic],
             configured_provider_ids: vec![anthropic_id],
+            session_only_provider_ids: Vec::new(),
         });
         let _ = state.apply_core_event(CoreEvent::LocalRuntimesDiscovered {
             runtimes: vec![DiscoveredRuntimeSummary {
@@ -7796,6 +11169,7 @@ mod tests {
             providers,
             configured_keys: vec![ProviderKind::Anthropic, ProviderKind::Google],
             configured_provider_ids: vec![anthropic_id, google_id],
+            session_only_provider_ids: Vec::new(),
         });
 
         assert_eq!(state.arena_slots.len(), 2);
@@ -7859,6 +11233,7 @@ mod tests {
             providers,
             configured_keys: vec![ProviderKind::Anthropic],
             configured_provider_ids: vec![anthropic_id],
+            session_only_provider_ids: Vec::new(),
         });
         let _ = state.apply_core_event(CoreEvent::LocalRuntimesDiscovered {
             runtimes: vec![DiscoveredRuntimeSummary {
@@ -7925,6 +11300,7 @@ mod tests {
             providers: updated_providers,
             configured_keys: vec![ProviderKind::Anthropic],
             configured_provider_ids: vec![anthropic_id],
+            session_only_provider_ids: Vec::new(),
         });
         let options_matched = state.model_picker_options();
         let matched_opt = options_matched
@@ -8121,6 +11497,75 @@ mod tests {
         assert!(!state.has_active_pending_approval());
         state.standalone_quick_ask = false;
         assert!(state.has_active_pending_approval());
+    }
+
+    #[test]
+    fn generating_branch_points_at_row_where_branches_split() {
+        let conv = Conversation::new("Split");
+        let conv_id = conv.id;
+        let mut tree = ConversationTree::new(conv);
+        let assistant = |parent, text: &str| {
+            Message::assistant(
+                conv_id,
+                Some(parent),
+                ProviderKind::Anthropic,
+                "claude-sonnet-4-20250514",
+                text,
+                MessageStatus::Complete,
+            )
+        };
+        let mut insert = |msg| tree.insert_message(msg).expect("insert");
+        let prompt_id = insert(Message::user(conv_id, None, "Prompt"));
+        let viewed_id = insert(assistant(prompt_id, "Viewed"));
+        let other_id = insert(assistant(prompt_id, "Other"));
+        let follow_up_id = insert(Message::user(conv_id, Some(other_id), "Follow-up"));
+        let live_id = insert(assistant(follow_up_id, ""));
+        let other_root_id = insert(Message::user(conv_id, None, "Edited prompt"));
+        tree.switch_to_branch(viewed_id).expect("view first reply");
+
+        let mut state = ShaleUiState::default();
+        state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree),
+        });
+        assert!(state.generating_branch().is_none());
+        assert!(!state.is_streaming());
+        let rebuilds = state.active_path_cache_rebuilds();
+
+        // The first delta of an off-path reply is tracked without rebuilding the cache.
+        state.apply_core_event(CoreEvent::StreamDelta {
+            conversation_id: conv_id,
+            message_id: live_id,
+            text_delta: "Hi".into(),
+            reasoning_delta: None,
+        });
+        let generating = |state: &ShaleUiState| state.generating_branch().map(|(r, m)| (r, m.id));
+        assert_eq!(generating(&state), Some((1, live_id)));
+        assert_eq!(state.streaming_message_id(), Some(live_id));
+        assert_eq!(state.active_path_cache_rebuilds(), rebuilds);
+
+        // From another root, the branches split at the first row.
+        let view = |state: &mut ShaleUiState, id| {
+            let tree = state.active_tree.as_mut().expect("tree");
+            tree.switch_to_branch(id).expect("switch");
+        };
+        view(&mut state, other_root_id);
+        assert_eq!(generating(&state), Some((0, live_id)));
+
+        // Viewing the streaming branch itself leaves nothing to point at.
+        view(&mut state, live_id);
+        assert_eq!(generating(&state), None);
+        assert!(state.is_streaming());
+
+        view(&mut state, viewed_id);
+        state.apply_core_event(CoreEvent::StreamFinished {
+            conversation_id: conv_id,
+            message_id: live_id,
+            usage: None,
+            latency: None,
+            status: MessageStatus::Complete,
+        });
+        assert_eq!(generating(&state), None);
+        assert!(!state.is_streaming());
     }
 
     #[test]
@@ -8668,7 +12113,7 @@ mod tests {
             tree: Box::new(tree),
         });
 
-        let (nodes, forks) = state.cached_branch_map(40);
+        let (nodes, forks) = state.cached_branch_map();
         assert_eq!(nodes.len(), 3);
         assert_eq!(forks, 1);
         let branch_rebuilds = state.branch_map_cache_rebuilds();
@@ -8683,7 +12128,7 @@ mod tests {
                 text_delta: format!("word{i} "),
                 reasoning_delta: None,
             });
-            let _ = state.cached_branch_map(40);
+            let _ = state.cached_branch_map();
             let _ = state.active_path_usage_and_cost();
         }
         assert_eq!(
@@ -8716,15 +12161,61 @@ mod tests {
         assert_eq!(usage.output_tokens, 250);
         assert!(cost > 0.0);
 
-        let (nodes_after, forks_after) = state.cached_branch_map(40);
+        let (nodes_after, forks_after) = state.cached_branch_map();
         assert_eq!(nodes_after.len(), 3);
         assert_eq!(forks_after, 1);
         assert_eq!(state.branch_map_cache_rebuilds(), branch_rebuilds + 1);
         assert!(
             nodes_after
                 .iter()
-                .any(|n| n.message_id == a2_id && n.preview.starts_with("word0"))
+                .any(|row| row.message_id == a2_id && row.is_active_leaf)
         );
+        let finished = state
+            .active_tree
+            .as_ref()
+            .and_then(|tree| tree.get(a2_id))
+            .expect("finished message");
+        assert!(finished.preview_line(64).starts_with("word0"));
+    }
+
+    #[test]
+    fn message_added_on_an_inactive_branch_keeps_the_open_branch_and_scroll_position() {
+        let mut state = ShaleUiState::default();
+        let mut tree = ConversationTree::new(Conversation::new("Compacted elsewhere"));
+        let conv_id = tree.conversation().id;
+        let prompt = Message::user(conv_id, None, "Prompt");
+        let follow_up = Message::user(conv_id, Some(prompt.id), "Follow-up");
+        let open_leaf = follow_up.id;
+        tree.insert_message(prompt).expect("insert prompt");
+        tree.insert_message(follow_up).expect("insert follow-up");
+        state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree.clone()),
+        });
+
+        let summary = Message::system(conv_id, None, "Summary");
+        let summary_id = summary.id;
+        let effect = state.apply_core_event(CoreEvent::InactiveMessageAdded {
+            conversation_id: conv_id,
+            message: Box::new(summary.clone()),
+        });
+        assert_eq!(effect.reset_scroller, None);
+        assert!(!effect.scroll_to_end);
+        assert_eq!(effect.remeasure_row, Some(0));
+
+        // The engine follows up with the conversation, which still has the same branch open.
+        tree.insert_message(summary).expect("insert summary");
+        tree.conversation_mut().active_leaf = Some(open_leaf);
+        let effect = state.apply_core_event(CoreEvent::ConversationUpdated {
+            conversation: tree.conversation().clone(),
+        });
+        assert_eq!(effect.reset_scroller, None);
+        assert!(!effect.scroll_to_end);
+
+        assert_eq!(state.active_message_count(), 2);
+        assert_eq!(state.active_row_index(open_leaf), Some(1));
+        assert_eq!(state.active_path_node(0).map(|n| n.sibling_count), Some(2));
+        let tree = state.active_tree.as_ref().expect("active tree");
+        assert!(tree.get(summary_id).is_some());
     }
 
     #[test]
@@ -8792,6 +12283,61 @@ mod tests {
 
         // Bare function keys pass UI validation (matching backend parse_shortcut).
         assert_eq!(validate_global_shortcut_input("F8"), Ok("F8".to_owned()));
+    }
+
+    #[test]
+    fn knowledge_index_events_surface_semantic_coverage_and_failures() {
+        let mut state = ShaleUiState::default();
+        let summary = |semantic_chunk_count| shale_core::KnowledgeFolderSummary {
+            id: "kb".into(),
+            name: "docs".into(),
+            root_path: "docs".into(),
+            enabled: true,
+            doc_count: 3,
+            chunk_count: 3,
+            semantic_chunk_count,
+            last_indexed_at: None,
+            index_report: None,
+            index_state: KnowledgeIndexState::Ready,
+            storage_bytes: None,
+        };
+        let indexed = |embedded, failed| CoreEvent::KnowledgeFolderIndexed {
+            folder_id: "kb".into(),
+            files_indexed: 3,
+            chunks_indexed: 3,
+            semantic_chunks_embedded: embedded,
+            semantic_chunks_failed: failed,
+            files_skipped: 0,
+            files_removed: 0,
+            doc_count: 3,
+            chunk_count: 3,
+            elapsed_ms: 5,
+        };
+
+        state.apply_core_event(indexed(2, 1));
+        let toast = state.notifications.last().expect("toast");
+        assert_eq!(toast.level, NotificationLevel::Warning);
+        assert!(toast.message.contains("2 embedded, 1 failed"));
+
+        state.apply_core_event(indexed(0, 0));
+        let toast = state.notifications.last().expect("toast");
+        assert_eq!(toast.level, NotificationLevel::Success);
+        assert!(!toast.message.contains("semantic"));
+
+        state.apply_core_event(CoreEvent::KnowledgeFoldersUpdated {
+            folders: vec![summary(Some(2))],
+        });
+        assert_eq!(
+            state.knowledge_folders[0].stats_label(),
+            "3 files · 3 chunks · 2/3 semantic"
+        );
+        state.apply_core_event(CoreEvent::KnowledgeFoldersUpdated {
+            folders: vec![summary(None)],
+        });
+        assert_eq!(
+            state.knowledge_folders[0].stats_label(),
+            "3 files · 3 chunks"
+        );
     }
 
     #[test]
@@ -9065,6 +12611,158 @@ mod tests {
     }
 
     #[test]
+    fn multi_window_promote_loads_in_initiating_window_without_hijacking_other_windows() {
+        let win2_conv = Conversation::new("Window 2 Existing Chat");
+        let win2_conv_id = win2_conv.id;
+        let win2_tree = ConversationTree::new(win2_conv);
+
+        let unrelated_conv = Conversation::new("Unrelated Other Window Click");
+        let unrelated_tree = ConversationTree::new(unrelated_conv);
+
+        // Window 1 starts blank after empty-store bootstrap (`accept_initial_conversation = false`).
+        let mut win1 = ShaleUiState {
+            multi_window_scoped: true,
+            accept_initial_conversation: false,
+            ..ShaleUiState::default()
+        };
+        // Window 2 already displays its own active conversation.
+        let mut win2 = ShaleUiState {
+            multi_window_scoped: true,
+            accept_initial_conversation: false,
+            active_tree: Some(win2_tree),
+            ..ShaleUiState::default()
+        };
+
+        // 1. Arena "Continue in chat" from blank Window 1 pre-allocates `arena_id`.
+        let arena_id = ConversationId::new();
+        win1.pending_conversation_id = Some(arena_id);
+
+        // An unrelated ConversationLoaded arriving before `arena_id` must be ignored
+        // and must NOT clear `pending_conversation_id`.
+        win1.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(unrelated_tree.clone()),
+        });
+        win2.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(unrelated_tree),
+        });
+        assert!(win1.active_tree.is_none());
+        assert_eq!(win1.pending_conversation_id, Some(arena_id));
+        assert_eq!(win2.active_conversation_id(), Some(win2_conv_id));
+
+        let mut arena_conv = Conversation::new("Compare four models");
+        arena_conv.id = arena_id;
+        let mut arena_tree = ConversationTree::new(arena_conv);
+        let u1 = arena_tree
+            .insert_message(Message::user(arena_id, None, "Compare four models"))
+            .unwrap();
+        arena_tree
+            .insert_message(Message::assistant(
+                arena_id,
+                Some(u1),
+                ProviderKind::OpenAi,
+                "gpt-4.1",
+                "Winning arena answer.",
+                MessageStatus::Complete,
+            ))
+            .unwrap();
+        let arena_summary = ConversationSummary {
+            id: arena_id,
+            title: "Compare four models".into(),
+            folder_id: None,
+            pinned: false,
+            preset_id: None,
+            created_at: arena_tree.conversation().created_at,
+            updated_at: arena_tree.conversation().updated_at,
+            message_count: 2,
+            preview: Some("Winning arena answer.".into()),
+        };
+
+        let eff1 = win1.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(arena_tree.clone()),
+        });
+        win1.apply_core_event(CoreEvent::ConversationSummaryUpdated {
+            summary: arena_summary.clone(),
+        });
+        win2.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(arena_tree),
+        });
+        win2.apply_core_event(CoreEvent::ConversationSummaryUpdated {
+            summary: arena_summary,
+        });
+
+        assert_eq!(win1.active_conversation_id(), Some(arena_id));
+        assert_eq!(win1.pending_conversation_id, None);
+        assert_eq!(win1.active_message_count(), 2);
+        assert_eq!(eff1.reset_scroller, Some(2));
+        assert!(eff1.scroll_to_end);
+        assert!(win1.conversations.iter().any(|c| c.id == arena_id));
+        assert_eq!(
+            win2.active_conversation_id(),
+            Some(win2_conv_id),
+            "second window must retain its own conversation on broadcast promotion"
+        );
+        assert!(win2.conversations.iter().any(|c| c.id == arena_id));
+
+        // 2. Quick Ask "Open in full chat" from non-blank Window 1 replaces the old conversation.
+        let qa_id = ConversationId::new();
+        win1.pending_conversation_id = Some(qa_id);
+        let mut qa_conv = Conversation::new("Explain WAL checkpoints");
+        qa_conv.id = qa_id;
+        let mut qa_tree = ConversationTree::new(qa_conv);
+        let u2 = qa_tree
+            .insert_message(Message::user(qa_id, None, "Explain WAL checkpoints"))
+            .unwrap();
+        qa_tree
+            .insert_message(Message::assistant(
+                qa_id,
+                Some(u2),
+                ProviderKind::Anthropic,
+                "claude-sonnet-4-20250514",
+                "Checkpoints copy frames back to the main DB.",
+                MessageStatus::Complete,
+            ))
+            .unwrap();
+        let qa_summary = ConversationSummary {
+            id: qa_id,
+            title: "Explain WAL checkpoints".into(),
+            folder_id: None,
+            pinned: false,
+            preset_id: None,
+            created_at: qa_tree.conversation().created_at,
+            updated_at: qa_tree.conversation().updated_at,
+            message_count: 2,
+            preview: Some("Checkpoints copy frames back to the main DB.".into()),
+        };
+
+        let eff2 = win1.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(qa_tree.clone()),
+        });
+        win1.apply_core_event(CoreEvent::ConversationSummaryUpdated {
+            summary: qa_summary.clone(),
+        });
+        win2.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(qa_tree),
+        });
+        win2.apply_core_event(CoreEvent::ConversationSummaryUpdated {
+            summary: qa_summary,
+        });
+
+        assert_eq!(win1.active_conversation_id(), Some(qa_id));
+        assert_eq!(win1.pending_conversation_id, None);
+        assert_eq!(eff2.reset_scroller, Some(2));
+        assert!(eff2.scroll_to_end);
+        assert_eq!(
+            win1.active_tree.as_ref().unwrap().current_active_path()[1].content,
+            "Checkpoints copy frames back to the main DB."
+        );
+        assert_eq!(
+            win2.active_conversation_id(),
+            Some(win2_conv_id),
+            "second window must still retain its own conversation after second promotion"
+        );
+    }
+
+    #[test]
     fn zoom_scale_steps_in_5_percent_increments_across_85_to_140() {
         let mut state = ShaleUiState::default();
         assert!((state.ui_font_scale - 1.0).abs() < 1e-6);
@@ -9168,6 +12866,106 @@ mod tests {
     }
 
     #[test]
+    fn message_edit_ends_when_a_reload_drops_the_target_message() {
+        let conv = Conversation::new("Edit target");
+        let bare_tree = ConversationTree::new(conv.clone());
+        let msg = Message::user(conv.id, None, "original prompt");
+        let msg_id = msg.id;
+        let mut tree = ConversationTree::new(conv);
+        tree.insert_message(msg).unwrap();
+        let mut state = ShaleUiState {
+            active_tree: Some(tree.clone()),
+            ..ShaleUiState::default()
+        };
+
+        assert_eq!(state.begin_message_edit(MessageId::new(), "draft"), None);
+        assert_eq!(state.editing_message_id, None);
+        assert_eq!(
+            state.begin_message_edit(msg_id, "draft").as_deref(),
+            Some("original prompt")
+        );
+
+        let kept = state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree),
+        });
+        assert_eq!(kept.restore_composer_text, None);
+        assert_eq!(state.editing_message_id, Some(msg_id));
+
+        let ended = state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(bare_tree),
+        });
+        assert_eq!(ended.restore_composer_text.as_deref(), Some("draft"));
+        assert_eq!(state.editing_message_id, None);
+        assert_eq!(state.end_message_edit(), None);
+    }
+
+    #[test]
+    fn url_pages_arriving_around_a_message_edit_stay_with_the_text_that_requested_them() {
+        let window_id = WindowId::new();
+        let page_ready = |url: &str| CoreEvent::ContextAttachmentReady {
+            window_id,
+            attachment: Attachment {
+                id: AttachmentId::new(),
+                name: url.into(),
+                mime_type: "text/plain".into(),
+                kind: AttachmentKind::TextSnippet,
+                size_bytes: 4,
+                path: Some(url.into()),
+                data_base64: Some("cGFnZQ==".into()),
+            },
+            source_url: Some(url.into()),
+        };
+        let page_failed = |url: &str| CoreEvent::ContextAttachmentFailed {
+            window_id,
+            label: url.into(),
+            error: "timed out".into(),
+            source_url: Some(url.into()),
+        };
+        let staged = |state: &ShaleUiState| -> Vec<String> {
+            state
+                .composer_attachments
+                .iter()
+                .map(|a| a.name.clone())
+                .collect()
+        };
+        let conv = Conversation::new("Slow pages");
+        let msg = Message::user(conv.id, None, "original prompt");
+        let msg_id = msg.id;
+        let mut tree = ConversationTree::new(conv);
+        tree.insert_message(msg).unwrap();
+        let mut state = ShaleUiState {
+            window_id,
+            active_tree: Some(tree),
+            pending_url_fetches: vec!["draft".into(), "broken".into(), "slow".into()],
+            ..ShaleUiState::default()
+        };
+
+        assert!(state.begin_message_edit(msg_id, "draft text").is_some());
+        assert!(state.pending_url_fetches.is_empty());
+        state.pending_url_fetches = vec!["edit".into(), "late edit".into()];
+        for event in [
+            page_ready("draft"),
+            page_failed("broken"),
+            page_ready("edit"),
+        ] {
+            let _ = state.apply_core_event(event);
+        }
+        assert_eq!(staged(&state), ["edit"]);
+        assert_eq!(state.pending_url_fetches, ["late edit"]);
+
+        // The draft gets its own page back and still waits for the slow one; the edit's
+        // unfinished page is dropped with the edit.
+        assert_eq!(state.end_message_edit().as_deref(), Some("draft text"));
+        assert_eq!(staged(&state), ["draft"]);
+        assert_eq!(state.pending_url_fetches, ["slow"]);
+        for event in [page_ready("late edit"), page_ready("slow")] {
+            let _ = state.apply_core_event(event);
+        }
+        assert_eq!(staged(&state), ["draft", "slow"]);
+        assert!(state.pending_url_fetches.is_empty());
+    }
+
+    #[test]
     fn next_turn_context_budget_uses_cached_history_tokens_and_prefers_model_params_system_prompt()
     {
         let mut state = ShaleUiState::default();
@@ -9236,6 +13034,544 @@ mod tests {
             with_custom.breakdown.system_tokens > with_preset.breakdown.system_tokens,
             "model_params.system_prompt must be reflected in next_turn_context_budget"
         );
+    }
+
+    #[test]
+    fn context_budget_counts_tools_knowledge_images_and_reserved_output() {
+        let mut state = ShaleUiState::default();
+        state.select_model(ProviderKind::OpenAi, "gpt-4o");
+        state.model_params = ModelParams::default();
+        state.models = vec![ModelInfo {
+            id: "gpt-4o".into(),
+            provider_kind: ProviderKind::OpenAi,
+            display_name: "GPT-4o".into(),
+            context_window: 128_000,
+            max_output_tokens: 16_384,
+            supports_vision: Some(true),
+            supports_tools: true,
+            supports_reasoning: false,
+            pricing: None,
+        }];
+        let conversation = Conversation::new("Gauge");
+        let mut message = Message::user(conversation.id, None, "What is this?");
+        let image_id = AttachmentId::new();
+        message.attachments.push(Attachment {
+            id: image_id,
+            name: "shot.png".into(),
+            mime_type: "image/png".into(),
+            kind: AttachmentKind::Image,
+            size_bytes: 1,
+            path: None,
+            data_base64: Some("AAAA".into()),
+        });
+        state.apply_core_event(CoreEvent::TokensMeasured(TokenMeasurement::Images {
+            sizes: vec![(
+                image_id,
+                ImageSize {
+                    width: 2_560,
+                    height: 1_600,
+                },
+            )],
+        }));
+        state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(
+                ConversationTree::from_messages(conversation, vec![message]).expect("tree"),
+            ),
+        });
+
+        let base = state.next_turn_context_budget("draft");
+        assert_eq!(base.limit_tokens, 128_000);
+        assert!((1_105..1_200).contains(&base.breakdown.history_tokens));
+        assert_eq!(base.breakdown.history_tokens, state.active_history_tokens());
+
+        // Asking again, as every frame does, does not compute the budget again.
+        let computations = state.context_gauge.computations();
+        for _ in 0..3 {
+            assert_eq!(state.next_turn_context_budget("draft"), base);
+        }
+        assert_eq!(state.context_gauge.computations(), computations);
+
+        state.apply_core_event(CoreEvent::TokensMeasured(TokenMeasurement::ToolSchemas {
+            tokens: 12_000,
+        }));
+        let with_tools = state.next_turn_context_budget("draft");
+        assert_eq!(with_tools.used_tokens, base.used_tokens + 12_000);
+
+        // A folder without indexed text adds nothing to the request.
+        state.knowledge_rag_enabled = true;
+        state.knowledge_folders = vec![KnowledgeFolder {
+            id: "docs".into(),
+            name: "docs".into(),
+            path: "./docs".into(),
+            indexed_files: 0,
+            chunk_count: 0,
+            semantic_chunk_count: None,
+            enabled: true,
+            index_report: None,
+            index_state: KnowledgeIndexState::Ready,
+            last_indexed_at: None,
+            storage_bytes: None,
+        }];
+        assert_eq!(state.next_turn_context_budget("draft"), with_tools);
+        state.knowledge_folders[0].chunk_count = 9;
+        let with_knowledge = state.next_turn_context_budget("draft");
+        assert_eq!(
+            with_knowledge.used_tokens,
+            with_tools.used_tokens + shale_core::KNOWLEDGE_RESERVE_TOKENS
+        );
+
+        state.model_params.max_tokens = Some(8_000);
+        let with_reserve = state.next_turn_context_budget("draft");
+        assert_eq!(with_reserve.limit_tokens, 120_000);
+        assert!(with_reserve.utilization_pct > with_knowledge.utilization_pct);
+
+        // The provider counted a quarter more than the estimate.
+        state.apply_core_event(CoreEvent::TokensMeasured(TokenMeasurement::Request {
+            conversation_id: ConversationId::new(),
+            message_id: MessageId::new(),
+            provider: ProviderKind::OpenAi,
+            model_id: "gpt-4o".into(),
+            estimated_tokens: 10_000,
+            reported_input_tokens: 12_500,
+        }));
+        let calibrated = state.next_turn_context_budget("draft");
+        assert_eq!(calibrated.breakdown.tools_tokens, 15_000);
+
+        // The same image costs more on another model, without a new scan of the path.
+        let rebuilds = state.active_path_cache_rebuilds();
+        let on_openai = state.active_history_tokens();
+        state.select_model(ProviderKind::Anthropic, "claude-opus-5-6");
+        assert!(state.active_history_tokens() > on_openai + 3_000);
+        assert_eq!(state.active_path_cache_rebuilds(), rebuilds);
+    }
+
+    #[test]
+    fn a_picture_or_a_cheap_reply_does_not_shrink_a_large_paste() {
+        const MODEL: &str = "mistralai/mistral-small-3.2-24b-instruct";
+        let provider = ProviderKind::OpenRouter;
+        let mut state = ShaleUiState::default();
+        state.select_model(provider, MODEL);
+        state.model_params = ModelParams::default();
+        state.models = vec![ModelInfo {
+            id: MODEL.into(),
+            provider_kind: provider,
+            display_name: MODEL.into(),
+            context_window: 131_072,
+            max_output_tokens: 16_384,
+            supports_vision: Some(true),
+            supports_tools: true,
+            supports_reasoning: false,
+            pricing: None,
+        }];
+        let conversation = Conversation::new("Log");
+        let conversation_id = conversation.id;
+        let question = Message::user(conversation_id, None, "word ".repeat(4_000));
+        let reply = Message::assistant(
+            conversation_id,
+            Some(question.id),
+            provider,
+            MODEL,
+            "Done.",
+            MessageStatus::Complete,
+        );
+        let reply_id = reply.id;
+        state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(
+                ConversationTree::from_messages(conversation, vec![question, reply]).expect("tree"),
+            ),
+        });
+        let estimated_tokens = state.next_turn_context_budget("").used_tokens;
+        let measured = |message_id| {
+            CoreEvent::TokensMeasured(TokenMeasurement::Request {
+                conversation_id,
+                message_id,
+                provider,
+                model_id: MODEL.into(),
+                estimated_tokens,
+                reported_input_tokens: estimated_tokens as u64 / 2,
+            })
+        };
+
+        // Measured on another branch: this path was never counted, so nothing is lowered.
+        state.apply_core_event(measured(MessageId::new()));
+        assert_eq!(
+            state.next_turn_context_budget("").used_tokens,
+            estimated_tokens
+        );
+
+        state.apply_core_event(measured(reply_id));
+        let lowered = state.next_turn_context_budget("").used_tokens;
+        assert!(lowered.abs_diff(estimated_tokens / 2) <= 2, "{lowered}");
+
+        // The pasted log is new text. It must not be halved too.
+        let log = "word ".repeat(140_000);
+        let log_tokens = shale_core::estimate_tokens(&log);
+        let with_log = state.next_turn_context_budget(&log);
+        assert!(with_log.breakdown.draft_tokens >= log_tokens);
+        assert_eq!(with_log.status, BudgetStatus::Critical);
+    }
+
+    #[test]
+    fn chips_and_readout_agree_with_the_gauge() {
+        let mut state = ShaleUiState::default();
+        state.select_model(ProviderKind::OpenAi, "gpt-4o");
+        let attachment = |kind, mime_type: &str, data: String| Attachment {
+            id: AttachmentId::new(),
+            name: "attached".into(),
+            mime_type: mime_type.into(),
+            kind,
+            size_bytes: 1,
+            path: None,
+            data_base64: Some(data),
+        };
+        let log = shale_core::encode_base64("one line of a log file\n".repeat(500).as_bytes());
+        state.composer_attachments = vec![
+            attachment(AttachmentKind::TextSnippet, "text/plain", log),
+            attachment(AttachmentKind::Image, "image/png", "AAAA".into()),
+        ];
+        let before = state.next_turn_estimate("Why does this fail?");
+        state.apply_core_event(CoreEvent::TokensMeasured(TokenMeasurement::Request {
+            conversation_id: ConversationId::new(),
+            message_id: MessageId::new(),
+            provider: ProviderKind::OpenAi,
+            model_id: "gpt-4o".into(),
+            estimated_tokens: 10_000,
+            reported_input_tokens: 15_000,
+        }));
+        let after = state.next_turn_estimate("Why does this fail?");
+
+        assert_eq!(after.attachment_tokens.len(), 2);
+        assert!(after.attachment_tokens[0].abs_diff(before.attachment_tokens[0] * 3 / 2) <= 1);
+        // The cost of a picture follows its own rule and not the ratio learned from text.
+        assert_eq!(after.attachment_tokens[1], before.attachment_tokens[1]);
+        let breakdown = after.budget.breakdown;
+        assert_eq!(
+            after.attachment_tokens.iter().sum::<usize>(),
+            breakdown.attachment_tokens
+        );
+        let framing = breakdown.draft_tokens + breakdown.attachment_tokens
+            - state.composer_token_estimate("Why does this fail?");
+        assert!((5..=7).contains(&framing), "{framing}");
+
+        state.composer_attachments.clear();
+        assert_eq!(state.composer_token_estimate(""), 0);
+    }
+
+    /// Loads a two-message thread whose assistant reply is mid-stream with the given text.
+    fn streaming_state(
+        content: &str,
+        reasoning: Option<&str>,
+    ) -> (ShaleUiState, ConversationId, MessageId) {
+        let conv = Conversation::new("Streaming tokens");
+        let conv_id = conv.id;
+        let user = Message::user(conv_id, None, "Explain incremental estimates.");
+        let mut reply = Message::assistant(
+            conv_id,
+            Some(user.id),
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-20250514",
+            content,
+            MessageStatus::Streaming,
+        );
+        reply.reasoning = reasoning.map(str::to_owned);
+        let reply_id = reply.id;
+        let mut state = ShaleUiState::default();
+        state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(ConversationTree::from_messages(conv, vec![user, reply]).expect("tree")),
+        });
+        (state, conv_id, reply_id)
+    }
+
+    fn rescanned_history_tokens(state: &ShaleUiState) -> usize {
+        state
+            .active_messages()
+            .into_iter()
+            .map(estimate_message_tokens)
+            .sum()
+    }
+
+    #[test]
+    fn stream_deltas_keep_history_tokens_equal_to_a_full_rescan() {
+        let (mut state, conv_id, reply_id) = streaming_state("", None);
+        let rebuilds = state.active_path_cache_rebuilds();
+
+        // Deltas split words, digit runs, operators, indentation, and CRLF pairs.
+        let deltas = [
+            ("", Some("Consider the incremen")),
+            ("", Some("talisation of 12")),
+            ("inter", Some("3456 tokens.\r")),
+            ("nationalization ", None),
+            ("  ", Some("\n    done")),
+            ("      let x =", None),
+            ("= 1234", None),
+            ("5678;\r", None),
+            ("\n\u{fc}\u{e9}", None),
+            ("\u{e8}\u{4e16}\u{754c}\u{1f980}", None),
+        ];
+        for (text, reasoning) in deltas {
+            let effect = state.apply_core_event(CoreEvent::StreamDelta {
+                conversation_id: conv_id,
+                message_id: reply_id,
+                text_delta: text.into(),
+                reasoning_delta: reasoning.map(str::to_owned),
+            });
+            assert_eq!(effect.remeasure_row, Some(1));
+            assert_eq!(
+                state.active_history_tokens(),
+                rescanned_history_tokens(&state),
+                "history_tokens drifted after {text:?} / {reasoning:?}"
+            );
+        }
+        assert_eq!(state.streaming_token_scans(), 1);
+
+        // A delta that finds the cache stale must not be counted twice.
+        state
+            .active_tree
+            .as_mut()
+            .and_then(|tree| tree.get_mut(reply_id))
+            .expect("reply")
+            .content
+            .push_str(" edited");
+        state.invalidate_active_path_cache();
+        let more = |text: &str| CoreEvent::StreamDelta {
+            conversation_id: conv_id,
+            message_id: reply_id,
+            text_delta: text.into(),
+            reasoning_delta: None,
+        };
+        state.apply_core_event(more(" and continued"));
+        assert_eq!(
+            state.active_history_tokens(),
+            rescanned_history_tokens(&state)
+        );
+        assert_eq!(state.active_path_cache_rebuilds(), rebuilds + 1);
+
+        // Finishing drops reasoning from the estimate; a late delta counts it again.
+        state.apply_core_event(CoreEvent::StreamFinished {
+            conversation_id: conv_id,
+            message_id: reply_id,
+            usage: None,
+            latency: None,
+            status: MessageStatus::Complete,
+        });
+        assert_eq!(
+            state.active_history_tokens(),
+            rescanned_history_tokens(&state)
+        );
+        state.apply_core_event(more(" late"));
+        assert_eq!(
+            state.active_history_tokens(),
+            rescanned_history_tokens(&state)
+        );
+    }
+
+    #[test]
+    fn text_that_was_reasoning_moves_out_of_the_answer() {
+        let (mut state, conv_id, reply_id) = streaming_state("Round 1\n\n", Some("Before. "));
+        let delta = |text: &str| CoreEvent::StreamDelta {
+            conversation_id: conv_id,
+            message_id: reply_id,
+            text_delta: text.into(),
+            reasoning_delta: None,
+        };
+        state.apply_core_event(delta("step 1\nstep 2."));
+        let shown = |state: &ShaleUiState| {
+            let msg = state
+                .active_tree
+                .as_ref()
+                .and_then(|tree| tree.get(reply_id))
+                .expect("reply");
+            (
+                state
+                    .message_content_shared(reply_id, &msg.content)
+                    .to_string(),
+                msg.reasoning.clone().unwrap_or_default(),
+            )
+        };
+        assert_eq!(shown(&state).0, "Round 1\n\nstep 1\nstep 2.");
+        state.in_chat_find_open = true;
+        state.in_chat_find_query = "step 2".into();
+        state.recompute_in_chat_find_matches();
+        assert_eq!(
+            state.in_chat_find_matches[0].field,
+            InChatFindField::Content
+        );
+
+        let effect = state.apply_core_event(CoreEvent::StreamTextWasReasoning {
+            conversation_id: conv_id,
+            message_id: reply_id,
+            content_start: "Round 1\n\n".len(),
+        });
+        assert_eq!(effect.remeasure_row, Some(1));
+        assert_eq!(
+            shown(&state),
+            ("Round 1\n\n".into(), "Before. step 1\nstep 2.".into())
+        );
+        let [found] = state.in_chat_find_matches.as_slice() else {
+            panic!("one match: {:?}", state.in_chat_find_matches);
+        };
+        assert_eq!(found.field, InChatFindField::Reasoning);
+        assert_eq!(&shown(&state).1[found.start..found.end], "step 2");
+        assert_eq!(
+            state.active_history_tokens(),
+            rescanned_history_tokens(&state)
+        );
+
+        state.apply_core_event(delta("Answer"));
+        assert_eq!(shown(&state).0, "Round 1\n\nAnswer");
+        assert_eq!(
+            state.active_history_tokens(),
+            rescanned_history_tokens(&state)
+        );
+    }
+
+    #[test]
+    fn stream_delta_cost_does_not_grow_with_message_length() {
+        // Median time to apply one fixed-size delta to a reply that already holds `bytes` of
+        // content and twice as much reasoning.
+        let median_delta_time = |bytes: usize| {
+            let text = "streamed words ".repeat(bytes / 15);
+            let (mut state, conv_id, reply_id) = streaming_state(&text, Some(&text.repeat(2)));
+            let mut apply = || {
+                let event = CoreEvent::StreamDelta {
+                    conversation_id: conv_id,
+                    message_id: reply_id,
+                    text_delta: "next words of the reply".into(),
+                    reasoning_delta: Some("next words of the reasoning".into()),
+                };
+                let started = std::time::Instant::now();
+                state.apply_core_event(event);
+                started.elapsed()
+            };
+            // The first delta scans the existing text once to start the running estimate.
+            apply();
+            let mut samples: Vec<_> = (0..101).map(|_| apply()).collect();
+            samples.sort_unstable();
+            assert_eq!(state.streaming_token_scans(), 1);
+            samples[samples.len() / 2]
+        };
+
+        let short = median_delta_time(1_000);
+        let long = median_delta_time(1_000_000);
+        println!("median StreamDelta: 3 KB reply {short:?}, 3 MB reply {long:?}");
+        // Rescanning would make the long reply about 1000x slower (milliseconds per delta).
+        // The fixed allowance absorbs scheduler noise on loaded CI runners.
+        assert!(
+            long < short * 10 + std::time::Duration::from_micros(500),
+            "per-delta cost grew with message length: {short:?} -> {long:?}"
+        );
+    }
+
+    #[test]
+    fn composer_and_token_rate_use_the_core_token_estimator() {
+        let mut state = ShaleUiState::default();
+        for (text, chars_div_4) in [
+            ("你好世界，今天天气很好，我们去公园散步吧。", 6),
+            ("日本語のテキストを入力してください。これはテストです。", 7),
+            ("Привет мир, это тестовое предложение.", 10),
+            ("👨\u{200D}👩\u{200D}👧\u{200D}👦👍🏽🇯🇵", 3),
+        ] {
+            let estimate = state.composer_token_estimate(text);
+            assert_eq!(estimate, shale_core::estimate_tokens(text));
+            assert!(estimate > chars_div_4, "{text}: {estimate}");
+            // The gauge on the same row adds only the message framing overhead.
+            assert_eq!(
+                state.next_turn_context_budget(text).breakdown.draft_tokens,
+                estimate + shale_core::MESSAGE_OVERHEAD_TOKENS
+            );
+        }
+
+        // 4 characters: one token by chars/4, four by the core estimator.
+        state.apply_core_event(CoreEvent::StreamDelta {
+            conversation_id: ConversationId::new(),
+            message_id: MessageId::new(),
+            text_delta: "你好世界".into(),
+            reasoning_delta: None,
+        });
+        assert_eq!(state.token_rate_samples.last().copied(), Some(4.0 * 22.0));
+    }
+
+    #[test]
+    fn word_count_handles_scripts_without_spaces() {
+        for (text, expected) in [
+            ("", 0),
+            (" \n\t", 0),
+            // Spaced scripts keep plain whitespace-delimited counting.
+            ("Hello world, don't stop - ever.", 6),
+            ("Привет мир, это тест.", 4),
+            ("naïve café — déjà-vu", 4),
+            ("🚀 done", 2),
+            ("你好世界", 4),
+            ("你好，世界。", 4),
+            ("こんにちは\u{3000}カタカナー", 10),
+            ("한국어 단어", 5),
+            // Marks belong to the character they modify.
+            ("สวัสดี", 4),
+            ("น้ำ", 1),
+            ("か\u{3099}", 1),
+            ("\u{1112}\u{1161}\u{11AB}", 1),
+            ("ｶﾞ", 1),
+            // Mixed tokens count Latin and digit runs once, and punctuation never.
+            ("**你好**!", 2),
+            ("使用Rust（2024版）编写", 7),
+        ] {
+            assert_eq!(word_count(text), expected, "{text:?}");
+        }
+        assert_eq!(word_count(&"漢".repeat(500)), 500);
+    }
+
+    #[test]
+    fn message_text_counts_scan_only_changed_text() {
+        let mut state = ShaleUiState::default();
+        let conv = Conversation::new("Counts");
+        let conv_id = conv.id;
+        let reply = Message::assistant(
+            conv_id,
+            None,
+            ProviderKind::OpenAiCompatible,
+            "local-model",
+            "你好",
+            MessageStatus::Streaming,
+        );
+        let reply_id = reply.id;
+        state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(ConversationTree::from_messages(conv, vec![reply]).expect("tree")),
+        });
+        let counts = |state: &ShaleUiState| {
+            let tree = state.active_tree.as_ref().expect("tree");
+            let content = &tree.get(reply_id).expect("reply").content;
+            state.message_text_counts(reply_id, content)
+        };
+        let scans = |state: &ShaleUiState| state.message_text_cache.borrow().count_scans;
+
+        for _frame in 0..10 {
+            assert_eq!(
+                counts(&state),
+                MessageTextCounts {
+                    words: 2,
+                    tokens: 2
+                }
+            );
+        }
+        assert_eq!(scans(&state), 1);
+
+        state.apply_core_event(CoreEvent::StreamDelta {
+            conversation_id: conv_id,
+            message_id: reply_id,
+            text_delta: "世界".into(),
+            reasoning_delta: None,
+        });
+        assert_eq!(scans(&state), 1, "applying a delta must not scan the reply");
+        for _frame in 0..10 {
+            assert_eq!(
+                counts(&state),
+                MessageTextCounts {
+                    words: 4,
+                    tokens: 4
+                }
+            );
+        }
+        assert_eq!(scans(&state), 2);
     }
 
     #[test]
@@ -9367,16 +13703,460 @@ mod tests {
         assert!(state.message_text_cache.borrow().entries.is_empty());
     }
 
+    fn test_text_attachment(name: &str, body: &str) -> Attachment {
+        Attachment {
+            id: AttachmentId::new(),
+            kind: AttachmentKind::TextSnippet,
+            name: name.to_owned(),
+            mime_type: "text/plain".to_owned(),
+            size_bytes: body.len() as u64,
+            path: None,
+            data_base64: Some(shale_core::encode_base64(body.as_bytes())),
+        }
+    }
+
+    #[test]
+    fn multi_window_concurrent_creates_correlate_pending_send_in_both_arrival_orders() {
+        for deliver_b_first in [false, true] {
+            let req_a = next_create_conversation_request_id();
+            let req_b = next_create_conversation_request_id();
+            assert_ne!(req_a, req_b);
+
+            let att_a = test_text_attachment("notes_a.txt", "alpha context");
+            let att_b = test_text_attachment("notes_b.txt", "beta context");
+
+            let mut win_a = ShaleUiState {
+                multi_window_scoped: true,
+                accept_initial_conversation: false,
+                pending_create_request_id: Some(req_a),
+                pending_sends: vec![PendingSend {
+                    request_id: req_a,
+                    content: "First message for Window A".into(),
+                    attachments: vec![att_a.clone()],
+                    provider_id: None,
+                    provider: ProviderKind::Anthropic,
+                    model_id: DEFAULT_MODEL_ID.into(),
+                    params: ModelParams::default(),
+                    use_knowledge: false,
+                    knowledge_overrides: HashMap::new(),
+                }],
+                ..ShaleUiState::default()
+            };
+            let mut win_b = ShaleUiState {
+                multi_window_scoped: true,
+                accept_initial_conversation: false,
+                pending_create_request_id: Some(req_b),
+                pending_sends: vec![PendingSend {
+                    request_id: req_b,
+                    content: "First message for Window B".into(),
+                    attachments: vec![att_b.clone()],
+                    provider_id: None,
+                    provider: ProviderKind::OpenAi,
+                    model_id: DEFAULT_OPENAI_MODEL_ID.into(),
+                    params: ModelParams::default(),
+                    use_knowledge: true,
+                    knowledge_overrides: HashMap::new(),
+                }],
+                ..ShaleUiState::default()
+            };
+
+            let conv_a = Conversation::new("Window A Thread");
+            let conv_a_id = conv_a.id;
+            let tree_a = ConversationTree::new(conv_a);
+
+            let conv_b = Conversation::new("Window B Thread");
+            let conv_b_id = conv_b.id;
+            let tree_b = ConversationTree::new(conv_b);
+
+            // An unrelated ConversationLoaded arriving while both creates are in flight
+            // must never hijack either window or flush either pending send.
+            let unrelated_conv = Conversation::new("Unrelated Thread");
+            let unrelated_msg = Message::user(unrelated_conv.id, None, "existing");
+            let unrelated_tree =
+                ConversationTree::from_messages(unrelated_conv, vec![unrelated_msg])
+                    .expect("unrelated tree");
+            let eff_u_a = win_a.apply_core_event(CoreEvent::ConversationLoaded {
+                tree: Box::new(unrelated_tree.clone()),
+            });
+            let eff_u_b = win_b.apply_core_event(CoreEvent::ConversationLoaded {
+                tree: Box::new(unrelated_tree),
+            });
+            assert!(eff_u_a.flush_pending_send.is_none());
+            assert!(eff_u_b.flush_pending_send.is_none());
+            assert!(win_a.active_tree.is_none());
+            assert!(win_b.active_tree.is_none());
+
+            let ev_a = CoreEvent::ConversationCreated {
+                request_id: Some(req_a),
+                tree: Box::new(tree_a),
+            };
+            let ev_b = CoreEvent::ConversationCreated {
+                request_id: Some(req_b),
+                tree: Box::new(tree_b),
+            };
+
+            let events = if deliver_b_first {
+                vec![ev_b, ev_a]
+            } else {
+                vec![ev_a, ev_b]
+            };
+
+            let mut dispatches_a = Vec::new();
+            let mut dispatches_b = Vec::new();
+            for ev in events {
+                if let Some(d) = win_a.apply_core_event(ev.clone()).flush_pending_send {
+                    dispatches_a.push(d);
+                }
+                if let Some(d) = win_b.apply_core_event(ev).flush_pending_send {
+                    dispatches_b.push(d);
+                }
+            }
+
+            assert_eq!(dispatches_a.len(), 1);
+            assert_eq!(dispatches_a[0].conversation_id, conv_a_id);
+            assert_eq!(dispatches_a[0].parent_id, None);
+            assert_eq!(
+                dispatches_a[0].pending.content,
+                "First message for Window A"
+            );
+            assert_eq!(dispatches_a[0].pending.attachments, vec![att_a]);
+            assert_eq!(win_a.active_conversation_id(), Some(conv_a_id));
+            assert!(win_a.pending_sends.is_empty());
+            assert!(win_a.pending_create_request_id.is_none());
+
+            assert_eq!(dispatches_b.len(), 1);
+            assert_eq!(dispatches_b[0].conversation_id, conv_b_id);
+            assert_eq!(dispatches_b[0].parent_id, None);
+            assert_eq!(
+                dispatches_b[0].pending.content,
+                "First message for Window B"
+            );
+            assert_eq!(dispatches_b[0].pending.attachments, vec![att_b]);
+            assert_eq!(win_b.active_conversation_id(), Some(conv_b_id));
+            assert!(win_b.pending_sends.is_empty());
+            assert!(win_b.pending_create_request_id.is_none());
+        }
+    }
+
+    #[test]
+    fn failed_create_restores_draft_and_unrelated_load_or_create_never_dispatches() {
+        let req_fail = next_create_conversation_request_id();
+        let req_other = next_create_conversation_request_id();
+        let att_1 = test_text_attachment("spec.md", "design spec");
+        let att_2 = test_text_attachment("trace.log", "stack trace");
+
+        let mut win = ShaleUiState {
+            multi_window_scoped: true,
+            accept_initial_conversation: false,
+            pending_create_request_id: Some(req_fail),
+            pending_sends: vec![PendingSend {
+                request_id: req_fail,
+                content: "Draft that failed to persist".into(),
+                attachments: vec![att_1.clone(), att_2.clone()],
+                provider_id: None,
+                provider: ProviderKind::Anthropic,
+                model_id: DEFAULT_MODEL_ID.into(),
+                params: ModelParams::default(),
+                use_knowledge: false,
+                knowledge_overrides: HashMap::new(),
+            }],
+            ..ShaleUiState::default()
+        };
+
+        // Failure for a different window's request must not touch this window's queued send.
+        let eff_other_fail = win.apply_core_event(CoreEvent::ConversationCreateFailed {
+            request_id: Some(req_other),
+            error: "other window error".into(),
+        });
+        assert!(eff_other_fail.restore_failed_send.is_none());
+        assert!(!win.pending_sends.is_empty());
+        assert!(win.composer_attachments.is_empty());
+
+        // Matching creation failure offers the draft text + attachments back and clears pending state.
+        let eff_fail = win.apply_core_event(CoreEvent::ConversationCreateFailed {
+            request_id: Some(req_fail),
+            error: "SQLite constraint failed".into(),
+        });
+        assert!(eff_fail.flush_pending_send.is_none());
+        assert_eq!(eff_fail.restore_failed_send, Some(req_fail));
+        assert_eq!(win.failed_sends.len(), 1);
+        assert_eq!(win.failed_sends[0].content, "Draft that failed to persist");
+        assert_eq!(
+            win.failed_sends[0].attachments,
+            vec![att_1.clone(), att_2.clone()]
+        );
+        assert!(win.pending_sends.is_empty());
+        assert!(win.pending_create_request_id.is_none());
+        assert!(win.notifications.iter().any(|n| n.title == "Create Failed"));
+
+        // Subsequent unrelated ConversationLoaded (even when explicitly opened) and
+        // unrelated ConversationCreated must never emit flush_pending_send.
+        let existing_conv = Conversation::new("Existing Thread");
+        let existing_id = existing_conv.id;
+        let existing_msg = Message::user(existing_id, None, "prior turn");
+        let existing_tree =
+            ConversationTree::from_messages(existing_conv, vec![existing_msg]).expect("existing");
+        win.pending_conversation_id = Some(existing_id);
+        let eff_load = win.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(existing_tree),
+        });
+        assert!(eff_load.flush_pending_send.is_none());
+        assert_eq!(win.active_conversation_id(), Some(existing_id));
+
+        let other_tree = ConversationTree::new(Conversation::new("Other Window Chat"));
+        let eff_created = win.apply_core_event(CoreEvent::ConversationCreated {
+            request_id: Some(req_other),
+            tree: Box::new(other_tree),
+        });
+        assert!(eff_created.flush_pending_send.is_none());
+        assert_eq!(win.active_conversation_id(), Some(existing_id));
+        assert!(win.composer_attachments.is_empty());
+        assert_eq!(win.failed_sends[0].attachments, vec![att_1, att_2]);
+    }
+
+    #[test]
+    fn global_search_interleaved_windows_and_out_of_order_delivery() {
+        let make_hit = |title: &str, snippet: &str| SearchHit {
+            conversation_id: ConversationId::new(),
+            conversation_title: title.to_owned(),
+            message_id: MessageId::new(),
+            snippet: snippet.to_owned(),
+            role: Role::User,
+            created_at: Utc::now(),
+        };
+
+        let hit_a1 = make_hit("Alpha Thread 1", "alpha first");
+        let hit_b1 = make_hit("Beta Thread 1", "beta match");
+        let hit_a2 = make_hit("Alpha Thread 2", "alpha second");
+
+        // Delivery order #1: A2 arrives before A1, with B1 in between (A2 -> B1 -> A1).
+        let mut win_a = ShaleUiState::default();
+        let mut win_b = ShaleUiState::default();
+        assert_ne!(win_a.window_id, win_b.window_id);
+
+        let cmd_a1 = win_a.begin_global_search("alpha".into(), 50);
+        let cmd_b1 = win_b.begin_global_search("beta".into(), 50);
+        let cmd_a2 = win_a.begin_global_search("alpha2".into(), 50);
+
+        let (a_id, a1_seq) = match cmd_a1 {
+            AppCommand::SearchConversations {
+                window_id,
+                request_seq,
+                query,
+                ..
+            } => {
+                assert_eq!(query, "alpha");
+                (window_id, request_seq)
+            }
+            other => panic!("expected SearchConversations, got {other:?}"),
+        };
+        let (b_id, b1_seq) = match cmd_b1 {
+            AppCommand::SearchConversations {
+                window_id,
+                request_seq,
+                query,
+                ..
+            } => {
+                assert_eq!(query, "beta");
+                (window_id, request_seq)
+            }
+            other => panic!("expected SearchConversations, got {other:?}"),
+        };
+        let (a2_id, a2_seq) = match cmd_a2 {
+            AppCommand::SearchConversations {
+                window_id,
+                request_seq,
+                query,
+                ..
+            } => {
+                assert_eq!(query, "alpha2");
+                (window_id, request_seq)
+            }
+            other => panic!("expected SearchConversations, got {other:?}"),
+        };
+        assert_eq!(a_id, win_a.window_id);
+        assert_eq!(a2_id, win_a.window_id);
+        assert_eq!(b_id, win_b.window_id);
+        assert_eq!(a1_seq, 1);
+        assert_eq!(b1_seq, 1);
+        assert_eq!(a2_seq, 2);
+
+        let ev_a1 = CoreEvent::SearchResults {
+            window_id: a_id,
+            request_seq: a1_seq,
+            query: "alpha".into(),
+            hits: vec![hit_a1.clone()],
+            elapsed_ms: 5,
+        };
+        let ev_b1 = CoreEvent::SearchResults {
+            window_id: b_id,
+            request_seq: b1_seq,
+            query: "beta".into(),
+            hits: vec![hit_b1.clone()],
+            elapsed_ms: 7,
+        };
+        let ev_a2 = CoreEvent::SearchResults {
+            window_id: a_id,
+            request_seq: a2_seq,
+            query: "alpha2".into(),
+            hits: vec![hit_a2.clone()],
+            elapsed_ms: 12,
+        };
+
+        // Broadcast A2 -> B1 -> A1 to BOTH windows.
+        for ev in [&ev_a2, &ev_b1, &ev_a1] {
+            win_a.apply_core_event(ev.clone());
+            win_b.apply_core_event(ev.clone());
+        }
+
+        assert_eq!(win_a.search_query, "alpha2");
+        assert_eq!(win_a.search_hits, vec![hit_a2.clone()]);
+        assert_eq!(win_a.search_elapsed_ms, 12);
+        assert_eq!(win_a.last_applied_search_seq, 2);
+
+        assert_eq!(win_b.search_query, "beta");
+        assert_eq!(win_b.search_hits, vec![hit_b1.clone()]);
+        assert_eq!(win_b.search_elapsed_ms, 7);
+        assert_eq!(win_b.last_applied_search_seq, 1);
+
+        // Delivery order #2: stale A1 arrives FIRST (before A2), then B1, then A2.
+        // Neither window may ever accept A1 even before A2 arrives.
+        let mut win_a = ShaleUiState::default();
+        let mut win_b = ShaleUiState::default();
+        let _ = win_a.begin_global_search("alpha".into(), 50);
+        let _ = win_b.begin_global_search("beta".into(), 50);
+        let _ = win_a.begin_global_search("alpha2".into(), 50);
+
+        let ev_a1 = CoreEvent::SearchResults {
+            window_id: win_a.window_id,
+            request_seq: 1,
+            query: "alpha".into(),
+            hits: vec![hit_a1],
+            elapsed_ms: 5,
+        };
+        let ev_b1 = CoreEvent::SearchResults {
+            window_id: win_b.window_id,
+            request_seq: 1,
+            query: "beta".into(),
+            hits: vec![hit_b1.clone()],
+            elapsed_ms: 7,
+        };
+        let ev_a2 = CoreEvent::SearchResults {
+            window_id: win_a.window_id,
+            request_seq: 2,
+            query: "alpha2".into(),
+            hits: vec![hit_a2.clone()],
+            elapsed_ms: 12,
+        };
+
+        // Deliver stale A1 first: both windows must ignore it.
+        win_a.apply_core_event(ev_a1.clone());
+        win_b.apply_core_event(ev_a1);
+        assert_eq!(win_a.search_query, "alpha2");
+        assert!(
+            win_a.search_hits.is_empty(),
+            "Window A must reject stale A1"
+        );
+        assert_eq!(win_b.search_query, "beta");
+        assert!(
+            win_b.search_hits.is_empty(),
+            "Window B must reject Window A's A1"
+        );
+
+        // Deliver B1 next: only Window B accepts it.
+        win_a.apply_core_event(ev_b1.clone());
+        win_b.apply_core_event(ev_b1);
+        assert_eq!(win_a.search_query, "alpha2");
+        assert!(
+            win_a.search_hits.is_empty(),
+            "Window A must reject Window B's B1"
+        );
+        assert_eq!(win_b.search_query, "beta");
+        assert_eq!(win_b.search_hits, vec![hit_b1.clone()]);
+
+        // Deliver A2 last: only Window A accepts it.
+        win_a.apply_core_event(ev_a2.clone());
+        win_b.apply_core_event(ev_a2);
+        assert_eq!(win_a.search_query, "alpha2");
+        assert_eq!(win_a.search_hits, vec![hit_a2]);
+        assert_eq!(win_b.search_query, "beta");
+        assert_eq!(win_b.search_hits, vec![hit_b1]);
+    }
+
     fn test_core_citation(tag: &str) -> shale_core::KnowledgeCitation {
         shale_core::KnowledgeCitation {
             citation_index: 1,
             folder_id: "docs".into(),
+            folder_name: "docs".into(),
             relative_path: format!("notes/{tag}.md"),
             start_line: 10,
             end_line: 24,
             excerpt: format!("Retrieved RAG excerpt for {tag}."),
             score: 0.92,
+            ..Default::default()
         }
+    }
+
+    #[test]
+    fn saved_citations_show_without_an_event_and_after_eviction() {
+        let (mut tree, msgs) = build_rag_tree("Reopened Thread", 1);
+        let conversation_id = tree.conversation().id;
+        tree.get_mut(msgs[0]).expect("reply").citations = vec![test_core_citation("alpha")];
+        let reply = tree.get(msgs[0]).expect("reply").clone();
+        let mut state = ShaleUiState {
+            active_tree: Some(tree),
+            ..ShaleUiState::default()
+        };
+
+        let shown = state.citations_for_message(&reply);
+        assert_eq!(shown[0].location(), "notes/alpha.md:10-24");
+        assert_eq!(shown[0].status_notice(), None);
+
+        let mut changed = test_core_citation("alpha");
+        changed.file_status = KnowledgeFileStatus::Changed;
+        state.apply_core_event(CoreEvent::KnowledgeCitationsLoaded {
+            conversation_id,
+            message_id: reply.id,
+            citations: vec![changed],
+        });
+        assert_eq!(
+            state.citations_for_message(&reply)[0].status_notice(),
+            Some("File differs from the version used for this reply")
+        );
+
+        state.remove_message_citation(reply.id);
+        assert_eq!(state.citations_for_message(&reply).len(), 1);
+    }
+
+    #[test]
+    fn citations_keep_line_range_and_folder_name() {
+        let (tree, msgs) = build_rag_tree("Cited Thread", 1);
+        let conversation_id = tree.conversation().id;
+        let mut state = ShaleUiState {
+            active_tree: Some(tree),
+            ..ShaleUiState::default()
+        };
+        let mut single_line = test_core_citation("beta");
+        single_line.citation_index = 2;
+        single_line.folder_name = "archive".into();
+        single_line.end_line = single_line.start_line;
+        state.apply_core_event(CoreEvent::KnowledgeCitationsLoaded {
+            conversation_id,
+            message_id: msgs[0],
+            citations: vec![test_core_citation("alpha"), single_line],
+        });
+
+        let shown: Vec<(String, &str)> = state.message_citations[&msgs[0]]
+            .iter()
+            .map(|c| (c.location(), c.folder_name.as_str()))
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                ("notes/alpha.md:10-24".to_owned(), "docs"),
+                ("notes/beta.md:10".to_owned(), "archive"),
+            ]
+        );
     }
 
     fn build_rag_tree(title: &str, assistant_count: usize) -> (ConversationTree, Vec<MessageId>) {
@@ -9404,6 +14184,163 @@ mod tests {
         }
         let tree = ConversationTree::from_messages(conv, messages).expect("tree");
         (tree, assistant_ids)
+    }
+
+    #[test]
+    fn message_deleted_prunes_per_message_state_and_ignores_other_conversations() {
+        let mut state = ShaleUiState::default();
+        let (tree, answers) = build_rag_tree("Delete message", 2);
+        let conv_id = tree.conversation().id;
+        let [kept, removed] = answers[..] else {
+            panic!("expected two answers");
+        };
+        let removed_prompt = tree.get(removed).and_then(|m| m.parent_id).expect("parent");
+        state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree),
+        });
+        for id in [kept, removed] {
+            state.apply_core_event(CoreEvent::KnowledgeCitationsLoaded {
+                conversation_id: conv_id,
+                message_id: id,
+                citations: vec![test_core_citation("cite")],
+            });
+            state.expanded_reasoning.insert(id);
+        }
+        assert!(
+            state
+                .begin_message_edit(removed_prompt, "unsent draft")
+                .is_some()
+        );
+        state.copied_message_id = Some(kept);
+
+        let other = state.apply_core_event(CoreEvent::MessageDeleted {
+            conversation_id: ConversationId::new(),
+            message_id: removed_prompt,
+            active_leaf: None,
+        });
+        assert_eq!(other.reset_scroller, None);
+        assert_eq!(state.active_message_count(), 4);
+
+        let effect = state.apply_core_event(CoreEvent::MessageDeleted {
+            conversation_id: conv_id,
+            message_id: removed_prompt,
+            active_leaf: Some(kept),
+        });
+        assert_eq!(effect.reset_scroller, Some(2));
+        assert_eq!(state.active_message_count(), 2);
+        assert!(!state.message_citations.contains_key(&removed));
+        assert!(state.message_citations.contains_key(&kept));
+        assert_eq!(state.expanded_reasoning, HashSet::from([kept]));
+        assert_eq!(state.editing_message_id, None);
+        assert_eq!(
+            effect.restore_composer_text.as_deref(),
+            Some("unsent draft")
+        );
+        assert_eq!(state.copied_message_id, Some(kept));
+    }
+
+    #[test]
+    fn deleted_text_leaves_global_search_in_every_window() {
+        let conversation_id = ConversationId::new();
+        let hit = |conversation_id, snippet: &str| SearchHit {
+            conversation_id,
+            conversation_title: snippet.to_owned(),
+            message_id: MessageId::new(),
+            snippet: snippet.to_owned(),
+            role: Role::User,
+            created_at: Utc::now(),
+        };
+        let other = hit(ConversationId::new(), "another key");
+        let answer = |state: &ShaleUiState, hits: Vec<SearchHit>| CoreEvent::SearchResults {
+            window_id: state.window_id,
+            request_seq: state.search_request_seq,
+            query: "key".into(),
+            hits,
+            elapsed_ms: 1,
+        };
+        // Neither the window's own chat nor its loaded tree matters.
+        let message_id = MessageId::new();
+        for event in [
+            CoreEvent::MessageDeleted {
+                conversation_id,
+                message_id,
+                active_leaf: None,
+            },
+            CoreEvent::ConversationDeleted { conversation_id },
+        ] {
+            let mut state = ShaleUiState::default();
+            assert!(!state.apply_core_event(event.clone()).repeat_global_search);
+
+            let _ = state.begin_global_search("key".into(), 50);
+            // The answer on its way can still hold the deleted text, so it is replaced.
+            let late = answer(&state, vec![hit(conversation_id, "sk-zebra key")]);
+            assert!(state.apply_core_event(event.clone()).repeat_global_search);
+            let _ = state.repeat_global_search(50);
+            state.apply_core_event(late);
+            assert!(state.search_hits.is_empty());
+
+            let shown = vec![hit(conversation_id, "sk-zebra key"), other.clone()];
+            let shown = answer(&state, shown);
+            state.apply_core_event(shown);
+            state.global_search_selected = 1;
+            assert!(state.apply_core_event(event.clone()).repeat_global_search);
+            assert_eq!(state.search_hits, std::slice::from_ref(&other));
+            assert_eq!(state.global_search_selected, 0);
+
+            // Nothing of this conversation is shown any more.
+            assert!(!state.apply_core_event(event).repeat_global_search);
+
+            // A window that missed events cannot know what is gone.
+            assert!(state.forget_after_missed_events());
+            assert!(state.search_hits.is_empty());
+        }
+    }
+
+    #[test]
+    fn commands_on_a_message_are_held_only_in_a_conversation_with_an_unanswered_deletion() {
+        let mut state = ShaleUiState::default();
+        let (tree, answers) = build_rag_tree("Hold sends", 1);
+        let conversation_id = tree.conversation().id;
+        let message_id = answers[0];
+        state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree),
+        });
+
+        // A deletion elsewhere does not matter.
+        state
+            .deleting_messages
+            .insert((ConversationId::new(), message_id));
+        assert!(!state.hold_send_during_deletion());
+
+        for answer in [
+            CoreEvent::MessageDeleteFailed {
+                conversation_id,
+                message_id,
+            },
+            CoreEvent::MessageDeleted {
+                conversation_id,
+                message_id,
+                active_leaf: None,
+            },
+            CoreEvent::ConversationDeleted { conversation_id },
+        ] {
+            // The announcement also reaches windows that did not ask for the deletion.
+            state.apply_core_event(CoreEvent::MessageDeletePending {
+                conversation_id,
+                message_id,
+            });
+            assert!(state.hold_send_during_deletion());
+            state.apply_core_event(answer);
+            assert!(!state.hold_send_during_deletion());
+            assert_eq!(state.deleting_messages.len(), 1);
+        }
+
+        // A window that missed the answer must not hold edits back forever.
+        state
+            .deleting_messages
+            .insert((conversation_id, message_id));
+        let _ = state.forget_after_missed_events();
+        assert!(!state.hold_send_during_deletion());
     }
 
     #[test]
@@ -9477,9 +14414,13 @@ mod tests {
             msgs_c[0],
             vec![KnowledgeCitation {
                 index: 1,
+                folder_name: "docs".into(),
                 path: "README.md".into(),
-                line: 1,
+                start_line: 1,
+                end_line: 1,
                 excerpt: "Direct entry".into(),
+                url: None,
+                file_status: KnowledgeFileStatus::Unknown,
             }],
         );
         state.apply_core_event(CoreEvent::ConversationDeleted {
@@ -9815,5 +14756,163 @@ mod tests {
         assert_eq!(off_branch_effect.remeasure_row, Some(second_oldest_row));
         assert!(off_branch_effect.extra_remeasure_rows.is_empty());
         assert_eq!(off_branch_effect.remeasure_rows(), vec![second_oldest_row]);
+    }
+
+    #[test]
+    fn url_fetch_results_apply_only_to_the_requesting_window() {
+        let url = "https://example.com/docs".to_owned();
+        let mut requester = ShaleUiState::default();
+        let mut other = ShaleUiState::default();
+        assert_ne!(requester.window_id, other.window_id);
+        // Both windows wait for the same URL, so matching on the URL alone is not enough.
+        requester.pending_url_fetches.push(url.clone());
+        other.pending_url_fetches.push(url.clone());
+
+        let failed = CoreEvent::ContextAttachmentFailed {
+            window_id: requester.window_id,
+            label: url.clone(),
+            error: "blocked address".into(),
+            source_url: Some(url.clone()),
+        };
+        let _ = requester.apply_core_event(failed.clone());
+        let _ = other.apply_core_event(failed);
+        assert!(requester.pending_url_fetches.is_empty());
+        assert_eq!(requester.notifications.len(), 1);
+        assert_eq!(requester.notifications[0].title, "URL Context Error");
+        assert_eq!(requester.notifications[0].message, "blocked address");
+        assert_eq!(other.pending_url_fetches, vec![url.clone()]);
+        assert!(other.notifications.is_empty());
+
+        requester.pending_url_fetches.push(url.clone());
+        let ready = CoreEvent::ContextAttachmentReady {
+            window_id: requester.window_id,
+            attachment: Attachment {
+                id: AttachmentId::new(),
+                name: "docs".into(),
+                mime_type: "text/plain".into(),
+                kind: AttachmentKind::TextSnippet,
+                size_bytes: 4,
+                path: Some(url.clone()),
+                data_base64: Some("ZG9jcw==".into()),
+            },
+            source_url: Some(url.clone()),
+        };
+        let _ = requester.apply_core_event(ready.clone());
+        let _ = other.apply_core_event(ready);
+        assert!(requester.pending_url_fetches.is_empty());
+        assert_eq!(requester.composer_attachments.len(), 1);
+        assert_eq!(other.pending_url_fetches, vec![url]);
+        assert!(other.composer_attachments.is_empty());
+    }
+
+    #[test]
+    fn switching_conversations_prunes_per_conversation_caches_and_disclosure_state() {
+        let mut state = ShaleUiState::default();
+
+        let conv_a = Conversation::new("Chat A");
+        let cid_a = conv_a.id;
+        let mut tree_a = ConversationTree::new(conv_a);
+        let u_a = Message::user(cid_a, None, "Question A");
+        let u_a_id = u_a.id;
+        tree_a.insert_message(u_a).unwrap();
+        let a_a = Message::assistant(
+            cid_a,
+            Some(u_a_id),
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-20250514",
+            "Answer A",
+            MessageStatus::Complete,
+        );
+        let a_a_id = a_a.id;
+        tree_a.insert_message(a_a).unwrap();
+
+        let eff_a = state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree_a),
+        });
+        assert!(eff_a.conversation_changed);
+
+        // Populate per-conversation caches and disclosure sets on Chat A.
+        let _ = state.message_content_shared(a_a_id, "Answer A");
+        let (branch_nodes, _) = state.cached_branch_map();
+        assert_eq!(branch_nodes.len(), 2);
+        state.expanded_reasoning.insert(a_a_id);
+        state.expanded_tool_outputs.insert(ToolCallId::new());
+        state.expanded_tool_args.insert(ToolCallId::new());
+        assert!(!state.message_text_cache.borrow().entries.is_empty());
+        assert!(!state.branch_map_cache.borrow().rows.is_empty());
+
+        // Switching to Chat B clears Chat A's disclosure state, branch_map_cache, and message_text_cache.
+        let conv_b = Conversation::new("Chat B");
+        let cid_b = conv_b.id;
+        let mut tree_b = ConversationTree::new(conv_b);
+        let u_b = Message::user(cid_b, None, "Question B");
+        tree_b.insert_message(u_b).unwrap();
+
+        let eff_b = state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree_b),
+        });
+        assert!(eff_b.conversation_changed);
+        assert_eq!(eff_b.reset_scroller, Some(1));
+        assert!(state.expanded_reasoning.is_empty());
+        assert!(state.expanded_tool_outputs.is_empty());
+        assert!(state.expanded_tool_args.is_empty());
+        assert!(state.message_text_cache.borrow().entries.is_empty());
+        assert!(
+            state.branch_map_cache.borrow().rows.is_empty(),
+            "switching conversations must drop old branch_map_cache nodes immediately"
+        );
+    }
+
+    #[test]
+    fn message_timestamp_converts_fractional_hour_and_midnight_offsets() {
+        let ist = FixedOffset::east_opt(5 * 3600 + 30 * 60).expect("UTC+05:30");
+        let npt = FixedOffset::east_opt(5 * 3600 + 45 * 60).expect("UTC+05:45");
+        let nst = FixedOffset::west_opt(3 * 3600 + 30 * 60).expect("UTC-03:30");
+        let pst = FixedOffset::west_opt(8 * 3600).expect("UTC-08:00");
+        let utc_zero = FixedOffset::east_opt(0).expect("UTC+00:00");
+
+        // Exact issue #363 scenario: 17:46 UTC in Asia/Kolkata (+05:30) displays 23:16.
+        let ts_evening = Utc.with_ymd_and_hms(2026, 12, 19, 17, 46, 0).unwrap();
+        assert_eq!(format_message_timestamp_in(ts_evening, &ist), "23:16");
+        assert_eq!(format_message_timestamp_in(ts_evening, &utc_zero), "17:46");
+
+        // Forward midnight rollover across a fractional-hour offset (+05:30 and +05:45).
+        let ts_late_utc = Utc.with_ymd_and_hms(2026, 12, 19, 20, 45, 0).unwrap();
+        assert_eq!(format_message_timestamp_in(ts_late_utc, &ist), "02:15");
+        let ts_midnight_boundary = Utc.with_ymd_and_hms(2026, 12, 19, 18, 30, 0).unwrap();
+        assert_eq!(
+            format_message_timestamp_in(ts_midnight_boundary, &ist),
+            "00:00"
+        );
+        assert_eq!(
+            format_message_timestamp_in(ts_midnight_boundary, &npt),
+            "00:15"
+        );
+
+        // Backward midnight rollover across negative fractional and whole-hour offsets.
+        let ts_early_utc = Utc.with_ymd_and_hms(2026, 12, 19, 2, 15, 0).unwrap();
+        assert_eq!(format_message_timestamp_in(ts_early_utc, &nst), "22:45");
+        let ts_early_pst = Utc.with_ymd_and_hms(2026, 12, 19, 3, 5, 0).unwrap();
+        assert_eq!(format_message_timestamp_in(ts_early_pst, &pst), "19:05");
+
+        // Local helper matches chrono::Local directly.
+        assert_eq!(
+            format_message_timestamp_local(ts_evening),
+            ts_evening.with_timezone(&Local).format("%H:%M").to_string()
+        );
+
+        // ShaleUiState honors explicit timestamp_offset and falls back to Local without
+        // altering the stored UTC timestamp on Message.
+        let mut msg = Message::user(ConversationId::new(), None, "Check timestamp");
+        msg.created_at = ts_evening;
+
+        let mut state = ShaleUiState::default();
+        assert_eq!(
+            state.format_message_timestamp(msg.created_at),
+            format_message_timestamp_local(ts_evening)
+        );
+        state.timestamp_offset = Some(ist);
+        assert_eq!(state.format_message_timestamp(msg.created_at), "23:16");
+        assert_eq!(msg.created_at, ts_evening);
     }
 }

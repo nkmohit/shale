@@ -7,13 +7,17 @@
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::image_tokens::{ImageSize, ImageTokenRule};
+use crate::mcp::McpToolSpec;
 use crate::tree::{Attachment, AttachmentKind, Message};
 
 /// Approximate framing overhead per chat message (role header and turn delimiters).
 pub const MESSAGE_OVERHEAD_TOKENS: usize = 4;
 
-/// Baseline token estimate for an attached image tile when exact provider image
-/// dimensions are not decoded in `shale-core`.
+/// Token estimate for an image known only by name, such as one from an imported chat.
+///
+/// Its pixels cannot be sent, so this is only a small allowance. Images that carry their
+/// data are estimated by [`ImageTokenRule`].
 pub const IMAGE_ATTACHMENT_ESTIMATE_TOKENS: usize = 256;
 
 /// Maximum decoded byte size of a text attachment inlined into a provider prompt (512 KiB).
@@ -21,6 +25,9 @@ pub const IMAGE_ATTACHMENT_ESTIMATE_TOKENS: usize = 256;
 /// Mirrors `shale_providers::convert::MAX_INLINE_TEXT_BYTES` so context-budget
 /// estimates never count truncated tail bytes that are never sent to the model.
 pub const MAX_INLINE_TEXT_ATTACHMENT_BYTES: usize = 512 * 1024;
+
+/// Framing of one tool definition: its JSON object, field names, and server prefix.
+const TOOL_OVERHEAD_TOKENS: usize = 12;
 
 /// Maximum base64-encoded prefix decoded when estimating an inline text attachment.
 const MAX_INLINE_TEXT_BASE64_BYTES: usize = MAX_INLINE_TEXT_ATTACHMENT_BYTES.div_ceil(3) * 4;
@@ -53,6 +60,195 @@ impl ContextBudget {
     }
 }
 
+/// Character class of the run currently being accumulated by [`TokenEstimator`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+enum RunKind {
+    #[default]
+    None,
+    AsciiAlpha,
+    AsciiDigit,
+    AsciiPunct,
+    Space,
+    NonAsciiTwoByte,
+}
+
+impl RunKind {
+    /// Tokens contributed by a run of `len` consecutive characters of this class.
+    const fn tokens(self, len: usize) -> usize {
+        if len == 0 {
+            return 0;
+        }
+        match self {
+            Self::None => 0,
+            Self::AsciiAlpha => {
+                if len <= 8 {
+                    1
+                } else {
+                    len.div_ceil(5)
+                }
+            }
+            Self::AsciiDigit => len.div_ceil(3),
+            Self::AsciiPunct => len.div_ceil(2),
+            // A single space usually merges into the following word token; longer
+            // indentation runs contribute ~1 token per 4 spaces.
+            Self::Space => len.saturating_sub(1) / 4,
+            // 2-byte UTF-8 runs (accented Latin, Cyrillic, Greek, Arabic) average ~2-3 chars/token.
+            Self::NonAsciiTwoByte => len.div_ceil(2),
+        }
+    }
+}
+
+/// Resumable form of [`estimate_tokens`] for text that arrives in pieces.
+///
+/// Each [`Self::push_str`] costs `O(|text|)` regardless of how much was pushed before,
+/// and [`Self::tokens`] always equals `estimate_tokens` of the concatenated pieces. The
+/// run in progress is carried across calls, so a word split between two streaming deltas
+/// is counted once, which summing `estimate_tokens` per delta would get wrong.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct TokenEstimator {
+    /// Tokens from every run that has already ended.
+    closed_tokens: usize,
+    run_kind: RunKind,
+    run_len: usize,
+    byte_len: usize,
+}
+
+impl TokenEstimator {
+    /// Creates an estimator that has already consumed `text`.
+    #[must_use]
+    pub fn from_text(text: &str) -> Self {
+        let mut estimator = Self::default();
+        estimator.push_str(text);
+        estimator
+    }
+
+    /// Total UTF-8 bytes consumed so far.
+    #[must_use]
+    pub const fn byte_len(&self) -> usize {
+        self.byte_len
+    }
+
+    /// Estimated tokens of all text consumed so far, in `O(1)`.
+    #[must_use]
+    pub fn tokens(&self) -> usize {
+        if self.byte_len == 0 {
+            return 0;
+        }
+        self.closed_tokens
+            .saturating_add(self.run_kind.tokens(self.run_len))
+            .max(1)
+    }
+
+    /// Consumes the next piece of text in a single allocation-free pass.
+    pub fn push_str(&mut self, text: &str) {
+        let mut tokens = self.closed_tokens;
+        let mut run_kind = self.run_kind;
+        let mut run_len = self.run_len;
+
+        let bytes = text.as_bytes();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            let b = bytes[i];
+            if b < 0x80 {
+                match b {
+                    b'a'..=b'z' | b'A'..=b'Z' => {
+                        if run_kind == RunKind::AsciiAlpha {
+                            run_len += 1;
+                        } else {
+                            tokens = tokens.saturating_add(run_kind.tokens(run_len));
+                            run_kind = RunKind::AsciiAlpha;
+                            run_len = 1;
+                        }
+                    }
+                    b'0'..=b'9' => {
+                        if run_kind == RunKind::AsciiDigit {
+                            run_len += 1;
+                        } else {
+                            tokens = tokens.saturating_add(run_kind.tokens(run_len));
+                            run_kind = RunKind::AsciiDigit;
+                            run_len = 1;
+                        }
+                    }
+                    b' ' => {
+                        if run_kind == RunKind::Space {
+                            run_len += 1;
+                        } else {
+                            tokens = tokens.saturating_add(run_kind.tokens(run_len));
+                            run_kind = RunKind::Space;
+                            run_len = 1;
+                        }
+                    }
+                    b'\t' => {
+                        tokens = tokens.saturating_add(run_kind.tokens(run_len));
+                        run_kind = RunKind::None;
+                        run_len = 0;
+                        tokens = tokens.saturating_add(1);
+                    }
+                    b'\n' => {
+                        tokens = tokens.saturating_add(run_kind.tokens(run_len));
+                        run_kind = RunKind::None;
+                        run_len = 0;
+                        tokens = tokens.saturating_add(1);
+                    }
+                    b'\r' => {
+                        // Carriage returns pair with `\n` in CRLF; do not double-count.
+                    }
+                    _ => {
+                        if run_kind == RunKind::AsciiPunct {
+                            run_len += 1;
+                        } else {
+                            tokens = tokens.saturating_add(run_kind.tokens(run_len));
+                            run_kind = RunKind::AsciiPunct;
+                            run_len = 1;
+                        }
+                    }
+                }
+                i += 1;
+            } else {
+                // Decode UTF-8 sequence length from the leading byte (input is valid `&str`).
+                let char_width = if b < 0xE0 {
+                    2
+                } else if b < 0xF0 {
+                    3
+                } else {
+                    4
+                };
+                match char_width {
+                    2 => {
+                        if run_kind == RunKind::NonAsciiTwoByte {
+                            run_len += 1;
+                        } else {
+                            tokens = tokens.saturating_add(run_kind.tokens(run_len));
+                            run_kind = RunKind::NonAsciiTwoByte;
+                            run_len = 1;
+                        }
+                    }
+                    3 => {
+                        // CJK ideographs, Kana, Hangul, and technical symbols: ~1 token per char.
+                        tokens = tokens.saturating_add(run_kind.tokens(run_len));
+                        run_kind = RunKind::None;
+                        run_len = 0;
+                        tokens = tokens.saturating_add(1);
+                    }
+                    _ => {
+                        // 4-byte UTF-8 (emoji, supplementary planes): typically ~2 tokens per char.
+                        tokens = tokens.saturating_add(run_kind.tokens(run_len));
+                        run_kind = RunKind::None;
+                        run_len = 0;
+                        tokens = tokens.saturating_add(2);
+                    }
+                }
+                i = i.saturating_add(char_width);
+            }
+        }
+
+        self.closed_tokens = tokens;
+        self.run_kind = run_kind;
+        self.run_len = run_len;
+        self.byte_len = self.byte_len.saturating_add(text.len());
+    }
+}
+
 /// Estimates the BPE token count of `text` in a single allocation-free `O(N)` pass.
 ///
 /// Tuned for modern BPE tokenizers (cl100k / o200k / Claude / Gemini):
@@ -64,165 +260,43 @@ impl ContextBudget {
 ///   3-byte CJK/symbols, 4-byte emoji).
 #[must_use]
 pub fn estimate_tokens(text: &str) -> usize {
-    if text.is_empty() {
-        return 0;
-    }
-
-    #[derive(Clone, Copy, PartialEq, Eq)]
-    enum RunKind {
-        None,
-        AsciiAlpha,
-        AsciiDigit,
-        AsciiPunct,
-        Space,
-        NonAsciiTwoByte,
-    }
-
-    let mut tokens = 0usize;
-    let mut run_kind = RunKind::None;
-    let mut run_len = 0usize;
-
-    let flush = |kind: RunKind, len: usize, acc: &mut usize| {
-        if len == 0 {
-            return;
-        }
-        let add = match kind {
-            RunKind::None => 0,
-            RunKind::AsciiAlpha => {
-                if len <= 8 {
-                    1
-                } else {
-                    len.div_ceil(5)
-                }
-            }
-            RunKind::AsciiDigit => len.div_ceil(3),
-            RunKind::AsciiPunct => len.div_ceil(2),
-            // A single space usually merges into the following word token; longer
-            // indentation runs contribute ~1 token per 4 spaces.
-            RunKind::Space => len.saturating_sub(1) / 4,
-            // 2-byte UTF-8 runs (accented Latin, Cyrillic, Greek, Arabic) average ~2-3 chars/token.
-            RunKind::NonAsciiTwoByte => len.div_ceil(2),
-        };
-        *acc = acc.saturating_add(add);
-    };
-
-    let bytes = text.as_bytes();
-    let mut i = 0usize;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b < 0x80 {
-            match b {
-                b'a'..=b'z' | b'A'..=b'Z' => {
-                    if run_kind == RunKind::AsciiAlpha {
-                        run_len += 1;
-                    } else {
-                        flush(run_kind, run_len, &mut tokens);
-                        run_kind = RunKind::AsciiAlpha;
-                        run_len = 1;
-                    }
-                }
-                b'0'..=b'9' => {
-                    if run_kind == RunKind::AsciiDigit {
-                        run_len += 1;
-                    } else {
-                        flush(run_kind, run_len, &mut tokens);
-                        run_kind = RunKind::AsciiDigit;
-                        run_len = 1;
-                    }
-                }
-                b' ' => {
-                    if run_kind == RunKind::Space {
-                        run_len += 1;
-                    } else {
-                        flush(run_kind, run_len, &mut tokens);
-                        run_kind = RunKind::Space;
-                        run_len = 1;
-                    }
-                }
-                b'\t' => {
-                    flush(run_kind, run_len, &mut tokens);
-                    run_kind = RunKind::None;
-                    run_len = 0;
-                    tokens = tokens.saturating_add(1);
-                }
-                b'\n' => {
-                    flush(run_kind, run_len, &mut tokens);
-                    run_kind = RunKind::None;
-                    run_len = 0;
-                    tokens = tokens.saturating_add(1);
-                }
-                b'\r' => {
-                    // Carriage returns pair with `\n` in CRLF; do not double-count.
-                }
-                _ => {
-                    if run_kind == RunKind::AsciiPunct {
-                        run_len += 1;
-                    } else {
-                        flush(run_kind, run_len, &mut tokens);
-                        run_kind = RunKind::AsciiPunct;
-                        run_len = 1;
-                    }
-                }
-            }
-            i += 1;
-        } else {
-            // Decode UTF-8 sequence length from the leading byte (input is valid `&str`).
-            let char_width = if b < 0xE0 {
-                2
-            } else if b < 0xF0 {
-                3
-            } else {
-                4
-            };
-            match char_width {
-                2 => {
-                    if run_kind == RunKind::NonAsciiTwoByte {
-                        run_len += 1;
-                    } else {
-                        flush(run_kind, run_len, &mut tokens);
-                        run_kind = RunKind::NonAsciiTwoByte;
-                        run_len = 1;
-                    }
-                }
-                3 => {
-                    // CJK ideographs, Kana, Hangul, and technical symbols: ~1 token per char.
-                    flush(run_kind, run_len, &mut tokens);
-                    run_kind = RunKind::None;
-                    run_len = 0;
-                    tokens = tokens.saturating_add(1);
-                }
-                _ => {
-                    // 4-byte UTF-8 (emoji, supplementary planes): typically ~2 tokens per char.
-                    flush(run_kind, run_len, &mut tokens);
-                    run_kind = RunKind::None;
-                    run_len = 0;
-                    tokens = tokens.saturating_add(2);
-                }
-            }
-            i = i.saturating_add(char_width);
-        }
-    }
-
-    flush(run_kind, run_len, &mut tokens);
-    tokens.max(1)
+    TokenEstimator::from_text(text).tokens()
 }
 
 /// Estimates the prompt token footprint of a single [`Attachment`].
 ///
 /// Mirrors what Shale providers actually transmit in a request:
-/// - [`AttachmentKind::Image`] uses a vision-tile estimate ([`IMAGE_ATTACHMENT_ESTIMATE_TOKENS`])
-///   rather than raw file bytes.
+/// - Attachments with neither `data_base64` nor a `path`, such as those of imported chats,
+///   are only a record of a file. Nothing can be sent for them, so they contribute `0` tokens.
+/// - [`AttachmentKind::Image`] with inline data is estimated from the width and height in its
+///   header with the default [`ImageTokenRule`], which errs on the high side. Use
+///   [`estimate_attachment_tokens_for`] when the model is known.
 /// - [`AttachmentKind::File`] and [`AttachmentKind::TextSnippet`] with inline `data_base64`
 ///   decode up to [`MAX_INLINE_TEXT_ATTACHMENT_BYTES`] and count tokens from the extracted
 ///   UTF-8 text; binary payloads (containing NUL bytes or invalid UTF-8, such as PDFs or
 ///   archives) are never sent verbatim by providers and contribute `0` tokens.
-/// - Metadata-only attachments (`data_base64 == None`) use a per-MIME heuristic: textual
+/// - Attachments known only by `path` (`data_base64 == None`) use a per-MIME heuristic: textual
 ///   files are estimated from `size_bytes` capped at [`MAX_INLINE_TEXT_ATTACHMENT_BYTES`],
 ///   image MIME types use [`IMAGE_ATTACHMENT_ESTIMATE_TOKENS`], and non-text binary files
 ///   (such as `application/pdf`, `application/zip`, audio, video, or `application/octet-stream`)
 ///   contribute `0` tokens instead of raw `size_bytes / 4`.
 #[must_use]
 pub fn estimate_attachment_tokens(attachment: &Attachment) -> usize {
+    estimate_attachment_tokens_for(attachment, ImageTokenRule::default())
+}
+
+/// Same as [`estimate_attachment_tokens`] with the image rule of the model in use.
+///
+/// Reads the image header on every call. Code that runs on each frame should keep the
+/// [`ImageSize`] and call [`ImageTokenRule::tokens`] instead.
+#[must_use]
+pub fn estimate_attachment_tokens_for(attachment: &Attachment, rule: ImageTokenRule) -> usize {
+    if attachment.data_base64.is_none() && attachment.path.is_none() {
+        return 0;
+    }
+    if let Some(data) = inline_image_data(attachment) {
+        return rule.tokens(ImageSize::from_base64(data));
+    }
     match attachment.kind {
         AttachmentKind::Image => IMAGE_ATTACHMENT_ESTIMATE_TOKENS,
         AttachmentKind::File | AttachmentKind::TextSnippet => {
@@ -250,22 +324,75 @@ pub fn estimate_attachment_tokens(attachment: &Attachment) -> usize {
     }
 }
 
+/// Returns the base64 data of an image attachment that is sent to the model as pixels.
+#[must_use]
+pub fn inline_image_data(attachment: &Attachment) -> Option<&str> {
+    attachment
+        .data_base64
+        .as_deref()
+        .filter(|data| attachment.kind == AttachmentKind::Image && !data.trim().is_empty())
+}
+
+/// Estimates the tokens that the definitions of `tools` add to every request.
+#[must_use]
+pub fn estimate_tool_schema_tokens(tools: &[McpToolSpec]) -> usize {
+    tools.iter().fold(0usize, |total, tool| {
+        total
+            .saturating_add(TOOL_OVERHEAD_TOKENS)
+            .saturating_add(estimate_tokens(&tool.server_id))
+            .saturating_add(estimate_tokens(&tool.name))
+            .saturating_add(estimate_tokens(&tool.description))
+            .saturating_add(estimate_json_tokens(&tool.input_schema))
+    })
+}
+
 /// Estimates the total prompt token footprint of a single [`Message`], including
 /// per-message framing overhead, body text, in-flight reasoning text, tool call
 /// payloads, and attachment estimates.
 ///
 /// Prior-turn reasoning (`message.reasoning` on completed, cancelled, or errored
-/// messages) is excluded because no provider re-sends historical reasoning blocks
-/// in subsequent turns. Reasoning is only counted while a message is actively
-/// in-flight (`message.status.is_in_progress()`).
+/// messages) is excluded because most requests do not re-send it. Reasoning that
+/// OpenAI-compatible providers replay on tool rounds is counted from
+/// [`ToolCallRecord::provider_state`](crate::mcp::ToolCallRecord::provider_state).
+/// While a message is in-flight (`message.status.is_in_progress()`),
+/// `message.reasoning` already covers all of its rounds and is counted instead.
+///
+/// The estimate depends on the message alone, so it cannot see the target of the
+/// next request. It stays too high after a switch to another model or provider, which
+/// gets no replayed reasoning, and too low for DeepSeek's API with tools enabled, which
+/// also gets the reasoning of messages without tool calls.
 #[must_use]
 pub fn estimate_message_tokens(message: &Message) -> usize {
+    message_tokens(message, estimate_attachment_tokens)
+}
+
+/// Same as [`estimate_message_tokens`] with the image rule of the model in use.
+#[must_use]
+pub fn estimate_message_tokens_for(message: &Message, rule: ImageTokenRule) -> usize {
+    message_tokens(message, |attachment| {
+        estimate_attachment_tokens_for(attachment, rule)
+    })
+}
+
+/// Same as [`estimate_message_tokens`] without the images that carry data, for callers that
+/// count those separately because their cost changes with the selected model.
+#[must_use]
+pub fn estimate_message_tokens_without_images(message: &Message) -> usize {
+    message_tokens(message, |attachment| {
+        if inline_image_data(attachment).is_some() {
+            0
+        } else {
+            estimate_attachment_tokens(attachment)
+        }
+    })
+}
+
+fn message_tokens(message: &Message, attachment_tokens: impl Fn(&Attachment) -> usize) -> usize {
     let mut total = MESSAGE_OVERHEAD_TOKENS;
     total = total.saturating_add(estimate_tokens(&message.content));
 
-    if message.status.is_in_progress()
-        && let Some(reasoning) = message.reasoning.as_deref()
-    {
+    let in_progress = message.status.is_in_progress();
+    if in_progress && let Some(reasoning) = message.reasoning.as_deref() {
         total = total.saturating_add(estimate_tokens(reasoning));
     }
 
@@ -277,13 +404,39 @@ pub fn estimate_message_tokens(message: &Message) -> usize {
         if let Some(output) = &tool_call.output {
             total = total.saturating_add(estimate_tokens(&output.content));
         }
+        // Only one call of each round holds the state, so a round counts once.
+        if !in_progress && let Some(state) = &tool_call.provider_state {
+            total = total.saturating_add(estimate_replayed_reasoning_tokens(state));
+        }
     }
 
     for attachment in &message.attachments {
-        total = total.saturating_add(estimate_attachment_tokens(attachment));
+        total = total.saturating_add(attachment_tokens(attachment));
     }
 
     total
+}
+
+/// Estimates the reasoning that OpenAI-compatible providers replay from `state`.
+///
+/// Servers may stream the same reasoning both as plain text and as structured
+/// `reasoning_details`, so the larger of the two is counted, not their sum.
+fn estimate_replayed_reasoning_tokens(state: &Value) -> usize {
+    let text_tokens = |value: &Value, key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_str)
+            .map_or(0, estimate_tokens)
+    };
+    let plain = text_tokens(state, "reasoning_content").max(text_tokens(state, "reasoning"));
+    let details = state
+        .get("reasoning_details")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .flat_map(|detail| ["text", "summary", "data"].map(|key| text_tokens(detail, key)))
+        .fold(0usize, usize::saturating_add);
+    plain.max(details)
 }
 
 /// Estimates aggregate context-window utilization across an ordered message `path`.
@@ -509,7 +662,7 @@ fn has_textual_extension(filename: &str) -> bool {
     )
 }
 
-const fn decode_base64_val(b: u8) -> Option<u8> {
+pub(crate) const fn decode_base64_val(b: u8) -> Option<u8> {
     match b {
         b'A'..=b'Z' => Some(b - b'A'),
         b'a'..=b'z' => Some(b - b'a' + 26),

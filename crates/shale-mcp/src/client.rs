@@ -1,6 +1,7 @@
-//! MCP client: handshake, tool discovery and `tools/call` over any transport.
+//! MCP client: handshake, tool, prompt and resource discovery, and requests
+//! over any transport.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
@@ -10,19 +11,27 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use shale_core::{
-    MAX_MCP_TOOL_TIMEOUT_SECS, McpServerConfig, McpToolSpec, McpTransport, ToolCallOutput,
-    USER_CANCELLED_REASON,
+    MAX_MCP_TOOL_TIMEOUT_SECS, McpCatalog, McpCompletionRef, McpListFailure, McpPromptSpec,
+    McpResourceSpec, McpResourceTemplateSpec, McpServerConfig, McpToolSpec, McpTransport,
+    ToolCallOutput, USER_CANCELLED_REASON,
 };
 use tokio::sync::{Notify, watch};
 
-use crate::error::{McpError, McpResult};
+use crate::context::{
+    CatalogEntry, McpParts, McpPromptMessage, McpResourceContent, parse_completion_values,
+    parse_prompt, parse_prompt_messages, parse_resource, parse_resource_contents,
+    parse_resource_template,
+};
+use crate::error::{FailureKind, McpError, McpResult};
 use crate::http::HttpTransport;
-use crate::jsonrpc::{MAX_JSON_DEPTH, exceeds_json_depth};
+use crate::http_stream::BackgroundRetries;
+use crate::jsonrpc::{MAX_JSON_DEPTH, codes, exceeds_json_depth};
 use crate::output::{error_output, format_tool_result, truncate_utf8};
 use crate::stdio::StdioTransport;
 use crate::transport::{
-    TOOLS_LIST_CHANGED_METHOD, TRANSPORT_EVENT_QUEUE_CAP, Transport, TransportEvent,
-    TransportEventReceiver, transport_event_channel,
+    PROMPTS_LIST_CHANGED_METHOD, RESOURCES_LIST_CHANGED_METHOD, TOOLS_LIST_CHANGED_METHOD,
+    TRANSPORT_EVENT_QUEUE_CAP, Transport, TransportEvent, TransportEventReceiver,
+    transport_event_channel,
 };
 
 /// Protocol revision requested during `initialize`.
@@ -42,9 +51,13 @@ pub const MAX_TOOL_DESCRIPTION_BYTES: usize = 8 * 1024;
 pub const MAX_TOOL_SCHEMA_BYTES: usize = 64 * 1024;
 /// Maximum aggregate byte size of tool names, descriptions, and schemas retained per server.
 pub const MAX_TOTAL_TOOL_METADATA_BYTES: usize = 2 * 1024 * 1024;
+/// Maximum entries retained from each prompt, resource, or template list.
+pub const MAX_CATALOG_ENTRIES: usize = 500;
+/// First protocol revision whose `completion/complete` accepts `context`.
+const COMPLETION_CONTEXT_VERSION: &str = "2025-06-18";
 const MAX_CURSOR_BYTES: usize = 4096;
 const CANCEL_NOTIFY_TIMEOUT: Duration = Duration::from_secs(2);
-/// Default coalescing debounce window applied to `notifications/tools/list_changed`.
+/// Default coalescing debounce window applied to `list_changed` notifications.
 pub const DEFAULT_LIST_CHANGED_DEBOUNCE: Duration = Duration::from_millis(150);
 
 fn is_valid_tool_name(name: &str) -> bool {
@@ -52,6 +65,18 @@ fn is_valid_tool_name(name: &str) -> bool {
         && name.len() <= MAX_TOOL_NAME_BYTES
         && !name.trim().is_empty()
         && !name.chars().any(char::is_control)
+}
+
+/// Whether an `initialize` result declares `listChanged` for any capability.
+fn advertises_list_changed(initialize_result: &Value) -> bool {
+    initialize_result
+        .get("capabilities")
+        .and_then(Value::as_object)
+        .is_some_and(|capabilities| {
+            capabilities
+                .values()
+                .any(|capability| capability.get("listChanged") == Some(&Value::Bool(true)))
+        })
 }
 
 /// Sends `notifications/cancelled` if dropped while still armed.
@@ -123,17 +148,62 @@ impl Default for ClientOptions {
 #[derive(Debug, Clone)]
 pub(crate) enum CallHealth {
     Healthy,
+    /// The server could not be reached or could not start a session. It says
+    /// nothing about how a running server behaves, so it never disconnects it.
+    Unavailable(String),
     TransientFailure(String),
     FatalFailure(String),
+}
+
+impl CallHealth {
+    /// Classifies a failed request.
+    pub(crate) fn of_error(err: &McpError) -> Self {
+        let reason = err.to_string();
+        match err {
+            McpError::Closed(_) | McpError::Unauthorized | McpError::UnsupportedVersion(_) => {
+                Self::FatalFailure(reason)
+            }
+            // `Http` means that no connection could be made.
+            McpError::Http(_)
+            | McpError::HttpStatus {
+                status: 502..=504, ..
+            }
+            | McpError::NotConnected(_)
+            | McpError::SessionExpired
+            | McpError::SessionUnavailable(_) => Self::Unavailable(reason),
+            _ => Self::TransientFailure(reason),
+        }
+    }
 }
 
 #[derive(Default)]
 struct ClientState {
     tools: Vec<McpToolSpec>,
     closed: Option<String>,
+    /// Why background attempts to reach the server ended. Only a new
+    /// session or a successful request clears it, and only the user or a tool
+    /// call can cause one.
+    stopped: Option<String>,
+    /// Background refreshes in a row that failed.
+    background_retries: BackgroundRetries,
     protocol_version: Option<String>,
     server_name: Option<String>,
     supports_tools: bool,
+    prompts: Vec<McpPromptSpec>,
+    resources: Vec<McpResourceSpec>,
+    resource_templates: Vec<McpResourceTemplateSpec>,
+    /// Error of the latest request for each list that failed, by list name.
+    list_errors: BTreeMap<&'static str, String>,
+    supports_prompts: bool,
+    supports_resources: bool,
+    supports_completions: bool,
+}
+
+/// Counts refreshes requested for the prompt and resource lists.
+#[derive(Debug, Clone, Copy, Default)]
+struct CatalogRequests {
+    prompts: u64,
+    resources: u64,
 }
 
 const MAX_PROGRESS_EXTENDED_TIMEOUT: Duration = Duration::from_secs(MAX_MCP_TOOL_TIMEOUT_SECS);
@@ -159,10 +229,25 @@ pub struct McpClient {
     options: ClientOptions,
     state: Mutex<ClientState>,
     progress_notifiers: Mutex<HashMap<u64, Arc<Notify>>>,
+    /// Number of times the session was replaced.
     session_generation: AtomicU64,
+    /// Session generation that the cached tool list came from.
+    tools_generation: AtomicU64,
+    /// Wakes the event loop after the session was replaced, or after the
+    /// server answered again.
+    session_replaced: Arc<Notify>,
+    /// Asks the event loop to check the server after a call did not reach it.
+    unreachable_call: Arc<Notify>,
     reinit: tokio::sync::Mutex<()>,
     changes: watch::Sender<u64>,
+    catalog_requests: watch::Sender<CatalogRequests>,
+    /// Session generation that the prompt and resource lists came from, or
+    /// [`CATALOG_BUSY`] while they are being refreshed.
+    catalog_generation: AtomicU64,
 }
+
+/// Value of [`McpClient::catalog_generation`] during a refresh.
+const CATALOG_BUSY: u64 = u64::MAX;
 
 impl fmt::Debug for McpClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -200,6 +285,7 @@ impl McpClient {
         options: ClientOptions,
     ) -> McpResult<Arc<Self>> {
         let (changes, _) = watch::channel(0);
+        let (catalog_requests, catalog_rx) = watch::channel(CatalogRequests::default());
         let client = Arc::new(Self {
             server_id,
             transport,
@@ -208,8 +294,13 @@ impl McpClient {
             state: Mutex::new(ClientState::default()),
             progress_notifiers: Mutex::new(HashMap::new()),
             session_generation: AtomicU64::new(0),
+            tools_generation: AtomicU64::new(0),
+            session_replaced: Arc::new(Notify::new()),
+            unreachable_call: Arc::new(Notify::new()),
             reinit: tokio::sync::Mutex::new(()),
             changes,
+            catalog_requests,
+            catalog_generation: AtomicU64::new(0),
         });
         let setup = async {
             client.handshake().await?;
@@ -236,6 +327,14 @@ impl McpClient {
             events,
             options.list_changed_debounce,
         ));
+        // Prompts and resources load in the background: they are optional, so a
+        // slow or failing list must not delay or break the connection.
+        tokio::spawn(catalog_loop(
+            Arc::downgrade(&client),
+            catalog_rx,
+            options.list_changed_debounce,
+        ));
+        client.request_catalog_refresh(true, true);
         Ok(client)
     }
 
@@ -269,10 +368,46 @@ impl McpClient {
         lock(&self.state).tools.iter().any(|t| t.name == name)
     }
 
+    /// Snapshot of the discovered prompts and resources.
+    ///
+    /// Filled in the background after connecting; [`Self::subscribe`] reports
+    /// each change. Failure texts are the server's own words; use
+    /// [`McpManager::catalog`](crate::McpManager::catalog) for display.
+    #[must_use]
+    pub fn catalog(&self) -> McpCatalog {
+        let state = lock(&self.state);
+        McpCatalog {
+            prompts: state.prompts.clone(),
+            resources: state.resources.clone(),
+            resource_templates: state.resource_templates.clone(),
+            completion_server_ids: state
+                .supports_completions
+                .then(|| self.server_id.clone())
+                .into_iter()
+                .collect(),
+            list_failures: state
+                .list_errors
+                .iter()
+                .map(|(list, error)| McpListFailure {
+                    server_id: self.server_id.clone(),
+                    list: (*list).to_owned(),
+                    error: error.clone(),
+                })
+                .collect(),
+        }
+    }
+
     /// Reason the connection closed, if it did.
     #[must_use]
     pub fn closed_reason(&self) -> Option<String> {
         lock(&self.state).closed.clone()
+    }
+
+    /// Why Shale stopped trying to reach the server, if it did. Unlike after
+    /// [`Self::closed_reason`], a tool call still tries again.
+    #[must_use]
+    pub fn stopped_reason(&self) -> Option<String> {
+        lock(&self.state).stopped.clone()
     }
 
     /// Recent transport diagnostics (stderr tail for stdio servers).
@@ -281,7 +416,8 @@ impl McpClient {
         self.transport.diagnostics()
     }
 
-    /// Receiver bumped whenever tools change or the connection closes.
+    /// Receiver bumped whenever tools, prompts, or resources change or the
+    /// connection closes.
     #[must_use]
     pub fn subscribe(&self) -> watch::Receiver<u64> {
         self.changes.subscribe()
@@ -325,15 +461,26 @@ impl McpClient {
         self.transport
             .notify("notifications/initialized", None)
             .await?;
+        if advertises_list_changed(&result) {
+            Arc::clone(&self.transport).open_server_stream();
+        } else {
+            self.transport.stop_server_stream();
+        }
         let mut state = lock(&self.state);
         state.protocol_version = Some(version);
         state.server_name = result
             .pointer("/serverInfo/name")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        state.supports_tools = result
-            .pointer("/capabilities/tools")
-            .is_some_and(Value::is_object);
+        let supports = |capability: &str| {
+            result
+                .pointer(&format!("/capabilities/{capability}"))
+                .is_some_and(Value::is_object)
+        };
+        state.supports_tools = supports("tools");
+        state.supports_prompts = supports("prompts");
+        state.supports_resources = supports("resources");
+        state.supports_completions = supports("completions");
         Ok(())
     }
 
@@ -342,7 +489,8 @@ impl McpClient {
     /// Dropping this future while a cancellable request is in flight sends
     /// `notifications/cancelled` with reason [`USER_CANCELLED_REASON`]. A
     /// timeout still sends reason `"timeout"` and does not also emit the
-    /// user-cancel notification.
+    /// user-cancel notification. A lost response sends reason
+    /// `"response lost"`.
     ///
     /// When `track_progress` is `true`, a `_meta.progressToken` matching the
     /// JSON-RPC request id is attached and each matching `notifications/progress`
@@ -405,6 +553,17 @@ impl McpClient {
         };
 
         match outcome {
+            Ok(Err(err @ McpError::ResponseLost(_))) => {
+                // The server may still be working on the request. The guard
+                // stays armed so that a Stop during this wait also cancels.
+                if cancellable {
+                    self.notify_cancelled(id, "response lost").await;
+                }
+                if let Some(guard) = cancel_on_drop.as_mut() {
+                    guard.disarm();
+                }
+                Err(err)
+            }
             Ok(result) => {
                 if let Some(guard) = cancel_on_drop.as_mut() {
                     guard.disarm();
@@ -416,17 +575,21 @@ impl McpClient {
                     guard.disarm();
                 }
                 if cancellable {
-                    let params = json!({"requestId": id, "reason": "timeout"});
-                    let _ = tokio::time::timeout(
-                        CANCEL_NOTIFY_TIMEOUT,
-                        self.transport
-                            .notify("notifications/cancelled", Some(params)),
-                    )
-                    .await;
+                    self.notify_cancelled(id, "timeout").await;
                 }
                 Err(McpError::Timeout(timeout))
             }
         }
+    }
+
+    async fn notify_cancelled(&self, id: u64, reason: &str) {
+        let params = json!({"requestId": id, "reason": reason});
+        let _ = tokio::time::timeout(
+            CANCEL_NOTIFY_TIMEOUT,
+            self.transport
+                .notify("notifications/cancelled", Some(params)),
+        )
+        .await;
     }
 
     /// Sends a request, transparently re-initializing once if an HTTP
@@ -438,6 +601,20 @@ impl McpClient {
         timeout: Duration,
         track_progress: bool,
     ) -> McpResult<Value> {
+        self.request_with_generation(method, params, timeout, track_progress)
+            .await
+            .map(|(result, _)| result)
+    }
+
+    /// Like [`Self::request`], and also returns the session generation that
+    /// answered. If the session was replaced meanwhile, it may be an older one.
+    async fn request_with_generation(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        timeout: Duration,
+        track_progress: bool,
+    ) -> McpResult<(Value, u64)> {
         let generation = self.session_generation.load(Ordering::Acquire);
         match self
             .request_once(method, params.clone(), timeout, true, track_progress)
@@ -445,10 +622,12 @@ impl McpClient {
         {
             Err(McpError::SessionExpired) => {
                 self.reinitialize(generation).await?;
+                let generation = self.session_generation.load(Ordering::Acquire);
                 self.request_once(method, params, timeout, true, track_progress)
                     .await
+                    .map(|result| (result, generation))
             }
-            other => other,
+            other => other.map(|result| (result, generation)),
         }
     }
 
@@ -458,9 +637,117 @@ impl McpClient {
             return Ok(()); // another task already re-established the session
         }
         tracing::debug!(server = %self.server_id, "mcp session expired; re-initializing");
-        self.handshake().await?;
+        self.handshake().await.map_err(|err| match err {
+            // `Rpc` would look like the server's answer to the caller's request.
+            McpError::Rpc { code, message } => McpError::Protocol(format!(
+                "the server refused to start a new MCP session ({code}): {message}"
+            )),
+            err if FailureKind::of_error(&err) == FailureKind::Temporary => {
+                McpError::SessionUnavailable(err.to_string())
+            }
+            err => err,
+        })?;
         self.session_generation.fetch_add(1, Ordering::AcqRel);
+        // The server is back. Its failed refreshes still count, so a server that
+        // only answers `initialize` is not refreshed without end.
+        if lock(&self.state).stopped.take().is_some() {
+            self.bump();
+        }
+        // The server may have been redeployed with other tools.
+        self.session_replaced.notify_one();
         Ok(())
+    }
+
+    /// Records that the server answered a request in the current session.
+    fn note_reachable(&self) {
+        let (was_stopped, had_failures) = {
+            let mut state = lock(&self.state);
+            (
+                state.stopped.take().is_some(),
+                state.background_retries.reset(),
+            )
+        };
+        Arc::clone(&self.transport).resume_server_stream();
+        if was_stopped || had_failures {
+            // Repeats a refresh that failed meanwhile.
+            self.session_replaced.notify_one();
+        }
+        if was_stopped {
+            self.bump();
+        }
+        self.refresh_replaced_catalog();
+    }
+
+    /// Re-lists prompts and resources once if the session was replaced since they
+    /// were listed, because the server may have been redeployed.
+    ///
+    /// A session that a refresh of these lists replaced itself does not count. A
+    /// server that answers every list with `404` would otherwise be asked without end.
+    fn refresh_replaced_catalog(&self) {
+        let listed = self.catalog_generation.load(Ordering::Acquire);
+        let current = self.session_generation.load(Ordering::Acquire);
+        if listed != CATALOG_BUSY
+            && listed != current
+            && self
+                .catalog_generation
+                .compare_exchange(listed, current, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            self.request_catalog_refresh(true, true);
+        }
+    }
+
+    /// Records that the server is reachable if `result` is an answer from it.
+    fn note_answer(&self, result: &McpResult<Value>) {
+        if matches!(result, Ok(_) | Err(McpError::Rpc { .. })) {
+            self.note_reachable();
+        }
+    }
+
+    /// Records a failed background refresh. Returns the pause before the next
+    /// one, or `None` when Shale stops trying and shows the user why.
+    fn note_background_failure(&self, err: &McpError) -> Option<Duration> {
+        // The refresh finds out when the server is back, so the stream does not
+        // have to ask as well.
+        self.transport.pause_server_stream();
+        let pause = {
+            let mut state = lock(&self.state);
+            let pause = match FailureKind::of_error(err) {
+                FailureKind::Temporary => state.background_retries.next_pause(None),
+                FailureKind::Final => None,
+            };
+            if pause.is_none() {
+                state.stopped = Some(err.stopped_message());
+            }
+            pause
+        };
+        if pause.is_none() {
+            self.bump();
+        }
+        pause
+    }
+
+    /// Refreshes the tools in the background. Servers without tools are only
+    /// asked whether they still answer.
+    async fn refresh_in_background(&self) -> McpResult<()> {
+        if lock(&self.state).supports_tools {
+            return self.refresh_tools().await.map(drop);
+        }
+        self.request("ping", None, self.options.list_timeout, false)
+            .await?;
+        // There is no list that could be out of date.
+        self.tools_generation.store(
+            self.session_generation.load(Ordering::Acquire),
+            Ordering::Release,
+        );
+        self.note_reachable();
+        Ok(())
+    }
+
+    /// Whether the cached tool list predates the current session.
+    fn tools_are_stale(&self) -> bool {
+        self.tools_generation.load(Ordering::Acquire)
+            != self.session_generation.load(Ordering::Acquire)
     }
 
     /// Lists every tool, following pagination, and replaces the cached list.
@@ -470,16 +757,20 @@ impl McpClient {
         let mut seen_names: HashSet<String> = HashSet::new();
         let mut total_metadata_bytes: usize = 0;
         let mut cursor: Option<String> = None;
+        // Oldest session any page came from. A list that spans two sessions
+        // counts as stale and is fetched again.
+        let mut listed_generation = u64::MAX;
         for _ in 0..MAX_LIST_PAGES {
             let params = cursor.as_ref().map(|c| json!({"cursor": c}));
-            let result = self
-                .request(
+            let (result, generation) = self
+                .request_with_generation(
                     "tools/list",
                     Some(params.unwrap_or_else(|| json!({}))),
                     self.options.list_timeout,
                     false,
                 )
                 .await?;
+            listed_generation = listed_generation.min(generation);
             let page = result
                 .get("tools")
                 .and_then(Value::as_array)
@@ -580,6 +871,8 @@ impl McpClient {
                 }
             }
         }
+        self.tools_generation
+            .fetch_max(listed_generation, Ordering::AcqRel);
         let changed = {
             let mut state = lock(&self.state);
             if state.tools == tools {
@@ -592,7 +885,242 @@ impl McpClient {
         if changed {
             self.bump();
         }
+        if !self.tools_are_stale() {
+            self.note_reachable();
+        }
         Ok(tools)
+    }
+
+    /// Asks the background loop to re-list prompts and/or resources, ignoring
+    /// lists the server does not advertise.
+    fn request_catalog_refresh(&self, prompts: bool, resources: bool) {
+        let (prompts, resources) = {
+            let state = lock(&self.state);
+            (
+                prompts && state.supports_prompts,
+                resources && state.supports_resources,
+            )
+        };
+        if prompts || resources {
+            self.catalog_requests.send_modify(|requests| {
+                requests.prompts += u64::from(prompts);
+                requests.resources += u64::from(resources);
+            });
+        }
+    }
+
+    /// Fetches every page of a list, applying the same page, cursor, entry, and
+    /// byte caps as `tools/list`. `oldest_generation` is lowered to the oldest
+    /// session that any page came from.
+    async fn list_all<T>(
+        &self,
+        method: &'static str,
+        field: &'static str,
+        parse: fn(&str, &Value) -> Option<CatalogEntry<T>>,
+        oldest_generation: &AtomicU64,
+    ) -> McpResult<Vec<T>> {
+        let mut items = Vec::new();
+        let mut seen_keys: HashSet<String> = HashSet::new();
+        let mut seen_cursors: HashSet<String> = HashSet::new();
+        let mut total_bytes = 0usize;
+        let mut params = json!({});
+        for _ in 0..MAX_LIST_PAGES {
+            let (result, generation) = self
+                .request_with_generation(method, Some(params), self.options.list_timeout, false)
+                .await?;
+            oldest_generation.fetch_min(generation, Ordering::AcqRel);
+            let page = result
+                .get(field)
+                .and_then(Value::as_array)
+                .ok_or_else(|| McpError::Protocol(format!("{method} result has no `{field}`")))?;
+            let mut invalid = 0usize;
+            for raw in page {
+                let Some(entry) = parse(&self.server_id, raw) else {
+                    invalid += 1;
+                    continue;
+                };
+                if seen_keys.contains(&entry.key) {
+                    continue;
+                }
+                total_bytes = total_bytes.saturating_add(entry.bytes);
+                if items.len() >= MAX_CATALOG_ENTRIES || total_bytes > MAX_TOTAL_TOOL_METADATA_BYTES
+                {
+                    tracing::warn!(server = %self.server_id, method, "mcp list reached its size cap; truncating");
+                    return Ok(items);
+                }
+                seen_keys.insert(entry.key);
+                items.push(entry.item);
+            }
+            if invalid > 0 {
+                tracing::warn!(server = %self.server_id, method, invalid, "skipped invalid mcp list entries");
+            }
+            let Some(next) = result
+                .get("nextCursor")
+                .and_then(Value::as_str)
+                .filter(|c| !c.is_empty() && c.len() <= MAX_CURSOR_BYTES)
+            else {
+                break;
+            };
+            if !seen_cursors.insert(next.to_owned()) {
+                tracing::warn!(server = %self.server_id, method, "mcp list repeated a nextCursor; stopping pagination");
+                break;
+            }
+            params = json!({"cursor": next});
+        }
+        Ok(items)
+    }
+
+    /// Lists every prompt and replaces the cached list.
+    pub async fn refresh_prompts(&self) -> McpResult<()> {
+        self.refresh_prompts_from(&AtomicU64::new(u64::MAX)).await
+    }
+
+    async fn refresh_prompts_from(&self, oldest_generation: &AtomicU64) -> McpResult<()> {
+        let prompts = self
+            .list_all("prompts/list", "prompts", parse_prompt, oldest_generation)
+            .await;
+        self.store_list("prompts", |state| &mut state.prompts, prompts)
+    }
+
+    /// Lists every resource and resource template and replaces both cached lists.
+    pub async fn refresh_resources(&self) -> McpResult<()> {
+        self.refresh_resources_from(&AtomicU64::new(u64::MAX)).await
+    }
+
+    async fn refresh_resources_from(&self, oldest_generation: &AtomicU64) -> McpResult<()> {
+        let (resources, templates) = tokio::join!(
+            self.list_all(
+                "resources/list",
+                "resources",
+                parse_resource,
+                oldest_generation
+            ),
+            self.list_all(
+                "resources/templates/list",
+                "resourceTemplates",
+                parse_resource_template,
+                oldest_generation,
+            ),
+        );
+        // Either list is useful alone, so keep whichever one succeeded.
+        let resources = self.store_list("resources", |state| &mut state.resources, resources);
+        let templates = match templates {
+            // Templates are optional for servers with the `resources` capability.
+            Err(McpError::Rpc { code, .. }) if code == codes::METHOD_NOT_FOUND => Ok(Vec::new()),
+            other => other,
+        };
+        let templates = self.store_list(
+            "resource templates",
+            |state| &mut state.resource_templates,
+            templates,
+        );
+        resources.and(templates)
+    }
+
+    /// Replaces a cached list, or keeps it and records why the request failed so
+    /// that the server's status can show it.
+    fn store_list<T: PartialEq>(
+        &self,
+        list: &'static str,
+        slot: fn(&mut ClientState) -> &mut Vec<T>,
+        result: McpResult<Vec<T>>,
+    ) -> McpResult<()> {
+        let (changed, outcome) = {
+            let mut state = lock(&self.state);
+            match result {
+                Ok(items) => {
+                    let had_error = state.list_errors.remove(list).is_some();
+                    let cached = slot(&mut state);
+                    let changed = *cached != items;
+                    *cached = items;
+                    (changed || had_error, Ok(()))
+                }
+                Err(err) => {
+                    let text = err.to_string();
+                    let previous = state.list_errors.insert(list, text.clone());
+                    (previous.as_ref() != Some(&text), Err(err))
+                }
+            }
+        };
+        if changed {
+            self.bump();
+        }
+        outcome
+    }
+
+    /// Expands a prompt through `prompts/get`.
+    pub async fn get_prompt(
+        &self,
+        name: &str,
+        arguments: &BTreeMap<String, String>,
+        timeout: Duration,
+    ) -> McpResult<McpParts<McpPromptMessage>> {
+        let params = json!({"name": name, "arguments": arguments});
+        let result = self
+            .request("prompts/get", Some(params), timeout, false)
+            .await;
+        self.note_answer(&result);
+        parse_prompt_messages(&result?)
+            .ok_or_else(|| McpError::Protocol("prompts/get result has no `messages`".into()))
+    }
+
+    /// Reads a resource through `resources/read`.
+    pub async fn read_resource(
+        &self,
+        uri: &str,
+        timeout: Duration,
+    ) -> McpResult<McpParts<McpResourceContent>> {
+        let result = self
+            .request("resources/read", Some(json!({"uri": uri})), timeout, false)
+            .await;
+        self.note_answer(&result);
+        parse_resource_contents(&result?)
+            .ok_or_else(|| McpError::Protocol("resources/read result has no `contents`".into()))
+    }
+
+    /// Requests argument suggestions through `completion/complete`.
+    ///
+    /// Returns no suggestions when the server lacks the `completions` capability.
+    pub async fn complete_argument(
+        &self,
+        reference: &McpCompletionRef,
+        argument_name: &str,
+        value: &str,
+        context: &BTreeMap<String, String>,
+    ) -> McpResult<Vec<String>> {
+        let supports_context = {
+            let state = lock(&self.state);
+            if !state.supports_completions {
+                return Ok(Vec::new());
+            }
+            // Revisions are ISO dates, so string order is release order.
+            state
+                .protocol_version
+                .as_deref()
+                .is_some_and(|version| version >= COMPLETION_CONTEXT_VERSION)
+        };
+        let reference = match reference {
+            McpCompletionRef::Prompt { name } => json!({"type": "ref/prompt", "name": name}),
+            McpCompletionRef::ResourceTemplate { uri_template } => {
+                json!({"type": "ref/resource", "uri": uri_template})
+            }
+        };
+        let mut params = json!({
+            "ref": reference,
+            "argument": {"name": argument_name, "value": value},
+        });
+        if supports_context && !context.is_empty() {
+            params["context"] = json!({"arguments": context});
+        }
+        let result = self
+            .request(
+                "completion/complete",
+                Some(params),
+                self.options.list_timeout,
+                false,
+            )
+            .await?;
+        Ok(parse_completion_values(&result))
     }
 
     /// Invokes `tools/call` and classifies transport health for [`crate::McpManager`].
@@ -616,30 +1144,31 @@ impl McpClient {
             .request("tools/call", Some(params), timeout, true)
             .await
         {
-            Ok(result) => (format_tool_result(&result), CallHealth::Healthy),
-            Err(McpError::Rpc { message, .. }) => (error_output(message), CallHealth::Healthy),
+            Ok(result) => {
+                self.note_reachable();
+                (format_tool_result(&result), CallHealth::Healthy)
+            }
+            Err(McpError::Rpc { message, .. }) => {
+                self.note_reachable();
+                (error_output(message), CallHealth::Healthy)
+            }
             Err(McpError::Timeout(after)) => {
                 let msg = format!("tool call failed: timed out after {}s", after.as_secs_f32());
                 (error_output(&msg), CallHealth::TransientFailure(msg))
             }
-            Err(
-                err @ (McpError::Closed(_)
-                | McpError::Unauthorized
-                | McpError::UnsupportedVersion(_)
-                | McpError::SessionExpired),
-            ) => {
-                let reason = err.to_string();
-                (
-                    error_output(format!("tool call failed: {reason}")),
-                    CallHealth::FatalFailure(reason),
-                )
-            }
-            Err(other) => {
-                let reason = other.to_string();
-                (
-                    error_output(format!("tool call failed: {reason}")),
-                    CallHealth::TransientFailure(reason),
-                )
+            Err(err @ McpError::ResponseLost(_)) => (
+                error_output(format!(
+                    "tool call failed: {err}; the request may still have taken effect on the \
+                     server, so check before calling the tool again"
+                )),
+                CallHealth::of_error(&err),
+            ),
+            Err(err) => {
+                let health = CallHealth::of_error(&err);
+                if matches!(health, CallHealth::Unavailable(_)) && self.stopped_reason().is_none() {
+                    self.unreachable_call.notify_one();
+                }
+                (error_output(format!("tool call failed: {err}")), health)
             }
         }
     }
@@ -661,7 +1190,7 @@ impl McpClient {
     }
 }
 
-type RefreshFuture = Pin<Box<dyn Future<Output = McpResult<Vec<McpToolSpec>>> + Send>>;
+type RefreshFuture = Pin<Box<dyn Future<Output = McpResult<()>> + Send>>;
 
 async fn event_loop(
     weak_client: std::sync::Weak<McpClient>,
@@ -671,6 +1200,14 @@ async fn event_loop(
     let mut tools_dirty = false;
     let mut debounce_sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
     let mut refresh_fut: Option<RefreshFuture> = None;
+    let Some((session_replaced, unreachable_call)) = weak_client.upgrade().map(|client| {
+        (
+            Arc::clone(&client.session_replaced),
+            Arc::clone(&client.unreachable_call),
+        )
+    }) else {
+        return;
+    };
 
     loop {
         if let Some(reason) = events.try_take_closed() {
@@ -702,6 +1239,10 @@ async fn event_loop(
                                 debounce_sleep = Some(Box::pin(tokio::time::sleep(debounce)));
                             }
                         }
+                        PROMPTS_LIST_CHANGED_METHOD => client.request_catalog_refresh(true, false),
+                        RESOURCES_LIST_CHANGED_METHOD => {
+                            client.request_catalog_refresh(false, true);
+                        }
                         "notifications/progress" => {
                             if let Some(token) = params
                                 .as_ref()
@@ -723,20 +1264,41 @@ async fn event_loop(
                 }
             }
 
+            () = session_replaced.notified() => {
+                // A running refresh is checked for staleness when it ends. A
+                // pause after a failure is cut short: the server is back.
+                if refresh_fut.is_none() {
+                    debounce_sleep = Some(Box::pin(tokio::time::sleep(debounce)));
+                }
+            }
+
+            () = unreachable_call.notified() => {
+                // Does not cut a pause short, so that calls during an outage do
+                // not use up the background attempts.
+                tools_dirty = true;
+                if refresh_fut.is_none() && debounce_sleep.is_none() {
+                    debounce_sleep = Some(Box::pin(tokio::time::sleep(debounce)));
+                }
+            }
+
             () = async {
                 if let Some(sleep) = debounce_sleep.as_mut() {
                     sleep.as_mut().await;
                 }
             }, if debounce_sleep.is_some() && refresh_fut.is_none() => {
                 debounce_sleep = None;
-                if !tools_dirty {
-                    continue;
-                }
-                tools_dirty = false;
                 let Some(client) = weak_client.upgrade() else {
                     return;
                 };
-                refresh_fut = Some(Box::pin(async move { client.refresh_tools().await }));
+                if client.stopped_reason().is_some() {
+                    // Kept for when a call or the user reaches the server.
+                    tools_dirty = true;
+                    continue;
+                }
+                if !std::mem::take(&mut tools_dirty) && !client.tools_are_stale() {
+                    continue;
+                }
+                refresh_fut = Some(Box::pin(async move { client.refresh_in_background().await }));
             }
 
             res = async {
@@ -747,18 +1309,94 @@ async fn event_loop(
                 }
             }, if refresh_fut.is_some() => {
                 refresh_fut = None;
-                if let Err(err) = res {
-                    if let Some(client) = weak_client.upgrade() {
+                let Some(client) = weak_client.upgrade() else {
+                    return;
+                };
+                let failure = match res {
+                    Ok(()) if client.tools_are_stale() => Some(McpError::SessionExpired),
+                    Ok(()) => None,
+                    Err(err) => {
                         tracing::warn!(server = %client.server_id, error = %err, "tool refresh failed");
-                    } else {
-                        return;
+                        Some(err)
                     }
+                };
+                match failure {
+                    // The server works, it only refused this request.
+                    Some(McpError::Rpc { .. }) => client.note_reachable(),
+                    Some(err) => {
+                        tools_dirty = true;
+                        debounce_sleep = client
+                            .note_background_failure(&err)
+                            .map(|pause| Box::pin(tokio::time::sleep(pause)));
+                        continue;
+                    }
+                    None => {}
                 }
                 if tools_dirty && debounce_sleep.is_none() {
                     debounce_sleep = Some(Box::pin(tokio::time::sleep(debounce)));
                 }
             }
         }
+    }
+}
+
+/// Re-lists prompts and resources when asked, one refresh at a time.
+///
+/// Runs apart from [`event_loop`] so a slow catalog cannot hold back a
+/// `tools/list` refresh. Ends when the client is dropped or closed.
+async fn catalog_loop(
+    weak_client: std::sync::Weak<McpClient>,
+    mut requests: watch::Receiver<CatalogRequests>,
+    debounce: Duration,
+) {
+    let mut handled = CatalogRequests::default();
+    let mut first = true;
+    let mut repeats_replaced = false;
+    while requests.changed().await.is_ok() {
+        if !std::mem::take(&mut first) {
+            tokio::time::sleep(debounce).await;
+        }
+        let requested = *requests.borrow_and_update();
+        let Some(client) = weak_client.upgrade() else {
+            return;
+        };
+        if client.closed_reason().is_some() {
+            return;
+        }
+        client
+            .catalog_generation
+            .store(CATALOG_BUSY, Ordering::Release);
+        let oldest_generation = AtomicU64::new(u64::MAX);
+        let prompts = async {
+            if requested.prompts != handled.prompts {
+                client.refresh_prompts_from(&oldest_generation).await
+            } else {
+                Ok(())
+            }
+        };
+        let resources = async {
+            if requested.resources != handled.resources {
+                client.refresh_resources_from(&oldest_generation).await
+            } else {
+                Ok(())
+            }
+        };
+        let (prompts, resources) = tokio::join!(prompts, resources);
+        let all_listed = prompts.is_ok() && resources.is_ok();
+        for (list, result) in [("prompts", prompts), ("resources", resources)] {
+            if let Err(err) = result {
+                tracing::warn!(server = %client.server_id, list, error = %err, "mcp list refresh failed");
+            }
+        }
+        // A list from a session that was replaced meanwhile is fetched again, but only once
+        // in a row: the server may end the session on every one of these requests.
+        let current = client.session_generation.load(Ordering::Acquire);
+        let listed = oldest_generation.into_inner().min(current);
+        repeats_replaced = all_listed && listed != current && !repeats_replaced;
+        let listed = if repeats_replaced { listed } else { current };
+        client.catalog_generation.store(listed, Ordering::Release);
+        client.refresh_replaced_catalog();
+        handled = requested;
     }
 }
 
@@ -885,6 +1523,187 @@ mod tests {
         assert!(matches!(health, CallHealth::TransientFailure(_)));
         assert!(lock(&client.progress_notifiers).is_empty());
 
+        client.close().await;
+    }
+
+    /// Works until `failure` is set, which then answers every request.
+    #[derive(Default)]
+    struct FailingMockTransport {
+        failure: Mutex<Option<fn() -> McpError>>,
+        lists: AtomicU64,
+        calls: AtomicU64,
+        stream_paused: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait]
+    impl Transport for FailingMockTransport {
+        async fn request(
+            &self,
+            _id: u64,
+            method: &str,
+            _params: Option<Value>,
+        ) -> McpResult<Value> {
+            match method {
+                "tools/list" => self.lists.fetch_add(1, Ordering::SeqCst),
+                "tools/call" => self.calls.fetch_add(1, Ordering::SeqCst),
+                _ => 0,
+            };
+            if let Some(failure) = *lock(&self.failure) {
+                return Err(failure());
+            }
+            Ok(match method {
+                "initialize" => json!({
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "capabilities": {"tools": {}},
+                }),
+                "tools/list" => json!({"tools": [{"name": "job"}]}),
+                _ => json!({"content": [{"type": "text", "text": "done"}]}),
+            })
+        }
+
+        async fn notify(&self, _method: &str, _params: Option<Value>) -> McpResult<()> {
+            Ok(())
+        }
+
+        fn pause_server_stream(&self) {
+            self.stream_paused.store(true, Ordering::SeqCst);
+        }
+
+        fn resume_server_stream(self: Arc<Self>) {
+            self.stream_paused.store(false, Ordering::SeqCst);
+        }
+
+        async fn shutdown(&self) {}
+    }
+
+    async fn failing_client() -> (
+        Arc<FailingMockTransport>,
+        TransportEventSender,
+        Arc<McpClient>,
+    ) {
+        let (events, receiver) = transport_event_channel(TRANSPORT_EVENT_QUEUE_CAP);
+        let transport = Arc::new(FailingMockTransport::default());
+        let client = McpClient::from_transport(
+            "srv".to_owned(),
+            Arc::clone(&transport) as Arc<dyn Transport>,
+            receiver,
+            ClientOptions::default(),
+        )
+        .await
+        .expect("connect");
+        (transport, events, client)
+    }
+
+    async fn call_job(client: &McpClient) -> ToolCallOutput {
+        client
+            .call_tool_checked("job", json!({}), Duration::from_secs(5))
+            .await
+            .0
+    }
+
+    const LONG_AFTER: Duration = Duration::from_secs(3_600);
+
+    #[tokio::test(start_paused = true)]
+    async fn temporary_failures_end_after_a_limit_and_a_call_recovers() {
+        let failures: [fn() -> McpError; 3] = [
+            || McpError::Http("connection refused".into()),
+            || McpError::SessionUnavailable("server returned HTTP 404: ".into()),
+            || McpError::SessionExpired,
+        ];
+        for failure in failures {
+            let (transport, events, client) = failing_client().await;
+            *lock(&transport.failure) = Some(failure);
+            events.send_notification(TOOLS_LIST_CHANGED_METHOD.to_owned(), None);
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            assert_eq!(client.stopped_reason(), None, "a short outage is hidden");
+
+            tokio::time::sleep(LONG_AFTER).await;
+            let lists = transport.lists.load(Ordering::SeqCst);
+            let reason = client.stopped_reason().expect("gave up");
+            assert!(reason.contains("next tool call tries again"), "{reason}");
+            assert!(transport.stream_paused.load(Ordering::SeqCst));
+            let first_connect = 1;
+            let attempts = u64::from(crate::http_stream::MAX_BACKGROUND_ATTEMPTS);
+            if matches!(failure(), McpError::SessionExpired) {
+                assert!(lists <= first_connect + 2 * attempts, "{lists}");
+            } else {
+                assert_eq!(lists, first_connect + attempts);
+            }
+
+            // Neither time, a notification nor a failed call starts them again.
+            events.send_notification(TOOLS_LIST_CHANGED_METHOD.to_owned(), None);
+            assert!(call_job(&client).await.is_error);
+            tokio::time::sleep(LONG_AFTER).await;
+            assert_eq!(transport.lists.load(Ordering::SeqCst), lists);
+            assert!(client.stopped_reason().is_some());
+
+            *lock(&transport.failure) = None;
+            assert!(!call_job(&client).await.is_error);
+            assert_eq!(client.stopped_reason(), None);
+            assert!(!transport.stream_paused.load(Ordering::SeqCst));
+            tokio::time::sleep(LONG_AFTER).await;
+            assert_eq!(transport.lists.load(Ordering::SeqCst), lists + 1);
+            client.close().await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn final_failures_are_never_repeated() {
+        type FailureAndAdvice = (fn() -> McpError, &'static str);
+        let failures: [FailureAndAdvice; 4] = [
+            (|| McpError::Unauthorized, "credentials"),
+            (
+                || McpError::HttpStatus {
+                    status: 403,
+                    body: String::new(),
+                },
+                "credentials",
+            ),
+            (
+                || McpError::HttpStatus {
+                    status: 410,
+                    body: String::new(),
+                },
+                "address",
+            ),
+            (|| McpError::UnsupportedVersion("1".into()), "Update"),
+        ];
+        for (failure, advice) in failures {
+            let (transport, events, client) = failing_client().await;
+            *lock(&transport.failure) = Some(failure);
+            events.send_notification(TOOLS_LIST_CHANGED_METHOD.to_owned(), None);
+            tokio::time::sleep(LONG_AFTER).await;
+            assert_eq!(transport.lists.load(Ordering::SeqCst), 2);
+            let reason = client.stopped_reason().expect("stopped");
+            assert!(reason.contains(advice), "{reason}");
+            client.close().await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refused_tool_list_keeps_a_working_server_connected() {
+        let (transport, events, client) = failing_client().await;
+        *lock(&transport.failure) = Some(|| McpError::Rpc {
+            code: -32603,
+            message: "busy".into(),
+        });
+        events.send_notification(TOOLS_LIST_CHANGED_METHOD.to_owned(), None);
+        tokio::time::sleep(LONG_AFTER).await;
+        assert_eq!(transport.lists.load(Ordering::SeqCst), 2);
+        assert_eq!(client.stopped_reason(), None);
+        client.close().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn call_that_does_not_reach_the_server_leads_to_a_visible_stop() {
+        let (transport, _events, client) = failing_client().await;
+        *lock(&transport.failure) =
+            Some(|| McpError::SessionUnavailable("server returned HTTP 404: ".into()));
+        assert!(call_job(&client).await.is_error);
+        tokio::time::sleep(LONG_AFTER).await;
+        assert!(client.stopped_reason().is_some());
+        // The call itself was sent once.
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
         client.close().await;
     }
 }

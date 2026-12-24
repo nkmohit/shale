@@ -29,10 +29,11 @@ async fn send_message_streams_coalesced_deltas_and_persists_to_sqlite() {
             title: None,
             folder_id: None,
             preset_id: None,
+            request_id: None,
         })
         .unwrap();
     let conv_id = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
-        CoreEvent::ConversationLoaded { tree } => Some(tree.conversation().id),
+        CoreEvent::ConversationCreated { tree, .. } => Some(tree.conversation().id),
         _ => None,
     })
     .await;
@@ -132,10 +133,11 @@ async fn edit_and_branch_and_switch_branch_persist_and_navigate() {
             title: Some("Branching Test".into()),
             folder_id: None,
             preset_id: None,
+            request_id: None,
         })
         .unwrap();
     let conv_id = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
-        CoreEvent::ConversationLoaded { tree } => Some(tree.conversation().id),
+        CoreEvent::ConversationCreated { tree, .. } => Some(tree.conversation().id),
         _ => None,
     })
     .await;
@@ -256,6 +258,8 @@ async fn search_conversations_returns_fts5_hits() {
 
     handle
         .send(AppCommand::SearchConversations {
+            window_id: shale_core::WindowId::new(),
+            request_seq: 1,
             query: "Q4_K_M Qwen".into(),
             limit: 10,
         })
@@ -324,10 +328,11 @@ async fn save_api_key_uses_secret_store_only_and_never_touches_sqlite_file() {
             title: Some("Secret Test".into()),
             folder_id: None,
             preset_id: None,
+            request_id: None,
         })
         .unwrap();
     let conv_id = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
-        CoreEvent::ConversationLoaded { tree } => Some(tree.conversation().id),
+        CoreEvent::ConversationCreated { tree, .. } => Some(tree.conversation().id),
         _ => None,
     })
     .await;
@@ -437,6 +442,7 @@ async fn import_chatgpt_and_export_markdown_json_end_to_end() {
             conversation_id: first_id,
             format: ExportFormat::Markdown,
             destination_path: md_path.to_string_lossy().into_owned(),
+            overwrite_existing: false,
         })
         .unwrap();
     recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
@@ -458,6 +464,7 @@ async fn import_chatgpt_and_export_markdown_json_end_to_end() {
             conversation_id: first_id,
             format: ExportFormat::Json,
             destination_path: json_path.to_string_lossy().into_owned(),
+            overwrite_existing: false,
         })
         .unwrap();
     recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
@@ -715,10 +722,11 @@ async fn failed_generation_persists_error_status_across_reload() {
             title: Some("Missing key".into()),
             folder_id: None,
             preset_id: None,
+            request_id: None,
         })
         .unwrap();
     let conv_id = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
-        CoreEvent::ConversationLoaded { tree } => Some(tree.conversation().id),
+        CoreEvent::ConversationCreated { tree, .. } => Some(tree.conversation().id),
         _ => None,
     })
     .await;
@@ -828,4 +836,496 @@ async fn failed_generation_persists_error_status_across_reload() {
     );
 
     handle.shutdown();
+}
+
+#[tokio::test]
+async fn overlapping_global_searches_across_two_windows_complete_independently() {
+    use shale_core::{Conversation, Message};
+    use shale_ui::ShaleUiState;
+
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+
+    // Seed broad filler threads plus three distinct needles for Window A and Window B.
+    for i in 0..40 {
+        let conv = Conversation::new(format!("Filler Thread #{i}"));
+        let cid = conv.id;
+        store.create_conversation(&conv).unwrap();
+        store
+            .insert_message(&Message::user(
+                cid,
+                None,
+                format!("shared filler rust async conversation body iteration {i}"),
+            ))
+            .unwrap();
+    }
+
+    let seed_needle = |title: &str, body: &str| {
+        let conv = Conversation::new(title);
+        let cid = conv.id;
+        store.create_conversation(&conv).unwrap();
+        store
+            .insert_message(&Message::user(cid, None, body.to_owned()))
+            .unwrap();
+        cid
+    };
+    let alpha1_cid = seed_needle("Alpha One", "alpha_needle_one_339 unique content");
+    let alpha2_cid = seed_needle("Alpha Two", "alpha_needle_two_339 final target");
+    let beta1_cid = seed_needle("Beta One", "beta_needle_one_339 independent target");
+
+    let (handle, mut rx_primary) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store,
+        secrets,
+        test_engine_config(),
+    );
+    let mut rx_secondary = handle.subscribe();
+    wait_bootstrap(&mut rx_primary).await;
+    while rx_secondary.try_recv().is_ok() {}
+
+    let mut win_a = ShaleUiState::default();
+    win_a.multi_window_scoped = true;
+    let mut win_b = ShaleUiState::default();
+    win_b.multi_window_scoped = true;
+    let win_a_id = win_a.window_id;
+    let win_b_id = win_b.window_id;
+
+    // 1. Overlapping searches from Window A ("alpha") and Window B ("beta") must BOTH complete
+    //    without suppressing each other.
+    handle
+        .send(win_a.begin_global_search("alpha_needle_one_339".into(), 50))
+        .unwrap();
+    handle
+        .send(win_b.begin_global_search("beta_needle_one_339".into(), 50))
+        .unwrap();
+
+    let mut got_a1 = false;
+    let mut got_b1 = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !(got_a1 && got_b1) {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for overlapping multi-window searches (got_a1={got_a1}, got_b1={got_b1})"
+        );
+        let ev = tokio::time::timeout(remaining, rx_primary.recv())
+            .await
+            .expect("timeout")
+            .expect("channel open");
+        if let CoreEvent::SearchResults {
+            window_id,
+            request_seq,
+            ref query,
+            ref hits,
+            ..
+        } = ev
+        {
+            if window_id == win_a_id && query == "alpha_needle_one_339" {
+                assert_eq!(request_seq, 1);
+                assert_eq!(hits.len(), 1);
+                assert_eq!(hits[0].conversation_id, alpha1_cid);
+                got_a1 = true;
+            } else if window_id == win_b_id && query == "beta_needle_one_339" {
+                assert_eq!(request_seq, 1);
+                assert_eq!(hits.len(), 1);
+                assert_eq!(hits[0].conversation_id, beta1_cid);
+                got_b1 = true;
+            }
+        }
+        win_a.apply_core_event(ev);
+    }
+    while let Ok(ev) = rx_secondary.try_recv() {
+        win_b.apply_core_event(ev);
+    }
+    assert_eq!(win_a.search_query, "alpha_needle_one_339");
+    assert_eq!(win_a.search_hits.len(), 1);
+    assert_eq!(win_a.search_hits[0].conversation_id, alpha1_cid);
+    assert_eq!(win_b.search_query, "beta_needle_one_339");
+    assert_eq!(win_b.search_hits.len(), 1);
+    assert_eq!(win_b.search_hits[0].conversation_id, beta1_cid);
+
+    // 2. Interleave A2 (broad), B2 (beta), and A3 (final alpha2) back-to-back.
+    //    Window A must end on A3 ("alpha_needle_two_339"), Window B must end on B2
+    //    ("beta_needle_one_339"), and neither accepts stale or cross-window hits.
+    handle
+        .send(win_a.begin_global_search("shared filler rust".into(), 50))
+        .unwrap();
+    handle
+        .send(win_b.begin_global_search("beta_needle_one_339".into(), 50))
+        .unwrap();
+    handle
+        .send(win_a.begin_global_search("alpha_needle_two_339".into(), 50))
+        .unwrap();
+
+    let mut saw_a_final = false;
+    let mut saw_b_final = false;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while !(saw_a_final && saw_b_final) {
+        let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+        assert!(
+            !remaining.is_zero(),
+            "timed out waiting for interleaved searches (saw_a_final={saw_a_final}, saw_b_final={saw_b_final})"
+        );
+        let ev = tokio::time::timeout(remaining, rx_primary.recv())
+            .await
+            .expect("timeout")
+            .expect("channel open");
+        if let CoreEvent::SearchResults {
+            window_id,
+            request_seq,
+            ref query,
+            ..
+        } = ev
+        {
+            if window_id == win_a_id && request_seq == 3 && query == "alpha_needle_two_339" {
+                saw_a_final = true;
+            } else if window_id == win_b_id && request_seq == 2 && query == "beta_needle_one_339" {
+                saw_b_final = true;
+            }
+        }
+        win_a.apply_core_event(ev.clone());
+        win_b.apply_core_event(ev);
+    }
+
+    assert_eq!(win_a.search_query, "alpha_needle_two_339");
+    assert_eq!(win_a.search_hits.len(), 1);
+    assert_eq!(win_a.search_hits[0].conversation_id, alpha2_cid);
+
+    assert_eq!(win_b.search_query, "beta_needle_one_339");
+    assert_eq!(win_b.search_hits.len(), 1);
+    assert_eq!(win_b.search_hits[0].conversation_id, beta1_cid);
+
+    handle.shutdown();
+}
+
+/// The user is told once per model when a server refuses one of their settings.
+#[tokio::test]
+async fn setting_that_the_server_refuses_is_reported_once() {
+    let (base_url, _server) = spawn_temperature_refusing_server().await;
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store,
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+    configure_openai_compat_provider(&handle, &mut rx, base_url, ProviderKind::OpenAiCompatible)
+        .await;
+
+    let mut notices = Vec::new();
+    for _ in 0..2 {
+        let conversation = shale_core::ConversationId::new();
+        handle
+            .send(AppCommand::SendMessage {
+                conversation_id: conversation,
+                parent_id: None,
+                content: "hi".into(),
+                attachments: Vec::new(),
+                provider_id: None,
+                provider: ProviderKind::OpenAiCompatible,
+                model_id: "o4-mini".into(),
+                params: ModelParams {
+                    temperature: Some(0.2),
+                    ..ModelParams::default()
+                },
+                use_knowledge: false,
+            })
+            .unwrap();
+        recv_until(&mut rx, Duration::from_secs(10), |event| match event {
+            CoreEvent::Notification { title, message, .. } if title == "Setting Not Used" => {
+                notices.push(message);
+                None
+            }
+            CoreEvent::StreamError { error, .. } => panic!("stream error: {error}"),
+            CoreEvent::StreamFinished {
+                conversation_id, ..
+            } if conversation_id == conversation => Some(()),
+            _ => None,
+        })
+        .await;
+    }
+    assert_eq!(
+        notices,
+        ["o4-mini does not accept: Temperature. Its own default applies."]
+    );
+}
+
+#[tokio::test]
+async fn openai_refusal_stream_renders_and_persists_across_sqlite_reopen() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind refusal mock server");
+    let addr = listener.local_addr().expect("local_addr");
+    let base_url = format!("http://{addr}/v1");
+
+    let chat_turn = Arc::new(AtomicUsize::new(0));
+    let chat_turn_srv = Arc::clone(&chat_turn);
+    let server_task = tokio::spawn(async move {
+        loop {
+            let Ok((mut socket, _)) = listener.accept().await else {
+                break;
+            };
+            let chat_turn = Arc::clone(&chat_turn_srv);
+            tokio::spawn(async move {
+                let mut buf = Vec::with_capacity(4096);
+                let mut tmp = [0u8; 2048];
+                let mut header_end = None;
+                let mut content_length = 0usize;
+
+                loop {
+                    let Ok(n) = socket.read(&mut tmp).await else {
+                        return;
+                    };
+                    if n == 0 {
+                        break;
+                    }
+                    buf.extend_from_slice(&tmp[..n]);
+                    if header_end.is_none()
+                        && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                    {
+                        header_end = Some(pos + 4);
+                        let headers = String::from_utf8_lossy(&buf[..pos]);
+                        for line in headers.lines() {
+                            if let Some((k, v)) = line.split_once(':')
+                                && k.trim().eq_ignore_ascii_case("content-length")
+                            {
+                                content_length = v.trim().parse::<usize>().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if let Some(end) = header_end
+                        && buf.len() >= end + content_length
+                    {
+                        break;
+                    }
+                }
+
+                let turn = chat_turn.fetch_add(1, Ordering::SeqCst);
+                let events: Vec<&str> = if turn == 0 {
+                    // Turn 1: OpenAI refusal-only stream split across chunks + usage-only frame + [DONE].
+                    vec![
+                        r#"data: {"id":"chatcmpl-ref-1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":null,"refusal":""},"finish_reason":null}],"usage":null}"#,
+                        r#"data: {"id":"chatcmpl-ref-1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"refusal":"I can’t "},"finish_reason":null}],"usage":null}"#,
+                        r#"data: {"id":"chatcmpl-ref-1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"refusal":"help with "},"finish_reason":null}],"usage":null}"#,
+                        r#"data: {"id":"chatcmpl-ref-1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"refusal":"that."},"finish_reason":"stop"}],"usage":null}"#,
+                        r#"data: {"id":"chatcmpl-ref-1","object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":18,"completion_tokens":7,"total_tokens":25}}"#,
+                        "data: [DONE]",
+                    ]
+                } else {
+                    // Turn 2: normal content stream control case + usage-only frame + [DONE].
+                    vec![
+                        r#"data: {"id":"chatcmpl-ok-2","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"role":"assistant","content":"Here is a ","refusal":null},"finish_reason":null}],"usage":null}"#,
+                        r#"data: {"id":"chatcmpl-ok-2","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"normal answer.","refusal":null},"finish_reason":"stop"}],"usage":null}"#,
+                        r#"data: {"id":"chatcmpl-ok-2","object":"chat.completion.chunk","choices":[],"usage":{"prompt_tokens":29,"completion_tokens":5,"total_tokens":34}}"#,
+                        "data: [DONE]",
+                    ]
+                };
+
+                let header = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                if socket.write_all(header.as_bytes()).await.is_err() {
+                    return;
+                }
+                for event in events {
+                    let frame = format!("{event}\n\n");
+                    let chunk = format!("{:x}\r\n{}\r\n", frame.len(), frame);
+                    if socket.write_all(chunk.as_bytes()).await.is_err() {
+                        return;
+                    }
+                    let _ = socket.flush().await;
+                }
+                let _ = socket.write_all(b"0\r\n\r\n").await;
+                let _ = socket.shutdown().await;
+            });
+        }
+    });
+
+    let tmp = tempfile::tempdir().unwrap();
+    let db_path = tmp.path().join("shale_refusal_e2e.db");
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open(&db_path, secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets.clone(),
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+
+    configure_openai_compat_provider(&handle, &mut rx, base_url, ProviderKind::OpenAi).await;
+    handle
+        .send(AppCommand::SaveApiKey {
+            provider_id: None,
+            provider: ProviderKind::OpenAi,
+            account: ProviderKind::OpenAi.default_keychain_account().to_owned(),
+            api_key: SecretKey::new("sk-test-openai-refusal"),
+        })
+        .unwrap();
+    recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ProvidersUpdated {
+            configured_keys, ..
+        } if configured_keys.contains(&ProviderKind::OpenAi) => Some(()),
+        _ => None,
+    })
+    .await;
+
+    handle
+        .send(AppCommand::CreateConversation {
+            title: Some("Refusal Stream E2E".into()),
+            folder_id: None,
+            preset_id: None,
+            request_id: None,
+        })
+        .unwrap();
+    let conv_id = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ConversationCreated { tree, .. } => Some(tree.conversation().id),
+        _ => None,
+    })
+    .await;
+
+    // Turn 1: Refusal-only stream.
+    handle
+        .send(AppCommand::SendMessage {
+            conversation_id: conv_id,
+            parent_id: None,
+            content: "Disallowed request".into(),
+            attachments: Vec::new(),
+            provider_id: None,
+            provider: ProviderKind::OpenAi,
+            model_id: "gpt-4.1".into(),
+            params: ModelParams::default(),
+            use_knowledge: false,
+        })
+        .unwrap();
+
+    let mut streamed_refusal = String::new();
+    let (refusal_msg_id, refusal_usage) =
+        recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+            CoreEvent::StreamDelta {
+                conversation_id,
+                text_delta,
+                ..
+            } if conversation_id == conv_id => {
+                streamed_refusal.push_str(&text_delta);
+                None
+            }
+            CoreEvent::StreamFinished {
+                conversation_id,
+                message_id,
+                usage,
+                status,
+                ..
+            } if conversation_id == conv_id => {
+                assert_eq!(status, MessageStatus::Complete);
+                Some((message_id, usage))
+            }
+            CoreEvent::StreamError { error, .. } => panic!("unexpected stream error: {error}"),
+            _ => None,
+        })
+        .await;
+
+    assert_eq!(streamed_refusal, "I can’t help with that.");
+    let refusal_usage = refusal_usage.expect("usage-only frame should populate usage");
+    assert_eq!(refusal_usage.input_tokens, 18);
+    assert_eq!(refusal_usage.output_tokens, 7);
+
+    // Turn 2: Normal content stream control case on the same conversation.
+    handle
+        .send(AppCommand::SendMessage {
+            conversation_id: conv_id,
+            parent_id: Some(refusal_msg_id),
+            content: "Allowed follow-up".into(),
+            attachments: Vec::new(),
+            provider_id: None,
+            provider: ProviderKind::OpenAi,
+            model_id: "gpt-4.1".into(),
+            params: ModelParams::default(),
+            use_knowledge: false,
+        })
+        .unwrap();
+
+    let mut streamed_normal = String::new();
+    let (normal_msg_id, normal_usage) =
+        recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+            CoreEvent::StreamDelta {
+                conversation_id,
+                message_id,
+                text_delta,
+                ..
+            } if conversation_id == conv_id && message_id != refusal_msg_id => {
+                streamed_normal.push_str(&text_delta);
+                None
+            }
+            CoreEvent::StreamFinished {
+                conversation_id,
+                message_id,
+                usage,
+                status,
+                ..
+            } if conversation_id == conv_id && message_id != refusal_msg_id => {
+                assert_eq!(status, MessageStatus::Complete);
+                Some((message_id, usage))
+            }
+            CoreEvent::StreamError { error, .. } => panic!("unexpected stream error: {error}"),
+            _ => None,
+        })
+        .await;
+
+    assert_eq!(streamed_normal, "Here is a normal answer.");
+    let normal_usage = normal_usage.expect("normal turn usage");
+    assert_eq!(normal_usage.input_tokens, 29);
+    assert_eq!(normal_usage.output_tokens, 5);
+
+    // Shut down engine and reopen the SQLite file from disk to verify persistence.
+    handle.shutdown();
+    drop(store);
+
+    let reopened_store = Arc::new(Store::open(&db_path, secrets.clone()).unwrap());
+    let persisted_tree = reopened_store.load_tree(conv_id).unwrap();
+    let persisted_refusal = persisted_tree
+        .get(refusal_msg_id)
+        .expect("refusal message persisted");
+    assert_eq!(persisted_refusal.content, "I can’t help with that.");
+    assert_eq!(persisted_refusal.status, MessageStatus::Complete);
+    assert_eq!(persisted_refusal.usage, Some(refusal_usage));
+
+    let persisted_normal = persisted_tree
+        .get(normal_msg_id)
+        .expect("normal message persisted");
+    assert_eq!(persisted_normal.content, "Here is a normal answer.");
+    assert_eq!(persisted_normal.status, MessageStatus::Complete);
+    assert_eq!(persisted_normal.usage, Some(normal_usage));
+
+    // Also verify reloading through a restarted ShaleEngine emits the persisted refusal text.
+    let (handle2, mut rx2) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        reopened_store,
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx2).await;
+    handle2
+        .send(AppCommand::SelectConversation {
+            conversation_id: conv_id,
+        })
+        .unwrap();
+    let reloaded_tree = recv_until(&mut rx2, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ConversationLoaded { tree } if tree.conversation().id == conv_id => Some(tree),
+        _ => None,
+    })
+    .await;
+    assert_eq!(
+        reloaded_tree.get(refusal_msg_id).unwrap().content,
+        "I can’t help with that."
+    );
+    assert_eq!(
+        reloaded_tree.get(normal_msg_id).unwrap().content,
+        "Here is a normal answer."
+    );
+
+    handle2.shutdown();
+    server_task.abort();
 }

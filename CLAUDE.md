@@ -7,6 +7,7 @@ This file provides Claude Code guidance for working in the **Shale** (`nkmohit/s
 ## Workspace & Crate Boundaries
 
 - `crates/shale-core` — Pure domain models, `ConversationTree`, pricing, themes, and `AppCommand`/`CoreEvent` protocol. **Zero** UI, HTTP, SQLite, or filesystem dependencies.
+- `crates/shale-net` — The only implementation of URL hygiene, the SSRF IP/host blocklist, the validating DNS resolver, and proxy preflight. Never copy these checks into another crate.
 - `crates/shale-store` — SQLite (WAL + FTS5) persistence, OS keychain `SecretStore`, export/import, and local knowledge indexing.
 - `crates/shale-providers` — Streaming LLM HTTP/SSE clients (OpenAI, Anthropic, Google Gemini, OpenRouter, Ollama, LM Studio, OpenAI-compatible).
 - `crates/shale-mcp` — Model Context Protocol (MCP) client over `stdio` and Streamable HTTP transports.
@@ -20,12 +21,13 @@ This file provides Claude Code guidance for working in the **Shale** (`nkmohit/s
 - **Never block the GPUI UI thread.** Run all SQLite queries, streaming HTTP requests, MCP subprocess I/O, and synchronous OS keychain operations on background Tokio tasks (using `tokio::task::spawn_blocking` for blocking calls).
 - **Inspect vendored GPUI sources before editing UI code.** `vendor/` is git-ignored (`.gitignore`). Run `./scripts/setup-vendor.sh` to populate `vendor/gpui-kit` and `vendor/gpui` at the exact revisions pinned in `Cargo.toml` and `Cargo.lock`, then inspect those sources instead of guessing pre-1.0 GPUI APIs.
 - **Macro resolution:** Use `extern crate gpui_kit as gpui;` (or `gpui_kit::actions!`) when defining GPUI actions or derive macros.
-- **Error handling:** Use `thiserror` typed errors in library crates (`shale-core`, `shale-store`, `shale-providers`, `shale-mcp`); restrict `anyhow` to binaries (`shale-app`, `shale-bench`) and tests.
+- **Error handling:** Use `thiserror` typed errors in library crates (`shale-core`, `shale-net`, `shale-store`, `shale-providers`, `shale-mcp`); restrict `anyhow` to binaries (`shale-app`, `shale-bench`) and tests.
+- **Panics & log files:** Every profile builds with `panic = "unwind"`; do not pass `-C force-unwind-tables=no`. Text fields in `tracing` events are withheld from `shale.log` unless listed in `crates/shale-app/src/diagnostics/log_file.rs`.
 
 ## Localization
 
-- User-facing text in `crates/shale-ui/src/views/` comes from the Fluent catalogs in `crates/shale-ui/locales/`. Add the key to `en.ftl` and read it with `self.state.ui_locale().t("key")` (or `t_with` for arguments). Other languages fall back to English per key, so a new key does not need translations.
-- `cargo test -p shale-ui --lib i18n` rejects new hard-coded literals, unknown or unused keys, and catalogs whose keys or arguments differ from English. See [`docs/LOCALIZATION.md`](docs/LOCALIZATION.md).
+- Translated text in `crates/shale-ui/src/views/` comes from the Fluent catalogs in `crates/shale-ui/locales/`: `self.state.language.t("key")`, or `t_with` for placeholders. Other text is a plain English literal, and new text may start as one.
+- A key needs an entry in every catalog, with the same placeholders. `cargo test -p shale-ui --lib i18n` checks this, and rejects unknown and unused keys. Keep a text about money, privacy, deleting, or permissions in English unless its translation is complete and unambiguous. See [`docs/LOCALIZATION.md`](docs/LOCALIZATION.md).
 
 ## Build, Lint & Test Commands
 

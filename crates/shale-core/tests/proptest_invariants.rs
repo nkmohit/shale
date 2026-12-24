@@ -4,10 +4,11 @@
 use std::collections::HashSet;
 
 use proptest::prelude::*;
-use shale_core::markdown::split_markdown_blocks;
+use shale_core::markdown::{split_markdown_blocks, split_rich_blocks, split_rich_frozen_and_tail};
 use shale_core::math::{find_math_spans, parse_latex_detailed, render_inline_math_unicode};
 use shale_core::mermaid::parse_and_layout_mermaid;
 use shale_core::provider::{ProviderKind, TokenUsage};
+use shale_core::tokens::{TokenEstimator, estimate_tokens};
 use shale_core::tree::{Conversation, ConversationTree, Message, MessageStatus};
 
 #[derive(Debug, Clone)]
@@ -31,6 +32,9 @@ enum TreeOp {
     ForkAt {
         node_ix: usize,
     },
+    RemoveSubtree {
+        node_ix: usize,
+    },
     RoundtripFromMessages,
 }
 
@@ -52,6 +56,7 @@ fn tree_op_strategy() -> impl Strategy<Value = TreeOp> {
         ),
         4 => (0usize..64).prop_map(|node_ix| TreeOp::SwitchToBranch { node_ix }),
         2 => (0usize..64).prop_map(|node_ix| TreeOp::ForkAt { node_ix }),
+        1 => (0usize..64).prop_map(|node_ix| TreeOp::RemoveSubtree { node_ix }),
         2 => Just(TreeOp::RoundtripFromMessages),
     ]
 }
@@ -177,6 +182,19 @@ proptest! {
                         }
                     }
                 }
+                TreeOp::RemoveSubtree { node_ix } => {
+                    if !known_ids.is_empty() {
+                        let target = known_ids[node_ix % known_ids.len()];
+                        let len_before = tree.len();
+                        let removed = tree.remove_subtree(target).expect("remove_subtree");
+                        prop_assert_eq!(tree.len(), len_before - removed.len());
+                        known_ids.retain(|id| !removed.contains(id));
+                        prop_assert_eq!(known_ids.len(), tree.len());
+                        if let Some(leaf) = tree.conversation().active_leaf {
+                            prop_assert!(tree.children_of(Some(leaf)).is_empty());
+                        }
+                    }
+                }
                 TreeOp::RoundtripFromMessages => {
                     let conv = tree.conversation().clone();
                     let msgs: Vec<Message> = tree.all_messages().cloned().collect();
@@ -237,5 +255,56 @@ proptest! {
         let _ = parse_latex_detailed(&joined);
         let _ = render_inline_math_unicode(&joined);
         let _ = parse_and_layout_mermaid(&joined);
+    }
+
+    #[test]
+    fn rich_blocks_cover_all_text_in_order_for_nested_math(
+        tokens in prop::collection::vec(
+            prop_oneof![
+                3 => Just("\n"),
+                2 => Just("$$"),
+                1 => Just("\\["),
+                1 => Just("\\]"),
+                2 => Just("  "),
+                2 => Just("    "),
+                1 => Just("\t"),
+                2 => Just("- "),
+                1 => Just("10. "),
+                1 => Just("> "),
+                1 => Just("```"),
+                1 => Just("`"),
+                1 => Just("x"),
+                1 => Just("α"),
+                1 => Just("\r\n"),
+            ],
+            0..60
+        )
+    ) {
+        let input = tokens.concat();
+        let mut cursor = 0usize;
+        for block in split_rich_blocks(&input) {
+            let range = block.byte_range();
+            prop_assert!(range.start >= cursor && range.end > range.start);
+            // Nothing but blank lines and list indentation may fall between blocks.
+            prop_assert!(input[cursor..range.start].trim().is_empty());
+            cursor = range.end;
+        }
+        prop_assert!(input[cursor..].trim().is_empty());
+        let (frozen, tail) = split_rich_frozen_and_tail(&input);
+        prop_assert_eq!(&input[frozen..], tail);
+    }
+
+    #[test]
+    fn token_estimator_is_independent_of_how_text_is_split(
+        pieces in prop::collection::vec("[a-c0-2 \t\r\n=;éж世🦀]{0,12}", 0..40)
+    ) {
+        let mut estimator = TokenEstimator::default();
+        let mut text = String::new();
+        for piece in &pieces {
+            estimator.push_str(piece);
+            text.push_str(piece);
+            prop_assert_eq!(estimator.tokens(), estimate_tokens(&text));
+            prop_assert_eq!(estimator.byte_len(), text.len());
+        }
     }
 }

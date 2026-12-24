@@ -7,21 +7,31 @@
 //! Run with:
 //! `SHALE_SCREENSHOT_DIR=/tmp/shale-screenshots-v5 cargo test -p shale-ui --test render_screenshots`
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 extern crate gpui_kit as gpui;
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::collections::HashSet;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::path::PathBuf;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use std::sync::Arc;
 
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use gpui_kit::assets::Assets;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use gpui_kit::base::Root;
 use gpui_kit::component::ActiveTheme as _;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use gpui_kit::test::TestWindowExt as _;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use gpui_kit::{AppContext as _, HeadlessAppContext, px, size};
 use shale_core::{
     DiscoveredRuntimeSummary, ModelInfo, ProviderConfig, ProviderId, ProviderKind, UiLocale,
 };
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use shale_ui::i18n::Translate as _;
+#[cfg(any(target_os = "macos", target_os = "linux"))]
 use shale_ui::{
     AppMode, SettingsTab, ShaleRootView, ShaleUiState, demo_math_mermaid_state,
     demo_showcase_state, register_keybindings,
@@ -315,7 +325,7 @@ fn run_screenshots() {
                 provider_kind: ProviderKind::OpenAiCompatible,
                 context_window: 128_000,
                 max_output_tokens: 32_768,
-                supports_vision: false,
+                supports_vision: Some(false),
                 supports_tools: true,
                 supports_reasoning: false,
                 pricing: None,
@@ -326,7 +336,7 @@ fn run_screenshots() {
                 provider_kind: ProviderKind::OpenAiCompatible,
                 context_window: 128_000,
                 max_output_tokens: 16_384,
-                supports_vision: false,
+                supports_vision: Some(false),
                 supports_tools: true,
                 supports_reasoning: true,
                 pricing: None,
@@ -346,7 +356,7 @@ fn run_screenshots() {
                 provider_kind: ProviderKind::Ollama,
                 context_window: 131_072,
                 max_output_tokens: 8_192,
-                supports_vision: false,
+                supports_vision: Some(false),
                 supports_tools: true,
                 supports_reasoning: false,
                 pricing: None,
@@ -365,7 +375,7 @@ fn run_screenshots() {
                 provider_kind: ProviderKind::LmStudio,
                 context_window: 32_768,
                 max_output_tokens: 8_192,
-                supports_vision: false,
+                supports_vision: Some(false),
                 supports_tools: true,
                 supports_reasoning: false,
                 pricing: None,
@@ -386,7 +396,7 @@ fn run_screenshots() {
     // 16-18. Localized compact layouts: CJK glyph fallback and the longest labels (German)
     assert_cjk_fonts_available(&mut cx);
     let mut zh_state = demo_showcase_state();
-    zh_state.system_locale = UiLocale::ZhCn;
+    zh_state.language = UiLocale::ZhCn;
     zh_state.active_tree = None;
     zh_state.composer_attachments.clear();
     capture_state(
@@ -411,7 +421,7 @@ fn run_screenshots() {
         ),
     ] {
         let mut state = demo_showcase_state();
-        state.system_locale = locale;
+        state.language = locale;
         state.mode = AppMode::Settings;
         state.settings_tab = tab;
         capture_state(&mut cx, &out_dir, filename, 1024, 700, state, |_, _, _| {});

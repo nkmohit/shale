@@ -1,4 +1,4 @@
-//! Shared fuzz driver entry points for all 9 untrusted input parsers in Shale.
+//! Shared fuzz driver entry points for all 10 untrusted input parsers in Shale.
 //!
 //! Each `fuzz_targets/*.rs` binary delegates directly to its corresponding
 //! `fuzz_*` function in this library so the exact same parser paths and
@@ -35,6 +35,7 @@ use shale_providers::config_import::{
     import_cursor_mcp_json, import_vscode_mcp_json, import_zed_settings_json,
 };
 use shale_providers::sse::{SseEvent, SseParser, ThinkSegment, ThinkTagSplitter};
+use shale_providers::{strip_html_to_text, validate_context_url};
 use shale_store::{
     ImportOptions, MAX_IMPORT_JSON_DEPTH, MemorySecretStore, Store, detect_import_format,
     extract_pdf_text, import_auto, import_chatgpt_reader,
@@ -55,7 +56,7 @@ const FUZZ_MCP_SSE_CAP: usize = 64 * 1024;
 /// Function signature shared by all fuzz target drivers.
 pub type FuzzDriver = fn(&[u8]);
 
-/// Registry of all 9 fuzz targets and their driver functions.
+/// Registry of all 10 fuzz targets and their driver functions.
 pub const TARGETS: &[(&str, FuzzDriver)] = &[
     ("fuzz_sse", fuzz_sse),
     ("fuzz_markdown", fuzz_markdown),
@@ -66,6 +67,7 @@ pub const TARGETS: &[(&str, FuzzDriver)] = &[
     ("fuzz_config_import", fuzz_config_import),
     ("fuzz_theme_json", fuzz_theme_json),
     ("fuzz_mcp_jsonrpc", fuzz_mcp_jsonrpc),
+    ("fuzz_url_context", fuzz_url_context),
 ];
 
 /// Fuzz driver for `shale-providers` SSE framing and inline `<think>` splitting.
@@ -147,6 +149,8 @@ fn flatten_think(segments: Vec<ThinkSegment>) -> (String, String) {
         match seg {
             ThinkSegment::Text(s) => text.push_str(&s),
             ThinkSegment::Reasoning(s) => reasoning.push_str(&s),
+            // The text so far turned out to be reasoning, as `</think>` without an opening tag shows.
+            ThinkSegment::TextWasReasoning => reasoning.push_str(&std::mem::take(&mut text)),
         }
     }
     (text, reasoning)
@@ -264,6 +268,8 @@ pub fn fuzz_pdf(data: &[u8]) {
     if let Some(extracted) = extract_pdf_text(data) {
         assert!(!extracted.is_empty());
         assert!(extracted.chars().any(char::is_alphanumeric));
+        // Mapping targets for glyphs without a meaning must never leak through.
+        assert!(!extracted.contains('\0'));
     }
 }
 
@@ -479,12 +485,36 @@ fn exercise_incoming_messages(
     }
 }
 
+/// Fuzz driver for `shale-providers` `@url` HTML-to-text extraction and URL validation.
+pub fn fuzz_url_context(data: &[u8]) {
+    let input = String::from_utf8_lossy(data);
+
+    let text = strip_html_to_text(&input);
+    assert_eq!(text, text.trim_end());
+    // The worst growth is a short `<pre>` that needs a long code fence.
+    assert!(
+        text.len() <= input.len() * 4 + 64,
+        "{} input bytes grew to {}",
+        input.len(),
+        text.len()
+    );
+
+    if let Ok(url) = validate_context_url(&input) {
+        assert!(matches!(url.scheme(), "http" | "https"));
+        assert!(url.username().is_empty() && url.password().is_none());
+        assert!(
+            validate_context_url(url.as_str()).is_ok(),
+            "accepted URL was rejected after normalization: {url}"
+        );
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
     use std::path::{Path, PathBuf};
 
-    use shale_store::ImportSourceFormat;
+    use shale_store::{ImportSourceFormat, PdfTextError, read_pdf_text};
 
     use super::*;
 
@@ -864,6 +894,31 @@ mod tests {
             extract_pdf_text(&read_seed("fuzz_pdf", "malformed_flate.pdf")).is_none(),
             "malformed_flate.pdf should cleanly yield None"
         );
+        for (file, expected) in [
+            (
+                "type0_to_unicode.pdf",
+                "Quarterly office \u{65E5}\u{672C}\u{8A9E}",
+            ),
+            ("mac_roman_differences.pdf", "Caf\u{e9} \u{416}"),
+            ("object_stream_type1c.pdf", "A\u{e1}\u{416}"),
+        ] {
+            assert_eq!(
+                extract_pdf_text(&read_seed("fuzz_pdf", file)).as_deref(),
+                Some(expected),
+                "{file}"
+            );
+        }
+        for (file, expected) in [
+            ("identity_h_undecodable.pdf", PdfTextError::UndecodableFonts),
+            ("cmap_hostile.pdf", PdfTextError::UndecodableFonts),
+            ("encrypted.pdf", PdfTextError::Encrypted),
+        ] {
+            assert_eq!(
+                read_pdf_text(&read_seed("fuzz_pdf", file)),
+                Err(expected),
+                "{file}"
+            );
+        }
 
         // fuzz_config_import
         let claude_cfg = read_seed_str("fuzz_config_import", "claude_desktop.json");
@@ -951,6 +1006,19 @@ mod tests {
         assert!(
             parse_payload(&read_seed("fuzz_mcp_jsonrpc", "deep_nested.json")).is_err(),
             "deep_nested.json should be rejected by JSON depth limit"
+        );
+
+        // fuzz_url_context
+        let page = strip_html_to_text(&read_seed_str("fuzz_url_context", "docs_page.html"));
+        assert!(page.contains("```\ndef f(x):\n    return x\n```"), "{page}");
+        assert!(page.contains("Name | Type\nid | int"), "{page}");
+        assert!(!page.contains("hidden"), "{page}");
+        let entities =
+            strip_html_to_text(&read_seed_str("fuzz_url_context", "dense_entities.html"));
+        assert!(entities.starts_with("&<>—’…"), "{entities}");
+        assert!(
+            validate_context_url(read_seed_str("fuzz_url_context", "public_url.txt").trim())
+                .is_ok()
         );
     }
 }
