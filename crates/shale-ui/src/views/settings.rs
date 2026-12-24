@@ -18,7 +18,7 @@ use shale_core::{
     AppCommand, CostPeriod, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, ExportFormat, GlobalHotkeyState,
     McpServerStatus, McpTransport, NotificationLevel, PromptCategory, PromptImportMode,
     ProviderKind, ReasoningEffort, SecretKey, ShaleThemeTokens, ThemeAppearance, UpdateCheckStatus,
-    builtin_presets, discover_template_variables,
+    builtin_presets, discover_template_variables, import_zed_theme_json,
 };
 
 use crate::state::{
@@ -26,9 +26,9 @@ use crate::state::{
     format_global_shortcut_display, sanitized_export_filename,
 };
 use crate::theme::{
-    ShaleFocusRingExt as _, ShalePalette, apply_zed_theme_json, builtin_all_themes,
-    core_rgba_to_hsla, format_number, format_usd, kbd_chip, platform_shortcut, provider_dot,
-    provider_dot_color, tabular_mono_features,
+    ShaleFocusRingExt as _, ShalePalette, builtin_all_themes, core_rgba_to_hsla, format_number,
+    format_usd, kbd_chip, platform_shortcut, provider_dot, provider_dot_color,
+    tabular_mono_features,
 };
 use crate::views::{
     McpExternalImportSource, McpFormTransport, REASONING_LEVEL_HINT, ShaleRootView,
@@ -1520,7 +1520,7 @@ impl ShaleRootView {
                         .border_color(p.success.opacity(0.35))
                         .text_size(px(11.5))
                         .font_family(mono.clone())
-                        .text_color(p.success)
+                        .text_color(p.success_on_tint)
                         .child(format!(
                             "{app}: imported {mcp_n} {mcp_word} & {prov_n} {prov_word}"
                         )),
@@ -1538,6 +1538,65 @@ impl ShaleRootView {
             .child(servers_section)
             .child(add_card)
             .child(import_card)
+    }
+
+    /// Parses the pasted Zed theme in the background, then applies its first variant and asks the
+    /// engine to save all of them. The engine reports the colors that had to be corrected.
+    fn import_pasted_zed_theme(&mut self, cx: &mut Context<Self>) {
+        if self.zed_theme_import_task.is_some() {
+            return;
+        }
+        let json = self.zed_theme_input.read(cx).value().to_string();
+        self.zed_theme_import_task = Some(cx.spawn(async move |this, cx| {
+            let (parsed, json) = cx
+                .background_executor()
+                .spawn(async move { (import_zed_theme_json(&json), json) })
+                .await;
+            // Fails only if the window was closed in the meantime.
+            let _ = this.update(cx, |this, cx| {
+                this.zed_theme_import_task = None;
+                match parsed {
+                    Ok(themes) => this.adopt_imported_themes(themes, json, cx),
+                    Err(err) => this.state.push_notification(
+                        NotificationLevel::Error,
+                        "Invalid Zed theme",
+                        err.to_string(),
+                    ),
+                }
+                cx.notify();
+            });
+        }));
+        cx.notify();
+    }
+
+    fn adopt_imported_themes(
+        &mut self,
+        themes: Vec<ShaleThemeTokens>,
+        json: String,
+        cx: &mut Context<Self>,
+    ) {
+        let first = themes.first().cloned();
+        for theme in themes {
+            if let Some(slot) = self
+                .state
+                .custom_themes
+                .iter_mut()
+                .find(|existing| existing.name == theme.name)
+            {
+                *slot = theme;
+            } else {
+                self.state.custom_themes.push(theme);
+            }
+        }
+        self.emit_command(AppCommand::ImportZedTheme { json });
+        if let Some(first) = first {
+            self.apply_named_theme(first, cx);
+        }
+        self.state.push_notification(
+            NotificationLevel::Success,
+            "Theme applied",
+            format!("Active theme: {}", self.state.active_theme_name),
+        );
     }
 
     fn render_settings_appearance(
@@ -2088,53 +2147,9 @@ impl ShaleRootView {
                                 .small()
                                 .icon(IconName::Palette)
                                 .label("Apply Zed Theme")
+                                .disabled(self.zed_theme_import_task.is_some())
                                 .on_click(cx.listener(|this, _, _, cx| {
-                                    let raw = this.zed_theme_input.read(cx).value().to_string();
-                                    match apply_zed_theme_json(&raw, cx) {
-                                        Ok(themes) => {
-                                            if let Some(first) = themes.first() {
-                                                this.state.is_dark =
-                                                    first.appearance == ThemeAppearance::Dark;
-                                                this.state.active_theme_name = first.name.clone();
-                                                crate::theme::apply_ui_font_scale(
-                                                    this.state.ui_font_scale,
-                                                    cx,
-                                                );
-                                            }
-                                            for t in themes {
-                                                if let Some(slot) = this
-                                                    .state
-                                                    .custom_themes
-                                                    .iter_mut()
-                                                    .find(|e| e.name == t.name)
-                                                {
-                                                    *slot = t;
-                                                } else {
-                                                    this.state.custom_themes.push(t);
-                                                }
-                                            }
-                                            this.emit_command(AppCommand::ImportZedTheme {
-                                                json: raw,
-                                            });
-                                            this.persist_preferences();
-                                            this.state.push_notification(
-                                                NotificationLevel::Success,
-                                                "Theme applied",
-                                                format!(
-                                                    "Active theme: {}",
-                                                    this.state.active_theme_name
-                                                ),
-                                            );
-                                        }
-                                        Err(err) => {
-                                            this.state.push_notification(
-                                                NotificationLevel::Error,
-                                                "Invalid Zed theme",
-                                                err.to_string(),
-                                            );
-                                        }
-                                    }
-                                    cx.notify();
+                                    this.import_pasted_zed_theme(cx);
                                 })),
                         ),
                     ),
@@ -2847,7 +2862,7 @@ impl ShaleRootView {
                                             .text_color(if preset.system_prompt.trim().is_empty() {
                                                 p.muted_foreground
                                             } else {
-                                                p.primary
+                                                p.primary_on_tint
                                             })
                                             .child(scope_badge),
                                     )
@@ -3573,7 +3588,7 @@ impl ShaleRootView {
                                             .bg(p.primary.opacity(0.12))
                                             .text_size(px(10.5))
                                             .font_family(mono.clone())
-                                            .text_color(p.primary)
+                                            .text_color(p.primary_on_tint)
                                             .child(label),
                                     );
                                 }
@@ -3835,7 +3850,7 @@ impl ShaleRootView {
                             .bg(p.primary.opacity(0.12))
                             .text_size(px(10.5))
                             .font_family(mono.clone())
-                            .text_color(p.primary)
+                            .text_color(p.primary_on_tint)
                             .child(chip),
                     );
                 }
@@ -3969,14 +3984,14 @@ impl ShaleRootView {
             format_global_shortcut_display(&self.state.global_quick_ask_shortcut);
 
         let (status_label, status_bg, status_fg) = match status.state {
-            GlobalHotkeyState::Active => ("Active", p.success.opacity(0.14), p.success),
+            GlobalHotkeyState::Active => ("Active", p.success.opacity(0.14), p.success_on_tint),
             GlobalHotkeyState::Degraded => ("Degraded", p.warning_tint(0.14), p.warning_on_tint),
             GlobalHotkeyState::PermissionDenied => (
                 "Permission Required",
                 p.warning_tint(0.14),
                 p.warning_on_tint,
             ),
-            GlobalHotkeyState::Error => ("Error", p.danger.opacity(0.14), p.danger),
+            GlobalHotkeyState::Error => ("Error", p.danger.opacity(0.14), p.danger_on_tint),
             GlobalHotkeyState::Inactive => ("Not Probed", p.elevated, p.muted_foreground),
         };
 
@@ -4151,7 +4166,7 @@ impl ShaleRootView {
                                 .border_1()
                                 .border_color(p.danger)
                                 .text_size(px(12.))
-                                .text_color(p.danger)
+                                .text_color(p.danger_on_tint)
                                 .child(msg),
                         )
                     }),
@@ -4880,7 +4895,7 @@ impl ShaleRootView {
                                                 .text_size(px(11.5))
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .font_family(mono.clone())
-                                                .text_color(p.primary)
+                                                .text_color(p.primary_on_tint)
                                                 .child(format!("Release {tag}")),
                                         )
                                         .child(
@@ -5334,7 +5349,7 @@ impl ShaleRootView {
                         .border_color(p.success.opacity(0.35))
                         .text_size(px(11.5))
                         .font_family(mono.clone())
-                        .text_color(p.success)
+                        .text_color(p.success_on_tint)
                         .child(format!(
                             "Imported {} chats ({} messages) from {}",
                             summary.conversations_imported,
@@ -5416,7 +5431,7 @@ impl ShaleRootView {
                         .border_color(p.success.opacity(0.35))
                         .text_size(px(11.5))
                         .font_family(mono.clone())
-                        .text_color(p.success)
+                        .text_color(p.success_on_tint)
                         .child(format!(
                             "{app}: imported {mcp_n} MCP servers & {prov_n} providers"
                         )),

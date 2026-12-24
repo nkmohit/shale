@@ -1,5 +1,6 @@
 use super::helpers::*;
 use super::*;
+use gpui_kit::component::Colorize as _;
 
 #[gpui_kit::test]
 fn theme_toggle_and_live_zed_theme_json_import(cx: &mut TestAppContext) {
@@ -1060,6 +1061,20 @@ fn issue_358_all_builtin_themes_satisfy_wcag_aa_contrast_on_composited_surfaces(
                 let mut pairs = vec![("find match", p.foreground, p.find_match_tint())];
                 for opacity in [0.10, 0.12, 0.14] {
                     pairs.push(("warning badge", p.warning_on_tint, p.warning_tint(opacity)));
+                    for (name, text, color) in [
+                        ("primary badge", p.primary_on_tint, p.primary),
+                        ("success badge", p.success_on_tint, p.success),
+                        ("danger badge", p.danger_on_tint, p.danger),
+                        // Badge of a local provider.
+                        ("neutral badge", p.muted_foreground, p.tertiary),
+                        // Location in a citation pill, size of a previewed attachment.
+                        ("text beside a badge", p.muted_foreground, p.primary),
+                    ] {
+                        if name == "neutral badge" && opacity > 0.12 {
+                            continue;
+                        }
+                        pairs.push((name, text, color.opacity(opacity)));
+                    }
                     // Secondary line of the command palette's "no match" notice.
                     pairs.push(("warning notice", p.muted_foreground, p.warning_tint(opacity)));
                 }
@@ -1073,6 +1088,34 @@ fn issue_358_all_builtin_themes_satisfy_wcag_aa_contrast_on_composited_surfaces(
                         shale_ui::hsla_to_core_rgba(painted),
                     );
                 }
+            }
+
+            // 5b. Text on tints that the stored colors do not cover: badges on `elevated` and the
+            // provider letter beside a message.
+            let mut one_off_pairs = vec![
+                ("artifact badge", p.primary, 0.16, p.elevated),
+                ("slash command chip", p.primary, 0.12, p.elevated),
+            ];
+            for kind in [
+                ProviderKind::OpenAi,
+                ProviderKind::Anthropic,
+                ProviderKind::Google,
+                ProviderKind::OpenRouter,
+                ProviderKind::Ollama,
+                ProviderKind::LmStudio,
+                ProviderKind::OpenAiCompatible,
+            ] {
+                let dot = shale_ui::provider_dot_color(kind, p.is_dark);
+                one_off_pairs.push(("provider letter", dot, 0.18, p.background));
+            }
+            for (pair_name, color, opacity, base) in one_off_pairs {
+                let text = p.text_on_tint(color, opacity, base);
+                let ratio =
+                    shale_ui::hsla_contrast_ratio_over(text, base.blend(color.opacity(opacity)));
+                assert!(
+                    ratio >= WCAG_AA,
+                    "{theme_name}: {pair_name} contrast {ratio:.2}:1 < {WCAG_AA:.1}:1"
+                );
             }
 
             // 6. Primary fill and semantic tag foregrounds on their filled backgrounds. Filled
@@ -1114,6 +1157,18 @@ fn issue_358_all_builtin_themes_satisfy_wcag_aa_contrast_on_composited_surfaces(
                         "{theme_name}: text field border on {surf_name} contrast {ratio:.2}:1 < {WCAG_AA:.1}:1"
                     );
                 }
+                // gpui-kit fills a selected outline button with 70% of the `input` color.
+                let selected_fill = t.input.mix_oklab(t.transparent, 0.7);
+                for (surf_name, surf) in surfaces {
+                    let ratio = shale_ui::hsla_contrast_ratio_over(
+                        t.button_foreground,
+                        surf.blend(selected_fill),
+                    );
+                    assert!(
+                        ratio >= WCAG_AA,
+                        "{theme_name}: selected button on {surf_name} contrast {ratio:.2}:1 < {WCAG_AA:.1}:1"
+                    );
+                }
                 let primary_fg_ratio =
                     shale_ui::hsla_contrast_ratio_over(p.primary_foreground, p.primary);
                 assert!(
@@ -1124,4 +1179,95 @@ fn issue_358_all_builtin_themes_satisfy_wcag_aa_contrast_on_composited_surfaces(
         }
     })
     .unwrap();
+}
+
+#[gpui_kit::test]
+fn issue_686_pasted_theme_is_parsed_in_the_background_and_applied_readable(
+    cx: &mut TestAppContext,
+) {
+    let (handle, view, commands) = mount_window(cx, demo_showcase_state());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("sidebar-settings", cx);
+        window.click("settings-nav-Appearance", cx);
+        let input = view.read(cx).zed_theme_input().clone();
+        input.update(cx, |state, cx| {
+            state.set_value(
+                r##"{"name": "x", "themes": [{"name": "Pale", "style": {
+                    "background": "#fafafa", "text.accent": "#fabd2f", "text.muted": "#00000030"
+                }}]}"##,
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        let before = view.read(cx).state().active_theme_name.clone();
+        window.click("apply-zed-theme-btn", cx);
+        // Nothing was parsed inside the click handler.
+        assert_eq!(view.read(cx).state().active_theme_name, before);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let state = view.read(cx).state();
+        assert_eq!(state.active_theme_name, "Pale");
+        assert!(!state.is_dark);
+        assert!(state.custom_themes.iter().any(|theme| theme.name == "Pale"));
+        assert!(
+            commands
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|command| matches!(command, AppCommand::ImportZedTheme { .. }))
+        );
+
+        let p = shale_ui::ShalePalette::from_app(cx);
+        for (name, color) in [
+            ("foreground", p.foreground),
+            ("muted_foreground", p.muted_foreground),
+            ("tertiary", p.tertiary),
+            ("primary", p.primary),
+            ("info", p.info),
+            ("syntax_punct", p.syntax_punct),
+        ] {
+            for surface in [
+                p.background,
+                p.surface,
+                p.elevated,
+                p.muted,
+                p.sidebar_hover,
+            ] {
+                let ratio = shale_ui::hsla_contrast_ratio_over(color, surface);
+                assert!(ratio >= 4.5, "{name} is {ratio:.2}:1");
+            }
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn issue_686_theme_sharing_shale_dark_surfaces_checks_its_own_raised_surface(
+    cx: &mut TestAppContext,
+) {
+    let mut theme = shale_core::ShaleThemeTokens::shale_dark();
+    theme.name = "Shale Dark lookalike".into();
+    theme.elevated_surface = shale_core::RgbaColor::rgb(0x40, 0x42, 0x4a);
+    cx.update(|cx| {
+        gpui_kit::init(cx);
+        shale_ui::apply_shale_theme(&theme, cx);
+        let p = shale_ui::ShalePalette::from_app(cx);
+        for surface in [
+            p.background,
+            p.surface,
+            p.elevated,
+            p.popover,
+            p.sidebar_hover,
+        ] {
+            let ratio = shale_ui::hsla_contrast_ratio_over(p.tertiary, surface);
+            assert!(ratio >= 4.5, "tertiary is {ratio:.2}:1");
+        }
+    });
 }

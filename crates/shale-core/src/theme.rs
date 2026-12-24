@@ -6,6 +6,10 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
 use crate::error::{CoreError, CoreResult};
+use crate::theme_contrast::ThemeContrastReport;
+
+/// Largest Zed theme document that is imported. Real theme families are far below this.
+pub const MAX_ZED_THEME_JSON_BYTES: usize = 2 * 1024 * 1024;
 
 /// Light or dark visual appearance of a theme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -604,8 +608,37 @@ pub fn builtin_themes() -> Vec<ShaleThemeTokens> {
 /// Supports JSONC `//` line comments, `/* ... */` block comments, and trailing commas.
 /// Missing or fully transparent keys gracefully fall back to secondary Zed keys or
 /// inherit sensible defaults from [`ShaleThemeTokens::shale_dark`] or
-/// [`ShaleThemeTokens::shale_light`] according to each theme's `appearance`.
+/// [`ShaleThemeTokens::shale_light`] according to each theme's `appearance`, or to the lightness
+/// of its background when `appearance` is missing.
+///
+/// Colors that could not be read are corrected. [`import_zed_themes`] also reports which.
 pub fn import_zed_theme_json(json: &str) -> CoreResult<Vec<ShaleThemeTokens>> {
+    Ok(import_zed_themes(json)?
+        .into_iter()
+        .map(|theme| theme.tokens)
+        .collect())
+}
+
+/// A theme read from a Zed theme document.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ImportedZedTheme {
+    /// The theme, with unreadable colors already corrected.
+    pub tokens: ShaleThemeTokens,
+    /// What was corrected, for telling the user.
+    pub contrast: ThemeContrastReport,
+}
+
+/// Same as [`import_zed_theme_json`], but also reports the colors that were corrected.
+///
+/// Documents above [`MAX_ZED_THEME_JSON_BYTES`] are rejected. Parsing can still take a while,
+/// so do not call this on the UI thread.
+pub fn import_zed_themes(json: &str) -> CoreResult<Vec<ImportedZedTheme>> {
+    if json.len() > MAX_ZED_THEME_JSON_BYTES {
+        return Err(CoreError::InvalidThemeJson(format!(
+            "the document is larger than {} MiB",
+            MAX_ZED_THEME_JSON_BYTES / (1024 * 1024)
+        )));
+    }
     let cleaned = strip_jsonc(json)?;
     let root: Value = serde_json::from_str(&cleaned)
         .map_err(|e| CoreError::InvalidThemeJson(format!("failed to parse JSON: {e}")))?;
@@ -641,7 +674,11 @@ pub fn import_zed_theme_json(json: &str) -> CoreResult<Vec<ShaleThemeTokens>> {
                     "themes[{idx}].appearance has unsupported value \"{other}\""
                 )));
             }
-            None => ThemeAppearance::Dark,
+            None => match obj.get("style").and_then(Value::as_object) {
+                Some(style) => style_color_visible(style, BACKGROUND_KEYS)?
+                    .map_or(ThemeAppearance::Dark, appearance_for_background),
+                None => ThemeAppearance::Dark,
+            },
         };
 
         let mut tokens = match appearance {
@@ -659,7 +696,7 @@ pub fn import_zed_theme_json(json: &str) -> CoreResult<Vec<ShaleThemeTokens>> {
             CoreError::InvalidThemeJson(format!("themes[{idx}] is missing \"style\" object"))
         })?;
 
-        if let Some(c) = style_color_visible(style, &["editor.background", "background"])? {
+        if let Some(c) = style_color_visible(style, BACKGROUND_KEYS)? {
             tokens.background = c;
         }
         if let Some(c) = style_color_visible(
@@ -755,10 +792,26 @@ pub fn import_zed_theme_json(json: &str) -> CoreResult<Vec<ShaleThemeTokens>> {
             }
         }
 
-        result.push(tokens);
+        let contrast = tokens.correct_imported_colors();
+        result.push(ImportedZedTheme { tokens, contrast });
     }
 
     Ok(result)
+}
+
+/// Zed keys for the main background, most specific first.
+const BACKGROUND_KEYS: &[&str] = &["editor.background", "background"];
+
+/// Infers the appearance of a theme that does not declare one: light if dark text is the more
+/// readable choice on its background.
+fn appearance_for_background(background: RgbaColor) -> ThemeAppearance {
+    let dark_text = background.contrast_ratio(RgbaColor::rgb(0x00, 0x00, 0x00));
+    let light_text = background.contrast_ratio(RgbaColor::rgb(0xFF, 0xFF, 0xFF));
+    if dark_text > light_text {
+        ThemeAppearance::Light
+    } else {
+        ThemeAppearance::Dark
+    }
 }
 
 /// Computes a WCAG-AA compliant (`>= 4.5:1`) foreground color for text rendered

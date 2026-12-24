@@ -11,7 +11,7 @@ use gpui_kit::{
 use shale_core::NotificationLevel;
 
 use crate::state::AppMode;
-use crate::theme::{ShalePalette, popover_shadow, tabular_mono_features};
+use crate::theme::{ShalePalette, TEXT_TINT_MAX_OPACITY, popover_shadow, tabular_mono_features};
 use crate::views::ShaleRootView;
 
 /// Maximum number of notification pills rendered simultaneously in the stack.
@@ -58,11 +58,13 @@ impl ShaleRootView {
         for (idx, toast) in visible.iter().enumerate() {
             let toast_id = toast.id;
             let count = toast.count;
-            let (accent, icon) = match toast.level {
-                NotificationLevel::Success => (p.success, IconName::CircleCheck),
-                NotificationLevel::Warning => (p.warning, IconName::TriangleAlert),
-                NotificationLevel::Error => (p.danger, IconName::CircleAlert),
-                NotificationLevel::Info => (p.primary, IconName::Info),
+            let (accent, count_text, icon) = match toast.level {
+                NotificationLevel::Success => (p.success, p.success_on_tint, IconName::CircleCheck),
+                NotificationLevel::Warning => {
+                    (p.warning, p.warning_on_tint, IconName::TriangleAlert)
+                }
+                NotificationLevel::Error => (p.danger, p.danger_on_tint, IconName::CircleAlert),
+                NotificationLevel::Info => (p.primary, p.primary_on_tint, IconName::Info),
             };
             let title = toast.title.clone();
             let message = toast.message.clone();
@@ -153,14 +155,15 @@ impl ShaleRootView {
                                                             .px(px(5.))
                                                             .py(px(1.))
                                                             .rounded(px(4.))
-                                                            .bg(accent.opacity(0.16))
+                                                            .bg(accent
+                                                                .opacity(TEXT_TINT_MAX_OPACITY))
                                                             .border_1()
                                                             .border_color(accent.opacity(0.35))
                                                             .font_family(mono.clone())
                                                             .font_features(tabular_mono_features())
                                                             .text_size(px(10.5))
                                                             .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(accent)
+                                                            .text_color(count_text)
                                                             .flex_shrink_0()
                                                             .child(format!("×{count}")),
                                                     )

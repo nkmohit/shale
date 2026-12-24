@@ -351,7 +351,8 @@ fn render_message_row(
                 .text_size(px(11.))
                 .font_family(mono.clone())
                 .font_weight(FontWeight::BOLD)
-                .text_color(dot)
+                // The brand colors are too light for text in light themes.
+                .text_color(p.text_on_tint(dot, 0.18, p.background))
                 .child(provider_short_badge(kind))
         };
 
@@ -449,7 +450,7 @@ fn render_message_row(
                             .font_family(mono.clone())
                             .font_features(tabular_mono_features())
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.primary)
+                            .text_color(p.primary_on_tint)
                             .whitespace_nowrap()
                             .child(streaming_label),
                     ),
@@ -767,7 +768,7 @@ fn render_message_row(
                     .child(
                         div()
                             .text_size(px(12.5))
-                            .text_color(p.danger)
+                            .text_color(p.danger_on_tint)
                             .child(err.clone()),
                     ),
             ),
@@ -1298,7 +1299,7 @@ fn render_message_row(
                         .font_family(mono.clone())
                         .font_features(tabular_mono_features())
                         .text_color(if sources_open {
-                            p.primary
+                            p.primary_on_tint
                         } else {
                             p.foreground
                         })
@@ -1335,7 +1336,7 @@ fn render_message_row(
                     .bg(p.primary.opacity(0.14))
                     .border_1()
                     .border_color(p.primary.opacity(0.35))
-                    .hover(|s| s.bg(p.primary.opacity(0.22)))
+                    .hover(|s| s.border_color(p.primary.opacity(0.65)))
                     .shale_focus_ring(p)
                     .flex()
                     .items_center()
@@ -1357,7 +1358,7 @@ fn render_message_row(
                             .font_weight(FontWeight::SEMIBOLD)
                             .font_family(mono.clone())
                             .font_features(tabular_mono_features())
-                            .text_color(p.primary)
+                            .text_color(p.primary_on_tint)
                             .child(format!("[{cite_idx}]")),
                     )
                     .child(
@@ -1405,12 +1406,12 @@ fn render_message_row(
                                         .px(px(5.))
                                         .py(px(1.))
                                         .rounded(px(4.))
-                                        .bg(p.primary.opacity(0.16))
+                                        .bg(p.primary.opacity(0.14))
                                         .text_size(px(11.))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .font_family(mono.clone())
                                         .font_features(tabular_mono_features())
-                                        .text_color(p.primary)
+                                        .text_color(p.primary_on_tint)
                                         .whitespace_nowrap()
                                         .child(format!("[{}]", cite.index)),
                                 )
@@ -2529,7 +2530,7 @@ pub(crate) fn build_in_chat_highlight_styles(
         }
         let style = if *global_ix == active_match_ix {
             HighlightStyle {
-                background_color: Some(p.primary.opacity(0.85)),
+                background_color: Some(p.primary),
                 color: Some(p.primary_foreground),
                 font_weight: Some(FontWeight::SEMIBOLD),
                 ..Default::default()
@@ -2936,6 +2937,9 @@ mod in_chat_find_highlight_tests {
             success: primary,
             warning,
             warning_on_tint: warning,
+            primary_on_tint: primary,
+            success_on_tint: primary,
+            danger_on_tint: warning,
             danger: warning,
             info: primary,
             syntax_key: primary,
@@ -2977,7 +2981,7 @@ mod in_chat_find_highlight_tests {
 
         // Active match 1: strong primary accent fill + contrasting foreground + semibold
         assert_eq!(styles[1].0, 15..23);
-        assert_eq!(styles[1].1.background_color, Some(p.primary.opacity(0.85)));
+        assert_eq!(styles[1].1.background_color, Some(p.primary));
         assert_eq!(styles[1].1.color, Some(p.primary_foreground));
         assert_eq!(styles[1].1.font_weight, Some(FontWeight::SEMIBOLD));
     }

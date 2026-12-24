@@ -1000,9 +1000,9 @@ impl ShaleRootView {
                 let group_key = (opt.provider_id, opt.provider, opt.provider_label.clone());
                 if last_group.as_ref() != Some(&group_key) {
                     let (badge_color, badge_text) = if opt.is_configured {
-                        (p.success, p.success)
+                        (p.success, p.success_on_tint)
                     } else if opt.provider.is_local() {
-                        (p.tertiary, p.tertiary)
+                        (p.tertiary, p.muted_foreground)
                     } else {
                         (p.warning, p.warning_on_tint)
                     };
@@ -1306,7 +1306,7 @@ impl ShaleRootView {
             .when(all_active, |this| {
                 this.bg(p.primary.opacity(0.14))
                     .border_color(p.primary.opacity(0.45))
-                    .text_color(p.primary)
+                    .text_color(p.primary_on_tint)
                     .font_weight(FontWeight::MEDIUM)
             })
             .when(!all_active, |this| {
@@ -1343,7 +1343,7 @@ impl ShaleRootView {
                     .when(active, |this| {
                         this.bg(p.primary.opacity(0.14))
                             .border_color(p.primary.opacity(0.45))
-                            .text_color(p.primary)
+                            .text_color(p.primary_on_tint)
                             .font_weight(FontWeight::MEDIUM)
                     })
                     .when(!active, |this| {
@@ -1383,7 +1383,7 @@ impl ShaleRootView {
             .when(has_code_only, |this| {
                 this.bg(p.primary.opacity(0.14))
                     .border_color(p.primary.opacity(0.45))
-                    .text_color(p.primary)
+                    .text_color(p.primary_on_tint)
                     .font_weight(FontWeight::MEDIUM)
             })
             .when(!has_code_only, |this| {

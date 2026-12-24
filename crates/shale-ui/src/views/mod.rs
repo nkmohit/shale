@@ -219,6 +219,8 @@ pub struct ShaleRootView {
     frame_sampler_generation: u64,
     /// Active GPUI timer driving toast auto-dismiss countdowns (idle when no toasts expire).
     toast_timer_task: Option<Task<()>>,
+    /// Running background parse of a pasted Zed theme.
+    zed_theme_import_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -1022,6 +1024,7 @@ impl ShaleRootView {
             frame_sampler_scheduled: false,
             frame_sampler_generation: 0,
             toast_timer_task: None,
+            zed_theme_import_task: None,
             _subscriptions: subscriptions,
         };
         view.sync_frame_sampler(window, cx);

@@ -347,6 +347,9 @@ impl ShaleRootView {
             let mut rendered_prompts_hdr = false;
             let mut rendered_commands_hdr = false;
 
+            // The selected row is painted on `elevated`, the hardest surface for this text.
+            let chip_text = p.text_on_tint(p.primary, 0.12, p.elevated);
+
             for (idx, item) in slash_items.iter().enumerate() {
                 let is_sel = idx == slash_selected;
                 let is_prompt = matches!(item, SlashMenuItem::Prompt(_));
@@ -475,7 +478,7 @@ impl ShaleRootView {
                                             .bg(p.primary.opacity(0.12))
                                             .text_size(px(10.5))
                                             .font_family(mono.clone())
-                                            .text_color(p.primary)
+                                            .text_color(chip_text)
                                             .whitespace_nowrap()
                                             .child(format!("{{{{{var_count}}}}}")),
                                     )
@@ -830,7 +833,7 @@ impl ShaleRootView {
                                 div()
                                     .text_size(px(11.5))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.primary)
+                                    .text_color(p.primary_on_tint)
                                     .truncate()
                                     .child(
                                         "Editing starts a new branch — earlier replies stay safe",
@@ -869,7 +872,7 @@ impl ShaleRootView {
                         div()
                             .text_size(px(11.5))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.danger)
+                            .text_color(p.danger_on_tint)
                             .truncate()
                             .child(format!(
                                 "Monthly spend ({}) reached your {} budget. Send anyway?",
@@ -998,7 +1001,7 @@ impl ShaleRootView {
                             div()
                                 .text_size(px(11.5))
                                 .font_family(mono.clone())
-                                .text_color(p.primary)
+                                .text_color(p.primary_on_tint)
                                 .whitespace_nowrap()
                                 .child(format!("Fetching {short_url}…")),
                         ),
@@ -1079,7 +1082,11 @@ impl ShaleRootView {
                                 .font_weight(FontWeight::MEDIUM)
                                 .font_family(mono.clone())
                                 .font_features(tabular_mono_features())
-                                .text_color(p.tertiary)
+                                .text_color(if is_previewed {
+                                    p.muted_foreground
+                                } else {
+                                    p.tertiary
+                                })
                                 .whitespace_nowrap()
                                 .child(format!("{size_str} · {tok_str}")),
                         )
@@ -1096,8 +1103,8 @@ impl ShaleRootView {
                                     .rounded(px(3.))
                                     .text_size(px(10.5))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.primary)
-                                    .hover(|s| s.bg(p.primary.opacity(0.14)))
+                                    .text_color(p.primary_on_tint)
+                                    .hover(|s| s.bg(p.sidebar_hover))
                                     .on_click(cx.listener(move |this, _, window, cx| {
                                         cx.stop_propagation();
                                         this.expand_snippet_attachment_inline(att_id, window, cx);
@@ -1263,7 +1270,7 @@ impl ShaleRootView {
                             .text_size(px(11.))
                             .font_family(mono.clone())
                             .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.primary)
+                            .text_color(p.primary_on_tint)
                             .whitespace_nowrap()
                             .flex_shrink_0()
                             .child(active_vars.template.command.clone()),

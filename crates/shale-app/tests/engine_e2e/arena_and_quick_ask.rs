@@ -191,6 +191,37 @@ async fn promote_quick_ask_and_import_zed_theme_work_end_to_end() {
     assert_eq!(themes.len(), 1);
     assert_eq!(themes[0].name, "Nord Dark");
 
+    // A theme with unreadable text is corrected before it is saved, and the user is told (#686).
+    handle
+        .send(AppCommand::ImportZedTheme {
+            json: r##"{"name": "x", "themes": [{
+                "name": "Faint",
+                "appearance": "dark",
+                "style": { "background": "#1e1e2e", "text.muted": "#ffffff40" }
+            }]}"##
+                .into(),
+        })
+        .unwrap();
+    let message = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::Notification {
+            level: NotificationLevel::Warning,
+            title,
+            message,
+        } if title == "Theme Imported" && message.contains("Faint") => Some(message),
+        _ => None,
+    })
+    .await;
+    assert!(
+        message.contains("Faint: Adjusted for readability: muted text"),
+        "{message}"
+    );
+    let saved: Vec<shale_core::ShaleThemeTokens> = store
+        .get_setting_json("ui.imported_themes_json")
+        .unwrap()
+        .unwrap();
+    let faint = saved.iter().find(|theme| theme.name == "Faint").unwrap();
+    assert!(faint.text_muted.contrast_ratio(faint.surface) >= 4.5);
+
     handle.shutdown();
 }
 

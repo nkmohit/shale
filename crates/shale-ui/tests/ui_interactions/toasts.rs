@@ -80,24 +80,33 @@ fn toast_notification_stack_displays_core_events_caps_at_three_and_dismisses(
 fn invalid_zed_theme_json_emits_error_toast_without_corrupting_theme(cx: &mut TestAppContext) {
     let (handle, view, _) = mount_window(cx, demo_showcase_state());
 
+    let (prev_bg, prev_name, prev_dark) = cx
+        .update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click("sidebar-settings", cx);
+            window.click("settings-nav-Appearance", cx);
+            assert_eq!(view.read(cx).state().settings_tab, SettingsTab::Appearance);
+
+            let prev_bg = cx.theme().background;
+            let prev_name = view.read(cx).state().active_theme_name.clone();
+            let prev_dark = view.read(cx).state().is_dark;
+
+            // Populate invalid JSON and click Apply
+            let zed_input = view.read(cx).zed_theme_input().clone();
+            zed_input.update(cx, |s, cx| {
+                s.set_value("{ broken zed theme json !!!", window, cx);
+            });
+            window.render_frame(cx);
+
+            window.click("apply-zed-theme-btn", cx);
+            (prev_bg, prev_name, prev_dark)
+        })
+        .unwrap();
+    // The JSON is parsed off the UI thread.
+    cx.run_until_parked();
+
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
-        window.click("sidebar-settings", cx);
-        window.click("settings-nav-Appearance", cx);
-        assert_eq!(view.read(cx).state().settings_tab, SettingsTab::Appearance);
-
-        let prev_bg = cx.theme().background;
-        let prev_name = view.read(cx).state().active_theme_name.clone();
-        let prev_dark = view.read(cx).state().is_dark;
-
-        // Populate invalid JSON and click Apply
-        let zed_input = view.read(cx).zed_theme_input().clone();
-        zed_input.update(cx, |s, cx| {
-            s.set_value("{ broken zed theme json !!!", window, cx);
-        });
-        window.render_frame(cx);
-
-        window.click("apply-zed-theme-btn", cx);
 
         // Active theme must remain completely intact and an Error toast must appear
         assert_eq!(cx.theme().background, prev_bg);

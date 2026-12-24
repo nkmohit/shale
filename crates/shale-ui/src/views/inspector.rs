@@ -342,7 +342,7 @@ impl ShaleRootView {
                                                 .text_size(px(10.5))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(if is_custom_override {
-                                                    p.primary
+                                                    p.primary_on_tint
                                                 } else {
                                                     p.muted_foreground
                                                 })
