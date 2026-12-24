@@ -84,7 +84,7 @@ pub enum McpError {
     /// era. The client has already reconnected, but the call was not repeated.
     #[error(
         "{0} (the server changed its protocol version; Shale has reconnected and did not repeat \
-         the call, so it can be tried again)"
+         the call, which was probably not carried out; check before calling the tool again)"
     )]
     EraChanged(String),
 

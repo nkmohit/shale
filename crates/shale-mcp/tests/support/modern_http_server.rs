@@ -35,6 +35,9 @@ pub struct ModernState {
     pub renamed_header: AtomicBool,
     /// Reject `subscriptions/listen` as an unknown method.
     pub refuse_subscriptions: AtomicBool,
+    /// Answer `subscriptions/listen` with a plain `403`, like a gateway that
+    /// allows only some methods.
+    pub forbid_subscriptions: AtomicBool,
     pub extra_tool: AtomicBool,
     /// Answers everything with a plain `404`, like a proxy without a backend.
     pub outage: AtomicBool,
@@ -111,6 +114,7 @@ impl ModernHttpServer {
             legacy: AtomicBool::new(false),
             renamed_header: AtomicBool::new(false),
             refuse_subscriptions: AtomicBool::new(false),
+            forbid_subscriptions: AtomicBool::new(false),
             extra_tool: AtomicBool::new(false),
             outage: AtomicBool::new(false),
             throttle_next_probe: AtomicBool::new(false),
@@ -262,6 +266,9 @@ async fn endpoint(
         }
     }
     state.record(format!("modern {method}"));
+    if method == "subscriptions/listen" && state.forbid_subscriptions.load(Ordering::SeqCst) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
     if method == "subscriptions/listen" && !state.refuse_subscriptions.load(Ordering::SeqCst) {
         return subscription_stream(&state, &id, &params["notifications"]);
     }

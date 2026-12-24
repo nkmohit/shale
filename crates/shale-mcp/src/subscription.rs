@@ -259,7 +259,14 @@ async fn keep_open(listener: Listener, mut reopened: bool) {
         }
         let pause = match failure_kind(response.as_ref()) {
             FailureKind::Temporary => failed_opens.next_pause(None),
-            FailureKind::Final => None,
+            FailureKind::Final => {
+                // Not `paused`: `resume` runs whenever the server answers, and would
+                // ask again at once for as long as only this request is refused. If the
+                // check finds that the whole server refuses, the client pauses the
+                // subscription itself, so it still comes back later.
+                tracing::debug!(server = %server_id, "mcp server refused the tool subscription");
+                return;
+            }
         };
         let Some(pause) = pause else {
             tracing::debug!(
