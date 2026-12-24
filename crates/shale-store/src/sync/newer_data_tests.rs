@@ -391,3 +391,99 @@ fn different_limits_of_a_deleted_preset_allow_only_the_servers_in_both() {
     let stored = a.get_setting(crate::repo::DELETED_SERVER_LIMITS_KEY);
     assert_eq!(stored.unwrap().as_deref(), Some("damaged"));
 }
+
+/// Another device can read a chat whose parameters are damaged here or come from a newer
+/// version, so it must learn that the chat stays local.
+#[test]
+fn a_local_chat_with_unreadable_parameters_stays_local_on_the_other_device() {
+    let rig = Rig::new();
+    let (a, b) = (rig.device("a"), rig.device("b"));
+    let newer = |local_only: bool| {
+        let mut params = serde_json::to_value(ModelParams::default()).unwrap();
+        params["reasoning_effort"] = "newer-value".into();
+        params["local_only"] = local_only.into();
+        params.to_string()
+    };
+    let cases = [
+        (newer(true), true),
+        (newer(false), false),
+        ("{".into(), true),
+    ];
+    let chats = cases.map(|(params, expected)| {
+        let (conversation, _) = chat(&a, "Private");
+        a.with_conn(|c| {
+            c.execute(
+                "UPDATE conversations SET params_json = ?1 WHERE id = ?2",
+                [&params, &conversation.id.to_string()],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+        (conversation.id, params, expected)
+    });
+    settle(&[&a, &b]);
+    for (id, _, expected) in &chats {
+        let there = b.get_conversation(*id).unwrap().model_params;
+        assert_eq!(there.is_some_and(|params| params.local_only), *expected);
+    }
+
+    // A change of the mark there leaves the unreadable text here alone.
+    b.with_conn(|c| {
+        c.execute("UPDATE conversations SET params_json = NULL", [])?;
+        Ok(())
+    })
+    .unwrap();
+    settle(&[&a, &b]);
+    for (id, params, _) in &chats {
+        let stored: String = a
+            .with_read_conn(|c| {
+                let sql = "SELECT params_json FROM conversations WHERE id = ?1";
+                Ok(c.query_row(sql, [id.to_string()], |r| r.get(0))?)
+            })
+            .unwrap();
+        assert_eq!(&stored, params);
+    }
+}
+
+/// If a file is lost, its chats must be missing and not lack their limits.
+#[test]
+fn a_chat_is_never_in_another_file_than_its_limits() {
+    let rig = Rig::new();
+    let a = rig.device("a");
+    let params = serde_json::to_string(&ModelParams {
+        local_only: true,
+        ..ModelParams::default()
+    })
+    .unwrap();
+    for number in 0..600 {
+        let conversation = shale_core::Conversation::new(format!("Chat {number}"));
+        a.create_conversation(&conversation).unwrap();
+        let preset = shale_core::PresetId::new();
+        a.set_conversation_preset(conversation.id, Some(preset))
+            .unwrap();
+    }
+    a.with_conn(|c| {
+        c.execute("UPDATE conversations SET params_json = ?1", [params])?;
+        Ok(())
+    })
+    .unwrap();
+    sync(&a);
+    // Each decrypted file is one JSON object.
+    let log = rig.decrypted_log(&a);
+    let files: Vec<serde_json::Value> = serde_json::Deserializer::from_str(&log)
+        .into_iter()
+        .collect::<Result<_, _>>()
+        .unwrap();
+    assert!(files.len() > 1);
+    for file in &files {
+        let ids = |kind: &str| -> Vec<&serde_json::Value> {
+            let ops = file["ops"].as_array().unwrap().iter();
+            ops.filter(|op| op["kind"] == kind)
+                .map(|op| &op["id"])
+                .collect()
+        };
+        let chats = ids("conversation");
+        assert_eq!(ids("conversation_preset"), chats);
+        assert_eq!(ids("conversation_local_only"), chats);
+    }
+}
