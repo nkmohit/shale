@@ -49,6 +49,7 @@ use tokio_util::sync::CancellationToken;
 
 mod anthropic_and_gemini;
 mod local_models;
+mod local_runtime;
 mod openai;
 mod openai_reasoning_replay;
 mod streaming_and_billing;

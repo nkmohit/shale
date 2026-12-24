@@ -32,6 +32,7 @@ mod chat_and_branching;
 mod elicitation;
 mod helpers;
 mod local_models;
+mod local_runtime;
 mod multi_window;
 mod new_profile_theme;
 mod output_limit;

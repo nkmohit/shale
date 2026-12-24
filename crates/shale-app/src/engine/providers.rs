@@ -230,7 +230,7 @@ pub(super) async fn handle_save_provider_config(
         store.upsert_provider_config(&config)?;
         let changed_server = server_changed.then_some((config.id, config.kind));
         if new_key_is_being_saved {
-            return Ok((Ok(None), changed_server));
+            return Ok((config, Ok(None), changed_server));
         }
         // The form keeps an existing key without showing it. If the keychain
         // rejected that key earlier, it must be written now or reported.
@@ -242,16 +242,18 @@ pub(super) async fn handle_save_provider_config(
                 })
                 .map(SessionOnly::notice)
             });
-        Ok::<_, shale_store::StoreError>((kept_key, changed_server))
+        Ok::<_, shale_store::StoreError>((config, kept_key, changed_server))
     })
     .await
     {
-        Ok(Ok((kept_key, changed_server))) => {
+        Ok(Ok((saved, kept_key, changed_server))) => {
             state.invalidate_provider_cache();
+            state.forget_sizes_of_other_server(&saved);
             if let Some((provider_id, kind)) = changed_server {
                 state.reset_tool_support(provider_id, kind);
             }
             state.emit_providers_updated().await;
+            state.resize_ollama_catalogs();
             state.refresh_session_only_keys();
             match kept_key {
                 Ok(None) => state.notify(

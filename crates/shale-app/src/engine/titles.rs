@@ -10,7 +10,7 @@ use shale_store::repo::TitleOrigin;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
-use super::notices::with_notice_scope;
+use super::local_runtime::LocalRuntime;
 use super::scheduler::BackgroundTaskKey;
 use super::utility_completion::{UtilityCompletion, run_utility_completion};
 use super::*;
@@ -264,6 +264,8 @@ pub(super) async fn collect_provider_completion(
         .await
         .map_err(|_| "the API key could not be read in time".to_owned())??;
         resolved_provider_id = Some(cfg.id);
+        // The same context size as the chat, or the server would load the model again.
+        let local_runtime = state.local_runtime(&cfg, &client, &model_id).await;
         let is_reasoning_model = state
             .cached_model_info(cfg.id, provider, &model_id)
             .is_some_and(|model| model.supports_reasoning);
@@ -277,10 +279,11 @@ pub(super) async fn collect_provider_completion(
             prompt,
             params,
             is_reasoning_model,
+            local_runtime: (local_runtime.num_ctx, local_runtime.keep_loaded),
         };
         tokio::time::timeout(
             timeout,
-            run_utility_completion(client.as_ref(), request, cancel, &mut reported),
+            run_utility_completion(state, &cfg, client.as_ref(), request, cancel, &mut reported),
         )
         .await
         .unwrap_or_else(|_| {
@@ -333,8 +336,8 @@ pub(super) fn maybe_spawn_background_auto_title(
     provider_id: Option<ProviderId>,
     provider: ProviderKind,
     model_id: String,
-    first_user: &Message,
-    first_assistant: &Message,
+    (first_user, first_assistant): (&Message, &Message),
+    local_runtime: LocalRuntime,
 ) -> Option<tokio::task::JoinHandle<()>> {
     let mode = state.current_preferences().auto_title_mode;
     if mode == AutoTitleMode::Off || state.is_manually_renamed(conversation_id) {
@@ -356,6 +359,8 @@ pub(super) fn maybe_spawn_background_auto_title(
 
     let deletion_count = state.deletion_count(conversation_id);
     Some(tokio::spawn(async move {
+        // Keeps the model loaded for the title if it is to be unloaded after the reply.
+        let _local_runtime = local_runtime;
         // Brief non-blocking settle delay so the UI finishes rendering StreamFinished
         // and any immediate rename/delete/shutdown cancels before issuing an HTTP call.
         tokio::select! {

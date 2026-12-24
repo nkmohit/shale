@@ -10,6 +10,7 @@ use super::import_export::{
     ExportDestination, dispatch_export_artifact, dispatch_export_conversation, handle_import_auto,
     handle_import_default_external_config, resolve_export_path, write_generated_file,
 };
+use super::local_runtime::LocalRuntime;
 use super::mcp::{
     handle_revoke_server_always_allow, handle_save_mcp_server, handle_set_tool_always_allow,
     reconcile_saved_always_allow, saved_grant_fingerprint, settle_saved_always_allow_for_tool,
@@ -331,8 +332,7 @@ fn test_engine_state_with_store_and_notices(
         preferences_loaded: AtomicBool::new(false),
         manually_renamed_conversations: Mutex::new(HashSet::new()),
         pending_message_deletions: Mutex::new(HashSet::new()),
-        deleted_messages: Mutex::new(HashSet::new()),
-        reported_semantic_fallback: Mutex::new(None),
+        local_contexts: Mutex::default(),
         budget_alert_state: Mutex::new(BudgetAlertState::default()),
         active_cost_period: Mutex::new(CostPeriod::Last30Days),
         cost_cache: Mutex::new(None),
@@ -3965,8 +3965,8 @@ async fn background_auto_title_keeps_user_titles_when_tree_is_not_cached() {
             None,
             ProviderKind::OpenAiCompatible,
             "mock-model".into(),
-            &prompt,
-            &answer,
+            (&prompt, &answer),
+            LocalRuntime::default(),
         )
         .expect("prompt is long enough to refine")
         .await
@@ -4135,8 +4135,8 @@ async fn background_title_of_a_deleted_chat_does_not_rename_its_imported_copy() 
             None,
             ProviderKind::OpenAiCompatible,
             "mock-model".into(),
-            &prompt,
-            &answer,
+            (&prompt, &answer),
+            LocalRuntime::default(),
         );
     };
     start_title_task();

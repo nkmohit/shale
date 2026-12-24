@@ -20,7 +20,7 @@ use super::assistant_stream::omit_images_for_text_only_model;
 use super::image_metadata::clean_history_images;
 use super::images::fit_history_images;
 use super::knowledge::inject_knowledge_context;
-use super::notices::with_notice_scope;
+use super::local_runtime::local_prompt_tokens;
 use super::streaming::next_stream_event;
 use super::turns::{resolve_partial_usage, status_for_finish};
 use super::*;
@@ -588,6 +588,9 @@ pub(super) async fn run_arena_column(
         return;
     }
 
+    let local_runtime = state
+        .local_runtime(&resolved_cfg, &client, &target.model_id)
+        .await;
     // Earlier tool results are trimmed to this model's context window, as in chat.
     let tool_output_budget = state.config.tool_output_budget.unwrap_or_else(|| {
         ToolOutputBudget::for_context_window(state.cached_context_window(
@@ -604,12 +607,14 @@ pub(super) async fn run_arena_column(
     );
     let req = ChatRequest::new(target.model_id.clone(), messages, target.params.clone())
         .with_prompt_reuse(PromptReuse::OneOff)
+        .with_local_runtime(local_runtime.num_ctx, local_runtime.keep_loaded)
         .with_response_header_timeout(state.response_header_timeout())
         .with_discovered_max_output_tokens(state.cached_max_output_tokens(
             Some(resolved_cfg.id),
             target.provider_kind,
             &target.model_id,
         ));
+    let sent_tokens = local_prompt_tokens(resolved_cfg.kind, &req);
     let started = Instant::now();
 
     let part_stream = match client.stream_chat(req, cancel.clone()).await {
@@ -745,6 +750,19 @@ pub(super) async fn run_arena_column(
         }
         _ => None,
     };
+
+    if matches!(status, MessageStatus::Complete) {
+        state
+            .warn_about_lost_prompt(
+                ConversationId::new(),
+                &resolved_cfg,
+                client.as_ref(),
+                &target.model_id,
+                sent_tokens,
+                final_usage,
+            )
+            .await;
+    }
 
     // A lane that failed before its first token has no latency worth showing.
     let failed_without_output =

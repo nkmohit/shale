@@ -19,6 +19,7 @@ pub mod ids;
 pub mod image;
 pub mod image_tokens;
 pub mod jsonc;
+pub mod local_runtime;
 pub mod markdown;
 pub mod math;
 pub mod mcp;
@@ -105,6 +106,11 @@ pub use ids::{
 };
 pub use image::{MAX_IMAGE_BYTES, sniff_image_mime};
 pub use image_tokens::{ImageSize, ImageTokenRule};
+pub use local_runtime::{
+    DEFAULT_LOCAL_CONTEXT_TOKENS, KeepLoaded, LoadedModel, ModelHost, OllamaSettings,
+    ServedContext, is_hosted_ollama, is_ollama_cloud_model, ollama_model_key, same_ollama_model,
+    server_address,
+};
 pub use markdown::{
     ListTextDedenter, MarkdownBlock, MarkdownBlockKind, RichBlock, escape_math_fences,
     split_finished_rich_blocks, split_frozen_and_tail, split_markdown_blocks, split_rich_blocks,

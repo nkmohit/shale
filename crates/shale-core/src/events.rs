@@ -22,6 +22,7 @@ use crate::ids::{
     PresetId, ProviderId, ToolCallId, VoiceSessionId, WindowId,
 };
 use crate::image_tokens::ImageSize;
+use crate::local_runtime::OllamaSettings;
 use crate::mcp::{
     McpServerAuth, McpServerConfig, McpServerStatus, McpToolSpec, ToolCallRecord,
     parse_scoped_tool_key,
@@ -379,6 +380,8 @@ pub struct AppPreferences {
     /// Seconds a chat request may wait for response headers before it fails.
     /// Separate from the idle timeout, which only starts once headers arrive.
     pub response_header_timeout_secs: u32,
+    /// Context size and residency choices for each Ollama provider card.
+    pub ollama: BTreeMap<ProviderId, OllamaSettings>,
     #[serde(default)]
     pub knowledge_embeddings: KnowledgeEmbeddingConfig,
     /// Built-in web search toggle and backend selection (never contains API keys).
@@ -437,6 +440,7 @@ impl Default for AppPreferences {
             global_quick_ask_shortcut: DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT.into(),
             keep_in_tray: false,
             response_header_timeout_secs: DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS,
+            ollama: BTreeMap::new(),
             knowledge_embeddings: KnowledgeEmbeddingConfig::default(),
             web_search: WebSearchConfig::default(),
             voice: VoiceConfig::default(),
@@ -721,6 +725,10 @@ impl AppPreferences {
         } else if trimmed_shortcut.len() != self.global_quick_ask_shortcut.len() {
             self.global_quick_ask_shortcut = trimmed_shortcut.to_owned();
         }
+        for settings in self.ollama.values_mut() {
+            settings.sanitize();
+        }
+
         self.response_header_timeout_secs = self.response_header_timeout_secs.clamp(
             MIN_RESPONSE_HEADER_TIMEOUT_SECS,
             MAX_RESPONSE_HEADER_TIMEOUT_SECS,
@@ -1753,6 +1761,12 @@ pub enum AppCommand {
     RefreshModels {
         provider_id: Option<ProviderId>,
         provider: ProviderKind,
+    },
+    /// Asks a local server to free the memory of `model_id`, or of every loaded model.
+    UnloadLocalModels {
+        provider_id: Option<ProviderId>,
+        provider: ProviderKind,
+        model_id: Option<String>,
     },
     /// Persists updated provider configuration metadata (never contains API keys).
     SaveProviderConfig { config: ProviderConfig },

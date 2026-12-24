@@ -12,6 +12,7 @@ use shale_providers::{
 use tokio_util::sync::CancellationToken;
 
 use super::assistant_stream::{AssistantStreamParams, spawn_assistant_stream};
+use super::local_runtime::local_prompt_tokens;
 use super::streaming::next_stream_event;
 use super::titles::derive_conversation_title;
 use super::tool_scope::PendingToolScope;
@@ -165,11 +166,28 @@ pub(super) async fn run_quick_ask_stream(
         return;
     }
 
+    let store = Arc::clone(&state.store);
+    let resolved_params = tokio::task::spawn_blocking(move || resolve_active_preset_params(&store))
+        .await
+        .ok()
+        .and_then(Result::ok)
+        .flatten()
+        .unwrap_or(req.params);
+
+    let local_runtime = state
+        .local_runtime(&resolved_cfg, &client, &req.model_id)
+        .await;
     let synthetic_conv = ConversationId::new();
     let user_msg = Message::user(synthetic_conv, None, req.prompt);
-    let chat_req = ChatRequest::new(req.model_id.clone(), vec![user_msg], req.params.clone())
-        .with_prompt_reuse(PromptReuse::OneOff)
-        .with_response_header_timeout(state.response_header_timeout());
+    let chat_req = ChatRequest::new(
+        req.model_id.clone(),
+        vec![user_msg],
+        resolved_params.clone(),
+    )
+    .with_prompt_reuse(PromptReuse::OneOff)
+    .with_local_runtime(local_runtime.num_ctx, local_runtime.keep_loaded)
+    .with_response_header_timeout(state.response_header_timeout());
+    let sent_tokens = local_prompt_tokens(resolved_cfg.kind, &chat_req);
     let started = Instant::now();
 
     let part_stream = match client.stream_chat(chat_req, cancel.clone()).await {
@@ -257,6 +275,18 @@ pub(super) async fn run_quick_ask_stream(
     };
 
     let cancelled = cancel.is_cancelled() || matches!(failure, Some(ProviderError::Cancelled));
+    if failure.is_none() {
+        state
+            .warn_about_lost_prompt(
+                synthetic_conv,
+                &resolved_cfg,
+                client.as_ref(),
+                &req.model_id,
+                sent_tokens,
+                final_usage,
+            )
+            .await;
+    }
     match failure {
         Some(err) if !cancelled => state.emit(CoreEvent::QuickAskError {
             window_id: req.window_id,

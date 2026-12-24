@@ -1,10 +1,13 @@
 //! OpenAI and OpenAI-compatible provider client.
 //!
-//! Supports `OpenAi`, `OpenRouter`, `OpenAiCompatible`, `Ollama` (with `/v1`
-//! path normalization and `/api/tags` model discovery), and `LmStudio`.
+//! Supports `OpenAi`, `OpenRouter`, `OpenAiCompatible`, `Ollama` (through its native
+//! API, with `/v1` as the fallback), and `LmStudio`.
+
+mod local_runtime;
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, PoisonError};
 use std::time::Duration;
 
@@ -13,6 +16,7 @@ use reqwest::dns::Resolve;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use shale_core::local_runtime::{LoadedModel, ServedContext};
 use shale_core::provider::{
     LongContextPricing, ModelInfo, ModelParams, ModelPricing, ProviderConfig, ProviderKind,
     ReasoningEffort, SecretKey, TokenUsage, default_model_pricing,
@@ -47,6 +51,8 @@ use crate::traits::{
     ChatRequest, FinishReason, LlmProvider, PartStream, StreamPart, finish_reason_for_turn,
 };
 
+pub use local_runtime::estimate_prompt_tokens;
+
 /// Model, reasoning effort, and whether Shale asked for as little reasoning as possible: what a
 /// server accepts can differ between them.
 type RequestKey = (String, Option<ReasoningEffort>, bool);
@@ -75,6 +81,8 @@ pub struct OpenAiProvider {
     /// reasoning.
     accepted_options: Mutex<HashMap<RequestKey, OpenAiRequestOptions>>,
     ignored_params: Mutex<IgnoredParams>,
+    /// The last Ollama chat was only possible through `/v1`.
+    native_chat_refused: AtomicBool,
 }
 
 /// Parameters that the user set but that accepted requests left out.
@@ -194,6 +202,7 @@ impl OpenAiProvider {
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
             accepted_options: Mutex::default(),
             ignored_params: Mutex::default(),
+            native_chat_refused: AtomicBool::new(false),
         })
     }
 
@@ -992,6 +1001,26 @@ impl LlmProvider for OpenAiProvider {
         cancel: CancellationToken,
     ) -> Result<PartStream, ProviderError> {
         self.require_key_if_needed(false)?;
+        let mut attempts = 0;
+        if self.kind == ProviderKind::Ollama {
+            match self.stream_ollama_chat(&req, &cancel, &mut attempts).await {
+                // Some proxies in front of Ollama only offer `/v1` and answer 404, 405, 401
+                // or 403 elsewhere. A missing model or a wrong key gives the same codes,
+                // and `/v1` then reports it again.
+                Err(
+                    ProviderError::Http {
+                        status: 404 | 405, ..
+                    }
+                    | ProviderError::Auth { .. },
+                ) => tracing::debug!("no answer from Ollama's native chat API, trying /v1"),
+                other => {
+                    if other.is_ok() {
+                        self.native_chat_refused.store(false, Ordering::Relaxed);
+                    }
+                    return other;
+                }
+            }
+        }
         let url = join_url(&self.api_base(), "chat/completions");
         let headers = self.build_headers(true)?;
         let ctx = ReqCtx {
@@ -1009,7 +1038,6 @@ impl LlmProvider for OpenAiProvider {
         // The error that caused the limit to be renamed.
         let mut rename_cause = None;
         let mut ignored_params;
-        let mut attempts = 0;
         let (resp, body) = loop {
             let body = self.build_request_body(&req, opts)?;
             let sent_stream_options = body.get("stream_options").is_some();
@@ -1179,6 +1207,9 @@ impl LlmProvider for OpenAiProvider {
             }
         };
 
+        if self.kind == ProviderKind::Ollama {
+            self.native_chat_refused.store(true, Ordering::Relaxed);
+        }
         let accepted_key = request_key(&req);
         if lasting != initial {
             self.accepted_options
@@ -1234,6 +1265,35 @@ impl LlmProvider for OpenAiProvider {
             .copied()
             .filter(|name| is_set(name) && reported.insert((model.to_owned(), *name)))
             .collect()
+    }
+
+    async fn model_contexts(&self, models: &[String]) -> HashMap<String, ServedContext> {
+        self.local_model_contexts(models).await
+    }
+
+    async fn loaded_models(&self) -> Result<Vec<LoadedModel>, ProviderError> {
+        if self.kind == ProviderKind::Ollama {
+            return self.ollama_loaded_models().await;
+        }
+        Ok(Vec::new())
+    }
+
+    async fn refuses_long_prompts(&self) -> bool {
+        self.kind == ProviderKind::Ollama && self.ollama_refuses_long_prompts().await
+    }
+
+    fn ignores_local_settings(&self) -> bool {
+        self.native_chat_refused.load(Ordering::Relaxed)
+    }
+
+    async fn unload_models(&self, model: Option<&str>) -> Result<Vec<String>, ProviderError> {
+        if self.kind == ProviderKind::Ollama {
+            return self.unload_ollama_models(model).await;
+        }
+        Err(ProviderError::InvalidConfig(format!(
+            "{} cannot unload models from Shale",
+            self.label()
+        )))
     }
 
     async fn health_check(&self) -> Result<bool, ProviderError> {

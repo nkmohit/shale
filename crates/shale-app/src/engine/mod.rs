@@ -22,6 +22,7 @@ mod image_metadata;
 mod images;
 mod import_export;
 mod knowledge;
+mod local_runtime;
 mod mcp;
 mod mcp_context;
 mod models;
@@ -103,6 +104,7 @@ use self::compaction::CompactionRegistry;
 use self::costs::{BudgetAlertState, CostSummaryCache};
 use self::drafts::DraftBook;
 use self::knowledge::KnowledgeIndexJobs;
+use self::local_runtime::LocalContexts;
 use self::mcp::SavedAlwaysAllow;
 use self::models::initial_model_catalog_map;
 use self::providers::{KeySaves, ProviderClientCache};
@@ -849,6 +851,7 @@ struct EngineState {
     /// Models whose server refused tools, whatever the catalogs say. Forgotten when the models
     /// are listed again or the server changes.
     tool_refusals: Mutex<HashSet<ToolRefusal>>,
+    local_contexts: Mutex<LocalContexts>,
     provider_cache: Mutex<ProviderClientCache>,
     /// Keychain accounts for which a `SaveApiKey` command is not finished yet.
     key_saves: Arc<KeySaves>,
@@ -1016,8 +1019,7 @@ impl ShaleEngine {
             preferences_loaded: AtomicBool::new(false),
             manually_renamed_conversations: Mutex::new(HashSet::new()),
             pending_message_deletions: Mutex::new(HashSet::new()),
-            deleted_messages: Mutex::new(HashSet::new()),
-            reported_semantic_fallback: Mutex::new(None),
+            local_contexts: Mutex::default(),
             budget_alert_state: Mutex::new(BudgetAlertState::default()),
             active_cost_period: Mutex::new(CostPeriod::Last30Days),
             cost_cache: Mutex::new(None),
