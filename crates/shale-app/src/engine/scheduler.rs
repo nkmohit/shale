@@ -8,7 +8,7 @@ use shale_core::{
     ConversationId, CoreEvent, CostPeriod, NotificationLevel, ProviderId, ProviderKind,
     SearchIndexStatus, WindowId,
 };
-use tokio::sync::Notify;
+use tokio::sync::{Notify, oneshot};
 use tokio_util::sync::CancellationToken;
 
 use super::*;
@@ -42,6 +42,14 @@ impl KeyedLaneMap {
         Self {
             queues: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// Number of lanes with a live worker (an idle lane removes its entry).
+    pub(super) fn lane_count(&self) -> usize {
+        self.queues
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .len()
     }
 
     pub(super) fn enqueue<F>(self: &Arc<Self>, key: LaneKey, shutdown: &CancellationToken, fut: F)
@@ -210,6 +218,12 @@ pub(super) enum BackgroundTaskKey {
     ImportAuto,
     ExportConversation(ConversationId),
     ExportArtifact(u64),
+    /// Keyed by run as well: a stopped run may still be winding down when the next one starts.
+    CompactBranch {
+        conversation_id: ConversationId,
+        run_id: u64,
+    },
+    RegenerateTitle(ConversationId),
     RefreshModels {
         provider_id: Option<ProviderId>,
         provider: ProviderKind,
@@ -239,6 +253,10 @@ impl BackgroundTaskCancel {
 
     pub(super) fn is_cancelled(&self) -> bool {
         self.flag.load(Ordering::Acquire) || self.token.is_cancelled()
+    }
+
+    pub(super) fn token(&self) -> &CancellationToken {
+        &self.token
     }
 
     pub(super) fn flag(&self) -> Arc<AtomicBool> {
@@ -412,6 +430,40 @@ impl EngineState {
         self.active_background_task_count
             .store(reg.tasks.len(), Ordering::SeqCst);
         true
+    }
+
+    /// Cancels the task running under `key` and frees the key right away, so that a new task can
+    /// start before the old one has wound down. Returns `false` if there was none.
+    pub(super) fn cancel_background_task(&self, key: BackgroundTaskKey) -> bool {
+        let Ok(mut reg) = self.background_tasks.lock() else {
+            return false;
+        };
+        let Some(entry) = reg.tasks.remove(&key) else {
+            return false;
+        };
+        entry.cancel.cancel();
+        self.active_background_task_count
+            .store(reg.tasks.len(), Ordering::SeqCst);
+        true
+    }
+
+    /// Queues `fut` on the conversation lane right away and returns a receiver for its output,
+    /// so that a longer task can use the lane for a short step. The receiver fails if the step
+    /// never finished, which happens on shutdown or a panic.
+    pub(super) fn run_conversation_step<T, F>(
+        &self,
+        conversation_id: ConversationId,
+        fut: F,
+    ) -> oneshot::Receiver<T>
+    where
+        T: Send + 'static,
+        F: Future<Output = T> + Send + 'static,
+    {
+        let (output_tx, output_rx) = oneshot::channel();
+        self.enqueue_conversation_task(conversation_id, async move {
+            let _ = output_tx.send(fut.await);
+        });
+        output_rx
     }
 
     pub(super) fn finish_background_task(&self, key: BackgroundTaskKey, generation: u64) {

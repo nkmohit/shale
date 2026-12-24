@@ -633,3 +633,128 @@ async fn e2e_gemini3_multi_round_persists_thought_signatures_across_turns() {
     handle.shutdown();
     mock_task.abort();
 }
+
+/// Issue #554: throughput covers only the time the model was streaming, so waiting for tool
+/// approval between two rounds must not lower it.
+#[tokio::test]
+async fn approval_wait_between_tool_rounds_does_not_lower_throughput() {
+    const APPROVAL_WAIT: Duration = Duration::from_millis(1_500);
+    const TOKENS_PER_ROUND: u64 = 20;
+
+    let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let addr = listener.local_addr().expect("addr");
+    let mock_task = tokio::spawn(async move {
+        let mut round = 0;
+        while let Ok((mut socket, _)) = listener.accept().await {
+            read_http_json_body(&mut socket).await;
+            let tail = if round == 0 {
+                concat!(
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_r0\",\"type\":\"function\",\"function\":{\"name\":\"fs__read_file\",\"arguments\":\"{\\\"path\\\":\\\"Cargo.toml\\\"}\"}}]},\"finish_reason\":null}]}\n\n",
+                    "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"tool_calls\"}]}\n\n",
+                )
+            } else {
+                "data: {\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
+            };
+            let text = "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"word \"}}]}\n\n";
+            let usage = format!(
+                "data: {{\"choices\":[],\"usage\":{{\"prompt_tokens\":10,\"completion_tokens\":{TOKENS_PER_ROUND}}}}}\n\ndata: [DONE]\n\n"
+            );
+            let head =
+                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+            socket.write_all(head.as_bytes()).await.expect("head");
+            for _chunk in 0..3 {
+                socket.write_all(text.as_bytes()).await.expect("text");
+                tokio::time::sleep(Duration::from_millis(60)).await;
+            }
+            socket.write_all(tail.as_bytes()).await.expect("tail");
+            socket.write_all(usage.as_bytes()).await.expect("usage");
+            round += 1;
+        }
+    });
+
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).expect("store"));
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store,
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+
+    let mut cfg = ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+    cfg.base_url = format!("http://{addr}/v1");
+    cfg.enabled = true;
+    let base_url = cfg.base_url.clone();
+    handle
+        .send(AppCommand::SaveProviderConfig { config: cfg })
+        .expect("save provider");
+    recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ProvidersUpdated { providers, .. }
+            if providers.iter().any(|p| p.base_url == base_url) =>
+        {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+    connect_mcp(&handle, &mut rx, two_tool_stdio_mcp_config("fs")).await;
+
+    let conv_id = ConversationId::new();
+    handle
+        .send(AppCommand::SendMessage {
+            conversation_id: conv_id,
+            parent_id: None,
+            content: "Read Cargo.toml".into(),
+            attachments: Vec::new(),
+            provider_id: None,
+            provider: ProviderKind::OpenAiCompatible,
+            model_id: "local-model".into(),
+            params: ModelParams::default(),
+            use_knowledge: false,
+        })
+        .expect("send turn");
+
+    let (message_id, tool_call_id) = recv_until(&mut rx, Duration::from_secs(15), |ev| match ev {
+        CoreEvent::ToolApprovalRequested {
+            message_id,
+            tool_call,
+            ..
+        } => Some((message_id, tool_call.id)),
+        CoreEvent::StreamError { error, .. } => panic!("stream error: {error}"),
+        _ => None,
+    })
+    .await;
+    tokio::time::sleep(APPROVAL_WAIT).await;
+    handle
+        .send(AppCommand::ApproveToolCall {
+            conversation_id: conv_id,
+            message_id,
+            tool_call_id,
+        })
+        .expect("approve");
+
+    let latency = recv_until(&mut rx, Duration::from_secs(15), |ev| match ev {
+        CoreEvent::StreamFinished {
+            status: MessageStatus::Complete,
+            latency,
+            ..
+        } => Some(latency.expect("latency")),
+        CoreEvent::StreamError { error, .. } => panic!("stream error: {error}"),
+        _ => None,
+    })
+    .await;
+
+    // The turn's duration still includes the wait, its throughput does not.
+    let wait_ms = APPROVAL_WAIT.as_millis() as u64;
+    assert!(latency.total_ms >= latency.ttft_ms + wait_ms, "{latency:?}");
+    let with_wait =
+        (2 * TOKENS_PER_ROUND) as f64 * 1000.0 / (latency.total_ms - latency.ttft_ms) as f64;
+    assert!(
+        latency.tokens_per_sec > 2.0 * with_wait,
+        "{latency:?} must exceed the rate over the whole turn ({with_wait:.1})"
+    );
+
+    handle.shutdown();
+    mock_task.abort();
+}

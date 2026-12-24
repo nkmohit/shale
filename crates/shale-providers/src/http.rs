@@ -6,8 +6,7 @@
 //! starts once headers have arrived.
 
 use std::collections::VecDeque;
-use std::io;
-use std::net::{IpAddr, SocketAddr};
+use std::net::IpAddr;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, OnceLock};
@@ -15,14 +14,18 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use futures::{Stream, StreamExt};
-use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use reqwest::dns::Resolve;
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue, RETRY_AFTER};
 use shale_core::provider::{ProviderKind, SecretKey};
+use shale_net::{
+    DnsPolicy, DnsProxyGuard, PreflightError, ProxyCheck, SystemDnsResolver, SystemProxySnapshot,
+    ValidatingDnsResolver, authority_has_at, has_control_chars, is_blocked_host,
+    is_loopback_host_name, is_loopback_ip, is_private_ip, proxy_host,
+};
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
 use crate::error::{ProviderError, from_reqwest, redact, status_error};
-use crate::proxy_dns::{DnsProxyGuard, PreflightError, ProxyCheck, SystemProxySnapshot};
 use crate::sse::{SseEvent, SseParser};
 use crate::traits::{PartStream, StreamPart};
 
@@ -55,50 +58,6 @@ pub(crate) enum HostClass {
     Public,
 }
 
-/// Connect-time IP validation policy enforced by [`ValidatingDnsResolver`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub enum DnsPolicy {
-    /// Allow only globally routable public IPs: blocks metadata/special-use
-    /// ranges ([`is_blocked_ip`]), RFC 1918 / ULA private IPs ([`is_private_ip`]),
-    /// and loopback IPs ([`is_loopback_ip`]).
-    ///
-    /// Used for cloud provider endpoints and remote release update checks.
-    PublicOnly,
-    /// Allow only loopback IPs (`127.0.0.0/8`, `::1`, `::ffff:127.0.0.0/104`).
-    ///
-    /// Used for explicit loopback URLs (local discovery, loopback mocks,
-    /// `http://localhost:...`).
-    LoopbackOnly,
-    /// Allow loopback and private LAN IPs (`10/8`, `172.16/12`, `192.168/16`,
-    /// `fc00::/7` excluding `fd00:ec2::/32`), while blocking public IPs and all
-    /// metadata/special-use ranges ([`is_blocked_ip`]).
-    ///
-    /// Used for local providers (Ollama / LM Studio) on LAN networks.
-    LocalNetwork,
-    /// Allow private LAN and public IPs while blocking loopback and all
-    /// metadata/special-use ranges ([`is_blocked_ip`]).
-    ///
-    /// Used for explicit `https://` private/LAN custom endpoints on non-local
-    /// providers.
-    PrivateOrPublic,
-}
-
-impl DnsPolicy {
-    /// Returns `true` if `ip` is permitted by this connect-time DNS policy.
-    #[must_use]
-    pub fn allows(self, ip: IpAddr) -> bool {
-        if is_blocked_ip(ip) {
-            return false;
-        }
-        match self {
-            Self::PublicOnly => !is_loopback_ip(ip) && !is_private_ip(ip),
-            Self::LoopbackOnly => is_loopback_ip(ip),
-            Self::LocalNetwork => is_loopback_ip(ip) || is_private_ip(ip),
-            Self::PrivateOrPublic => !is_loopback_ip(ip),
-        }
-    }
-}
-
 /// A validated, normalized (no trailing `/`) base URL.
 #[derive(Debug, Clone)]
 pub(crate) struct BaseUrl {
@@ -128,211 +87,16 @@ impl BaseUrl {
     }
 }
 
-fn has_control_chars(s: &str) -> bool {
-    s.bytes().any(|b| b < 0x20 || b == 0x7f)
-}
-
-fn authority_has_at(raw: &str) -> bool {
-    let Some((_, rest)) = raw.split_once("://") else {
-        return false;
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
-    authority.contains('@')
-}
-
-/// Returns `true` if `ip` is a loopback address (`127.0.0.0/8`, `::1`, or
-/// IPv4-mapped `::ffff:127.0.0.0/104`).
-#[must_use]
-pub fn is_loopback_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => v4.is_loopback(),
-        IpAddr::V6(v6) => {
-            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
-        }
-    }
-}
-
-/// Returns `true` if `ip` belongs to an unconditionally blocked metadata,
-/// link-local, unspecified/"this network", shared/CGNAT, multicast, reserved,
-/// broadcast, deprecated IPv4-compatible IPv6, or IPv6 transition range.
-///
-/// IPv6 loopback (`::1`) and IPv4-mapped loopback (`::ffff:127.0.0.1`) return
-/// `false` here so loopback-allowed clients can explicitly permit them via
-/// [`DnsPolicy::LoopbackOnly`] or [`DnsPolicy::LocalNetwork`], while
-/// [`DnsPolicy::PublicOnly`] and [`DnsPolicy::PrivateOrPublic`] block them.
-#[must_use]
-pub fn is_blocked_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let octets = v4.octets();
-            // 0.0.0.0/8 ("this network"), 169.254.0.0/16 (link-local / IMDS),
-            // 100.64.0.0/10 (RFC 6598 CGNAT / Alibaba Cloud IMDS),
-            // 224.0.0.0/4 (multicast), 240.0.0.0/4 (reserved + broadcast).
-            octets[0] == 0
-                || v4.is_link_local()
-                || (octets[0] == 100 && (octets[1] & 0xc0) == 64)
-                || v4.is_broadcast()
-                || v4.is_multicast()
-                || octets[0] >= 240
-        }
-        IpAddr::V6(v6) => {
-            // Explicitly preserve IPv6 loopback (`::1`) before inspecting
-            // `to_ipv4()`, which maps `::1` to `0.0.0.1`.
-            if v6.is_loopback() {
-                return false;
-            }
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_blocked_ip(IpAddr::V4(v4));
-            }
-            // Deprecated IPv4-compatible IPv6 (`::a.b.c.d`, including `::`).
-            if v6.to_ipv4().is_some() {
-                return true;
-            }
-            let segs = v6.segments();
-            // Unspecified (`::`), link-local (`fe80::/10`), multicast (`ff00::/8`),
-            // AWS EC2 IPv6 IMDS/DNS (`fd00:ec2::/32`),
-            // NAT64 (`64:ff9b::/96` and `64:ff9b:1::/48`),
-            // 6to4 (`2002::/16`), Teredo (`2001:0000::/32`).
-            v6.is_unspecified()
-                || (segs[0] & 0xffc0) == 0xfe80
-                || v6.is_multicast()
-                || (segs[0] == 0xfd00 && segs[1] == 0x0ec2)
-                || (segs[0] == 0x0064
-                    && segs[1] == 0xff9b
-                    && segs[2] == 0
-                    && segs[3] == 0
-                    && segs[4] == 0
-                    && segs[5] == 0)
-                || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001)
-                || segs[0] == 0x2002
-                || (segs[0] == 0x2001 && segs[1] == 0x0000)
-        }
-    }
-}
-
-/// Returns `true` if `ip` is a non-blocked RFC 1918 IPv4 address (direct or
-/// IPv4-mapped IPv6) or IPv6 Unique Local Address (`fc00::/7`, excluding the
-/// unconditionally blocked AWS EC2 IMDS range `fd00:ec2::/32`).
-#[must_use]
-pub fn is_private_ip(ip: IpAddr) -> bool {
-    if is_blocked_ip(ip) {
-        return false;
-    }
-    match ip {
-        IpAddr::V4(v4) => v4.is_private(),
-        IpAddr::V6(v6) => {
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return v4.is_private();
-            }
-            (v6.segments()[0] & 0xfe00) == 0xfc00
-        }
-    }
-}
-
-/// Default system DNS resolver backed by `tokio::net::lookup_host`.
-struct SystemDnsResolver;
-
-impl Resolve for SystemDnsResolver {
-    fn resolve(&self, name: Name) -> Resolving {
-        let host = name.as_str().to_owned();
-        Box::pin(async move {
-            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
-                .await
-                .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)?
-                .collect();
-            Ok(Box::new(addrs.into_iter()) as Addrs)
-        })
-    }
-}
-
-/// Connect-time DNS resolver that validates every resolved IP address against a
-/// [`DnsPolicy`] before handing the pinned `SocketAddr`s to `reqwest`,
-/// preventing DNS-based SSRF and DNS rebinding.
-pub struct ValidatingDnsResolver {
-    inner: Arc<dyn Resolve>,
-    policy: DnsPolicy,
-}
-
-impl ValidatingDnsResolver {
-    /// Creates a validating resolver backed by the OS DNS resolver.
-    #[must_use]
-    pub fn new(policy: DnsPolicy) -> Self {
-        Self {
-            inner: Arc::new(SystemDnsResolver),
-            policy,
-        }
-    }
-
-    /// Wraps a custom [`Resolve`] implementation (useful for testing).
-    #[must_use]
-    pub fn with_resolver(inner: Arc<dyn Resolve>, policy: DnsPolicy) -> Self {
-        Self { inner, policy }
-    }
-
-    /// Returns the active [`DnsPolicy`] enforced by this resolver.
-    #[must_use]
-    pub const fn policy(&self) -> DnsPolicy {
-        self.policy
-    }
-}
-
-impl Resolve for ValidatingDnsResolver {
-    fn resolve(&self, name: Name) -> Resolving {
-        let inner = Arc::clone(&self.inner);
-        let policy = self.policy;
-        Box::pin(async move {
-            let resolved = inner.resolve(name).await?;
-            let addrs: Vec<SocketAddr> = resolved.collect();
-            if addrs.is_empty() {
-                return Err(Box::new(io::Error::new(
-                    io::ErrorKind::AddrNotAvailable,
-                    "DNS resolution returned no addresses",
-                ))
-                    as Box<dyn std::error::Error + Send + Sync>);
-            }
-            for addr in &addrs {
-                let ip = addr.ip();
-                if !policy.allows(ip) {
-                    return Err(Box::new(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        format!("resolved IP `{ip}` is blocked by SSRF policy ({policy:?})"),
-                    ))
-                        as Box<dyn std::error::Error + Send + Sync>);
-                }
-            }
-            Ok(Box::new(addrs.into_iter()) as Addrs)
-        })
-    }
-}
-
-pub(crate) fn is_blocked_host(url: &Url) -> bool {
-    match url.host() {
-        Some(url::Host::Ipv4(ip)) => is_blocked_ip(IpAddr::V4(ip)),
-        Some(url::Host::Ipv6(ip)) => is_blocked_ip(IpAddr::V6(ip)),
-        Some(url::Host::Domain(d)) => {
-            let norm = d.trim_end_matches('.').to_ascii_lowercase();
-            matches!(
-                norm.as_str(),
-                "metadata.google.internal"
-                    | "metadata.goog"
-                    | "metadata.aws.internal"
-                    | "instance-data"
-                    | "169.254.169.254"
-            )
-        }
-        None => true,
-    }
-}
-
 pub(crate) fn classify_host(url: &Url) -> HostClass {
     match url.host() {
         Some(url::Host::Ipv4(ip)) => classify_ip(IpAddr::V4(ip)),
         Some(url::Host::Ipv6(ip)) => classify_ip(IpAddr::V6(ip)),
         Some(url::Host::Domain(d)) => {
+            if is_loopback_host_name(d) {
+                return HostClass::Loopback;
+            }
             let d = d.trim_end_matches('.').to_ascii_lowercase();
-            if d == "localhost" || d.ends_with(".localhost") {
-                HostClass::Loopback
-            } else if d.ends_with(".local") || d.ends_with(".lan") || !d.contains('.') {
+            if d.ends_with(".local") || d.ends_with(".lan") || !d.contains('.') {
                 HostClass::Private
             } else {
                 HostClass::Public
@@ -442,7 +206,10 @@ pub(crate) fn validate_base_url(
 pub(crate) enum ProxyMode {
     Direct,
     System(SystemProxySnapshot),
-    Explicit(reqwest::Proxy),
+    Explicit {
+        proxy: reqwest::Proxy,
+        host: Option<String>,
+    },
 }
 
 impl ProxyMode {
@@ -463,7 +230,10 @@ impl ProxyMode {
     pub(crate) fn explicit(raw: &str) -> Result<Self, ProviderError> {
         let proxy = reqwest::Proxy::all(raw)
             .map_err(|_| ProviderError::InvalidConfig("proxy URL is not valid".to_owned()))?;
-        Ok(Self::Explicit(proxy))
+        Ok(Self::Explicit {
+            proxy,
+            host: proxy_host(raw),
+        })
     }
 }
 
@@ -476,6 +246,10 @@ impl ProxyMode {
 #[derive(Clone)]
 pub(crate) struct HardenedClient {
     client: reqwest::Client,
+    /// Sends the proxied requests when the proxy is configured by name. Only
+    /// this client's resolver accepts the proxy's hostname on loopback or a
+    /// private address, so a direct request to that hostname stays restricted.
+    proxied_client: Option<reqwest::Client>,
     guard: DnsProxyGuard,
     /// Bounds proxied target DNS. Total request timeout when the client has
     /// one, otherwise the connect timeout.
@@ -602,7 +376,11 @@ impl HardenedClient {
                 .await
                 .map_err(HttpSendError::Preflight)?;
         }
-        self.client
+        let client = match &self.proxied_client {
+            Some(proxied) if self.guard.is_proxied(request.url()) => proxied,
+            _ => &self.client,
+        };
+        client
             .execute(request)
             .await
             .map_err(HttpSendError::Transport)
@@ -840,35 +618,39 @@ pub(crate) fn build_hardened_client(
         Some(resolver) => resolver,
         None => Arc::new(SystemDnsResolver),
     };
-    let validating = Arc::new(ValidatingDnsResolver::with_resolver(inner, policy));
-    let mut builder = reqwest::Client::builder()
-        .connect_timeout(connect_timeout)
-        .redirect(reqwest::redirect::Policy::none())
-        .dns_resolver(Arc::clone(&validating))
-        .user_agent(concat!("Shale/", env!("CARGO_PKG_VERSION")));
-    if let Some(timeout) = total_timeout {
-        builder = builder.timeout(timeout);
-    }
     let check = match &mode {
-        ProxyMode::Direct => {
-            builder = builder.no_proxy();
-            ProxyCheck::Never
-        }
+        ProxyMode::Direct => ProxyCheck::Never,
         ProxyMode::System(snapshot) => ProxyCheck::System(snapshot.clone()),
-        ProxyMode::Explicit(proxy) => {
-            builder = builder.proxy(proxy.clone());
-            ProxyCheck::Always
-        }
+        ProxyMode::Explicit { host, .. } => ProxyCheck::Always {
+            proxy_host: host.clone(),
+        },
     };
-    let client = builder.build().map_err(|err| {
-        ProviderError::InvalidConfig(format!(
-            "failed to build HTTP client: {}",
-            err.without_url()
-        ))
-    })?;
+    let guard = DnsProxyGuard::new(inner, policy, check);
+    let build = |resolver: Arc<ValidatingDnsResolver>| {
+        let mut builder = reqwest::Client::builder()
+            .connect_timeout(connect_timeout)
+            .redirect(reqwest::redirect::Policy::none())
+            .dns_resolver(resolver)
+            .user_agent(concat!("Shale/", env!("CARGO_PKG_VERSION")));
+        if let Some(timeout) = total_timeout {
+            builder = builder.timeout(timeout);
+        }
+        match &mode {
+            ProxyMode::Direct => builder = builder.no_proxy(),
+            ProxyMode::System(_) => {}
+            ProxyMode::Explicit { proxy, .. } => builder = builder.proxy(proxy.clone()),
+        }
+        builder.build().map_err(|err| {
+            ProviderError::InvalidConfig(format!(
+                "failed to build HTTP client: {}",
+                err.without_url()
+            ))
+        })
+    };
     Ok(HardenedClient {
-        client,
-        guard: DnsProxyGuard::new(validating, check),
+        client: build(guard.target_resolver())?,
+        proxied_client: guard.proxy_resolver().map(build).transpose()?,
+        guard,
         dns_timeout: total_timeout.unwrap_or(connect_timeout),
     })
 }
@@ -1751,6 +1533,10 @@ pub(crate) fn with_api_version(base: &str, version: &str) -> String {
 
 #[cfg(test)]
 mod tests {
+    use std::net::SocketAddr;
+
+    use reqwest::dns::{Addrs, Name, Resolving};
+
     use super::*;
 
     #[test]
@@ -2233,13 +2019,8 @@ mod tests {
             )],
             calls: Arc::clone(&calls),
         });
-        let snapshot = crate::proxy_dns::SystemProxySnapshot::from_values(
-            "",
-            "http://127.0.0.1:9",
-            "",
-            "",
-            false,
-        );
+        let snapshot =
+            shale_net::SystemProxySnapshot::from_values("", "http://127.0.0.1:9", "", "", false);
         let client = build_hardened_client(
             ProxyMode::System(snapshot),
             Some(Duration::from_secs(1)),
@@ -2278,6 +2059,54 @@ mod tests {
         assert_eq!(quiet.load(Ordering::SeqCst), 0);
     }
 
+    #[tokio::test]
+    async fn direct_request_to_the_proxy_hostname_keeps_the_target_policy() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind canary");
+        let port = listener.local_addr().expect("canary addr").port();
+        // `NO_PROXY` sends this target straight to the host that also runs the
+        // proxy, so the proxy's exemption must not apply.
+        let snapshot = shale_net::SystemProxySnapshot::from_values(
+            "",
+            &format!("http://gateway.example.com:{port}"),
+            "",
+            "gateway.example.com",
+            false,
+        );
+        let client = build_hardened_client(
+            ProxyMode::System(snapshot),
+            Some(Duration::from_secs(2)),
+            Duration::from_secs(2),
+            DnsPolicy::PublicOnly,
+            Some(Arc::new(FixedResolver {
+                addrs: vec![SocketAddr::new(
+                    IpAddr::V4(std::net::Ipv4Addr::LOCALHOST),
+                    0,
+                )],
+                calls: Arc::new(std::sync::atomic::AtomicUsize::new(0)),
+            })),
+        )
+        .expect("client");
+        assert!(client.proxied_client.is_some());
+
+        let err = client
+            .get(format!("https://gateway.example.com:{port}/v1"))
+            .send()
+            .await
+            .expect_err("loopback target");
+        assert!(
+            format!("{err:?}").contains("blocked by SSRF policy"),
+            "{err:?}"
+        );
+        assert!(
+            tokio::time::timeout(Duration::from_millis(50), listener.accept())
+                .await
+                .is_err(),
+            "blocked target was dialled"
+        );
+    }
+
     struct HangResolver;
 
     impl Resolve for HangResolver {
@@ -2288,13 +2117,8 @@ mod tests {
 
     #[tokio::test]
     async fn preflight_uses_the_client_timeout_when_dns_stalls() {
-        let snapshot = crate::proxy_dns::SystemProxySnapshot::from_values(
-            "",
-            "http://127.0.0.1:9",
-            "",
-            "",
-            false,
-        );
+        let snapshot =
+            shale_net::SystemProxySnapshot::from_values("", "http://127.0.0.1:9", "", "", false);
         let client = build_hardened_client(
             ProxyMode::System(snapshot),
             Some(Duration::from_millis(40)),
@@ -2307,7 +2131,7 @@ mod tests {
         let started = tokio::time::Instant::now();
         let err = client.preflight(&url).await.expect_err("stalled DNS");
         assert!(
-            matches!(err, crate::proxy_dns::PreflightError::TimedOut { .. }),
+            matches!(err, shale_net::PreflightError::TimedOut { .. }),
             "unexpected error: {err}"
         );
         assert!(started.elapsed() < Duration::from_millis(500));
@@ -2486,13 +2310,8 @@ mod tests {
 
         // 1. Proxied DNS preflight respects per-request `.timeout(...)` even when the
         //    shared client itself has no total timeout and a long connect timeout.
-        let snapshot = crate::proxy_dns::SystemProxySnapshot::from_values(
-            "",
-            "http://127.0.0.1:9",
-            "",
-            "",
-            false,
-        );
+        let snapshot =
+            shale_net::SystemProxySnapshot::from_values("", "http://127.0.0.1:9", "", "", false);
         let proxied_client = build_hardened_client(
             ProxyMode::System(snapshot),
             None,
@@ -2512,7 +2331,7 @@ mod tests {
         assert!(
             matches!(
                 err,
-                HttpSendError::Preflight(crate::proxy_dns::PreflightError::TimedOut { timeout })
+                HttpSendError::Preflight(shale_net::PreflightError::TimedOut { timeout })
                     if timeout == Duration::from_millis(50)
             ),
             "expected preflight timeout with 50ms budget, got {err:?}"

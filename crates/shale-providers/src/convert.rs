@@ -45,11 +45,111 @@ pub(crate) fn next_synthetic_call_id() -> String {
 /// Strict allowlist of inline image MIME types accepted in vision payloads.
 pub const ALLOWED_IMAGE_MIMES: &[&str] = &["image/png", "image/jpeg", "image/webp", "image/gif"];
 
-/// Maximum decoded byte size of a single inline image attachment (20 MiB).
-pub const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+/// Largest decoded image Shale sends to any provider (20 MiB). [`image_limits`]
+/// gives the often lower limit of a specific provider.
+pub use shale_core::MAX_IMAGE_BYTES;
 
 /// Maximum base64-encoded length corresponding to [`MAX_IMAGE_BYTES`].
 pub const MAX_IMAGE_BASE64_BYTES: usize = MAX_IMAGE_BYTES.div_ceil(3) * 4;
+
+/// What a provider accepts for one inline image.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ImageLimits {
+    /// Maximum size in decoded bytes. Providers that document a base64-encoded
+    /// limit are converted here (`encoded / 4 * 3`).
+    pub max_bytes: usize,
+    /// Maximum width and height in pixels, when the provider documents one.
+    pub max_dimension: Option<u32>,
+    /// Maximum number of 32x32 px patches, when the provider documents one. Partly
+    /// covered patches count in full.
+    pub max_patches: Option<u32>,
+    /// Image types the provider reads. Other types have to be converted first.
+    pub mime_types: &'static [&'static str],
+}
+
+impl ImageLimits {
+    /// Whether an image of `width` x `height` pixels is within the pixel limits.
+    #[must_use]
+    pub fn allows_dimensions(&self, width: u32, height: u32) -> bool {
+        const PATCH_SIDE: u32 = 32;
+        let patches =
+            u64::from(width.div_ceil(PATCH_SIDE)) * u64::from(height.div_ceil(PATCH_SIDE));
+        self.max_dimension
+            .is_none_or(|max| width.max(height) <= max)
+            && self.max_patches.is_none_or(|max| patches <= u64::from(max))
+    }
+}
+
+/// OpenAI rejects a larger image instead of resizing it when a request sets no
+/// `detail`, at least for `gpt-6-astra` and the `gpt-5.6` models:
+/// <https://developers.openai.com/api/docs/guides/images-vision#image-input-requirements>
+const OPENAI_MAX_PATCHES: u32 = 30_000;
+
+/// The types every supported provider reads. GIF is not among them: Gemini, LM Studio
+/// and several OpenAI-compatible hosts do not list it, and OpenAI takes only GIFs that
+/// are not animated.
+const STILL_IMAGE_MIMES: &[&str] = &["image/png", "image/jpeg", "image/webp"];
+
+/// The strictest documented limits, which fit every supported provider. Local and
+/// compatible servers can still set lower limits of their own.
+///
+/// A conversation can switch provider on any turn and replays its images each time,
+/// so new attachments are fitted to these limits before they are stored.
+pub const PORTABLE_IMAGE_LIMITS: ImageLimits = image_limits(ProviderKind::OpenRouter);
+
+/// Documented per-image limits of `kind`.
+#[must_use]
+pub const fn image_limits(kind: ProviderKind) -> ImageLimits {
+    match kind {
+        // 10 MB base64-encoded and 8000x8000 px per image:
+        // https://platform.claude.com/docs/en/build-with-claude/vision#request-limits
+        ProviderKind::Anthropic => ImageLimits {
+            max_bytes: 10_000_000 / 4 * 3,
+            max_dimension: Some(8_000),
+            max_patches: None,
+            // Of an animated GIF, only the first frame is used.
+            mime_types: ALLOWED_IMAGE_MIMES,
+        },
+        // OpenRouter picks the upstream itself and documents no limit of its own. The
+        // strictest known upstream is Claude on Amazon Bedrock: 5 MB base64-encoded.
+        // It also routes to OpenAI, so the patch limit applies too.
+        // It lists GIF, but upstreams such as Gemini do not take it:
+        // https://openrouter.ai/docs/guides/overview/multimodal/image-understanding
+        ProviderKind::OpenRouter => ImageLimits {
+            max_bytes: 5_000_000 / 4 * 3,
+            max_dimension: Some(8_000),
+            max_patches: Some(OPENAI_MAX_PATCHES),
+            mime_types: STILL_IMAGE_MIMES,
+        },
+        // Gemini documents no per-image limit, but caps a request with inline data at
+        // 20 MB. 14 MB is about 18.7 MB encoded, which leaves room for the prompt. It reads
+        // PNG, JPEG, WebP, HEIC and HEIF:
+        // https://ai.google.dev/gemini-api/docs/image-understanding
+        ProviderKind::Google => ImageLimits {
+            max_bytes: 14_000_000,
+            max_dimension: None,
+            max_patches: None,
+            mime_types: STILL_IMAGE_MIMES,
+        },
+        // OpenAI allows 512 MB per request, so Shale's own byte cap applies, and limits
+        // the patches per image. Compatible hosts can serve OpenAI models too. Local
+        // servers document no limits. Image types are documented at
+        // https://developers.openai.com/api/docs/guides/images-vision and
+        // https://lmstudio.ai/docs/typescript/llm-prediction/image-input
+        ProviderKind::OpenAi | ProviderKind::OpenAiCompatible => ImageLimits {
+            max_bytes: MAX_IMAGE_BYTES,
+            max_dimension: None,
+            max_patches: Some(OPENAI_MAX_PATCHES),
+            mime_types: STILL_IMAGE_MIMES,
+        },
+        ProviderKind::Ollama | ProviderKind::LmStudio => ImageLimits {
+            max_bytes: MAX_IMAGE_BYTES,
+            max_dimension: None,
+            max_patches: None,
+            mime_types: STILL_IMAGE_MIMES,
+        },
+    }
+}
 
 /// Maximum decoded size of a text attachment inlined into a prompt (512 KiB).
 pub const MAX_INLINE_TEXT_BYTES: usize = 512 * 1024;
@@ -161,12 +261,17 @@ fn canonical_image_mime(raw: &str) -> Option<&'static str> {
 
 /// Validates and extracts inline image data for image attachments carrying base64 data.
 ///
-/// Enforces [`ALLOWED_IMAGE_MIMES`], [`MAX_IMAGE_BYTES`], and valid base64 encoding.
+/// Enforces [`ALLOWED_IMAGE_MIMES`], the byte limit of `provider`, and valid base64
+/// encoding. The returned MIME type comes from the image bytes when they are
+/// recognized, because providers reject a declared type that does not match.
 ///
 /// # Errors
 /// Returns [`ProviderError::InvalidConfig`] if an image attachment has a disallowed
-/// MIME type, exceeds 20 MiB, or carries malformed base64 data.
-pub(crate) fn inline_image(att: &Attachment) -> Result<Option<InlineImage<'_>>, ProviderError> {
+/// MIME type, exceeds the provider's limit, or carries malformed base64 data.
+pub(crate) fn inline_image(
+    att: &Attachment,
+    provider: ProviderKind,
+) -> Result<Option<InlineImage<'_>>, ProviderError> {
     if att.kind != AttachmentKind::Image {
         return Ok(None);
     }
@@ -176,19 +281,24 @@ pub(crate) fn inline_image(att: &Attachment) -> Result<Option<InlineImage<'_>>, 
     if data.is_empty() {
         return Ok(None);
     }
-    let Some(mime) = canonical_image_mime(&att.mime_type) else {
+    let Some(declared_mime) = canonical_image_mime(&att.mime_type) else {
         return Err(ProviderError::InvalidConfig(format!(
             "unsupported image MIME type `{}` (allowed: {})",
             sanitize_label(&att.mime_type),
             ALLOWED_IMAGE_MIMES.join(", ")
         )));
     };
-    if att.size_bytes > MAX_IMAGE_BYTES as u64 || data.len() > MAX_IMAGE_BASE64_BYTES {
-        return Err(ProviderError::InvalidConfig(format!(
-            "image attachment `{}` exceeds the {} MiB limit",
+    let max_bytes = image_limits(provider).max_bytes;
+    let too_large = || {
+        ProviderError::InvalidConfig(format!(
+            "image attachment `{}` exceeds the {:.1} MB limit for {}",
             sanitize_label(&att.name),
-            MAX_IMAGE_BYTES / (1024 * 1024)
-        )));
+            max_bytes as f64 / 1_000_000.0,
+            provider.display_name()
+        ))
+    };
+    if att.size_bytes > max_bytes as u64 || data.len() > max_bytes.div_ceil(3) * 4 {
+        return Err(too_large());
     }
     if data
         .bytes()
@@ -207,15 +317,11 @@ pub(crate) fn inline_image(att: &Attachment) -> Result<Option<InlineImage<'_>>, 
                 sanitize_label(&att.name)
             ))
         })?;
-    if decoded.len() > MAX_IMAGE_BYTES {
-        return Err(ProviderError::InvalidConfig(format!(
-            "image attachment `{}` exceeds the {} MiB limit",
-            sanitize_label(&att.name),
-            MAX_IMAGE_BYTES / (1024 * 1024)
-        )));
+    if decoded.len() > max_bytes {
+        return Err(too_large());
     }
     Ok(Some(InlineImage {
-        mime_type: mime,
+        mime_type: shale_core::sniff_image_mime(&decoded).unwrap_or(declared_mime),
         data_base64: data,
     }))
 }

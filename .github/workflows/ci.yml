@@ -344,6 +344,9 @@ jobs:
       - name: Run memory & WAL soak smoke (50 cycles)
         run: cargo run --release -p shale-bench --locked -- soak --cycles 50 --warmup 10 --fail-on-budget
 
+      - name: Run engine registry leak soak (100 cycles)
+        run: cargo run --release -p shale-bench --locked -- soak --engine --cycles 100 --warmup 40 --fail-on-budget
+
       # release.yml packages only tags and manual runs, so check the scripts here too.
       # LICENSE stands in for the generated THIRD_PARTY_LICENSES file.
       - name: Check Linux tarball and AppImage packaging

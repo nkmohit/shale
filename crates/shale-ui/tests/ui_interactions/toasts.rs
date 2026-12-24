@@ -247,7 +247,7 @@ fn settings_refresh_models_toast_resolves_on_models_updated_and_on_error(cx: &mu
                 provider_kind: ProviderKind::OpenAi,
                 context_window: 128_000,
                 max_output_tokens: 4_096,
-                supports_vision: false,
+                supports_vision: Some(false),
                 supports_tools: true,
                 supports_reasoning: false,
                 pricing: None,

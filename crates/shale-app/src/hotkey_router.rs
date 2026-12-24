@@ -163,6 +163,7 @@ mod tests {
     use std::sync::atomic::AtomicU64;
     use std::time::Duration;
 
+    use gpui_kit::component::ActiveTheme as _;
     use gpui_kit::{AppContext as _, TestAppContext, WindowOptions};
     use shale_app::{
         HotkeyDaemon, MockHotkeyBackend, MockHotkeyController, Platform, QUICK_ASK_SHORTCUT_ID,
@@ -353,6 +354,22 @@ mod tests {
         harness.press_quick_ask(cx);
         assert!(quick_ask_open(&second, cx));
         assert!(!quick_ask_open(&third, cx));
+    }
+
+    /// The theme is app-wide, so the production window loop must not reset it (#549).
+    #[gpui::test]
+    fn secondary_window_keeps_the_current_theme(cx: &mut TestAppContext) {
+        let harness = Harness::new(cx);
+        cx.update(|cx| {
+            // The primary window starts dark, so light can only survive if it is inherited.
+            assert!(cx.theme().is_dark());
+            shale_ui::theme::apply_shale_light(cx);
+            assert!(!cx.theme().is_dark());
+        });
+
+        harness.open_secondary(cx);
+
+        cx.update(|cx| assert!(!cx.theme().is_dark()));
     }
 
     #[gpui::test]

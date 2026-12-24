@@ -355,7 +355,10 @@ async fn content_filter_with_tool_fragments_is_not_a_tool_call_finish() {
     let base = spawn_mock(app).await;
     let got = collect(ProviderKind::OpenAi, format!("{base}/v1"), "gpt-4.1").await;
 
-    assert_eq!(got.finish, Some(FinishReason::ContentFilter));
+    assert_eq!(
+        got.finish,
+        Some(FinishReason::ContentFilter("content_filter".into()))
+    );
     assert_eq!(got.calls.len(), 1);
     assert_eq!(got.calls[0].1, json!({"path": "notes.txt"}));
 }
@@ -387,7 +390,10 @@ async fn anthropic_refusal_with_tool_use_stays_content_filter() {
     )
     .await;
 
-    assert_eq!(got.finish, Some(FinishReason::ContentFilter));
+    assert_eq!(
+        got.finish,
+        Some(FinishReason::ContentFilter("refusal".into()))
+    );
     assert_eq!(
         got.calls,
         vec![("write_file".into(), json!({"path": "notes.txt"}))]
@@ -413,7 +419,10 @@ async fn gemini_safety_in_a_later_chunk_stays_content_filter() {
     )
     .await;
 
-    assert_eq!(got.finish, Some(FinishReason::ContentFilter));
+    assert_eq!(
+        got.finish,
+        Some(FinishReason::ContentFilter("SAFETY".into()))
+    );
     assert_eq!(
         got.calls,
         vec![("write_file".into(), json!({"path": "notes.txt"}))]

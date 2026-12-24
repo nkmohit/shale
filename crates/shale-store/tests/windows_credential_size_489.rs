@@ -8,7 +8,10 @@
 //!
 //! `keyring`'s credential builder is process-global, so these tests live in their own
 //! binary and install an in-process one: the real OS keychain is never touched.
-#![cfg(feature = "system-keyring")]
+#![cfg(all(
+    feature = "system-keyring",
+    not(any(target_os = "linux", target_os = "freebsd"))
+))]
 
 use std::any::Any;
 use std::collections::HashMap;

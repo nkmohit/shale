@@ -1,10 +1,9 @@
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use chrono::Utc;
 use shale_core::{
-    AppPreferences, AssistantPreset, CoreEvent, CostPeriod, NotificationLevel, PresetId,
-    PromptImportMode, PromptLibrary, PromptTemplate, SpendGuardrail, SpendScope, UpdateCheckStatus,
+    AppPreferences, AssistantPreset, CoreEvent, NotificationLevel, PresetId, PromptImportMode,
+    PromptLibrary, PromptTemplate, SpendGuardrail, SpendScope, UpdateCheckStatus,
     import_zed_theme_json,
 };
 use shale_providers::{UpdateChecker, UpdateStatus};
@@ -106,17 +105,31 @@ pub(super) async fn handle_save_preferences(
     let store = Arc::clone(&state.store);
     let to_save = preferences.clone();
     let result = tokio::task::spawn_blocking(move || {
-        store.set_setting_json(PREFERENCES_SETTING_KEY, &to_save)
+        let previous_embeddings = store
+            .get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)
+            .ok()
+            .flatten()
+            .unwrap_or_default()
+            .knowledge_embeddings;
+        store.set_setting_json(PREFERENCES_SETTING_KEY, &to_save)?;
+        Ok::<_, shale_store::StoreError>(previous_embeddings != to_save.knowledge_embeddings)
     })
     .await
     .map_err(|err| err.to_string())
     .and_then(|written| written.map_err(|err| err.to_string()));
     match result {
-        Ok(()) => {
+        Ok(embeddings_changed) => {
             state.set_cached_preferences(&preferences);
             state.adopt_always_allow_preferences(&preferences);
             state.emit(CoreEvent::PreferencesLoaded { preferences });
             state.reevaluate_monthly_spend_guardrail_from_cache();
+            if embeddings_changed {
+                // Folder cards show coverage for the configured embedding model.
+                let s = Arc::clone(state);
+                state.enqueue_lane(LaneKey::Knowledge, async move {
+                    s.emit_knowledge_folders_updated().await;
+                });
+            }
         }
         Err(err) => {
             state.report_persistence_error("Failed to persist preferences", err);
@@ -278,19 +291,7 @@ pub(super) async fn handle_import_zed_theme(state: &Arc<EngineState>, json: Stri
             let store = Arc::clone(&state.store);
             let to_save = themes.clone();
             match tokio::task::spawn_blocking(move || {
-                let mut existing: BTreeMap<String, shale_core::ShaleThemeTokens> = store
-                    .get_setting_json::<Vec<shale_core::ShaleThemeTokens>>(
-                        IMPORTED_THEMES_SETTING_KEY,
-                    )?
-                    .unwrap_or_default()
-                    .into_iter()
-                    .map(|t| (t.name.clone(), t))
-                    .collect();
-                for t in to_save {
-                    existing.insert(t.name.clone(), t);
-                }
-                let merged: Vec<_> = existing.into_values().collect();
-                store.set_setting_json(IMPORTED_THEMES_SETTING_KEY, &merged)
+                super::themes::merge_imported_themes(&store, &to_save)
             })
             .await
             {
@@ -411,13 +412,7 @@ impl EngineState {
         }
         // Reset monthly alert floor if the user raised their budget above current spend,
         // so future crossings against the new budget fire cleanly.
-        let cached_monthly_spend = self.cost_cache.lock().ok().and_then(|guard| {
-            guard
-                .as_ref()
-                .and_then(|cache| cache.summaries.get(&CostPeriod::Last30Days))
-                .map(|s| s.total_cost_usd)
-        });
-        if let Some(spend) = cached_monthly_spend {
+        if let Some(spend) = self.cached_monthly_spend() {
             let warning_ratio = (prefs.budget_warning_pct / 100.0).clamp(0.01, 1.0);
             let guardrail =
                 SpendGuardrail::from_budget_ratio(prefs.monthly_budget_usd, warning_ratio);

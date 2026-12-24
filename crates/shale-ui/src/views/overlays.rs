@@ -613,17 +613,29 @@ impl ShaleRootView {
         self.state.highlighted_message_id = Some(msg_id);
         self.state.pending_scroll_message_id = Some(msg_id);
         self.state.pending_conversation_id = Some(conv_id);
-        self.emit_command(AppCommand::SelectConversation {
-            conversation_id: conv_id,
-        });
-        if self
+        self.state.pending_create_request_id = None;
+        // Rows exist only for the active branch, but search also returns messages on inactive
+        // ones. When the conversation is not loaded yet, `ConversationLoaded` settles this.
+        let loaded_tree = self
             .state
             .active_tree
             .as_ref()
-            .is_some_and(|tree| tree.conversation().id == conv_id)
-            && let Some(row_ix) = self.state.active_row_index(msg_id)
-        {
-            self.state.pending_scroll_message_id = None;
+            .filter(|tree| tree.conversation().id == conv_id);
+        let known_message = loaded_tree.is_some_and(|tree| tree.get(msg_id).is_some());
+        let active_row = loaded_tree.and_then(|_| self.state.active_row_index(msg_id));
+        self.state.pending_scroll_may_switch_branch = active_row.is_none();
+        if known_message && active_row.is_none() {
+            self.emit_command(AppCommand::RevealMessage {
+                conversation_id: conv_id,
+                message_id: msg_id,
+            });
+        } else {
+            self.emit_command(AppCommand::SelectConversation {
+                conversation_id: conv_id,
+            });
+        }
+        // The scroll target stays pending so that the reload keeps the highlight and position.
+        if let Some(row_ix) = active_row {
             self.scroller.update(cx, |s, cx| {
                 s.scroll_to_item(row_ix, cx);
             });
@@ -947,12 +959,15 @@ impl ShaleRootView {
         };
 
         let (current_pid, current_provider, current_model_id, heading) = match target {
-            ModelPickerTarget::ActiveChat => (
-                self.state.active_provider_id,
-                self.state.active_provider,
-                self.state.active_model_id.clone(),
-                "Select Model".to_owned(),
-            ),
+            ModelPickerTarget::ActiveChat => {
+                let model = self.state.composer_model();
+                (
+                    model.provider_id,
+                    model.provider,
+                    model.model_id,
+                    "Select Model".to_owned(),
+                )
+            }
             ModelPickerTarget::ArenaSlot(slot_idx) => {
                 let current_targets = self.state.resolved_arena_targets();
                 let (pid, kind, mid) = current_targets
@@ -1064,14 +1079,18 @@ impl ShaleRootView {
                     && (opt.provider_id == current_pid || current_pid.is_none());
                 let opt_cloned = opt.clone();
                 let show_raw_id = opt.display_name != opt.model_id;
+                let has_vision = opt.supports_vision == Some(true);
 
                 list = list.child(
                     div()
                         .id(SharedString::from(format!("model-picker-option-{idx}")))
                         .test_support()
                         .aria_label(format!(
-                            "{} · {} · {}",
-                            opt.display_name, opt.provider_label, opt.status_label
+                            "{} · {} · {}{}",
+                            opt.display_name,
+                            opt.provider_label,
+                            opt.status_label,
+                            if has_vision { " · Vision" } else { "" }
                         ))
                         .cursor_pointer()
                         .h(px(36.))
@@ -1121,12 +1140,35 @@ impl ShaleRootView {
                                     )
                                 }),
                         )
-                        .child(h_flex().gap(px(6.)).items_center().flex_shrink_0().when(
-                            is_active,
-                            |row| {
-                                row.child(Icon::new(IconName::Check).xsmall().text_color(p.primary))
-                            },
-                        )),
+                        .child(
+                            h_flex()
+                                .gap(px(6.))
+                                .items_center()
+                                .flex_shrink_0()
+                                .when(has_vision, |row| {
+                                    row.child(
+                                        div()
+                                            .id(SharedString::from(format!(
+                                                "model-picker-vision-{idx}"
+                                            )))
+                                            .test_support()
+                                            .px(px(6.))
+                                            .py(px(1.))
+                                            .rounded(px(4.))
+                                            .bg(p.primary.opacity(0.12))
+                                            .text_size(px(10.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.primary)
+                                            .whitespace_nowrap()
+                                            .child("Vision"),
+                                    )
+                                })
+                                .when(is_active, |row| {
+                                    row.child(
+                                        Icon::new(IconName::Check).xsmall().text_color(p.primary),
+                                    )
+                                }),
+                        ),
                 );
             }
         }
@@ -1976,8 +2018,8 @@ impl ShaleRootView {
             PaletteAction::OpenInNewWindow(conversation_id) => {
                 self.open_new_window(Some(conversation_id), cx);
             }
-            PaletteAction::CompactBranch => self.compact_active_branch(cx),
-            PaletteAction::RegenerateTitle => self.regenerate_active_title(cx),
+            PaletteAction::CompactBranch => self.compact_active_branch(window, cx),
+            PaletteAction::RegenerateTitle => self.regenerate_active_title(window, cx),
             PaletteAction::ToggleContextBudget => self.toggle_context_budget_popover(cx),
             PaletteAction::ApplyTheme(tokens) => self.apply_named_theme(tokens, cx),
             PaletteAction::SelectConversation(conversation_id) => {
@@ -1985,7 +2027,8 @@ impl ShaleRootView {
                 self.active_prompt_vars = None;
                 self.state.mode = AppMode::Chat;
                 self.state.pending_conversation_id = Some(conversation_id);
-                self.emit_command(AppCommand::SelectConversation { conversation_id });
+                self.state.pending_create_request_id = None;
+                self.emit_navigation(AppCommand::SelectConversation { conversation_id });
             }
             PaletteAction::SelectModel(provider, model_id) => {
                 if self.state.quick_ask_open {

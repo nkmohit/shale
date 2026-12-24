@@ -5,10 +5,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use shale_core::{
     AppPreferences, ConversationId, CoreEvent, KnowledgeCitation, KnowledgeEmbeddingConfig,
-    KnowledgeFolderSummary, Message, MessageId, ModelParams, NotificationLevel, Role,
+    KnowledgeFolderProposal, KnowledgeFolderSummary, Message, MessageId, ModelParams,
+    NotificationLevel, Role, WindowId,
 };
 use shale_providers::{OpenAiEmbeddingClient, ProviderError, resolve_embeddings_url};
-use shale_store::{KnowledgeEmbedder, format_cited_context};
+use shale_store::{EmbedError, KnowledgeEmbedder, format_cited_context};
 use tokio::runtime::Handle as RuntimeHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -17,6 +18,7 @@ use super::*;
 
 pub(super) fn knowledge_folder_to_summary(
     f: shale_store::KnowledgeFolder,
+    semantic_chunk_count: Option<u64>,
 ) -> KnowledgeFolderSummary {
     KnowledgeFolderSummary {
         id: f.id,
@@ -25,6 +27,7 @@ pub(super) fn knowledge_folder_to_summary(
         enabled: f.enabled,
         doc_count: f.doc_count,
         chunk_count: f.chunk_count,
+        semantic_chunk_count,
         last_indexed_at: f.last_indexed_at,
     }
 }
@@ -145,13 +148,29 @@ impl KnowledgeEmbedder for TokioEmbeddingAdapter {
         self.client.model_id()
     }
 
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, String> {
+    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, EmbedError> {
         let owned: Vec<String> = texts.iter().map(|s| (*s).to_owned()).collect();
         let client = Arc::clone(&self.client);
         self.handle.block_on(async move {
             let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
-            client.embed(&refs).await.map_err(|e| e.to_string())
+            client.embed(&refs).await.map_err(|e| embed_error(&e))
         })
+    }
+}
+
+/// Separates an endpoint that refused the input from one that gave no usable
+/// answer, which decides whether indexing keeps calling it.
+///
+/// HTTP 500 counts as a refusal because some servers report an oversized input
+/// that way.
+pub(super) fn embed_error(err: &ProviderError) -> EmbedError {
+    let message = err.to_string();
+    match err {
+        ProviderError::Protocol(_) => EmbedError::Rejected(message),
+        ProviderError::Http { status, .. } if !matches!(status, 408 | 502..=504 | 529) => {
+            EmbedError::Rejected(message)
+        }
+        _ => EmbedError::Unavailable(message),
     }
 }
 
@@ -324,6 +343,97 @@ pub(super) async fn handle_test_knowledge_embeddings(
     }
 }
 
+/// What to do with a folder that was dropped or pasted into the chat.
+enum DroppedFolder {
+    /// Home folder, drive root or similar: never offered for indexing.
+    TooBroad(shale_store::BroadRoot),
+    AlreadyRegistered(String),
+    Eligible(shale_store::KnowledgeFolderPreview),
+}
+
+/// Inspects a dropped or pasted folder and asks the UI to confirm it.
+///
+/// This must stay free of side effects on the store and the embedding endpoint:
+/// dropping a folder is not consent to search it in every chat or to upload it.
+/// Only [`handle_add_knowledge_folder`], sent once the user confirms, does that.
+pub(super) async fn propose_knowledge_folder(
+    state: &Arc<EngineState>,
+    window_id: WindowId,
+    path: String,
+) {
+    let store = Arc::clone(&state.store);
+    let label = std::path::Path::new(&path)
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.clone());
+    let inspected = tokio::task::spawn_blocking(move || {
+        let canonical = std::fs::canonicalize(&path)?;
+        // Checked before counting, so that a whole disk is never walked.
+        if let Some(reason) = shale_store::broad_root(&canonical, dirs::home_dir().as_deref()) {
+            return Ok(DroppedFolder::TooBroad(reason));
+        }
+        let canonical_str = canonical.to_string_lossy();
+        if let Some(existing) = store
+            .list_knowledge_folders()?
+            .into_iter()
+            .find(|folder| folder.root_path == canonical_str)
+        {
+            return Ok(DroppedFolder::AlreadyRegistered(existing.name));
+        }
+        shale_store::preview_knowledge_folder(&canonical).map(DroppedFolder::Eligible)
+    })
+    .await;
+
+    match inspected {
+        Ok(Ok(DroppedFolder::TooBroad(reason))) => state.notify_window(
+            window_id,
+            NotificationLevel::Warning,
+            "Folder Not Added",
+            match reason {
+                shale_store::BroadRoot::Home => format!(
+                    "`{label}` is or contains your home folder. \
+                     Drop a more specific folder instead."
+                ),
+                shale_store::BroadRoot::Volume => format!(
+                    "`{label}` is the top folder of a separate drive, mount or subvolume. \
+                     To index all of it, use Settings > Data > Add folder, \
+                     or drop a folder inside it."
+                ),
+            },
+        ),
+        Ok(Ok(DroppedFolder::AlreadyRegistered(name))) => state.notify_window(
+            window_id,
+            NotificationLevel::Info,
+            "Already a Knowledge Source",
+            format!("Use Reindex in Settings > Data to pick up changes in `{name}`."),
+        ),
+        Ok(Ok(DroppedFolder::Eligible(preview))) if preview.file_count == 0 => state.notify_window(
+            window_id,
+            NotificationLevel::Warning,
+            "Folder Not Added",
+            format!("`{label}` contains no files that Shale can index."),
+        ),
+        Ok(Ok(DroppedFolder::Eligible(preview))) => {
+            state.emit(CoreEvent::KnowledgeFolderProposed {
+                window_id,
+                proposal: KnowledgeFolderProposal {
+                    path: preview.root_path,
+                    name: preview.name,
+                    file_count: preview.file_count,
+                    file_limit_reached: preview.file_limit_reached,
+                },
+            });
+        }
+        Ok(Err(err)) => state.notify_window(
+            window_id,
+            NotificationLevel::Error,
+            "Knowledge Folder Error",
+            format!("Could not read `{label}`: {err}"),
+        ),
+        Err(err) => tracing::error!(error = %err, "propose_knowledge_folder panicked"),
+    }
+}
+
 pub(super) async fn handle_add_knowledge_folder(state: &Arc<EngineState>, path: String) {
     let embedder = resolve_indexing_embedder(state).await;
     let store = Arc::clone(&state.store);
@@ -358,17 +468,25 @@ pub(super) async fn handle_add_knowledge_folder(state: &Arc<EngineState>, path: 
                 folder_id: folder.id,
                 files_indexed: stats.files_indexed,
                 chunks_indexed: stats.chunks_written,
+                semantic_chunks_embedded: stats.semantic_chunks_embedded,
+                semantic_chunks_failed: stats.semantic_chunks_failed,
                 elapsed_ms: stats.elapsed_ms,
             });
             state.emit_knowledge_folders_updated().await;
-            state.notify(
-                NotificationLevel::Success,
-                "Knowledge Folder Indexed",
-                format!(
-                    "Indexed {} ({} files, {} chunks in {} ms).",
-                    folder.name, stats.files_indexed, stats.chunks_written, stats.elapsed_ms
-                ),
+            let mut body = format!(
+                "Indexed {} ({} files, {} chunks in {} ms).",
+                folder.name, stats.files_indexed, stats.chunks_written, stats.elapsed_ms
             );
+            let level = if stats.semantic_chunks_failed > 0 {
+                body.push_str(&format!(
+                    " Semantic embedding: {} chunks succeeded, {} failed and fall back to lexical search.",
+                    stats.semantic_chunks_embedded, stats.semantic_chunks_failed
+                ));
+                NotificationLevel::Warning
+            } else {
+                NotificationLevel::Success
+            };
+            state.notify(level, "Knowledge Folder Indexed", body);
         }
         Ok(Err(err)) => {
             state.notify(
@@ -437,6 +555,8 @@ pub(super) async fn handle_reindex_knowledge_folder(state: &Arc<EngineState>, fo
                 folder_id,
                 files_indexed: stats.files_indexed,
                 chunks_indexed: stats.chunks_written,
+                semantic_chunks_embedded: stats.semantic_chunks_embedded,
+                semantic_chunks_failed: stats.semantic_chunks_failed,
                 elapsed_ms: stats.elapsed_ms,
             });
             state.emit_knowledge_folders_updated().await;
@@ -518,17 +638,36 @@ impl EngineState {
         let store = Arc::clone(&self.store);
         match tokio::task::spawn_blocking(move || {
             let folders = store.list_knowledge_folders()?;
+            // Unreadable preferences mean no embedder, as in `resolve_knowledge_embedder`.
+            let semantic_counts = match store
+                .get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)
+                .ok()
+                .flatten()
+                .map(|mut prefs| {
+                    prefs.sanitize();
+                    prefs.knowledge_embeddings
+                })
+                .filter(|embeddings| embeddings.is_configured())
+            {
+                Some(embeddings) => Some(store.semantic_chunk_counts(&embeddings.model)?),
+                None => None,
+            };
+            let summaries: Vec<KnowledgeFolderSummary> = folders
+                .into_iter()
+                .map(|folder| {
+                    let semantic_chunk_count = semantic_counts
+                        .as_ref()
+                        .map(|counts| counts.get(&folder.id).copied().unwrap_or(0));
+                    knowledge_folder_to_summary(folder, semantic_chunk_count)
+                })
+                .collect();
             let files = store.list_indexed_files("", 200).unwrap_or_default();
-            Ok::<_, shale_store::StoreError>((folders, files))
+            Ok::<_, shale_store::StoreError>((summaries, files))
         })
         .await
         {
             Ok(Ok((folders, files))) => {
-                let summaries = folders
-                    .into_iter()
-                    .map(knowledge_folder_to_summary)
-                    .collect();
-                self.emit(CoreEvent::KnowledgeFoldersUpdated { folders: summaries });
+                self.emit(CoreEvent::KnowledgeFoldersUpdated { folders });
                 self.emit(CoreEvent::IndexedFilesLoaded { files });
             }
             Ok(Err(err)) => {
