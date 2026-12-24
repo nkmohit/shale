@@ -444,7 +444,16 @@ async fn external_config_import_skips_a_refused_url_and_names_the_server() {
         &config_path,
         r#"{"mcpServers": {
             "local": {"command": "shale-test-no-such-command", "disabled": true},
-            "tailnet": {"url": "https://100.101.102.103/mcp"}
+            "tailnet": {"url": "https://100.101.102.103/mcp"},
+            "z1": {"url": "https://100.101.102.103/mcp"},
+            "z2": {"url": "https://100.101.102.103/mcp"},
+            "z3": {"url": "https://100.101.102.103/mcp"},
+            "z4": {"url": "https://100.101.102.103/mcp"},
+            "z5": {"url": "https://100.101.102.103/mcp"},
+            "z6": {"url": "https://100.101.102.103/mcp"},
+            "z7": {"url": "https://100.101.102.103/mcp"},
+            "z8": {"url": "https://100.101.102.103/mcp"},
+            "z9": {"url": "https://100.101.102.103/mcp"}
         }}"#,
     )
     .unwrap();
@@ -483,6 +492,9 @@ async fn external_config_import_skips_a_refused_url_and_names_the_server() {
         message.contains("\nSkipped MCP server `tailnet`:"),
         "{message}"
     );
+    // A long list is cut, so that the notification fits the window.
+    assert!(message.contains("`z7`"), "{message}");
+    assert!(message.ends_with("\nand 2 more"), "{message}");
     let servers = store.list_mcp_servers().unwrap();
     assert_eq!(servers.len(), 1);
     assert_eq!(servers[0].name, "local");
