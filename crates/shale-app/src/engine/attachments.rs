@@ -3,7 +3,8 @@ use std::sync::Arc;
 use shale_core::{Attachment, CoreEvent, NotificationLevel};
 use tokio_util::sync::CancellationToken;
 
-use super::images::fit_image_attachment;
+use super::foreign_image::{ForeignFormat, max_image_file_bytes};
+use super::images::{convert_foreign_image, fit_image_attachment};
 use super::knowledge::handle_add_knowledge_folder;
 use super::*;
 
@@ -100,7 +101,7 @@ pub(super) fn ingest_local_file(raw_path: &str) -> Result<Attachment, String> {
     // 1. Supported raster images. The extension only selects this branch; the MIME type
     //    comes from the bytes because providers reject a type that does not match them.
     if is_image_extension(&ext) {
-        let max_bytes = shale_core::MAX_IMAGE_BYTES as u64;
+        let max_bytes = max_image_file_bytes(&ext) as u64;
         if meta.len() > max_bytes {
             return Err(format!(
                 "image exceeds the {} MiB limit",
@@ -123,8 +124,19 @@ pub(super) fn ingest_local_file(raw_path: &str) -> Result<Attachment, String> {
         if bytes.is_empty() {
             return Err("image file is empty".into());
         }
+        // Formats that no provider reads become PNG or JPEG first, so that everything below
+        // sees only images that can be sent.
+        if let Some(format) = ForeignFormat::from_content(&bytes) {
+            bytes = convert_foreign_image(&bytes, format)?;
+        } else if bytes.len() > shale_core::MAX_IMAGE_BYTES {
+            // Something else with the extension of a format that may be larger.
+            return Err(format!(
+                "image exceeds the {} MiB limit",
+                shale_core::MAX_IMAGE_BYTES / (1024 * 1024)
+            ));
+        }
         let image_mime = shale_core::sniff_image_mime(&bytes)
-            .ok_or("file content is not a PNG, JPEG, WebP, or GIF image")?;
+            .ok_or("file content is not a PNG, JPEG, WebP, GIF, BMP, TIFF, HEIC, or AVIF image")?;
         let size_bytes = bytes.len() as u64;
         let data_base64 = shale_core::encode_base64(&bytes);
         let mut attachment = Attachment {
@@ -211,7 +223,7 @@ pub(super) fn ingest_local_file(raw_path: &str) -> Result<Attachment, String> {
     }
 
     if bytes.contains(&0) {
-        return Err("unsupported binary file (only text, code, Markdown, PDF, and PNG/JPEG/WebP/GIF images are supported)".into());
+        return Err("unsupported binary file (only text, code, Markdown, PDF, and PNG/JPEG/WebP/GIF/BMP/TIFF/HEIC/AVIF images are supported)".into());
     }
 
     let mut text = if truncated {
@@ -247,6 +259,7 @@ pub(super) fn ingest_local_file(raw_path: &str) -> Result<Attachment, String> {
 
 fn is_image_extension(ext: &str) -> bool {
     matches!(ext, "png" | "jpg" | "jpeg" | "webp" | "gif")
+        || ForeignFormat::from_extension(ext).is_some()
 }
 
 pub(super) fn infer_text_mime_for_extension(ext: &str) -> &'static str {

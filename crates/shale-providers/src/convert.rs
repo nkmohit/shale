@@ -116,7 +116,7 @@ pub const fn image_limits(kind: ProviderKind) -> ImageLimits {
         // It lists GIF, but upstreams such as Gemini do not take it:
         // https://openrouter.ai/docs/guides/overview/multimodal/image-understanding
         ProviderKind::OpenRouter => ImageLimits {
-            max_bytes: 5_000_000 / 4 * 3,
+            max_bytes: shale_core::MAX_STORED_IMAGE_BYTES,
             max_dimension: Some(8_000),
             max_patches: Some(OPENAI_MAX_PATCHES),
             mime_types: STILL_IMAGE_MIMES,
@@ -149,6 +149,26 @@ pub const fn image_limits(kind: ProviderKind) -> ImageLimits {
             mime_types: STILL_IMAGE_MIMES,
         },
     }
+}
+
+/// Limits per image for a request with `image_count` images.
+///
+/// Claude takes smaller images when a request has more than 20 of them, and rejects the
+/// request otherwise. The documentation gives 3,000 px per side as safe on all platforms:
+/// <https://platform.claude.com/docs/en/build-with-claude/vision#request-limits>
+#[must_use]
+pub fn image_limits_for_request(kind: ProviderKind, image_count: usize) -> ImageLimits {
+    const MANY_IMAGES: usize = 20;
+    const MANY_IMAGES_MAX_DIMENSION: u32 = 3_000;
+
+    let mut limits = image_limits(kind);
+    // OpenRouter can route to Claude.
+    if matches!(kind, ProviderKind::Anthropic | ProviderKind::OpenRouter)
+        && image_count > MANY_IMAGES
+    {
+        limits.max_dimension = Some(MANY_IMAGES_MAX_DIMENSION);
+    }
+    limits
 }
 
 /// Maximum decoded size of a text attachment inlined into a prompt (512 KiB).

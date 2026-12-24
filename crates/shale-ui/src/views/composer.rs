@@ -1137,6 +1137,41 @@ impl ShaleRootView {
                         ),
                 );
             }
+            if let Some(total) = self.state.composer_image_total() {
+                let mut label = format!(
+                    "{} image{} · {}",
+                    total.count,
+                    if total.count == 1 { "" } else { "s" },
+                    format_bytes(total.size_bytes)
+                );
+                if total.is_over_limit {
+                    label.push_str(" · oldest images will not be sent");
+                }
+                let limit_hint = format!(
+                    "With the images sent earlier, this is more than one request to {} can hold.",
+                    self.state.active_provider.display_name()
+                );
+                chip_row = chip_row.child(
+                    div()
+                        .id("composer-image-total")
+                        .test_support()
+                        .aria_label(label.clone())
+                        .px(px(4.))
+                        .text_size(px(11.))
+                        .font_family(mono.clone())
+                        .font_features(tabular_mono_features())
+                        .text_color(if total.is_over_limit {
+                            p.warning
+                        } else {
+                            p.tertiary
+                        })
+                        .whitespace_nowrap()
+                        .when(total.is_over_limit, |this| {
+                            this.tooltip(text_tooltip(limit_hint))
+                        })
+                        .child(label),
+                );
+            }
             card = card.child(chip_row);
         }
 

@@ -3511,7 +3511,7 @@ impl ShaleRootView {
                 let label = format!("{}:{}-{}", hit.relative_path, hit.start_line, hit.end_line);
                 let body = format!("[{label}]\n{}", hit.excerpt);
                 let size_bytes = body.len() as u64;
-                self.state.composer_attachments.push(Attachment {
+                self.state.attach_to_composer(Attachment {
                     id: AttachmentId::new(),
                     name: label,
                     mime_type: "text/plain".into(),
@@ -3679,7 +3679,7 @@ impl ShaleRootView {
                     let name = format!("pasted-image{dims}.{ext}");
                     let size_bytes = img.bytes.len() as u64;
                     let data_base64 = encode_base64(&img.bytes);
-                    self.state.composer_attachments.push(Attachment {
+                    self.state.attach_to_composer(Attachment {
                         id: AttachmentId::new(),
                         name,
                         mime_type: mime_type.to_owned(),
@@ -3710,7 +3710,7 @@ impl ShaleRootView {
             let char_count = text.chars().count();
             if line_count > LARGE_PASTE_MAX_LINES || char_count > LARGE_PASTE_MAX_CHARS {
                 let size_bytes = text.len() as u64;
-                self.state.composer_attachments.push(Attachment {
+                self.state.attach_to_composer(Attachment {
                     id: AttachmentId::new(),
                     name: format!("Pasted snippet ({line_count} lines)"),
                     mime_type: "text/plain".into(),

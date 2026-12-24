@@ -7352,6 +7352,7 @@ dependencies = [
  "image",
  "minisign",
  "rusqlite",
+ "serde",
  "serde_json",
  "sha2 0.11.3",
  "shale-bench",
@@ -7365,6 +7366,7 @@ dependencies = [
  "tokio-util",
  "tracing",
  "tracing-subscriber",
+ "windows 0.62.2",
  "x11rb",
  "zbus 5.19.0",
 ]

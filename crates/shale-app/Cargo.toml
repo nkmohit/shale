@@ -27,7 +27,8 @@ chrono.workspace = true
 dirs.workspace = true
 futures.workspace = true
 gpui-kit.workspace = true
-image = { workspace = true, features = ["gif", "jpeg", "webp"] }
+image = { workspace = true, features = ["bmp", "gif", "jpeg", "tiff", "webp"] }
+serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 shale-core.workspace = true
@@ -45,6 +46,10 @@ tracing-subscriber.workspace = true
 # second zbus 5 stack is linked.
 ashpd = { version = "0.13", default-features = false, features = ["async-io", "global_shortcuts"] }
 x11rb = "0.13.2"
+
+[target.'cfg(windows)'.dependencies]
+# The version that gpui uses, for the HEIC and AVIF codecs of Windows.
+windows = { version = "0.62", features = ["Win32_Graphics_Imaging", "Win32_System_Com"] }
 
 [build-dependencies]
 embed-resource = "3.0"

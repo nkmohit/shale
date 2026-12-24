@@ -64,6 +64,23 @@ Shale connects directly from your machine to cloud APIs and local inference runt
 
 ---
 
+### Images and request size
+
+Every turn sends the images of earlier messages again, so Shale keeps each request within the limits that the provider documents:
+
+| Provider | Images per request | Request size |
+| --- | --- | --- |
+| Anthropic | 600, or 100 for models with a context window of up to 200k tokens | 128 MB, or 32 MB with another base URL |
+| Google Gemini | 3,600 | 20 MB |
+| OpenAI and compatible | 1,500 | 512 MB |
+| OpenRouter | 100 | 20 MB (the strictest known upstream) |
+| Ollama, LM Studio | No documented limit | No documented limit |
+
+- An attachment that does not fit into one request is refused when you add it. The composer shows how many images are attached and how large they are, and warns when older images will be left out.
+- When a conversation has more images than fit, the oldest are left out of the request. The model gets a short note in their place, and you are told once. The stored conversation does not change.
+- BMP and TIFF files become PNG or JPEG when you attach them. A TIFF keeps its first page.
+- HEIC and AVIF files are read by the operating system. macOS can read HEIC, and AVIF from macOS 13. Windows needs "HEIF Image Extensions" with "HEVC Video Extensions" (HEIC) or "AV1 Video Extension" (AVIF) from the Microsoft Store. On Linux, export the picture as JPEG or PNG first.
+
 ## Built-In Provider Presets
 
 In addition to the native cloud backends, `shale-providers` ships 29 presets (21 cloud + 8 local) in `shale_providers::presets` (`builtin_provider_presets()`). Each one has a known base URL, its own OS keychain account, an official docs URL, and a starter model list with context windows, capability flags, and USD pricing. The starter models live in `ProviderPreset::default_models`; use **Models** on the provider card to replace them with the provider's live list.

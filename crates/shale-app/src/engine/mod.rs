@@ -13,6 +13,7 @@ mod compaction;
 mod conversations;
 mod costs;
 mod dispatch;
+mod foreign_image;
 mod images;
 mod import_export;
 mod knowledge;
@@ -24,6 +25,7 @@ mod scheduler;
 mod secret_upgrade;
 mod settings;
 mod streaming;
+mod system_codec;
 mod titles;
 mod tree_cache;
 mod turns;
@@ -42,8 +44,8 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use shale_core::{
-    AppCommand, AppPreferences, ArenaSessionId, ConversationId, CoreEvent, CostPeriod, ModelInfo,
-    NotificationLevel, ProviderId, ProviderKind, SecretStore,
+    AppCommand, AppPreferences, ArenaSessionId, AttachmentId, ConversationId, CoreEvent,
+    CostPeriod, ModelInfo, NotificationLevel, ProviderId, ProviderKind, SecretStore,
 };
 use shale_mcp::{McpManager, ToolOutputBudget};
 use shale_providers::{DEFAULT_COALESCE_WINDOW, HttpClientPool, LocalRuntimeTarget};
@@ -421,6 +423,9 @@ struct EngineState {
     saved_always_allow: Mutex<Vec<String>>,
     preferences: Mutex<AppPreferences>,
     manually_renamed_conversations: Mutex<HashSet<ConversationId>>,
+    /// Images that the user was told are left out because of a request limit. Later turns
+    /// leave them out again, which is no news.
+    reported_omitted_images: Mutex<HashSet<AttachmentId>>,
     budget_alert_state: Mutex<BudgetAlertState>,
     active_cost_period: Mutex<CostPeriod>,
     cost_cache: Mutex<Option<CostSummaryCache>>,
@@ -505,6 +510,7 @@ impl ShaleEngine {
             saved_always_allow: Mutex::new(Vec::new()),
             preferences: Mutex::new(AppPreferences::default()),
             manually_renamed_conversations: Mutex::new(HashSet::new()),
+            reported_omitted_images: Mutex::new(HashSet::new()),
             budget_alert_state: Mutex::new(BudgetAlertState::default()),
             active_cost_period: Mutex::new(CostPeriod::Last30Days),
             cost_cache: Mutex::new(None),

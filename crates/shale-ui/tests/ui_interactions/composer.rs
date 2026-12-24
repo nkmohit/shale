@@ -523,6 +523,7 @@ fn composer_dropped_png_path_attaches_image_chip_and_submits_with_attachment(
             shale_core::AttachmentKind::Image
         );
         assert!(window.try_find("composer-att-0").is_some());
+        assert!(window.try_find("composer-image-total").is_some());
 
         // 3. Submitting the composer emits AppCommand::SendMessage with attachments.len() == 1.
         let composer = view.read(cx).composer_input().clone();

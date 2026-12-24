@@ -1,13 +1,13 @@
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, PoisonError};
 use std::time::Instant;
 
 use futures::StreamExt as _;
 use serde_json::Value;
 use shale_core::{
     ConversationId, CoreEvent, Message, MessageStatus, ModelParams, NotificationLevel, ProviderId,
-    ProviderKind, ResponseLatency, Role, TokenUsage,
+    ProviderKind, RequestLimits, ResponseLatency, Role, TokenUsage,
 };
 use shale_mcp::{ToolOutputBudget, apply_tool_output_budget};
 use shale_providers::{
@@ -16,7 +16,10 @@ use shale_providers::{
 };
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
-use super::images::{fit_history_images, omitted_images_warning};
+use super::images::{
+    OmittedImage, fit_history_images, fit_request, left_out_images_notice, omit_oldest_images,
+    omitted_images_warning, sent_images,
+};
 use super::knowledge::inject_knowledge_context;
 use super::mcp::{
     PendingWireToolCall, RefusedToolCallParams, ToolRoundContext, execute_round_tool_calls,
@@ -36,6 +39,34 @@ pub(super) struct AssistantStreamParams {
     pub(super) model_id: String,
     pub(super) params: ModelParams,
     pub(super) use_knowledge: bool,
+}
+
+impl EngineState {
+    /// Tells the user which images a request limit left out, once for each image.
+    fn report_left_out_images(
+        &self,
+        omitted: &[OmittedImage],
+        limits: RequestLimits,
+        provider: ProviderKind,
+    ) {
+        let mut reported = self
+            .reported_omitted_images
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let new: Vec<OmittedImage> = omitted
+            .iter()
+            .filter(|image| reported.insert(image.id))
+            .cloned()
+            .collect();
+        drop(reported);
+        if !new.is_empty() {
+            self.notify(
+                NotificationLevel::Warning,
+                "Older Images Not Sent",
+                left_out_images_notice(&new, limits, provider),
+            );
+        }
+    }
 }
 
 async fn checkpoint_stream_progress(
@@ -229,10 +260,26 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             return;
         }
 
+        let request_limits = shale_core::request_limits(
+            resolved_cfg.kind,
+            &resolved_cfg.base_url,
+            state.cached_context_window(Some(resolved_cfg.id), provider_kind, &model_id),
+        );
+        let mut left_out_images = Vec::new();
         // Images are replayed on every turn, and this turn may use another provider than
         // the one they were attached for. Fit them once, before the tool rounds.
         if history.iter().any(|msg| !msg.attachments.is_empty()) {
-            let limits = shale_providers::image_limits(resolved_cfg.kind);
+            // Images that are not sent anyway need no work. How many are left also decides how
+            // large each may be.
+            left_out_images = omit_oldest_images(
+                &mut history,
+                request_limits.max_images.unwrap_or(usize::MAX),
+                usize::MAX,
+            );
+            let limits = shale_providers::image_limits_for_request(
+                resolved_cfg.kind,
+                sent_images(&history).images,
+            );
             let fit_cancel = cancel.clone();
             let fit_task = tokio::task::spawn_blocking(move || {
                 let omitted = fit_history_images(&mut history, limits, &fit_cancel);
@@ -342,7 +389,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             } else {
                 PromptReuse::Conversation
             };
-            let chat_req = ChatRequest::new(model_id.clone(), req_history, params.clone())
+            let mut chat_req = ChatRequest::new(model_id.clone(), req_history, params.clone())
                 .with_tools(tools)
                 .with_replay_state(replay_state.clone())
                 .with_prompt_reuse(prompt_reuse)
@@ -352,6 +399,11 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                     provider_kind,
                     &model_id,
                 ));
+
+            left_out_images.extend(fit_request(&mut chat_req, request_limits));
+            if !suppress_events.load(Ordering::SeqCst) {
+                state.report_left_out_images(&left_out_images, request_limits, provider_kind);
+            }
 
             let round_started = Instant::now();
             let part_stream = match client.stream_chat(chat_req.clone(), cancel.clone()).await {
