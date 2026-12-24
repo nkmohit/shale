@@ -62,7 +62,7 @@ pub enum ImportSourceFormat {
     Claude,
     /// Cherry Studio IndexedDB backup or flat topics/conversations export.
     CherryStudio,
-    /// Chatbox V1 JSON, V3 session files (ZIP or extracted folder), or legacy
+    /// Chatbox V1 JSON, V2 or V3 backup (ZIP or extracted folder), or legacy
     /// `chat-sessions` JSON export.
     Chatbox,
     /// Open WebUI JSON export (with optional branching `chat.history.messages`).

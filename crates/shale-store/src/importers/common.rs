@@ -48,9 +48,7 @@ impl JsonLimits {
             max_string_bytes: MAX_SHALE_JSON_STRING_BYTES,
         }
     }
-}
 
-impl JsonLimits {
     /// Limits for the exports of other apps, which are parsed as a whole. Their texts can
     /// hold images, so only the number of values is bounded.
     pub(super) fn other_apps(max_depth: usize) -> Self {
