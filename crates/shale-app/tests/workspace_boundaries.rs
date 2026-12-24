@@ -276,8 +276,10 @@ fn gpui_is_reached_only_through_gpui_kit() {
     for package in workspace_packages() {
         for dependency in &package.dependencies {
             let name = dependency.package.as_str();
+            // The helper crates of gpui use both spellings, such as `gpui_platform`.
+            let is_gpui = name == "gpui" || name.starts_with("gpui-") || name.starts_with("gpui_");
             assert!(
-                name == "gpui-kit" || !(name == "gpui" || name.starts_with("gpui-")),
+                name == "gpui-kit" || !is_gpui,
                 "{} depends on `{name}`. Use `gpui-kit.workspace = true` and its re-exports \
                  instead, so that only one gpui version is linked.",
                 package.name
