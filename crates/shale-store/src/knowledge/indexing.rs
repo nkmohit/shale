@@ -15,7 +15,7 @@ use crate::repo::to_micros;
 
 use super::chunking::chunk_document;
 use super::embeddings::{
-    compute_semantic_chunk_blobs, content_hash_hex, embed_chunk, quantize_embedding,
+    EmbedRun, compute_semantic_chunk_blobs, content_hash_hex, embed_chunk, quantize_embedding,
 };
 use super::ingestion::{
     ExistingDoc, PendingDoc, PreparedChunk, extract_utf8_text, metadata_modified_unix,
@@ -43,8 +43,11 @@ impl Store {
     /// optionally computing neural semantic embeddings via `embedder` alongside the
     /// built-in lexical FTS5 BM25 + 256-dim feature-hashed vectors.
     ///
-    /// If `embedder` fails on any batch, indexing logs a warning and falls back
-    /// cleanly to the built-in lexical vectors without failing the run.
+    /// Embedder failures never fail the run. A failed batch is retried chunk by
+    /// chunk, so only chunks the endpoint rejects fall back to the built-in lexical
+    /// vectors. If the endpoint is unavailable or its requests keep timing out, the
+    /// rest of the run is lexical-only.
+    /// [`IndexStats`] reports how many chunks were embedded and how many failed.
     pub fn index_knowledge_folder_with_embedder(
         &self,
         folder_id: &str,
@@ -77,20 +80,25 @@ impl Store {
                 .optional()?
                 .ok_or_else(|| StoreError::not_found("knowledge folder", folder_id))?;
 
-            let mut docs_with_matching_semantic: HashSet<String> = HashSet::new();
+            // Document id -> (chunks with a vector for the requested model, all chunks).
+            let mut semantic_coverage: HashMap<String, (usize, usize)> = HashMap::new();
             if let Some(model_id) = requested_semantic_model {
                 let mut sem_stmt = conn.prepare(
-                    "SELECT document_id
+                    "SELECT document_id,
+                            SUM(CASE WHEN semantic_model = ?2 AND semantic_vector_blob IS NOT NULL THEN 1 ELSE 0 END),
+                            COUNT(*)
                      FROM knowledge_chunks
                      WHERE folder_id = ?1
-                     GROUP BY document_id
-                     HAVING COUNT(*) > 0
-                        AND SUM(CASE WHEN semantic_model = ?2 AND semantic_vector_blob IS NOT NULL THEN 1 ELSE 0 END) = COUNT(*)",
+                     GROUP BY document_id",
                 )?;
                 let sem_rows = sem_stmt
-                    .query_map(params![folder_id, model_id], |r| r.get::<_, String>(0))?
+                    .query_map(params![folder_id, model_id], |r| {
+                        let embedded = usize::try_from(r.get::<_, i64>(1)?).unwrap_or(0);
+                        let total = usize::try_from(r.get::<_, i64>(2)?).unwrap_or(0);
+                        Ok((r.get::<_, String>(0)?, (embedded, total)))
+                    })?
                     .collect::<Result<Vec<_>, _>>()?;
-                docs_with_matching_semantic.extend(sem_rows);
+                semantic_coverage.extend(sem_rows);
             }
 
             let mut stmt = conn.prepare(
@@ -112,8 +120,10 @@ impl Store {
 
             let mut map = HashMap::with_capacity(rows.len());
             for (doc_id, rel_path, content_hash, byte_size, modified_unix) in rows {
-                let has_matching_semantic = requested_semantic_model
-                    .is_none_or(|_| docs_with_matching_semantic.contains(&doc_id));
+                let coverage = semantic_coverage.get(&doc_id).copied();
+                let (semantic_chunks, total_chunks) = coverage.unwrap_or((0, 0));
+                let has_matching_semantic = requested_semantic_model.is_none()
+                    || (total_chunks > 0 && semantic_chunks == total_chunks);
                 map.insert(
                     rel_path,
                     ExistingDoc {
@@ -122,6 +132,8 @@ impl Store {
                         byte_size,
                         modified_unix,
                         has_matching_semantic,
+                        semantic_chunks,
+                        missing_semantic_chunks: total_chunks.saturating_sub(semantic_chunks),
                     },
                 );
             }
@@ -156,7 +168,9 @@ impl Store {
         let mut pending_writes: Vec<PendingDoc> = Vec::new();
         let mut pending_stat_updates: Vec<(String, String, i64, i64)> = Vec::new();
         let mut files_skipped: usize = 0;
-        let mut embedder_failed = false;
+        let mut embed_run = EmbedRun::default();
+        let mut semantic_chunks_embedded: usize = 0;
+        let mut semantic_chunks_failed: usize = 0;
 
         for file in discovered {
             let Some(rel_path) = normalize_relative_path(&canonical_root, &file.path) else {
@@ -172,7 +186,7 @@ impl Store {
             // semantic vectors, re-index it so semantic vectors are populated —
             // unless the embedder already failed during this run (circuit breaker).
             if let Some(prev) = existing_docs.get(&rel_path)
-                && (prev.has_matching_semantic || embedder_failed)
+                && (prev.has_matching_semantic || embed_run.endpoint_unavailable())
                 && let Some((byte_size, modified_unix)) = stat_file_safely_within_root(
                     &canonical_root,
                     &file.path,
@@ -183,6 +197,7 @@ impl Store {
                 && modified_unix > 0
                 && modified_unix < started_unix
             {
+                semantic_chunks_failed += prev.missing_semantic_chunks;
                 seen_paths.insert(rel_path);
                 files_skipped += 1;
                 continue;
@@ -199,9 +214,10 @@ impl Store {
             // inside the same-second window or with touched mtime skip parsing.
             let content_hash = content_hash_hex(&bytes);
             if let Some(prev) = existing_docs.get(&rel_path)
-                && (prev.has_matching_semantic || embedder_failed)
+                && (prev.has_matching_semantic || embed_run.endpoint_unavailable())
                 && prev.content_hash == content_hash
             {
+                semantic_chunks_failed += prev.missing_semantic_chunks;
                 let byte_size = i64::try_from(bytes.len()).unwrap_or(i64::MAX);
                 let modified_unix = persistable_modified_unix(metadata_modified_unix(&meta));
                 if prev.byte_size != byte_size || prev.modified_unix != modified_unix {
@@ -238,12 +254,26 @@ impl Store {
                 continue;
             }
 
-            let semantic_blobs = compute_semantic_chunk_blobs(
-                &rel_path,
-                &raw_chunks,
-                embedder,
-                &mut embedder_failed,
-            );
+            let semantic_blobs =
+                compute_semantic_chunk_blobs(&rel_path, &raw_chunks, embedder, &mut embed_run);
+
+            if requested_semantic_model.is_some() {
+                let embedded = semantic_blobs.iter().flatten().count();
+                // An unchanged file was only revisited for its missing vectors. If
+                // this attempt gained none, keep the stored chunks: rewriting them
+                // could replace good vectors with nothing during an outage.
+                if let Some(prev) = existing_docs.get(&rel_path)
+                    && prev.content_hash == content_hash
+                    && prev.missing_semantic_chunks > 0
+                    && embedded <= prev.semantic_chunks
+                {
+                    semantic_chunks_failed += prev.missing_semantic_chunks;
+                    files_skipped += 1;
+                    continue;
+                }
+                semantic_chunks_embedded += embedded;
+                semantic_chunks_failed += semantic_blobs.len() - embedded;
+            }
 
             let mut prepared_chunks = Vec::with_capacity(raw_chunks.len());
             for (chunk, semantic_entry) in raw_chunks.into_iter().zip(semantic_blobs) {
@@ -490,6 +520,8 @@ impl Store {
             files_skipped,
             files_removed,
             chunks_written,
+            semantic_chunks_embedded,
+            semantic_chunks_failed,
             elapsed_ms: elapsed_ms(started),
         })
     }

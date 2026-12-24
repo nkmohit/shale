@@ -108,7 +108,7 @@ cargo build --release -p shale-app -p shale-bench --locked
     </td>
     <td width="33%">
       <img src="docs/screenshots/quick-ask-dark.png" alt="Shale Quick Ask Floating Window">
-      <p align="center"><strong>Quick Ask (<code>--quick-ask</code>)</strong><br>Spotlight-style 680 px borderless floating launcher with global hotkey support, instant streaming, and one-keystroke thread or Arena promotion.</p>
+      <p align="center"><strong>Quick Ask (<code>--quick-ask</code>)</strong><br>Spotlight-style 680 px borderless floating launcher with global hotkey support, instant streaming, and one-keystroke thread promotion (plus Arena from the in-app overlay).</p>
     </td>
     <td width="33%">
       <img src="docs/screenshots/settings-cost-dark.png" alt="Shale Usage, Cost Analytics, and Monthly Spend Guardrails">
@@ -145,7 +145,7 @@ cargo build --release -p shale-app -p shale-bench --locked
 - **Opt-In Encrypted Multi-Device Sync (`docs/SYNC.md`)**: Keep chats, folders, presets, and prompts in step through a folder you own (Dropbox, iCloud Drive, Syncthing) from **Settings → Data → Multi-Device Sync**. Off by default, end-to-end encrypted, no hosted service, and API keys and MCP credentials are never synced.
 - **5 IDE & Desktop MCP/Config Importers**: Clean-room, read-only JSON importers reachable from **Settings → Data → Import External IDE / App Config** (plus one-click platform-path buttons for Claude Desktop, Cursor, VS Code, and Zed in **Settings → MCP Servers**) for **Claude Desktop (`claude_desktop_config.json`), Cursor (`.cursor/mcp.json`), VS Code (`.vscode/mcp.json`), Zed (`settings.json`), and Continue (`~/.continue/config.json`)** that automatically isolate every API key and secret env/header into the OS keychain.
 - **Built-In Web Search (`docs/WEB_SEARCH.md`)**: Optional `web_search` and `web_fetch` tools (SearXNG, Brave, Tavily, or Kagi) with per-call approval and `[1]` citations. Off by default; no MCP server required. The separate **Provider search** option, also off by default, uses Anthropic's own search for Claude 4.5 and later: Anthropic bills each search and runs it without asking you.
-- **Deny-by-Default MCP Client**: Connect Model Context Protocol servers over stdio (with `.env_clear()` subprocess isolation and bounded stderr draining) or Streamable HTTP. Every tool call starts `Pending` and executes only after explicit user approval.
+- **Deny-by-Default MCP Client**: Connect Model Context Protocol servers over stdio (with `.env_clear()` subprocess isolation and bounded stderr draining) or Streamable HTTP. Every tool call starts `Pending` and executes only after explicit user approval. Server prompts appear in the `/` menu and server resources under `@mcp`, size-capped and labelled as external content.
 - **8 Built-in Themes & Live Zed JSON Import**: Ships with **Shale Dark**, **Shale Light**, **Shale High-Contrast Dark**, **Shale High-Contrast Light**, **Catppuccin Mocha**, **Gruvbox Dark**, **Tokyo Night**, and **Rosé Pine Dawn**, and imports standard Zed theme family JSON files live.
 - **Pure-Rust Core & Desktop Engines**: Built-in zero-JS engines for **LaTeX Math** (`math.rs`), **Mermaid Diagrams** (`mermaid.rs`), **Structured Myers Diffs** (`diff.rs`), **Prompt Template Library** (`prompts.rs` with `{{clipboard}}`, `{{selection}}`, `{{date}}`, `{{model}}`), **Context-Window & Spend Budgeting / Branch Compaction** (`context_budget.rs`), and **Cross-Platform Global Hotkeys + Wayland XDG GlobalShortcuts Portal** (`crates/shale-app/src/hotkey/`).
 - **OS Keychain Secret Isolation**: API keys and MCP environment/header secrets are stored via the OS keychain (`SecretKey` zeroes its full backing buffer with `write_volatile` on drop and redacts to `[REDACTED]` in logs) and never enter SQLite or atomic `0600` exports. On Linux the keychain is the D-Bus Secret Service; without that daemon, keys stay in a volatile in-memory store and are discarded on exit.
@@ -179,6 +179,7 @@ Shale enforces strict crate boundaries so the UI thread never blocks on network,
 ```text
 crates/
 ├── shale-core       # Pure domain models, O(depth) ConversationTree, Markdown/Math/Mermaid/Diff/Prompts/Context-Budget engines, pricing, themes
+├── shale-net        # Shared SSRF blocklist, DNS-pinning resolver, and proxy preflight for provider & MCP HTTP clients
 ├── shale-store      # SQLite WAL + FTS5 persistence, Local Folder Knowledge Base RAG, 8-format Universal Migration Suite, OS keychain SecretStore
 ├── shale-providers  # Streaming HTTP/SSE adapters, 29 provider presets, 8 local runtime auto-discovery, 5 IDE/MCP config importers, 8 ms coalescer
 ├── shale-mcp        # JSON-RPC 2.0 MCP client (stdio & Streamable HTTP), .env_clear() isolation, Pending -> Approved gate

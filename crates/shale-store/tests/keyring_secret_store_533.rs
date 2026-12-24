@@ -4,7 +4,13 @@
 //! `keyring`'s credential builder is process-global, so these tests live in
 //! their own binary. Every test calls [`backend`] first, which replaces the
 //! platform store with an in-process one: the real OS keychain is never touched.
-#![cfg(feature = "system-keyring")]
+//!
+//! Linux and FreeBSD do not use `keyring`. The same contract is tested there
+//! against a fake Secret Service in `oo7_tests` in `src/secrets.rs`.
+#![cfg(all(
+    feature = "system-keyring",
+    not(any(target_os = "linux", target_os = "freebsd"))
+))]
 
 use std::any::Any;
 use std::collections::HashMap;

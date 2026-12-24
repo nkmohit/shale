@@ -384,7 +384,7 @@ async fn web_tools_follow_the_toggle_approval_gate_ssrf_guard_and_key_hygiene() 
         .unwrap();
     events
         .until(|ev| match ev {
-            CoreEvent::WebSearchKeysUpdated { configured } => {
+            CoreEvent::WebSearchKeysUpdated { configured, .. } => {
                 configured.contains(&WebSearchBackend::Brave).then_some(())
             }
             _ => None,

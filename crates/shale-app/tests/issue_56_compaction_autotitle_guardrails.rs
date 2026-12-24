@@ -548,13 +548,14 @@ async fn welcome_screen_auto_title_triggers_background_llm_refinement_and_skips_
             title: Some(welcome_title.clone()),
             folder_id: None,
             preset_id: None,
+            request_id: None,
         })
         .expect("send CreateConversation");
     let loaded = recv_matching(&mut rx, Duration::from_secs(5), |ev| {
-        matches!(ev, CoreEvent::ConversationLoaded { .. })
+        matches!(ev, CoreEvent::ConversationCreated { .. })
     })
     .await;
-    let CoreEvent::ConversationLoaded { tree } = loaded else {
+    let CoreEvent::ConversationCreated { tree, .. } = loaded else {
         unreachable!();
     };
     let conv_id = tree.conversation().id;

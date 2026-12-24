@@ -7,20 +7,23 @@ use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use chrono::{DateTime, Duration, FixedOffset, Local, TimeZone, Utc};
 use serde_json::json;
 use shale_core::late_keychain_note;
 use shale_core::mcp::parse_scoped_tool_key;
+use shale_core::vision::{ModelVisionSupport, vision_support_by_name};
 use shale_core::{
     AppCommand, AppPreferences, ArenaColumn, ArenaSession, ArenaSessionId, ArenaTarget,
     ArtifactHistory, ArtifactRevision, AssistantPreset, Attachment, AttachmentId, AttachmentKind,
-    AutoTitleMode, BudgetStatus, ContextWindowBudget, Conversation, ConversationId,
+    AutoTitleMode, BranchMapRow, BudgetStatus, ContextWindowBudget, Conversation, ConversationId,
     ConversationSummary, ConversationTree, CoreEvent, CostPeriod, CostSummary,
     DEFAULT_DIFF_CONTEXT_LINES, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DEFAULT_MODEL_ID,
     DEFAULT_OPENAI_MODEL_ID, DiscoveredRuntimeSummary, ExportFormat, Folder, FolderId,
     GlobalHotkeyState, GlobalHotkeyStatus, ImportSummary, IndexedFileEntry, KnowledgePreviewHit,
-    MAX_ARENA_COLUMNS, McpServerConfig, McpServerStatus, McpToolSpec, McpTransport,
+    MAX_ARENA_COLUMNS, McpCatalog, McpPromptSpec, McpRequestId, McpResourceSpec,
+    McpResourceTemplateSpec, McpServerConfig, McpServerStatus, McpToolSpec, McpTransport,
     MentionCategory, MentionTrigger, Message, MessageId, MessageStatus, ModelCostBreakdown,
     ModelInfo, ModelParams, NotificationLevel, PresetId, PromptLibrary, PromptTemplate,
     ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, ResponseLatency, Role, SearchHit,
@@ -28,10 +31,56 @@ use shale_core::{
     TokenEstimator, TokenUsage, ToolCallId, ToolCallRecord, UpdateCheckStatus, WindowId,
     builtin_model_catalog, builtin_presets, calculate_context_budget_from_history_tokens,
     estimate_attachment_tokens, estimate_cost_for_model, estimate_message_tokens, estimate_tokens,
-    estimate_turn_cost_usd, extract_tree_artifacts, fold_for_match, normalize_lowercase_char,
+    estimate_turn_cost_usd, extract_tree_artifacts, fold_for_match, is_builtin_theme_name,
+    normalize_lowercase_char,
 };
 
+use crate::distinct_names::distinct_names;
+
 pub use shale_core::SendMode;
+
+/// Item that a [`PendingDelete`] removes once the user confirms it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DeleteTarget {
+    Conversation {
+        conversation_id: ConversationId,
+        message_count: usize,
+        /// `None` until the engine has counted the branches of a thread that is not open.
+        branch_count: Option<usize>,
+    },
+    ApiKey {
+        provider_id: ProviderId,
+        provider: ProviderKind,
+        account: String,
+    },
+    WebSearchKey {
+        backend: shale_core::WebSearchBackend,
+    },
+    ProviderConfig {
+        provider_id: ProviderId,
+    },
+    Preset {
+        preset_id: PresetId,
+    },
+    PromptTemplate {
+        template_id: String,
+        command: String,
+    },
+    KnowledgeFolder {
+        folder_id: String,
+    },
+    McpServer {
+        server_id: String,
+    },
+}
+
+/// Delete request awaiting confirmation. Nothing is removed and no command is emitted until then.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingDelete {
+    pub target: DeleteTarget,
+    /// User-visible name of the item, shown in the dialog.
+    pub name: String,
+}
 
 /// Callback invoked by the UI whenever user interaction emits a [`shale_core::AppCommand`].
 pub type CommandCallback = Arc<dyn Fn(AppCommand) + Send + Sync>;
@@ -71,7 +120,7 @@ pub struct SlashCommand {
 /// Actionable item shown in the Composer inline `@` context mention popover.
 #[derive(Debug, Clone, PartialEq)]
 pub enum MentionEntry {
-    /// Expands the mention query into a category (`@file `, `@folder `, `@knowledge `, `@url `).
+    /// Expands the mention query into a category (`@file `, `@folder `, `@knowledge `, `@url `, `@mcp `).
     SelectCategory(MentionCategory),
     /// Attaches an indexed local file via [`AppCommand::AttachFiles`].
     AttachIndexedFile(IndexedFileEntry),
@@ -90,7 +139,34 @@ pub enum MentionEntry {
     AttachKnowledgePassage(KnowledgePreviewHit),
     /// Fetches and attaches a public `https://` URL off-thread.
     FetchUrl(String),
+    /// Reads and attaches a resource listed by a connected MCP server.
+    AttachMcpResource(McpResourceSpec),
+    /// Opens the URI variable form of an MCP resource template.
+    FillMcpResourceTemplate(McpResourceTemplateSpec),
 }
+
+/// MCP prompt or resource request whose reply has not arrived yet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PendingMcpRequest {
+    pub id: McpRequestId,
+    /// `"{server}: {prompt or URI}"`, shown while loading and on failure.
+    pub label: String,
+}
+
+/// What to add at the end of `draft` so that `text` follows as its own paragraph.
+pub(crate) fn text_below_draft(draft: &str, text: &str) -> String {
+    let separator = if draft.is_empty() || draft.ends_with("\n\n") {
+        ""
+    } else if draft.ends_with('\n') {
+        "\n"
+    } else {
+        "\n\n"
+    };
+    format!("{separator}{text}")
+}
+
+/// Maximum MCP prompts listed in the `/` menu at once; typing narrows the list.
+const MAX_MCP_PROMPT_MENU_ITEMS: usize = 50;
 
 /// Ordered catalog of built-in Composer `/` slash commands.
 pub const BUILTIN_SLASH_COMMANDS: &[SlashCommand] = &[
@@ -210,8 +286,19 @@ pub const BUILTIN_SLASH_ACTIONS: &[SlashCommand] = &[
 pub enum SlashMenuItem {
     /// Reusable prompt template from [`PromptLibrary`].
     Prompt(PromptTemplate),
+    /// Prompt offered by a connected MCP server.
+    McpPrompt(McpPromptMenuItem),
     /// Built-in workspace command (`/fork`, `/arena`, `/system`, `/export`, `/theme`, `/clear`).
     Action(SlashCommand),
+}
+
+/// MCP server prompt as listed in the Composer `/` menu.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct McpPromptMenuItem {
+    /// `/server:prompt`, without whitespace so that it can be typed in full.
+    pub command: String,
+    pub server_name: String,
+    pub prompt: McpPromptSpec,
 }
 
 impl SlashMenuItem {
@@ -220,6 +307,7 @@ impl SlashMenuItem {
     pub fn name(&self) -> &str {
         match self {
             Self::Prompt(tpl) => &tpl.command,
+            Self::McpPrompt(item) => &item.command,
             Self::Action(cmd) => cmd.name,
         }
     }
@@ -241,21 +329,21 @@ pub const BUILTIN_PROVIDER_PRESETS: &[ProviderPreset] = &[
         id: "groq",
         name: "Groq",
         base_url: "https://api.groq.com/openai/v1",
-        default_model: "llama-3.3-70b-versatile",
+        default_model: "openai/gpt-oss-120b",
         tagline: "Ultra-low latency LPU inference",
     },
     ProviderPreset {
         id: "deepseek",
         name: "DeepSeek",
         base_url: "https://api.deepseek.com/v1",
-        default_model: "deepseek-reasoner",
+        default_model: "deepseek-flash",
         tagline: "Reasoning & code generation",
     },
     ProviderPreset {
         id: "together",
         name: "Together AI",
         base_url: "https://api.together.xyz/v1",
-        default_model: "meta-llama/Llama-3.3-70B-Instruct-Turbo",
+        default_model: "moonshotai/Kimi-K3.1-Pro",
         tagline: "Open-weights serverless endpoints",
     },
     ProviderPreset {
@@ -263,7 +351,7 @@ pub const BUILTIN_PROVIDER_PRESETS: &[ProviderPreset] = &[
         name: "Mistral",
         base_url: "https://api.mistral.ai/v1",
         default_model: "mistral-large-latest",
-        tagline: "European frontier & Codestral",
+        tagline: "European frontier models",
     },
     ProviderPreset {
         id: "perplexity",
@@ -283,7 +371,7 @@ pub const BUILTIN_PROVIDER_PRESETS: &[ProviderPreset] = &[
         id: "cerebras",
         name: "Cerebras",
         base_url: "https://api.cerebras.ai/v1",
-        default_model: "llama-3.3-70b",
+        default_model: "gpt-oss-120b",
         tagline: "Wafer-scale high-tok/s inference",
     },
     ProviderPreset {
@@ -303,7 +391,26 @@ pub struct KnowledgeFolder {
     pub path: String,
     pub indexed_files: usize,
     pub chunk_count: usize,
+    /// Chunks with a semantic vector for the configured embedding model, or
+    /// `None` when semantic embeddings are not configured.
+    pub semantic_chunk_count: Option<usize>,
     pub enabled: bool,
+}
+
+impl KnowledgeFolder {
+    /// Index size shown on the folder card, with semantic coverage when semantic
+    /// embeddings are configured.
+    #[must_use]
+    pub fn stats_label(&self) -> String {
+        let mut label = format!("{} files", self.indexed_files);
+        if self.chunk_count > 0 {
+            label.push_str(&format!(" · {} chunks", self.chunk_count));
+            if let Some(semantic) = self.semantic_chunk_count {
+                label.push_str(&format!(" · {semantic}/{} semantic", self.chunk_count));
+            }
+        }
+        label
+    }
 }
 
 /// Citation reference displayed as `[1]` pills and in the collapsible `Sources (N)` drawer.
@@ -351,9 +458,27 @@ pub struct ArenaColumnBadges {
     pub highest_tps: bool,
 }
 
-/// Queued outgoing message awaiting a persisted conversation ID from [`CoreEvent::ConversationLoaded`].
+static NEXT_CREATE_CONVERSATION_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
+
+/// Allocates a process-wide unique request ID for [`AppCommand::CreateConversation`] so
+/// concurrent creates across multiple windows never collide.
+#[must_use]
+pub fn next_create_conversation_request_id() -> u64 {
+    NEXT_CREATE_CONVERSATION_REQUEST_ID.fetch_add(1, Ordering::Relaxed)
+}
+
+/// A model together with the provider instance that serves it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct ModelSelection {
+    pub(crate) provider_id: Option<ProviderId>,
+    pub(crate) provider: ProviderKind,
+    pub(crate) model_id: String,
+}
+
+/// Queued outgoing message awaiting its correlated [`CoreEvent::ConversationCreated`] event.
 #[derive(Debug, Clone)]
 pub struct PendingSend {
+    pub request_id: u64,
     pub content: String,
     pub attachments: Vec<Attachment>,
     pub provider_id: Option<ProviderId>,
@@ -361,6 +486,77 @@ pub struct PendingSend {
     pub model_id: String,
     pub params: ModelParams,
     pub use_knowledge: bool,
+}
+
+/// Resolved first-message dispatch produced when a window's correlated
+/// [`CoreEvent::ConversationCreated`] arrives.
+#[derive(Debug, Clone)]
+pub struct PendingSendDispatch {
+    pub conversation_id: ConversationId,
+    pub parent_id: Option<MessageId>,
+    pub pending: PendingSend,
+}
+
+/// Conversation action that calls the active model outside the composer's own send path.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PaidAction {
+    Regenerate,
+    Continue,
+    CompactBranch,
+    RegenerateTitle,
+}
+
+impl PaidAction {
+    /// Button label that confirms the action from the over-budget banner.
+    #[must_use]
+    pub const fn confirm_label(self) -> &'static str {
+        match self {
+            Self::Regenerate => "Regenerate anyway",
+            Self::Continue => "Continue anyway",
+            Self::CompactBranch => "Compact anyway",
+            Self::RegenerateTitle => "Retitle anyway",
+        }
+    }
+
+    /// Notice title shown when the held action is dropped before the user confirms it.
+    #[must_use]
+    pub const fn dropped_title(self) -> &'static str {
+        match self {
+            Self::Regenerate => "Regenerate Cancelled",
+            Self::Continue => "Continue Cancelled",
+            Self::CompactBranch => "Compact Cancelled",
+            Self::RegenerateTitle => "Retitle Cancelled",
+        }
+    }
+}
+
+/// Command held back by the over-budget confirmation, replayed unchanged once confirmed.
+///
+/// The other fields record what the command was built from. It is only valid while they still
+/// match the UI state, so a confirmation never bills a model or branch the user has left.
+#[derive(Debug, Clone)]
+pub struct PendingPaidCommand {
+    pub action: PaidAction,
+    pub conversation_id: ConversationId,
+    pub active_leaf: Option<MessageId>,
+    pub provider_id: Option<ProviderId>,
+    pub provider: ProviderKind,
+    pub model_id: String,
+    pub params: ModelParams,
+    pub use_knowledge: bool,
+    /// Model that `command` will be billed for, as named in the question. It can differ from
+    /// `model_id`, see [`AutoTitleMode::title_model_id`].
+    pub billed_model_id: Option<String>,
+    pub command: AppCommand,
+}
+
+/// Quick Ask request waiting for the over-budget confirmation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QuickAskPaidAction {
+    /// Stream the answer in place inside the Quick Ask card.
+    Ask,
+    /// Open a full chat that streams a fresh answer.
+    OpenInChat,
 }
 
 /// Top-level workspace mode shown in the title bar segmented switcher.
@@ -646,6 +842,8 @@ pub struct ModelPickerOption {
     pub display_name: String,
     pub is_configured: bool,
     pub status_label: &'static str,
+    /// Image input support, or `None` when unknown.
+    pub supports_vision: Option<bool>,
 }
 
 /// Ephemeral state for the Spotlight-style Quick Ask overlay or dedicated window.
@@ -669,6 +867,22 @@ pub struct QuickAskState {
     pub active_request_id: Option<u64>,
     pub next_request_id: u64,
     pub error: Option<String>,
+    /// Request held until the user confirms spending past the monthly budget.
+    pub pending_over_budget_confirm: Option<QuickAskPaidAction>,
+}
+
+/// Puts `added` below an unsent `draft`, so neither text is lost. Text that is already there
+/// is not repeated.
+#[must_use]
+pub fn join_drafts(draft: &str, added: &str) -> String {
+    let separator_and_added = format!("\n\n{added}");
+    if draft.trim().is_empty() || draft == added {
+        added.to_owned()
+    } else if draft.ends_with(&separator_and_added) {
+        draft.to_owned()
+    } else {
+        format!("{draft}{separator_and_added}")
+    }
 }
 
 impl QuickAskState {
@@ -682,6 +896,25 @@ impl QuickAskState {
         self.response_status = None;
     }
 
+    /// Returns `true` when `prompt` is the question that the current answer state belongs to,
+    /// however far that answer got.
+    #[must_use]
+    pub fn was_asked(&self, prompt: &str) -> bool {
+        self.answered_prompt.as_deref().map(str::trim) == Some(prompt.trim())
+    }
+
+    /// The question whose answer (finished, partial or failed) the card shows right now. The
+    /// input may already hold something else, because edits do not interrupt a running answer.
+    #[must_use]
+    pub fn question_on_screen(&self) -> Option<&str> {
+        let shows_answer = self.is_streaming
+                || !self.response.trim().is_empty()
+                || self.error.is_some()
+                // A reply blocked before any text still shows its notice.
+                || matches!(self.response_status, Some(MessageStatus::EndedEarly(_)));
+        self.answered_prompt.as_deref().filter(|_| shows_answer)
+    }
+
     /// Returns `true` only when the current response is a cleanly completed answer
     /// belonging to `prompt` (never streaming, cancelled, errored, or stale).
     #[must_use]
@@ -692,7 +925,7 @@ impl QuickAskState {
             && self.error.is_none()
             && self.response_status == Some(MessageStatus::Complete)
             && !self.response.trim().is_empty()
-            && self.answered_prompt.as_deref().map(str::trim) == Some(trimmed)
+            && self.was_asked(trimmed)
     }
 }
 
@@ -714,6 +947,7 @@ impl Default for QuickAskState {
             active_request_id: None,
             next_request_id: 1,
             error: None,
+            pending_over_budget_confirm: None,
         }
     }
 }
@@ -762,14 +996,23 @@ pub struct ToastMessage {
 struct ComposerDraft {
     text: String,
     attachments: Vec<Attachment>,
+    /// See [`ShaleUiState::composer_draft_model`].
+    model: Option<ModelSelection>,
     /// `@url` pages still loading for this draft; see [`ShaleUiState::pending_url_fetches`].
     pending_url_fetches: Vec<String>,
+    /// MCP requests made for this draft whose replies have not arrived yet.
+    pending_mcp_requests: Vec<PendingMcpRequest>,
+    /// Images still being converted; see [`ShaleUiState::pending_image_conversions`].
+    pending_image_conversions: Vec<AttachmentId>,
 }
 
 /// Side effects requested by [`ShaleUiState::apply_core_event`] for the view layer.
 #[derive(Debug, Default)]
 pub struct CoreEventEffect {
     pub reset_scroller: Option<usize>,
+    /// True when the active conversation changed to a different thread or was closed/deleted,
+    /// signaling the view layer to clear per-conversation render and preview caches.
+    pub conversation_changed: bool,
     pub remeasure_row: Option<usize>,
     /// Additional active-timeline row indices to remeasure alongside [`Self::remeasure_row`]
     /// (for example when bounded citation eviction removes an earlier active row's citations
@@ -777,8 +1020,10 @@ pub struct CoreEventEffect {
     pub extra_remeasure_rows: Vec<usize>,
     pub scroll_to_end: bool,
     pub scroll_to_row: Option<usize>,
+    /// Message on an inactive branch that the view must ask the engine to reveal.
+    pub reveal_message: Option<(ConversationId, MessageId)>,
     pub imported_theme: Option<ShaleThemeTokens>,
-    pub apply_preferences_theme: Option<(String, bool, f32)>,
+    pub apply_preferences_theme: bool,
     pub sync_send_mode: Option<SendMode>,
     pub sync_monthly_budget: Option<f64>,
     pub sync_knowledge_embeddings: bool,
@@ -786,7 +1031,10 @@ pub struct CoreEventEffect {
     pub sync_provider_urls: bool,
     pub sync_secret_store_placeholders: bool,
     pub sync_model_params: bool,
-    pub flush_pending_send: Option<ConversationId>,
+    pub flush_pending_send: Option<PendingSendDispatch>,
+    /// Entry of [`ShaleUiState::failed_sends`] the view may put back into the composer, provided
+    /// the composer (whose text only the view can read) is still empty.
+    pub restore_failed_send: Option<u64>,
     pub open_quick_ask: bool,
     /// Conversation whose tree changed in storage and must be loaded again.
     pub reload_conversation: Option<ConversationId>,
@@ -1104,6 +1352,14 @@ impl ActivePathCache {
             }
         }
 
+        let target_cap = self.nodes.len().max(64);
+        if self.nodes.capacity() > target_cap.saturating_mul(4) {
+            self.nodes.shrink_to(target_cap);
+        }
+        if self.row_index_by_id.capacity() > target_cap.saturating_mul(4) {
+            self.row_index_by_id.shrink_to(target_cap);
+        }
+
         self.valid = true;
         self.rebuild_count = self.rebuild_count.saturating_add(1);
     }
@@ -1219,7 +1475,9 @@ impl MessageTextCache {
     fn clear(&mut self) {
         self.conversation_id = None;
         self.entries.clear();
+        self.entries.shrink_to_fit();
         self.order.clear();
+        self.order.shrink_to_fit();
     }
 
     fn sync_conversation(&mut self, conv_id: Option<ConversationId>) {
@@ -1536,11 +1794,12 @@ impl SidebarCache {
     }
 }
 
-/// Cached bounded branch-map layout for the right Inspector panel.
+/// Cached whole-tree branch-map topology for the right Inspector panel.
 ///
-/// Keyed by [`ShaleUiState::branch_map_generation`] and active-tree identity so
-/// streaming token deltas do not walk `ConversationTree::subtree_map()` or allocate
-/// previews and child vectors every frame.
+/// Holds one row per message at every conversation size, so no turn or fork is ever
+/// left out; the Inspector virtualizes the rows and resolves preview text only for the
+/// visible ones. Keyed by [`ShaleUiState::branch_map_generation`] and active-tree
+/// identity so streaming token deltas do not walk the tree every frame.
 #[derive(Debug, Clone, Default)]
 struct BranchMapCache {
     valid: bool,
@@ -1548,15 +1807,25 @@ struct BranchMapCache {
     conversation_id: Option<ConversationId>,
     active_leaf: Option<MessageId>,
     tree_len: usize,
-    limit: usize,
-    nodes: Arc<Vec<shale_core::SubtreeNode>>,
+    rows: Arc<Vec<BranchMapRow>>,
+    active_leaf_row: Option<usize>,
     fork_count: usize,
     rebuild_count: u64,
 }
 
 impl BranchMapCache {
-    fn is_fresh_for(&self, state: &ShaleUiState, limit: usize) -> bool {
-        if !self.valid || self.generation != state.branch_map_generation || self.limit != limit {
+    fn clear(&mut self) {
+        self.valid = false;
+        self.conversation_id = None;
+        self.active_leaf = None;
+        self.tree_len = 0;
+        self.rows = Arc::new(Vec::new());
+        self.active_leaf_row = None;
+        self.fork_count = 0;
+    }
+
+    fn is_fresh_for(&self, state: &ShaleUiState) -> bool {
+        if !self.valid || self.generation != state.branch_map_generation {
             return false;
         }
         match state.active_tree.as_ref() {
@@ -1571,71 +1840,29 @@ impl BranchMapCache {
         }
     }
 
-    fn rebuild_from(&mut self, state: &ShaleUiState, limit: usize) {
-        let (nodes, forks) = match state.active_tree.as_ref() {
+    fn rebuild_from(&mut self, state: &ShaleUiState) {
+        let rows = match state.active_tree.as_ref() {
             None => {
                 self.conversation_id = None;
                 self.active_leaf = None;
                 self.tree_len = 0;
-                (Vec::new(), 0)
+                Vec::new()
             }
             Some(tree) => {
                 self.conversation_id = Some(tree.conversation().id);
                 self.active_leaf = tree.conversation().active_leaf;
                 self.tree_len = tree.len();
 
-                if tree.len() <= 200 {
-                    let mut nodes = tree.subtree_map();
-                    let forks = nodes
-                        .iter()
-                        .filter(|n| n.sibling_count > 1 && n.sibling_index > 0)
-                        .count();
-                    nodes.truncate(limit);
-                    (nodes, forks)
-                } else {
-                    let active_leaf = tree.conversation().active_leaf;
-                    let total = state.active_message_count();
-                    let start = total.saturating_sub(limit);
-                    let mut nodes = Vec::with_capacity(limit.min(total));
-                    let mut forks = 0usize;
-                    for (offset, row_ix) in (start..total).enumerate() {
-                        let Some(cached) = state.active_path_node(row_ix) else {
-                            continue;
-                        };
-                        let Some(msg) = tree.get(cached.message_id) else {
-                            continue;
-                        };
-                        let sib_idx = cached.sibling_index;
-                        let sib_total = cached.sibling_count;
-                        if sib_total > 1 {
-                            forks += sib_total - 1;
-                        }
-                        let preview = format_branch_preview(&msg.content, 56);
-                        nodes.push(shale_core::SubtreeNode {
-                            message_id: msg.id,
-                            parent_id: msg.parent_id,
-                            role: msg.role,
-                            preview,
-                            depth: offset.min(6),
-                            sibling_index: sib_idx,
-                            sibling_count: sib_total,
-                            is_on_active_path: true,
-                            is_active_leaf: active_leaf == Some(msg.id),
-                            model_id: msg.model_id.clone(),
-                            status: msg.status.clone(),
-                            children: tree.children_of(Some(msg.id)).to_vec(),
-                        });
-                    }
-                    (nodes, forks)
-                }
+                tree.branch_map_rows()
             }
         };
 
         self.valid = true;
         self.generation = state.branch_map_generation;
-        self.limit = limit;
-        self.nodes = Arc::new(nodes);
-        self.fork_count = forks;
+        self.active_leaf_row = rows.iter().position(|row| row.is_active_leaf);
+        // Every sibling after the first is one fork, wherever it sits in the tree.
+        self.fork_count = rows.iter().filter(|row| row.sibling_index > 0).count();
+        self.rows = Arc::new(rows);
         self.rebuild_count = self.rebuild_count.saturating_add(1);
     }
 }
@@ -1799,6 +2026,8 @@ pub struct ShaleUiState {
     pub global_search_selected: usize,
     pub keyboard_cheatsheet_open: bool,
     pub quick_ask_open: bool,
+    /// Destructive action waiting for the user's answer in the confirmation dialog.
+    pub pending_delete: Option<PendingDelete>,
     pub slash_menu_open: bool,
     pub slash_menu_selected: usize,
     pub mention_menu_open: bool,
@@ -1812,6 +2041,9 @@ pub struct ShaleUiState {
     indexed_file_match_keys: Vec<IndexedFileMatchKeys>,
     pub knowledge_preview_hits: Vec<KnowledgePreviewHit>,
     pub pending_url_fetches: Vec<String>,
+    /// Images pasted into the current composer contents that are still being converted to PNG,
+    /// by the id their attachment will have. Sending waits for them.
+    pub(crate) pending_image_conversions: Vec<AttachmentId>,
     pub preview_attachment_id: Option<AttachmentId>,
     pub in_chat_find_open: bool,
     pub in_chat_find_query: String,
@@ -1840,6 +2072,11 @@ pub struct ShaleUiState {
     search_is_repeat: bool,
     pub highlighted_message_id: Option<MessageId>,
     pub pending_scroll_message_id: Option<MessageId>,
+    /// Whether the reload may activate another branch to show `pending_scroll_message_id`.
+    ///
+    /// False when the message was on the active branch as the jump started. If it is not there
+    /// any more, the branch changed since (for example by a compaction) and that change stands.
+    pub pending_scroll_may_switch_branch: bool,
     pub is_dark: bool,
     pub active_theme_name: String,
     pub custom_themes: Vec<ShaleThemeTokens>,
@@ -1854,6 +2091,9 @@ pub struct ShaleUiState {
     /// When true (multi-window mode), ignores broadcast `ConversationLoaded` events for
     /// conversations this window did not explicitly request.
     pub multi_window_scoped: bool,
+    /// When true (secondary windows), the window takes over the app-wide theme that is already
+    /// applied instead of applying its own defaults, which would restyle every open window.
+    pub inherit_global_theme: bool,
     /// When true on a newly launched primary window, allows the first bootstrap
     /// `ConversationLoaded` event to populate `active_tree` once. Blank secondary
     /// windows keep this `false` so they never hijack clicks from another window.
@@ -1868,7 +2108,10 @@ pub struct ShaleUiState {
     /// what differs from them.
     pub preferences_base: AppPreferences,
     pub pending_conversation_id: Option<ConversationId>,
-    pub awaiting_new_conversation: bool,
+    /// Correlation token of the create this window will switch to once it succeeds. Cleared when
+    /// the user opens another chat first; sends in [`Self::pending_sends`] still go out, but
+    /// without switching the window.
+    pub pending_create_request_id: Option<u64>,
     pub auto_title_conversations: bool,
     pub auto_title_mode: AutoTitleMode,
     pub show_timestamps: bool,
@@ -1899,9 +2142,14 @@ pub struct ShaleUiState {
     pub model_params: ModelParams,
     pub models: Vec<ModelInfo>,
     pub models_by_provider_id: HashMap<ProviderId, Vec<ModelInfo>>,
+    /// Image support that providers reported in an earlier session, used until their model list
+    /// is loaded again.
+    pub saved_model_vision: HashMap<ProviderId, ModelVisionSupport>,
     pub providers: Vec<ProviderConfig>,
     pub configured_keys: Vec<ProviderKind>,
     pub configured_provider_ids: Vec<ProviderId>,
+    /// Providers whose key is held in memory only.
+    pub session_only_provider_ids: Vec<ProviderId>,
     pub discovered_runtimes: Vec<DiscoveredRuntimeSummary>,
     pub local_discovery_in_progress: bool,
     pub last_import_summary: Option<ImportSummary>,
@@ -1913,6 +2161,8 @@ pub struct ShaleUiState {
     pub prompt_library: PromptLibrary,
     pub mcp_servers: Vec<(McpServerConfig, McpServerStatus)>,
     pub mcp_tools: Vec<McpToolSpec>,
+    pub mcp_catalog: McpCatalog,
+    pub pending_mcp_requests: Vec<PendingMcpRequest>,
     pub mcp_enabled_in_composer: bool,
     pub mcp_previously_enabled_servers: HashSet<String>,
     /// Tools shown as always allowed. For display only: this copy can be out of
@@ -1928,7 +2178,11 @@ pub struct ShaleUiState {
     pub web_search: shale_core::WebSearchConfig,
     /// Search backends with a stored API key.
     pub web_search_keys: Vec<shale_core::WebSearchBackend>,
+    /// The backends of `web_search_keys` whose key is held in memory only.
+    pub session_only_web_search_keys: Vec<shale_core::WebSearchBackend>,
     pub knowledge_folders: Vec<KnowledgeFolder>,
+    /// Dropped folders waiting for the user to confirm them, oldest first.
+    pub pending_folder_proposals: Vec<shale_core::KnowledgeFolderProposal>,
     pub message_citations: HashMap<MessageId, Vec<KnowledgeCitation>>,
     /// Owning conversation for each cached citation entry so `ConversationDeleted` can prune
     /// inactive conversations' citations without loading their message trees.
@@ -1941,6 +2195,9 @@ pub struct ShaleUiState {
     pub composer_attachments: Vec<Attachment>,
     /// Draft replaced by [`Self::begin_message_edit`], restored by [`Self::end_message_edit`].
     stashed_composer_draft: Option<ComposerDraft>,
+    /// Model the restored draft in the composer was written for. It applies to that one message
+    /// and never changes the window's own model. Read it through [`Self::composer_model`].
+    pub(crate) composer_draft_model: Option<ModelSelection>,
     pub arena_session: Option<ArenaSession>,
     pub arena_slots: Vec<ArenaTarget>,
     pub arena_slots_customized: bool,
@@ -1961,7 +2218,11 @@ pub struct ShaleUiState {
     pub confirm_over_budget_send: bool,
     pub context_budget_popover_open: bool,
     pub pending_over_budget_confirm: bool,
+    /// A send was held because the active model is known not to accept the staged images.
+    pub pending_text_only_images_confirm: bool,
     pub pending_arena_over_budget_confirm: bool,
+    /// Regenerate, Continue, compaction, or retitle command awaiting over-budget confirmation.
+    pub pending_paid_command: Option<PendingPaidCommand>,
     pub compaction_in_progress: bool,
     pub compacting_conversation_id: Option<ConversationId>,
     pub perf: PerfMetrics,
@@ -1970,7 +2231,10 @@ pub struct ShaleUiState {
     pub standalone_quick_ask: bool,
     pub local_ollama_detected: bool,
     pub secret_store_volatile: bool,
-    pub pending_send: Option<PendingSend>,
+    /// First messages waiting for their conversation to be created, matched by `request_id`.
+    pub pending_sends: Vec<PendingSend>,
+    /// First messages whose create failed, kept until the user restores or discards them.
+    pub failed_sends: Vec<PendingSend>,
     next_toast_id: u64,
     sidebar_generation: u64,
     branch_map_generation: u64,
@@ -2007,6 +2271,7 @@ impl Default for ShaleUiState {
             global_search_selected: 0,
             keyboard_cheatsheet_open: false,
             quick_ask_open: false,
+            pending_delete: None,
             slash_menu_open: false,
             slash_menu_selected: 0,
             mention_menu_open: false,
@@ -2016,6 +2281,7 @@ impl Default for ShaleUiState {
             indexed_file_match_keys: Vec::new(),
             knowledge_preview_hits: Vec::new(),
             pending_url_fetches: Vec::new(),
+            pending_image_conversions: Vec::new(),
             preview_attachment_id: None,
             in_chat_find_open: false,
             in_chat_find_query: String::new(),
@@ -2035,6 +2301,7 @@ impl Default for ShaleUiState {
             search_is_repeat: false,
             highlighted_message_id: None,
             pending_scroll_message_id: None,
+            pending_scroll_may_switch_branch: false,
             is_dark: true,
             active_theme_name: "Shale Dark".into(),
             custom_themes: Vec::new(),
@@ -2046,12 +2313,13 @@ impl Default for ShaleUiState {
             send_mode: SendMode::EnterSends,
             window_id: WindowId::new(),
             multi_window_scoped: false,
+            inherit_global_theme: false,
             accept_initial_conversation: false,
             conversations_loaded: false,
             preferences_hydrated: false,
             preferences_base: AppPreferences::default(),
             pending_conversation_id: None,
-            awaiting_new_conversation: false,
+            pending_create_request_id: None,
             auto_title_conversations: true,
             auto_title_mode: AutoTitleMode::ActiveModel,
             show_timestamps: true,
@@ -2077,9 +2345,11 @@ impl Default for ShaleUiState {
             model_params: ModelParams::default(),
             models: builtin_model_catalog(),
             models_by_provider_id: HashMap::new(),
+            saved_model_vision: HashMap::new(),
             providers: ProviderConfig::default_configs(),
             configured_keys: Vec::new(),
             configured_provider_ids: Vec::new(),
+            session_only_provider_ids: Vec::new(),
             discovered_runtimes: Vec::new(),
             local_discovery_in_progress: false,
             last_import_summary: None,
@@ -2090,6 +2360,8 @@ impl Default for ShaleUiState {
             prompt_library: PromptLibrary::with_defaults(),
             mcp_servers: Vec::new(),
             mcp_tools: Vec::new(),
+            mcp_catalog: McpCatalog::default(),
+            pending_mcp_requests: Vec::new(),
             mcp_enabled_in_composer: true,
             mcp_previously_enabled_servers: HashSet::new(),
             always_allow_tools: HashSet::new(),
@@ -2101,7 +2373,9 @@ impl Default for ShaleUiState {
             knowledge_embeddings: shale_core::KnowledgeEmbeddingConfig::default(),
             web_search: shale_core::WebSearchConfig::default(),
             web_search_keys: Vec::new(),
+            session_only_web_search_keys: Vec::new(),
             knowledge_folders: Vec::new(),
+            pending_folder_proposals: Vec::new(),
             message_citations: HashMap::new(),
             message_citation_conversations: HashMap::new(),
             message_citation_order: VecDeque::new(),
@@ -2110,6 +2384,7 @@ impl Default for ShaleUiState {
             editing_message_id: None,
             composer_attachments: Vec::new(),
             stashed_composer_draft: None,
+            composer_draft_model: None,
             arena_session: None,
             arena_slots: Vec::new(),
             arena_slots_customized: false,
@@ -2129,7 +2404,9 @@ impl Default for ShaleUiState {
             confirm_over_budget_send: false,
             context_budget_popover_open: false,
             pending_over_budget_confirm: false,
+            pending_text_only_images_confirm: false,
             pending_arena_over_budget_confirm: false,
+            pending_paid_command: None,
             compaction_in_progress: false,
             compacting_conversation_id: None,
             perf: PerfMetrics::default(),
@@ -2138,7 +2415,8 @@ impl Default for ShaleUiState {
             standalone_quick_ask: false,
             local_ollama_detected: false,
             secret_store_volatile: false,
-            pending_send: None,
+            pending_sends: Vec::new(),
+            failed_sends: Vec::new(),
             next_toast_id: 1,
             sidebar_generation: 1,
             branch_map_generation: 1,
@@ -2305,6 +2583,18 @@ impl ShaleUiState {
         self.invalidate_branch_map_cache();
     }
 
+    fn count_added_message(&mut self, conversation_id: ConversationId) {
+        if let Some(summary) = self
+            .conversations
+            .iter_mut()
+            .find(|c| c.id == conversation_id)
+        {
+            summary.message_count += 1;
+            summary.updated_at = Utc::now();
+            self.bump_sidebar_generation();
+        }
+    }
+
     /// Increments the sidebar generation counter and marks the grouped sidebar cache dirty.
     pub fn bump_sidebar_generation(&mut self) {
         self.sidebar_generation = self.sidebar_generation.saturating_add(1);
@@ -2370,21 +2660,60 @@ impl ShaleUiState {
         self.branch_map_cache.get_mut().valid = false;
     }
 
+    /// Drops the cached inspector branch-map nodes immediately (used when switching or
+    /// closing conversations so old `SubtreeNode` allocations are not retained while the
+    /// inspector is closed).
+    pub fn clear_branch_map_cache(&mut self) {
+        self.branch_map_generation = self.branch_map_generation.saturating_add(1);
+        self.branch_map_cache.get_mut().clear();
+    }
+
+    /// Clears per-conversation disclosure sets, stale in-chat find match buffers, and
+    /// cached branch-map nodes when switching away from or closing a conversation.
+    fn clear_per_conversation_ephemeral_state(&mut self) {
+        self.expanded_reasoning.clear();
+        self.expanded_tool_outputs.clear();
+        self.expanded_tool_args.clear();
+        self.in_chat_find_auto_expanded_reasoning.clear();
+        if !self.in_chat_find_open {
+            self.in_chat_find_matches.clear();
+            self.in_chat_find_matches.shrink_to_fit();
+            self.in_chat_find_matches_by_message.clear();
+            self.in_chat_find_matches_by_message.shrink_to_fit();
+            self.in_chat_find_matched_rows.clear();
+            self.in_chat_find_matched_rows.shrink_to_fit();
+            self.in_chat_find_current = 0;
+        }
+        self.clear_branch_map_cache();
+    }
+
     /// Returns the monotonic generation counter for inspector branch-map topology.
     #[must_use]
     pub const fn branch_map_generation(&self) -> u64 {
         self.branch_map_generation
     }
 
-    /// Returns the cached bounded inspector branch map and fork count in `O(1)` time on cache hits.
-    #[must_use]
-    pub fn cached_branch_map(&self, limit: usize) -> (Arc<Vec<shale_core::SubtreeNode>>, usize) {
-        let is_fresh = self.branch_map_cache.borrow().is_fresh_for(self, limit);
+    fn ensure_branch_map_cache(&self) {
+        let is_fresh = self.branch_map_cache.borrow().is_fresh_for(self);
         if !is_fresh {
-            self.branch_map_cache.borrow_mut().rebuild_from(self, limit);
+            self.branch_map_cache.borrow_mut().rebuild_from(self);
         }
+    }
+
+    /// Returns the cached whole-tree inspector branch map and its fork count in `O(1)` time
+    /// on cache hits. Callers must virtualize: there is one row per message in the tree.
+    #[must_use]
+    pub fn cached_branch_map(&self) -> (Arc<Vec<BranchMapRow>>, usize) {
+        self.ensure_branch_map_cache();
         let cache = self.branch_map_cache.borrow();
-        (Arc::clone(&cache.nodes), cache.fork_count)
+        (Arc::clone(&cache.rows), cache.fork_count)
+    }
+
+    /// Row index of the active leaf within [`Self::cached_branch_map`].
+    #[must_use]
+    pub fn branch_map_active_leaf_row(&self) -> Option<usize> {
+        self.ensure_branch_map_cache();
+        self.branch_map_cache.borrow().active_leaf_row
     }
 
     /// Returns how many times the inspector branch-map cache has been rebuilt.
@@ -2777,6 +3106,7 @@ impl ShaleUiState {
             && !self.command_palette_open
             && !self.global_search_open
             && !self.keyboard_cheatsheet_open
+            && self.pending_delete.is_none()
             && self.model_picker_target.is_none()
             && self.first_pending_tool_call().is_some()
     }
@@ -2784,19 +3114,149 @@ impl ShaleUiState {
     /// Looks up the active [`ModelInfo`] from the loaded catalog.
     #[must_use]
     pub fn active_model_info(&self) -> Option<&ModelInfo> {
+        self.model_info(self.active_provider, &self.active_model_id)
+    }
+
+    fn model_info(&self, provider: ProviderKind, model_id: &str) -> Option<&ModelInfo> {
         self.models
             .iter()
-            .find(|m| m.id == self.active_model_id && m.provider_kind == self.active_provider)
-            .or_else(|| self.models.iter().find(|m| m.id == self.active_model_id))
+            .find(|m| m.id == model_id && m.provider_kind == provider)
+            .or_else(|| self.models.iter().find(|m| m.id == model_id))
+    }
+
+    /// Returns whether the model of the next message accepts images, or `None` when unknown.
+    ///
+    /// Mirrors the engine: only the selected provider's own answers count, from this session or
+    /// an earlier one, and then the model name. `models` mixes several providers, which can serve
+    /// different models under the same id, so it is used only while no provider is selected.
+    #[must_use]
+    pub fn active_model_vision_support(&self) -> Option<bool> {
+        let model = self.composer_model();
+        let model_id = model.model_id.as_str();
+        // Without a matching selection the engine picks the last enabled provider of this kind.
+        let provider_id = model
+            .provider_id
+            .filter(|id| {
+                self.providers
+                    .iter()
+                    .find(|c| c.id == *id)
+                    .is_none_or(|c| c.kind == model.provider)
+            })
+            .or_else(|| {
+                self.providers
+                    .iter()
+                    .filter(|c| c.kind == model.provider)
+                    .max_by_key(|c| {
+                        let has_url = !c.base_url.trim().is_empty();
+                        (has_url, has_url && c.enabled)
+                    })
+                    .map(|c| c.id)
+            });
+        let known = match provider_id {
+            Some(pid) => self
+                .models_by_provider_id
+                .get(&pid)
+                .and_then(|models| models.iter().find(|m| m.id == model_id))
+                .and_then(|m| m.supports_vision)
+                .or_else(|| self.saved_model_vision.get(&pid)?.get(model_id).copied()),
+            None if model.provider != ProviderKind::OpenAiCompatible => self
+                .models
+                .iter()
+                .find(|m| m.id == model_id && m.provider_kind == model.provider)
+                .and_then(|m| m.supports_vision),
+            None => None,
+        };
+        known.or_else(|| vision_support_by_name(model.provider, model_id))
+    }
+
+    /// Returns `true` when images are staged and the active model is known to be text-only.
+    /// Models with unknown vision support never count as text-only.
+    #[must_use]
+    pub fn staged_images_unsupported(&self) -> bool {
+        self.composer_attachments
+            .iter()
+            .any(Attachment::has_image_data)
+            && self.active_model_vision_support() == Some(false)
     }
 
     /// Returns a compact display label for the currently selected model.
     #[must_use]
     pub fn active_model_short_name(&self) -> String {
-        self.active_model_info().map_or_else(
-            || short_model_label(&self.active_model_id),
-            |m| m.display_name.clone(),
-        )
+        self.model_short_name(&self.window_model())
+    }
+
+    /// Returns a compact display label for `model`.
+    pub(crate) fn model_short_name(&self, model: &ModelSelection) -> String {
+        self.model_info(model.provider, &model.model_id)
+            .map_or_else(
+                || short_model_label(&model.model_id),
+                |m| m.display_name.clone(),
+            )
+    }
+
+    /// The model selected for this window.
+    fn window_model(&self) -> ModelSelection {
+        ModelSelection {
+            provider_id: self.active_provider_id,
+            provider: self.active_provider,
+            model_id: self.active_model_id.clone(),
+        }
+    }
+
+    /// The model the message in the composer is sent to: the one a restored draft was written
+    /// for, else the window's.
+    ///
+    /// The active preset is checked on every call rather than once on restore, because another
+    /// window can switch it while the draft waits.
+    pub(crate) fn composer_model(&self) -> ModelSelection {
+        self.composer_draft_model
+            .as_ref()
+            .filter(|model| self.local_preset_blocking(model).is_none())
+            .cloned()
+            .unwrap_or_else(|| self.window_model())
+    }
+
+    /// The active preset, if it promises local models (such as "Local Private") and `model` is
+    /// hosted.
+    fn local_preset_blocking(&self, model: &ModelSelection) -> Option<&AssistantPreset> {
+        self.active_preset().filter(|preset| {
+            preset
+                .default_provider
+                .is_some_and(|provider| provider.is_local())
+                && !model.provider.is_local()
+        })
+    }
+
+    /// Tells the user which model a restored draft goes to when that is not obvious: it differs
+    /// from the window's model, or the active preset does not allow it.
+    pub(crate) fn composer_draft_model_notice(&self) -> Option<String> {
+        let window_model = self.window_model();
+        let draft_model = self
+            .composer_draft_model
+            .as_ref()
+            .filter(|model| **model != window_model)?;
+        let describe = |model: &ModelSelection| {
+            let provider = self
+                .providers
+                .iter()
+                .find(|config| Some(config.id) == model.provider_id)
+                .map_or_else(
+                    || model.provider.display_name(),
+                    |config| config.display_name.as_str(),
+                );
+            format!("{} ({provider})", self.model_short_name(model))
+        };
+        let draft_label = describe(draft_model);
+        let window_label = describe(&window_model);
+        Some(match self.local_preset_blocking(draft_model) {
+            Some(preset) => format!(
+                "{} is on, so this message goes to {window_label}, not to {draft_label}.",
+                preset.name
+            ),
+            None => format!(
+                "Only this message goes to {draft_label}. Later messages go to {window_label}."
+            ),
+        })
     }
 
     /// Returns the currently selected assistant preset, if any.
@@ -2864,6 +3324,7 @@ impl ShaleUiState {
         let next = &self.models[(idx + 1) % self.models.len()];
         self.active_provider = next.provider_kind;
         self.active_model_id = next.id.clone();
+        self.composer_draft_model = None;
         self.sync_quick_ask_model();
     }
 
@@ -2887,6 +3348,8 @@ impl ShaleUiState {
         self.active_provider_id = provider_id;
         self.active_provider = provider;
         self.active_model_id = model_id.into();
+        self.composer_draft_model = None;
+        self.pending_text_only_images_confirm = false;
         self.sync_quick_ask_model();
     }
 
@@ -2904,17 +3367,130 @@ impl ShaleUiState {
     /// Applies an [`AssistantPreset`]'s model and parameters to active UI state.
     pub fn apply_preset(&mut self, preset: &AssistantPreset) {
         self.active_preset_id = Some(preset.id);
+        self.composer_draft_model = None;
         if let Some(provider) = preset.default_provider {
             self.active_provider = provider;
         }
         if let Some(model) = &preset.default_model {
             self.active_model_id = model.clone();
         }
+        self.pending_text_only_images_confirm = false;
         self.model_params = preset.default_params.clone();
         if self.model_params.system_prompt.is_none() && !preset.system_prompt.is_empty() {
             self.model_params.system_prompt = Some(preset.system_prompt.clone());
         }
         self.sync_quick_ask_model();
+    }
+
+    fn apply_loaded_conversation_tree(
+        &mut self,
+        tree: ConversationTree,
+        effect: &mut CoreEventEffect,
+    ) {
+        let loaded_id = tree.conversation().id;
+        let switched_conversation =
+            self.active_tree.as_ref().map(|t| t.conversation().id) != Some(loaded_id);
+        if self.pending_conversation_id == Some(loaded_id) {
+            self.pending_conversation_id = None;
+            // The user opened this chat after any create still in flight, so that create must not
+            // pull the window away when it finishes.
+            self.pending_create_request_id = None;
+        }
+        self.accept_initial_conversation = false;
+        self.active_tree = Some(tree);
+        self.invalidate_message_text_cache();
+        self.rebuild_active_path_cache();
+        let scroll_target = self.pending_scroll_message_id.take();
+        if let Some(target_id) = scroll_target
+            && self.pending_scroll_may_switch_branch
+            && self.active_row_index(target_id).is_none()
+        {
+            // Search covers every branch, so the target can be on an inactive one. Show
+            // that branch right away and have the engine activate it too. The target
+            // stays pending because the engine answers with another load.
+            let switched = self
+                .active_tree
+                .as_mut()
+                .is_some_and(|tree| tree.switch_to_branch(target_id).is_ok());
+            if switched {
+                self.rebuild_active_path_cache();
+                self.pending_scroll_message_id = Some(target_id);
+                effect.reveal_message = Some((loaded_id, target_id));
+            }
+        }
+        self.touch_active_conversation_citations();
+        if switched_conversation {
+            let _ = self.enforce_message_citations_cap();
+            self.artifact_pane.reset_for_conversation_change();
+            self.clear_per_conversation_ephemeral_state();
+            effect.conversation_changed = true;
+        } else {
+            self.reconcile_artifact_pane_for_active_branch();
+        }
+        let count = self.active_message_count();
+        let target_row = scroll_target.and_then(|target_id| self.active_row_index(target_id));
+        // Reloads of the same conversation (branch switch, finished turn) keep the edit
+        // alive. Otherwise the edit text must leave the composer together with edit
+        // mode, or the next send would post it as a new turn in the loaded chat.
+        let edit_target_exists = self.editing_message_id.is_some_and(|id| {
+            self.active_tree
+                .as_ref()
+                .is_some_and(|tree| tree.get(id).is_some())
+        });
+        if switched_conversation || !edit_target_exists {
+            effect.restore_composer_text = self.end_message_edit();
+        }
+        if let Some(row_ix) = target_row {
+            effect.scroll_to_row = Some(row_ix);
+            effect.scroll_to_end = false;
+        } else {
+            effect.scroll_to_end = true;
+        }
+        self.highlighted_message_id = None;
+        if self.in_chat_find_open {
+            self.recompute_in_chat_find_matches();
+        }
+        // Set last: an open find bar would otherwise move the highlight to its own match.
+        if target_row.is_some() {
+            self.highlighted_message_id = scroll_target;
+        }
+        self.sync_compaction_in_progress();
+        effect.reset_scroller = Some(count);
+    }
+
+    /// Allocates a request ID for a conversation create and makes it this window's latest
+    /// navigation, superseding any earlier create or selection still in flight.
+    pub fn begin_create_conversation(&mut self) -> u64 {
+        let request_id = next_create_conversation_request_id();
+        self.pending_create_request_id = Some(request_id);
+        self.pending_conversation_id = None;
+        self.accept_initial_conversation = false;
+        request_id
+    }
+
+    fn take_pending_send(&mut self, request_id: Option<u64>) -> Option<PendingSend> {
+        let index = self
+            .pending_sends
+            .iter()
+            .position(|pending| Some(pending.request_id) == request_id)?;
+        Some(self.pending_sends.remove(index))
+    }
+
+    /// Removes and returns the failed first message queued under `request_id`.
+    pub fn take_failed_send(&mut self, request_id: u64) -> Option<PendingSend> {
+        let index = self
+            .failed_sends
+            .iter()
+            .position(|failed| failed.request_id == request_id)?;
+        Some(self.failed_sends.remove(index))
+    }
+
+    /// Whether a create event without a request ID may act on this window.
+    fn accepts_uncorrelated_create(&self, request_id: Option<u64>) -> bool {
+        request_id.is_none()
+            && !self.multi_window_scoped
+            && self.pending_create_request_id.is_none()
+            && self.pending_sends.is_empty()
     }
 
     /// Returns `true` when a Quick Ask event answers the request this window is waiting on.
@@ -2943,11 +3519,18 @@ impl ShaleUiState {
         let previous_attachments =
             std::mem::replace(&mut self.composer_attachments, target_attachments);
         let previous_url_fetches = std::mem::take(&mut self.pending_url_fetches);
+        let previous_image_conversions = std::mem::take(&mut self.pending_image_conversions);
+        let previous_mcp_requests = std::mem::take(&mut self.pending_mcp_requests);
+        // The edit itself uses the window's model.
+        let previous_model = self.composer_draft_model.take();
         if self.editing_message_id.replace(target_id).is_none() {
             self.stashed_composer_draft = Some(ComposerDraft {
                 text: current_text.to_owned(),
                 attachments: previous_attachments,
+                model: previous_model,
                 pending_url_fetches: previous_url_fetches,
+                pending_mcp_requests: previous_mcp_requests,
+                pending_image_conversions: previous_image_conversions,
             });
         }
         self.reset_composer_transients();
@@ -2956,7 +3539,8 @@ impl ShaleUiState {
 
     /// Leaves Edit & Branch mode and puts the stashed attachments back in the composer.
     ///
-    /// Pages still loading for the edit are forgotten, so they cannot land in the draft later.
+    /// Pages and MCP replies still loading and images still converting for the edit are forgotten,
+    /// so they cannot land in the draft later.
     ///
     /// Returns the stashed text to load into the composer, or `None` when no edit was active.
     #[must_use]
@@ -2965,8 +3549,48 @@ impl ShaleUiState {
         let draft = self.stashed_composer_draft.take().unwrap_or_default();
         self.composer_attachments = draft.attachments;
         self.pending_url_fetches = draft.pending_url_fetches;
+        self.pending_image_conversions = draft.pending_image_conversions;
+        self.pending_mcp_requests = draft.pending_mcp_requests;
+        self.composer_draft_model = draft.model;
         self.reset_composer_transients();
         Some(draft.text)
+    }
+
+    /// Marks the conversion of pasted image `id` as finished and returns the attachments of the
+    /// draft it was pasted into, which Edit & Branch may have set aside in the meantime.
+    ///
+    /// Returns `None` when that draft no longer exists: it was an edit that has since been
+    /// cancelled, replaced by another edit, or ended by a change of the chat.
+    pub(crate) fn finish_image_conversion(
+        &mut self,
+        id: AttachmentId,
+    ) -> Option<&mut Vec<Attachment>> {
+        let current = (
+            &mut self.pending_image_conversions,
+            &mut self.composer_attachments,
+        );
+        let stashed = self
+            .stashed_composer_draft
+            .as_mut()
+            .map(|draft| (&mut draft.pending_image_conversions, &mut draft.attachments));
+        for (pending, attachments) in stashed.into_iter().chain([current]) {
+            if let Some(index) = pending.iter().position(|pending_id| *pending_id == id) {
+                pending.remove(index);
+                return Some(attachments);
+            }
+        }
+        None
+    }
+
+    /// Adds `text` to the draft that Edit & Branch mode has set aside. Returns `false` when no
+    /// edit is active, so the composer itself holds the draft.
+    #[must_use]
+    pub fn add_to_stashed_draft(&mut self, text: &str) -> bool {
+        let Some(draft) = self.stashed_composer_draft.as_mut() else {
+            return false;
+        };
+        draft.text = join_drafts(&draft.text, text);
+        true
     }
 
     /// Closes composer menus, previews, and confirmations that refer to replaced contents.
@@ -2979,6 +3603,29 @@ impl ShaleUiState {
         self.knowledge_preview_hits.clear();
         self.preview_attachment_id = None;
         self.pending_over_budget_confirm = false;
+        self.pending_text_only_images_confirm = false;
+    }
+
+    /// Looks up the theme named by [`Self::active_theme_name`] among the built-in and then the
+    /// imported themes. Returns `None` while an imported theme is not loaded (or unreadable).
+    #[must_use]
+    pub fn active_theme(&self) -> Option<ShaleThemeTokens> {
+        crate::theme::builtin_all_themes()
+            .into_iter()
+            .chain(self.custom_themes.iter().cloned())
+            .find(|theme| theme.name == self.active_theme_name)
+    }
+
+    /// Returns [`Self::active_theme`], or Shale Dark or Shale Light when it is not available.
+    #[must_use]
+    pub fn effective_theme(&self) -> ShaleThemeTokens {
+        self.active_theme().unwrap_or_else(|| {
+            if self.is_dark {
+                crate::theme::shale_dark_tokens()
+            } else {
+                crate::theme::shale_light_tokens()
+            }
+        })
     }
 
     /// Applies an incoming [`CoreEvent`] from the background engine.
@@ -2999,67 +3646,68 @@ impl ShaleUiState {
             }
             CoreEvent::ConversationLoaded { tree } => {
                 let loaded_id = tree.conversation().id;
-                let switched_conversation =
-                    self.active_tree.as_ref().map(|t| t.conversation().id) != Some(loaded_id);
                 if self.multi_window_scoped {
                     let active_matches = self
                         .active_tree
                         .as_ref()
                         .is_some_and(|t| t.conversation().id == loaded_id);
                     let explicitly_requested = self.pending_conversation_id == Some(loaded_id)
-                        || self.awaiting_new_conversation
-                        || self.pending_send.is_some()
-                        || (self.accept_initial_conversation && self.active_tree.is_none());
+                        || (self.accept_initial_conversation
+                            && self.active_tree.is_none()
+                            && self.pending_create_request_id.is_none()
+                            && self.pending_sends.is_empty());
                     if !active_matches && !explicitly_requested {
                         return effect;
                     }
                 }
-                if self.pending_conversation_id == Some(loaded_id) {
-                    self.pending_conversation_id = None;
+                // Never flush `pending_sends` on generic `ConversationLoaded`; only the
+                // correlated `ConversationCreated` for this window's create request may dispatch it.
+                self.apply_loaded_conversation_tree(*tree, &mut effect);
+            }
+            CoreEvent::ConversationCreated { request_id, tree } => {
+                let accepts_uncorrelated = self.accepts_uncorrelated_create(request_id);
+                let is_current_create =
+                    request_id.is_some() && self.pending_create_request_id == request_id;
+                if let Some(pending) = self.take_pending_send(request_id) {
+                    effect.flush_pending_send = Some(PendingSendDispatch {
+                        conversation_id: tree.conversation().id,
+                        parent_id: tree.conversation().active_leaf,
+                        pending,
+                    });
                 }
-                self.accept_initial_conversation = false;
-                self.awaiting_new_conversation = false;
-                self.active_tree = Some(*tree);
-                self.invalidate_message_text_cache();
-                self.rebuild_active_path_cache();
-                self.touch_active_conversation_citations();
-                if switched_conversation {
-                    let _ = self.enforce_message_citations_cap();
-                    self.artifact_pane.reset_for_conversation_change();
-                } else {
-                    self.reconcile_artifact_pane_for_active_branch();
+                if is_current_create {
+                    self.pending_create_request_id = None;
                 }
-                let count = self.active_message_count();
-                let target_row = self.pending_scroll_message_id.take().and_then(|target_id| {
-                    self.active_row_index(target_id).map(|ix| (target_id, ix))
-                });
-                // Reloads of the same conversation (branch switch, finished turn) keep the edit
-                // alive. Otherwise the edit text must leave the composer together with edit
-                // mode, or the next send would post it as a new turn in the loaded chat.
-                let edit_target_exists = self.editing_message_id.is_some_and(|id| {
-                    self.active_tree
-                        .as_ref()
-                        .is_some_and(|tree| tree.get(id).is_some())
-                });
-                if switched_conversation || !edit_target_exists {
-                    effect.restore_composer_text = self.end_message_edit();
+                // A superseded create still delivers its message above, but leaves the window on
+                // whatever the user opened since.
+                if is_current_create || accepts_uncorrelated {
+                    self.apply_loaded_conversation_tree(*tree, &mut effect);
                 }
-                if let Some((target_id, row_ix)) = target_row {
-                    self.highlighted_message_id = Some(target_id);
-                    effect.scroll_to_row = Some(row_ix);
-                    effect.scroll_to_end = false;
-                } else {
-                    self.highlighted_message_id = None;
-                    effect.scroll_to_end = true;
+            }
+            CoreEvent::ConversationCreateFailed { request_id, error } => {
+                let accepts_uncorrelated = self.accepts_uncorrelated_create(request_id);
+                let is_current_create =
+                    request_id.is_some() && self.pending_create_request_id == request_id;
+                let failed_send = self.take_pending_send(request_id);
+                if failed_send.is_none() && !is_current_create && !accepts_uncorrelated {
+                    return effect;
                 }
-                if self.in_chat_find_open {
-                    self.recompute_in_chat_find_matches();
+                if is_current_create {
+                    self.pending_create_request_id = None;
                 }
-                if self.pending_send.is_some() {
-                    effect.flush_pending_send = Some(loaded_id);
+                if let Some(failed) = failed_send {
+                    // Only offer the draft to the composer while the window is still on the blank
+                    // chat it was sent from. Anywhere else it could be sent to the wrong chat.
+                    if is_current_create
+                        && self.active_tree.is_none()
+                        && self.pending_conversation_id.is_none()
+                        && self.composer_attachments.is_empty()
+                    {
+                        effect.restore_failed_send = Some(failed.request_id);
+                    }
+                    self.failed_sends.push(failed);
                 }
-                self.sync_compaction_in_progress();
-                effect.reset_scroller = Some(count);
+                self.push_notification(NotificationLevel::Error, "Create Failed", error);
             }
             CoreEvent::ConversationUpdated { conversation } => {
                 let mut leaf_changed = false;
@@ -3110,6 +3758,16 @@ impl ShaleUiState {
             }
             CoreEvent::ConversationDeleted { conversation_id } => {
                 self.prune_conversation_citations(conversation_id);
+                // Another window may delete the thread while this one still asks about it.
+                if matches!(
+                    &self.pending_delete,
+                    Some(PendingDelete {
+                        target: DeleteTarget::Conversation { conversation_id: id, .. },
+                        ..
+                    }) if *id == conversation_id
+                ) {
+                    self.pending_delete = None;
+                }
                 self.conversations.retain(|c| c.id != conversation_id);
                 self.bump_sidebar_generation();
                 if self.compacting_conversation_id == Some(conversation_id) {
@@ -3123,11 +3781,38 @@ impl ShaleUiState {
                     self.active_tree = None;
                     effect.restore_composer_text = self.end_message_edit();
                     self.invalidate_message_text_cache();
-                    self.invalidate_active_path_cache();
+                    self.rebuild_active_path_cache();
                     self.artifact_pane.reset_for_conversation_change();
+                    self.clear_per_conversation_ephemeral_state();
+                    self.in_chat_find_matches.clear();
+                    self.in_chat_find_matches.shrink_to_fit();
+                    self.in_chat_find_matches_by_message.clear();
+                    self.in_chat_find_matches_by_message.shrink_to_fit();
+                    self.in_chat_find_matched_rows.clear();
+                    self.in_chat_find_matched_rows.shrink_to_fit();
+                    self.in_chat_find_current = 0;
+                    effect.conversation_changed = true;
                     effect.reset_scroller = Some(0);
                 }
                 self.sync_compaction_in_progress();
+            }
+            CoreEvent::ConversationBranchesCounted {
+                conversation_id,
+                branch_count: counted,
+            } => {
+                if let Some(PendingDelete {
+                    target:
+                        DeleteTarget::Conversation {
+                            conversation_id: id,
+                            branch_count,
+                            ..
+                        },
+                    ..
+                }) = &mut self.pending_delete
+                    && *id == conversation_id
+                {
+                    *branch_count = Some(counted);
+                }
             }
             CoreEvent::MessageAdded {
                 conversation_id,
@@ -3145,15 +3830,32 @@ impl ShaleUiState {
                     effect.reset_scroller = Some(self.active_message_count());
                     effect.scroll_to_end = true;
                 }
-                if let Some(summary) = self
-                    .conversations
-                    .iter_mut()
-                    .find(|c| c.id == conversation_id)
+                self.count_added_message(conversation_id);
+            }
+            CoreEvent::InactiveMessageAdded {
+                conversation_id,
+                message,
+            } => {
+                if let Some(tree) = &mut self.active_tree
+                    && tree.conversation().id == conversation_id
                 {
-                    summary.message_count += 1;
-                    summary.updated_at = Utc::now();
-                    self.bump_sidebar_generation();
+                    let parent_id = message.parent_id;
+                    // `insert_message` opens the new message, so the open branch is put back.
+                    let open_leaf = tree.conversation().active_leaf;
+                    let _ = tree.insert_message(*message);
+                    tree.conversation_mut().active_leaf = open_leaf;
+                    self.rebuild_active_path_cache();
+                    // A visible sibling of the new message may gain its branch switcher.
+                    let sibling_row = match parent_id {
+                        Some(parent_id) => self.active_row_index(parent_id).map(|row| row + 1),
+                        None => Some(0),
+                    };
+                    if let Some(row) = sibling_row.filter(|row| *row < self.active_message_count())
+                    {
+                        effect.push_remeasure_row(row);
+                    }
                 }
+                self.count_added_message(conversation_id);
             }
             CoreEvent::StreamDelta {
                 conversation_id,
@@ -3389,6 +4091,8 @@ impl ShaleUiState {
                     if latency.is_some() {
                         self.quick_ask.latency = latency;
                     }
+                    // An `EndedEarly` notice is drawn from `response_status`, so it stays with the
+                    // answer when `error` is cleared or replaced.
                     if let MessageStatus::Error(err) = status {
                         self.quick_ask.error = Some(err);
                     }
@@ -3406,6 +4110,8 @@ impl ShaleUiState {
                     self.quick_ask.error = Some(error);
                 }
             }
+            // Both are handled by the root view, which owns the composer and the save in progress.
+            CoreEvent::ComposerDraftLoaded { .. } | CoreEvent::QuickAskPromotionFailed { .. } => {}
             CoreEvent::QuickAskTriggered => {
                 effect.open_quick_ask = true;
             }
@@ -3457,6 +4163,13 @@ impl ShaleUiState {
                 // An open edit form may show a server that this changed or removed.
                 effect.sync_secret_store_placeholders = true;
             }
+            CoreEvent::McpCatalogUpdated { catalog } => {
+                self.mcp_catalog = catalog;
+            }
+            // `ShaleRootView` consumes these replies because they edit its inputs.
+            CoreEvent::McpContextReady { .. }
+            | CoreEvent::McpContextFailed { .. }
+            | CoreEvent::McpCompletionsReady { .. } => {}
             CoreEvent::SearchResults {
                 window_id,
                 request_seq,
@@ -3507,6 +4220,9 @@ impl ShaleUiState {
                 let model_count = models.len();
                 if let Some(pid) = provider_id {
                     self.models_by_provider_id.insert(pid, models.clone());
+                    // A refresh replaces the saved answers in the engine as well. An old
+                    // "text-only" must not hold images back once the provider stops saying so.
+                    self.saved_model_vision.remove(&pid);
                 }
                 if provider_id.is_some() && provider == ProviderKind::OpenAiCompatible {
                     for model in models {
@@ -3528,14 +4244,19 @@ impl ShaleUiState {
                 self.resolve_refresh_models_toast_on_update(provider_id, provider, model_count);
                 self.sync_default_arena_slots();
             }
+            CoreEvent::ModelVisionSupportLoaded { support } => {
+                self.saved_model_vision = support;
+            }
             CoreEvent::ProvidersUpdated {
                 providers,
                 configured_keys,
                 configured_provider_ids,
+                session_only_provider_ids,
             } => {
                 self.providers = providers;
                 self.configured_keys = configured_keys;
                 self.configured_provider_ids = configured_provider_ids;
+                self.session_only_provider_ids = session_only_provider_ids;
                 self.sync_quick_ask_model();
                 self.sync_default_arena_slots();
                 effect.sync_provider_urls = true;
@@ -3594,19 +4315,19 @@ impl ShaleUiState {
                 self.preferences_base = self.to_preferences();
                 self.sync_quick_ask_model();
                 self.sync_default_arena_slots();
-                effect.apply_preferences_theme = Some((
-                    self.active_theme_name.clone(),
-                    self.is_dark,
-                    self.ui_font_scale,
-                ));
+                effect.apply_preferences_theme = true;
                 effect.sync_send_mode = Some(self.send_mode);
                 effect.sync_monthly_budget = Some(self.monthly_budget_usd);
                 effect.sync_knowledge_embeddings = true;
                 effect.sync_web_search = true;
                 effect.sync_model_params = true;
             }
-            CoreEvent::WebSearchKeysUpdated { configured } => {
+            CoreEvent::WebSearchKeysUpdated {
+                configured,
+                session_only,
+            } => {
                 self.web_search_keys = configured;
+                self.session_only_web_search_keys = session_only;
             }
             CoreEvent::KnowledgeFoldersUpdated { folders } => {
                 self.knowledge_folders = folders
@@ -3617,14 +4338,39 @@ impl ShaleUiState {
                         path: f.root_path,
                         indexed_files: usize::try_from(f.doc_count).unwrap_or(usize::MAX),
                         chunk_count: usize::try_from(f.chunk_count).unwrap_or(usize::MAX),
+                        semantic_chunk_count: f
+                            .semantic_chunk_count
+                            .map(|n| usize::try_from(n).unwrap_or(usize::MAX)),
                         enabled: f.enabled,
                     })
                     .collect();
+                // Confirmed in another window or added from Settings meanwhile.
+                let registered = &self.knowledge_folders;
+                self.pending_folder_proposals
+                    .retain(|proposal| !registered.iter().any(|f| f.path == proposal.path));
+            }
+            CoreEvent::KnowledgeFolderProposed {
+                window_id,
+                proposal,
+            } => {
+                if window_id != self.window_id {
+                    return effect;
+                }
+                match self
+                    .pending_folder_proposals
+                    .iter_mut()
+                    .find(|pending| pending.path == proposal.path)
+                {
+                    Some(pending) => *pending = proposal,
+                    None => self.pending_folder_proposals.push(proposal),
+                }
             }
             CoreEvent::KnowledgeFolderIndexed {
                 folder_id,
                 files_indexed,
                 chunks_indexed,
+                semantic_chunks_embedded,
+                semantic_chunks_failed,
                 elapsed_ms,
             } => {
                 if let Some(folder) = self
@@ -3634,12 +4380,22 @@ impl ShaleUiState {
                 {
                     folder.indexed_files = files_indexed;
                     folder.chunk_count = chunks_indexed;
+                    // Coverage of the whole folder follows in `KnowledgeFoldersUpdated`.
+                    folder.semantic_chunk_count = None;
                 }
-                self.push_notification(
-                    NotificationLevel::Success,
-                    "Knowledge folder indexed",
-                    format!("{files_indexed} files · {chunks_indexed} chunks in {elapsed_ms}ms"),
-                );
+                let mut body =
+                    format!("{files_indexed} files · {chunks_indexed} chunks in {elapsed_ms}ms");
+                if semantic_chunks_embedded > 0 || semantic_chunks_failed > 0 {
+                    body.push_str(&format!(
+                        " · semantic: {semantic_chunks_embedded} embedded, {semantic_chunks_failed} failed"
+                    ));
+                }
+                let level = if semantic_chunks_failed > 0 {
+                    NotificationLevel::Warning
+                } else {
+                    NotificationLevel::Success
+                };
+                self.push_notification(level, "Knowledge folder indexed", body);
             }
             CoreEvent::KnowledgeCitationsLoaded {
                 conversation_id,
@@ -3698,9 +4454,13 @@ impl ShaleUiState {
                 self.indexed_files = files;
             }
             CoreEvent::ContextAttachmentReady {
+                window_id,
                 attachment,
                 source_url,
             } => {
+                if window_id != self.window_id {
+                    return effect;
+                }
                 // A page belongs to the composer contents that asked for it, which Edit & Branch
                 // may have set aside or discarded while the page was loading.
                 match source_url {
@@ -3720,12 +4480,27 @@ impl ShaleUiState {
                     None => self.composer_attachments.push(attachment),
                 }
             }
-            CoreEvent::ContextAttachmentFailed { source_url, .. } => {
+            CoreEvent::ContextAttachmentFailed {
+                window_id,
+                label,
+                error,
+                source_url,
+            } => {
+                if window_id != self.window_id {
+                    return effect;
+                }
                 if let Some(url) = source_url {
                     self.pending_url_fetches.retain(|u| u != &url);
                     if let Some(draft) = self.stashed_composer_draft.as_mut() {
                         draft.pending_url_fetches.retain(|u| u != &url);
                     }
+                    self.push_notification(NotificationLevel::Warning, "URL Context Error", error);
+                } else {
+                    self.push_notification(
+                        NotificationLevel::Warning,
+                        "Attachment Skipped",
+                        format!("{label}: {error}"),
+                    );
                 }
             }
             CoreEvent::UpdateCheckCompleted { status } => {
@@ -3790,8 +4565,8 @@ impl ShaleUiState {
             } => {
                 if let Some(monthly) = monthly_summary {
                     self.monthly_cost_summary = monthly.clone();
-                    self.cost_summaries.insert(CostPeriod::Last30Days, monthly);
-                } else if period == CostPeriod::Last30Days {
+                    self.cost_summaries.insert(CostPeriod::ThisMonth, monthly);
+                } else if period == CostPeriod::ThisMonth {
                     self.monthly_cost_summary = summary.clone();
                 }
                 self.cost_summaries.insert(period, summary.clone());
@@ -3801,6 +4576,11 @@ impl ShaleUiState {
             }
             CoreEvent::ThemesImported { themes } => {
                 for theme in themes {
+                    // The preferences may have arrived before the active theme did, or the
+                    // active theme was imported again. Built-in themes win on equal names.
+                    if theme.name == self.active_theme_name && !is_builtin_theme_name(&theme.name) {
+                        effect.imported_theme = Some(theme.clone());
+                    }
                     if let Some(slot) = self.custom_themes.iter_mut().find(|t| t.name == theme.name)
                     {
                         *slot = theme;
@@ -3866,6 +4646,17 @@ impl ShaleUiState {
                 } else {
                     self.push_notification(level, title, message);
                 }
+            }
+            CoreEvent::WindowNotification {
+                window_id,
+                level,
+                title,
+                message,
+            } => {
+                if window_id != self.window_id {
+                    return effect;
+                }
+                self.push_notification(level, title, message);
             }
         }
         effect
@@ -4523,6 +5314,101 @@ impl ShaleUiState {
         draft_tokens.saturating_add(attachment_tokens)
     }
 
+    /// Display name of an MCP server, falling back to its id. The id is added
+    /// when another server has the same name.
+    #[must_use]
+    pub fn mcp_server_name(&self, server_id: &str) -> String {
+        let Some(name) = self
+            .mcp_servers
+            .iter()
+            .find(|(cfg, _)| cfg.id == server_id)
+            .map(|(cfg, _)| cfg.name.as_str())
+            .filter(|name| !name.trim().is_empty())
+        else {
+            return server_id.to_owned();
+        };
+        let is_shared = self
+            .mcp_servers
+            .iter()
+            .any(|(cfg, _)| cfg.id != server_id && cfg.name.trim() == name.trim());
+        if is_shared {
+            format!("{name} ({server_id})")
+        } else {
+            name.to_owned()
+        }
+    }
+
+    /// Why prompt or resource lists of a server are missing or outdated, one line
+    /// per list, or `None` when all of them loaded.
+    #[must_use]
+    pub fn mcp_list_failure(&self, server_id: &str) -> Option<String> {
+        let reasons: Vec<String> = self
+            .mcp_catalog
+            .list_failures
+            .iter()
+            .filter(|failure| failure.server_id == server_id)
+            .map(|failure| format!("Could not load {}: {}", failure.list, failure.error))
+            .collect();
+        (!reasons.is_empty()).then(|| reasons.join("\n"))
+    }
+
+    /// Removes a pending MCP request, returning its label if this window made it.
+    pub(crate) fn take_mcp_request(&mut self, id: McpRequestId) -> Option<String> {
+        let idx = self.pending_mcp_requests.iter().position(|p| p.id == id)?;
+        Some(self.pending_mcp_requests.remove(idx).label)
+    }
+
+    /// Adds an MCP reply to the draft that Edit & Branch set aside, if that draft
+    /// asked for it. Returns the label of the request.
+    pub(crate) fn add_mcp_reply_to_stashed_draft(
+        &mut self,
+        id: McpRequestId,
+        text: Option<&str>,
+        attachments: &mut Vec<Attachment>,
+    ) -> Option<String> {
+        let draft = self.stashed_composer_draft.as_mut()?;
+        let idx = draft.pending_mcp_requests.iter().position(|p| p.id == id)?;
+        let label = draft.pending_mcp_requests.remove(idx).label;
+        draft.attachments.append(attachments);
+        if let Some(text) = text {
+            let addition = text_below_draft(&draft.text, text);
+            draft.text.push_str(&addition);
+        }
+        Some(label)
+    }
+
+    /// MCP resources, then templates, matching a filter folded with [`fold_for_match`].
+    fn mcp_mention_entries(
+        &self,
+        filter_key: &str,
+        max_resources: usize,
+        max_templates: usize,
+    ) -> Vec<MentionEntry> {
+        let matches = |server_id: &str, name: &str, title: Option<&str>, uri: &str| {
+            [name, title.unwrap_or(""), uri]
+                .iter()
+                .any(|text| fold_for_match(text).contains(filter_key))
+                || fold_for_match(&self.mcp_server_name(server_id)).contains(filter_key)
+        };
+        let resources = self
+            .mcp_catalog
+            .resources
+            .iter()
+            .filter(|r| matches(&r.server_id, &r.name, r.title.as_deref(), &r.uri))
+            .take(max_resources)
+            .cloned()
+            .map(MentionEntry::AttachMcpResource);
+        let templates = self
+            .mcp_catalog
+            .resource_templates
+            .iter()
+            .filter(|t| matches(&t.server_id, &t.name, t.title.as_deref(), &t.uri_template))
+            .take(max_templates)
+            .cloned()
+            .map(MentionEntry::FillMcpResourceTemplate);
+        resources.chain(templates).collect()
+    }
+
     /// Computes the ordered list of entries to display in the composer `@` context
     /// mention popover for the currently active [`MentionTrigger`].
     #[must_use]
@@ -4536,6 +5422,7 @@ impl ShaleUiState {
             None => {
                 let mut entries: Vec<MentionEntry> = MentionCategory::ALL
                     .into_iter()
+                    .filter(|cat| *cat != MentionCategory::Mcp || self.mcp_catalog.has_resources())
                     .filter(|cat| {
                         filter_key.is_empty()
                             || cat.keyword().contains(&filter_key)
@@ -4561,6 +5448,7 @@ impl ShaleUiState {
                             enabled: folder.enabled,
                         });
                     }
+                    entries.extend(self.mcp_mention_entries(&filter_key, 4, 2));
                 }
                 entries
             }
@@ -4612,6 +5500,7 @@ impl ShaleUiState {
                 };
                 vec![MentionEntry::FetchUrl(url)]
             }
+            Some(MentionCategory::Mcp) => self.mcp_mention_entries(&filter_key, 6, 4),
         }
     }
 
@@ -4692,7 +5581,7 @@ impl ShaleUiState {
     }
 
     /// Returns the real database cost summary for the currently selected period
-    /// (`7d`, `30d`, or `All`), with zero fabricated scaling.
+    /// (`7d`, `30d`, `Month`, or `All`), with zero fabricated scaling.
     #[must_use]
     pub fn displayed_cost_summary(&self) -> CostSummary {
         self.cost_summaries
@@ -4701,7 +5590,7 @@ impl ShaleUiState {
             .unwrap_or_else(|| self.cost_summary.clone())
     }
 
-    /// Returns the rolling 30-day ("This month") spend summary for the sidebar
+    /// Returns the calendar-month ("This month") spend summary for the sidebar
     /// meter, independent of the Settings period selector.
     #[must_use]
     pub fn monthly_cost_summary(&self) -> &CostSummary {
@@ -4712,6 +5601,33 @@ impl ShaleUiState {
     #[must_use]
     pub fn active_knowledge_folder(&self) -> Option<&KnowledgeFolder> {
         self.knowledge_folders.iter().find(|f| f.enabled)
+    }
+
+    /// Returns the name to show and announce for each knowledge folder, in list order.
+    ///
+    /// Folder names default to the last path component, so `work/notes` and `personal/notes` are
+    /// both called "notes". Those are told apart as "notes (work)" and "notes (personal)".
+    #[must_use]
+    pub fn distinct_knowledge_folder_names(&self) -> Vec<String> {
+        let items: Vec<_> = self
+            .knowledge_folders
+            .iter()
+            .map(|folder| (folder.name.as_str(), folder.path.as_str()))
+            .collect();
+        distinct_names(&items)
+    }
+
+    /// Returns the name to show and announce for each MCP server, in list order.
+    ///
+    /// Servers have no path, so those that share a name are numbered, such as "Memory (2)".
+    #[must_use]
+    pub fn distinct_mcp_server_names(&self) -> Vec<String> {
+        let items: Vec<_> = self
+            .mcp_servers
+            .iter()
+            .map(|(config, _)| (config.name.as_str(), ""))
+            .collect();
+        distinct_names(&items)
     }
 
     /// Snapshots current workspace settings into a sanitized [`AppPreferences`] ready for persistence.
@@ -4789,8 +5705,9 @@ impl ShaleUiState {
                     .map(|p| p.system_prompt.as_str())
                     .filter(|s| !s.trim().is_empty())
             });
+        let model = self.composer_model();
         let ctx_window = self
-            .active_model_info()
+            .model_info(model.provider, &model.model_id)
             .map_or(200_000usize, |m| m.context_window as usize);
         let history_tokens = self.active_history_tokens();
 
@@ -4804,19 +5721,20 @@ impl ShaleUiState {
     }
 
     /// Estimates the USD cost for the next turn given `estimated_input_tokens` and the
-    /// active model's configured `max_tokens` (falling back to 1024 output tokens).
+    /// composer model's configured `max_tokens` (falling back to 1024 output tokens).
     #[must_use]
     pub fn estimated_next_turn_cost_usd(&self, estimated_input_tokens: usize) -> Option<f64> {
         let max_out = self.model_params.max_tokens.unwrap_or(1024);
+        let model = self.composer_model();
         estimate_turn_cost_usd(
-            self.active_provider,
-            &self.active_model_id,
+            model.provider,
+            &model.model_id,
             estimated_input_tokens,
             max_out,
         )
     }
 
-    /// Evaluates the current rolling-30-day monthly spend against `monthly_budget_usd`
+    /// Evaluates the current calendar month's spend against `monthly_budget_usd`
     /// and `budget_warning_pct`.
     #[must_use]
     pub fn monthly_spend_status(&self) -> SpendStatus {
@@ -4832,6 +5750,112 @@ impl ShaleUiState {
                 0.0,
             )
             .status
+    }
+
+    /// Single budget gate for every action that calls a model: returns `true` when it must
+    /// wait for the user's confirmation. Local providers never cost anything, so they pass.
+    #[must_use]
+    pub fn requires_over_budget_confirm(&self, uses_remote_provider: bool) -> bool {
+        uses_remote_provider
+            && self.confirm_over_budget_send
+            && self.monthly_spend_status() == SpendStatus::HardLimitReached
+    }
+
+    /// Returns `true` when requests should include knowledge base context.
+    fn uses_knowledge(&self) -> bool {
+        self.knowledge_rag_enabled && self.knowledge_folders.iter().any(|f| f.enabled)
+    }
+
+    /// Returns the model that the engine will call, and bill, for a conversation command.
+    fn billed_model_id<'a>(&self, command: &'a AppCommand) -> Option<&'a str> {
+        match command {
+            AppCommand::RegenerateTitle {
+                provider, model_id, ..
+            } => Some(self.auto_title_mode.title_model_id(*provider, model_id)),
+            AppCommand::SendMessage { model_id, .. }
+            | AppCommand::Regenerate { model_id, .. }
+            | AppCommand::CompactBranch { model_id, .. } => Some(model_id),
+            _ => None,
+        }
+    }
+
+    /// Holds `command`, just built from the current state, until the user confirms it.
+    /// Only one over-budget question is open at a time, so this replaces any other.
+    pub fn hold_paid_command(
+        &mut self,
+        action: PaidAction,
+        conversation_id: ConversationId,
+        command: AppCommand,
+    ) {
+        self.clear_over_budget_confirms();
+        self.pending_paid_command = Some(PendingPaidCommand {
+            action,
+            conversation_id,
+            active_leaf: self
+                .active_tree
+                .as_ref()
+                .and_then(|tree| tree.conversation().active_leaf),
+            provider_id: self.active_provider_id,
+            provider: self.active_provider,
+            model_id: self.active_model_id.clone(),
+            params: self.model_params.clone(),
+            use_knowledge: self.uses_knowledge(),
+            billed_model_id: self.billed_model_id(&command).map(str::to_owned),
+            command,
+        });
+    }
+
+    /// Returns the command that is waiting for the over-budget confirmation, if any.
+    ///
+    /// This is the one way to ask whether a command is held. A command whose conversation,
+    /// branch, model or parameters are no longer the active ones, or that no longer needs a
+    /// confirmation, does not count: it must not be shown or confirmed, and
+    /// [`Self::drop_stale_over_budget_confirms`] removes it.
+    #[must_use]
+    pub fn active_pending_paid_command(&self) -> Option<&PendingPaidCommand> {
+        let conversation = self.active_tree.as_ref()?.conversation();
+        self.pending_paid_command.as_ref().filter(|pending| {
+            pending.conversation_id == conversation.id
+                && pending.active_leaf == conversation.active_leaf
+                && pending.provider_id == self.active_provider_id
+                && pending.provider == self.active_provider
+                && pending.model_id == self.active_model_id
+                && pending.params == self.model_params
+                && pending.use_knowledge == self.uses_knowledge()
+                && pending.billed_model_id.as_deref() == self.billed_model_id(&pending.command)
+                && self.requires_over_budget_confirm(!pending.provider.is_local())
+        })
+    }
+
+    /// Drops every over-budget question that no longer applies.
+    ///
+    /// Once the budget is raised, no question is needed: drafts stay in their inputs, ready to
+    /// be sent. A held command is also dropped when it no longer matches the active model, chat
+    /// or branch. The user is told, and can start the action again with what is on screen now.
+    pub fn drop_stale_over_budget_confirms(&mut self) {
+        if !self.requires_over_budget_confirm(true) {
+            self.pending_over_budget_confirm = false;
+            self.pending_arena_over_budget_confirm = false;
+            self.quick_ask.pending_over_budget_confirm = None;
+        }
+        if self.active_pending_paid_command().is_some() {
+            return;
+        }
+        if let Some(pending) = self.pending_paid_command.take() {
+            self.push_notification(
+                NotificationLevel::Info,
+                pending.action.dropped_title(),
+                "The model, settings, budget, chat or branch changed before you confirmed. Nothing was sent.",
+            );
+        }
+    }
+
+    /// Drops every request that is waiting for an over-budget confirmation.
+    pub fn clear_over_budget_confirms(&mut self) {
+        self.pending_over_budget_confirm = false;
+        self.pending_arena_over_budget_confirm = false;
+        self.pending_paid_command = None;
+        self.quick_ask.pending_over_budget_confirm = None;
     }
 
     /// Returns a human-readable budget health label (`"healthy"`, `"warning"`, or `"critical"`).
@@ -5191,6 +6215,7 @@ impl ShaleUiState {
              provider_label: String,
              model_id: String,
              display_name: String,
+             supports_vision: Option<bool>,
              skip_if_seen_kind: bool,
              readiness_override: Option<(bool, &'static str)>| {
                 if skip_if_seen_kind && seen_kind_model.contains(&(provider, model_id.clone())) {
@@ -5225,6 +6250,7 @@ impl ShaleUiState {
                         display_name,
                         is_configured,
                         status_label,
+                        supports_vision,
                     });
                 }
             };
@@ -5238,6 +6264,7 @@ impl ShaleUiState {
                         cfg.display_name.clone(),
                         model.id.clone(),
                         model.display_name.clone(),
+                        model.supports_vision,
                         false,
                         None,
                     );
@@ -5256,6 +6283,7 @@ impl ShaleUiState {
                             cfg.display_name.clone(),
                             model.id.clone(),
                             model.display_name.clone(),
+                            model.supports_vision,
                             false,
                             Some((true, "Local · Online")),
                         );
@@ -5270,6 +6298,7 @@ impl ShaleUiState {
                         cfg.display_name.clone(),
                         model.id.clone(),
                         model.display_name.clone(),
+                        model.supports_vision,
                         true,
                         None,
                     );
@@ -5301,6 +6330,7 @@ impl ShaleUiState {
                     provider_label.clone(),
                     model.id.clone(),
                     model.display_name.clone(),
+                    model.supports_vision,
                     true,
                     Some((true, "Local · Online")),
                 );
@@ -5323,6 +6353,7 @@ impl ShaleUiState {
                 provider_label,
                 model.id.clone(),
                 model.display_name.clone(),
+                model.supports_vision,
                 true,
                 None,
             );
@@ -5726,6 +6757,13 @@ impl ShaleUiState {
         self.provider_model_count(cfg)
     }
 
+    /// Returns `true` if a key saved for `cfg` is lost on exit, because the whole
+    /// secret store is volatile or because this key could not be written to it.
+    #[must_use]
+    pub fn is_provider_key_session_only(&self, cfg: &ProviderConfig) -> bool {
+        self.secret_store_volatile || self.session_only_provider_ids.contains(&cfg.id)
+    }
+
     /// Formats the status badge text shown on a provider card in Settings → Providers.
     #[must_use]
     pub fn provider_status_badge(&self, cfg: &ProviderConfig) -> String {
@@ -5737,7 +6775,7 @@ impl ShaleUiState {
                 "Local · Not detected".to_owned()
             }
         } else if self.is_provider_configured(cfg) {
-            let storage_label = if self.secret_store_volatile {
+            let storage_label = if self.is_provider_key_session_only(cfg) {
                 "Session only"
             } else {
                 "Keychain"
@@ -5772,6 +6810,12 @@ impl ShaleUiState {
                 "OS keychain is unavailable — API keys you enter now are held in volatile memory for this session only (cleared on restart) and are never stored in the database. A key saved in the keychain earlier cannot be read right now, so its provider may show \"Not configured\". ",
                 late_keychain_note!()
             )
+        } else if self
+            .providers
+            .iter()
+            .any(|cfg| self.is_provider_key_session_only(cfg))
+        {
+            "API keys are never stored in the database. Keys marked \"Session only\" are held in memory and lost on restart."
         } else {
             "API keys live exclusively in your OS keychain and are never stored in the database."
         }
@@ -5779,9 +6823,9 @@ impl ShaleUiState {
 
     /// Compact storage badge shown beside the API key label on each cloud provider card.
     #[must_use]
-    pub fn provider_key_storage_label(&self) -> &'static str {
-        if self.secret_store_volatile {
-            "Session only (volatile memory)"
+    pub fn provider_key_storage_label(&self, cfg: &ProviderConfig) -> &'static str {
+        if self.is_provider_key_session_only(cfg) {
+            "Session only"
         } else {
             "Stored in OS Keychain"
         }
@@ -5909,11 +6953,15 @@ pub fn format_model_count(count: usize) -> String {
 }
 
 /// Computes automatic semantic winner badges (`Fastest TTFT`, `Lowest Cost`, `Highest tok/s`)
-/// across all eligible (non-failed, non-cancelled) columns of an [`ArenaSession`].
+/// across all eligible (non-failed, non-cancelled, not ended early) columns of an [`ArenaSession`].
 #[must_use]
 pub fn compute_arena_badges(session: &ArenaSession) -> Vec<ArenaColumnBadges> {
-    let is_eligible =
-        |c: &ArenaColumn| !matches!(c.status, MessageStatus::Error(_) | MessageStatus::Cancelled);
+    let is_eligible = |c: &ArenaColumn| {
+        !matches!(
+            c.status,
+            MessageStatus::Error(_) | MessageStatus::Cancelled | MessageStatus::EndedEarly(_)
+        )
+    };
 
     let min_ttft = session
         .columns
@@ -5932,8 +6980,7 @@ pub fn compute_arena_badges(session: &ArenaSession) -> Vec<ArenaColumnBadges> {
         .columns
         .iter()
         .filter(|c| is_eligible(c))
-        .filter_map(|c| c.latency.map(|l| l.tokens_per_sec))
-        .filter(|t| t.is_finite() && *t > 0.0)
+        .filter_map(|c| c.latency.and_then(|l| l.measured_tokens_per_sec()))
         .max_by(|a, b| a.total_cmp(b));
 
     session
@@ -5950,9 +6997,9 @@ pub fn compute_arena_badges(session: &ArenaSession) -> Vec<ArenaColumnBadges> {
                         .is_some_and(|c| c.is_finite() && (c - m).abs() < 1e-9)
                 }),
                 highest_tps: max_tps.is_some_and(|m| {
-                    col.latency.is_some_and(|l| {
-                        l.tokens_per_sec.is_finite() && (l.tokens_per_sec - m).abs() < 0.05
-                    })
+                    col.latency
+                        .and_then(|l| l.measured_tokens_per_sec())
+                        .is_some_and(|t| (t - m).abs() < 0.05)
                 }),
             }
         })
@@ -6226,8 +7273,16 @@ impl ShaleUiState {
         }
     }
 
-    /// Filters both saved [`PromptTemplate`]s (sorted by fuzzy relevance & `use_count`)
-    /// and built-in slash action commands (`/fork`, `/arena`, `/system`, `/export`, `/theme`, `/clear`).
+    /// Lists everything the Composer `/` menu offers for `draft`.
+    ///
+    /// The order decides what `Enter` runs, so nothing an MCP server supplies may
+    /// come before Shale's own entries:
+    /// 1. the built-in action (`/fork`, `/arena`, `/system`, `/export`, `/theme`,
+    ///    `/clear`) whose name was typed in full,
+    /// 2. saved [`PromptTemplate`]s (sorted by fuzzy relevance & `use_count`),
+    /// 3. other matching built-in actions,
+    /// 4. MCP server prompts, always named `/server:prompt`: first the one whose
+    ///    name was typed in full, then the others grouped by server.
     ///
     /// Returns matches only when `draft` starts with `/` and contains no whitespace yet.
     #[must_use]
@@ -6237,23 +7292,83 @@ impl ShaleUiState {
             return Vec::new();
         }
         let needle = trimmed.to_ascii_lowercase();
-        let mut items: Vec<SlashMenuItem> = self
-            .prompt_library
-            .search(trimmed)
-            .into_iter()
-            .map(|m| SlashMenuItem::Prompt(m.template.clone()))
-            .collect();
-
         let rest = needle.trim_start_matches('/');
-        for cmd in BUILTIN_SLASH_ACTIONS {
-            if needle == "/"
-                || cmd.name.to_ascii_lowercase().starts_with(&needle)
-                || cmd.description.to_ascii_lowercase().contains(rest)
-            {
-                items.push(SlashMenuItem::Action(*cmd));
-            }
-        }
+        let exact_action = BUILTIN_SLASH_ACTIONS.iter().find(|cmd| cmd.name == needle);
+        let mut items: Vec<SlashMenuItem> = exact_action
+            .into_iter()
+            .map(|cmd| SlashMenuItem::Action(*cmd))
+            .collect();
+        items.extend(
+            self.prompt_library
+                .search(trimmed)
+                .into_iter()
+                .map(|m| SlashMenuItem::Prompt(m.template.clone())),
+        );
+        items.extend(
+            BUILTIN_SLASH_ACTIONS
+                .iter()
+                .filter(|cmd| exact_action.is_none_or(|exact| exact.name != cmd.name))
+                .filter(|cmd| {
+                    needle == "/"
+                        || cmd.name.to_ascii_lowercase().starts_with(&needle)
+                        || cmd.description.to_ascii_lowercase().contains(rest)
+                })
+                .map(|cmd| SlashMenuItem::Action(*cmd)),
+        );
+        // The catalog lists one server after another, so order gives the groups.
+        let prompts = &self.mcp_catalog.prompts;
+        let exact_prompt = needle
+            .contains(':')
+            .then(|| {
+                prompts.iter().position(|prompt| {
+                    self.mcp_prompt_command(prompt)
+                        .eq_ignore_ascii_case(&needle)
+                })
+            })
+            .flatten();
+        items.extend(
+            exact_prompt
+                .into_iter()
+                .chain((0..prompts.len()).filter(|idx| Some(*idx) != exact_prompt))
+                .filter_map(|idx| {
+                    let prompt = &prompts[idx];
+                    let command = self.mcp_prompt_command(prompt);
+                    let matched = [
+                        command.as_str(),
+                        prompt.title.as_deref().unwrap_or(""),
+                        prompt.description.as_str(),
+                    ]
+                    .iter()
+                    .any(|text| text.to_ascii_lowercase().contains(rest));
+                    matched.then(|| {
+                        SlashMenuItem::McpPrompt(McpPromptMenuItem {
+                            command,
+                            server_name: self.mcp_server_name(&prompt.server_id),
+                            prompt: prompt.clone(),
+                        })
+                    })
+                })
+                .take(MAX_MCP_PROMPT_MENU_ITEMS),
+        );
         items
+    }
+
+    /// Name under which a server prompt is shown and typed: `/server:prompt`.
+    ///
+    /// The prefix is always there, so no prompt name can pass for a built-in
+    /// command, whatever letters or case it uses. Spaces and invisible characters
+    /// become `-`, so a name can neither look blank nor hide a part of itself.
+    #[must_use]
+    pub fn mcp_prompt_command(&self, prompt: &McpPromptSpec) -> String {
+        format!(
+            "/{}:{}",
+            self.mcp_server_name(&prompt.server_id),
+            prompt.name
+        )
+        .replace(
+            |c: char| c.is_whitespace() || c.is_control() || shale_core::is_invisible_char(c),
+            "-",
+        )
     }
 
     /// Returns `(scope_chip_label, is_custom_override)` for the active thread's effective system prompt.
@@ -7264,6 +8379,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
         active_request_id: None,
         next_request_id: 1,
         error: None,
+        pending_over_budget_confirm: None,
     };
 
     let demo_citations = vec![
@@ -7293,6 +8409,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
         path: "./docs".into(),
         indexed_files: 24,
         chunk_count: 148,
+        semantic_chunk_count: None,
         enabled: true,
     }];
 
@@ -7572,7 +8689,7 @@ mod tests {
             provider_kind,
             context_window: 128_000,
             max_output_tokens: 8_192,
-            supports_vision: false,
+            supports_vision: Some(false),
             supports_tools: true,
             supports_reasoning: false,
             pricing: None,
@@ -7616,6 +8733,7 @@ mod tests {
             path: "docs".into(),
             indexed_files: 4,
             chunk_count: 4,
+            semantic_chunk_count: None,
             enabled: true,
         }];
 
@@ -7788,7 +8906,11 @@ mod tests {
         // Keychain-backed default wording
         assert!(state.empty_state_description().contains("OS keychain"));
         assert!(state.providers_settings_subtitle().contains("OS keychain"));
-        assert_eq!(state.provider_key_storage_label(), "Stored in OS Keychain");
+        let provider = ProviderConfig::for_kind(ProviderKind::OpenAi);
+        assert_eq!(
+            state.provider_key_storage_label(&provider),
+            "Stored in OS Keychain"
+        );
         assert_eq!(
             state.provider_api_key_placeholder(),
             "Enter API key (stored in OS keychain)"
@@ -7839,10 +8961,7 @@ mod tests {
                 .providers_settings_subtitle()
                 .contains("this session only")
         );
-        assert_eq!(
-            state.provider_key_storage_label(),
-            "Session only (volatile memory)"
-        );
+        assert_eq!(state.provider_key_storage_label(&provider), "Session only");
         assert_eq!(
             state.provider_api_key_placeholder(),
             "Enter API key (session only — cleared on restart)"
@@ -7912,6 +9031,39 @@ mod tests {
             state.provider_api_key_placeholder(),
             "Enter API key (stored in OS keychain)"
         );
+    }
+
+    #[test]
+    fn key_kept_in_memory_beside_a_working_keychain_is_labelled_session_only() {
+        let mut state = ShaleUiState::default();
+        let providers: Vec<ProviderConfig> = ["Declined", "Saved"]
+            .into_iter()
+            .map(|name| ProviderConfig {
+                display_name: name.into(),
+                ..ProviderConfig::for_kind(ProviderKind::OpenAiCompatible)
+            })
+            .collect();
+        let ids: Vec<ProviderId> = providers.iter().map(|cfg| cfg.id).collect();
+        for (session_only, expected) in [
+            (
+                vec![ids[0]],
+                ["Session only · 0 models", "Keychain · 0 models"],
+            ),
+            (Vec::new(), ["Keychain · 0 models", "Keychain · 0 models"]),
+        ] {
+            let _ = state.apply_core_event(CoreEvent::ProvidersUpdated {
+                providers: providers.clone(),
+                configured_keys: vec![ProviderKind::OpenAiCompatible],
+                configured_provider_ids: ids.clone(),
+                session_only_provider_ids: session_only,
+            });
+            assert!(!state.secret_store_volatile);
+            let badges: Vec<String> = providers
+                .iter()
+                .map(|cfg| state.provider_status_badge(cfg))
+                .collect();
+            assert_eq!(badges, expected);
+        }
     }
 
     #[test]
@@ -8082,7 +9234,7 @@ mod tests {
                 provider_kind: ProviderKind::OpenAiCompatible,
                 context_window: 200_000,
                 max_output_tokens: 8_192,
-                supports_vision: true,
+                supports_vision: Some(true),
                 supports_tools: true,
                 supports_reasoning: false,
                 pricing: None,
@@ -8128,7 +9280,7 @@ mod tests {
                 provider_kind: ProviderKind::OpenAiCompatible,
                 context_window: 32_768,
                 max_output_tokens: 4_096,
-                supports_vision: false,
+                supports_vision: Some(false),
                 supports_tools: true,
                 supports_reasoning: false,
                 pricing: None,
@@ -8172,7 +9324,7 @@ mod tests {
             provider_kind: ProviderKind::Ollama,
             context_window: 128_000,
             max_output_tokens: 4_096,
-            supports_vision: false,
+            supports_vision: Some(false),
             supports_tools: true,
             supports_reasoning: false,
             pricing: None,
@@ -8228,6 +9380,7 @@ mod tests {
             providers,
             configured_keys: vec![ProviderKind::OpenAi],
             configured_provider_ids: Vec::new(),
+            session_only_provider_ids: Vec::new(),
         });
         assert!(!state.is_quick_ask_provider_missing_key());
         assert_eq!(state.quick_ask.error, None);
@@ -8490,7 +9643,7 @@ mod tests {
                 provider_kind: ProviderKind::OpenAi,
                 context_window: 128_000,
                 max_output_tokens: 4_096,
-                supports_vision: false,
+                supports_vision: Some(false),
                 supports_tools: true,
                 supports_reasoning: false,
                 pricing: None,
@@ -8657,6 +9810,7 @@ mod tests {
             providers,
             configured_keys: vec![ProviderKind::Anthropic],
             configured_provider_ids: vec![anthropic_id],
+            session_only_provider_ids: Vec::new(),
         });
         let _ = state.apply_core_event(CoreEvent::LocalRuntimesDiscovered {
             runtimes: vec![DiscoveredRuntimeSummary {
@@ -8746,6 +9900,7 @@ mod tests {
             providers,
             configured_keys: vec![ProviderKind::Anthropic],
             configured_provider_ids: vec![anthropic_id],
+            session_only_provider_ids: Vec::new(),
         });
         let _ = state.apply_core_event(CoreEvent::LocalRuntimesDiscovered {
             runtimes: vec![DiscoveredRuntimeSummary {
@@ -8800,6 +9955,7 @@ mod tests {
             providers,
             configured_keys: vec![ProviderKind::Anthropic, ProviderKind::Google],
             configured_provider_ids: vec![anthropic_id, google_id],
+            session_only_provider_ids: Vec::new(),
         });
 
         assert_eq!(state.arena_slots.len(), 2);
@@ -8863,6 +10019,7 @@ mod tests {
             providers,
             configured_keys: vec![ProviderKind::Anthropic],
             configured_provider_ids: vec![anthropic_id],
+            session_only_provider_ids: Vec::new(),
         });
         let _ = state.apply_core_event(CoreEvent::LocalRuntimesDiscovered {
             runtimes: vec![DiscoveredRuntimeSummary {
@@ -8929,6 +10086,7 @@ mod tests {
             providers: updated_providers,
             configured_keys: vec![ProviderKind::Anthropic],
             configured_provider_ids: vec![anthropic_id],
+            session_only_provider_ids: Vec::new(),
         });
         let options_matched = state.model_picker_options();
         let matched_opt = options_matched
@@ -9741,7 +10899,7 @@ mod tests {
             tree: Box::new(tree),
         });
 
-        let (nodes, forks) = state.cached_branch_map(40);
+        let (nodes, forks) = state.cached_branch_map();
         assert_eq!(nodes.len(), 3);
         assert_eq!(forks, 1);
         let branch_rebuilds = state.branch_map_cache_rebuilds();
@@ -9756,7 +10914,7 @@ mod tests {
                 text_delta: format!("word{i} "),
                 reasoning_delta: None,
             });
-            let _ = state.cached_branch_map(40);
+            let _ = state.cached_branch_map();
             let _ = state.active_path_usage_and_cost();
         }
         assert_eq!(
@@ -9789,15 +10947,61 @@ mod tests {
         assert_eq!(usage.output_tokens, 250);
         assert!(cost > 0.0);
 
-        let (nodes_after, forks_after) = state.cached_branch_map(40);
+        let (nodes_after, forks_after) = state.cached_branch_map();
         assert_eq!(nodes_after.len(), 3);
         assert_eq!(forks_after, 1);
         assert_eq!(state.branch_map_cache_rebuilds(), branch_rebuilds + 1);
         assert!(
             nodes_after
                 .iter()
-                .any(|n| n.message_id == a2_id && n.preview.starts_with("word0"))
+                .any(|row| row.message_id == a2_id && row.is_active_leaf)
         );
+        let finished = state
+            .active_tree
+            .as_ref()
+            .and_then(|tree| tree.get(a2_id))
+            .expect("finished message");
+        assert!(finished.preview_line(64).starts_with("word0"));
+    }
+
+    #[test]
+    fn message_added_on_an_inactive_branch_keeps_the_open_branch_and_scroll_position() {
+        let mut state = ShaleUiState::default();
+        let mut tree = ConversationTree::new(Conversation::new("Compacted elsewhere"));
+        let conv_id = tree.conversation().id;
+        let prompt = Message::user(conv_id, None, "Prompt");
+        let follow_up = Message::user(conv_id, Some(prompt.id), "Follow-up");
+        let open_leaf = follow_up.id;
+        tree.insert_message(prompt).expect("insert prompt");
+        tree.insert_message(follow_up).expect("insert follow-up");
+        state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree.clone()),
+        });
+
+        let summary = Message::system(conv_id, None, "Summary");
+        let summary_id = summary.id;
+        let effect = state.apply_core_event(CoreEvent::InactiveMessageAdded {
+            conversation_id: conv_id,
+            message: Box::new(summary.clone()),
+        });
+        assert_eq!(effect.reset_scroller, None);
+        assert!(!effect.scroll_to_end);
+        assert_eq!(effect.remeasure_row, Some(0));
+
+        // The engine follows up with the conversation, which still has the same branch open.
+        tree.insert_message(summary).expect("insert summary");
+        tree.conversation_mut().active_leaf = Some(open_leaf);
+        let effect = state.apply_core_event(CoreEvent::ConversationUpdated {
+            conversation: tree.conversation().clone(),
+        });
+        assert_eq!(effect.reset_scroller, None);
+        assert!(!effect.scroll_to_end);
+
+        assert_eq!(state.active_message_count(), 2);
+        assert_eq!(state.active_row_index(open_leaf), Some(1));
+        assert_eq!(state.active_path_node(0).map(|n| n.sibling_count), Some(2));
+        let tree = state.active_tree.as_ref().expect("active tree");
+        assert!(tree.get(summary_id).is_some());
     }
 
     #[test]
@@ -9865,6 +11069,54 @@ mod tests {
 
         // Bare function keys pass UI validation (matching backend parse_shortcut).
         assert_eq!(validate_global_shortcut_input("F8"), Ok("F8".to_owned()));
+    }
+
+    #[test]
+    fn knowledge_index_events_surface_semantic_coverage_and_failures() {
+        let mut state = ShaleUiState::default();
+        let summary = |semantic_chunk_count| shale_core::KnowledgeFolderSummary {
+            id: "kb".into(),
+            name: "docs".into(),
+            root_path: "docs".into(),
+            enabled: true,
+            doc_count: 3,
+            chunk_count: 3,
+            semantic_chunk_count,
+            last_indexed_at: None,
+        };
+        let indexed = |embedded, failed| CoreEvent::KnowledgeFolderIndexed {
+            folder_id: "kb".into(),
+            files_indexed: 3,
+            chunks_indexed: 3,
+            semantic_chunks_embedded: embedded,
+            semantic_chunks_failed: failed,
+            elapsed_ms: 5,
+        };
+
+        state.apply_core_event(indexed(2, 1));
+        let toast = state.notifications.last().expect("toast");
+        assert_eq!(toast.level, NotificationLevel::Warning);
+        assert!(toast.message.contains("2 embedded, 1 failed"));
+
+        state.apply_core_event(indexed(0, 0));
+        let toast = state.notifications.last().expect("toast");
+        assert_eq!(toast.level, NotificationLevel::Success);
+        assert!(!toast.message.contains("semantic"));
+
+        state.apply_core_event(CoreEvent::KnowledgeFoldersUpdated {
+            folders: vec![summary(Some(2))],
+        });
+        assert_eq!(
+            state.knowledge_folders[0].stats_label(),
+            "3 files · 3 chunks · 2/3 semantic"
+        );
+        state.apply_core_event(CoreEvent::KnowledgeFoldersUpdated {
+            folders: vec![summary(None)],
+        });
+        assert_eq!(
+            state.knowledge_folders[0].stats_label(),
+            "3 files · 3 chunks"
+        );
     }
 
     #[test]
@@ -10465,7 +11717,9 @@ mod tests {
 
     #[test]
     fn url_pages_arriving_around_a_message_edit_stay_with_the_text_that_requested_them() {
+        let window_id = WindowId::new();
         let page_ready = |url: &str| CoreEvent::ContextAttachmentReady {
+            window_id,
             attachment: Attachment {
                 id: AttachmentId::new(),
                 name: url.into(),
@@ -10478,6 +11732,7 @@ mod tests {
             source_url: Some(url.into()),
         };
         let page_failed = |url: &str| CoreEvent::ContextAttachmentFailed {
+            window_id,
             label: url.into(),
             error: "timed out".into(),
             source_url: Some(url.into()),
@@ -10495,6 +11750,7 @@ mod tests {
         let mut tree = ConversationTree::new(conv);
         tree.insert_message(msg).unwrap();
         let mut state = ShaleUiState {
+            window_id,
             active_tree: Some(tree),
             pending_url_fetches: vec!["draft".into(), "broken".into(), "slow".into()],
             ..ShaleUiState::default()
@@ -10980,6 +12236,214 @@ mod tests {
             tree: Box::new(tree2),
         });
         assert!(state.message_text_cache.borrow().entries.is_empty());
+    }
+
+    fn test_text_attachment(name: &str, body: &str) -> Attachment {
+        Attachment {
+            id: AttachmentId::new(),
+            kind: AttachmentKind::TextSnippet,
+            name: name.to_owned(),
+            mime_type: "text/plain".to_owned(),
+            size_bytes: body.len() as u64,
+            path: None,
+            data_base64: Some(shale_core::encode_base64(body.as_bytes())),
+        }
+    }
+
+    #[test]
+    fn multi_window_concurrent_creates_correlate_pending_send_in_both_arrival_orders() {
+        for deliver_b_first in [false, true] {
+            let req_a = next_create_conversation_request_id();
+            let req_b = next_create_conversation_request_id();
+            assert_ne!(req_a, req_b);
+
+            let att_a = test_text_attachment("notes_a.txt", "alpha context");
+            let att_b = test_text_attachment("notes_b.txt", "beta context");
+
+            let mut win_a = ShaleUiState {
+                multi_window_scoped: true,
+                accept_initial_conversation: false,
+                pending_create_request_id: Some(req_a),
+                pending_sends: vec![PendingSend {
+                    request_id: req_a,
+                    content: "First message for Window A".into(),
+                    attachments: vec![att_a.clone()],
+                    provider_id: None,
+                    provider: ProviderKind::Anthropic,
+                    model_id: DEFAULT_MODEL_ID.into(),
+                    params: ModelParams::default(),
+                    use_knowledge: false,
+                }],
+                ..ShaleUiState::default()
+            };
+            let mut win_b = ShaleUiState {
+                multi_window_scoped: true,
+                accept_initial_conversation: false,
+                pending_create_request_id: Some(req_b),
+                pending_sends: vec![PendingSend {
+                    request_id: req_b,
+                    content: "First message for Window B".into(),
+                    attachments: vec![att_b.clone()],
+                    provider_id: None,
+                    provider: ProviderKind::OpenAi,
+                    model_id: DEFAULT_OPENAI_MODEL_ID.into(),
+                    params: ModelParams::default(),
+                    use_knowledge: true,
+                }],
+                ..ShaleUiState::default()
+            };
+
+            let conv_a = Conversation::new("Window A Thread");
+            let conv_a_id = conv_a.id;
+            let tree_a = ConversationTree::new(conv_a);
+
+            let conv_b = Conversation::new("Window B Thread");
+            let conv_b_id = conv_b.id;
+            let tree_b = ConversationTree::new(conv_b);
+
+            // An unrelated ConversationLoaded arriving while both creates are in flight
+            // must never hijack either window or flush either pending send.
+            let unrelated_conv = Conversation::new("Unrelated Thread");
+            let unrelated_msg = Message::user(unrelated_conv.id, None, "existing");
+            let unrelated_tree =
+                ConversationTree::from_messages(unrelated_conv, vec![unrelated_msg])
+                    .expect("unrelated tree");
+            let eff_u_a = win_a.apply_core_event(CoreEvent::ConversationLoaded {
+                tree: Box::new(unrelated_tree.clone()),
+            });
+            let eff_u_b = win_b.apply_core_event(CoreEvent::ConversationLoaded {
+                tree: Box::new(unrelated_tree),
+            });
+            assert!(eff_u_a.flush_pending_send.is_none());
+            assert!(eff_u_b.flush_pending_send.is_none());
+            assert!(win_a.active_tree.is_none());
+            assert!(win_b.active_tree.is_none());
+
+            let ev_a = CoreEvent::ConversationCreated {
+                request_id: Some(req_a),
+                tree: Box::new(tree_a),
+            };
+            let ev_b = CoreEvent::ConversationCreated {
+                request_id: Some(req_b),
+                tree: Box::new(tree_b),
+            };
+
+            let events = if deliver_b_first {
+                vec![ev_b, ev_a]
+            } else {
+                vec![ev_a, ev_b]
+            };
+
+            let mut dispatches_a = Vec::new();
+            let mut dispatches_b = Vec::new();
+            for ev in events {
+                if let Some(d) = win_a.apply_core_event(ev.clone()).flush_pending_send {
+                    dispatches_a.push(d);
+                }
+                if let Some(d) = win_b.apply_core_event(ev).flush_pending_send {
+                    dispatches_b.push(d);
+                }
+            }
+
+            assert_eq!(dispatches_a.len(), 1);
+            assert_eq!(dispatches_a[0].conversation_id, conv_a_id);
+            assert_eq!(dispatches_a[0].parent_id, None);
+            assert_eq!(
+                dispatches_a[0].pending.content,
+                "First message for Window A"
+            );
+            assert_eq!(dispatches_a[0].pending.attachments, vec![att_a]);
+            assert_eq!(win_a.active_conversation_id(), Some(conv_a_id));
+            assert!(win_a.pending_sends.is_empty());
+            assert!(win_a.pending_create_request_id.is_none());
+
+            assert_eq!(dispatches_b.len(), 1);
+            assert_eq!(dispatches_b[0].conversation_id, conv_b_id);
+            assert_eq!(dispatches_b[0].parent_id, None);
+            assert_eq!(
+                dispatches_b[0].pending.content,
+                "First message for Window B"
+            );
+            assert_eq!(dispatches_b[0].pending.attachments, vec![att_b]);
+            assert_eq!(win_b.active_conversation_id(), Some(conv_b_id));
+            assert!(win_b.pending_sends.is_empty());
+            assert!(win_b.pending_create_request_id.is_none());
+        }
+    }
+
+    #[test]
+    fn failed_create_restores_draft_and_unrelated_load_or_create_never_dispatches() {
+        let req_fail = next_create_conversation_request_id();
+        let req_other = next_create_conversation_request_id();
+        let att_1 = test_text_attachment("spec.md", "design spec");
+        let att_2 = test_text_attachment("trace.log", "stack trace");
+
+        let mut win = ShaleUiState {
+            multi_window_scoped: true,
+            accept_initial_conversation: false,
+            pending_create_request_id: Some(req_fail),
+            pending_sends: vec![PendingSend {
+                request_id: req_fail,
+                content: "Draft that failed to persist".into(),
+                attachments: vec![att_1.clone(), att_2.clone()],
+                provider_id: None,
+                provider: ProviderKind::Anthropic,
+                model_id: DEFAULT_MODEL_ID.into(),
+                params: ModelParams::default(),
+                use_knowledge: false,
+            }],
+            ..ShaleUiState::default()
+        };
+
+        // Failure for a different window's request must not touch this window's queued send.
+        let eff_other_fail = win.apply_core_event(CoreEvent::ConversationCreateFailed {
+            request_id: Some(req_other),
+            error: "other window error".into(),
+        });
+        assert!(eff_other_fail.restore_failed_send.is_none());
+        assert!(!win.pending_sends.is_empty());
+        assert!(win.composer_attachments.is_empty());
+
+        // Matching creation failure offers the draft text + attachments back and clears pending state.
+        let eff_fail = win.apply_core_event(CoreEvent::ConversationCreateFailed {
+            request_id: Some(req_fail),
+            error: "SQLite constraint failed".into(),
+        });
+        assert!(eff_fail.flush_pending_send.is_none());
+        assert_eq!(eff_fail.restore_failed_send, Some(req_fail));
+        assert_eq!(win.failed_sends.len(), 1);
+        assert_eq!(win.failed_sends[0].content, "Draft that failed to persist");
+        assert_eq!(
+            win.failed_sends[0].attachments,
+            vec![att_1.clone(), att_2.clone()]
+        );
+        assert!(win.pending_sends.is_empty());
+        assert!(win.pending_create_request_id.is_none());
+        assert!(win.notifications.iter().any(|n| n.title == "Create Failed"));
+
+        // Subsequent unrelated ConversationLoaded (even when explicitly opened) and
+        // unrelated ConversationCreated must never emit flush_pending_send.
+        let existing_conv = Conversation::new("Existing Thread");
+        let existing_id = existing_conv.id;
+        let existing_msg = Message::user(existing_id, None, "prior turn");
+        let existing_tree =
+            ConversationTree::from_messages(existing_conv, vec![existing_msg]).expect("existing");
+        win.pending_conversation_id = Some(existing_id);
+        let eff_load = win.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(existing_tree),
+        });
+        assert!(eff_load.flush_pending_send.is_none());
+        assert_eq!(win.active_conversation_id(), Some(existing_id));
+
+        let other_tree = ConversationTree::new(Conversation::new("Other Window Chat"));
+        let eff_created = win.apply_core_event(CoreEvent::ConversationCreated {
+            request_id: Some(req_other),
+            tree: Box::new(other_tree),
+        });
+        assert!(eff_created.flush_pending_send.is_none());
+        assert_eq!(win.active_conversation_id(), Some(existing_id));
+        assert!(win.composer_attachments.is_empty());
+        assert_eq!(win.failed_sends[0].attachments, vec![att_1, att_2]);
     }
 
     #[test]
@@ -11635,6 +13099,111 @@ mod tests {
         assert_eq!(off_branch_effect.remeasure_row, Some(second_oldest_row));
         assert!(off_branch_effect.extra_remeasure_rows.is_empty());
         assert_eq!(off_branch_effect.remeasure_rows(), vec![second_oldest_row]);
+    }
+
+    #[test]
+    fn url_fetch_results_apply_only_to_the_requesting_window() {
+        let url = "https://example.com/docs".to_owned();
+        let mut requester = ShaleUiState::default();
+        let mut other = ShaleUiState::default();
+        assert_ne!(requester.window_id, other.window_id);
+        // Both windows wait for the same URL, so matching on the URL alone is not enough.
+        requester.pending_url_fetches.push(url.clone());
+        other.pending_url_fetches.push(url.clone());
+
+        let failed = CoreEvent::ContextAttachmentFailed {
+            window_id: requester.window_id,
+            label: url.clone(),
+            error: "blocked address".into(),
+            source_url: Some(url.clone()),
+        };
+        let _ = requester.apply_core_event(failed.clone());
+        let _ = other.apply_core_event(failed);
+        assert!(requester.pending_url_fetches.is_empty());
+        assert_eq!(requester.notifications.len(), 1);
+        assert_eq!(requester.notifications[0].title, "URL Context Error");
+        assert_eq!(requester.notifications[0].message, "blocked address");
+        assert_eq!(other.pending_url_fetches, vec![url.clone()]);
+        assert!(other.notifications.is_empty());
+
+        requester.pending_url_fetches.push(url.clone());
+        let ready = CoreEvent::ContextAttachmentReady {
+            window_id: requester.window_id,
+            attachment: Attachment {
+                id: AttachmentId::new(),
+                name: "docs".into(),
+                mime_type: "text/plain".into(),
+                kind: AttachmentKind::TextSnippet,
+                size_bytes: 4,
+                path: Some(url.clone()),
+                data_base64: Some("ZG9jcw==".into()),
+            },
+            source_url: Some(url.clone()),
+        };
+        let _ = requester.apply_core_event(ready.clone());
+        let _ = other.apply_core_event(ready);
+        assert!(requester.pending_url_fetches.is_empty());
+        assert_eq!(requester.composer_attachments.len(), 1);
+        assert_eq!(other.pending_url_fetches, vec![url]);
+        assert!(other.composer_attachments.is_empty());
+    }
+
+    #[test]
+    fn switching_conversations_prunes_per_conversation_caches_and_disclosure_state() {
+        let mut state = ShaleUiState::default();
+
+        let conv_a = Conversation::new("Chat A");
+        let cid_a = conv_a.id;
+        let mut tree_a = ConversationTree::new(conv_a);
+        let u_a = Message::user(cid_a, None, "Question A");
+        let u_a_id = u_a.id;
+        tree_a.insert_message(u_a).unwrap();
+        let a_a = Message::assistant(
+            cid_a,
+            Some(u_a_id),
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-20250514",
+            "Answer A",
+            MessageStatus::Complete,
+        );
+        let a_a_id = a_a.id;
+        tree_a.insert_message(a_a).unwrap();
+
+        let eff_a = state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree_a),
+        });
+        assert!(eff_a.conversation_changed);
+
+        // Populate per-conversation caches and disclosure sets on Chat A.
+        let _ = state.message_content_shared(a_a_id, "Answer A");
+        let (branch_nodes, _) = state.cached_branch_map();
+        assert_eq!(branch_nodes.len(), 2);
+        state.expanded_reasoning.insert(a_a_id);
+        state.expanded_tool_outputs.insert(ToolCallId::new());
+        state.expanded_tool_args.insert(ToolCallId::new());
+        assert!(!state.message_text_cache.borrow().entries.is_empty());
+        assert!(!state.branch_map_cache.borrow().rows.is_empty());
+
+        // Switching to Chat B clears Chat A's disclosure state, branch_map_cache, and message_text_cache.
+        let conv_b = Conversation::new("Chat B");
+        let cid_b = conv_b.id;
+        let mut tree_b = ConversationTree::new(conv_b);
+        let u_b = Message::user(cid_b, None, "Question B");
+        tree_b.insert_message(u_b).unwrap();
+
+        let eff_b = state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree_b),
+        });
+        assert!(eff_b.conversation_changed);
+        assert_eq!(eff_b.reset_scroller, Some(1));
+        assert!(state.expanded_reasoning.is_empty());
+        assert!(state.expanded_tool_outputs.is_empty());
+        assert!(state.expanded_tool_args.is_empty());
+        assert!(state.message_text_cache.borrow().entries.is_empty());
+        assert!(
+            state.branch_map_cache.borrow().rows.is_empty(),
+            "switching conversations must drop old branch_map_cache nodes immediately"
+        );
     }
 
     #[test]

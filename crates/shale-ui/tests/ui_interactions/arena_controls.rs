@@ -194,6 +194,7 @@ fn arena_empty_slots_choose_add_remove_and_run_selected_targets(cx: &mut TestApp
         providers,
         configured_keys: vec![ProviderKind::Anthropic],
         configured_provider_ids: vec![anthropic_id],
+        session_only_provider_ids: Vec::new(),
     });
     let _ = state.apply_core_event(CoreEvent::LocalRuntimesDiscovered {
         runtimes: vec![shale_core::DiscoveredRuntimeSummary {
@@ -208,7 +209,7 @@ fn arena_empty_slots_choose_add_remove_and_run_selected_targets(cx: &mut TestApp
                 provider_kind: ProviderKind::Ollama,
                 context_window: 32_768,
                 max_output_tokens: 4_096,
-                supports_vision: false,
+                supports_vision: Some(false),
                 supports_tools: true,
                 supports_reasoning: false,
                 pricing: None,

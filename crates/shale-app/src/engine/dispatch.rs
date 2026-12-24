@@ -8,11 +8,12 @@ use super::EngineState;
 use super::arena::{dispatch_stop_arena, handle_pick_arena_winner, handle_run_arena};
 use super::attachments::{handle_attach_files, handle_fetch_url_context};
 use super::bootstrap::dispatch_sync_window_state;
-use super::compaction::handle_compact_branch;
+use super::compaction::{CompactBranchParams, dispatch_compact_branch};
 use super::conversations::{
-    handle_create_conversation, handle_create_folder, handle_delete_conversation,
-    handle_delete_folder, handle_fork_conversation, handle_move_conversation_to_folder,
-    handle_pin_conversation, handle_rename_conversation, handle_rename_folder,
+    handle_clear_composer_draft, handle_count_conversation_branches, handle_create_conversation,
+    handle_create_folder, handle_delete_conversation, handle_delete_folder,
+    handle_fork_conversation, handle_move_conversation_to_folder, handle_pin_conversation,
+    handle_rename_conversation, handle_rename_folder, handle_reveal_message,
     handle_select_branch_node, handle_select_conversation, handle_switch_branch,
 };
 use super::costs::handle_update_monthly_budget;
@@ -28,6 +29,9 @@ use super::knowledge::{
 use super::mcp::{
     dispatch_approve_tool_call, dispatch_deny_tool_call, dispatch_set_tool_always_allow,
     handle_delete_mcp_server, handle_save_mcp_server, handle_set_mcp_server_enabled,
+};
+use super::mcp_context::{
+    handle_complete_mcp_argument, handle_get_mcp_prompt, handle_read_mcp_resource,
 };
 use super::models::{handle_discover_local_runtimes, handle_refresh_models};
 use super::providers::{
@@ -47,7 +51,7 @@ use super::settings::{
 };
 use super::streaming::dispatch_stop_generation;
 use super::sync::{dispatch_sync_now, handle_disable_sync, handle_enable_sync};
-use super::titles::handle_regenerate_title;
+use super::titles::dispatch_regenerate_title;
 use super::turns::{
     EditAndBranchParams, RegenerateParams, SendMessageParams, handle_edit_and_branch,
     handle_regenerate, handle_send_message,
@@ -73,7 +77,7 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             use_knowledge,
         } => {
             let s = Arc::clone(state);
-            state.enqueue_conversation_task(conversation_id, async move {
+            state.enqueue_turn_task(conversation_id, async move {
                 handle_send_message(
                     &s,
                     SendMessageParams {
@@ -104,7 +108,7 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
         } => {
             state.next_selection_seq();
             let s = Arc::clone(state);
-            state.enqueue_conversation_task(conversation_id, async move {
+            state.enqueue_turn_task(conversation_id, async move {
                 handle_edit_and_branch(
                     &s,
                     EditAndBranchParams {
@@ -133,7 +137,7 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
         } => {
             state.next_selection_seq();
             let s = Arc::clone(state);
-            state.enqueue_conversation_task(conversation_id, async move {
+            state.enqueue_turn_task(conversation_id, async move {
                 handle_regenerate(
                     &s,
                     RegenerateParams {
@@ -206,6 +210,8 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             conversation_id,
             prompt,
             response,
+            response_status,
+            unsent_draft,
             provider,
             model_id,
             usage,
@@ -225,6 +231,8 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
                         conversation_id: conv_id,
                         prompt,
                         response,
+                        response_status,
+                        unsent_draft,
                         provider,
                         model_id,
                         usage,
@@ -242,6 +250,12 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
         } => {
             state.enqueue_search(window_id, request_seq, query, limit);
         }
+        AppCommand::ClearComposerDraft { conversation_id } => {
+            let s = Arc::clone(state);
+            state.enqueue_conversation_task(conversation_id, async move {
+                handle_clear_composer_draft(&s, conversation_id).await;
+            });
+        }
         AppCommand::SelectConversation { conversation_id } => {
             let selection_seq = state.next_selection_seq();
             let s = Arc::clone(state);
@@ -253,6 +267,7 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             title,
             folder_id,
             preset_id,
+            request_id,
         } => {
             state.next_selection_seq();
             let mut conv = Conversation::new(
@@ -265,22 +280,32 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             let cid = conv.id;
             let s = Arc::clone(state);
             state.enqueue_conversation_task(cid, async move {
-                handle_create_conversation(&s, conv).await;
+                handle_create_conversation(&s, conv, request_id).await;
             });
         }
         AppCommand::RenameConversation {
             conversation_id,
             title,
         } => {
+            // The user's own title is newer than a regeneration that is still running.
+            state.cancel_background_task(BackgroundTaskKey::RegenerateTitle(conversation_id));
             let s = Arc::clone(state);
             state.enqueue_conversation_task(conversation_id, async move {
                 handle_rename_conversation(&s, conversation_id, title).await;
             });
         }
         AppCommand::DeleteConversation { conversation_id } => {
+            state.discard_compaction(conversation_id);
+            state.cancel_background_task(BackgroundTaskKey::RegenerateTitle(conversation_id));
             let s = Arc::clone(state);
             state.enqueue_conversation_task(conversation_id, async move {
                 handle_delete_conversation(&s, conversation_id).await;
+            });
+        }
+        AppCommand::CountConversationBranches { conversation_id } => {
+            let s = Arc::clone(state);
+            tokio::spawn(async move {
+                handle_count_conversation_branches(&s, conversation_id).await;
             });
         }
         AppCommand::PinConversation {
@@ -326,7 +351,7 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
         } => {
             state.next_selection_seq();
             let s = Arc::clone(state);
-            state.enqueue_conversation_task(conversation_id, async move {
+            state.enqueue_branch_switch_task(conversation_id, async move {
                 handle_switch_branch(&s, conversation_id, message_id, delta).await;
             });
         }
@@ -336,8 +361,18 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
         } => {
             state.next_selection_seq();
             let s = Arc::clone(state);
-            state.enqueue_conversation_task(conversation_id, async move {
+            state.enqueue_branch_switch_task(conversation_id, async move {
                 handle_select_branch_node(&s, conversation_id, message_id).await;
+            });
+        }
+        AppCommand::RevealMessage {
+            conversation_id,
+            message_id,
+        } => {
+            let selection_seq = state.next_selection_seq();
+            let s = Arc::clone(state);
+            state.enqueue_branch_switch_task(conversation_id, async move {
+                handle_reveal_message(&s, conversation_id, message_id, selection_seq).await;
             });
         }
         AppCommand::ForkConversation {
@@ -394,8 +429,9 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
         }
         AppCommand::SaveProviderConfig { config } => {
             let s = Arc::clone(state);
+            let new_key_is_being_saved = state.key_saves.contains(&config.keychain_account);
             state.enqueue_lane(LaneKey::Providers, async move {
-                handle_save_provider_config(&s, config).await;
+                handle_save_provider_config(&s, config, new_key_is_being_saved).await;
             });
         }
         AppCommand::DeleteProviderConfig { provider_id } => {
@@ -417,8 +453,10 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             api_key,
         } => {
             let s = Arc::clone(state);
+            // Marked here, because commands are dispatched in the order they were sent.
+            let saving = state.key_saves.begin(&account);
             state.enqueue_lane(LaneKey::Secrets, async move {
-                handle_save_api_key(&s, provider_id, provider, account, api_key).await;
+                handle_save_api_key(&s, provider_id, provider, account, api_key, saving).await;
             });
         }
         AppCommand::DeleteApiKey {
@@ -540,16 +578,16 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
                 handle_test_knowledge_embeddings(&s, config).await;
             });
         }
-        AppCommand::AttachFiles { paths } => {
+        AppCommand::AttachFiles { window_id, paths } => {
             let s = Arc::clone(state);
             tokio::spawn(async move {
-                handle_attach_files(&s, paths).await;
+                handle_attach_files(&s, window_id, paths).await;
             });
         }
-        AppCommand::FetchUrlContext { url } => {
+        AppCommand::FetchUrlContext { window_id, url } => {
             let s = Arc::clone(state);
             tokio::spawn(async move {
-                handle_fetch_url_context(&s, url).await;
+                handle_fetch_url_context(&s, window_id, url).await;
             });
         }
         AppCommand::SearchKnowledgePreview {
@@ -666,6 +704,49 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
                 handle_delete_mcp_server(&s, server_id).await;
             });
         }
+        AppCommand::GetMcpPrompt {
+            request_id,
+            server_id,
+            name,
+            arguments,
+        } => {
+            let s = Arc::clone(state);
+            tokio::spawn(async move {
+                handle_get_mcp_prompt(&s, request_id, server_id, name, arguments).await;
+            });
+        }
+        AppCommand::ReadMcpResource {
+            request_id,
+            server_id,
+            uri,
+        } => {
+            let s = Arc::clone(state);
+            tokio::spawn(async move {
+                handle_read_mcp_resource(&s, request_id, server_id, uri).await;
+            });
+        }
+        AppCommand::CompleteMcpArgument {
+            request_id,
+            server_id,
+            reference,
+            argument_name,
+            value,
+            context,
+        } => {
+            let s = Arc::clone(state);
+            tokio::spawn(async move {
+                handle_complete_mcp_argument(
+                    &s,
+                    request_id,
+                    server_id,
+                    reference,
+                    argument_name,
+                    value,
+                    context,
+                )
+                .await;
+            });
+        }
         AppCommand::ImportZedTheme { json } => {
             let s = Arc::clone(state);
             state.enqueue_lane(LaneKey::Themes, async move {
@@ -692,19 +773,17 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             model_id,
             params,
         } => {
-            let s = Arc::clone(state);
-            state.enqueue_lane(LaneKey::Conversation(conversation_id), async move {
-                handle_compact_branch(
-                    &s,
+            dispatch_compact_branch(
+                state,
+                CompactBranchParams {
                     conversation_id,
                     pivot_message_id,
                     provider_id,
                     provider,
                     model_id,
                     params,
-                )
-                .await;
-            });
+                },
+            );
         }
         AppCommand::RegenerateTitle {
             conversation_id,
@@ -712,10 +791,7 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             provider,
             model_id,
         } => {
-            let s = Arc::clone(state);
-            state.enqueue_lane(LaneKey::Conversation(conversation_id), async move {
-                handle_regenerate_title(&s, conversation_id, provider_id, provider, model_id).await;
-            });
+            dispatch_regenerate_title(state, conversation_id, provider_id, provider, model_id);
         }
         AppCommand::UpdateMonthlyBudget {
             monthly_budget_usd,

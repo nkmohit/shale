@@ -12,11 +12,14 @@ mod bootstrap;
 mod compaction;
 mod conversations;
 mod costs;
+mod diagnostics;
 mod dispatch;
 mod image_metadata;
+mod images;
 mod import_export;
 mod knowledge;
 mod mcp;
+mod mcp_context;
 mod models;
 mod providers;
 mod quick_ask;
@@ -26,8 +29,10 @@ mod settings;
 mod stream_recovery;
 mod streaming;
 mod sync;
+mod themes;
 mod titles;
 mod tree_cache;
+mod turn_meter;
 mod turns;
 mod web_tools;
 
@@ -36,13 +41,14 @@ mod panic_tests;
 #[cfg(test)]
 mod tests;
 
+pub use diagnostics::EngineRegistrySnapshot;
 pub use mcp::{clear_pause_after_tool_persist, pause_after_tool_persist};
 pub use settings::persisted_quick_ask_shortcut;
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -63,10 +69,11 @@ use crate::rss::sample_process_rss_bytes;
 
 use self::arena::ArenaRun;
 use self::bootstrap::run_engine_loop;
+use self::compaction::CompactionRegistry;
 use self::costs::{BudgetAlertState, CostSummaryCache};
 use self::mcp::SavedAlwaysAllow;
 use self::models::initial_model_catalog_map;
-use self::providers::ProviderClientCache;
+use self::providers::{KeySaves, ProviderClientCache};
 use self::quick_ask::QuickAskRun;
 use self::scheduler::{
     BackgroundTaskRegistry, KeyedLaneMap, LaneKey, SearchCoordinator, run_search_worker,
@@ -93,10 +100,17 @@ pub const DEFAULT_SYNC_INTERVAL: Duration = Duration::from_secs(5 * 60);
 const STREAM_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Maximum number of recently finished stream snapshots retained for load-tree overlay.
-const MAX_TERMINAL_SNAPSHOTS: usize = 64;
+pub const MAX_TERMINAL_SNAPSHOTS: usize = 64;
 
 /// Maximum number of conversation trees retained in the in-memory LRU cache.
-const MAX_CACHED_TREES: usize = 8;
+pub const MAX_CACHED_TREES: usize = 8;
+
+/// Maximum estimated heap byte budget across cached conversation trees.
+///
+/// Small/medium conversations retain up to [`MAX_CACHED_TREES`] entries for instant
+/// re-selection, while large multi-hundred-message or 10k-message conversations evict
+/// cold trees promptly instead of pinning tens or hundreds of MiB alongside `active_tree`.
+const MAX_CACHED_TREE_BYTES: usize = 8 * 1024 * 1024;
 
 /// Key in `app_settings` storing the active assistant preset id.
 const ACTIVE_PRESET_SETTING_KEY: &str = "ui.active_preset_id";
@@ -107,10 +121,17 @@ const IMPORTED_THEMES_SETTING_KEY: &str = "ui.imported_themes_json";
 /// Key in `app_settings` storing versioned user workspace preferences.
 const PREFERENCES_SETTING_KEY: &str = shale_store::sync::PREFERENCES_SETTING_KEY;
 
+/// Prefix of the keys in `app_settings` storing which models of a provider accept images.
+/// The provider id follows.
+const MODEL_VISION_SETTING_PREFIX: &str = "models.vision.v1.";
+
 /// Maximum number of knowledge passages retrieved per RAG-enabled turn.
 const DEFAULT_KNOWLEDGE_TOP_K: usize = 6;
 
 /// Maximum character budget for formatted local knowledge citations injected into system context.
+///
+/// The store places the closest neural match by this size: lower
+/// `PROMPT_PASSAGE_CHARS` in `shale-store` too if this gets smaller.
 const DEFAULT_KNOWLEDGE_CONTEXT_CHARS: usize = 8_000;
 
 /// Shown when a tool call is cut off by the output token limit and is not run.
@@ -266,10 +287,11 @@ pub struct EngineHandle {
     active_arena_count: Arc<AtomicUsize>,
     active_background_task_count: Arc<AtomicUsize>,
     shutdown_token: CancellationToken,
-    engine_loop_handle: Option<tokio::task::JoinHandle<()>>,
-    runtime: Option<Runtime>,
+    /// Weak so that holding a handle never keeps a stopped engine's state alive.
     state: Weak<EngineState>,
     runtime_handle: RuntimeHandle,
+    engine_loop_handle: Option<tokio::task::JoinHandle<()>>,
+    runtime: Option<Runtime>,
 }
 
 impl EngineHandle {
@@ -432,6 +454,7 @@ struct EngineState {
     #[cfg(test)]
     after_tree_load_hook: Mutex<Option<Box<dyn FnOnce() + Send>>>,
     lanes: Arc<KeyedLaneMap>,
+    compactions: Mutex<CompactionRegistry>,
     background_tasks: Mutex<BackgroundTaskRegistry>,
     active_background_task_count: Arc<AtomicUsize>,
     search: SearchCoordinator,
@@ -443,6 +466,12 @@ struct EngineState {
     model_catalog: Mutex<HashMap<ProviderKind, Vec<ModelInfo>>>,
     model_catalog_by_provider: Mutex<HashMap<ProviderId, Vec<ModelInfo>>>,
     provider_cache: Mutex<ProviderClientCache>,
+    /// Keychain accounts for which a `SaveApiKey` command is not finished yet.
+    key_saves: Arc<KeySaves>,
+    /// Whether the last `ProvidersUpdated` listed keys that are held in memory only.
+    session_only_keys_shown: AtomicBool,
+    /// The same for the last `WebSearchKeysUpdated`.
+    session_only_web_search_keys_shown: AtomicBool,
     http_client_pool: Arc<HttpClientPool>,
     saved_always_allow: Mutex<SavedAlwaysAllow>,
     /// What the user withdrew `Always allow` from, either one tool key or the id of
@@ -520,10 +549,11 @@ impl ShaleEngine {
             config,
             shutdown: shutdown.clone(),
             streams: Mutex::new(StreamRegistry::new()),
-            tree_cache: Mutex::new(TreeCache::new(MAX_CACHED_TREES)),
+            tree_cache: Mutex::new(TreeCache::new(MAX_CACHED_TREES, MAX_CACHED_TREE_BYTES)),
             #[cfg(test)]
             after_tree_load_hook: Mutex::new(None),
             lanes: Arc::new(KeyedLaneMap::new()),
+            compactions: Mutex::new(CompactionRegistry::default()),
             background_tasks: Mutex::new(BackgroundTaskRegistry::new()),
             active_background_task_count: Arc::clone(&active_background_task_count),
             search: SearchCoordinator::new(),
@@ -534,6 +564,9 @@ impl ShaleEngine {
             model_catalog: Mutex::new(initial_model_catalog_map()),
             model_catalog_by_provider: Mutex::new(HashMap::new()),
             provider_cache: Mutex::new(ProviderClientCache::default()),
+            key_saves: Arc::default(),
+            session_only_keys_shown: AtomicBool::new(false),
+            session_only_web_search_keys_shown: AtomicBool::new(false),
             http_client_pool: Arc::new(HttpClientPool::new()),
             saved_always_allow: Mutex::new(SavedAlwaysAllow::default()),
             pending_always_allow_revocations: Mutex::new(HashMap::new()),
@@ -589,10 +622,10 @@ impl ShaleEngine {
             active_arena_count,
             active_background_task_count,
             shutdown_token: shutdown,
-            engine_loop_handle: Some(engine_loop_handle),
-            runtime: None,
             state: Arc::downgrade(&state),
             runtime_handle: rt.clone(),
+            engine_loop_handle: Some(engine_loop_handle),
+            runtime: None,
         };
         (handle, event_rx)
     }
@@ -646,6 +679,21 @@ impl EngineState {
         message: impl Into<String>,
     ) {
         self.emit(CoreEvent::Notification {
+            level,
+            title: title.into(),
+            message: message.into(),
+        });
+    }
+
+    fn notify_window(
+        &self,
+        window_id: WindowId,
+        level: NotificationLevel,
+        title: impl Into<String>,
+        message: impl Into<String>,
+    ) {
+        self.emit(CoreEvent::WindowNotification {
+            window_id,
             level,
             title: title.into(),
             message: message.into(),

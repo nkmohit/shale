@@ -505,11 +505,16 @@ fn write_private_temp_sibling(path: &Path, contents: &[u8]) -> StoreResult<TempF
 }
 
 /// Non-journal pragmas applied after `busy_timeout` and `journal_mode = WAL`.
+///
+/// `cache_size = -8000` bounds the primary writer connection's private page
+/// cache to ~8 MiB, and `mmap_size = 0` keeps file-backed database pages in
+/// the OS buffer cache rather than faulting duplicate per-connection `mmap`
+/// mappings into process RSS across large multi-conversation profiles.
 const POST_WAL_PRAGMAS: &str = "PRAGMA foreign_keys = ON;
 PRAGMA synchronous = NORMAL;
-PRAGMA cache_size = -64000;
+PRAGMA cache_size = -8000;
 PRAGMA temp_store = MEMORY;
-PRAGMA mmap_size = 268435456;";
+PRAGMA mmap_size = 0;";
 
 /// Number of read-only SQLite connections kept in the WAL read pool for
 /// file-backed databases.
@@ -519,13 +524,16 @@ const READ_POOL_SIZE: usize = 4;
 ///
 /// `busy_timeout` is set first so concurrent opens/checkpoints wait cleanly;
 /// `query_only = ON` enforces read-only semantics at the SQLite layer in
-/// addition to `SQLITE_OPEN_READ_ONLY`.
+/// addition to `SQLITE_OPEN_READ_ONLY`. Each read connection caps its private
+/// page cache to ~4 MiB and disables `mmap` so switching across dozens of
+/// conversations does not pin duplicate file mappings or 64 MiB caches per
+/// pool connection in process RSS.
 const READ_ONLY_PRAGMAS: &str = "PRAGMA busy_timeout = 5000;
 PRAGMA query_only = ON;
 PRAGMA foreign_keys = ON;
-PRAGMA cache_size = -64000;
+PRAGMA cache_size = -4000;
 PRAGMA temp_store = MEMORY;
-PRAGMA mmap_size = 268435456;";
+PRAGMA mmap_size = 0;";
 
 /// Applies connection pragmas safely under concurrent first-run opens.
 ///
@@ -559,9 +567,12 @@ fn apply_connection_pragmas(conn: &Connection) -> StoreResult<()> {
 
 /// Fixed-size pool of read-only SQLite connections for concurrent WAL reads.
 ///
-/// Checkout starts at a round-robin slot and scans for an uncontended
-/// connection via `try_lock` before falling back to a blocking `lock`, so a
-/// single slow FTS5 or vector scan does not stall fast sidebar/tree reads.
+/// Checkout scans slots `0..len` in order via `try_lock` so uncontended
+/// sequential UI reads (e.g., switching conversations) reuse slot 0's warm
+/// page cache instead of populating duplicate page caches across every
+/// connection. When slot 0 is busy (for example during a slow FTS5 or vector
+/// scan), concurrent reads spill immediately to idle slots without blocking,
+/// falling back to a round-robin blocking `lock` only if every slot is busy.
 struct ReadPool {
     conns: Vec<Mutex<Connection>>,
     next: AtomicUsize,
@@ -589,18 +600,24 @@ impl ReadPool {
 
     fn checkout(&self) -> StoreResult<MutexGuard<'_, Connection>> {
         let len = self.conns.len();
-        let start = self.next.fetch_add(1, Ordering::Relaxed) % len;
-        for offset in 0..len {
-            let idx = (start + offset) % len;
-            match self.conns[idx].try_lock() {
+        for conn in &self.conns {
+            match conn.try_lock() {
                 Ok(guard) => return Ok(guard),
                 Err(TryLockError::WouldBlock) => continue,
                 Err(TryLockError::Poisoned(poisoned)) => {
-                    return recover_connection(&self.conns[idx], poisoned);
+                    return recover_connection(conn, poisoned);
                 }
             }
         }
-        lock_connection(&self.conns[start])
+        let idx = self.next.fetch_add(1, Ordering::Relaxed) % len;
+        lock_connection(&self.conns[idx])
+    }
+
+    fn shrink_memory(&self) -> StoreResult<()> {
+        for conn in &self.conns {
+            shrink_connection_memory(conn)?;
+        }
+        Ok(())
     }
 }
 
@@ -608,6 +625,17 @@ fn lock_connection(connection: &Mutex<Connection>) -> StoreResult<MutexGuard<'_,
     connection
         .lock()
         .or_else(|poisoned| recover_connection(connection, poisoned))
+}
+
+/// Releases clean cached pages of a connection, unless it is busy.
+fn shrink_connection_memory(connection: &Mutex<Connection>) -> StoreResult<()> {
+    let guard = match connection.try_lock() {
+        Ok(guard) => guard,
+        Err(TryLockError::WouldBlock) => return Ok(()),
+        Err(TryLockError::Poisoned(poisoned)) => recover_connection(connection, poisoned)?,
+    };
+    guard.execute_batch("PRAGMA shrink_memory;")?;
+    Ok(())
 }
 
 /// Makes a connection usable again after a panic while it was locked.
@@ -892,6 +920,17 @@ impl Store {
     /// Current schema version.
     pub fn schema_version(&self) -> StoreResult<i64> {
         self.with_read_conn(migrations::current_version)
+    }
+
+    /// Asks SQLite to release clean cached pages across the primary writer
+    /// connection and every currently idle read-pool connection via
+    /// `PRAGMA shrink_memory`. Busy connections are skipped without blocking.
+    pub fn shrink_memory(&self) -> StoreResult<()> {
+        shrink_connection_memory(&self.conn)?;
+        if let Some(pool) = &self.read_pool {
+            pool.shrink_memory()?;
+        }
+        Ok(())
     }
 
     fn lock(&self) -> StoreResult<MutexGuard<'_, Connection>> {
@@ -1644,5 +1683,34 @@ mod tests {
             prompts.len() >= 6,
             "expected seeded starter prompt templates after v2 -> v7 upgrade"
         );
+    }
+
+    #[test]
+    fn memory_pragmas_and_shrink_memory_bound_sqlite_retention() {
+        let dir = tempdir().unwrap();
+        let db_path = dir.path().join("bounded_cache.db");
+        let store = Store::open(&db_path, Arc::new(MemorySecretStore::new())).unwrap();
+
+        let (writer_cache_size, writer_mmap_size): (i64, i64) = store
+            .with_conn(|conn| {
+                let cache_size: i64 = conn.query_row("PRAGMA cache_size;", [], |row| row.get(0))?;
+                let mmap_size: i64 = conn.query_row("PRAGMA mmap_size;", [], |row| row.get(0))?;
+                Ok((cache_size, mmap_size))
+            })
+            .unwrap();
+        assert_eq!(writer_cache_size, -8000);
+        assert_eq!(writer_mmap_size, 0);
+
+        let (reader_cache_size, reader_mmap_size): (i64, i64) = store
+            .with_read_conn(|conn| {
+                let cache_size: i64 = conn.query_row("PRAGMA cache_size;", [], |row| row.get(0))?;
+                let mmap_size: i64 = conn.query_row("PRAGMA mmap_size;", [], |row| row.get(0))?;
+                Ok((cache_size, mmap_size))
+            })
+            .unwrap();
+        assert_eq!(reader_cache_size, -4000);
+        assert_eq!(reader_mmap_size, 0);
+
+        store.shrink_memory().unwrap();
     }
 }

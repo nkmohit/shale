@@ -1,4 +1,4 @@
--- Frozen Shale schema version 10, as shipped by pull request #766.
+-- Frozen Shale schema version 10, as shipped by pull request #776.
 -- Never edit this file: it stands for databases that already exist on disk.
 
 CREATE TABLE schema_migrations (
@@ -52,7 +52,7 @@ CREATE TABLE messages (
     latency_json     TEXT,
     status_json      TEXT NOT NULL,
     created_at       INTEGER NOT NULL
-, status TEXT NOT NULL DEFAULT 'complete', usage_input_tokens INTEGER, usage_output_tokens INTEGER, usage_reasoning_tokens INTEGER, usage_cached_tokens INTEGER, usage_cache_creation_tokens INTEGER);
+, status TEXT NOT NULL DEFAULT 'complete', usage_input_tokens INTEGER, usage_output_tokens INTEGER, usage_reasoning_tokens INTEGER, usage_cached_tokens INTEGER, usage_cache_creation_tokens INTEGER, usage_ledger_id INTEGER);
 
 CREATE INDEX idx_messages_conversation ON messages(conversation_id, created_at, seq);
 
@@ -82,7 +82,7 @@ CREATE TABLE arena_sessions (
     columns_json TEXT NOT NULL,
     winner       INTEGER,
     created_at   INTEGER NOT NULL
-);
+, usage_ledger_ids_json TEXT NOT NULL DEFAULT '{}');
 
 CREATE INDEX idx_arena_sessions_created ON arena_sessions(created_at DESC);
 
@@ -270,125 +270,22 @@ CREATE TABLE prompt_templates (
 
 CREATE INDEX idx_prompt_templates_usage ON prompt_templates(use_count DESC, slug ASC);
 
-CREATE TABLE sync_profile (
-    id             INTEGER PRIMARY KEY NOT NULL CHECK (id = 1),
-    folder         TEXT NOT NULL,
-    vault_id       TEXT NOT NULL,
-    device_id      TEXT NOT NULL,
-    next_seq       INTEGER NOT NULL,
-    last_hlc       INTEGER NOT NULL,
-    joining        INTEGER NOT NULL,
-    rereading      INTEGER NOT NULL,
-    restored_from  TEXT,
-    last_synced_at INTEGER,
-    database_file  TEXT
+CREATE TABLE usage_ledger (
+    id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+    source                TEXT NOT NULL,
+    provider_id           TEXT NOT NULL,
+    model_id              TEXT NOT NULL,
+    occurred_at           INTEGER NOT NULL,
+    input_tokens          INTEGER NOT NULL DEFAULT 0,
+    output_tokens         INTEGER NOT NULL DEFAULT 0,
+    reasoning_tokens      INTEGER NOT NULL DEFAULT 0,
+    cached_tokens         INTEGER NOT NULL DEFAULT 0,
+    cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+    cost_usd              REAL,
+    request_count         INTEGER NOT NULL DEFAULT 1
 );
 
-CREATE TABLE sync_own_ids (
-    device_id TEXT PRIMARY KEY NOT NULL
-);
-
-CREATE TABLE sync_files (
-    file_id       TEXT PRIMARY KEY NOT NULL,
-    device_id     TEXT NOT NULL,
-    seq           INTEGER NOT NULL,
-    chain         INTEGER NOT NULL,
-    previous_id   TEXT,
-    restored_from TEXT,
-    causes        TEXT
-) WITHOUT ROWID;
-
-CREATE INDEX idx_sync_files_chain ON sync_files(chain, seq);
-
-CREATE INDEX idx_sync_files_device ON sync_files(device_id, seq);
-
-CREATE TABLE sync_chains (
-    chain        INTEGER PRIMARY KEY NOT NULL,
-    parent_chain INTEGER,
-    parent_seq   INTEGER NOT NULL
-);
-
-CREATE TABLE sync_missing (
-    file_id   TEXT PRIMARY KEY NOT NULL,
-    device_id TEXT NOT NULL,
-    seq       INTEGER NOT NULL,
-    chain     INTEGER,
-    since     INTEGER NOT NULL,
-    given_up  INTEGER NOT NULL
-);
-
-CREATE TABLE sync_records (
-    kind            TEXT NOT NULL,
-    id              TEXT NOT NULL,
-    conversation_id TEXT,
-    hash            TEXT NOT NULL,
-    hlc             INTEGER NOT NULL,
-    file_id         TEXT NOT NULL,
-    absent          INTEGER NOT NULL,
-    PRIMARY KEY (kind, id)
-) WITHOUT ROWID;
-
-CREATE INDEX idx_sync_records_conversation
-    ON sync_records(conversation_id)
-    WHERE conversation_id IS NOT NULL;
-
-CREATE TABLE sync_deletions (
-    kind    TEXT NOT NULL,
-    id      TEXT NOT NULL,
-    file_id TEXT NOT NULL,
-    hlc     INTEGER NOT NULL,
-    PRIMARY KEY (kind, id, file_id)
-) WITHOUT ROWID;
-
-CREATE TABLE sync_incomplete (
-    conversation_id TEXT PRIMARY KEY NOT NULL
-);
-
-CREATE TABLE sync_outbox (
-    position INTEGER PRIMARY KEY NOT NULL,
-    file_id  TEXT NOT NULL,
-    changes  INTEGER NOT NULL,
-    sealed   BLOB NOT NULL
-);
-
-CREATE TABLE sync_backup (
-    kind TEXT NOT NULL,
-    id   TEXT NOT NULL,
-    hash TEXT NOT NULL,
-    PRIMARY KEY (kind, id)
-) WITHOUT ROWID;
-
-CREATE TABLE sync_history (
-    kind    TEXT NOT NULL,
-    id      TEXT NOT NULL,
-    hash    TEXT NOT NULL,
-    hlc     INTEGER NOT NULL,
-    file_id TEXT NOT NULL,
-    PRIMARY KEY (kind, id, hash)
-) WITHOUT ROWID;
-
-CREATE TABLE sync_conflicts (
-    kind            TEXT NOT NULL,
-    record_id       TEXT NOT NULL,
-    file_id         TEXT NOT NULL,
-    hlc             INTEGER NOT NULL,
-    conversation_id TEXT,
-    payload_json    TEXT NOT NULL,
-    hash            TEXT NOT NULL,
-    recorded_at     INTEGER NOT NULL,
-    own             INTEGER NOT NULL,
-    unsettled       INTEGER NOT NULL,
-    PRIMARY KEY (kind, record_id, file_id, hlc)
-);
-
-CREATE INDEX idx_sync_conflicts_conversation
-    ON sync_conflicts(conversation_id)
-    WHERE conversation_id IS NOT NULL;
-
-CREATE TRIGGER sync_conflicts_conversation_deleted
-AFTER DELETE ON conversations BEGIN
-    DELETE FROM sync_conflicts WHERE conversation_id = old.id;
-END;
+CREATE INDEX idx_usage_ledger_occurred ON usage_ledger(occurred_at);
 
 INSERT INTO schema_migrations (version, name, applied_at) VALUES
     (1, 'initial_schema', 0),
@@ -400,4 +297,4 @@ INSERT INTO schema_migrations (version, name, applied_at) VALUES
     (7, 'knowledge_semantic_embeddings', 0),
     (8, 'prompt_templates', 0),
     (9, 'fts_unspaced_scripts', 0),
-    (10, 'sync', 0);
+    (10, 'usage_ledger', 0);

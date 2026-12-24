@@ -298,6 +298,9 @@ pub(crate) fn delete_local(conn: &Connection, key: &RecordKey) -> StoreResult<()
         RecordKind::Conversation => "DELETE FROM conversations WHERE id = ?1",
         _ => return Ok(()),
     };
+    if key.kind == RecordKind::Conversation {
+        repo::delete_setting_tx(conn, &repo::composer_draft_key(&key.id))?;
+    }
     conn.execute(sql, params![key.id])?;
     Ok(())
 }
@@ -420,7 +423,8 @@ fn write_message(conn: &Connection, id: &str, payload: &Value) -> StoreResult<()
                 "message moved within its conversation",
             )?;
             keep_web_origins(&existing.attachments, &mut message.attachments);
-            repo::update_message_tx(conn, &message)
+            repo::update_message_tx(conn, &message)?;
+            repo::mark_received_usage_counted_tx(conn, id)
         }
         None => {
             message.attachments.iter_mut().for_each(strip_source);
@@ -432,8 +436,8 @@ fn write_message(conn: &Connection, id: &str, payload: &Value) -> StoreResult<()
                     parent,
                 )?;
             }
-            repo::insert_message_tx(conn, &message)?;
-            repo::bump_updated_at(conn, message.conversation_id, message.created_at)
+            repo::insert_message_without_spend_tx(conn, &message)?;
+            repo::raise_updated_at(conn, message.conversation_id, message.created_at)
         }
     }
 }
@@ -562,7 +566,7 @@ pub(crate) fn save_conflict_copy(
             // The original already accounts for this spend.
             message.usage = None;
             message.latency = None;
-            repo::insert_message_tx(conn, &message)?;
+            repo::insert_message_without_spend_tx(conn, &message)?;
         }
         RecordKind::Preset => {
             let mut preset: AssistantPreset = parse_payload(payload)?;

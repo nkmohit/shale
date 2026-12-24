@@ -781,7 +781,7 @@ const EMPTY_USER_MESSAGE_PLACEHOLDER: &str = "[empty message]";
 fn build_user_blocks(msg: &Message) -> Result<Vec<Value>, ProviderError> {
     let mut blocks = Vec::new();
     for att in &msg.attachments {
-        if let Some(img) = inline_image(att)? {
+        if let Some(img) = inline_image(att, ProviderKind::Anthropic)? {
             blocks.push(json!({
                 "type": "image",
                 "source": {
@@ -1255,7 +1255,7 @@ impl AnthropicSseDecoder {
             "pause_turn" => FinishReason::Other(PAUSED_TURN_REASON.to_owned()),
             "max_tokens" | "model_context_window_exceeded" => FinishReason::Length,
             "tool_use" => FinishReason::ToolCalls,
-            "refusal" => FinishReason::ContentFilter,
+            "refusal" => FinishReason::ContentFilter(reason.to_owned()),
             other => FinishReason::Other(other.to_owned()),
         }
     }

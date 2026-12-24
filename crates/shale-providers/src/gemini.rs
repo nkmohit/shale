@@ -480,7 +480,7 @@ fn build_user_parts(msg: &Message) -> Result<Vec<Value>, ProviderError> {
         parts.push(json!({ "text": text }));
     }
     for att in &msg.attachments {
-        if let Some(img) = inline_image(att)? {
+        if let Some(img) = inline_image(att, ProviderKind::Google)? {
             parts.push(json!({
                 "inlineData": {
                     "mimeType": img.mime_type,
@@ -1186,7 +1186,7 @@ fn map_gemini_model(item: GeminiModelItem) -> Option<ModelInfo> {
             .output_token_limit
             .filter(|&n| n > 0)
             .unwrap_or_else(|| gemini_max_output(id)),
-        supports_vision: true,
+        supports_vision: Some(true),
         supports_tools: !lower.starts_with("gemma-"),
         supports_reasoning: item
             .thinking
@@ -1380,7 +1380,8 @@ impl SseDecoder for GeminiSseDecoder {
         if let Some(usage) = chunk.usage_metadata {
             let reasoning = usage.thoughts_token_count.unwrap_or(0);
             let candidates = usage.candidates_token_count.unwrap_or(0);
-            // Gemini excludes thoughtsTokenCount from candidatesTokenCount.
+            // Gemini always excludes thoughtsTokenCount from candidatesTokenCount, while
+            // `TokenUsage::output_tokens` includes reasoning.
             self.last_usage = Some(TokenUsage {
                 input_tokens: usage.prompt_token_count.unwrap_or(0),
                 output_tokens: candidates.saturating_add(reasoning),
@@ -1445,8 +1446,15 @@ impl SseDecoder for GeminiSseDecoder {
                 match reason.as_str() {
                     "STOP" => self.finish_reason = Some(FinishReason::Stop),
                     "MAX_TOKENS" => self.finish_reason = Some(FinishReason::Length),
-                    "SAFETY" | "RECITATION" | "BLOCKLIST" | "PROHIBITED_CONTENT" | "SPII" => {
-                        self.finish_reason = Some(FinishReason::ContentFilter);
+                    "SAFETY"
+                    | "RECITATION"
+                    | "BLOCKLIST"
+                    | "PROHIBITED_CONTENT"
+                    | "SPII"
+                    | "IMAGE_SAFETY"
+                    | "IMAGE_PROHIBITED_CONTENT"
+                    | "IMAGE_RECITATION" => {
+                        self.finish_reason = Some(FinishReason::ContentFilter(reason));
                     }
                     "MALFORMED_FUNCTION_CALL" => {
                         return Err(ProviderError::Protocol(
@@ -1510,6 +1518,34 @@ mod tests {
                 format!("{expected_base}/models/gemini-2.5-pro:streamGenerateContent?alt=sse"),
                 "base {base}"
             );
+        }
+    }
+
+    #[test]
+    fn finish_part_names_the_gemini_stop_reason() {
+        let cases = [
+            ("STOP", FinishReason::Stop),
+            ("SAFETY", FinishReason::ContentFilter("SAFETY".into())),
+            (
+                "IMAGE_SAFETY",
+                FinishReason::ContentFilter("IMAGE_SAFETY".into()),
+            ),
+            (
+                "UNEXPECTED_TOOL_CALL",
+                FinishReason::Other("UNEXPECTED_TOOL_CALL".into()),
+            ),
+        ];
+        for (reason, expected) in cases {
+            let mut decoder = GeminiSseDecoder::new(None);
+            let mut out = VecDeque::new();
+            let event = SseEvent {
+                event: None,
+                data: json!({"candidates": [{"finishReason": reason}]}).to_string(),
+                id: None,
+            };
+            decoder.on_event(event, &mut out).unwrap();
+            decoder.on_eof(&mut out).unwrap();
+            assert_eq!(out, [StreamPart::Finish(expected)]);
         }
     }
 

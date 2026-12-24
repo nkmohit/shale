@@ -1,7 +1,7 @@
 use super::bootstrap::dispatch_sync_window_state;
 use super::conversations::{
-    handle_create_conversation, handle_fork_conversation, handle_select_conversation,
-    handle_switch_branch,
+    handle_create_conversation, handle_fork_conversation, handle_reveal_message,
+    handle_select_branch_node, handle_select_conversation, handle_switch_branch,
 };
 use super::import_export::{
     handle_import_default_external_config, resolve_export_path, write_generated_file,
@@ -11,19 +11,23 @@ use super::mcp::{
     saved_grant_fingerprint, settle_saved_always_allow_for_tool,
 };
 use super::providers::{
-    ProviderCacheKey, resolve_env_api_key_with, resolve_preset_for_config, select_provider_config,
+    ProviderCacheKey, handle_install_provider_preset, resolve_env_api_key_with,
+    resolve_preset_for_config, select_provider_config,
 };
 use super::settings::{
     handle_delete_prompt_template, handle_record_prompt_template_use, handle_save_preferences,
     handle_save_prompt_template,
 };
-use super::tree_cache::reconcile_orphaned_streaming_messages;
+use super::titles::{maybe_spawn_background_auto_title, title_request_params};
+use super::tree_cache::{estimate_tree_bytes, reconcile_orphaned_streaming_messages};
 use super::turns::{SendMessageParams, handle_send_message, resolve_cancelled_usage};
 use super::*;
+use chrono::{TimeZone as _, Utc};
 use shale_core::{
-    AssistantPreset, Conversation, ConversationTree, ExportFormat, ExternalAppKind, Folder,
-    Message, MessageId, MessageStatus, ModelParams, PresetId, PromptTemplate, ProviderConfig,
-    SearchIndexStatus, TokenUsage, WindowId,
+    AssistantPreset, AutoTitleMode, Conversation, ConversationTree, ExportFormat, ExternalAppKind,
+    Folder, Message, MessageId, MessageStatus, ModelParams, PresetId, PromptTemplate,
+    ProviderConfig, ReasoningEffort, SearchIndexStatus, TokenUsage, ToolCallOutput, ToolCallRecord,
+    WindowId,
 };
 use std::sync::atomic::AtomicBool;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -232,9 +236,10 @@ fn test_engine_state_with_store(
         config: EngineConfig::default(),
         shutdown: CancellationToken::new(),
         streams: Mutex::new(StreamRegistry::new()),
-        tree_cache: Mutex::new(TreeCache::new(MAX_CACHED_TREES)),
+        tree_cache: Mutex::new(TreeCache::new(MAX_CACHED_TREES, MAX_CACHED_TREE_BYTES)),
         after_tree_load_hook: Mutex::new(None),
         lanes: Arc::new(KeyedLaneMap::new()),
+        compactions: Mutex::new(CompactionRegistry::default()),
         background_tasks: Mutex::new(BackgroundTaskRegistry::new()),
         active_background_task_count: Arc::new(AtomicUsize::new(0)),
         search: SearchCoordinator::new(),
@@ -245,6 +250,9 @@ fn test_engine_state_with_store(
         model_catalog: Mutex::new(HashMap::new()),
         model_catalog_by_provider: Mutex::new(HashMap::new()),
         provider_cache: Mutex::new(ProviderClientCache::default()),
+        key_saves: Arc::default(),
+        session_only_keys_shown: AtomicBool::new(false),
+        session_only_web_search_keys_shown: AtomicBool::new(false),
         http_client_pool: Arc::new(HttpClientPool::new()),
         saved_always_allow: Mutex::new(SavedAlwaysAllow::default()),
         pending_always_allow_revocations: Mutex::new(HashMap::new()),
@@ -453,7 +461,7 @@ async fn create_and_fork_conversation_respect_tree_cache_epoch_guards() {
     conv.folder_id = Some(folder_id);
     conv.preset_id = Some(preset_id);
     let conv_id = conv.id;
-    handle_create_conversation(&state, conv).await;
+    handle_create_conversation(&state, conv, None).await;
     let cached = state
         .cached_tree_clone(conv_id)
         .expect("fresh create should populate tree_cache");
@@ -514,6 +522,67 @@ async fn create_and_fork_conversation_respect_tree_cache_epoch_guards() {
         state.cached_tree_clone(forked_id).is_some(),
         "fresh fork should populate tree_cache"
     );
+}
+
+#[test]
+fn registry_snapshot_reports_live_entries_and_caps_retained_ones() {
+    let (state, _event_rx) = test_engine_state();
+    assert_eq!(
+        state.registry_snapshot(0),
+        EngineRegistrySnapshot::default(),
+        "a fresh engine must hold no registry entries"
+    );
+
+    // Finish one stream in more conversations than either registry may retain.
+    for index in 0..MAX_TERMINAL_SNAPSHOTS + 8 {
+        let conversation = Conversation::new(format!("Snapshot {index}"));
+        let conversation_id = conversation.id;
+        state.cache_tree(ConversationTree::new(conversation));
+        let message = Message::assistant(
+            conversation_id,
+            None,
+            ProviderKind::OpenAiCompatible,
+            "mock-model",
+            "done",
+            MessageStatus::Complete,
+        );
+        let suppress_events = Arc::new(AtomicBool::new(false));
+        let (done_tx, _done_rx) = watch::channel(false);
+        state.register_conversation_stream(
+            conversation_id,
+            message.id,
+            CancellationToken::new(),
+            done_tx,
+            Arc::clone(&suppress_events),
+            Arc::new(AsyncMutex::new(())),
+        );
+        let streaming = state.registry_snapshot(0);
+        assert_eq!(streaming.active_streams, 1);
+        assert!(!streaming.is_quiescent());
+
+        assert!(state.finalize_stream_and_emit(
+            conversation_id,
+            message.id,
+            &suppress_events,
+            &message,
+            CoreEvent::StreamFinished {
+                conversation_id,
+                message_id: message.id,
+                status: MessageStatus::Complete,
+                usage: None,
+                latency: None,
+            },
+        ));
+    }
+
+    let settled = state.registry_snapshot(0);
+    assert!(settled.is_quiescent());
+    assert_eq!(settled.terminal_snapshots, MAX_TERMINAL_SNAPSHOTS);
+    assert_eq!(settled.cached_trees, MAX_CACHED_TREES);
+    // Not capped by the engine: every conversation written to keeps one entry.
+    assert_eq!(settled.tree_versions, MAX_TERMINAL_SNAPSHOTS + 8);
+    // None of these conversations has a branch.
+    assert_eq!(settled.branch_choices, 0);
 }
 
 #[tokio::test]
@@ -609,6 +678,78 @@ async fn prompt_template_handlers_persist_and_emit_events() {
         }
         other => panic!("expected PromptTemplatesUpdated, got {other:?}"),
     }
+}
+
+fn make_sized_tree(
+    title: &str,
+    payload_bytes: usize,
+) -> (ConversationId, shale_core::MessageId, ConversationTree) {
+    let conv = Conversation::new(title);
+    let cid = conv.id;
+    let mut tree = ConversationTree::new(conv);
+    let msg = Message::assistant(
+        cid,
+        None,
+        ProviderKind::OpenAi,
+        "gpt-4.1",
+        "x".repeat(payload_bytes),
+        MessageStatus::Complete,
+    );
+    let mid = msg.id;
+    tree.insert_message(msg).expect("insert message");
+    (cid, mid, tree)
+}
+
+#[test]
+fn tree_cache_enforces_byte_budget_and_evicts_cold_large_trees() {
+    // Allow up to 8 small entries, but cap total estimated bytes to 256 KiB.
+    let budget = 256 * 1024;
+    let mut cache = TreeCache::new(8, budget);
+
+    // Insert 4 trees of ~100 KiB each: total would be ~400 KiB > 256 KiB,
+    // so only the 2 most recent (~200 KiB) should remain resident.
+    let mut ids = Vec::new();
+    for idx in 0..4 {
+        let (cid, _, tree) = make_sized_tree(&format!("Chat {idx}"), 100 * 1024);
+        cache.insert(tree);
+        ids.push(cid);
+        assert!(
+            cache.total_bytes() <= budget,
+            "tree cache exceeded byte budget after insert {idx}: {} > {budget}",
+            cache.total_bytes()
+        );
+    }
+    assert_eq!(cache.tree_count(), 2);
+    assert!(!cache.contains(ids[0]));
+    assert!(!cache.contains(ids[1]));
+    assert!(cache.contains(ids[2]));
+    assert!(cache.contains(ids[3]));
+
+    // Touching ids[2] makes it MRU; inserting a huge 350 KiB tree keeps only the
+    // newly active huge tree so in-conversation actions still hit cache.
+    assert!(cache.get_cloned(ids[2]).is_some());
+    let (huge_id, _, huge_tree) = make_sized_tree("Huge Chat", 350 * 1024);
+    cache.insert(huge_tree);
+    assert_eq!(cache.tree_count(), 1);
+    assert!(cache.contains(huge_id));
+
+    // Switching away to a small conversation immediately evicts the oversized inactive tree.
+    let (small_id, small_mid, small_tree) = make_sized_tree("Small Chat", 4 * 1024);
+    cache.insert(small_tree);
+    assert_eq!(cache.tree_count(), 1);
+    assert!(cache.contains(small_id));
+    assert!(!cache.contains(huge_id));
+    assert!(cache.total_bytes() <= budget);
+
+    // Streaming appends that grow an active tree past the budget evict older cold entries.
+    let (cold_id, _, cold_tree) = make_sized_tree("Cold Chat", 180 * 1024);
+    cache.insert(cold_tree);
+    assert_eq!(cache.tree_count(), 2);
+    cache.append_message_content(small_id, small_mid, &"y".repeat(120 * 1024), None);
+    assert_eq!(cache.tree_count(), 1);
+    assert!(cache.contains(small_id));
+    assert!(!cache.contains(cold_id));
+    assert!(cache.total_bytes() <= budget);
 }
 
 /// With no cached tree, a branch switch reads SQLite while a stream may be checkpointing. The
@@ -1269,6 +1410,56 @@ async fn preferences_save_overlapping_a_server_edit_does_not_bring_its_grant_bac
 }
 
 #[test]
+fn ingest_local_file_types_images_by_content_and_shrinks_oversized_ones() {
+    use super::attachments::ingest_local_file;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ingest = |name: &str, bytes: &[u8]| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).expect("write image");
+        ingest_local_file(&path.to_string_lossy())
+    };
+
+    let mut webp = Vec::new();
+    image::DynamicImage::new_rgb8(4, 4)
+        .write_to(
+            &mut std::io::Cursor::new(&mut webp),
+            image::ImageFormat::WebP,
+        )
+        .expect("encode webp");
+    let att = ingest("photo.jpg", &webp).expect("mislabeled WebP is accepted");
+    assert_eq!(att.mime_type, "image/webp");
+    assert_eq!(att.size_bytes, webp.len() as u64);
+
+    // HEIC photos renamed to .jpg are common and no provider adapter can send them.
+    let err = ingest("renamed.jpg", b"\0\0\0\x18ftypheic").expect_err("not a supported image");
+    assert!(err.contains("not a PNG, JPEG, WebP, or GIF"), "{err}");
+
+    let limits = shale_providers::PORTABLE_IMAGE_LIMITS;
+    let mut seed = 1_u32;
+    let noise = image::RgbImage::from_fn(1_200, 1_100, |_, _| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let [_, r, g, b] = seed.to_le_bytes();
+        image::Rgb([r, g, b])
+    });
+    let mut png = Vec::new();
+    noise
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .expect("encode png");
+    assert!(png.len() > limits.max_bytes);
+    let att = ingest("screenshot.png", &png).expect("oversized image is shrunk");
+    assert!(att.size_bytes <= limits.max_bytes as u64);
+    assert_eq!(att.mime_type, "image/jpeg");
+
+    png.truncate(limits.max_bytes + 1);
+    png[40..].fill(0);
+    for corrupt in [&png[..], &png[..1_000]] {
+        let err = ingest("corrupt.png", corrupt).expect_err("damaged at any size");
+        assert!(err.contains("damaged"), "{err}");
+    }
+}
+
+#[test]
 fn embedding_endpoint_shares_the_key_of_the_provider_it_resolves_to() {
     use super::knowledge::embedding_endpoint_matches_provider as matches;
 
@@ -1666,6 +1857,14 @@ fn assert_reply_complete(message: Option<&Message>, context: &str) {
 /// Points the default OpenAI-compatible provider at a loopback server and returns the raw
 /// bytes of the first chat request it receives.
 async fn capture_next_chat_request(state: &Arc<EngineState>) -> tokio::task::JoinHandle<String> {
+    capture_next_chat_request_then(state, || {}).await
+}
+
+/// Like [`capture_next_chat_request`], but runs `before_response` once the request arrived.
+async fn capture_next_chat_request_then(
+    state: &Arc<EngineState>,
+    before_response: impl FnOnce() + Send + 'static,
+) -> tokio::task::JoinHandle<String> {
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
         .await
         .expect("bind mock provider");
@@ -1699,6 +1898,7 @@ async fn capture_next_chat_request(state: &Arc<EngineState>) -> tokio::task::Joi
                 break;
             }
         }
+        before_response();
         let body = "data: {\"id\":\"1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n";
         let response = format!(
             "HTTP/1.1 200 OK\r\ncontent-type: text/event-stream\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{body}",
@@ -1803,6 +2003,105 @@ async fn select_cache_miss_racing_stream_finish_keeps_completed_reply() {
     }
 }
 
+fn last_loaded_tree(events: &mut mpsc::UnboundedReceiver<CoreEvent>) -> Box<ConversationTree> {
+    std::iter::from_fn(|| events.try_recv().ok())
+        .filter_map(|event| match event {
+            CoreEvent::ConversationLoaded { tree } => Some(tree),
+            _ => None,
+        })
+        .last()
+        .expect("ConversationLoaded emitted")
+}
+
+/// `RevealMessage` had the race of issue #481 too. All windows share one engine, so a reply
+/// started in another window can finish, and be titled, while a search jump reads the chat.
+#[tokio::test]
+async fn reveal_cache_miss_racing_changes_from_another_window_shows_newest_content() {
+    let (state, mut event_rx) = test_engine_state();
+    let reply = StreamingReply::new(&state);
+    let conversation_id = reply.conversation_id;
+    let reply_id = reply.streaming.id;
+    let hit = Message::user(conversation_id, None, "Abandoned question");
+    state.store.insert_message(&hit).expect("insert hit");
+    state
+        .store
+        .set_active_leaf(conversation_id, Some(reply_id))
+        .expect("keep the reply's branch active");
+
+    let hook_state = Arc::clone(&state);
+    *state.after_tree_load_hook.lock().expect("lock hook") = Some(Box::new(move || {
+        reply.finish();
+        hook_state
+            .store
+            .rename_conversation(conversation_id, "Newest title")
+            .expect("rename");
+        let renamed = hook_state
+            .store
+            .get_conversation(conversation_id)
+            .expect("renamed conversation");
+        hook_state.update_cached_conversation(&renamed);
+    }));
+
+    handle_reveal_message(&state, conversation_id, hit.id, 0).await;
+
+    assert!(
+        state
+            .after_tree_load_hook
+            .lock()
+            .expect("lock hook")
+            .is_none(),
+        "the changes must have happened during the jump"
+    );
+    let revealed = last_loaded_tree(&mut event_rx);
+    assert_eq!(revealed.conversation().active_leaf, Some(hit.id));
+    assert_reply_complete(revealed.get(reply_id), "revealed tree");
+
+    // The outdated snapshot was not cached, so going back shows the finished reply and title.
+    handle_switch_branch(&state, conversation_id, hit.id, -1).await;
+    let shown = last_loaded_tree(&mut event_rx);
+    assert_eq!(shown.conversation().active_leaf, Some(reply_id));
+    assert_eq!(shown.conversation().title, "Newest title");
+    assert_reply_complete(shown.get(reply_id), "after going back");
+}
+
+/// On a cache miss, a search jump must wait for a running checkpoint. Otherwise the tree it
+/// caches already holds text that the checkpoint then appends a second time.
+#[tokio::test]
+async fn reveal_on_cache_miss_waits_for_stream_checkpoint() {
+    let (state, _event_rx) = test_engine_state();
+    let reply = StreamingReply::new(&state);
+    let conversation_id = reply.conversation_id;
+    let reply_id = reply.streaming.id;
+    let persist_lock = state
+        .active_stream_persist_lock(conversation_id)
+        .expect("live stream");
+
+    let checkpoint = persist_lock.lock().await;
+    // A real checkpoint also writes SQLite before it updates the cache.
+    state
+        .store
+        .append_message_content(reply_id, "MORE", None)
+        .expect("checkpoint");
+    let reveal_state = Arc::clone(&state);
+    let user_id = reply.user_id;
+    let reveal = tokio::spawn(async move {
+        handle_reveal_message(&reveal_state, conversation_id, user_id, 0).await;
+    });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(!reveal.is_finished(), "the jump must wait");
+    state.append_cached_message_content(conversation_id, reply_id, "MORE", None);
+    drop(checkpoint);
+    reveal.await.expect("reveal task");
+
+    let cached = state
+        .cached_tree_clone(conversation_id)
+        .expect("tree is cached");
+    assert_eq!(
+        cached.get(reply_id).expect("reply").content,
+        format!("{PARTIAL_REPLY}MORE")
+    );
+}
+
 /// Issue #481: `ForkConversation` caches its source tree and had the same race.
 #[tokio::test]
 async fn fork_cache_miss_racing_stream_finish_keeps_completed_reply() {
@@ -1886,6 +2185,248 @@ fn rejected_tree_insert_drops_outdated_cache_entry() {
     state.append_cached_message_content(conversation_id, MessageId::new(), "x", None);
     state.cache_loaded_tree_if_fresh(tree, stamp);
     assert!(state.cached_tree_clone(conversation_id).is_none());
+}
+
+#[test]
+fn embedding_refusals_are_told_apart_from_unavailable_endpoints() {
+    use shale_providers::ProviderError;
+    use shale_store::EmbedError;
+
+    let http = |status| ProviderError::Http {
+        status,
+        message: "failed".into(),
+    };
+    for refused in [
+        http(400),
+        http(413),
+        http(500),
+        ProviderError::Protocol("empty embedding".into()),
+    ] {
+        let error = super::knowledge::embed_error(&refused);
+        assert!(matches!(error, EmbedError::Rejected(_)), "{refused:?}");
+    }
+    for unavailable in [
+        ProviderError::Network("request timed out".into()),
+        ProviderError::Network("connection refused".into()),
+        http(503),
+        ProviderError::RateLimit {
+            retry_after_secs: None,
+            message: "slow down".into(),
+        },
+    ] {
+        let error = super::knowledge::embed_error(&unavailable);
+        assert!(
+            matches!(error, EmbedError::Unavailable(_)),
+            "{unavailable:?}"
+        );
+    }
+}
+
+/// Every way a tree leaves the cache must also give back its bytes. Otherwise the total
+/// drifts up until the budget only leaves room for one tree.
+#[test]
+fn tree_cache_byte_total_returns_to_zero_when_trees_leave() {
+    let (state, _event_rx) = test_engine_state();
+    let total_bytes = || state.tree_cache.lock().expect("lock cache").total_bytes();
+    let (conversation_id, message_id, tree) = make_sized_tree("Accounted", 64 * 1024);
+
+    // Refused insert: the conversation changed after the stamp was taken.
+    let stamp = state.tree_cache_stamp(conversation_id);
+    state.cache_tree(tree.clone());
+    assert_eq!(total_bytes(), estimate_tree_bytes(&tree));
+    state.append_cached_message_content(conversation_id, message_id, "x", None);
+    state.cache_loaded_tree_if_fresh(tree.clone(), stamp);
+    assert!(state.cached_tree_clone(conversation_id).is_none());
+    assert_eq!(total_bytes(), 0, "refused insert");
+
+    state.cache_tree(tree.clone());
+    assert!(state.take_cached_tree(conversation_id).0.is_some());
+    assert_eq!(total_bytes(), 0, "take");
+
+    state.cache_tree(tree.clone());
+    state.invalidate_cached_tree(conversation_id);
+    assert_eq!(total_bytes(), 0, "remove");
+
+    state.cache_tree(tree.clone());
+    state.set_cached_active_branch(conversation_id, MessageId::new());
+    assert!(state.cached_tree_clone(conversation_id).is_none());
+    assert_eq!(total_bytes(), 0, "unknown branch");
+
+    state.cache_tree(tree);
+    state.clear_tree_cache();
+    assert_eq!(total_bytes(), 0, "clear");
+}
+
+/// Evicting a tree must not forget that it changed, or a tree read before the change
+/// could be cached again (issue #481).
+#[test]
+fn eviction_keeps_the_conversation_version() {
+    let (state, _event_rx) = test_engine_state();
+    let (conversation_id, message_id, stale) = make_sized_tree("Evicted", 1024);
+    let stamp = state.tree_cache_stamp(conversation_id);
+    state.cache_tree(stale.clone());
+    state.append_cached_message_content(conversation_id, message_id, "newer", None);
+
+    let (_, _, oversized) = make_sized_tree("Oversized", MAX_CACHED_TREE_BYTES);
+    state.cache_tree(oversized);
+    assert!(state.cached_tree_clone(conversation_id).is_none());
+
+    state.cache_loaded_tree_if_fresh(stale, stamp);
+    assert!(state.cached_tree_clone(conversation_id).is_none());
+}
+
+/// SQLite stores only the active leaf, so the engine must remember which nested branch was
+/// viewed below another branch when it evicts a tree.
+#[tokio::test]
+async fn eviction_keeps_the_last_viewed_nested_branch() {
+    let (state, _event_rx) = test_engine_state();
+    let conversation = Conversation::new("Nested branches");
+    let conversation_id = conversation.id;
+    let mut tree = ConversationTree::new(conversation);
+    let started_at = chrono::Utc::now();
+    let mut add = |parent, text: &str| {
+        let mut message = Message::user(conversation_id, parent, text);
+        // Distinct times keep the sibling order the same after a reload.
+        message.created_at = started_at + chrono::Duration::seconds(tree.len() as i64);
+        tree.insert_message(message).expect("insert message")
+    };
+    let root = add(None, "root");
+    let first = add(Some(root), "first");
+    let viewed = add(Some(first), "first, older reply");
+    let newest = add(Some(first), "first, newest reply");
+    let second = add(Some(root), "second");
+    state.store.save_tree(&tree).expect("save tree");
+    state.cache_tree(tree);
+
+    let evict = || {
+        let (_, _, oversized) = make_sized_tree("Oversized", MAX_CACHED_TREE_BYTES);
+        state.cache_tree(oversized);
+        assert!(state.cached_tree_clone(conversation_id).is_none());
+    };
+    let active_leaf = || {
+        let stored = state.store.get_conversation(conversation_id);
+        stored.expect("load conversation").active_leaf
+    };
+
+    handle_select_branch_node(&state, conversation_id, viewed).await;
+    handle_select_branch_node(&state, conversation_id, second).await;
+
+    // The branch switch itself reads the evicted tree.
+    evict();
+    handle_switch_branch(&state, conversation_id, second, -1).await;
+    assert_eq!(active_leaf(), Some(viewed));
+
+    // The chat is opened again first, and the switch then uses the cached tree.
+    handle_select_branch_node(&state, conversation_id, second).await;
+    evict();
+    let selection_seq = state.next_selection_seq();
+    handle_select_conversation(&state, conversation_id, selection_seq).await;
+    handle_switch_branch(&state, conversation_id, second, -1).await;
+    assert_eq!(active_leaf(), Some(viewed));
+
+    // A later choice replaces the remembered one.
+    handle_select_branch_node(&state, conversation_id, newest).await;
+    handle_select_branch_node(&state, conversation_id, second).await;
+    evict();
+    handle_switch_branch(&state, conversation_id, second, -1).await;
+    assert_eq!(active_leaf(), Some(newest));
+
+    // Deleting a chat forgets its choices.
+    handle_select_branch_node(&state, conversation_id, viewed).await;
+    handle_select_branch_node(&state, conversation_id, second).await;
+    evict();
+    state.invalidate_cached_tree(conversation_id);
+    let reloaded = state
+        .load_tree_blocking(conversation_id)
+        .expect("reload tree");
+    assert!(reloaded.branch_choices().is_empty());
+}
+
+/// Tool payloads are often the largest part of a message, so the byte budget must see them.
+#[test]
+fn tree_byte_estimate_counts_tool_call_payloads() {
+    const PAYLOAD_BYTES: usize = 50 * 1024;
+    let estimate_with = |edit: &dyn Fn(&mut ToolCallRecord)| {
+        let (_, message_id, mut tree) = make_sized_tree("Tools", 16);
+        let mut call = ToolCallRecord::pending("server", "tool", serde_json::Value::Null);
+        call.output = Some(ToolCallOutput {
+            content: String::new(),
+            is_error: false,
+            structured_content: None,
+        });
+        edit(&mut call);
+        tree.get_mut(message_id).expect("message").tool_calls = vec![call];
+        estimate_tree_bytes(&tree)
+    };
+    let payload = || serde_json::json!({ "items": ["x".repeat(PAYLOAD_BYTES)] });
+    let baseline = estimate_with(&|_| {});
+
+    let arguments = estimate_with(&|call| call.arguments = payload());
+    let provider_state = estimate_with(&|call| call.provider_state = Some(payload()));
+    let structured_content = estimate_with(&|call| {
+        call.output.as_mut().expect("output").structured_content = Some(payload());
+    });
+    for (field, estimate) in [
+        ("arguments", arguments),
+        ("provider_state", provider_state),
+        ("structured_content", structured_content),
+    ] {
+        assert!(estimate >= baseline + PAYLOAD_BYTES, "{field} not counted");
+    }
+}
+
+/// The background title may replace only default or derived titles, also when the tree is
+/// not cached and the manual-rename set is empty, as after a restart.
+#[tokio::test]
+async fn background_auto_title_keeps_user_titles_when_tree_is_not_cached() {
+    const PROMPT: &str = "Please explain how lifetimes work in Rust closures";
+    // (stored title, title the user types while the model answers, expected title)
+    let cases = [
+        ("My own title", None, "My own title"),
+        ("New Chat", Some("Typed meanwhile"), "Typed meanwhile"),
+        // The mock provider answers "ok", which proves that refinement really ran.
+        ("New Chat", None, "ok"),
+    ];
+    for (stored_title, typed_meanwhile, expected) in cases {
+        let (state, _event_rx) = test_engine_state();
+        let conversation = Conversation::new(stored_title);
+        let conversation_id = conversation.id;
+        state
+            .store
+            .create_conversation(&conversation)
+            .expect("create conversation");
+        assert!(state.cached_tree_clone(conversation_id).is_none());
+
+        let store = Arc::clone(&state.store);
+        let provider = capture_next_chat_request_then(&state, move || {
+            if let Some(title) = typed_meanwhile {
+                store
+                    .rename_conversation(conversation_id, title)
+                    .expect("rename conversation");
+            }
+        })
+        .await;
+        maybe_spawn_background_auto_title(
+            Arc::clone(&state),
+            conversation_id,
+            None,
+            ProviderKind::OpenAiCompatible,
+            "mock-model".into(),
+            PROMPT.into(),
+            "An answer".into(),
+        )
+        .expect("prompt is long enough to refine")
+        .await
+        .expect("auto-title task");
+        provider.abort();
+
+        let title = state
+            .store
+            .get_conversation(conversation_id)
+            .expect("load conversation")
+            .title;
+        assert_eq!(title, expected, "stored title {stored_title:?}");
+    }
 }
 
 /// Every user-facing stream must take its response-header deadline from
@@ -1996,6 +2537,7 @@ async fn silent_server_ends_chat_arena_and_quick_ask_at_the_preferred_header_dea
 async fn url_context_with_little_text_is_attached_and_warned_about() {
     let (state, mut rx) = test_engine_state();
     let source_url = "https://example.com/app".to_owned();
+    let window_id = WindowId::new();
     let mut fetched = shale_providers::FetchedUrlContext {
         url: source_url.clone(),
         label: "example.com/app".into(),
@@ -2005,26 +2547,28 @@ async fn url_context_with_little_text_is_attached_and_warned_about() {
         warning: Some("little readable text".into()),
     };
 
-    super::attachments::publish_url_context(&state, fetched.clone(), source_url.clone());
+    super::attachments::publish_url_context(&state, window_id, fetched.clone(), source_url.clone());
     let Ok(CoreEvent::ContextAttachmentReady {
+        window_id: target,
         attachment,
         source_url: emitted_url,
     }) = rx.try_recv()
     else {
         panic!("the page must be attached");
     };
+    assert_eq!(target, window_id);
     assert_eq!(emitted_url.as_deref(), Some(source_url.as_str()));
     // The rest of the address can be a secret link, so only the host is kept.
     assert_eq!(attachment.path.as_deref(), Some("https://example.com"));
     assert_eq!(attachment.name, "example.com/…");
     assert!(matches!(
         rx.try_recv(),
-        Ok(CoreEvent::Notification { level: NotificationLevel::Warning, message, .. })
-            if message == "little readable text"
+        Ok(CoreEvent::WindowNotification { window_id: target, level: NotificationLevel::Warning, message, .. })
+            if target == window_id && message == "little readable text"
     ));
 
     fetched.warning = None;
-    super::attachments::publish_url_context(&state, fetched, source_url);
+    super::attachments::publish_url_context(&state, window_id, fetched, source_url);
     assert!(matches!(
         rx.try_recv(),
         Ok(CoreEvent::ContextAttachmentReady { .. })
@@ -2032,5 +2576,195 @@ async fn url_context_with_little_text_is_attached_and_warned_about() {
     assert!(
         rx.try_recv().is_err(),
         "a normal page must not raise a notification"
+    );
+}
+
+#[test]
+fn fast_model_titles_use_current_models_with_room_for_reasoning() {
+    for (provider, model) in [
+        (
+            ProviderKind::Anthropic,
+            shale_core::DEFAULT_ANTHROPIC_FAST_MODEL_ID,
+        ),
+        (
+            ProviderKind::OpenAi,
+            shale_core::DEFAULT_OPENAI_FAST_MODEL_ID,
+        ),
+        (
+            ProviderKind::Google,
+            shale_core::DEFAULT_GOOGLE_FAST_MODEL_ID,
+        ),
+    ] {
+        assert_eq!(
+            AutoTitleMode::FastModel.title_model_id(provider, "active-model"),
+            model
+        );
+        // Reasoning counts against the cap, so the 24 tokens that fit a bare title could
+        // run out before any title text.
+        let params = title_request_params(AutoTitleMode::FastModel, provider);
+        assert!(params.max_tokens.is_some_and(|cap| cap >= 1_024));
+        assert!(!matches!(
+            params.reasoning_effort,
+            Some(ReasoningEffort::Medium | ReasoningEffort::High)
+        ));
+    }
+
+    // Providers without a fast model keep the user's model and the tight cap.
+    assert_eq!(
+        AutoTitleMode::FastModel.title_model_id(ProviderKind::OpenAiCompatible, "active-model"),
+        "active-model"
+    );
+    for (mode, provider) in [
+        (AutoTitleMode::FastModel, ProviderKind::OpenAiCompatible),
+        (AutoTitleMode::ActiveModel, ProviderKind::OpenAi),
+    ] {
+        assert_eq!(title_request_params(mode, provider).max_tokens, Some(24));
+    }
+}
+
+/// The quick-add cards in `shale-ui` repeat each preset's default model because that crate
+/// cannot depend on `shale-providers`, so check here that the two lists agree.
+#[test]
+fn ui_preset_cards_match_provider_preset_defaults() {
+    for card in shale_ui::BUILTIN_PROVIDER_PRESETS {
+        let preset = shale_providers::find_provider_preset(card.id)
+            .unwrap_or_else(|| panic!("no provider preset for card {}", card.id));
+        assert_eq!(
+            card.default_model, preset.default_models[0].id,
+            "{}",
+            card.id
+        );
+        assert_eq!(card.base_url, preset.base_url, "{}", card.id);
+    }
+}
+
+/// Refreshing the curated list must not rewrite a model the user already chose, even one
+/// that the provider has retired: enterprise Groq accounts can still call this id.
+#[tokio::test]
+async fn reinstalling_a_preset_keeps_the_users_saved_model_choice() {
+    let (state, _events) = test_engine_state();
+    let chosen = "llama-3.3-70b-versatile";
+    let saved = AssistantPreset {
+        id: PresetId::new(),
+        name: "My Groq assistant".into(),
+        description: String::new(),
+        icon: String::new(),
+        system_prompt: "Be brief.".into(),
+        default_provider: Some(ProviderKind::OpenAiCompatible),
+        default_model: Some(chosen.into()),
+        default_params: ModelParams::default(),
+        enabled_mcp_servers: Vec::new(),
+        hotkey_slot: None,
+    };
+    state.store.upsert_preset(&saved).expect("save preset");
+
+    handle_install_provider_preset(&state, "groq".into()).await;
+    let installed = state.store.list_provider_configs().expect("configs");
+    handle_install_provider_preset(&state, "groq".into()).await;
+
+    let presets = state.store.list_presets().expect("presets");
+    let reloaded = presets.iter().find(|p| p.id == saved.id).expect("kept");
+    assert_eq!(reloaded.default_model.as_deref(), Some(chosen));
+    // The provider row is reused, so conversations stay attached to the same provider.
+    let reinstalled = state.store.list_provider_configs().expect("configs");
+    assert_eq!(reinstalled, installed);
+}
+
+#[tokio::test]
+async fn live_spend_total_prices_a_tool_loop_like_the_stored_message() {
+    let (state, mut event_rx) = test_engine_state();
+    let conversation = Conversation::new("Tool loop spend");
+    state
+        .store
+        .create_conversation(&conversation)
+        .expect("create conversation");
+    *state.active_cost_period.lock().expect("period") = CostPeriod::Last30Days;
+    // Fill the summary cache so the next update is incremental.
+    state
+        .emit_cost_summary_for_period(CostPeriod::Last30Days)
+        .await;
+    while event_rx.try_recv().is_ok() {}
+
+    // Two 200k-token requests: neither reaches gpt-6.2-sol's 272k long-prompt threshold.
+    let mut turn = Message::assistant(
+        conversation.id,
+        None,
+        ProviderKind::OpenAi,
+        "gpt-6.2-sol",
+        "done",
+        MessageStatus::Complete,
+    );
+    let mut call = shale_core::ToolCallRecord::pending("fs", "read", serde_json::json!({}));
+    call.round_index = Some(0);
+    turn.tool_calls.push(call);
+    turn.usage = Some(TokenUsage {
+        input_tokens: 400_000,
+        output_tokens: 1_000,
+        ..TokenUsage::default()
+    });
+    state.store.insert_message(&turn).expect("insert turn");
+    state.record_message_cost(&turn).await;
+
+    let live = loop {
+        match event_rx.recv().await.expect("cost update") {
+            CoreEvent::CostSummaryUpdated { summary, .. } => break summary,
+            _ => continue,
+        }
+    };
+    assert!(
+        (live.total_cost_usd - 0.81).abs() < 1e-9,
+        "got {}",
+        live.total_cost_usd
+    );
+    let stored = state.store.compute_cost_summary().expect("stored summary");
+    assert!((live.total_cost_usd - stored.total_cost_usd).abs() < 1e-9);
+}
+
+/// The live totals must match what the ledger says after a restart: each request is
+/// priced at the rates of its own date and counted only in the periods it falls into.
+#[tokio::test]
+async fn live_totals_price_and_place_requests_by_their_own_date() {
+    let (state, _events) = test_engine_state();
+    let change = Utc
+        .with_ymd_and_hms(2026, 12, 1, 0, 0, 0)
+        .single()
+        .expect("valid UTC date");
+    let last_month = CostPeriod::ThisMonth
+        .since(Utc::now())
+        .expect("a month has a start")
+        - chrono::Duration::microseconds(1);
+    state
+        .emit_cost_summary_for_period(CostPeriod::AllTime)
+        .await;
+    *state.active_cost_period.lock().unwrap() = CostPeriod::AllTime;
+
+    let record = |occurred_at| shale_core::UsageRecord {
+        source: shale_core::UsageSource::Title,
+        provider_kind: ProviderKind::Google,
+        model_id: "gemini-2.5-pro".into(),
+        occurred_at,
+        usage: TokenUsage {
+            input_tokens: 1_000_000,
+            ..TokenUsage::default()
+        },
+        cost_usd: None,
+    };
+    for occurred_at in [change - chrono::Duration::microseconds(1), change] {
+        state.record_ledger_usage(record(occurred_at)).await;
+    }
+    let live = |period| {
+        let cache = state.cost_cache.lock().unwrap();
+        cache.as_ref().unwrap().summaries[&period].clone()
+    };
+    // One request at $1.25 and one at $0.75.
+    assert!((live(CostPeriod::AllTime).total_cost_usd - 2.00).abs() < 1e-9);
+
+    let this_month = live(CostPeriod::ThisMonth);
+    state.record_ledger_usage(record(last_month)).await;
+    assert_eq!(live(CostPeriod::ThisMonth), this_month);
+    assert_eq!(live(CostPeriod::AllTime).total_requests, 3);
+    assert_eq!(
+        live(CostPeriod::AllTime),
+        state.store.compute_cost_summary().unwrap()
     );
 }

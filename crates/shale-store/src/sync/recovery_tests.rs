@@ -472,7 +472,7 @@ fn deleting_a_chat_removes_its_conflict_values_while_sync_is_off() {
         assert_eq!(left.len(), 1);
         assert_eq!(left[0].record_id, other.id.to_string());
     }
-    let (deleted, _) = a.delete_conversation_returning_usage(other.id).unwrap();
+    let deleted = a.delete_conversation(other.id).unwrap();
     assert!(deleted);
     assert_eq!(a.list_sync_conflicts().unwrap(), []);
 }

@@ -212,6 +212,7 @@ fn inspector_knowledge_actions_and_reasoning_effort_emit_commands(cx: &mut TestA
         // Inspector Local Knowledge Reindex and Remove emit typed commands
         window.click("inspector-knowledge-reindex-0", cx);
         window.click("inspector-knowledge-remove-0", cx);
+        window.click("delete-confirm-accept", cx);
         assert!(view.read(cx).state().knowledge_folders.is_empty());
     })
     .unwrap();

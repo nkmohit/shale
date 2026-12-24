@@ -207,6 +207,50 @@ pub(super) fn reply(store: &Store, parent: &Message, text: &str) -> Message {
 }
 
 #[test]
+fn spending_on_another_device_never_enters_the_ledger() {
+    let ledger_rows = |store: &Store| -> i64 {
+        store
+            .with_conn(|c| Ok(c.query_row("SELECT COUNT(*) FROM usage_ledger", [], |r| r.get(0))?))
+            .unwrap()
+    };
+    let usage = shale_core::TokenUsage {
+        input_tokens: 100,
+        output_tokens: 10,
+        reasoning_tokens: 0,
+        cached_tokens: 0,
+        cache_creation_tokens: 0,
+    };
+    let rig = Rig::new();
+    let (a, b) = (rig.device("a"), rig.device("b"));
+    let (chat, prompt) = chat(&a, "Costs");
+    let mut inserted = Message::assistant(
+        chat.id,
+        Some(prompt.id),
+        ProviderKind::OpenAi,
+        "gpt-4.1",
+        "with usage",
+        MessageStatus::Complete,
+    );
+    inserted.usage = Some(usage);
+    a.insert_message(&inserted).unwrap();
+    let mut updated = reply(&a, &prompt, "usage comes later");
+    settle(&[&a, &b]);
+    updated.usage = Some(usage);
+    a.update_message(&updated).unwrap();
+    settle(&[&a, &b]);
+    assert_eq!((ledger_rows(&a), ledger_rows(&b)), (2, 0));
+
+    // Saving them here later does not count them either, and edits that come
+    // back do not touch the entries of the device that paid.
+    for message in [&mut inserted, &mut updated] {
+        message.content.push_str(", edited");
+        b.update_message(message).unwrap();
+    }
+    settle(&[&a, &b]);
+    assert_eq!((ledger_rows(&a), ledger_rows(&b)), (2, 0));
+}
+
+#[test]
 fn sync_is_off_until_enabled_and_writes_nothing() {
     let rig = Rig::new();
     let store = rig.plain_device("a");
@@ -401,6 +445,8 @@ fn deletions_propagate_but_never_remove_unseen_work() {
         .unwrap();
     settle(&[&a, &b, &c]);
 
+    b.set_setting(&format!("composer_draft:{}", gone.id), "unsent")
+        .unwrap();
     a.delete_conversation(gone.id).unwrap();
     a.delete_conversation(kept.id).unwrap();
     a.delete_folder(folder.id).unwrap();
@@ -410,6 +456,7 @@ fn deletions_propagate_but_never_remove_unseen_work() {
     assert_eq!(sync(&c).conversations_deleted.len(), 2);
     let report = sync(&b);
     assert_eq!(report.conversations_deleted, vec![gone.id]);
+    assert_eq!(b.composer_draft(gone.id).unwrap(), None);
     assert_eq!(report.conflicts.len(), 1);
     assert_eq!(b.get_message(unseen.id).unwrap(), unseen);
 
