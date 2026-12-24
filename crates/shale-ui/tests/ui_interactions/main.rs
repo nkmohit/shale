@@ -21,7 +21,7 @@ use serde_json::json;
 use shale_core::{
     AppCommand, ArenaColumn, ArenaSession, Conversation, ConversationTree, CoreEvent, CostPeriod,
     CostSummary, Message, MessageStatus, ModelCostBreakdown, ModelParams, NotificationLevel,
-    ProviderKind, ResponseLatency, Role, TokenUsage, ToolApprovalState, ToolCallRecord,
+    ProviderKind, ResponseLatency, Role, StopReason, TokenUsage, ToolApprovalState, ToolCallRecord,
 };
 
 use shale_ui::{
@@ -33,13 +33,17 @@ mod approvals;
 mod arena;
 mod arena_controls;
 mod artifact_pane;
+mod branch_map;
 mod chat;
 mod composer;
 mod cost_and_inspector;
+mod delete_confirm;
 mod helpers;
 mod layout_and_chrome;
+mod mcp_context;
 mod menus;
 mod message_attachments;
+mod over_budget;
 mod overlays;
 mod quick_ask;
 mod quick_ask_models;

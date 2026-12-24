@@ -192,6 +192,18 @@ impl AttachmentCache {
         }
     }
 
+    /// Forgets everything, and returns the pictures whose GPU textures must be released. A
+    /// decode that still runs stays the only one until it ends, and its picture is dropped.
+    pub(crate) fn clear(&mut self) -> Vec<Arc<RenderImage>> {
+        self.token_estimates.clear();
+        for entry in self.pictures.drain(..) {
+            if let Picture::Ready(image) = entry.picture {
+                self.evicted.push(image);
+            }
+        }
+        std::mem::take(&mut self.evicted)
+    }
+
     /// Number of pictures that are decoded.
     pub(crate) fn ready_count(&self) -> usize {
         self.pictures
@@ -781,5 +793,21 @@ mod tests {
             cache.picture(&shown[0], PictureSize::Thumbnail).0,
             Picture::Ready(_)
         ));
+    }
+
+    #[test]
+    fn a_cleared_cache_releases_its_pictures_and_drops_a_late_one() {
+        let mut cache = AttachmentCache::default();
+        let (first, second) = (attachment(b"x"), attachment(b"y"));
+        let (_, job) = cache.picture(&first, PictureSize::Thumbnail);
+        cache.finish(job.expect("decode starts").key, ready());
+        let (_, running) = cache.picture(&second, PictureSize::Thumbnail);
+
+        assert_eq!(cache.clear().len(), 1);
+        assert_eq!(cache.ready_count(), 0);
+        assert!(cache.picture(&first, PictureSize::Thumbnail).1.is_none());
+        cache.finish(running.expect("decode starts").key, ready());
+        assert_eq!((cache.ready_count(), cache.evicted.len()), (0, 1));
+        assert!(cache.picture(&first, PictureSize::Thumbnail).1.is_some());
     }
 }

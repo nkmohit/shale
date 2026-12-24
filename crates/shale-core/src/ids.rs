@@ -107,6 +107,10 @@ define_id!(
     AttachmentId
 );
 define_id!(
+    /// Unique identifier correlating a composer's MCP request with its reply.
+    McpRequestId
+);
+define_id!(
     /// Unique identifier for an open UI window / client scope.
     WindowId
 );

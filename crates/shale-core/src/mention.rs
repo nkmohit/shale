@@ -1,7 +1,7 @@
 //! Pure `@` context mention trigger parser, span stripper, and base64 attachment helpers.
 //!
 //! Designed for zero-allocation-overhead composer autocomplete (`@file`, `@folder`,
-//! `@knowledge`, `@url`) with strict email-address rejection (`user@example.com`).
+//! `@knowledge`, `@url`, `@mcp`) with strict email-address rejection (`user@example.com`).
 
 use serde::{Deserialize, Serialize};
 
@@ -13,11 +13,18 @@ pub enum MentionCategory {
     Folder,
     Knowledge,
     Url,
+    Mcp,
 }
 
 impl MentionCategory {
     /// All supported mention categories in display order.
-    pub const ALL: [Self; 4] = [Self::File, Self::Folder, Self::Knowledge, Self::Url];
+    pub const ALL: [Self; 5] = [
+        Self::File,
+        Self::Folder,
+        Self::Knowledge,
+        Self::Url,
+        Self::Mcp,
+    ];
 
     /// Canonical lowercase trigger prefix including `@`.
     #[must_use]
@@ -27,6 +34,7 @@ impl MentionCategory {
             Self::Folder => "@folder",
             Self::Knowledge => "@knowledge",
             Self::Url => "@url",
+            Self::Mcp => "@mcp",
         }
     }
 
@@ -38,6 +46,7 @@ impl MentionCategory {
             Self::Folder => "folder",
             Self::Knowledge => "knowledge",
             Self::Url => "url",
+            Self::Mcp => "mcp",
         }
     }
 
@@ -49,6 +58,7 @@ impl MentionCategory {
             Self::Folder => "Ground this turn with a local knowledge folder",
             Self::Knowledge => "Search & attach specific cited passages",
             Self::Url => "Fetch and attach clean text from a web URL",
+            Self::Mcp => "Attach a resource from a connected MCP server",
         }
     }
 
@@ -60,6 +70,7 @@ impl MentionCategory {
             Self::Folder => "Folder",
             Self::Knowledge => "RAG",
             Self::Url => "Web",
+            Self::Mcp => "MCP",
         }
     }
 }
@@ -87,7 +98,7 @@ pub struct MentionTrigger {
 /// - Ignores email addresses and identifiers where `@` is preceded by an ASCII
 ///   alphanumeric or identifier character (`user@example.com`, `a.b+c@d.io`).
 /// - Allows spaces inside the filter only once a recognized category prefix
-///   (`@file `, `@folder `, `@knowledge `, `@url `) has been entered (up to a newline).
+///   (`@file `, `@folder `, `@knowledge `, `@url `, `@mcp `) has been entered (up to a newline).
 /// - Never panics on arbitrary byte offsets or multi-byte UTF-8 input.
 #[must_use]
 pub fn parse_mention_trigger(text: &str, cursor_byte: usize) -> Option<MentionTrigger> {
@@ -217,7 +228,8 @@ pub fn decode_base64_utf8(raw_b64: &str) -> Option<String> {
     String::from_utf8(decode_base64(raw_b64)?).ok()
 }
 
-/// Decodes a padded standard RFC 4648 base64 string (returns `None` if invalid).
+/// Decodes a standard padded RFC 4648 base64 string into raw bytes (returns
+/// `None` on invalid base64).
 #[must_use]
 pub fn decode_base64(raw_b64: &str) -> Option<Vec<u8>> {
     let trimmed = raw_b64.trim();
@@ -356,6 +368,10 @@ mod tests {
         let url = parse_mention_trigger("Read @url https://example.com/docs", 34).expect("@url");
         assert_eq!(url.category, Some(MentionCategory::Url));
         assert_eq!(url.filter, "https://example.com/docs");
+
+        let mcp = parse_mention_trigger("Read @mcp schema", 16).expect("@mcp");
+        assert_eq!(mcp.category, Some(MentionCategory::Mcp));
+        assert_eq!(mcp.filter, "schema");
     }
 
     #[test]

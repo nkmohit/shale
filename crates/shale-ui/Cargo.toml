@@ -15,8 +15,9 @@ workspace = true
 [dependencies]
 chrono.workspace = true
 gpui-kit.workspace = true
-# Reduces image attachments to thumbnails. GPUI already links the same decoders.
-image = { workspace = true, features = ["gif", "jpeg", "webp"] }
+# Same decoders gpui already links; used to convert BMP/TIFF clipboard images to PNG, and to
+# reduce image attachments to thumbnails.
+image = { workspace = true, features = ["bmp", "gif", "jpeg", "tiff", "webp"] }
 markdown.workspace = true
 serde_json.workspace = true
 shale-core.workspace = true

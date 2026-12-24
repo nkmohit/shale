@@ -21,8 +21,8 @@ use gpui_kit::{
 };
 use shale_core::markdown::{MarkdownBlockKind, RichBlock, split_rich_blocks};
 use shale_core::{
-    AppCommand, ConversationId, MessageId, MessageStatus, ProviderKind, Role, ToolApprovalState,
-    ToolCallRecord,
+    AppCommand, ConversationId, MessageId, MessageStatus, ProviderKind, Role, StopReason,
+    ToolApprovalState, ToolCallRecord,
 };
 
 use crate::motion::{
@@ -30,7 +30,7 @@ use crate::motion::{
     render_streaming_caret,
 };
 use crate::plain_text::try_strip_markdown_plain;
-use crate::state::{AppMode, InChatFindField, KnowledgeCitation};
+use crate::state::{AppMode, InChatFindField, KnowledgeCitation, PaidAction};
 use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, format_number, format_usd, kbd_chip, platform_shortcut,
     popover_shadow, provider_dot_color, provider_short_badge, tabular_mono_features, text_tooltip,
@@ -47,6 +47,41 @@ const CITATION_IDS_PER_ROW: usize = 1024;
 /// Longest reply that "Copy plain" converts on the UI thread. `gpui-kit` uses the same limit
 /// for the Markdown that it parses there.
 const MAX_IMMEDIATE_PLAIN_COPY_BYTES: usize = 4 * 1024;
+
+/// Warning banner naming why the provider ended a reply early.
+pub(crate) fn render_ended_early_notice(
+    id: SharedString,
+    reason: &StopReason,
+    p: ShalePalette,
+) -> impl IntoElement + use<> {
+    let notice = SharedString::from(reason.notice().into_owned());
+    h_flex()
+        .id(id)
+        .test_support()
+        .aria_label(notice.clone())
+        .w_full()
+        .px(px(12.))
+        .py(px(8.))
+        .rounded(px(6.))
+        .bg(p.warning.opacity(0.10))
+        .border_1()
+        .border_color(p.warning.opacity(0.35))
+        .gap(px(8.))
+        .items_center()
+        .child(
+            Icon::new(IconName::TriangleAlert)
+                .small()
+                .text_color(p.warning),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .text_size(px(12.5))
+                .text_color(p.foreground)
+                .child(notice),
+        )
+}
 
 /// Estimates the inner width available to full-width Mermaid cards inside
 /// the active chat thread column, accounting for the sidebar, inspector, artifact pane,
@@ -317,6 +352,7 @@ fn render_message_row(
         body_el,
         attachment_strip,
         error_banner,
+        ended_early_notice,
         actions_row,
         reasoning_info,
         citations_info,
@@ -828,6 +864,15 @@ fn render_message_row(
             _ => None,
         };
 
+        let ended_early_notice = match &msg.status {
+            MessageStatus::EndedEarly(reason) => Some(render_ended_early_notice(
+                SharedString::from(format!("msg-ended-early-{ix}")),
+                reason,
+                p,
+            )),
+            _ => None,
+        };
+
         // Action row: branch switcher `< 2/3 >` stays visible; secondary actions reveal on row hover
         // for older messages while remaining immediately visible on the latest or stopped assistant message.
         let always_show_secondary = is_assistant && (is_last || is_cancelled);
@@ -1002,11 +1047,11 @@ fn render_message_row(
                     .xsmall()
                     .icon(IconName::RefreshCw)
                     .tooltip("Regenerate response")
-                    .on_click(move |_, _, cx| {
-                        view_regen.update(cx, |this, _cx| {
+                    .on_click(move |_, window, cx| {
+                        view_regen.update(cx, |this, cx| {
                             let use_knowledge = this.state.knowledge_rag_enabled
                                 && this.state.knowledge_folders.iter().any(|f| f.enabled);
-                            this.emit_command(AppCommand::Regenerate {
+                            let command = AppCommand::Regenerate {
                                 conversation_id: conv_id,
                                 assistant_message_id: msg_id,
                                 provider_id: this.state.active_provider_id,
@@ -1014,7 +1059,14 @@ fn render_message_row(
                                 model_id: this.state.active_model_id.clone(),
                                 params: this.state.model_params.clone(),
                                 use_knowledge,
-                            });
+                            };
+                            this.request_paid_command(
+                                PaidAction::Regenerate,
+                                conv_id,
+                                command,
+                                window,
+                                cx,
+                            );
                         });
                     }),
             );
@@ -1046,11 +1098,11 @@ fn render_message_row(
                         .xsmall()
                         .label("Continue")
                         .tooltip("Continue generating from where it stopped")
-                        .on_click(move |_, _, cx| {
-                            view_continue.update(cx, |this, _cx| {
+                        .on_click(move |_, window, cx| {
+                            view_continue.update(cx, |this, cx| {
                                 let use_knowledge = this.state.knowledge_rag_enabled
                                     && this.state.knowledge_folders.iter().any(|f| f.enabled);
-                                this.emit_command(AppCommand::SendMessage {
+                                let command = AppCommand::SendMessage {
                                     conversation_id: conv_id,
                                     parent_id: Some(msg_id),
                                     content: "Continue".into(),
@@ -1060,7 +1112,14 @@ fn render_message_row(
                                     model_id: this.state.active_model_id.clone(),
                                     params: this.state.model_params.clone(),
                                     use_knowledge,
-                                });
+                                };
+                                this.request_paid_command(
+                                    PaidAction::Continue,
+                                    conv_id,
+                                    command,
+                                    window,
+                                    cx,
+                                );
                             });
                         }),
                 );
@@ -1182,6 +1241,7 @@ fn render_message_row(
             body_el,
             attachment_strip,
             error_banner,
+            ended_early_notice,
             actions_row,
             reasoning_info,
             citations_info,
@@ -1577,6 +1637,7 @@ fn render_message_row(
             .child(body_el)
             .when_some(sources_block, |this, src| this.child(src))
             .when_some(error_banner, |this, err| this.child(err))
+            .when_some(ended_early_notice, |this, notice| this.child(notice))
             .child(div().pt(px(2.)).child(actions_row))
     };
 

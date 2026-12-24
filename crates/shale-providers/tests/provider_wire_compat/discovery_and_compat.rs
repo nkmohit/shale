@@ -182,12 +182,12 @@ async fn openai_compat_list_models_together_groq_mistral_deepseek_discovery() {
         .find(|m| m.id == "mistral-large-latest")
         .expect("mistral large");
     assert_eq!(m_large.context_window, 131_072);
-    assert!(!m_large.supports_vision);
+    assert_eq!(m_large.supports_vision, Some(false));
     let pixtral = m_models
         .iter()
         .find(|m| m.id == "pixtral-large-latest")
         .expect("pixtral");
-    assert!(pixtral.supports_vision);
+    assert_eq!(pixtral.supports_vision, Some(true));
 
     // DeepSeek
     let deepseek = build_provider(

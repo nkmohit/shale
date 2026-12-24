@@ -10,6 +10,7 @@ use uuid::Uuid;
 
 use crate::error::CoreResult;
 use crate::ids::ProviderId;
+use crate::throughput::GenerationSample;
 
 /// Supported model provider backends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
@@ -261,14 +262,28 @@ pub trait SecretStore: Send + Sync {
     ///
     /// Saving a form that keeps an existing secret calls this, so that a value
     /// the user never typed again is not reported as saved while it is still only
-    /// in memory.
+    /// in memory. The one exception is a user who declines to create a place to
+    /// save it: that succeeds, and [`Self::is_session_only`] stays `true`.
     fn persist_session_change(&self, _account: &str) -> CoreResult<()> {
         Ok(())
     }
 
     /// Whether the store holds a secret for `account` in memory only, so that it
     /// is lost on restart. `false` if it holds none, or holds it persistently.
+    ///
+    /// Check this after a successful write, so that the secret is not reported as
+    /// saved for good.
     fn is_session_only(&self, _account: &str) -> bool {
+        false
+    }
+
+    /// Returns `true` if persistent storage is known to accept a secret for a new
+    /// account without asking the user first.
+    ///
+    /// This is checked only after a later save or removal of a secret. If it is
+    /// `true` then, secrets that the user declined to create a place for are written
+    /// too, so a store that can report such a refusal must implement it.
+    fn stores_new_secrets_without_prompt(&self) -> bool {
         false
     }
 
@@ -323,7 +338,10 @@ impl fmt::Display for ReasoningEffort {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TokenUsage {
     pub input_tokens: u64,
+    /// All generated tokens, including `reasoning_tokens`. Provider clients add reasoning
+    /// that a provider reports separately, so cost, totals, and throughput never do.
     pub output_tokens: u64,
+    /// The part of `output_tokens` spent on reasoning, or 0 when it was not reported.
     #[serde(default)]
     pub reasoning_tokens: u64,
     #[serde(default)]
@@ -337,6 +355,12 @@ impl TokenUsage {
     #[must_use]
     pub const fn total_tokens(&self) -> u64 {
         self.input_tokens.saturating_add(self.output_tokens)
+    }
+
+    /// Output tokens without reasoning.
+    #[must_use]
+    pub const fn visible_output_tokens(&self) -> u64 {
+        self.output_tokens.saturating_sub(self.reasoning_tokens)
     }
 }
 
@@ -362,6 +386,21 @@ impl AddAssign for TokenUsage {
     }
 }
 
+/// Per-million-token rates that replace a model's base rates for the whole request,
+/// output included, once its prompt is longer than a threshold.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct LongContextPricing {
+    /// The tier applies to prompts with strictly more input tokens than this,
+    /// counting cache reads and writes.
+    pub above_prompt_tokens: u64,
+    pub input_per_million_usd: f64,
+    pub output_per_million_usd: f64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cached_input_per_million_usd: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_input_per_million_usd: Option<f64>,
+}
+
 /// Per-million-token pricing for a model in USD.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct ModelPricing {
@@ -371,6 +410,9 @@ pub struct ModelPricing {
     pub cached_input_per_million_usd: Option<f64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cache_write_input_per_million_usd: Option<f64>,
+    /// Higher rates for long prompts, for models priced by prompt length.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub long_context: Option<LongContextPricing>,
 }
 
 impl ModelPricing {
@@ -382,6 +424,7 @@ impl ModelPricing {
             output_per_million_usd,
             cached_input_per_million_usd: None,
             cache_write_input_per_million_usd: None,
+            long_context: None,
         }
     }
 
@@ -397,6 +440,7 @@ impl ModelPricing {
             output_per_million_usd,
             cached_input_per_million_usd: Some(cached_input_per_million_usd),
             cache_write_input_per_million_usd: None,
+            long_context: None,
         }
     }
 
@@ -413,6 +457,7 @@ impl ModelPricing {
             output_per_million_usd,
             cached_input_per_million_usd: Some(cached_input_per_million_usd),
             cache_write_input_per_million_usd: Some(cache_write_input_per_million_usd),
+            long_context: None,
         }
     }
 
@@ -422,7 +467,7 @@ impl ModelPricing {
         Self::new(0.0, 0.0)
     }
 
-    /// Estimates the USD cost of the given [`TokenUsage`].
+    /// Estimates the USD cost of one request with the given [`TokenUsage`].
     ///
     /// `input_tokens` represents total input tokens inclusive of cached reads
     /// (`cached_tokens`) and cache writes (`cache_creation_tokens`). When
@@ -433,10 +478,27 @@ impl ModelPricing {
     /// Any remaining input tokens are billed at `input_per_million_usd`.
     /// `output_tokens` represent total billed output tokens (including reasoning
     /// tokens where billed as output).
+    ///
+    /// When `input_tokens` exceeds the [`Self::long_context`] threshold, that
+    /// tier's rates apply to every token instead. The tier depends on a single
+    /// request's prompt, so do not pass usage summed over several requests; use
+    /// [`Self::estimate_turn_cost_usd`] for that.
     #[must_use]
     pub fn estimate_cost_usd(&self, usage: &TokenUsage) -> f64 {
+        self.estimate_turn_cost_usd(usage, 1)
+    }
+
+    /// Estimates the USD cost of a turn whose `usage` is the sum over
+    /// `request_count` requests, such as the rounds of a tool loop.
+    ///
+    /// Only the sum is known, so the [`Self::long_context`] tier is chosen from
+    /// the average prompt. Comparing the sum itself would bill many short
+    /// prompts at long-prompt rates.
+    #[must_use]
+    pub fn estimate_turn_cost_usd(&self, usage: &TokenUsage, request_count: u64) -> f64 {
+        let rates = self.rates_for_prompt(usage.input_tokens.div_ceil(request_count.max(1)));
         let mut remaining = usage.input_tokens;
-        let cached_cost = match self.cached_input_per_million_usd {
+        let cached_cost = match rates.cached_input_per_million_usd {
             Some(cached_rate) if usage.cached_tokens > 0 => {
                 let cached = usage.cached_tokens.min(remaining);
                 remaining = remaining.saturating_sub(cached);
@@ -444,7 +506,7 @@ impl ModelPricing {
             }
             _ => 0.0,
         };
-        let cache_write_cost = match self.cache_write_input_per_million_usd {
+        let cache_write_cost = match rates.cache_write_input_per_million_usd {
             Some(write_rate) if usage.cache_creation_tokens > 0 => {
                 let written = usage.cache_creation_tokens.min(remaining);
                 remaining = remaining.saturating_sub(written);
@@ -452,10 +514,43 @@ impl ModelPricing {
             }
             _ => 0.0,
         };
-        let uncached_cost = remaining as f64 * self.input_per_million_usd;
+        let uncached_cost = remaining as f64 * rates.input_per_million_usd;
         let input_cost = (uncached_cost + cached_cost + cache_write_cost) / 1_000_000.0;
-        let output_cost = (usage.output_tokens as f64 * self.output_per_million_usd) / 1_000_000.0;
+        let output_cost = (usage.output_tokens as f64 * rates.output_per_million_usd) / 1_000_000.0;
         input_cost + output_cost
+    }
+
+    /// Returns the flat rates that bill a request with `prompt_tokens` of input.
+    fn rates_for_prompt(&self, prompt_tokens: u64) -> Self {
+        match self.long_context {
+            Some(long) if prompt_tokens > long.above_prompt_tokens => Self {
+                input_per_million_usd: long.input_per_million_usd,
+                output_per_million_usd: long.output_per_million_usd,
+                cached_input_per_million_usd: long.cached_input_per_million_usd,
+                cache_write_input_per_million_usd: long.cache_write_input_per_million_usd,
+                long_context: None,
+            },
+            _ => Self {
+                long_context: None,
+                ..*self
+            },
+        }
+    }
+
+    /// Adds a long-context tier whose rates are multiples of the base rates.
+    fn with_long_context_multipliers(mut self, tier: LongContextMultipliers) -> Self {
+        self.long_context = Some(LongContextPricing {
+            above_prompt_tokens: tier.above_prompt_tokens,
+            input_per_million_usd: self.input_per_million_usd * tier.input,
+            output_per_million_usd: self.output_per_million_usd * tier.output,
+            cached_input_per_million_usd: self
+                .cached_input_per_million_usd
+                .map(|rate| rate * tier.input),
+            cache_write_input_per_million_usd: self
+                .cache_write_input_per_million_usd
+                .map(|rate| rate * tier.input),
+        });
+        self
     }
 }
 
@@ -466,25 +561,52 @@ pub struct ResponseLatency {
     pub ttft_ms: u64,
     /// Total wall-clock response duration in milliseconds.
     pub total_ms: u64,
-    /// Generation throughput in output tokens per second.
+    /// Generation throughput in output tokens per second of streaming time, or `0.0` when it
+    /// could not be measured. [`GenerationMeter`](crate::throughput::GenerationMeter)
+    /// documents which tokens and which time are counted.
     pub tokens_per_sec: f64,
 }
 
 impl ResponseLatency {
-    /// Computes [`ResponseLatency`] from raw timing and output token count.
+    /// Computes [`ResponseLatency`] for output that streamed without pause from `ttft_ms` to
+    /// `total_ms`.
+    ///
+    /// `output_tokens` must count only tokens generated in that span, so leave out hidden
+    /// reasoning. Spans below [`MIN_GENERATION_WINDOW_MS`](crate::MIN_GENERATION_WINDOW_MS)
+    /// give no throughput.
     #[must_use]
     pub fn from_metrics(ttft_ms: u64, total_ms: u64, output_tokens: u64) -> Self {
-        let gen_ms = total_ms.saturating_sub(ttft_ms).max(1);
-        let tokens_per_sec = if output_tokens == 0 {
-            0.0
-        } else {
-            (output_tokens as f64) / (gen_ms as f64 / 1000.0)
-        };
+        Self::from_generation(
+            ttft_ms,
+            total_ms,
+            Some(GenerationSample {
+                tokens: output_tokens,
+                streaming_ms: total_ms.saturating_sub(ttft_ms),
+            }),
+        )
+    }
+
+    /// Computes [`ResponseLatency`] with throughput taken from a measured `generation`.
+    #[must_use]
+    pub fn from_generation(
+        ttft_ms: u64,
+        total_ms: u64,
+        generation: Option<GenerationSample>,
+    ) -> Self {
         Self {
             ttft_ms,
             total_ms,
-            tokens_per_sec,
+            tokens_per_sec: generation
+                .and_then(|sample| sample.tokens_per_sec())
+                .unwrap_or(0.0),
         }
+    }
+
+    /// Throughput in tokens per second, or `None` when it could not be measured.
+    #[must_use]
+    pub fn measured_tokens_per_sec(&self) -> Option<f64> {
+        (self.tokens_per_sec.is_finite() && self.tokens_per_sec > 0.0)
+            .then_some(self.tokens_per_sec)
     }
 }
 
@@ -496,7 +618,11 @@ pub struct ModelInfo {
     pub display_name: String,
     pub context_window: u32,
     pub max_output_tokens: u32,
-    pub supports_vision: bool,
+    /// Whether the model accepts image input.
+    ///
+    /// `None` means the provider did not say and the model id is not recognized. Only
+    /// `Some(false)` may be used to hold back images; an unknown model must never be blocked.
+    pub supports_vision: Option<bool>,
     pub supports_tools: bool,
     pub supports_reasoning: bool,
     pub pricing: Option<ModelPricing>,
@@ -579,6 +705,9 @@ pub fn default_model_pricing_at(model_id: &str, at: DateTime<Utc>) -> Option<Mod
     }
 
     let normalized = lower.rsplit('/').next().unwrap_or(&lower);
+    if is_unpriced_resale_id(&lower, normalized) {
+        return None;
+    }
 
     // Order more-specific prefixes before general prefixes.
     const TABLE: &[(&str, ModelPricing)] = &[
@@ -667,9 +796,10 @@ pub fn default_model_pricing_at(model_id: &str, at: DateTime<Utc>) -> Option<Mod
         // Anthropic (specific minor versions before family prefixes).
         // December 2026 Claude API ids are dateless; OpenRouter uses dots (`claude-opus-5.5`).
         // Cache-hit rates are the published standard rates; 5-minute ephemeral cache writes
-        // are billed at 1.25x base input. Haiku 5.5 uses the <=100k-prompt rate; longer
-        // prompts are higher on Anthropic's price page. Claude 5 rows checked 2026-12-23
-        // against https://platform.claude.com/docs/en/about-claude/pricing.
+        // are billed at 1.25x base input. Haiku 5.5 uses the <=100k-prompt rate; the
+        // rates for longer prompts come from `long_context_multipliers`. Claude 5 rows
+        // checked 2026-12-23 against
+        // https://platform.claude.com/docs/en/about-claude/pricing.
         (
             "claude-fable-5-2",
             ModelPricing::with_cache_rates(8.00, 40.00, 0.20, 10.00),
@@ -878,11 +1008,11 @@ pub fn default_model_pricing_at(model_id: &str, at: DateTime<Utc>) -> Option<Mod
         // Announced price changes are in `SCHEDULED_PRICE_CHANGES`.
         (
             "gemini-4-carbon",
-            ModelPricing::with_cached(4.00, 20.00, 0.20),
+            ModelPricing::with_cached(2.00, 10.00, 0.10),
         ),
         (
             "gemini-4-argon",
-            ModelPricing::with_cached(4.00, 20.00, 0.20),
+            ModelPricing::with_cached(2.00, 10.00, 0.10),
         ),
         (
             "gemini-4-neon",
@@ -898,6 +1028,10 @@ pub fn default_model_pricing_at(model_id: &str, at: DateTime<Utc>) -> Option<Mod
         ),
         (
             "gemini-3.8-flash",
+            ModelPricing::with_cached(0.75, 3.75, 0.075),
+        ),
+        (
+            "gemini-3.7-flash",
             ModelPricing::with_cached(0.75, 3.75, 0.075),
         ),
         (
@@ -954,7 +1088,35 @@ pub fn default_model_pricing_at(model_id: &str, at: DateTime<Utc>) -> Option<Mod
             "gemini-1.5-flash",
             ModelPricing::with_cached(0.075, 0.30, 0.01875),
         ),
-        // DeepSeek
+        // xAI Grok 4.x rates for prompts under 200k tokens, checked 2026-12-23 against
+        // https://docs.grok.com/docs/models.
+        ("grok-4.7", ModelPricing::with_cached(2.00, 6.00, 0.50)),
+        ("grok-4.6", ModelPricing::with_cached(2.00, 6.00, 0.50)),
+        ("grok-4.5", ModelPricing::with_cached(2.00, 6.00, 0.30)),
+        ("grok-4.3", ModelPricing::with_cached(1.25, 2.50, 0.20)),
+        ("grok-4.20", ModelPricing::with_cached(1.25, 2.50, 0.20)),
+        // DeepSeek, verified 2026-12-23. DeepSeek halves these rates off-peak, but
+        // `SCHEDULED_PRICE_CHANGES` only covers one-time changes, not daily peak hours, so
+        // these are the peak rates. `DEEPSEEK_OWN_RATE_ROWS` limits where the V4 rows apply.
+        // `deepseek-v4-flash` is a legacy alias that DeepSeek bills at the Flash price.
+        (
+            "deepseek-flash",
+            ModelPricing::with_cached(0.30, 1.20, 0.006),
+        ),
+        (
+            "deepseek-v4.1-flash",
+            ModelPricing::with_cached(0.30, 1.20, 0.006),
+        ),
+        (
+            "deepseek-v4-flash",
+            ModelPricing::with_cached(0.30, 1.20, 0.006),
+        ),
+        (
+            "deepseek-v4-pro",
+            ModelPricing::with_cached(1.32, 3.96, 0.044),
+        ),
+        // Retired on DeepSeek's own API (2026-07-24). Kept for past usage and for
+        // third-party hosts that still serve these open weights.
         ("deepseek-r1", ModelPricing::with_cached(0.55, 2.19, 0.14)),
         (
             "deepseek-reasoner",
@@ -962,10 +1124,21 @@ pub fn default_model_pricing_at(model_id: &str, at: DateTime<Utc>) -> Option<Mod
         ),
         ("deepseek-v3", ModelPricing::with_cached(0.27, 1.10, 0.07)),
         ("deepseek-chat", ModelPricing::with_cached(0.27, 1.10, 0.07)),
-        // Mistral
-        ("mistral-large", ModelPricing::new(2.00, 6.00)),
+        // Mistral, verified 2026-12-23. The bare and `-latest` ids are Mistral Large 4 and
+        // Mistral Small 4. Older snapshots keep their own rates.
+        ("mistral-large-2402", ModelPricing::new(2.00, 6.00)),
+        ("mistral-large-2407", ModelPricing::new(2.00, 6.00)),
+        ("mistral-large-2411", ModelPricing::new(2.00, 6.00)),
+        ("mistral-large-2512", ModelPricing::new(0.50, 1.50)),
+        ("mistral-large-3", ModelPricing::new(0.50, 1.50)),
+        ("mistral-large", ModelPricing::with_cached(0.70, 2.10, 0.07)),
         ("mistral-medium", ModelPricing::new(0.40, 2.00)),
-        ("mistral-small", ModelPricing::new(0.10, 0.30)),
+        ("mistral-small-2501", ModelPricing::new(0.10, 0.30)),
+        ("mistral-small-2503", ModelPricing::new(0.10, 0.30)),
+        ("mistral-small-2506", ModelPricing::new(0.10, 0.30)),
+        ("mistral-small-3.1", ModelPricing::new(0.10, 0.30)),
+        ("mistral-small-3.2", ModelPricing::new(0.10, 0.30)),
+        ("mistral-small", ModelPricing::new(0.15, 0.60)),
         ("codestral", ModelPricing::new(0.30, 0.90)),
         ("ministral-8b", ModelPricing::new(0.10, 0.10)),
         ("ministral-3b", ModelPricing::new(0.04, 0.04)),
@@ -974,7 +1147,7 @@ pub fn default_model_pricing_at(model_id: &str, at: DateTime<Utc>) -> Option<Mod
     TABLE
         .iter()
         .find(|(prefix, _)| matches_pricing_row(normalized, prefix))
-        .map(|&(_, pricing)| pricing)
+        .map(|&(_, pricing)| with_long_context_tier(normalized, pricing))
 }
 
 /// A published price change that replaces a table row from a given instant on.
@@ -1002,7 +1175,24 @@ const JANUARY_1_2027_UNIX_SECS: i64 = 1_798_761_600;
 /// Google has served `gemini-2.5-pro` with Gemini 3.8 Flash, at that model's rates, since
 /// 2026-12-01 (checked 2026-12-24 against https://aistudio.google.com/docs/deprecations).
 /// Ids such as `gemini-2.5-pro-preview-tts` are not routed, so those entries are exact.
+///
+/// Gemini Carbon and Gemini 4 Argon had introductory rates through 2026-11-30, and
+/// Gemini 3.7 Flash has them through 2026-12-31 (checked 2026-12-24 against
+/// https://aistudio.google.com/docs/changelog and
+/// https://cloud.google.com/vertex-ai/generative-ai/pricing).
 const SCHEDULED_PRICE_CHANGES: &[ScheduledPriceChange] = &[
+    ScheduledPriceChange {
+        model_prefix: "gemini-4-carbon",
+        exact_id: false,
+        effective_from_unix_secs: DECEMBER_1_2026_UNIX_SECS,
+        pricing: ModelPricing::with_cached(4.00, 20.00, 0.20),
+    },
+    ScheduledPriceChange {
+        model_prefix: "gemini-4-argon",
+        exact_id: false,
+        effective_from_unix_secs: DECEMBER_1_2026_UNIX_SECS,
+        pricing: ModelPricing::with_cached(4.00, 20.00, 0.20),
+    },
     ScheduledPriceChange {
         model_prefix: "gemini-2.5-pro",
         exact_id: true,
@@ -1018,6 +1208,12 @@ const SCHEDULED_PRICE_CHANGES: &[ScheduledPriceChange] = &[
     ScheduledPriceChange {
         model_prefix: "gemini-3.8-flash",
         exact_id: false,
+        effective_from_unix_secs: JANUARY_1_2027_UNIX_SECS,
+        pricing: ModelPricing::with_cached(1.50, 7.50, 0.15),
+    },
+    ScheduledPriceChange {
+        model_prefix: "gemini-3.7-flash",
+        exact_id: true,
         effective_from_unix_secs: JANUARY_1_2027_UNIX_SECS,
         pricing: ModelPricing::with_cached(1.50, 7.50, 0.15),
     },
@@ -1048,12 +1244,12 @@ pub fn scheduled_model_pricing_at(model_id: &str, at: DateTime<Utc>) -> Option<M
                 && matches_model_prefix(normalized, change.model_prefix)
                 && (!change.exact_id || is_exact_id(normalized, change.model_prefix))
         })
-        .map(|change| change.pricing)
+        .map(|change| with_long_context_tier(normalized, change.pricing))
 }
 
 /// Instants at which any built-in price changes, ascending and without duplicates.
 ///
-/// Usage may be summed before pricing only within one of the periods these delimit.
+/// A looked-up price may be reused only within one of the periods these delimit.
 #[must_use]
 pub fn pricing_change_instants() -> Vec<DateTime<Utc>> {
     let mut instants: Vec<DateTime<Utc>> = SCHEDULED_PRICE_CHANGES
@@ -1076,13 +1272,44 @@ const SINGLE_VERSION_ROWS: &[&str] = &[
     "claude-sonnet-5",
 ];
 
-/// Rows for an alias of another model. Longer ids (`gpt-5.6-cyber`) are other models with
-/// their own prices and must stay unpriced instead of inheriting the alias's rates.
-const EXACT_ID_ROWS: &[&str] = &["gpt-5.6"];
+/// Rows whose rates are published for this id only. Longer ids are other models and must
+/// stay unpriced instead of inheriting them: `gpt-5.6-cyber` is not the model that the
+/// alias `gpt-5.6` names, and Google excludes the Cyber variants of Carbon and Argon from
+/// the introductory rates.
+const EXACT_ID_ROWS: &[&str] = &[
+    "gpt-5.6",
+    "gemini-4-carbon",
+    "gemini-4-argon",
+    "gemini-3.7-flash",
+];
 
 /// Returns `true` for `id` itself, with or without a `:` tag such as `:online`.
 fn is_exact_id(normalized: &str, id: &str) -> bool {
     normalized.split(':').next() == Some(id)
+}
+
+/// DeepSeek V4 rows, which hold the rates of DeepSeek's own API.
+const DEEPSEEK_OWN_RATE_ROWS: &[&str] = &[
+    "deepseek-flash",
+    "deepseek-v4.1-flash",
+    "deepseek-v4-flash",
+    "deepseek-v4-pro",
+];
+
+/// Returns `true` for resold models that a price row would match at the wrong rate. They
+/// stay unpriced: that is visible in Usage & Cost, while a wrong price is not.
+///
+/// - OpenRouter's `deepseek/` and `~deepseek/` ids for DeepSeek V4 cost a fraction of
+///   DeepSeek's own rates. DeepSeek's API uses bare ids and Together uses `deepseek-ai/`.
+/// - `mistral-small-24b-instruct-2501` is Mistral Small 3 under its open-weight name, not
+///   the Mistral Small 4 that the `mistral-small` row prices.
+fn is_unpriced_resale_id(lower: &str, normalized: &str) -> bool {
+    let vendor = lower.rsplit('/').nth(1).unwrap_or_default();
+    let is_resold_deepseek_v4 = vendor.trim_start_matches('~') == "deepseek"
+        && DEEPSEEK_OWN_RATE_ROWS
+            .iter()
+            .any(|row| matches_model_prefix(normalized, row));
+    is_resold_deepseek_v4 || matches_model_prefix(normalized, "mistral-small-24b")
 }
 
 fn matches_pricing_row(normalized: &str, prefix: &str) -> bool {
@@ -1103,6 +1330,92 @@ fn starts_with_minor_version(suffix: &str) -> bool {
     (1..=2).contains(&digits) && ends_cleanly && rest[..digits].bytes().any(|digit| digit != b'0')
 }
 
+/// Adds the published long-context tier of a model, if it has one, to its base rates.
+///
+/// Table rows and scheduled changes both pass through here, so that a price depends on
+/// the date and on the prompt length.
+fn with_long_context_tier(normalized: &str, pricing: ModelPricing) -> ModelPricing {
+    match long_context_multipliers(normalized) {
+        Some(tier) => pricing.with_long_context_multipliers(tier),
+        None => pricing,
+    }
+}
+
+/// A long-context tier expressed relative to a model's base rates.
+#[derive(Debug, Clone, Copy)]
+struct LongContextMultipliers {
+    above_prompt_tokens: u64,
+    /// Applies to uncached input, cache reads, and cache writes.
+    input: f64,
+    output: f64,
+}
+
+/// Returns the long-context tier for a lowercase model id without a vendor prefix.
+///
+/// Every provider with such a tier publishes rates that are a fixed multiple of its
+/// base rates, so the tiers live apart from the price table. Checked 2026-12-23:
+/// - <https://developers.openai.com/api/docs/pricing>
+/// - <https://platform.claude.com/docs/en/about-claude/pricing#long-context-pricing>
+/// - <https://aistudio.google.com/docs/pricing>
+/// - <https://docs.grok.com/docs/models>
+fn long_context_multipliers(normalized: &str) -> Option<LongContextMultipliers> {
+    const OPENAI: Option<LongContextMultipliers> = Some(LongContextMultipliers {
+        above_prompt_tokens: 272_000,
+        input: 2.0,
+        output: 1.5,
+    });
+    const HAIKU_5_5: Option<LongContextMultipliers> = Some(LongContextMultipliers {
+        above_prompt_tokens: 100_000,
+        input: 5.0,
+        output: 5.0,
+    });
+    const GEMINI_3_1_PRO: Option<LongContextMultipliers> = Some(LongContextMultipliers {
+        above_prompt_tokens: 200_000,
+        input: 2.0,
+        output: 1.5,
+    });
+    // xAI's tier starts at 200,000 tokens, where the others start just above theirs.
+    const GROK_4: Option<LongContextMultipliers> = Some(LongContextMultipliers {
+        above_prompt_tokens: 199_999,
+        input: 2.0,
+        output: 2.0,
+    });
+
+    // Order more-specific prefixes before general prefixes.
+    const TIERS: &[(&str, Option<LongContextMultipliers>)] = &[
+        ("gpt-6.3-astra", OPENAI),
+        ("gpt-6.2-astra", OPENAI),
+        ("gpt-6-astra", OPENAI),
+        ("gpt-6.2-sol", OPENAI),
+        ("gpt-6.1-sol", OPENAI),
+        ("gpt-6-sol", OPENAI),
+        ("gpt-6.1-terra", OPENAI),
+        ("gpt-6-luna", OPENAI),
+        ("gpt-5.6-sol", OPENAI),
+        ("gpt-5.6-terra", OPENAI),
+        ("gpt-5.6-luna", OPENAI),
+        // Alias of `gpt-5.6-sol`.
+        ("gpt-5.6", OPENAI),
+        ("gpt-5.5", OPENAI),
+        // OpenAI lists no long rates for the small GPT-5.4 models.
+        ("gpt-5.4-mini", None),
+        ("gpt-5.4-nano", None),
+        ("gpt-5.4", OPENAI),
+        ("claude-haiku-5", HAIKU_5_5),
+        ("gemini-3.1-pro", GEMINI_3_1_PRO),
+        ("grok-4.7", GROK_4),
+        ("grok-4.6", GROK_4),
+        ("grok-4.5", GROK_4),
+        ("grok-4.3", GROK_4),
+        ("grok-4.20", GROK_4),
+    ];
+
+    TIERS
+        .iter()
+        .find(|(prefix, _)| matches_model_prefix(normalized, prefix))
+        .and_then(|&(_, tier)| tier)
+}
+
 fn matches_model_prefix(normalized: &str, prefix: &str) -> bool {
     let Some(rest) = normalized.strip_prefix(prefix) else {
         return false;
@@ -1112,8 +1425,22 @@ fn matches_model_prefix(normalized: &str, prefix: &str) -> bool {
         .is_none_or(|b| matches!(b, b'-' | b'.' | b':' | b'_'))
 }
 
-/// Estimates USD cost for a specific provider and model, returning `Some(0.0)`
-/// for local providers.
+/// Returns the built-in pricing for a model on a specific provider at `at`: free for
+/// local providers, otherwise [`default_model_pricing_at`].
+#[must_use]
+pub fn pricing_for_model_at(
+    provider: ProviderKind,
+    model_id: &str,
+    at: DateTime<Utc>,
+) -> Option<ModelPricing> {
+    if provider.is_local() {
+        return Some(ModelPricing::free());
+    }
+    default_model_pricing_at(model_id, at)
+}
+
+/// Estimates the USD cost of one request for a specific provider and model,
+/// returning `Some(0.0)` for local providers.
 ///
 /// Applies the rates in effect now, which suits an upcoming request. Price recorded
 /// usage with [`estimate_cost_for_model_at`] so its cost does not change later.
@@ -1135,10 +1462,7 @@ pub fn estimate_cost_for_model_at(
     usage: &TokenUsage,
     at: DateTime<Utc>,
 ) -> Option<f64> {
-    if provider.is_local() {
-        return Some(0.0);
-    }
-    default_model_pricing_at(model_id, at).map(|p| p.estimate_cost_usd(usage))
+    pricing_for_model_at(provider, model_id, at).map(|p| p.estimate_cost_usd(usage))
 }
 
 /// Fresh-install model. Anthropic's models overview (December 2026) recommends
@@ -1157,6 +1481,17 @@ pub const DEFAULT_LOCAL_MODEL_ID: &str = "qwen4:35b-a3b";
 /// Small, high-volume OpenAI model used as the Quick Ask default.
 pub const DEFAULT_QUICK_ASK_MODEL_ID: &str = "gpt-6-luna";
 
+/// Low-cost Anthropic model for background work such as "Fast model" auto-titles
+/// (Anthropic models overview, December 2026).
+pub const DEFAULT_ANTHROPIC_FAST_MODEL_ID: &str = "claude-haiku-5-5";
+
+/// Low-cost OpenAI model for background work. Shared with Quick Ask.
+pub const DEFAULT_OPENAI_FAST_MODEL_ID: &str = DEFAULT_QUICK_ASK_MODEL_ID;
+
+/// Low-cost Gemini model for background work. Google routes the deprecated
+/// `gemini-2.5-flash` to this id (Gemini models page, December 2026).
+pub const DEFAULT_GOOGLE_FAST_MODEL_ID: &str = "gemini-3.5-flash-lite";
+
 #[allow(clippy::too_many_arguments)]
 fn curated_model(
     id: &str,
@@ -1174,7 +1509,7 @@ fn curated_model(
         display_name: display_name.to_owned(),
         context_window,
         max_output_tokens,
-        supports_vision,
+        supports_vision: Some(supports_vision),
         supports_tools,
         supports_reasoning,
         pricing: default_model_pricing(id)
@@ -1212,7 +1547,7 @@ pub fn builtin_model_catalog() -> Vec<ModelInfo> {
             true,
         ),
         curated_model(
-            "claude-haiku-5-5",
+            DEFAULT_ANTHROPIC_FAST_MODEL_ID,
             ProviderKind::Anthropic,
             "Claude Haiku 5.5",
             1_000_000,
@@ -1355,27 +1690,97 @@ mod catalog_tests {
     use chrono::{DateTime, TimeZone, Utc};
 
     use super::{
-        DEFAULT_MODEL_ID, ModelPricing, ProviderKind, TokenUsage, builtin_model_catalog,
-        default_model_pricing, default_model_pricing_at, estimate_cost_for_model_at,
-        pricing_change_instants, scheduled_model_pricing_at,
+        DEFAULT_ANTHROPIC_FAST_MODEL_ID, DEFAULT_GOOGLE_FAST_MODEL_ID, DEFAULT_MODEL_ID,
+        DEFAULT_OPENAI_FAST_MODEL_ID, ModelPricing, ProviderKind, TokenUsage,
+        builtin_model_catalog, default_model_pricing, default_model_pricing_at,
+        estimate_cost_for_model_at, pricing_change_instants, scheduled_model_pricing_at,
     };
+
+    /// Superseded ids that must not come back as a built-in default.
+    const STALE: &[&str] = &[
+        "claude-sonnet-4-20250514",
+        "claude-opus-4-20250514",
+        "claude-3-5-haiku-20241022",
+        "claude-haiku-4-5-20251001",
+        "gpt-4.1",
+        "gpt-4.1-mini",
+        "gpt-4o",
+        "o4-mini",
+        "gemini-2.5-pro",
+        "gemini-2.5-flash",
+        "qwen2.5-coder:14b",
+    ];
+
+    #[test]
+    fn fast_model_defaults_are_priced_and_not_stale() {
+        for id in [
+            DEFAULT_ANTHROPIC_FAST_MODEL_ID,
+            DEFAULT_OPENAI_FAST_MODEL_ID,
+            DEFAULT_GOOGLE_FAST_MODEL_ID,
+        ] {
+            assert!(default_model_pricing(id).is_some(), "{id} has no price");
+            assert!(!STALE.contains(&id), "{id} is stale");
+        }
+    }
+
+    #[test]
+    fn deepseek_and_mistral_rows_match_published_prices() {
+        // (id, input, output, cached input) in USD per million tokens, 2026-12-23.
+        for (id, input, output, cached) in [
+            ("deepseek-flash", 0.30, 1.20, Some(0.006)),
+            (
+                "deepseek-ai/DeepSeek-V4.1-Flash-1017",
+                0.30,
+                1.20,
+                Some(0.006),
+            ),
+            ("deepseek-v4-flash", 0.30, 1.20, Some(0.006)),
+            ("deepseek-v4-pro", 1.32, 3.96, Some(0.044)),
+            ("mistral-large-latest", 0.70, 2.10, Some(0.07)),
+            ("mistralai/mistral-large-4-0", 0.70, 2.10, Some(0.07)),
+            ("mistralai/mistral-large-2512", 0.50, 1.50, None),
+            ("mistral-large-2411", 2.00, 6.00, None),
+            ("mistral-small-latest", 0.15, 0.60, None),
+            ("mistralai/mistral-small-2603", 0.15, 0.60, None),
+            ("mistral-small-2506", 0.10, 0.30, None),
+            ("mistral-small-2501", 0.10, 0.30, None),
+            // Older DeepSeek rows still apply to OpenRouter ids.
+            ("deepseek/deepseek-r1", 0.55, 2.19, Some(0.14)),
+        ] {
+            let pricing =
+                default_model_pricing(id).unwrap_or_else(|| panic!("missing pricing for {id}"));
+            assert_eq!(pricing.input_per_million_usd, input, "{id} input");
+            assert_eq!(pricing.output_per_million_usd, output, "{id} output");
+            assert_eq!(pricing.cached_input_per_million_usd, cached, "{id} cached");
+        }
+    }
+
+    /// OpenRouter ids listed on 2026-12-23 that cost less than the rows they resemble.
+    #[test]
+    fn resold_deepseek_v4_and_mistral_small_3_have_no_price() {
+        for id in [
+            "deepseek/deepseek-v4.1-flash",
+            "deepseek/deepseek-v4.1-flash-1017",
+            "deepseek/deepseek-v4-flash",
+            "deepseek/deepseek-v4-flash:batch",
+            "deepseek/deepseek-v4-pro",
+            "~deepseek/deepseek-flash-latest",
+            "openrouter/deepseek/deepseek-v4-pro",
+            "mistralai/mistral-small-24b-instruct-2501",
+        ] {
+            assert_eq!(default_model_pricing(id), None, "{id}");
+        }
+        assert_eq!(
+            default_model_pricing("deepseek/deepseek-v4-flash:free"),
+            Some(ModelPricing::free())
+        );
+    }
 
     #[test]
     fn curated_catalog_is_current_and_every_model_is_priced() {
         let catalog = builtin_model_catalog();
         assert!(catalog.iter().any(|model| model.id == DEFAULT_MODEL_ID));
 
-        const STALE: &[&str] = &[
-            "claude-sonnet-4-20250514",
-            "claude-opus-4-20250514",
-            "claude-3-5-haiku-20241022",
-            "gpt-4.1",
-            "gpt-4o",
-            "o4-mini",
-            "gemini-2.5-pro",
-            "gemini-2.5-flash",
-            "qwen2.5-coder:14b",
-        ];
         for model in &catalog {
             assert!(
                 model.pricing.is_some(),
@@ -1736,11 +2141,12 @@ mod catalog_tests {
             ("gemini-2.5-flash", cached(0.30, 2.50, 0.03)),
             ("gemini-2.5-flash-lite", cached(0.10, 0.40, 0.01)),
         ] {
-            assert_eq!(
-                default_model_pricing_at(id, checked_on),
-                Some(expected),
-                "{id}"
-            );
+            // Long-context tiers are covered by `tests/long_context_pricing_516.rs`.
+            let base_rates = default_model_pricing_at(id, checked_on).map(|pricing| ModelPricing {
+                long_context: None,
+                ..pricing
+            });
+            assert_eq!(base_rates, Some(expected), "{id}");
         }
     }
 
@@ -1824,6 +2230,8 @@ mod catalog_tests {
 
         for id in [
             "gemini-3.6-flash",
+            "gemini-3.7-flash",
+            "google/gemini-3.7-flash",
             "gemini-3.8-flash",
             "google/gemini-3.8-flash",
         ] {
@@ -1849,6 +2257,7 @@ mod catalog_tests {
         // OpenRouter `:free` variants must not pick up the scheduled paid rates.
         for id in [
             "google/gemini-3.6-flash:free",
+            "google/gemini-3.7-flash:free",
             "google/gemini-3.8-flash:free",
         ] {
             for at in [last_promotional_second, change] {
@@ -1872,5 +2281,44 @@ mod catalog_tests {
             Some(ModelPricing::free())
         );
         assert_eq!(scheduled_model_pricing_at("gemini-3.5-flash", change), None);
+        // No page lists a price for variants of 3.7 Flash.
+        for at in [last_promotional_second, change] {
+            assert_eq!(default_model_pricing_at("gemini-3.7-flash-tts", at), None);
+        }
+    }
+
+    #[test]
+    fn gemini_carbon_and_argon_introductory_rates_end_on_december_1() {
+        let introductory = ModelPricing::with_cached(2.00, 10.00, 0.10);
+        let regular = ModelPricing::with_cached(4.00, 20.00, 0.20);
+        let change = utc(2026, 12, 1);
+        let last_introductory_second = change - chrono::Duration::seconds(1);
+
+        for id in [
+            "gemini-4-carbon",
+            "google/gemini-4-carbon",
+            "gemini-4-argon",
+            "google/gemini-4-argon",
+        ] {
+            for (at, expected) in [
+                (last_introductory_second, introductory),
+                (change, regular),
+                (utc(2027, 1, 1), regular),
+            ] {
+                assert_eq!(
+                    default_model_pricing_at(id, at),
+                    Some(expected),
+                    "{id} at {at}"
+                );
+            }
+        }
+
+        // The Cyber variants never had the introductory rates.
+        let cyber = "gemini-4-carbon-cyber-permissive";
+        assert_eq!(
+            default_model_pricing_at(cyber, last_introductory_second),
+            None
+        );
+        assert_eq!(default_model_pricing_at(cyber, change), Some(regular));
     }
 }
