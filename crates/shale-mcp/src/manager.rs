@@ -642,8 +642,8 @@ impl McpManager {
     }
 
     /// Re-fetches the tool list from a connected server and revokes any
-    /// `Always allow` grants whose tool disappeared or whose `input_schema`
-    /// changed.
+    /// `Always allow` grants whose tool disappeared or whose definition
+    /// ([`McpToolSpec::approval_binding`]) changed.
     pub async fn refresh_tools(&self, server_id: &str) -> McpResult<Vec<McpToolSpec>> {
         let client = self
             .inner
@@ -674,8 +674,9 @@ impl McpManager {
     ///
     /// When enabling (`allowed = true`), the server must be enabled and
     /// connected and must currently expose `tool_name`; the grant is bound to
-    /// the tool's live `input_schema` and is automatically invalidated if the
-    /// server is reconfigured, removed, or changes the tool's schema.
+    /// the tool's live [`McpToolSpec::approval_binding`] and is automatically
+    /// invalidated if the server is reconfigured, removed, or changes the
+    /// tool's schemas, title or annotations.
     pub fn set_always_allow(
         &self,
         server_id: &str,
@@ -688,26 +689,39 @@ impl McpManager {
             }
             return Ok(());
         }
-        self.grant_always_allow(server_id, tool_name).map(|_| ())
+        let definition = self.live_tool_schema(server_id, tool_name)?;
+        self.grant_always_allow(server_id, tool_name, &definition)
+            .map(|_| ())
     }
 
     /// Records a new user decision to always allow `(server_id, tool_name)` and
     /// returns the [`McpToolSpec::saved_grant_binding`] of exactly the tool and
     /// server it was given for, so the caller can persist a fingerprint of it.
+    ///
+    /// `shown_definition` is the [`McpToolSpec::approval_binding`] the user
+    /// decided on. If the live tool differs, nothing is granted and
+    /// [`ApprovalError::DefinitionChanged`] is returned.
     pub fn grant_always_allow(
         &self,
         server_id: &str,
         tool_name: &str,
+        shown_definition: &Value,
     ) -> Result<Value, ApprovalError> {
         let binding = {
             // Held until the grant is recorded. A server edit then either makes
             // this fail or revokes the grant, and never leaves it active for the
             // new definition.
             let servers = self.inner.servers();
-            let (schema, binding) = self.grant_bindings_in(&servers, server_id, tool_name)?;
+            let (definition, binding) = self.grant_bindings_in(&servers, server_id, tool_name)?;
+            if definition != *shown_definition {
+                return Err(ApprovalError::DefinitionChanged {
+                    server: server_id.to_owned(),
+                    tool: tool_name.to_owned(),
+                });
+            }
             self.inner
                 .gate
-                .allow_tool_always(server_id, tool_name, Some(schema));
+                .allow_tool_always(server_id, tool_name, Some(definition));
             binding
         };
         self.inner.bump();
@@ -1062,7 +1076,7 @@ impl McpManager {
     /// * Denied → returns the record with the `"User denied this tool call"`
     ///   error output; the server is never contacted.
     /// * Approved → re-validates the approval under the gate's lock, verifies
-    ///   any auto-approved tool schema has not changed, runs `tools/call` with
+    ///   any auto-approved tool definition has not changed, runs `tools/call` with
     ///   the server's configured `tool_timeout_secs` (falling back to `timeout`,
     ///   clamped to 10 minutes), and returns the completed record.
     /// * Approved only by an `Always allow` grant that has been withdrawn since
@@ -1099,7 +1113,7 @@ impl McpManager {
                         gate.revoke_tool_for_drift(key);
                     }
                     self.inner.bump();
-                    error_output("tool call aborted: tool input schema changed after auto-approval")
+                    error_output("tool call aborted: tool definition changed after auto-approval")
                 } else {
                     let effective_timeout = server_timeout
                         .unwrap_or(timeout)
@@ -1110,6 +1124,7 @@ impl McpManager {
                             &record.tool_name,
                             record.arguments.clone(),
                             effective_timeout,
+                            tool_spec.output_schema.as_ref(),
                         )
                         .await;
                     // Leave `started` set across `record_health`. A fatal call

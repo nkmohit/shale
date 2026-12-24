@@ -86,6 +86,7 @@ fn search_tool_spec() -> McpToolSpec {
             },
             "required": ["query"],
         }),
+        ..McpToolSpec::default()
     }
 }
 
@@ -101,6 +102,7 @@ fn fetch_tool_spec() -> McpToolSpec {
             },
             "required": ["url"],
         }),
+        ..McpToolSpec::default()
     }
 }
 

@@ -7189,18 +7189,21 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
             name: "read_file".into(),
             description: "Read UTF-8 contents of a file inside the allowed workspace.".into(),
             input_schema: json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+            ..McpToolSpec::default()
         },
         McpToolSpec {
             server_id: "filesystem".into(),
             name: "list_directory".into(),
             description: "List entries in a directory.".into(),
             input_schema: json!({"type": "object", "properties": {"path": {"type": "string"}}}),
+            ..McpToolSpec::default()
         },
         McpToolSpec {
             server_id: "github".into(),
             name: "get_pull_request".into(),
             description: "Fetch metadata and diff summary for a GitHub PR.".into(),
             input_schema: json!({"type": "object", "properties": {"number": {"type": "integer"}}}),
+            ..McpToolSpec::default()
         },
     ];
 

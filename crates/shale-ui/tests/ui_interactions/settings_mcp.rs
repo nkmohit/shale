@@ -1068,7 +1068,7 @@ fn web_search_toggle_backend_key_and_citation_flow(cx: &mut TestAppContext) {
     assert!(!format!("{commands:?}").contains("brave-test-key"));
     assert!(commands.iter().any(|c| matches!(
         c,
-        AppCommand::SetToolAlwaysAllow { server_id, tool_name, allowed: false }
+        AppCommand::SetToolAlwaysAllow { server_id, tool_name, allowed: false, .. }
             if server_id == "shale_web" && tool_name == "web_fetch"
     )));
 }

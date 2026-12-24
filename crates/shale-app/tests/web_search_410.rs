@@ -6,10 +6,12 @@ use std::time::Duration;
 
 use serde_json::{Value, json};
 use shale_app::{EngineConfig, EngineHandle, ShaleEngine};
+use shale_core::mcp::scoped_tool_key;
 use shale_core::{
-    AppCommand, AppPreferences, AutoTitleMode, ConversationId, CoreEvent, MessageId, MessageStatus,
-    ModelParams, NotificationLevel, ProviderConfig, ProviderKind, SecretKey, SecretStore as _,
-    WebSearchBackend, WebSearchConfig,
+    AppCommand, AppPreferences, AutoTitleMode, BUILTIN_WEB_SERVER_ID, ConversationId, CoreEvent,
+    MessageId, MessageStatus, ModelParams, NotificationLevel, ProviderConfig, ProviderKind,
+    SecretKey, SecretStore as _, WEB_FETCH_TOOL, WEB_SEARCH_TOOL, WebSearchBackend,
+    WebSearchConfig,
 };
 use shale_store::{MemorySecretStore, Store};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -737,4 +739,75 @@ async fn models_without_tool_support_get_a_warning_instead_of_web_tools() {
         .map(|r| r.2.get("tools").is_some());
     assert_eq!(offers_tools, Some(false));
     engine.shutdown_and_wait().await;
+}
+
+/// The built-in tools have no server, so the window learns their definition from
+/// the tool list only. "Always allow" is refused without it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn always_allowed_web_search_runs_without_asking() {
+    let (base, log) = spawn_mock().await;
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (engine, mut events) = start(store, secrets, &base).await;
+    engine.send(AppCommand::SyncWindowState).unwrap();
+    let shown_definition = events
+        .until(|ev| match ev {
+            CoreEvent::McpServersUpdated { tools, .. } => tools
+                .iter()
+                .find(|t| t.server_id == BUILTIN_WEB_SERVER_ID && t.name == WEB_SEARCH_TOOL)
+                .map(|tool| tool.approval_binding()),
+            _ => None,
+        })
+        .await;
+    engine
+        .send(AppCommand::SaveWebSearchKey {
+            backend: WebSearchBackend::Brave,
+            api_key: SecretKey::new(SEARCH_KEY),
+        })
+        .unwrap();
+    events
+        .until(|ev| match ev {
+            CoreEvent::WebSearchKeysUpdated { configured } => {
+                configured.contains(&WebSearchBackend::Brave).then_some(())
+            }
+            _ => None,
+        })
+        .await;
+    engine
+        .send(preferences(WebSearchConfig {
+            enabled: true,
+            backend: WebSearchBackend::Brave,
+            ..WebSearchConfig::default()
+        }))
+        .unwrap();
+    engine
+        .send(AppCommand::SetToolAlwaysAllow {
+            server_id: BUILTIN_WEB_SERVER_ID.into(),
+            tool_name: WEB_SEARCH_TOOL.into(),
+            allowed: true,
+            shown_definition: Some(shown_definition),
+        })
+        .unwrap();
+    let grant = scoped_tool_key(BUILTIN_WEB_SERVER_ID, WEB_SEARCH_TOOL);
+    events
+        .until(|ev| match ev {
+            CoreEvent::PreferencesLoaded { preferences } => preferences
+                .always_allow_tools
+                .contains(&grant)
+                .then_some(()),
+            _ => None,
+        })
+        .await;
+
+    ask(&engine);
+    // The first question is about the second tool, which has no grant.
+    let asked = events
+        .until(|ev| match ev {
+            CoreEvent::ToolApprovalRequested { tool_call, .. } => Some(tool_call.tool_name.clone()),
+            _ => None,
+        })
+        .await;
+    assert_eq!(asked, WEB_FETCH_TOOL);
+    assert!(paths(&log).iter().any(|path| path.starts_with("/search")));
+    engine.shutdown();
 }

@@ -116,7 +116,7 @@ async fn mcp_secret_isolation_redacted_events_toggle_and_scoped_always_allow_e2e
             config: simple_stdio_mcp_config("srv_b"),
         })
         .unwrap();
-    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+    let shown_definition = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
         CoreEvent::McpServersUpdated { servers, tools }
             if servers.iter().any(|(c, s)| {
                 c.id == "srv_a" && matches!(s, McpServerStatus::Connected { .. })
@@ -124,7 +124,8 @@ async fn mcp_secret_isolation_redacted_events_toggle_and_scoped_always_allow_e2e
                 c.id == "srv_b" && matches!(s, McpServerStatus::Connected { .. })
             }) && tools.len() >= 2 =>
         {
-            Some(())
+            let tool = tools.iter().find(|tool| tool.server_id == "srv_a")?;
+            Some(tool.approval_binding())
         }
         _ => None,
     })
@@ -136,6 +137,7 @@ async fn mcp_secret_isolation_redacted_events_toggle_and_scoped_always_allow_e2e
             server_id: "srv_a".into(),
             tool_name: "echo_tool".into(),
             allowed: true,
+            shown_definition: Some(shown_definition),
         })
         .unwrap();
     let prefs = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {

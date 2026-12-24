@@ -760,6 +760,18 @@ for raw in sys.stdin:
     }
 }
 
+/// The definition of `write_note` that a window would show now.
+fn shown_write_note(state: &EngineState, server_id: &str) -> Option<serde_json::Value> {
+    let tools = state.mcp.tools();
+    let tool = tools.iter().find(|tool| tool.server_id == server_id)?;
+    Some(tool.approval_binding())
+}
+
+async fn allow_write_note(state: &Arc<EngineState>, server_id: &str) {
+    let shown = shown_write_note(state, server_id);
+    handle_set_tool_always_allow(state, server_id.into(), "write_note".into(), true, shown).await;
+}
+
 fn request_write_note(state: &EngineState) -> shale_core::ToolApprovalState {
     let id = state
         .mcp
@@ -782,7 +794,7 @@ async fn saving_preferences_never_rebinds_a_grant_to_a_changed_schema() {
         .upsert_server(write_note_server(&widened_flag))
         .await;
     state.mcp.connect("notes").await.expect("connect");
-    handle_set_tool_always_allow(&state, "notes".into(), "write_note".into(), true).await;
+    allow_write_note(&state, "notes").await;
 
     let stored = || {
         state
@@ -838,7 +850,7 @@ async fn drifted_grant_stays_revoked_when_the_server_restores_the_old_schema() {
         .upsert_server(write_note_server(&widened_flag))
         .await;
     state.mcp.connect("notes").await.expect("connect");
-    handle_set_tool_always_allow(&state, "notes".into(), "write_note".into(), true).await;
+    allow_write_note(&state, "notes").await;
 
     // Both changes land before the engine has pruned the saved grant.
     std::fs::write(&widened_flag, "").expect("widen schema");
@@ -852,7 +864,7 @@ async fn drifted_grant_stays_revoked_when_the_server_restores_the_old_schema() {
     assert!(!state.mcp.is_always_allowed("notes", "write_note"));
 
     // Only a new decision by the user brings the grant back.
-    handle_set_tool_always_allow(&state, "notes".into(), "write_note".into(), true).await;
+    allow_write_note(&state, "notes").await;
     reconcile_saved_always_allow(&state).await;
     assert!(state.mcp.is_always_allowed("notes", "write_note"));
     state.mcp.shutdown().await;
@@ -914,8 +926,12 @@ impl UnreliableStorage {
     }
 
     async fn set_allowed(&self, server_id: &str, allowed: bool) {
-        handle_set_tool_always_allow(&self.state, server_id.into(), "write_note".into(), allowed)
-            .await;
+        if allowed {
+            allow_write_note(&self.state, server_id).await;
+        } else {
+            let (server_id, tool) = (server_id.into(), "write_note".into());
+            handle_set_tool_always_allow(&self.state, server_id, tool, false, None).await;
+        }
     }
 
     async fn set_widened(&self, widened: bool) {
@@ -1085,7 +1101,7 @@ async fn tool_change_while_its_grant_is_being_saved_is_noticed() {
         .expect("hold the write lock");
     let state = Arc::clone(&app.state);
     let grant = tokio::spawn(async move {
-        handle_set_tool_always_allow(&state, "notes".into(), "write_note".into(), true).await;
+        allow_write_note(&state, "notes").await;
     });
     tokio::time::timeout(std::time::Duration::from_secs(4), async {
         while !app.state.mcp.is_always_allowed("notes", "write_note") {
@@ -1103,6 +1119,33 @@ async fn tool_change_while_its_grant_is_being_saved_is_noticed() {
     grant.await.expect("grant task");
     app.assert_next_call_asks().await;
     assert!(app.stored_grants().is_empty());
+    app.state.mcp.shutdown().await;
+}
+
+#[tokio::test]
+async fn grant_for_a_tool_that_changed_after_it_was_shown_is_refused() {
+    let mut app = UnreliableStorage::new().await;
+    let shown = shown_write_note(&app.state, "notes");
+    assert!(shown.is_some());
+    app.set_widened(true).await;
+    // Neither an outdated definition nor a missing one is a decision on this tool.
+    for not_live in [shown, None] {
+        app.warnings.clear();
+        let (server_id, tool) = ("notes".into(), "write_note".into());
+        handle_set_tool_always_allow(&app.state, server_id, tool, true, not_live).await;
+        app.assert_next_call_asks().await;
+        assert!(app.stored_grants().is_empty());
+        assert!(
+            app.warnings.len() == 1 && app.warnings[0].contains("not as it was shown"),
+            "{:?}",
+            app.warnings
+        );
+    }
+    app.set_allowed("notes", true).await;
+    assert_eq!(
+        request_write_note(&app.state),
+        shale_core::ToolApprovalState::Approved
+    );
     app.state.mcp.shutdown().await;
 }
 
@@ -1471,6 +1514,7 @@ async fn revocation_applies_at_once_while_older_changes_are_still_being_written(
                 server_id: "notes".into(),
                 tool_name: "write_note".into(),
                 allowed,
+                shown_definition: shown_write_note(&app.state, "notes"),
             },
         );
     };

@@ -16,7 +16,7 @@ use shale_providers::{ChatRequest, sha256_hex};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
-use super::web_tools::WebTurn;
+use super::web_tools::{WebTurn, builtin_web_tool_specs};
 use super::*;
 
 pub(super) fn upsert_tool_call_record(list: &mut Vec<ToolCallRecord>, record: ToolCallRecord) {
@@ -779,6 +779,7 @@ pub(super) fn dispatch_set_tool_always_allow(
     server_id: String,
     tool_name: String,
     allowed: bool,
+    shown_definition: Option<Value>,
 ) {
     let revoked_key = (!allowed).then(|| scoped_tool_key(&server_id, &tool_name));
     if let Some(key) = &revoked_key {
@@ -787,7 +788,7 @@ pub(super) fn dispatch_set_tool_always_allow(
     }
     let s = Arc::clone(state);
     state.enqueue_lane(LaneKey::Preferences, async move {
-        handle_set_tool_always_allow(&s, server_id, tool_name, allowed).await;
+        handle_set_tool_always_allow(&s, server_id, tool_name, allowed, shown_definition).await;
         if let Some(key) = revoked_key {
             s.finish_always_allow_revocation(&key);
         }
@@ -799,6 +800,7 @@ pub(super) async fn handle_set_tool_always_allow(
     server_id: String,
     tool_name: String,
     allowed: bool,
+    shown_definition: Option<Value>,
 ) {
     let canonical = scoped_tool_key(&server_id, &tool_name);
     if parse_scoped_tool_key(&canonical).is_none() {
@@ -820,7 +822,13 @@ pub(super) async fn handle_set_tool_always_allow(
             if is_always_allow_revocation_pending(&pending, &canonical) {
                 None
             } else {
-                Some(state.mcp.grant_always_allow(&server_id, &tool_name))
+                // No live definition is `Null`, so a missing one is refused too.
+                let shown_definition = shown_definition.unwrap_or_default();
+                Some(
+                    state
+                        .mcp
+                        .grant_always_allow(&server_id, &tool_name, &shown_definition),
+                )
             }
         };
         let Some(grant) = grant else {
@@ -999,9 +1007,13 @@ pub(super) async fn handle_set_mcp_server_enabled(
 
 impl EngineState {
     pub(super) fn emit_mcp_snapshot(&self) {
+        // The built-in web tools have no server, but windows need their definition
+        // too: "Always allow" is refused without the one that was shown.
+        let mut tools = self.mcp.tools();
+        tools.extend(builtin_web_tool_specs());
         self.emit(CoreEvent::McpServersUpdated {
             servers: self.mcp.servers(),
-            tools: self.mcp.tools(),
+            tools,
         });
     }
 

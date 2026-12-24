@@ -20,8 +20,9 @@ use serde_json::json;
 
 use shale_core::{
     AppCommand, ArenaColumn, ArenaSession, Conversation, ConversationTree, CoreEvent, CostPeriod,
-    CostSummary, Message, MessageStatus, ModelCostBreakdown, ModelParams, NotificationLevel,
-    ProviderKind, ResponseLatency, Role, TokenUsage, ToolApprovalState, ToolCallRecord,
+    CostSummary, McpToolAnnotations, McpToolSpec, Message, MessageStatus, ModelCostBreakdown,
+    ModelParams, NotificationLevel, ProviderKind, ResponseLatency, Role, TokenUsage,
+    ToolApprovalState, ToolCallRecord,
 };
 
 use shale_ui::{

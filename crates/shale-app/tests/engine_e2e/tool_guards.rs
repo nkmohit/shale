@@ -49,7 +49,7 @@ async fn mcp_subprocess_crash_emits_mcp_servers_updated_with_error_status() {
                         shale_core::McpServerStatus::Error(_)
                             | shale_core::McpServerStatus::Disconnected
                     )
-            }) && tools.is_empty() =>
+            }) && !tools.iter().any(|tool| tool.server_id == "crash-test-mcp") =>
         {
             Some(())
         }

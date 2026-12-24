@@ -142,6 +142,7 @@ impl ShaleRootView {
             server_id: BUILTIN_WEB_SERVER_ID.to_owned(),
             tool_name: tool_name.to_owned(),
             allowed: false,
+            shown_definition: None,
         });
         cx.notify();
     }

@@ -711,7 +711,9 @@ async fn builtin_tool_runs_only_after_approval_and_reserves_its_server_id() {
         name: "lookup".into(),
         description: String::new(),
         input_schema: json!({ "type": "object" }),
+        ..shale_core::McpToolSpec::default()
     };
+    let definition = spec.approval_binding();
     let manager = McpManager::with_builtin_tools(vec![spec]);
     let runs = std::sync::atomic::AtomicUsize::new(0);
     let timeout = Duration::from_secs(5);
@@ -759,7 +761,9 @@ async fn builtin_tool_runs_only_after_approval_and_reserves_its_server_id() {
     assert_eq!(runs.load(Ordering::SeqCst), 1);
 
     // A saved grant is restored without a server, but only for the same tool.
-    let saved = manager.grant_always_allow("host_tools", "lookup").unwrap();
+    let saved = manager
+        .grant_always_allow("host_tools", "lookup", &definition)
+        .unwrap();
     manager.revoke_always_allow("host_tools", "lookup");
     let restore = |approved: &serde_json::Value| {
         manager.restore_always_allow("host_tools", "lookup", |live| live == approved)

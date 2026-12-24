@@ -774,7 +774,11 @@ async fn long_tool_loop_keeps_prompt_prefix_cacheable_after_budget_is_exceeded()
         })
         .expect("save mcp");
     recv_until(&mut rx, Duration::from_secs(10), |ev| match ev {
-        CoreEvent::McpServersUpdated { tools, .. } if !tools.is_empty() => Some(()),
+        CoreEvent::McpServersUpdated { tools, .. }
+            if tools.iter().any(|tool| tool.server_id == "bulk") =>
+        {
+            Some(())
+        }
         _ => None,
     })
     .await;
