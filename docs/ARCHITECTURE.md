@@ -154,6 +154,14 @@ Credentials never touch SQLite, FTS5, JSON exports, config files, or log output:
 - **MCP secret stripping**: Before persisting `McpServerConfig` to SQLite, `shale-store` strips every value in `McpTransport::Stdio.env` and `McpTransport::Http.headers` and stores them in `SecretStore` under `mcp:<id>:env:<KEY>` and `mcp:<id>:header:<KEY>`.
 - **Transport hygiene**: Auth headers are marked sensitive (`HeaderValue::set_sensitive(true)`), cross-origin redirects are disabled (`reqwest::redirect::Policy::none()`), Google Gemini authenticates exclusively via `x-goog-api-key` (never `?key=`), and `reqwest::Error` URLs are stripped before entering `ProviderError` or `CoreEvent::StreamError`.
 
+### Sharing a Conversation
+
+**Settings → Data → Export HTML** writes one web page for people who do not have Shale (`crates/shale-store/src/export_html.rs`):
+
+- **Self-contained and inert**: the file has no script and loads nothing. Its content security policy allows only its own style (by hash) and `data:` pictures. Message text is escaped, and elements are written from the parsed Markdown, so raw HTML in a message shows as text. Links open only `http`, `https`, and `mailto` addresses. A picture that a message links from the web becomes a link.
+- **The sender chooses the content**: messages are always included. Other branches, tool calls and results, reasoning, the system prompt, attachments, and model and cost are options, and the file names the kinds that were left out. The system prompt is the current one of the conversation's preset, plus any system messages.
+- **Redaction** (`crates/shale-store/src/redaction.rs`, on by default) replaces keys and tokens in known forms, home folder and Windows drive paths, mail addresses, and web address queries, also in the title and the generated file name, and shows how many it replaced. It cannot find names, passwords, keys in other forms, encoded text, or anything inside pictures, so read the file before you share it.
+
 ### Deny-by-Default MCP Safety Boundary
 
 - Every model-requested tool call enters `ToolApprovalState::Pending` and is blocked until the user explicitly approves it (`AppCommand::ApproveToolCall`). Server-supplied annotations (such as `readOnlyHint`) are treated as untrusted and never bypass approval.

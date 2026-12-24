@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use crate::analytics::{CostPeriod, CostSummary, SearchHit};
 use crate::arena::ArenaSession;
 use crate::context_budget::SpendScope;
+use crate::html_export::{HtmlExportOptions, HtmlExportReport};
 use crate::ids::{
     ArenaSessionId, ConversationId, FolderId, MessageId, PresetId, ProviderId, ToolCallId, WindowId,
 };
@@ -30,6 +31,8 @@ use crate::tree::{Attachment, Conversation, ConversationTree, Folder, Message, M
 pub enum ExportFormat {
     Markdown,
     Json,
+    /// One self-contained web page for people who do not have Shale.
+    Html(HtmlExportOptions),
 }
 
 /// Severity level for transient UI toast notifications.
@@ -680,7 +683,7 @@ pub enum AppCommand {
         provider: ProviderKind,
         account: String,
     },
-    /// Exports a conversation to Markdown or JSON on disk.
+    /// Exports a conversation to Markdown, JSON, or HTML on disk.
     ExportConversation {
         conversation_id: ConversationId,
         format: ExportFormat,
@@ -691,6 +694,13 @@ pub enum AppCommand {
         /// Otherwise, and always when the path is not absolute, an existing file is kept
         /// and the export gets a numbered name such as `name (2).md`.
         overwrite_existing: bool,
+    },
+    /// Counts what an HTML export with `options` would redact, without writing a file.
+    ///
+    /// Answered by [`CoreEvent::HtmlExportReported`].
+    CountHtmlExportRedactions {
+        conversation_id: ConversationId,
+        options: HtmlExportOptions,
     },
     /// Exports an artifact revision's raw content to a file on disk off the UI thread.
     ///
@@ -985,6 +995,8 @@ pub enum CoreEvent {
         mcp_servers_imported: usize,
         providers_imported: usize,
     },
+    /// An HTML export was saved, or its redactions were counted.
+    HtmlExportReported { report: HtmlExportReport },
     /// Universal chat migration import completed.
     ImportCompleted { summary: ImportSummary },
     /// Refreshed cost and token analytics summary for `period`.

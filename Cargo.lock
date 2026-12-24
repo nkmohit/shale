@@ -7457,14 +7457,18 @@ dependencies = [
  "dirs 7.0.0",
  "flate2",
  "keyring",
+ "markdown",
  "proptest",
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "shale-core",
+ "syntect",
  "tempfile",
  "thiserror 2.0.21",
  "tracing",
+ "two-face",
  "uuid",
 ]
 

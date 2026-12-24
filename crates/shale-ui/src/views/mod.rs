@@ -5,6 +5,7 @@ mod arena;
 mod artifact_pane;
 mod composer;
 mod empty_state;
+mod html_export;
 mod inspector;
 pub mod overlays;
 mod quick_ask;

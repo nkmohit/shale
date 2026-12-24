@@ -18,16 +18,16 @@ use shale_core::{
     ConversationSummary, ConversationTree, CoreEvent, CostPeriod, CostSummary,
     DEFAULT_DIFF_CONTEXT_LINES, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DEFAULT_MODEL_ID,
     DEFAULT_OPENAI_MODEL_ID, DiscoveredRuntimeSummary, ExportFormat, Folder, FolderId,
-    GlobalHotkeyState, GlobalHotkeyStatus, ImportSummary, IndexedFileEntry, KnowledgePreviewHit,
-    MAX_ARENA_COLUMNS, McpServerConfig, McpServerStatus, McpToolSpec, McpTransport,
-    MentionCategory, MentionTrigger, Message, MessageId, MessageStatus, ModelCostBreakdown,
-    ModelInfo, ModelParams, NotificationLevel, PresetId, PromptLibrary, PromptTemplate,
-    ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, ResponseLatency, Role, SearchHit,
-    SearchIndexStatus, ShaleThemeTokens, SpendGuardrail, SpendScope, SpendStatus, TokenEstimator,
-    TokenUsage, ToolCallId, ToolCallRecord, UpdateCheckStatus, WindowId, builtin_model_catalog,
-    builtin_presets, calculate_context_budget_from_history_tokens, estimate_attachment_tokens,
-    estimate_cost_for_model, estimate_message_tokens, estimate_turn_cost_usd,
-    extract_tree_artifacts, fold_for_match, normalize_lowercase_char,
+    GlobalHotkeyState, GlobalHotkeyStatus, HtmlExportOptions, HtmlExportReport, ImportSummary,
+    IndexedFileEntry, KnowledgePreviewHit, MAX_ARENA_COLUMNS, McpServerConfig, McpServerStatus,
+    McpToolSpec, McpTransport, MentionCategory, MentionTrigger, Message, MessageId, MessageStatus,
+    ModelCostBreakdown, ModelInfo, ModelParams, NotificationLevel, PresetId, PromptLibrary,
+    PromptTemplate, ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, ResponseLatency,
+    Role, SearchHit, SearchIndexStatus, ShaleThemeTokens, SpendGuardrail, SpendScope, SpendStatus,
+    TokenEstimator, TokenUsage, ToolCallId, ToolCallRecord, UpdateCheckStatus, WindowId,
+    builtin_model_catalog, builtin_presets, calculate_context_budget_from_history_tokens,
+    estimate_attachment_tokens, estimate_cost_for_model, estimate_message_tokens,
+    estimate_turn_cost_usd, extract_tree_artifacts, fold_for_match, normalize_lowercase_char,
 };
 
 pub use shale_core::SendMode;
@@ -1852,6 +1852,10 @@ pub struct ShaleUiState {
     pub discovered_runtimes: Vec<DiscoveredRuntimeSummary>,
     pub local_discovery_in_progress: bool,
     pub last_import_summary: Option<ImportSummary>,
+    /// What the next HTML export includes.
+    pub html_export_options: HtmlExportOptions,
+    /// The latest HTML export or redaction count of any conversation.
+    pub last_html_export: Option<HtmlExportReport>,
     pub last_external_config_import: Option<(String, usize, usize)>,
     pub presets: Vec<AssistantPreset>,
     pub active_preset_id: Option<PresetId>,
@@ -2022,6 +2026,8 @@ impl Default for ShaleUiState {
             discovered_runtimes: Vec::new(),
             local_discovery_in_progress: false,
             last_import_summary: None,
+            html_export_options: HtmlExportOptions::default(),
+            last_html_export: None,
             last_external_config_import: None,
             presets,
             active_preset_id,
@@ -3675,6 +3681,9 @@ impl ShaleUiState {
                 self.last_external_config_import =
                     Some((source_app, mcp_servers_imported, providers_imported));
             }
+            CoreEvent::HtmlExportReported { report } => {
+                self.apply_html_export_report(report);
+            }
             CoreEvent::ImportCompleted { summary } => {
                 self.last_import_summary = Some(summary);
             }
@@ -3955,6 +3964,18 @@ impl ShaleUiState {
     #[must_use]
     pub fn refresh_models_toast_key(provider_id: ProviderId) -> String {
         format!("refresh-models:{provider_id}")
+    }
+
+    /// Keeps the saved file of the last export when the same export is only counted again.
+    fn apply_html_export_report(&mut self, mut report: HtmlExportReport) {
+        if report.saved_path.is_none()
+            && let Some(last) = &self.last_html_export
+            && last.conversation_id == report.conversation_id
+            && last.options == report.options
+        {
+            report.saved_path.clone_from(&last.saved_path);
+        }
+        self.last_html_export = Some(report);
     }
 
     /// Appends a transient notification toast, coalescing identical active toasts with a count
@@ -5655,6 +5676,7 @@ pub fn sanitized_export_filename(title: &str, format: ExportFormat) -> String {
     let ext = match format {
         ExportFormat::Markdown => "md",
         ExportFormat::Json => "json",
+        ExportFormat::Html(_) => "html",
     };
     let stem = shale_core::export_filename_stem(title)
         .filter(|stem| stem != "conversation")

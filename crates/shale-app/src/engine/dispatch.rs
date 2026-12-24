@@ -17,8 +17,8 @@ use super::conversations::{
 };
 use super::costs::handle_update_monthly_budget;
 use super::import_export::{
-    dispatch_export_artifact, handle_export_conversation, handle_import_auto,
-    handle_import_chatgpt, handle_import_external_config,
+    dispatch_export_artifact, handle_count_html_export_redactions, handle_export_conversation,
+    handle_import_auto, handle_import_chatgpt, handle_import_external_config,
 };
 use super::knowledge::{
     handle_add_knowledge_folder, handle_list_indexed_files, handle_reindex_knowledge_folder,
@@ -449,6 +449,19 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
                     "deduplicated in-flight ExportConversation request"
                 );
             }
+        }
+        AppCommand::CountHtmlExportRedactions {
+            conversation_id,
+            options,
+        } => {
+            let s = Arc::clone(state);
+            // A repeated request while the same count is running gets the same answer.
+            state.try_spawn_background_task(
+                BackgroundTaskKey::CountHtmlExportRedactions(conversation_id, options),
+                move |cancel| async move {
+                    handle_count_html_export_redactions(&s, conversation_id, options, cancel).await;
+                },
+            );
         }
         AppCommand::ExportArtifact { filename, content } => {
             dispatch_export_artifact(state, filename, content);

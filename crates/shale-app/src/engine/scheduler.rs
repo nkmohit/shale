@@ -5,8 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use shale_core::{
-    ConversationId, CoreEvent, CostPeriod, NotificationLevel, ProviderId, ProviderKind,
-    SearchIndexStatus, WindowId,
+    ConversationId, CoreEvent, CostPeriod, HtmlExportOptions, NotificationLevel, ProviderId,
+    ProviderKind, SearchIndexStatus, WindowId,
 };
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
@@ -209,6 +209,7 @@ pub(super) enum BackgroundTaskKey {
     ImportChatGpt,
     ImportAuto,
     ExportConversation(ConversationId),
+    CountHtmlExportRedactions(ConversationId, HtmlExportOptions),
     ExportArtifact(u64),
     RefreshModels {
         provider_id: Option<ProviderId>,
