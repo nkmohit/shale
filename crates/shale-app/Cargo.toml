@@ -17,6 +17,12 @@ path = "src/lib.rs"
 name = "shale"
 path = "src/main.rs"
 
+[features]
+default = ["native-audio"]
+# Microphone capture, audio playback and OS text-to-speech. Without it the voice
+# commands report that this build has no audio support.
+native-audio = ["dep:cpal", "dep:objc2-foundation", "dep:windows"]
+
 [lints]
 workspace = true
 
@@ -47,15 +53,23 @@ tracing-subscriber.workspace = true
 ashpd = { version = "0.13", default-features = false, features = ["async-io", "global_shortcuts"] }
 x11rb = "0.13.2"
 
+[target.'cfg(any(target_os = "macos", target_os = "windows"))'.dependencies]
+cpal = { version = "0.18.2", default-features = false, optional = true }
+
 [target.'cfg(target_os = "macos")'.dependencies]
 # The same versions that gpui uses.
 objc2 = "0.6"
 objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "NSApplication", "NSEvent", "NSResponder"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString"], optional = true }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62.2", default-features = false, features = ["std", "Win32_Media_Speech", "Win32_System_Com", "Win32_System_RemoteDesktop"], optional = true }
 
 [build-dependencies]
 embed-resource = "3.0"
 
 [dev-dependencies]
+axum.workspace = true
 rusqlite.workspace = true
 gpui-kit = { workspace = true, features = ["test-support"] }
 shale-bench = { path = "../shale-bench" }

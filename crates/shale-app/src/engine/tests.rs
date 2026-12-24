@@ -265,6 +265,8 @@ fn test_engine_state_with_store(
         active_arenas: Mutex::new(HashMap::new()),
         active_arena_count: Arc::new(AtomicUsize::new(0)),
         active_quick_asks: Mutex::new(HashMap::new()),
+        audio: native_audio_backend(),
+        voice_runs: Mutex::new(VoiceRuns::default()),
         model_catalog: Mutex::new(HashMap::new()),
         model_catalog_by_provider: Mutex::new(HashMap::new()),
         tool_refusals: Mutex::new(HashSet::new()),

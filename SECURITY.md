@@ -47,6 +47,7 @@ Shale is designed as a **local-first** AI desktop client with strict credential 
   - a configured remote LLM provider, a remote Streamable HTTP MCP server, or an optional non-loopback `/v1/embeddings` endpoint for semantic RAG. Local (`stdio`) MCP servers can also use the network themselves;
   - **web search** (off by default): `web_search` sends a query that the model writes from the chat to the selected search service (your SearXNG instance, Brave, Tavily, or Kagi). With **Provider search** on, Anthropic runs the searches on its own servers without asking you;
   - **page fetching**: `web_fetch` (offered while web search is on) and `@url` connect from your computer (through your proxy, if one is set) to the public site in the address and to any public site it redirects to;
+  - an optional transcription or speech endpoint that you set in **Settings → General → Voice** (see [`docs/VOICE.md`](docs/VOICE.md)). A recording is sent only after you finish a dictation, and message text only when you choose **Read aloud** with a speech endpoint turned on;
   - a manual update check, which contacts GitHub.
 
   `web_search` and `web_fetch` also work with local models. Local models (Ollama, LM Studio, llama.cpp, etc.) therefore run offline only while web search is off and no other feature above is in use. The default lexical RAG engine always runs offline. See [`docs/WEB_SEARCH.md`](docs/WEB_SEARCH.md).

@@ -230,6 +230,7 @@ impl ShaleRootView {
             .flex_shrink_0()
             .child(mode_btn(AppMode::Chat, "mode-chat", window, cx))
             .child(mode_btn(AppMode::Arena, "mode-arena", window, cx));
+        let microphone_indicator = self.render_microphone_indicator(compact_bar, cx);
 
         let right_cluster = h_flex()
             .flex_1()
@@ -375,6 +376,11 @@ impl ShaleRootView {
                     .gap(px(if compact_bar { 8. } else { 12. }))
                     .child(left_cluster)
                     .child(center_switcher)
+                    // Never shrinks or clips, unlike the clusters beside it.
+                    .children(
+                        microphone_indicator
+                            .map(|indicator| div().flex_shrink_0().child(indicator)),
+                    )
                     .child(right_cluster),
             )
     }

@@ -39,6 +39,7 @@ These tables are generated from the `SHORTCUTS` table in `crates/shale-ui/src/ac
 | Send Prompt | `⌘↵` | `Ctrl+Enter` | `SendPrompt` | Sends the chat or Arena prompt in either send-key mode. In Quick Ask, opens the exchange in a full chat |
 | Stop Generation | `⌘.` | `Ctrl+.` | `StopGeneration` | Cancels the active chat, Arena, or Quick Ask stream, or a running branch compaction or title regeneration |
 | Attach File | `⌘U` | `Ctrl+U` | `AttachFile` | Opens the file picker and attaches files to the message |
+| Start or Stop Dictation | `⌘⇧L` | `Ctrl+Shift+L` | `ToggleDictation` | Records into the draft and transcribes it. `Esc` discards. See [Voice](VOICE.md) |
 | Paste Raw Text | `⌘⇧V` | `Ctrl+Shift+V` | `PasteRaw` | Pastes into the focused composer without collapsing long text into a snippet attachment |
 | System Prompt Editor | `⌘⇧S` | `Ctrl+Shift+S` | `ToggleSystemPromptEditor` | Shows or hides the system prompt editor in the Inspector |
 | Context Budget Breakdown | `⌘⇧B` | `Ctrl+Shift+B` | `ToggleContextBudget` | Shows or hides token usage by system prompt, history, attachments, and draft |

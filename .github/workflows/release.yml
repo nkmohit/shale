@@ -204,7 +204,10 @@ jobs:
             security list-keychains -d user -s "${KEYCHAIN_PATH}"
             security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KEYCHAIN_PASS}" "${KEYCHAIN_PATH}"
 
+            # The hardened runtime blocks the microphone without this entitlement,
+            # even after the user allows access.
             codesign --force --deep --options runtime --timestamp \
+              --entitlements packaging/macos/Shale.entitlements \
               --sign "${APPLE_SIGNING_IDENTITY}" \
               dist/Shale.app
             codesign --verify --deep --strict --verbose=2 dist/Shale.app

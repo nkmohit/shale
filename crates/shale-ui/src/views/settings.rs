@@ -5462,6 +5462,8 @@ impl ShaleRootView {
                         )
                     })
             })
+            // Last, because it is by far the tallest card of the page.
+            .child(self.render_voice_settings(cx))
     }
 
     /// Lists every warning of the last import, or nothing when there was none.

@@ -24,9 +24,10 @@ use crate::actions::{
     NextArtifactVersion, NextDiffHunk, OpenDocumentation, OpenGlobalSearch, OpenSettings, PasteRaw,
     PrevArtifactVersion, PrevDiffHunk, Quit, RegenerateConversationTitle, SHORTCUTS,
     ShortcutSection, ShowAll, StopGeneration, ToggleArenaMode, ToggleArtifactPane,
-    ToggleContextBudget, ToggleInspector, ToggleKeyboardCheatSheet, TogglePerfChip, ToggleQuickAsk,
-    ToggleSidebar, ToggleSystemPromptEditor, ToggleTheme, ZoomIn, ZoomOut, ZoomReset, ZoomWindow,
-    build, needs_explicit_choice, platform_keystroke_label, shortcut_label,
+    ToggleContextBudget, ToggleDictation, ToggleInspector, ToggleKeyboardCheatSheet,
+    TogglePerfChip, ToggleQuickAsk, ToggleSidebar, ToggleSystemPromptEditor, ToggleTheme, ZoomIn,
+    ZoomOut, ZoomReset, ZoomWindow, build, needs_explicit_choice, platform_keystroke_label,
+    shortcut_label,
 };
 use crate::state::{
     AppMode, ModelPickerTarget, SendMode, SettingsTab, ShaleUiState, relative_time_short,
@@ -73,6 +74,8 @@ pub(crate) enum PaletteAction {
     ToggleSendMode,
     NewWindow,
     OpenInNewWindow(shale_core::ConversationId),
+    ToggleDictation,
+    ToggleReadAloud,
     CompactBranch,
     RegenerateTitle,
     ToggleContextBudget,
@@ -211,6 +214,22 @@ static PALETTE_COMMANDS: &[PaletteCommand] = &[
         subtitle: Some("Switch between Enter sends and Cmd/Ctrl+Enter sends"),
         gpui_action: None,
         action: PaletteAction::ToggleSendMode,
+    },
+    PaletteCommand {
+        group: "ACTIONS",
+        icon: IconName::Bot,
+        label: "Start or Stop Dictation",
+        subtitle: Some("Speak into the composer draft; nothing is sent automatically"),
+        gpui_action: Some(build::<ToggleDictation>),
+        action: PaletteAction::ToggleDictation,
+    },
+    PaletteCommand {
+        group: "ACTIONS",
+        icon: IconName::Bot,
+        label: "Read Last Response Aloud",
+        subtitle: Some("Listen to the latest response with the configured voice"),
+        gpui_action: None,
+        action: PaletteAction::ToggleReadAloud,
     },
     PaletteCommand {
         group: "ACTIONS",
@@ -1242,6 +1261,7 @@ impl ShaleRootView {
         self.state.mode = AppMode::Chat;
         self.state.highlighted_message_id = Some(msg_id);
         self.state.pending_scroll_message_id = Some(msg_id);
+        self.discard_dictation_when_leaving_chat(Some(conv_id));
         self.state.pending_create_request_id = None;
         // Rows exist only for the active branch, but search also returns messages on inactive
         // ones. When the conversation is not loaded yet, `ConversationLoaded` settles this.
@@ -2747,6 +2767,8 @@ impl ShaleRootView {
             PaletteAction::OpenInNewWindow(conversation_id) => {
                 self.open_new_window(Some(conversation_id), cx);
             }
+            PaletteAction::ToggleDictation => self.toggle_dictation(window, cx),
+            PaletteAction::ToggleReadAloud => self.toggle_read_last_response(cx),
             PaletteAction::CompactBranch => self.compact_active_branch(window, cx),
             PaletteAction::RegenerateTitle => self.regenerate_active_title(window, cx),
             PaletteAction::ToggleContextBudget => self.toggle_context_budget_popover(cx),
@@ -2754,6 +2776,7 @@ impl ShaleRootView {
             PaletteAction::SelectConversation(conversation_id) => {
                 self.close_quick_ask_state(cx);
                 self.state.mode = AppMode::Chat;
+                self.discard_dictation_when_leaving_chat(Some(conversation_id));
                 self.state.pending_create_request_id = None;
                 self.emit_navigation(AppCommand::SelectConversation { conversation_id });
             }

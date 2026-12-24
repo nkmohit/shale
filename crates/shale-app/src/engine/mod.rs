@@ -39,6 +39,7 @@ mod tree_cache;
 mod turn_meter;
 mod turns;
 mod utility_completion;
+mod voice;
 mod web_tools;
 
 #[cfg(test)]
@@ -76,6 +77,7 @@ use crate::rss::sample_process_rss_bytes;
 use crate::rss_sampler::{
     RssSnapshot, RssTelemetryControl, rss_telemetry_channel, run_rss_sampler,
 };
+use crate::voice::{AudioBackend, native_audio_backend};
 
 use self::arena::ArenaRun;
 use self::bootstrap::run_engine_loop;
@@ -91,6 +93,7 @@ use self::scheduler::{
 };
 use self::streaming::StreamRegistry;
 use self::tree_cache::TreeCache;
+use self::voice::VoiceRuns;
 
 /// Capacity of the multi-window [`CoreEvent`] broadcast fan-out channel.
 const EVENT_BROADCAST_CAPACITY: usize = 2048;
@@ -241,6 +244,9 @@ pub struct EngineConfig {
     /// Treats every endpoint as able to run provider-native web search (used in
     /// tests against local loopback mock servers).
     pub force_native_web_search_support: bool,
+    /// Optional audio device override (used in tests so nothing records or plays).
+    /// When `None`, the platform backend is used.
+    pub audio_backend: Option<Arc<dyn AudioBackend>>,
     /// Channel to the app's single global hotkey daemon. The engine never owns a
     /// daemon itself; when `None` (headless or tests), hotkey commands report an
     /// inactive status.
@@ -263,6 +269,7 @@ impl Default for EngineConfig {
             tool_output_budget: None,
             web_search_endpoint_override: None,
             force_native_web_search_support: false,
+            audio_backend: None,
             hotkey_requests: None,
         }
     }
@@ -309,6 +316,13 @@ impl EngineConfig {
     #[must_use]
     pub fn with_tool_output_budget(mut self, budget: ToolOutputBudget) -> Self {
         self.tool_output_budget = Some(budget);
+        self
+    }
+
+    /// Replaces the platform microphone, speaker and speech engine.
+    #[must_use]
+    pub fn with_audio_backend(mut self, backend: Arc<dyn AudioBackend>) -> Self {
+        self.audio_backend = Some(backend);
         self
     }
 }
@@ -587,6 +601,8 @@ struct EngineState {
     active_arena_count: Arc<AtomicUsize>,
     /// In-flight Quick Ask streams, at most one per window.
     active_quick_asks: Mutex<HashMap<WindowId, QuickAskRun>>,
+    audio: Arc<dyn AudioBackend>,
+    voice_runs: Mutex<VoiceRuns>,
     model_catalog: Mutex<HashMap<ProviderKind, Vec<ModelInfo>>>,
     model_catalog_by_provider: Mutex<HashMap<ProviderId, Vec<ModelInfo>>>,
     /// Models whose server refused tools, whatever the catalogs say. Forgotten when the models
@@ -688,6 +704,10 @@ impl ShaleEngine {
             }
         };
 
+        let audio = config
+            .audio_backend
+            .clone()
+            .unwrap_or_else(native_audio_backend);
         let state = Arc::new(EngineState {
             store,
             secrets,
@@ -713,6 +733,8 @@ impl ShaleEngine {
             active_arenas: Mutex::new(HashMap::new()),
             active_arena_count: Arc::clone(&active_arena_count),
             active_quick_asks: Mutex::new(HashMap::new()),
+            audio,
+            voice_runs: Mutex::new(VoiceRuns::default()),
             model_catalog: Mutex::new(initial_model_catalog_map()),
             model_catalog_by_provider: Mutex::new(HashMap::new()),
             tool_refusals: Mutex::new(HashSet::new()),

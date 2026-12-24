@@ -242,6 +242,7 @@ impl ShaleRootView {
             .as_ref()
             .is_some_and(|t| t.conversation().id == conversation_id)
         {
+            self.discard_dictation_when_leaving_chat(None);
             self.state.active_tree = None;
             self.state.invalidate_active_path_cache();
             self.cancel_edit_and_branch(window, cx);

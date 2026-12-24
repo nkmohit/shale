@@ -30,6 +30,8 @@
     <true/>
     <key>NSHumanReadableCopyright</key>
     <string>Copyright © Shale Contributors. Licensed under Apache-2.0.</string>
+    <key>NSMicrophoneUsageDescription</key>
+    <string>Shale records your voice only while dictation is on, and sends the recording to the transcription endpoint you choose in Settings.</string>
     <key>NSPrincipalClass</key>
     <string>NSApplication</string>
     <key>NSRequiresAquaSystemAppearance</key>
