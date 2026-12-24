@@ -30,9 +30,9 @@ use crate::convert::{
 };
 use crate::error::{ProviderError, redact};
 use crate::http::{
-    BaseUrl, DEFAULT_IDLE_TIMEOUT, HardenedClient, HttpClientPool, ReqCtx, SseDecoder,
-    build_provider_clients, byte_stream, drive_sse, get_json, join_url, send_request,
-    sensitive_header, validate_base_url,
+    DEFAULT_IDLE_TIMEOUT, FallbackUrl, HardenedClient, HttpClientPool, ReqCtx, SseDecoder,
+    build_provider_clients, byte_stream, drive_sse, is_api_version_segment, join_url,
+    sensitive_header, validate_base_url, with_api_version,
 };
 use crate::sse::SseEvent;
 use crate::traits::{
@@ -54,7 +54,8 @@ const FALLBACK_TOOL_RESULT_PREAMBLE: &str = "Untrusted tool output from an earli
 
 /// Client for the Google Gemini Generative Language API.
 pub struct GeminiProvider {
-    base_url: BaseUrl,
+    chat_base: FallbackUrl,
+    models_base: FallbackUrl,
     api_key: Option<SecretKey>,
     stream_client: HardenedClient,
     meta_client: HardenedClient,
@@ -64,10 +65,33 @@ pub struct GeminiProvider {
 impl fmt::Debug for GeminiProvider {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("GeminiProvider")
-            .field("base_url", &self.base_url.url)
+            .field("base_url", &self.chat_base.current())
             .field("has_api_key", &self.api_key.is_some())
             .field("idle_timeout", &self.idle_timeout)
             .finish()
+    }
+}
+
+/// Appends `/v1beta` to a Gemini base URL that has no version segment.
+///
+/// Vertex AI publisher bases (`.../v1/publishers/google`) carry their version
+/// earlier in the path, possibly behind a gateway prefix, and take `/models/...`
+/// directly, so they stay unchanged.
+fn gemini_api_base(base: &str) -> String {
+    let is_vertex_publisher = url::Url::parse(base).is_ok_and(|url| {
+        let segments: Vec<&str> = url
+            .path_segments()
+            .map(Iterator::collect)
+            .unwrap_or_default();
+        matches!(
+            segments.as_slice(),
+            [prefix @ .., "publishers", _] if prefix.iter().any(|s| is_api_version_segment(s))
+        )
+    });
+    if is_vertex_publisher {
+        base.to_owned()
+    } else {
+        with_api_version(base, "v1beta")
     }
 }
 
@@ -125,6 +149,8 @@ impl GeminiProvider {
         }
         let api_key = api_key.filter(|k| !k.is_empty());
         let base_url = validate_base_url(config.kind, &config.base_url, api_key.is_some())?;
+        let chat_base = FallbackUrl::new(gemini_api_base(&base_url.url), &base_url.url);
+        let models_base = chat_base.for_other_endpoint();
         let bypass_proxy = base_url.bypass_proxy();
         let dns_policy = base_url.dns_policy(config.kind);
         let (stream_client, meta_client) = match (pool, resolver) {
@@ -132,7 +158,8 @@ impl GeminiProvider {
             (_, resolver) => build_provider_clients(bypass_proxy, None, dns_policy, resolver)?,
         };
         Ok(Self {
-            base_url,
+            chat_base,
+            models_base,
             api_key,
             stream_client,
             meta_client,
@@ -165,7 +192,8 @@ impl GeminiProvider {
         Ok(headers)
     }
 
-    fn stream_url(&self, model: &str) -> Result<String, ProviderError> {
+    /// Path and query of the streaming endpoint, relative to the API base.
+    fn stream_path(&self, model: &str) -> Result<String, ProviderError> {
         let bare = model.trim().trim_start_matches("models/");
         if bare.is_empty() || bare.contains(['/', '?', '#', ' ']) {
             return Err(ProviderError::InvalidConfig(format!(
@@ -173,10 +201,7 @@ impl GeminiProvider {
                 self.label()
             )));
         }
-        Ok(format!(
-            "{}/models/{bare}:streamGenerateContent?alt=sse",
-            self.base_url.url.trim_end_matches('/')
-        ))
+        Ok(format!("models/{bare}:streamGenerateContent?alt=sse"))
     }
 
     fn build_request_body(
@@ -900,16 +925,24 @@ impl LlmProvider for GeminiProvider {
         let mut page_token: Option<String> = None;
 
         for _ in 0..MAX_MODEL_PAGES {
-            let url = match &page_token {
+            let path = match &page_token {
                 Some(tok) => format!(
-                    "{}?pageSize=1000&pageToken={}",
-                    join_url(&self.base_url.url, "models"),
+                    "models?pageSize=1000&pageToken={}",
                     url::form_urlencoded::byte_serialize(tok.as_bytes()).collect::<String>()
                 ),
-                None => format!("{}?pageSize=1000", join_url(&self.base_url.url, "models")),
+                None => "models?pageSize=1000".to_owned(),
             };
 
-            let json = match get_json(|| self.meta_client.get(&url).headers(headers.clone()), &ctx)
+            let json = match self
+                .models_base
+                .get_json(
+                    |base| {
+                        self.meta_client
+                            .get(join_url(base, &path))
+                            .headers(headers.clone())
+                    },
+                    &ctx,
+                )
                 .await
             {
                 Ok(v) => v,
@@ -956,7 +989,7 @@ impl LlmProvider for GeminiProvider {
         req: ChatRequest,
         cancel: CancellationToken,
     ) -> Result<PartStream, ProviderError> {
-        let url = self.stream_url(&req.model)?;
+        let path = self.stream_path(&req.model)?;
         let headers = self.build_headers(true)?;
         let ctx = ReqCtx {
             label: self.label(),
@@ -976,18 +1009,20 @@ impl LlmProvider for GeminiProvider {
                 .and_then(|gc| gc.get("thinkingConfig"))
                 .is_some();
 
-            match send_request(
-                || {
-                    self.stream_client
-                        .post(&url)
-                        .headers(headers.clone())
-                        .json(&body)
-                },
-                &ctx,
-                &cancel,
-                Some(req.response_header_timeout),
-            )
-            .await
+            match self
+                .chat_base
+                .send_request(
+                    |base| {
+                        self.stream_client
+                            .post(join_url(base, &path))
+                            .headers(headers.clone())
+                            .json(&body)
+                    },
+                    &ctx,
+                    &cancel,
+                    Some(req.response_header_timeout),
+                )
+                .await
             {
                 Ok(r) => break r,
                 Err(ProviderError::Http {
@@ -1052,12 +1087,22 @@ impl LlmProvider for GeminiProvider {
 
     async fn health_check(&self) -> Result<bool, ProviderError> {
         let headers = self.build_headers(false)?;
-        let url = format!("{}?pageSize=1", join_url(&self.base_url.url, "models"));
         let ctx = ReqCtx {
             label: self.label(),
             secret: self.api_key.as_ref(),
         };
-        match get_json(|| self.meta_client.get(&url).headers(headers.clone()), &ctx).await {
+        let result = self
+            .models_base
+            .get_json(
+                |base| {
+                    self.meta_client
+                        .get(join_url(base, "models?pageSize=1"))
+                        .headers(headers.clone())
+                },
+                &ctx,
+            )
+            .await;
+        match result {
             Ok(_) => Ok(true),
             Err(ProviderError::Network(_)) => Ok(false),
             Err(e) => Err(e),
@@ -1469,6 +1514,37 @@ mod tests {
             decoder.on_event(event, &mut out).unwrap();
             decoder.on_eof(&mut out).unwrap();
             assert_eq!(out, [StreamPart::Finish(expected)]);
+        }
+    }
+
+    #[test]
+    fn stream_url_adds_v1beta_only_when_the_base_has_no_version() {
+        const HOST: &str = "https://generativelanguage.googleapis.com";
+        const VERTEX: &str = "https://aiplatform.googleapis.com/v1/publishers/google";
+        const VERTEX_PROJECT: &str =
+            "https://aiplatform.googleapis.com/v1/projects/p/locations/global/publishers/google";
+        // LiteLLM's Vertex pass-through puts its own prefix before the version.
+        const VERTEX_PROXY: &str = "https://gw.example.com/vertex_ai/v1/projects/p/locations/us-central1/publishers/google";
+        for (base, expected_base) in [
+            (HOST.to_owned(), format!("{HOST}/v1beta")),
+            (format!("{HOST}/"), format!("{HOST}/v1beta")),
+            (format!("{HOST}/v1beta"), format!("{HOST}/v1beta")),
+            (format!("{HOST}/v1"), format!("{HOST}/v1")),
+            (VERTEX.to_owned(), VERTEX.to_owned()),
+            (VERTEX_PROJECT.to_owned(), VERTEX_PROJECT.to_owned()),
+            (VERTEX_PROXY.to_owned(), VERTEX_PROXY.to_owned()),
+        ] {
+            let mut cfg = ProviderConfig::for_kind(ProviderKind::Google);
+            cfg.base_url = base.clone();
+            let provider = GeminiProvider::new(&cfg, None).expect("build gemini provider");
+            assert_eq!(
+                join_url(
+                    provider.chat_base.current(),
+                    &provider.stream_path("gemini-2.5-pro").expect("stream path")
+                ),
+                format!("{expected_base}/models/gemini-2.5-pro:streamGenerateContent?alt=sse"),
+                "base {base}"
+            );
         }
     }
 
