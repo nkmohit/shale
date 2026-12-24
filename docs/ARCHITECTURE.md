@@ -137,7 +137,7 @@ Chat transcripts render through `gpui-kit`'s `MessageScroller`, which sits direc
 
 Raw SSE streams from fast models—or 4 concurrent Arena columns running at `80 tok/s` each (`320 tok/s` aggregate)—can emit hundreds of tiny token frames per second. Updating GPUI entities on every network packet wastes layout cycles between display refreshes.
 
-`shale-providers` passes incoming `StreamPart::Text` and `StreamPart::Reasoning` chunks through an **8 ms frame-coalescing batcher** (`DEFAULT_COALESCE_WINDOW`) aligned to 120 Hz vsync:
+`shale-providers` passes incoming `StreamPart::Text`, `StreamPart::Refusal` (shown as text) and `StreamPart::Reasoning` chunks through an **8 ms frame-coalescing batcher** (`DEFAULT_COALESCE_WINDOW`) aligned to 120 Hz vsync:
 
 - Text and reasoning deltas arriving within an 8 ms window are concatenated into a single `CoreEvent::StreamDelta` (or `CoreEvent::ArenaDelta`).
 - Control boundaries (`StreamPart::TextWasReasoning`, `StreamPart::ToolCall`, `StreamPart::Usage`, `StreamPart::Finish`, or any error) flush immediately with zero added latency.

@@ -102,8 +102,10 @@ async fn collect_output(
             Ok(StreamPart::Reasoning(delta)) => output.reasoning.push_str(&delta),
             Ok(StreamPart::Finish(reason)) => {
                 output.hit_token_limit = reason == FinishReason::Length;
-                output.refused = matches!(reason, FinishReason::ContentFilter(_));
+                // Also after some text: the fragment before a refusal is no answer.
+                output.refused |= matches!(reason, FinishReason::ContentFilter(_));
             }
+            Ok(StreamPart::Refusal(_)) => output.refused = true,
             Ok(StreamPart::TextWasReasoning) => {
                 output.reasoning.push_str(&std::mem::take(&mut output.text));
             }

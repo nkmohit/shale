@@ -124,7 +124,10 @@ pub(super) struct ProviderCompletion {
 /// A model that is known to reason gets twice `timeout`, because it may think even when asked
 /// not to.
 ///
-/// Returns no text as soon as `cancel` fires, on timeout, and if the provider is unavailable.
+/// Returns no text as soon as `cancel` fires, on timeout, and if the provider is unavailable. The
+/// same holds if the model refuses or a safety filter stops the reply, even after some text:
+/// callers use the text as data, and neither a refusal nor the fragment before one is a title or
+/// a summary.
 pub(super) async fn collect_provider_completion(
     state: &Arc<EngineState>,
     req: CompletionRequest,

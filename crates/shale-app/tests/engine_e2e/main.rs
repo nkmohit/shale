@@ -33,6 +33,7 @@ mod helpers;
 mod local_models;
 mod multi_window;
 mod reasoning_without_open_tag;
+mod refused_background_requests;
 mod safety_stop;
 mod tool_cancellation;
 mod tool_guards;
