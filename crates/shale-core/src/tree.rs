@@ -15,6 +15,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, CoreResult};
+use crate::events::KnowledgeCitation;
 use crate::ids::{AttachmentId, ConversationId, FolderId, MessageId, PresetId};
 use crate::mcp::ToolCallRecord;
 use crate::provider::{ProviderKind, ResponseLatency, TokenUsage};
@@ -329,6 +330,9 @@ pub struct Message {
     pub attachments: Vec<Attachment>,
     #[serde(default)]
     pub tool_calls: Vec<ToolCallRecord>,
+    /// Local Knowledge passages that were in the prompt of this reply.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub citations: Vec<KnowledgeCitation>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub usage: Option<TokenUsage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -356,6 +360,7 @@ impl Message {
             provider_id: None,
             attachments: Vec::new(),
             tool_calls: Vec::new(),
+            citations: Vec::new(),
             usage: None,
             latency: None,
             created_at: Utc::now(),
@@ -384,6 +389,7 @@ impl Message {
             provider_id: Some(provider_id),
             attachments: Vec::new(),
             tool_calls: Vec::new(),
+            citations: Vec::new(),
             usage: None,
             latency: None,
             created_at: Utc::now(),
@@ -409,6 +415,7 @@ impl Message {
             provider_id: None,
             attachments: Vec::new(),
             tool_calls: Vec::new(),
+            citations: Vec::new(),
             usage: None,
             latency: None,
             created_at: Utc::now(),
@@ -434,6 +441,7 @@ impl Message {
             provider_id: None,
             attachments: Vec::new(),
             tool_calls: Vec::new(),
+            citations: Vec::new(),
             usage: None,
             latency: None,
             created_at: Utc::now(),
@@ -846,6 +854,7 @@ impl ConversationTree {
             provider_id: target.provider_id,
             attachments,
             tool_calls: Vec::new(),
+            citations: Vec::new(),
             usage: None,
             latency: None,
             created_at: Utc::now(),

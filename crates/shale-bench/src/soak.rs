@@ -642,6 +642,8 @@ async fn run_soak_with_provider(
                     end_line: p.end_line,
                     excerpt: p.excerpt,
                     score: p.score,
+                    file_hash: Some(p.content_hash),
+                    ..KnowledgeCitation::default()
                 })
                 .collect();
             ui_state.apply_core_event(CoreEvent::KnowledgeCitationsLoaded {

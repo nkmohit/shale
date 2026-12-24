@@ -1274,6 +1274,7 @@ fn active_citation_eviction_remeasures_both_evicted_and_incoming_scroller_rows(
                     "Detailed retrieved excerpt #{c_ix} for turn {ix} covering virtual list row invalidation."
                 ),
                 score: 0.94,
+                ..Default::default()
             })
             .collect();
         state.apply_core_event(CoreEvent::KnowledgeCitationsLoaded {
@@ -1358,6 +1359,7 @@ fn active_citation_eviction_remeasures_both_evicted_and_incoming_scroller_rows(
                                 "Incoming 257th citation that evicts the oldest active citation."
                                     .into(),
                             score: 0.96,
+                            ..Default::default()
                         }],
                     },
                     window,

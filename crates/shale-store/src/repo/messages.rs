@@ -5,8 +5,8 @@ use std::collections::HashMap;
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use shale_core::{
-    ConversationId, Message, MessageId, MessageStatus, ProviderKind, ResponseLatency, Role,
-    TokenUsage, ToolCallRecord,
+    ConversationId, KnowledgeCitation, Message, MessageId, MessageStatus, ProviderKind,
+    ResponseLatency, Role, TokenUsage, ToolCallRecord,
 };
 
 use crate::db::Store;
@@ -19,7 +19,7 @@ use super::{
 };
 
 pub(super) const MESSAGE_COLUMNS: &str = "id, conversation_id, parent_id, role, content, reasoning, model_id, \
-     provider_id, attachments_json, tool_calls_json, usage_json, latency_json, status_json, created_at";
+     provider_id, attachments_json, tool_calls_json, usage_json, latency_json, status_json, created_at, citations_json";
 
 pub(super) struct MessageRow {
     id: String,
@@ -36,6 +36,7 @@ pub(super) struct MessageRow {
     latency_json: Option<String>,
     status_json: String,
     created_at: i64,
+    citations_json: String,
 }
 
 impl MessageRow {
@@ -55,6 +56,7 @@ impl MessageRow {
             latency_json: r.get(11)?,
             status_json: r.get(12)?,
             created_at: r.get(13)?,
+            citations_json: r.get(14)?,
         })
     }
 
@@ -75,6 +77,11 @@ impl MessageRow {
             Vec::new()
         } else {
             parse_json("message tool calls", &self.tool_calls_json)?
+        };
+        let citations = if self.citations_json == "[]" {
+            Vec::new()
+        } else {
+            parse_json("message citations", &self.citations_json)?
         };
         let status = match self.status_json.as_str() {
             r#"{"status":"complete"}"# => MessageStatus::Complete,
@@ -97,6 +104,7 @@ impl MessageRow {
                 .transpose()?,
             attachments,
             tool_calls,
+            citations,
             usage: parse_opt_json("message usage", self.usage_json)?,
             latency: parse_opt_json("message latency", self.latency_json)?,
             created_at: from_micros("message created_at", self.created_at)?,
@@ -162,8 +170,8 @@ fn insert_message_row(conn: &Connection, m: &Message) -> StoreResult<()> {
         "INSERT INTO messages (id, conversation_id, parent_id, role, content, reasoning, model_id,
              provider_id, attachments_json, tool_calls_json, usage_json, latency_json, status_json,
              created_at, status, usage_input_tokens, usage_output_tokens, usage_reasoning_tokens,
-             usage_cached_tokens, usage_cache_creation_tokens)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20)",
+             usage_cached_tokens, usage_cache_creation_tokens, citations_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
     )?
     .execute(params![
         m.id.to_string(),
@@ -186,6 +194,7 @@ fn insert_message_row(conn: &Connection, m: &Message) -> StoreResult<()> {
         reason_tok,
         cache_tok,
         cache_create_tok,
+        serde_json::to_string(&m.citations)?,
     ])?;
     Ok(())
 }
@@ -243,7 +252,7 @@ impl Store {
     }
 
     /// Overwrites every mutable field (content, reasoning, model, provider,
-    /// attachments, tool calls, usage, latency, status) of an existing message.
+    /// attachments, tool calls, citations, usage, latency, status) of an existing message.
     /// Identity, parent, role, conversation, and `created_at` never change.
     pub fn update_message(&self, m: &Message) -> StoreResult<()> {
         self.with_tx(|conn| {
@@ -256,7 +265,7 @@ impl Store {
                          latency_json = ?9, status_json = ?10, status = ?11,
                          usage_input_tokens = ?12, usage_output_tokens = ?13,
                          usage_reasoning_tokens = ?14, usage_cached_tokens = ?15,
-                         usage_cache_creation_tokens = ?16
+                         usage_cache_creation_tokens = ?16, citations_json = ?17
                      WHERE id = ?1",
                 )?
                 .execute(params![
@@ -276,6 +285,7 @@ impl Store {
                     reason_tok,
                     cache_tok,
                     cache_create_tok,
+                    serde_json::to_string(&m.citations)?,
                 ])?;
             expect_one(n, "message", m.id)?;
             if m.usage.is_some() {
@@ -424,6 +434,21 @@ impl Store {
             let n = conn.execute(
                 "UPDATE messages SET tool_calls_json = ?2 WHERE id = ?1",
                 params![id.to_string(), serde_json::to_string(tool_calls)?],
+            )?;
+            expect_one(n, "message", id)
+        })
+    }
+
+    /// Replaces the Local Knowledge citations of a message.
+    pub fn update_message_citations(
+        &self,
+        id: MessageId,
+        citations: &[KnowledgeCitation],
+    ) -> StoreResult<()> {
+        self.with_conn(|conn| {
+            let n = conn.execute(
+                "UPDATE messages SET citations_json = ?2 WHERE id = ?1",
+                params![id.to_string(), serde_json::to_string(citations)?],
             )?;
             expect_one(n, "message", id)
         })

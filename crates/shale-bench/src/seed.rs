@@ -740,6 +740,7 @@ fn make_message(
             provider_id: None,
             attachments: Vec::new(),
             tool_calls: Vec::new(),
+            citations: Vec::new(),
             usage: None,
             latency: None,
             created_at,
@@ -779,6 +780,7 @@ fn make_message(
             provider_id: Some(provider),
             attachments: Vec::new(),
             tool_calls: Vec::new(),
+            citations: Vec::new(),
             usage: Some(TokenUsage {
                 input_tokens,
                 output_tokens,

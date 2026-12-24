@@ -323,6 +323,7 @@ fn line_aware_chunking_and_unicode_citation_formatting() {
             end_line: 78,
             excerpt: "fn render_utf8() { println!(\"café 🚀 日本語 — citation\"); }".into(),
             score: 0.95,
+            content_hash: String::new(),
         },
         CitedPassage {
             citation_index: 2,
@@ -332,6 +333,7 @@ fn line_aware_chunking_and_unicode_citation_formatting() {
             end_line: 10,
             excerpt: "Single-line note with multi-byte symbols: αβγδ.".into(),
             score: 0.72,
+            content_hash: String::new(),
         },
     ];
 
@@ -380,6 +382,7 @@ fn cited_context_reports_only_emitted_passages_with_their_real_ranges() {
             end_line: 140,
             excerpt: excerpt.clone(),
             score: 0.5,
+            content_hash: String::new(),
         })
         .collect();
 

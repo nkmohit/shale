@@ -5,6 +5,7 @@ use shale_core::{
     MessageStatus, NotificationLevel,
 };
 
+use super::knowledge::{cited_messages, spawn_citation_check};
 use super::*;
 
 pub(super) async fn handle_select_conversation(
@@ -26,12 +27,14 @@ pub(super) async fn handle_select_conversation(
 
     let pre_load_terminal_seq = state.current_terminal_seq();
     if let Some(tree) = state.cached_tree_clone(conversation_id) {
+        let cited = cited_messages(&tree);
         state.overlay_and_emit_selected_conversation(
             tree,
             conversation_id,
             selection_seq,
             pre_load_terminal_seq,
         );
+        spawn_citation_check(state, conversation_id, cited);
         return;
     }
 
@@ -43,12 +46,14 @@ pub(super) async fn handle_select_conversation(
     {
         Ok(Ok(tree)) => {
             state.cache_loaded_tree_if_fresh(tree.clone(), stamp);
+            let cited = cited_messages(&tree);
             state.overlay_and_emit_selected_conversation(
                 tree,
                 conversation_id,
                 selection_seq,
                 pre_load_terminal_seq,
             );
+            spawn_citation_check(state, conversation_id, cited);
         }
         Ok(Err(shale_store::StoreError::NotFound { .. }))
             if state.is_conversation_deleted(conversation_id) => {}
@@ -323,6 +328,7 @@ pub(super) async fn handle_fork_conversation(
     {
         Ok(Ok((source_for_cache, forked))) => {
             let forked_id = forked.conversation().id;
+            let cited = cited_messages(&forked);
             if let Some(source) = source_for_cache {
                 state.cache_loaded_tree_if_fresh(source, source_stamp);
             }
@@ -330,6 +336,7 @@ pub(super) async fn handle_fork_conversation(
             state.emit(CoreEvent::ConversationLoaded {
                 tree: Box::new(forked),
             });
+            spawn_citation_check(state, forked_id, cited);
             state.emit_conversation_summary_updated(forked_id).await;
         }
         Ok(Err(err)) => {

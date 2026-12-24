@@ -208,12 +208,12 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
         if use_knowledge
             && !inject_knowledge_context(
                 &state,
-                conversation_id,
-                message_id,
+                &mut assistant_msg,
                 &history,
                 &mut params,
                 &cancel,
                 &suppress_events,
+                &persist_lock,
             )
             .await
         {

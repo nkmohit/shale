@@ -355,8 +355,26 @@ pub struct KnowledgeFolderSummary {
     pub last_indexed_at: Option<DateTime<Utc>>,
 }
 
+/// How a cited file compares with the version that a reply was based on.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KnowledgeFileStatus {
+    /// Not checked, or the file could not be read.
+    #[default]
+    Unknown,
+    Unchanged,
+    Changed,
+    /// The file does not exist any more, or its folder cannot be reached.
+    Missing,
+    /// The folder is not registered in Local Knowledge on this computer.
+    FolderRemoved,
+}
+
 /// Single retrieved knowledge passage citation attached to an assistant turn.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+///
+/// Saved with the reply in [`crate::Message::citations`]. The saved copy has the
+/// plain name of the folder and a shortened excerpt.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct KnowledgeCitation {
     /// 1-indexed citation number (`[1]`, `[2]`, …).
     pub citation_index: usize,
@@ -375,6 +393,72 @@ pub struct KnowledgeCitation {
     pub excerpt: String,
     /// Combined hybrid retrieval score (higher is more relevant).
     pub score: f32,
+    /// Content hash of the whole file when it was indexed for this reply.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_hash: Option<String>,
+    /// State of the file now. Found out again whenever a conversation is opened,
+    /// so it is never saved or exported.
+    #[serde(skip)]
+    pub file_status: KnowledgeFileStatus,
+}
+
+impl KnowledgeCitation {
+    /// Longest excerpt saved with a reply. It is enough to recognise the passage
+    /// after its file has changed, without keeping a second copy of the file.
+    pub const MAX_SAVED_EXCERPT_CHARS: usize = 500;
+
+    /// Most citations accepted for one message of an imported file.
+    pub const MAX_PER_MESSAGE: usize = 31;
+
+    /// Cuts `excerpt` to [`Self::MAX_SAVED_EXCERPT_CHARS`], ending it with `…`.
+    pub fn shorten_excerpt(&mut self) {
+        let max = Self::MAX_SAVED_EXCERPT_CHARS;
+        if self.excerpt.chars().nth(max).is_some() {
+            self.excerpt = self.excerpt.chars().take(max - 1).chain(['…']).collect();
+        }
+    }
+
+    /// Whether [`Self::make_portable`] would leave this unchanged.
+    #[must_use]
+    pub fn is_portable(&self) -> bool {
+        let mut portable = self.clone();
+        portable.make_portable();
+        portable == *self
+    }
+
+    /// Makes the citation safe to write to a file for others, or to accept from
+    /// one: no path outside the folder, no long excerpt, and no score that JSON
+    /// cannot represent.
+    pub fn make_portable(&mut self) {
+        if !is_path_below_folder(&self.relative_path) {
+            self.relative_path = last_path_part(&self.relative_path);
+        }
+        self.folder_name = last_path_part(&self.folder_name);
+        self.shorten_excerpt();
+        if !self.score.is_finite() {
+            self.score = 0.0;
+        }
+    }
+}
+
+/// Whether `path` is a plain `dir/file` path, in the form that indexing stores.
+/// Checked as text, because a file may come from another operating system.
+fn is_path_below_folder(path: &str) -> bool {
+    let is_drive = |part: &str| {
+        let bytes = part.as_bytes();
+        bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':'
+    };
+    !path.contains('\\')
+        && !path.starts_with("~/")
+        && !is_drive(path)
+        && path.split('/').all(|part| !matches!(part, "" | "." | ".."))
+}
+
+fn last_path_part(path: &str) -> String {
+    path.split(['/', '\\'])
+        .rfind(|part| !matches!(*part, "" | "." | ".."))
+        .unwrap_or_default()
+        .to_owned()
 }
 
 /// Outcome of a manual opt-in release update check.

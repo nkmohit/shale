@@ -513,6 +513,13 @@ WHERE id IN (SELECT session_id FROM usage_ledger_arena_seed);
 DROP TABLE usage_ledger_arena_seed;
 "#;
 
+/// Schema version 11: the Local Knowledge passages each reply was based on, as a
+/// JSON array of `shale_core::KnowledgeCitation`. Older replies keep an empty
+/// list, because their sources were never saved.
+const V11_MESSAGE_CITATIONS: &str = r#"
+ALTER TABLE messages ADD COLUMN citations_json TEXT NOT NULL DEFAULT '[]';
+"#;
+
 /// All migrations in ascending version order.
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -564,6 +571,11 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 10,
         name: "usage_ledger",
         sql: V10_USAGE_LEDGER,
+    },
+    Migration {
+        version: 11,
+        name: "message_citations",
+        sql: V11_MESSAGE_CITATIONS,
     },
 ];
 
