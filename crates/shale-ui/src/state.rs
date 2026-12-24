@@ -303,7 +303,26 @@ pub struct KnowledgeFolder {
     pub path: String,
     pub indexed_files: usize,
     pub chunk_count: usize,
+    /// Chunks with a semantic vector for the configured embedding model, or
+    /// `None` when semantic embeddings are not configured.
+    pub semantic_chunk_count: Option<usize>,
     pub enabled: bool,
+}
+
+impl KnowledgeFolder {
+    /// Index size shown on the folder card, with semantic coverage when semantic
+    /// embeddings are configured.
+    #[must_use]
+    pub fn stats_label(&self) -> String {
+        let mut label = format!("{} files", self.indexed_files);
+        if self.chunk_count > 0 {
+            label.push_str(&format!(" · {} chunks", self.chunk_count));
+            if let Some(semantic) = self.semantic_chunk_count {
+                label.push_str(&format!(" · {semantic}/{} semantic", self.chunk_count));
+            }
+        }
+        label
+    }
 }
 
 /// Citation reference displayed as `[1]` pills and in the collapsible `Sources (N)` drawer.
@@ -3606,6 +3625,9 @@ impl ShaleUiState {
                         path: f.root_path,
                         indexed_files: usize::try_from(f.doc_count).unwrap_or(usize::MAX),
                         chunk_count: usize::try_from(f.chunk_count).unwrap_or(usize::MAX),
+                        semantic_chunk_count: f
+                            .semantic_chunk_count
+                            .map(|n| usize::try_from(n).unwrap_or(usize::MAX)),
                         enabled: f.enabled,
                     })
                     .collect();
@@ -3614,6 +3636,8 @@ impl ShaleUiState {
                 folder_id,
                 files_indexed,
                 chunks_indexed,
+                semantic_chunks_embedded,
+                semantic_chunks_failed,
                 elapsed_ms,
             } => {
                 if let Some(folder) = self
@@ -3623,12 +3647,22 @@ impl ShaleUiState {
                 {
                     folder.indexed_files = files_indexed;
                     folder.chunk_count = chunks_indexed;
+                    // Coverage of the whole folder follows in `KnowledgeFoldersUpdated`.
+                    folder.semantic_chunk_count = None;
                 }
-                self.push_notification(
-                    NotificationLevel::Success,
-                    "Knowledge folder indexed",
-                    format!("{files_indexed} files · {chunks_indexed} chunks in {elapsed_ms}ms"),
-                );
+                let mut body =
+                    format!("{files_indexed} files · {chunks_indexed} chunks in {elapsed_ms}ms");
+                if semantic_chunks_embedded > 0 || semantic_chunks_failed > 0 {
+                    body.push_str(&format!(
+                        " · semantic: {semantic_chunks_embedded} embedded, {semantic_chunks_failed} failed"
+                    ));
+                }
+                let level = if semantic_chunks_failed > 0 {
+                    NotificationLevel::Warning
+                } else {
+                    NotificationLevel::Success
+                };
+                self.push_notification(level, "Knowledge folder indexed", body);
             }
             CoreEvent::KnowledgeCitationsLoaded {
                 conversation_id,
@@ -7259,6 +7293,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
         path: "./docs".into(),
         indexed_files: 24,
         chunk_count: 148,
+        semantic_chunk_count: None,
         enabled: true,
     }];
 
@@ -9831,6 +9866,54 @@ mod tests {
 
         // Bare function keys pass UI validation (matching backend parse_shortcut).
         assert_eq!(validate_global_shortcut_input("F8"), Ok("F8".to_owned()));
+    }
+
+    #[test]
+    fn knowledge_index_events_surface_semantic_coverage_and_failures() {
+        let mut state = ShaleUiState::default();
+        let summary = |semantic_chunk_count| shale_core::KnowledgeFolderSummary {
+            id: "kb".into(),
+            name: "docs".into(),
+            root_path: "docs".into(),
+            enabled: true,
+            doc_count: 3,
+            chunk_count: 3,
+            semantic_chunk_count,
+            last_indexed_at: None,
+        };
+        let indexed = |embedded, failed| CoreEvent::KnowledgeFolderIndexed {
+            folder_id: "kb".into(),
+            files_indexed: 3,
+            chunks_indexed: 3,
+            semantic_chunks_embedded: embedded,
+            semantic_chunks_failed: failed,
+            elapsed_ms: 5,
+        };
+
+        state.apply_core_event(indexed(2, 1));
+        let toast = state.notifications.last().expect("toast");
+        assert_eq!(toast.level, NotificationLevel::Warning);
+        assert!(toast.message.contains("2 embedded, 1 failed"));
+
+        state.apply_core_event(indexed(0, 0));
+        let toast = state.notifications.last().expect("toast");
+        assert_eq!(toast.level, NotificationLevel::Success);
+        assert!(!toast.message.contains("semantic"));
+
+        state.apply_core_event(CoreEvent::KnowledgeFoldersUpdated {
+            folders: vec![summary(Some(2))],
+        });
+        assert_eq!(
+            state.knowledge_folders[0].stats_label(),
+            "3 files · 3 chunks · 2/3 semantic"
+        );
+        state.apply_core_event(CoreEvent::KnowledgeFoldersUpdated {
+            folders: vec![summary(None)],
+        });
+        assert_eq!(
+            state.knowledge_folders[0].stats_label(),
+            "3 files · 3 chunks"
+        );
     }
 
     #[test]

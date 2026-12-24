@@ -9,7 +9,9 @@ use std::fs;
 use std::sync::Arc;
 use std::time::Instant;
 
-use shale_store::{KnowledgeEmbedder, KnowledgeRetrievalMode, MemorySecretStore, Store};
+use shale_store::{
+    EmbedError, KnowledgeEmbedder, KnowledgeRetrievalMode, MemorySecretStore, Store,
+};
 use tempfile::TempDir;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -153,7 +155,7 @@ impl KnowledgeEmbedder for ConceptClusterEmbedder {
         "eval-concept-cluster-48d"
     }
 
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, String> {
+    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, EmbedError> {
         Ok(texts.iter().map(|t| Self::embed_one(t)).collect())
     }
 }

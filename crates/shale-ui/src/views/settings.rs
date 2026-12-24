@@ -5027,14 +5027,7 @@ impl ShaleRootView {
                 let fid_reindex = folder.id.clone();
                 let fid_remove = folder.id.clone();
                 let enabled = folder.enabled;
-                let stats = if folder.chunk_count > 0 {
-                    format!(
-                        "{} files · {} chunks",
-                        folder.indexed_files, folder.chunk_count
-                    )
-                } else {
-                    format!("{} files", folder.indexed_files)
-                };
+                let stats = folder.stats_label();
 
                 folder_list = folder_list.child(
                     h_flex()
