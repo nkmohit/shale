@@ -335,10 +335,13 @@ fn citation_to_save(store: &shale_store::Store, citation: &KnowledgeCitation) ->
 
 /// Plain name of `folder`. The home directory is `~`, since its name is the user's.
 fn saved_folder_name(folder: shale_store::KnowledgeFolder, home: Option<&Path>) -> String {
-    let is_home = home.is_some_and(|home| {
-        let root = Path::new(&folder.root_path);
-        root == home || home.canonicalize().is_ok_and(|home| root == home)
-    });
+    // The stored path usually has no Windows `\\?\` prefix, but a canonical one always does.
+    let root = strip_verbatim_prefix(&folder.root_path);
+    let is_root = |home: &Path| {
+        Path::new(&*root) == Path::new(&*strip_verbatim_prefix(&home.to_string_lossy()))
+    };
+    let is_home = home
+        .is_some_and(|home| is_root(home) || home.canonicalize().is_ok_and(|home| is_root(&home)));
     if is_home { "~".into() } else { folder.name }
 }
 
@@ -1789,6 +1792,14 @@ mod tests {
                 .unwrap();
         let docs = store.add_knowledge_folder("", &docs).unwrap();
         let root = store.add_knowledge_folder("sam", home.path()).unwrap();
+        for (stored, home) in [
+            (r"C:\Users\sam", r"\\?\C:\Users\sam"),
+            (r"\\?\C:\Users\sam", r"C:\Users\sam"),
+        ] {
+            let mut folder = root.clone();
+            folder.root_path = stored.into();
+            assert_eq!(saved_folder_name(folder, Some(Path::new(home))), "~");
+        }
         assert_eq!(saved_folder_name(docs, Some(home.path())), "docs");
         assert_eq!(saved_folder_name(root, Some(home.path())), "~");
     }
