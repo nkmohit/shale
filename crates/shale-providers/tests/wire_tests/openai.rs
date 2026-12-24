@@ -186,8 +186,9 @@ async fn openai_reasoning_model_request_shape_and_stream_options_fallback() {
     let sent = last_body.lock().await.clone().expect("body");
     assert_eq!(sent["max_completion_tokens"], 4096);
     assert!(sent.get("max_tokens").is_none());
-    assert!(sent.get("temperature").is_none());
-    assert!(sent.get("top_p").is_none());
+    // This is not OpenAI's own address, and the server did not reject them.
+    assert!(sent.get("temperature").is_some());
+    assert!(sent.get("top_p").is_some());
     assert!(sent.get("stream_options").is_none());
     assert_eq!(sent["reasoning_effort"], "high");
 }
