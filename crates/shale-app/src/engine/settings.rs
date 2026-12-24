@@ -628,7 +628,7 @@ impl EngineState {
     ///
     /// Both happen under one lock. Otherwise a change between them, such as turning web
     /// search off, would be undone here and then also in the save that is waiting for it.
-    fn cache_saved_preferences(&self, saved: &mut AppPreferences) {
+    pub(super) fn cache_saved_preferences(&self, saved: &mut AppPreferences) {
         if let Ok(mut guard) = self.preferences.lock() {
             saved.web_search = guard.web_search.clone();
             *guard = saved.clone();
