@@ -1373,6 +1373,36 @@ fn a_retry_of_an_imported_arena_run_counts_only_the_new_attempt() {
     assert_eq!(requests(), (1, 7));
 }
 
+/// The rescue drops links to lost entries of the ledger, but an imported attempt has none.
+#[test]
+fn a_rescued_database_does_not_count_imported_arena_attempts() {
+    let (source, _) = filled();
+    let mut run = arena_runs(&source.store).remove(0);
+    run.columns[0].usage = Some(TokenUsage {
+        input_tokens: 5,
+        output_tokens: 7,
+        ..TokenUsage::default()
+    });
+    source.store.save_arena_session(&run).unwrap();
+    let target = Profile::new();
+    target.import(&source.export(), NO).unwrap();
+
+    let Profile {
+        dir,
+        secrets,
+        store,
+    } = target;
+    drop(store);
+    let work_dir = dir.path().join("work");
+    std::fs::create_dir(&work_dir).unwrap();
+    let rescued = shale_store::salvage_database(&dir.path().join("shale.db"), &work_dir).unwrap();
+    let store = Store::open(&rescued.path, secrets).unwrap();
+    let run = arena_runs(&store).remove(0);
+    assert!(run.columns[0].usage.is_some());
+    store.save_arena_session(&run).unwrap();
+    assert_eq!(store.compute_cost_summary().unwrap().total_requests, 0);
+}
+
 /// A file that somebody edited must not choose the system prompt of a retry.
 #[test]
 fn a_file_cannot_set_the_system_prompt_of_an_arena_run() {
