@@ -603,11 +603,10 @@ fn pending_url_fetch_keeps_the_shortcuts_from_answering_the_tool_call(cx: &mut T
 #[gpui_kit::test]
 fn approval_shortcut_hints_show_only_while_the_keys_answer_the_call(cx: &mut TestAppContext) {
     let (handle, view, _) = mount_window(cx, pending_approval_state(json!({"cmd": "ls -la"})));
-    let (composer, sidebar_filter, find_input) = view.read_with(cx, |view, _| {
+    let (composer, sidebar_filter) = view.read_with(cx, |view, _| {
         (
             view.composer_input().clone(),
             view.sidebar_search_input().clone(),
-            view.in_chat_find_input().clone(),
         )
     });
     // The hints settle right after a frame is drawn, so draw once more before reading them.
@@ -645,6 +644,7 @@ fn approval_shortcut_hints_show_only_while_the_keys_answer_the_call(cx: &mut Tes
     cx.update_window(handle.into(), |_, window, cx| {
         window.press(&mod_shortcut("f"), cx);
         window.render_frame(cx);
+        let find_input = view.read(cx).in_chat_find_input().clone();
         find_input.update(cx, |input, cx| input.focus(window, cx));
     })
     .unwrap();
@@ -998,12 +998,7 @@ fn repeating_the_key_that_ran_an_overlay_entry_does_not_approve_the_call_underne
 #[gpui_kit::test]
 fn unsent_draft_turns_the_shortcuts_off_outside_the_composer(cx: &mut TestAppContext) {
     let (handle, view, cmds) = mount_window(cx, pending_approval_state(json!({"cmd": "ls -la"})));
-    let (composer, find_input) = view.read_with(cx, |view, _| {
-        (
-            view.composer_input().clone(),
-            view.in_chat_find_input().clone(),
-        )
-    });
+    let composer = view.read_with(cx, |view, _| view.composer_input().clone());
     let note = |cx: &mut TestAppContext| {
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
@@ -1031,6 +1026,7 @@ fn unsent_draft_turns_the_shortcuts_off_outside_the_composer(cx: &mut TestAppCon
         cx.update_window(handle.into(), |_, window, cx| {
             if focus_find_bar {
                 view.update(cx, |view, cx| view.open_in_chat_find(window, cx));
+                let find_input = view.read(cx).in_chat_find_input().clone();
                 find_input.update(cx, |input, cx| input.focus(window, cx));
             }
         })
