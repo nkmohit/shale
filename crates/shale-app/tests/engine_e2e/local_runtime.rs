@@ -256,7 +256,7 @@ impl Chat {
                 None
             }
             CoreEvent::Notification { title, message, .. } => {
-                let is_last = title == "Branch Compacted";
+                let is_last = title.starts_with("Branch Compacted");
                 notices.push((title, message));
                 is_last.then_some(())
             }
@@ -469,7 +469,10 @@ async fn a_summary_of_a_cut_chat_is_replaced_by_the_outline() {
     let (summary, notices) = chat.send_and_compact("word ".repeat(6_000)).await;
     assert_ne!(summary, "A fine answer");
     let (_, last) = notices.last().unwrap();
-    assert!(last.contains("short outline"), "unexpected note: {last}");
+    assert!(
+        last.contains("read only part of the chat") && last.contains("outline"),
+        "unexpected note: {last}"
+    );
 }
 
 #[tokio::test]
