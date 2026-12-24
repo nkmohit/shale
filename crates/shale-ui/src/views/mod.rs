@@ -3992,7 +3992,7 @@ impl ShaleRootView {
     }
 
     /// Allocates a `ConversationId` for a promoted Quick Ask or Arena exchange and
-    /// registers it in `pending_conversation_id` on the initiating window so the
+    /// sends it to the engine. [`Self::emit_command`] records it as pending so the
     /// multi-window `ConversationLoaded` filter switches this window directly to
     /// the promoted thread while leaving other windows on their own selections.
     pub(crate) fn emit_promote_to_chat(
@@ -4006,7 +4006,6 @@ impl ShaleRootView {
     ) -> ConversationId {
         let conversation_id = ConversationId::new();
         if !self.state.standalone_quick_ask {
-            self.state.pending_conversation_id = Some(conversation_id);
             self.state.highlighted_message_id = None;
             self.active_prompt_vars = None;
         }
@@ -5228,7 +5227,20 @@ impl ShaleRootView {
         &mut self.state
     }
 
-    pub(crate) fn emit_command(&self, command: AppCommand) {
+    pub(crate) fn emit_command(&mut self, command: AppCommand) {
+        // Keep the awaited conversation in step with the engine, which drops this
+        // window's pending load on the same commands. A leftover pending id would let
+        // another window's later load of that conversation switch this window to it.
+        if command.supersedes_selection() {
+            self.state.pending_conversation_id = match &command {
+                AppCommand::SelectConversation { conversation_id } => Some(*conversation_id),
+                // A standalone Quick Ask window never shows the promoted thread itself.
+                AppCommand::PromoteQuickAsk {
+                    conversation_id, ..
+                } if !self.state.standalone_quick_ask => *conversation_id,
+                _ => None,
+            };
+        }
         (self.on_command)(command);
     }
 

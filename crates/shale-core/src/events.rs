@@ -804,6 +804,30 @@ pub enum AppCommand {
     },
 }
 
+impl AppCommand {
+    /// Whether issuing this command supersedes the issuing window's in-flight
+    /// [`AppCommand::SelectConversation`].
+    ///
+    /// Shared by the engine (which drops the superseded load) and the UI (which
+    /// forgets the conversation it was waiting for) so the two cannot disagree.
+    /// Never applies across windows: one window's command must not cancel
+    /// another window's selection.
+    #[must_use]
+    pub const fn supersedes_selection(&self) -> bool {
+        matches!(
+            self,
+            Self::SelectConversation { .. }
+                | Self::CreateConversation { .. }
+                | Self::EditAndBranch { .. }
+                | Self::Regenerate { .. }
+                | Self::SwitchBranch { .. }
+                | Self::SelectBranchNode { .. }
+                | Self::ForkConversation { .. }
+                | Self::PromoteQuickAsk { .. }
+        )
+    }
+}
+
 /// Events emitted by the background engine and consumed by the UI thread.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum CoreEvent {
@@ -814,6 +838,13 @@ pub enum CoreEvent {
     },
     /// Full conversation tree loaded in response to selection or creation.
     ConversationLoaded { tree: Box<ConversationTree> },
+    /// A conversation that a window asked to open (by selection or promotion) could not
+    /// be loaded, so that window must stop waiting for it.
+    ConversationLoadFailed {
+        /// Window that asked for it; `None` is the primary window.
+        window_id: Option<WindowId>,
+        conversation_id: ConversationId,
+    },
     /// Conversation metadata (title, pin state, active leaf, timestamp) changed.
     ConversationUpdated { conversation: Conversation },
     /// Incremental sidebar upsert for a single conversation summary.
