@@ -3,6 +3,9 @@
 //!
 //! This crate intentionally contains zero UI, networking, or disk I/O dependencies.
 
+// `clippy.toml` in this crate lists the I/O that it must not perform.
+#![deny(clippy::disallowed_methods, clippy::disallowed_types)]
+
 pub mod analytics;
 pub mod arena;
 pub mod artifact;

@@ -1526,6 +1526,7 @@ mod tests {
 
     /// Keeps the table above complete: a write elsewhere would not show up in [`CardSource`].
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "a test may read the sources")]
     fn only_this_file_writes_the_active_provider() {
         fn count_writes(folder: &std::path::Path, writes: &mut Vec<(String, usize)>) {
             for entry in std::fs::read_dir(folder).expect("source folder") {

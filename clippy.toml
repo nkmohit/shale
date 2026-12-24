@@ -1,3 +1,7 @@
+# Clippy reads only the closest `clippy.toml`, so the files in `crates/shale-core` and
+# `crates/shale-ui` repeat these settings and add the I/O that those crates must not perform.
+# `crates/shale-app/tests/workspace_boundaries.rs` checks that the three files agree.
+
 # `unwrap_used` and `expect_used` are denied workspace-wide in Cargo.toml. These settings cover
 # `#[test]` functions and `#[cfg(test)]` modules. Clippy does not apply them to helper functions
 # in `tests/`, so integration test crates carry

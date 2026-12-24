@@ -233,6 +233,7 @@ fn unquote(value: &str) -> String {
     value.trim_matches('"').trim_matches('\'').to_string()
 }
 
+#[expect(clippy::disallowed_methods, reason = "a test may read the sources")]
 fn workspace_root() -> PathBuf {
     let manifest_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let root = manifest_dir
@@ -247,6 +248,7 @@ fn workspace_root() -> PathBuf {
     root
 }
 
+#[expect(clippy::disallowed_methods, reason = "a test may read the sources")]
 fn read(path: &Path) -> String {
     fs::read_to_string(path)
         .unwrap_or_else(|err| panic!("failed to read {}: {err}", path.display()))

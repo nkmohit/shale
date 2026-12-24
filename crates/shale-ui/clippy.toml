@@ -1,0 +1,73 @@
+# Clippy reads this file instead of the `clippy.toml` in the workspace root, because it is closer.
+# It adds the I/O that `shale-ui` must not perform (see AGENTS.md, "Strict Dependency Rules").
+# `crates/shale-app/tests/workspace_boundaries.rs` checks that it agrees with the other files.
+
+# `unwrap_used` and `expect_used` are denied workspace-wide in Cargo.toml. These settings cover
+# `#[test]` functions and `#[cfg(test)]` modules. Clippy does not apply them to helper functions
+# in `tests/`, so integration test crates carry
+# `#![allow(clippy::expect_used, clippy::unwrap_used)]`.
+allow-unwrap-in-tests = true
+allow-expect-in-tests = true
+
+disallowed-types = [
+    { path = "std::fs::DirBuilder", reason = "no filesystem access: send an AppCommand" },
+    { path = "std::fs::File", reason = "no filesystem access: send an AppCommand" },
+    { path = "std::fs::OpenOptions", reason = "no filesystem access: send an AppCommand" },
+    { path = "std::net::TcpListener", reason = "no network access: send an AppCommand" },
+    { path = "std::net::TcpStream", reason = "no network access: send an AppCommand" },
+    { path = "std::net::UdpSocket", reason = "no network access: send an AppCommand" },
+    { path = "std::process::Command", reason = "no subprocesses: send an AppCommand" },
+]
+disallowed-methods = [
+    { path = "std::fs::canonicalize", reason = "no filesystem access: send an AppCommand" },
+    { path = "std::fs::copy", reason = "no filesystem access: send an AppCommand" },
+    { path = "std::fs::create_dir", reason = "no filesystem access: send an AppCommand" },
+    { path = "std::fs::create_dir_all", reason = "no filesystem access: send an AppCommand" },
+    { path = "std::fs::exists", reason = "no filesystem access: send an AppCommand" },
+    { path = "std::fs::hard_link", reason = "no filesystem access: send an AppCommand" },
+    { path = "std::fs::metadata", reason = "no filesystem access: send an AppCommand" },
+    { path = "std::fs::read", reason = "no filesystem access: send an AppCommand" },
+    { path = "std::fs::read_dir", reason = "no filesystem access: send an AppCommand" },
+    { path = "std::fs::read_link", reason = "no filesystem access: send an AppCommand" },
+    { path = "std::fs::read_to_string", reason = "no filesystem access: send an AppCommand" },
+    { path = "std::fs::remove_dir", reason = "no filesystem access: send an AppCommand" },
+    { path = "std::fs::remove_dir_all", reason = "no filesystem access: send an AppCommand" },
+    { path = "std::fs::remove_file", reason = "no filesystem access: send an AppCommand" },
+    { path = "std::fs::rename", reason = "no filesystem access: send an AppCommand" },
+    { path = "std::fs::set_permissions", reason = "no filesystem access: send an AppCommand" },
+    { path = "std::fs::symlink_metadata", reason = "no filesystem access: send an AppCommand" },
+    { path = "std::fs::write", reason = "no filesystem access: send an AppCommand" },
+    { path = "std::path::Path::canonicalize", reason = "no filesystem access: send an AppCommand" },
+    { path = "std::path::Path::exists", reason = "no filesystem access: send an AppCommand" },
+    { path = "std::path::Path::is_dir", reason = "no filesystem access: send an AppCommand" },
+    { path = "std::path::Path::is_file", reason = "no filesystem access: send an AppCommand" },
+    { path = "std::path::Path::is_symlink", reason = "no filesystem access: send an AppCommand" },
+    { path = "std::path::Path::metadata", reason = "no filesystem access: send an AppCommand" },
+    { path = "std::path::Path::read_dir", reason = "no filesystem access: send an AppCommand" },
+    { path = "std::path::Path::read_link", reason = "no filesystem access: send an AppCommand" },
+    { path = "std::path::Path::symlink_metadata", reason = "no filesystem access: send an AppCommand" },
+    { path = "std::path::Path::try_exists", reason = "no filesystem access: send an AppCommand" },
+    { path = "std::net::ToSocketAddrs::to_socket_addrs", reason = "no DNS lookups: send an AppCommand" },
+    { path = "std::process::abort", reason = "only shale-app may end the process" },
+    { path = "std::process::exit", reason = "only shale-app may end the process" },
+    { path = "std::env::args", reason = "read it in shale-app and pass it in" },
+    { path = "std::env::args_os", reason = "read it in shale-app and pass it in" },
+    { path = "std::env::current_dir", reason = "read it in shale-app and pass it in" },
+    { path = "std::env::current_exe", reason = "read it in shale-app and pass it in" },
+    { path = "std::env::home_dir", reason = "read it in shale-app and pass it in" },
+    { path = "std::env::remove_var", reason = "the process environment belongs to shale-app" },
+    { path = "std::env::set_current_dir", reason = "the process environment belongs to shale-app" },
+    { path = "std::env::set_var", reason = "the process environment belongs to shale-app" },
+    { path = "std::env::temp_dir", reason = "read it in shale-app and pass it in" },
+    { path = "std::env::var", reason = "read it in shale-app and pass it in" },
+    { path = "std::env::var_os", reason = "read it in shale-app and pass it in" },
+    { path = "std::env::vars", reason = "read it in shale-app and pass it in" },
+    { path = "std::env::vars_os", reason = "read it in shale-app and pass it in" },
+    # Views of model output must use `model_markdown` in shale-ui, which checks links before the
+    # operating system sees them. The default click handler opens any URL scheme.
+    { path = "gpui_component::text::TextView::markdown", reason = "use `model_markdown`, which guards link clicks" },
+    { path = "gpui_component::text::TextView::html", reason = "links in it would open without a check" },
+    { path = "gpui_component::text::markdown", reason = "use `model_markdown`, which guards link clicks" },
+    { path = "gpui_component::text::html", reason = "links in it would open without a check" },
+    { path = "gpui_component::text::TextView::new", reason = "links in it would open without a check" },
+]

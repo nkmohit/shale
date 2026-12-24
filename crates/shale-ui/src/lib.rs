@@ -4,6 +4,8 @@
 //! boundary via [`shale_core::AppCommand`] and [`shale_core::CoreEvent`].
 
 #![forbid(unsafe_code)]
+// `clippy.toml` in this crate lists the I/O that it must not perform.
+#![deny(clippy::disallowed_methods, clippy::disallowed_types)]
 
 extern crate gpui_kit as gpui;
 

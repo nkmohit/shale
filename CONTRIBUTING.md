@@ -69,8 +69,10 @@ Shale builds its interface on `gpui-kit` (backed by official `gpui = "=0.3.0"` w
 3. Never block the GPUI UI thread: all storage, HTTP streaming, MCP subprocess I/O, and synchronous OS keychain operations run off the UI thread (using Tokio tasks and `tokio::task::spawn_blocking` for blocking calls).
 4. Library crates expose typed errors via `thiserror`; restrict `anyhow` to binaries (`shale-app`, `shale-bench`) and tests.
 
-Clippy enforces these rules:
+These rules are enforced:
 
+- `crates/shale-core/clippy.toml` and `crates/shale-ui/clippy.toml` list the filesystem, network, process, and environment APIs of the standard library that these crates must not call. Both crates deny them in `lib.rs`. Code that needs such a value takes it as an argument or through `ShaleUiState`, and `shale-app` supplies it. Clippy reads only the closest `clippy.toml`, so a rule in the root file must be repeated in these two.
+- `crates/shale-app/tests/workspace_boundaries.rs` checks the direct dependencies: allowlists for `shale-core` and `shale-ui`, the workspace crates that each crate may link, no direct `gpui`, no `anyhow` in libraries, and no unused dependencies. Each failure says what to do.
 - Every `unsafe` block and `unsafe impl` needs its own `// SAFETY:` comment. `shale-net`, `shale-providers`, and `shale-ui` forbid `unsafe`; `shale-store` allows it for single functions only.
 - `unwrap()` and `expect()` are denied outside tests. If a value is always present, use `expect` with `#[expect(clippy::expect_used, reason = "...")]` on that statement or function. Clippy does not exempt helper functions in `tests/`, so start each integration test crate with `#![allow(clippy::expect_used, clippy::unwrap_used)]`. It also does not recognize a module with `#[cfg(all(test, ...))]` as a test; such a module needs the same line without the `!`.
 

@@ -658,6 +658,7 @@ mod tests {
     }
 
     /// Calls `visit` with the path and content of every Rust file below `folder`.
+    #[expect(clippy::disallowed_methods, reason = "a test may read the sources")]
     fn visit_sources(folder: &Path, visit: &mut impl FnMut(&Path, &str)) {
         for entry in std::fs::read_dir(folder).unwrap() {
             let path = entry.unwrap().path();
@@ -670,6 +671,7 @@ mod tests {
     }
 
     #[test]
+    #[expect(clippy::disallowed_methods, reason = "a test may read the sources")]
     fn no_other_file_opens_an_address() {
         const THIS_FILE: &str = "shale-ui/src/views/model_markdown.rs";
         // The error window opens the folder with the user's own data, which is not an address.
