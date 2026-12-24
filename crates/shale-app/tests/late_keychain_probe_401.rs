@@ -215,6 +215,18 @@ impl SecretStore for RejectingKeychain {
     }
 }
 
+/// The value of an MCP server that was added while the keychain was out of reach. The name of
+/// its entry has an id after `account`.
+fn value_added_without_keychain(keychain: &MemorySecretStore, account: &str) -> Option<String> {
+    let accounts = keychain.accounts();
+    let prefix = format!("{account}:");
+    let mut found = accounts.iter().filter(|name| name.starts_with(&prefix));
+    let entry = found.next()?;
+    assert_eq!(found.next(), None, "{accounts:?}");
+    let secret = keychain.get(entry).unwrap();
+    secret.map(|secret| secret.expose().to_owned())
+}
+
 /// Next notification with one of `titles`.
 async fn next_notification(
     events: &mut mpsc::UnboundedReceiver<CoreEvent>,
@@ -345,17 +357,15 @@ async fn saving_again_reports_success_only_once_the_keychain_has_the_secret() {
         assert_eq!(saved.0, level, "{saved:?}");
         assert!(!saved.2.contains("sk-typed"));
 
-        for (account, typed) in [
-            (mcp_account, "typed-token"),
-            (provider.keychain_account.as_str(), "sk-typed"),
-        ] {
-            let stored = keychain.get(account).unwrap();
-            assert_eq!(
-                stored.as_ref().map(SecretKey::expose),
-                (!rejecting).then_some(typed),
-                "{account}"
-            );
-        }
+        let stored = keychain.get(&provider.keychain_account).unwrap();
+        assert_eq!(
+            stored.as_ref().map(SecretKey::expose),
+            (!rejecting).then_some("sk-typed")
+        );
+        assert_eq!(
+            value_added_without_keychain(&keychain.inner, mcp_account).as_deref(),
+            (!rejecting).then_some("typed-token")
+        );
     }
 
     handle.shutdown_and_wait().await;
@@ -556,9 +566,11 @@ async fn session_only_notices_announce_that_a_late_keychain_gets_the_changes() {
 
     answer.send(()).unwrap();
     next_notification(&mut events, &["OS Keychain Connected"]).await;
-    for account in [account, mcp_account] {
-        assert_eq!(keychain.get(account).unwrap().unwrap().expose(), "typed");
-    }
+    assert_eq!(keychain.get(account).unwrap().unwrap().expose(), "typed");
+    assert_eq!(
+        value_added_without_keychain(&keychain, mcp_account).as_deref(),
+        Some("typed")
+    );
 
     // From now on a save is persistent, and the notice says so.
     handle.send(save_key("typed again")).unwrap();

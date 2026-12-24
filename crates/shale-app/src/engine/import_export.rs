@@ -9,7 +9,7 @@ use chrono::Utc;
 use shale_core::usage_by_day::{usage_csv, usage_csv_file_name};
 use shale_core::{
     ConversationId, CoreEvent, CostPeriod, ExportFormat, ExternalAppKind, ImportSummary,
-    McpServerConfig, McpTransport, NotificationLevel, ProviderConfig, SecretKey,
+    McpServerConfig, NotificationLevel, ProviderConfig, SecretKey,
 };
 use shale_providers::{
     ExternalConfigImport, ImportedProviderModel, MAX_CONFIG_IMPORT_BYTES, current_target_platform,
@@ -526,13 +526,14 @@ impl StoredExternalConfig {
     /// Returns `true` if an imported secret is held in memory only. Ask after the
     /// whole import: a keyring created for a later secret also saves earlier ones.
     fn has_session_only_secrets(&self, store: &Store, secrets: &dyn SecretStore) -> bool {
-        self.added_servers
+        self.added_servers.iter().any(|server| {
+            store
+                .mcp_server_has_session_only_secret(&server.id)
+                .unwrap_or_default()
+        }) || self
+            .key_accounts
             .iter()
-            .any(|server| store.mcp_server_has_session_only_secret(server))
-            || self
-                .key_accounts
-                .iter()
-                .any(|account| secrets.is_session_only(account))
+            .any(|account| secrets.is_session_only(account))
     }
 }
 
@@ -686,22 +687,10 @@ fn store_external_config(
         ..StoredExternalConfig::default()
     };
     for srv in imported.mcp_servers {
-        let mut full_cfg = srv.to_mcp_server_config();
-        // Merge extracted secret env/headers transiently ONLY to hand them to
-        // `Store::import_mcp_server`, which writes all values exclusively into
+        // Secrets are merged back in transiently, ONLY to hand them to
+        // `Store::import_mcp_server`, which writes them exclusively into
         // `SecretStore` and strips every secret from SQLite `transport_json`.
-        match &mut full_cfg.transport {
-            McpTransport::Stdio { env, .. } => {
-                for (k, secret) in &srv.secret_env_vars {
-                    env.insert(k.clone(), secret.expose().to_owned());
-                }
-            }
-            McpTransport::Http { headers, .. } => {
-                for (k, secret) in &srv.secret_headers {
-                    headers.insert(k.clone(), secret.expose().to_owned());
-                }
-            }
-        }
+        let full_cfg = srv.to_mcp_server_config_with_secrets();
         match store.import_mcp_server(&full_cfg, &srv.unset_names) {
             Ok(McpServerImport::Added(added)) => {
                 if added.id != full_cfg.id {

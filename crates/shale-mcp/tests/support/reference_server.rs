@@ -4,7 +4,10 @@
 //! records what it receives into an optional log file.
 //!
 //! Usage: `shale-mcp-reference-server [--root DIR] [--log FILE]
-//! [--page-size N] [--string-ids]`
+//! [--page-size N] [--string-ids] [--leak-env NAME]`
+//!
+//! `--leak-env` makes the server misbehave: it repeats that variable and its own
+//! arguments on stdout, on stderr, and in a `notifications/message`.
 
 #[path = "tools.rs"]
 mod tools;
@@ -23,6 +26,7 @@ struct Config {
     log: Option<PathBuf>,
     page_size: usize,
     string_ids: bool,
+    leak: Option<String>,
 }
 
 struct Server {
@@ -178,6 +182,13 @@ impl Server {
                     // Server → client traffic the client must answer.
                     self.send(&json!({"jsonrpc": "2.0", "id": "srv-ping-1", "method": "ping"}));
                     self.send(&json!({"jsonrpc": "2.0", "id": 99, "method": "roots/list"}));
+                    if let Some(leak) = &self.config.leak {
+                        self.send(&json!({
+                            "jsonrpc": "2.0",
+                            "method": "notifications/message",
+                            "params": {"level": "info", "data": leak}
+                        }));
+                    }
                 }
             }
             (None, Some(id)) => {
@@ -208,6 +219,7 @@ fn parse_args() -> Config {
         log: None,
         page_size: 100,
         string_ids: false,
+        leak: None,
     };
     let mut args = std::env::args().skip(1);
     while let Some(arg) = args.next() {
@@ -218,6 +230,11 @@ fn parse_args() -> Config {
                 config.page_size = args.next().and_then(|v| v.parse().ok()).unwrap_or(100);
             }
             "--string-ids" => config.string_ids = true,
+            "--leak-env" => {
+                let value = args.next().and_then(|name| std::env::var(name).ok());
+                let argv = std::env::args().collect::<Vec<_>>().join(" ");
+                config.leak = value.map(|value| format!("{value} {argv}"));
+            }
             _ => {}
         }
     }
@@ -234,6 +251,11 @@ fn main() {
     // Noisy startup output that is deliberately not JSON-RPC.
     println!("*** shale reference mcp server v0.1.0 starting ***");
     eprintln!("reference-server: ready on stdio");
+    if let Some(leak) = &server.config.leak {
+        // Padded so that a 120-byte preview cuts through the leaked value.
+        println!("{}{leak}", "x".repeat(110));
+        eprintln!("{leak}");
+    }
 
     for line in std::io::stdin().lock().lines() {
         let Ok(line) = line else { break };

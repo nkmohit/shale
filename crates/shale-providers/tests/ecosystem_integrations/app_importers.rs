@@ -1217,14 +1217,16 @@ fn launch_reference_warnings_name_the_reference_but_not_its_default_value() {
 
     let shell = server("shell");
     assert!(!shell.enabled);
-    assert_eq!(shell.warnings.len(), 1, "{:?}", shell.warnings);
+    // The default value of `KEY` is a credential in an argument, which has its own warning.
+    assert_eq!(shell.warnings.len(), 2, "{:?}", shell.warnings);
+    assert!(shell.warnings[1].contains("argument contains a credential"));
     assert!(
         shell.warnings[0].contains("`${PORT…}`, `${KEY…}`, `${HOME}`, which"),
         "{}",
         shell.warnings[0]
     );
     assert!(shell.warnings[0].contains(SHELL_HINT));
-    assert!(!shell.warnings[0].contains("s3cret"));
+    assert!(shell.warnings.iter().all(|w| !w.contains("s3cret")));
 
     // Nothing expands `command`, even when `env` defines the name.
     let command = server("command");
@@ -1258,5 +1260,47 @@ fn refused_mcp_url_skips_only_that_server_with_a_warning() {
             warning.starts_with("Skipped MCP server `tailnet`: URL targets a blocked"),
             "{path}: {warning}"
         );
+    }
+}
+
+#[test]
+fn imports_separate_credentials_in_args_and_url_paths() {
+    let raw = r#"{
+        "mcpServers": {
+            "postgres": {
+                "command": "npx",
+                "args": ["-y", "server-postgres", "postgresql://admin:fake-dsn-pw@db/prod"]
+            },
+            "hook": { "url": "https://mcp.example.com/s/fake-path-secret/mcp" }
+        }
+    }"#;
+    let zed = r#"{
+        "context_servers": {
+            "nested": { "command": { "path": "srv", "args": ["--token=fake-zed-token"] } }
+        }
+    }"#;
+
+    let mut servers = import_cursor_mcp_json(raw).expect("valid cursor config");
+    servers.extend(
+        import_zed_settings_json(zed)
+            .expect("valid zed settings")
+            .mcp_servers,
+    );
+    assert_eq!(servers.len(), 3);
+    for server in &servers {
+        let public = serde_json::to_string(&server.to_mcp_server_config()).expect("serialize");
+        for text in [public, format!("{server:?}")] {
+            for secret in ["fake-dsn-pw", "fake-path-secret", "fake-zed-token"] {
+                assert!(!text.contains(secret), "leaked {secret}: {text}");
+            }
+        }
+        let full =
+            serde_json::to_string(&server.to_mcp_server_config_with_secrets()).expect("serialize");
+        assert!(
+            full.contains("fake-") && !full.contains("REDACTED"),
+            "{full}"
+        );
+        let warned = server.warnings.iter().any(|w| w.contains("argument"));
+        assert_eq!(warned, server.id != "hook");
     }
 }

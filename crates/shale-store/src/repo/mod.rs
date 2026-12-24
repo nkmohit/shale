@@ -24,7 +24,10 @@ use shale_core::{ConversationId, CoreError, MessageId};
 use crate::error::{StoreError, StoreResult};
 
 pub use conversations::TitleOrigin;
-pub use mcp::{McpServerImport, mcp_env_account, mcp_header_account, mcp_url_query_account};
+pub use mcp::{
+    McpCredentialMigration, McpServerImport, mcp_arg_account, mcp_env_account, mcp_header_account,
+    mcp_url_path_account, mcp_url_query_account,
+};
 
 pub(crate) use conversations::{
     advance_conversation_tx, conversation_exists_tx, extend_active_branch_tx,

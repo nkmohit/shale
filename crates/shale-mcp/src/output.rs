@@ -3,6 +3,8 @@
 use serde_json::Value;
 use shale_core::{Message, Role, ToolCallOutput};
 
+use crate::redact::scrub_strings;
+
 /// Maximum size of `ToolCallOutput.content` stored for audit/display.
 pub const MAX_OUTPUT_BYTES: usize = 512 * 1024;
 
@@ -158,7 +160,7 @@ pub fn truncate_utf8(text: &str, max_bytes: usize) -> String {
 /// Finds the largest byte index `<= max_bytes` that is a valid UTF-8 character
 /// boundary in `text`.
 #[must_use]
-fn floor_char_boundary(text: &str, max_bytes: usize) -> usize {
+pub(crate) fn floor_char_boundary(text: &str, max_bytes: usize) -> usize {
     let mut cut = max_bytes.min(text.len());
     while cut > 0 && !text.is_char_boundary(cut) {
         cut -= 1;
@@ -616,16 +618,37 @@ fn describe_part(part: &Value) -> String {
 /// server-provided metadata are ignored.
 #[must_use]
 pub fn format_tool_result(result: &Value) -> ToolCallOutput {
+    format_scrubbed_tool_result(result, str::to_owned)
+}
+
+/// [`format_tool_result`] that passes the text of a failed call through `scrub`.
+///
+/// An exception often quotes the server's configuration, such as a connection
+/// string. A successful result is data the user asked for and stays as it is: an
+/// env value can be an ordinary word or path that the result needs.
+pub(crate) fn format_scrubbed_tool_result(
+    result: &Value,
+    scrub: impl Fn(&str) -> String,
+) -> ToolCallOutput {
+    let is_error = result
+        .get("isError")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     let parts: Vec<String> = result
         .get("content")
         .and_then(Value::as_array)
         .map(|items| items.iter().map(describe_part).collect())
         .unwrap_or_default();
-    let structured = result
+    let mut structured = result
         .get("structuredContent")
         .filter(|v| !v.is_null())
         .cloned();
     let mut content = parts.join("\n");
+    // Before the content is cut: half a credential would no longer match.
+    if is_error {
+        content = scrub(&content);
+        structured = structured.map(|value| scrub_strings(&value, &scrub));
+    }
     if content.is_empty()
         && let Some(structured) = &structured
     {
@@ -634,10 +657,7 @@ pub fn format_tool_result(result: &Value) -> ToolCallOutput {
     let structured = structured.filter(|v| v.to_string().len() <= MAX_OUTPUT_BYTES);
     ToolCallOutput {
         content: truncate_utf8(&content, MAX_OUTPUT_BYTES),
-        is_error: result
-            .get("isError")
-            .and_then(Value::as_bool)
-            .unwrap_or(false),
+        is_error,
         structured_content: structured,
     }
 }

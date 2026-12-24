@@ -6,10 +6,11 @@ use std::time::Duration;
 use chrono::Utc;
 use serde_json::Value;
 use shale_core::mcp::{parse_scoped_tool_key, scoped_tool_key};
+use shale_core::mcp_credentials::arg_credentials;
 use shale_core::{
-    AppPreferences, BUILTIN_WEB_SERVER_ID, ConversationId, CoreEvent, McpServerConfig, Message,
-    MessageId, NotificationLevel, TokenMeasurement, ToolApprovalState, ToolCallId, ToolCallOutput,
-    ToolCallRecord, estimate_tool_schema_tokens,
+    AppPreferences, BUILTIN_WEB_SERVER_ID, ConversationId, CoreEvent, McpServerConfig,
+    McpTransport, Message, MessageId, NotificationLevel, TokenMeasurement, ToolApprovalState,
+    ToolCallId, ToolCallOutput, ToolCallRecord, estimate_tool_schema_tokens,
 };
 use shale_mcp::{ApprovalError, DEFAULT_CALL_TIMEOUT};
 use shale_providers::{ChatRequest, sha256_hex};
@@ -895,6 +896,23 @@ pub(super) async fn handle_set_tool_always_allow(
     state.emit(CoreEvent::PreferencesLoaded { preferences });
 }
 
+/// Warns when `server` passes a credential on its command line. The keychain
+/// protects the stored copy, but not the argument list of a running process.
+pub(super) fn notify_argument_credentials(state: &EngineState, server: &McpServerConfig) {
+    if let McpTransport::Stdio { args, .. } = &server.transport
+        && !arg_credentials(args).is_empty()
+    {
+        state.notify(
+            NotificationLevel::Warning,
+            "MCP Credential in Arguments",
+            format!(
+                "`{}` receives a credential as a command-line argument, which other processes on this computer can read while it runs. Use an environment variable instead if the server supports one.",
+                server.name
+            ),
+        );
+    }
+}
+
 pub(super) async fn handle_save_mcp_server(state: &Arc<EngineState>, config: McpServerConfig) {
     let store = Arc::clone(&state.store);
     let server_id = config.id.clone();
@@ -904,7 +922,9 @@ pub(super) async fn handle_save_mcp_server(state: &Arc<EngineState>, config: Mcp
         store.upsert_mcp_server(&cfg_for_store)?;
         // Read after the write, so that a switch to the keychain meanwhile counts.
         let session_only = SessionOnly::check(store.secrets().as_ref(), || {
-            store.mcp_server_has_session_only_secret(&cfg_for_store)
+            store
+                .mcp_server_has_session_only_secret(&cfg_for_store.id)
+                .unwrap_or_default()
         })
         .map(SessionOnly::notice);
         Ok::<_, shale_store::StoreError>((store.get_mcp_server(&cfg_for_store.id), session_only))
@@ -914,6 +934,7 @@ pub(super) async fn handle_save_mcp_server(state: &Arc<EngineState>, config: Mcp
     match result {
         Ok(Ok((Ok(rehydrated), session_only))) => {
             let should_connect = rehydrated.enabled;
+            notify_argument_credentials(state, &rehydrated);
             state.begin_always_allow_revocation(&server_id);
             state.mcp.upsert_server(rehydrated).await;
             prune_saved_always_allow_for_server(state, &server_id).await;

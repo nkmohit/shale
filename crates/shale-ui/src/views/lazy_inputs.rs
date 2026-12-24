@@ -805,6 +805,21 @@ impl ShaleRootView {
                 timeout: cx
                     .new(|cx| InputState::new(window, cx).placeholder("Timeout (s, default 60)")),
             });
+            // Whether a blank value keeps the saved secret depends on the target.
+            if let Some(inputs) = &self.mcp_editor_inputs {
+                for target_input in [&inputs.cmd, &inputs.args] {
+                    self._subscriptions.push(cx.subscribe_in(
+                        target_input,
+                        window,
+                        |this, _, event: &InputEvent, window, cx| {
+                            if matches!(event, InputEvent::Change) {
+                                this.sync_mcp_secret_value_placeholders(window, cx);
+                                cx.notify();
+                            }
+                        },
+                    ));
+                }
+            }
             if self.mcp_secret_rows.is_empty() {
                 let placeholder = self.state.mcp_secret_value_placeholder(McpBlankValue::New);
                 self.mcp_secret_rows.push(Self::make_mcp_secret_row(

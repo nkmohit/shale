@@ -240,6 +240,10 @@ impl SecretStore for KeyringSecretStore {
     fn delete(&self, account: &str) -> CoreResult<()> {
         self.with_entries(|entries| entries.delete(account))
     }
+
+    fn is_persistent(&self) -> bool {
+        true
+    }
 }
 
 /// The OS credentials of a [`KeyringSecretStore`], one per account.
@@ -1322,6 +1326,10 @@ impl SecretStore for DeferredSecretStore {
 
     fn delete(&self, account: &str) -> CoreResult<()> {
         self.apply_change(account, None)
+    }
+
+    fn is_persistent(&self) -> bool {
+        self.wait_status().is_persistent()
     }
 
     fn persist_session_change(&self, account: &str) -> CoreResult<()> {
