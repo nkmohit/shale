@@ -861,13 +861,16 @@ pub enum QuickAskPaidAction {
 }
 
 /// Conversation branch that the next Arena runs continue, chosen with "Arena from here".
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct ArenaBranchPoint {
     pub conversation_id: ConversationId,
     /// Last message sent to the models before the Arena prompt.
     pub leaf_id: MessageId,
     pub title: String,
     pub message_count: usize,
+    /// Parameters of this conversation, for columns without their own. The user can open another
+    /// conversation before the run.
+    pub params: ModelParams,
 }
 
 /// Top-level workspace mode shown in the title bar segmented switcher.
@@ -10134,6 +10137,7 @@ impl ShaleUiState {
             leaf_id,
             title: tree.conversation().title.clone(),
             message_count: path.len(),
+            params: self.model_params.clone(),
         };
         self.arena_branch_point = Some(point);
         if self.arena_session.is_some() && !self.is_arena_streaming() {
@@ -10142,6 +10146,20 @@ impl ShaleUiState {
             self.invalidate_arena_text_cache();
         }
         true
+    }
+
+    /// Parameters of the conversation that the next Arena runs continue. While it is open, a
+    /// change made after "Arena from here" counts.
+    pub(crate) fn arena_branch_params(&self, point: &ArenaBranchPoint) -> ModelParams {
+        let is_open = self
+            .active_tree
+            .as_ref()
+            .is_some_and(|tree| tree.conversation().id == point.conversation_id);
+        if is_open {
+            self.model_params.clone()
+        } else {
+            point.params.clone()
+        }
     }
 
     /// Returns `true` while any column of the active Arena session is pending or streaming.

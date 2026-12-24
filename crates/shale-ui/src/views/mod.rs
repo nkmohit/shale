@@ -8842,6 +8842,13 @@ impl ShaleRootView {
         self.state.arena_history.open = false;
 
         if let Some(point) = &self.state.arena_branch_point {
+            // Columns without parameters of their own answer the way this chat would.
+            let params = self.state.arena_branch_params(point);
+            for target in &mut targets {
+                if target.params == shale_core::ModelParams::default() {
+                    target.params = params.clone();
+                }
+            }
             let run = AppCommand::RunArenaFromConversation {
                 window_id: self.state.window_id,
                 conversation_id: point.conversation_id,
