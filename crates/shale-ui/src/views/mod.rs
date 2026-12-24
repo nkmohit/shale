@@ -54,13 +54,12 @@ use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::component::live_region::LiveRegion;
 use gpui_kit::component::message_scroller::MessageScrollerState;
 use gpui_kit::component::slider::{SliderEvent, SliderState};
-use gpui_kit::component::{ActiveTheme as _, v_flex};
+use gpui_kit::component::{ActiveTheme as _, VirtualListScrollHandle, v_flex};
 use gpui_kit::{
-    Action, App, AppContext as _, Context, Entity, FocusHandle, Focusable, Global, IntoElement,
-    KeyDownEvent, KeyUpEvent, Keystroke, ListAlignment, ListOffset, ListState, Modifiers,
-    ModifiersChangedEvent, ParentElement as _, Pixels, Render, ScrollHandle, Styled as _,
-    Subscription, Task, UniformListScrollHandle, WeakFocusHandle, Window, canvas, div, point,
-    prelude::*, px,
+    App, AppContext as _, Context, Entity, FocusHandle, Focusable, IntoElement, KeyDownEvent,
+    ListAlignment, ListOffset, ListState, ParentElement as _, Pixels, Render, ScrollHandle,
+    ScrollStrategy, Styled as _, Subscription, Task, UniformListScrollHandle, WeakFocusHandle,
+    Window, canvas, div, point, prelude::*, px,
 };
 use shale_core::mcp::{parse_scoped_tool_key, scoped_tool_key};
 use shale_core::mcp_credentials::{
@@ -102,6 +101,7 @@ use crate::actions::{
 use crate::bench_probe::{
     NativeLatencyBenchConfig, NativeLatencyCompleteCallback, NativeLatencyProbe,
 };
+use crate::model_picker::ModelPickerMatches;
 use crate::provider_routing::{NOTHING_CHANGED, NOTHING_SAVED, NOTHING_SENT};
 use crate::selection::AnswerSource;
 use crate::state::{
@@ -345,12 +345,9 @@ pub struct ShaleRootView {
     pub(crate) branch_map_scroll: UniformListScrollHandle,
     /// Leaf (and row density) the branch map was last scrolled to; see `sync_branch_map_scroll`.
     pub(crate) branch_map_scroll_anchor: Cell<Option<(MessageId, bool)>>,
-    pub(crate) artifact_code_focus: FocusHandle,
-    pub(crate) artifact_code_scroll_handle: UniformListScrollHandle,
-    /// Scroll state of the Code view for text and Markdown, whose lines wrap.
-    pub(crate) artifact_text_list_state: ListState,
-    pub(crate) artifact_code_scroll_key: ArtifactCodeScrollKey,
-    pub(crate) artifact_code_layout_cache: RefCell<artifact_pane::ArtifactCodeLayoutCache>,
+    pub(crate) model_picker_scroll: VirtualListScrollHandle,
+    pub(crate) model_picker_mark: overlays::ModelPickerMark,
+    pub(crate) model_picker_row_sizes: Option<overlays::ModelPickerRowSizes>,
     pub(crate) scroller: Entity<MessageScrollerState>,
     pub(crate) arena_scroll_handles: Vec<ScrollHandle>,
     pub(crate) settings_scroll_handle: ScrollHandle,
@@ -761,20 +758,8 @@ impl ShaleRootView {
             ),
         );
 
-        // Interceptors see every key press before any handler, including presses that a text input
-        // or an overlay consumes. This one comes first, because the next one asks the guard.
-        let root_view = cx.weak_entity();
-        let root_window = window.window_handle();
-        subscriptions.push(cx.intercept_keystrokes(move |event, window, cx| {
-            if window.window_handle() == root_window {
-                let _ = root_view.update(cx, |this, cx| {
-                    this.track_approval_key_press(&event.keystroke, cx);
-                    this.track_answer_key(&event.keystroke, window, cx);
-                });
-            }
-        }));
-
-        // Intercept Up/Down/Tab/Enter/Esc before Textarea keybindings whenever the Slash Command picker is open
+        // Intercept Up/Down/Tab/Enter/Esc before Textarea keybindings whenever the Slash Command picker is open,
+        // and the paging keys, which the model picker's own Input would otherwise consume.
         let weak_self = cx.weak_entity();
         subscriptions.push(cx.intercept_keystrokes(move |event, window, cx| {
             // GPUI also calls the interceptors after the one that stopped the key.
@@ -787,13 +772,23 @@ impl ShaleRootView {
                 return;
             }
             let key = ks.key.as_str();
-            if !matches!(key, "down" | "up" | "tab" | "enter" | "escape") {
+            if !matches!(
+                key,
+                "down" | "up" | "tab" | "enter" | "escape" | "home" | "end" | "pageup" | "pagedown"
+            ) {
                 return;
             }
             let shift = ks.modifiers.shift;
             let _ = weak_self.update(cx, |this, cx| {
-                if this.is_prompt_var_input_focused(window, cx) {
-                    if this.state.mode == AppMode::Chat && !this.has_modal_overlay_open() {
+                if !shift && this.page_model_picker_selection(key, window, cx) {
+                    cx.stop_propagation();
+                    return;
+                }
+                if this.active_prompt_vars.is_some() {
+                    if this.state.mode == AppMode::Chat
+                        && !this.has_modal_overlay_open()
+                        && this.is_prompt_var_input_focused(window, cx)
+                    {
                         match key {
                             "tab" => {
                                 this.cycle_prompt_var_focus(shift, window, cx);
@@ -1019,11 +1014,9 @@ impl ShaleRootView {
             sidebar_list_sync_key: SidebarListSyncKey::default(),
             branch_map_scroll: UniformListScrollHandle::new(),
             branch_map_scroll_anchor: Cell::new(None),
-            artifact_code_focus,
-            artifact_code_scroll_handle,
-            artifact_text_list_state,
-            artifact_code_scroll_key: ArtifactCodeScrollKey::default(),
-            artifact_code_layout_cache: RefCell::default(),
+            model_picker_scroll: VirtualListScrollHandle::new(),
+            model_picker_mark: overlays::ModelPickerMark::Shown,
+            model_picker_row_sizes: None,
             scroller,
             arena_scroll_handles,
             settings_scroll_handle: ScrollHandle::new(),
@@ -1359,6 +1352,11 @@ impl ShaleRootView {
             // Save an unsent system prompt edit before another chat replaces it.
             self.bind_edited_conversation();
         }
+        let shown_models = self
+            .state
+            .model_picker_target
+            .is_some()
+            .then(|| self.model_picker_matches(cx));
         let mut effect = self.state.apply_core_event(event);
         if was_confirming_delete && self.state.pending_delete.is_none() {
             // The item is gone, and with it the focused dialog and the button that opened it.
@@ -1380,6 +1378,9 @@ impl ShaleRootView {
         if is_load {
             // A chat that this window created starts with what the window shows.
             self.bind_edited_conversation();
+        }
+        if let Some(shown) = shown_models {
+            self.keep_model_picker_selection(&shown, cx);
         }
         if let Some(text) = effect.restore_composer_text.take() {
             self.replace_composer_text(text, window, cx);
@@ -6582,6 +6583,7 @@ impl ShaleRootView {
         self.state.model_picker_target = Some(target);
         self.state.model_picker_query.clear();
         self.state.model_picker_selected = 0;
+        self.scroll_model_picker_to_top();
         let picker_input = self.ensure_model_picker_input(window, cx);
         picker_input.update(cx, |input, cx| {
             if !input.value().is_empty() {
@@ -6610,20 +6612,143 @@ impl ShaleRootView {
 
     /// Moves the keyboard highlight inside the model picker overlay.
     pub(crate) fn move_model_picker_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
-        let query = self
-            .model_picker_input
-            .as_ref()
-            .map(|i| i.read(cx).value().to_string())
-            .unwrap_or_else(|| self.state.model_picker_query.clone());
-        let len = self.state.filtered_model_picker_options(&query).len();
+        let matches = self.model_picker_matches(cx);
+        let len = matches.len();
         if len == 0 {
             self.state.model_picker_selected = 0;
             return;
         }
         let cur = self.state.model_picker_selected.min(len - 1) as isize;
         let next = (cur + delta).rem_euclid(len as isize) as usize;
-        self.state.model_picker_selected = next;
+        self.select_model_picker_position(next, &matches, cx);
+    }
+
+    /// Returns the models matching the text in the model picker's search input.
+    pub(crate) fn model_picker_matches(&self, cx: &App) -> Arc<ModelPickerMatches> {
+        match &self.model_picker_input {
+            Some(input) => self.state.model_picker_matches(&input.read(cx).value()),
+            None => self
+                .state
+                .model_picker_matches(&self.state.model_picker_query),
+        }
+    }
+
+    pub(crate) fn scroll_model_picker_to_top(&mut self) {
+        self.model_picker_mark = overlays::ModelPickerMark::Moved;
+        self.model_picker_scroll.set_offset(point(px(0.), px(0.)));
+        // Replaces a scroll to a row of the previous list that has not been drawn yet.
+        self.model_picker_scroll
+            .scroll_to_item(0, ScrollStrategy::Nearest);
+    }
+
+    /// Requests a scroll just far enough to show the model at `position` in the next frame.
+    fn scroll_to_model_picker_position(&self, position: usize, matches: &ModelPickerMatches) {
+        // The first model brings the heading above it into view too.
+        let row = if position == 0 {
+            Some(0)
+        } else {
+            matches.row_of(position)
+        };
+        if let Some(row) = row {
+            self.model_picker_scroll
+                .scroll_to_item(row, ScrollStrategy::Nearest);
+        }
+    }
+
+    /// Highlights the model at `position` and scrolls just far enough to show it.
+    fn select_model_picker_position(
+        &mut self,
+        position: usize,
+        matches: &ModelPickerMatches,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.model_picker_selected = position;
+        // A move that starts from a replaced mark the user has not seen is no choice either.
+        if self.model_picker_mark != overlays::ModelPickerMark::Replaced {
+            self.model_picker_mark = overlays::ModelPickerMark::Moved;
+        }
+        self.scroll_to_model_picker_position(position, matches);
         cx.notify();
+    }
+
+    /// Records that the highlighted model is part of the frame being drawn.
+    pub(crate) fn note_model_picker_mark_drawn(&mut self, window: &mut Window, cx: &Context<Self>) {
+        if self.model_picker_mark != overlays::ModelPickerMark::Replaced {
+            self.model_picker_mark = overlays::ModelPickerMark::Shown;
+            return;
+        }
+        // GPUI also draws a changed window right before it handles a key, without presenting it.
+        // Only at the next frame has the user had a chance to see the new mark.
+        cx.on_next_frame(window, |this, _, _| {
+            if this.model_picker_mark == overlays::ModelPickerMark::Replaced {
+                this.model_picker_mark = overlays::ModelPickerMark::Shown;
+            }
+        });
+    }
+
+    /// Moves the highlight for Page Up, Page Down, Home and End while the picker's input is
+    /// focused. Unlike the arrow keys these stop at both ends. Returns whether `key` was used.
+    /// Without a result it is not, so that Home and End move the text cursor of the search field.
+    fn page_model_picker_selection(
+        &mut self,
+        key: &str,
+        window: &Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !matches!(key, "home" | "end" | "pageup" | "pagedown")
+            || self.state.model_picker_target.is_none()
+            || !self
+                .model_picker_input
+                .as_ref()
+                .is_some_and(|input| input.read(cx).focus_handle(cx).is_focused(window))
+        {
+            return false;
+        }
+        let matches = self.model_picker_matches(cx);
+        let Some(last) = matches.len().checked_sub(1) else {
+            return false;
+        };
+        let current = self.state.model_picker_selected.min(last);
+        let page = overlays::model_picker_page_len(self.model_picker_scroll.bounds().size.height);
+        let next = match key {
+            "home" => 0,
+            "end" => last,
+            "pageup" => current.saturating_sub(page),
+            _ => (current + page).min(last),
+        };
+        self.select_model_picker_position(next, &matches, cx);
+        true
+    }
+
+    /// Keeps the same model highlighted, at the same place on screen, when an event has changed the
+    /// list while the picker is open. If that model is gone, the nearest one left takes the mark,
+    /// is scrolled into view, and cannot be picked with Return before it was on screen as marked.
+    fn keep_model_picker_selection(&mut self, shown: &Arc<ModelPickerMatches>, cx: &App) {
+        let matches = self.model_picker_matches(cx);
+        if Arc::ptr_eq(shown, &matches) {
+            return;
+        }
+        let old = self
+            .state
+            .model_picker_selected
+            .min(shown.len().saturating_sub(1));
+        let nearest = shown.nearest_in(old, &matches);
+        let new = nearest.map_or(0, |(_, new)| new);
+        self.state.model_picker_selected = new;
+        if let Some((near, new)) = nearest {
+            let mut offset = self.model_picker_scroll.offset();
+            offset.y += overlays::model_picker_option_top(shown, near)
+                - overlays::model_picker_option_top(&matches, new);
+            self.model_picker_scroll.set_offset(offset);
+        }
+        if nearest.is_none_or(|(near, _)| near != old) {
+            self.model_picker_mark = overlays::ModelPickerMark::Replaced;
+        }
+        // A scroll that was not drawn yet still names a row of the old list, so request it again.
+        // A mark that was already shown stays put, as the user may have scrolled away from it.
+        if self.model_picker_mark != overlays::ModelPickerMark::Shown {
+            self.scroll_to_model_picker_position(new, &matches);
+        }
     }
 
     /// Applies `option` to the current [`ModelPickerTarget`] and closes the picker.
@@ -6667,21 +6792,18 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.state.model_picker_target.is_none() {
+        if self.state.model_picker_target.is_none()
+            || self.model_picker_mark == overlays::ModelPickerMark::Replaced
+        {
             return;
         }
-        let query = self
-            .model_picker_input
-            .as_ref()
-            .map(|i| i.read(cx).value().to_string())
-            .unwrap_or_else(|| self.state.model_picker_query.clone());
-        let options = self.state.filtered_model_picker_options(&query);
-        if options.is_empty() {
-            return;
-        }
-        let idx = self.state.model_picker_selected.min(options.len() - 1);
-        if let Some(opt) = options.get(idx).cloned() {
-            self.apply_model_picker_option(&opt, window, cx);
+        let matches = self.model_picker_matches(cx);
+        let idx = self
+            .state
+            .model_picker_selected
+            .min(matches.len().saturating_sub(1));
+        if let Some(opt) = matches.option_at(idx) {
+            self.apply_model_picker_option(opt, window, cx);
         }
     }
 

@@ -1,36 +1,29 @@
 //! Modal overlays: Command Palette (`Cmd/Ctrl-K`), Global Search (`Cmd/Ctrl-Shift-F`), and Keyboard Cheat-Sheet (`Cmd/Ctrl-/`).
 
+use std::rc::Rc;
+use std::sync::Arc;
+
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::input::Input;
-use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::scroll::{ScrollableElement as _, Scrollbar};
 use gpui_kit::component::tag::Tag;
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{
+    ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex, v_virtual_list,
+};
 use gpui_kit::{
-    App, Context, FocusHandle, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
-    MouseDownEvent, ParentElement as _, Pixels, SharedString, Styled as _, Window, div, prelude::*,
-    px,
+    Context, FontWeight, InteractiveElement as _, IntoElement, MouseButton, ParentElement as _,
+    Pixels, SharedString, Size, Styled as _, Window, div, prelude::*, px, size,
 };
 use shale_core::{
     AppCommand, ProviderId, ProviderKind, Role, SNIPPET_CLOSE, SNIPPET_OPEN, SearchHit,
     ShaleThemeTokens, ThemeAppearance,
 };
 
-use crate::actions::{
-    About, ActionBuilder, ApprovePendingTool, AttachFile, BringAllToFront, CompactActiveBranch,
-    CopyActiveArtifact, CycleArtifactViewMode, CyclePaneNext, CyclePanePrev, DenyPendingTool,
-    EditAndBranch, FocusSearch, Hide, HideOthers, Minimize, NewChat, NewWindow,
-    NextArtifactVersion, NextDiffHunk, OpenDocumentation, OpenGlobalSearch, OpenSettings, PasteRaw,
-    PrevArtifactVersion, PrevDiffHunk, Quit, RegenerateConversationTitle, SHORTCUTS,
-    ShortcutSection, ShowAll, StopGeneration, ToggleArenaMode, ToggleArtifactPane,
-    ToggleContextBudget, ToggleDictation, ToggleInspector, ToggleKeyboardCheatSheet,
-    TogglePerfChip, ToggleQuickAsk, ToggleSidebar, ToggleSystemPromptEditor, ToggleTheme, ZoomIn,
-    ZoomOut, ZoomReset, ZoomWindow, build, needs_explicit_choice, platform_keystroke_label,
-    shortcut_label,
-};
+use crate::model_picker::{ModelPickerMatches, ModelPickerRow};
 use crate::state::{
-    AppMode, ModelPickerTarget, SendMode, SettingsTab, ShaleUiState, relative_time_short,
-    search_hit_has_code,
+    AppMode, ModelPickerOption, ModelPickerTarget, SendMode, SettingsTab, ShaleUiState,
+    relative_time_short, search_hit_has_code,
 };
 use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, builtin_all_themes, kbd_chip, popover_shadow,
@@ -618,8 +611,9 @@ pub(crate) struct PaletteModelRow {
 fn build_palette_model_rows(state: &ShaleUiState) -> Vec<PaletteModelRow> {
     // The same entries as in the model picker, one for each card that offers the model.
     state
-        .model_picker_options()
-        .into_iter()
+        .model_picker_catalog()
+        .options()
+        .iter()
         .map(|option| {
             let label = format!("Model: {}", option.display_name);
             let subtitle = if option.model_id.eq_ignore_ascii_case(&option.display_name) {
@@ -639,7 +633,7 @@ fn build_palette_model_rows(state: &ShaleUiState) -> Vec<PaletteModelRow> {
                 terms_lower: terms.iter().map(|s| s.to_lowercase()).collect(),
                 provider_id: option.provider_id,
                 provider_kind: option.provider,
-                model_id: option.model_id,
+                model_id: option.model_id.clone(),
                 label,
                 subtitle,
             }
@@ -765,70 +759,16 @@ fn palette_list_max_height(viewport_height: Pixels) -> Pixels {
 }
 
 impl ShaleRootView {
-    /// The pending tool call that the palette's approve and deny entries stand for.
+    /// Whether the key shown next to an entry does the same as the entry right now.
     ///
-    /// They only stand for the call that was waiting when the palette opened. `None` when there was
-    /// none, or when it is no longer the first one waiting: the user has not read its successor.
-    fn palette_tool_call(&self) -> Option<&shale_core::ToolCallRecord> {
-        let (_, message_id, tool_call_id) = self.state.first_pending_tool_call()?;
-        if self.palette_opened_for_tool_call != Some(tool_call_id) {
-            return None;
-        }
-        self.state
-            .active_tree
-            .as_ref()?
-            .get(message_id)?
-            .tool_calls
-            .iter()
-            .find(|tool_call| tool_call.id == tool_call_id)
-    }
-
-    /// Hides entries whose handler would do nothing in the current state.
-    fn palette_command_available(&self, command: &PaletteCommand) -> bool {
-        let Some(build) = command.gpui_action else {
-            return true;
-        };
-        let action = build();
-        let action_name = action.name();
-        let action = action.as_any();
-        let in_chat = self.state.mode == AppMode::Chat && !self.state.quick_ask_open;
-        if action.is::<ApprovePendingTool>() || action.is::<DenyPendingTool>() {
-            // `has_active_pending_approval` is always false while the palette covers the card.
-            in_chat && self.palette_tool_call().is_some()
-        } else if action.is::<CycleArtifactViewMode>()
-            || action.is::<PrevArtifactVersion>()
-            || action.is::<NextArtifactVersion>()
-            || action.is::<PrevDiffHunk>()
-            || action.is::<NextDiffHunk>()
-            || action.is::<CopyActiveArtifact>()
-        {
-            in_chat && self.state.artifact_pane.open
-        } else if action.is::<PasteRaw>()
-            || action.is::<AttachFile>()
-            || action.is::<CyclePaneNext>()
-            || action.is::<CyclePanePrev>()
-        {
-            // These act on the chat composer and thread, which must be there to receive them.
-            in_chat
-        } else if action.is::<EditAndBranch>() {
-            in_chat && self.state.active_message_count() > 0
-        } else if action.is::<StopGeneration>() {
-            self.can_stop_generation()
-        } else if action.is::<ToggleInspector>()
-            || action.is::<ToggleArtifactPane>()
-            || action.is::<ToggleContextBudget>()
-        {
-            // Only Chat renders these. Elsewhere they would silently change hidden state.
-            self.state.mode == AppMode::Chat
-        } else if SHORTCUTS
-            .iter()
-            .filter(|shortcut| shortcut.section == ShortcutSection::MacApp)
-            .any(|shortcut| shortcut.contains(action_name))
-        {
-            // Their handlers are installed with the menu bar, which only macOS has.
-            cfg!(target_os = "macos")
-        } else {
-            true
+    /// Some entries open a view that their key toggles or, from Quick Ask, reaches differently.
+    fn palette_key_matches_entry(&self, action: &PaletteAction) -> bool {
+        match action {
+            PaletteAction::OpenArena => {
+                self.state.mode != AppMode::Arena && !self.state.quick_ask_open
+            }
+            PaletteAction::OpenQuickAsk => !self.state.quick_ask_open,
+            _ => true,
         }
     }
 
@@ -844,56 +784,133 @@ impl ShaleRootView {
 
         let mut matched: Vec<(u8, PaletteEntry)> = Vec::new();
 
-        for command in PALETTE_COMMANDS {
-            if !self.palette_command_available(command) {
-                continue;
-            }
-            if let Some(score) =
-                palette_match_score(command.group, command.label, command.subtitle, &[], &query)
-            {
-                matched.push((
-                    score,
-                    PaletteEntry {
-                        group: command.group,
-                        icon: command.icon.clone(),
-                        label: command.label.into(),
-                        subtitle: self
-                            .tool_call_subtitle(&command.action)
-                            .or_else(|| command.subtitle.map(str::to_owned)),
-                        shortcut: match command.action {
-                            // The user can change this one.
-                            PaletteAction::OpenQuickAsk => {
-                                Some(self.state.quick_ask_shortcut_label())
-                            }
-                            _ => command
-                                .gpui_action
-                                .and_then(|build| shortcut_label(build().as_ref())),
-                        },
-                        needs_explicit_choice: command
-                            .gpui_action
-                            .is_some_and(|build| needs_explicit_choice(build().as_ref())),
-                        action: command.action.clone(),
-                    },
-                ));
-            }
-        }
+        let static_entries = [
+            (
+                "SUGGESTED",
+                IconName::Plus,
+                "New chat",
+                Some("Start a fresh branched conversation"),
+                Some(platform_shortcut("⌘N", "Ctrl+N")),
+                PaletteAction::NewChat,
+            ),
+            (
+                "SUGGESTED",
+                IconName::LayoutDashboard,
+                "Open 4-Model Arena",
+                Some("Compare Claude, GPT, Gemini, and Ollama side-by-side"),
+                Some(platform_shortcut("⌘⇧A", "Ctrl+Shift+A")),
+                PaletteAction::OpenArena,
+            ),
+            (
+                "SUGGESTED",
+                IconName::Search,
+                "Search conversations",
+                Some("Instant full-text search across all chats"),
+                None,
+                PaletteAction::OpenGlobalSearch,
+            ),
+            (
+                "ACTIONS",
+                IconName::SquareTerminal,
+                "Open Quick Ask",
+                Some("Spotlight floating prompt"),
+                Some(platform_shortcut("⌘⇧Space", "Ctrl+Shift+Space")),
+                PaletteAction::OpenQuickAsk,
+            ),
+            (
+                "ACTIONS",
+                IconName::Info,
+                "Keyboard Shortcuts",
+                Some("Show two-column shortcut reference"),
+                Some(platform_shortcut("⌘/", "Ctrl+/")),
+                PaletteAction::OpenKeyboardCheatSheet,
+            ),
+            (
+                "ACTIONS",
+                IconName::PanelLeft,
+                "Toggle Sidebar",
+                None,
+                Some(platform_shortcut("⌘B", "Ctrl+B")),
+                PaletteAction::ToggleSidebar,
+            ),
+            (
+                "ACTIONS",
+                IconName::Cpu,
+                "Toggle Performance Chip",
+                Some("Show or hide live memory and frame rate in title bar"),
+                Some(platform_shortcut("⌘⇧P", "Ctrl+Shift+P")),
+                PaletteAction::TogglePerfChip,
+            ),
+            (
+                "ACTIONS",
+                IconName::Plus,
+                "New Workspace Window",
+                Some("Open an independent Shale window sharing the same engine"),
+                Some(platform_shortcut("⌘⇧N", "Ctrl+Shift+N")),
+                PaletteAction::NewWindow,
+            ),
+            (
+                "ACTIONS",
+                IconName::Eye,
+                "Toggle Reduced Motion",
+                Some("Disable streaming fade, sparkline animation, and panel springs"),
+                None,
+                PaletteAction::ToggleReducedMotion,
+            ),
+            (
+                "ACTIONS",
+                IconName::SquareTerminal,
+                "Toggle Send-Key Mode",
+                Some("Switch between Enter sends and Cmd/Ctrl+Enter sends"),
+                None,
+                PaletteAction::ToggleSendMode,
+            ),
+            (
+                "ACTIONS",
+                IconName::Settings,
+                "Usage & Cost Analytics",
+                Some("Per-model token breakdown & spend"),
+                // `⌘,` / `Ctrl+,` opens Settings on the tab used last, not on this one.
+                None,
+                PaletteAction::OpenSettings(SettingsTab::UsageCost),
+            ),
+            (
+                "ACTIONS",
+                IconName::Undo2,
+                "Compact & Summarize Branch",
+                Some("Summarize active branch into a clean continuation branch"),
+                Some(platform_shortcut("⌘⇧M", "Ctrl+Shift+M")),
+                PaletteAction::CompactBranch,
+            ),
+            (
+                "ACTIONS",
+                IconName::RefreshCw,
+                "Regenerate Title",
+                Some("Generate a concise semantic title for this conversation"),
+                Some(platform_shortcut("⌘⇧R", "Ctrl+Shift+R")),
+                PaletteAction::RegenerateTitle,
+            ),
+            (
+                "ACTIONS",
+                IconName::Info,
+                "Toggle Context Budget Breakdown",
+                Some("Inspect system, history, attachment, and draft token usage"),
+                Some(platform_shortcut("⌘⇧B", "Ctrl+Shift+B")),
+                PaletteAction::ToggleContextBudget,
+            ),
+        ];
 
-        for &tab in SettingsTab::ALL {
-            let label = format!("Settings: {}", tab.label());
-            let subtitle = settings_tab_palette_subtitle(tab);
-            if let Some(score) =
-                palette_match_score("ACTIONS", &label, Some(subtitle), &[tab.label()], &query)
-            {
+        for (group, icon, label, subtitle, shortcut, action) in static_entries {
+            if let Some(score) = palette_match_score(group, label, subtitle, &[], &query) {
                 matched.push((
                     score,
                     PaletteEntry {
-                        group: "ACTIONS",
-                        icon: settings_tab_icon(tab),
-                        label,
-                        subtitle: Some(subtitle.into()),
-                        shortcut: None,
-                        needs_explicit_choice: false,
-                        action: PaletteAction::OpenSettings(tab),
+                        group,
+                        icon,
+                        label: label.into(),
+                        subtitle: subtitle.map(str::to_owned),
+                        shortcut: shortcut.filter(|_| self.palette_key_matches_entry(&action)),
+                        action,
                     },
                 ));
             }
@@ -1651,8 +1668,38 @@ impl ShaleRootView {
             )
     }
 
+    /// Returns the height of every row of `matches` and their sum, computed once per result.
+    fn model_picker_row_sizes(
+        &mut self,
+        matches: &Arc<ModelPickerMatches>,
+    ) -> (Rc<Vec<Size<Pixels>>>, Pixels) {
+        if let Some(cached) = &self.model_picker_row_sizes
+            && Arc::ptr_eq(&cached.matches, matches)
+        {
+            return (Rc::clone(&cached.sizes), cached.total_height);
+        }
+        let mut total_height = px(0.);
+        let sizes = Rc::new(
+            matches
+                .rows()
+                .iter()
+                .map(|&row| {
+                    let height = model_picker_row_height(row);
+                    total_height += height;
+                    size(px(0.), height)
+                })
+                .collect::<Vec<_>>(),
+        );
+        self.model_picker_row_sizes = Some(ModelPickerRowSizes {
+            matches: Arc::clone(matches),
+            sizes: Rc::clone(&sizes),
+            total_height,
+        });
+        (sizes, total_height)
+    }
+
     pub(crate) fn render_model_picker(
-        &self,
+        &mut self,
         _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
@@ -1662,13 +1709,7 @@ impl ShaleRootView {
             .state
             .model_picker_target
             .unwrap_or(ModelPickerTarget::ActiveChat);
-        let query = self.model_picker_input().read(cx).value().to_string();
-        let filtered = self.state.filtered_model_picker_options(&query);
-        let selected_idx = if filtered.is_empty() {
-            0
-        } else {
-            self.state.model_picker_selected.min(filtered.len() - 1)
-        };
+        let matches = self.model_picker_matches(cx);
 
         let (current_pid, current_provider, current_model_id, heading) = match target {
             ModelPickerTarget::ActiveChat => {
@@ -1701,208 +1742,97 @@ impl ShaleRootView {
             }
         };
 
-        let mut list = v_flex().w_full().py(px(6.));
-        let mut last_group: Option<(Option<ProviderId>, ProviderKind, String)> = None;
-        let mut group_idx = 0usize;
-
-        if filtered.is_empty() {
-            list = list.child(
-                v_flex()
-                    .id("model-picker-empty-state")
-                    .test_support()
-                    .aria_label("No matching models")
-                    .py(px(28.))
-                    .w_full()
-                    .gap(px(4.))
-                    .items_center()
-                    .child(
-                        div()
-                            .text_size(px(13.))
-                            .text_color(p.muted_foreground)
-                            .child("No matching models."),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .text_color(p.tertiary)
-                            .child("Try another model name, provider, or status."),
-                    ),
-            );
-        } else {
-            for (idx, opt) in filtered.iter().enumerate() {
-                let group_key = (opt.provider_id, opt.provider, opt.provider_label.clone());
-                if last_group.as_ref() != Some(&group_key) {
-                    let (badge_color, badge_text) = if opt.is_configured {
-                        (p.success, p.success_on_tint)
-                    } else if opt.provider.is_local() {
-                        (p.tertiary, p.muted_foreground)
-                    } else {
-                        (p.warning, p.warning_on_tint)
-                    };
-                    list = list.child(
-                        h_flex()
-                            .id(SharedString::from(format!(
-                                "model-picker-group-{group_idx}"
-                            )))
-                            .test_support()
-                            .aria_label(format!("{} · {}", opt.provider_label, opt.status_label))
-                            .px(px(14.))
-                            .pt(px(if group_idx == 0 { 4. } else { 10. }))
-                            .pb(px(4.))
-                            .items_center()
-                            .justify_between()
-                            .gap(px(8.))
-                            .child(
-                                h_flex()
-                                    .gap(px(6.))
-                                    .items_center()
-                                    .child(provider_dot(opt.provider, cx))
-                                    .child(
-                                        div()
-                                            .text_size(px(11.))
-                                            .font_weight(FontWeight::SEMIBOLD)
-                                            .text_color(p.muted_foreground)
-                                            .child(opt.provider_label.to_uppercase()),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .px(px(6.))
-                                    .py(px(1.))
-                                    .rounded(px(4.))
-                                    .bg(badge_color.opacity(0.12))
-                                    .border_1()
-                                    .border_color(badge_color.opacity(0.35))
-                                    .text_size(px(10.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .font_family(mono.clone())
-                                    .text_color(badge_text)
-                                    .whitespace_nowrap()
-                                    .child(opt.status_label),
-                            ),
-                    );
-                    last_group = Some(group_key);
-                    group_idx += 1;
-                }
-
-                let is_highlighted = idx == selected_idx;
-                let is_active = opt.provider == current_provider
-                    && opt.model_id == current_model_id
-                    && (opt.provider_id == current_pid
-                        || current_pid.is_none()
-                        || (opt.provider_id.is_none()
-                            && current_pid == Some(ProviderId::UNRESOLVED)));
-                let opt_cloned = opt.clone();
-                let show_raw_id = opt.display_name != opt.model_id;
-                let has_vision = opt.supports_vision == Some(true);
-
-                list = list.child(
+        let results = if matches.is_empty() {
+            v_flex()
+                .id("model-picker-empty-state")
+                .test_support()
+                .aria_label("No matching models")
+                .py(px(34.))
+                .w_full()
+                .gap(px(4.))
+                .items_center()
+                .child(
                     div()
-                        .id(SharedString::from(format!("model-picker-option-{idx}")))
-                        .test_support()
-                        .aria_label(format!(
-                            "{} · {} · {}{}{}",
-                            opt.display_name,
-                            opt.provider_label,
-                            opt.status_label,
-                            if has_vision { " · Vision" } else { "" },
-                            if opt.supports_image_output {
-                                " · Image"
-                            } else {
-                                ""
-                            }
-                        ))
-                        .cursor_pointer()
-                        .h(px(36.))
-                        .mx(px(8.))
-                        .px(px(10.))
-                        .rounded(px(6.))
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .gap(px(8.))
-                        .when(is_highlighted, |el| el.bg(p.sidebar_hover))
-                        .hover(|s| s.bg(p.sidebar_hover))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            this.apply_model_picker_option(&opt_cloned, window, cx);
-                        }))
-                        .child(
-                            h_flex()
-                                .flex_1()
-                                .min_w_0()
-                                .gap(px(8.))
-                                .items_center()
-                                .child(
-                                    div()
-                                        .text_size(px(12.5))
-                                        .font_weight(if is_active || is_highlighted {
-                                            FontWeight::SEMIBOLD
-                                        } else {
-                                            FontWeight::MEDIUM
-                                        })
-                                        .text_color(if opt.is_configured {
-                                            p.foreground
-                                        } else {
-                                            p.muted_foreground
-                                        })
-                                        .truncate()
-                                        .child(opt.display_name.clone()),
-                                )
-                                .when(show_raw_id, |row| {
-                                    row.child(
-                                        div()
-                                            .text_size(px(11.))
-                                            .font_family(mono.clone())
-                                            .font_features(tabular_mono_features())
-                                            .text_color(p.tertiary)
-                                            .truncate()
-                                            .child(opt.model_id.clone()),
+                        .text_size(px(13.))
+                        .text_color(p.muted_foreground)
+                        .child("No matching models."),
+                )
+                .child(
+                    div()
+                        .text_size(px(11.5))
+                        .text_color(p.tertiary)
+                        .child("Try another model name, provider, or status."),
+                )
+                .into_any_element()
+        } else {
+            let (row_sizes, rows_height) = self.model_picker_row_sizes(&matches);
+            let shown = Arc::clone(&matches);
+            let rows = v_virtual_list(
+                cx.entity(),
+                "model-picker-results-scroll",
+                row_sizes,
+                move |this, range, window, cx| {
+                    let selected = this
+                        .state
+                        .model_picker_selected
+                        .min(shown.len().saturating_sub(1));
+                    shown.rows()[range]
+                        .iter()
+                        .filter_map(|&row| {
+                            let opt = shown.option_in(row)?;
+                            Some(match row {
+                                ModelPickerRow::Group { group, .. } => {
+                                    render_model_picker_group(group, opt, cx).into_any_element()
+                                }
+                                ModelPickerRow::Option { position, .. } => {
+                                    if position == selected {
+                                        this.note_model_picker_mark_drawn(window, cx);
+                                    }
+                                    let is_active = opt.provider == current_provider
+                                        && opt.model_id == current_model_id
+                                        && (opt.provider_id == current_pid
+                                            || current_pid.is_none()
+                                            || (opt.provider_id.is_none()
+                                                && current_pid == Some(ProviderId::UNRESOLVED)));
+                                    render_model_picker_option(
+                                        &shown,
+                                        position,
+                                        opt,
+                                        position == selected,
+                                        is_active,
+                                        cx,
                                     )
-                                }),
-                        )
-                        .child(
-                            h_flex()
-                                .gap(px(6.))
-                                .items_center()
-                                .flex_shrink_0()
-                                .when(has_vision, |row| {
-                                    row.child(
-                                        div()
-                                            .id(SharedString::from(format!(
-                                                "model-picker-vision-{idx}"
-                                            )))
-                                            .test_support()
-                                            .px(px(6.))
-                                            .py(px(1.))
-                                            .rounded(px(4.))
-                                            .bg(p.primary.opacity(0.12))
-                                            .text_size(px(10.))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(p.primary)
-                                            .whitespace_nowrap()
-                                            .child("Vision"),
-                                    )
-                                })
-                                .when(opt.supports_image_output, |row| {
-                                    row.child(
-                                        div()
-                                            .text_size(px(10.))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(p.muted_foreground)
-                                            .child("Image"),
-                                    )
-                                })
-                                .when(is_active, |row| {
-                                    row.child(
-                                        Icon::new(IconName::Check).xsmall().text_color(p.primary),
-                                    )
-                                }),
-                        ),
-                );
-            }
-        }
+                                    .into_any_element()
+                                }
+                            })
+                        })
+                        .collect()
+                },
+            )
+            .track_scroll(&self.model_picker_scroll)
+            .py(px(MODEL_PICKER_LIST_PADDING));
+            div()
+                .id("model-picker-results")
+                .test_support()
+                .role(gpui_kit::Role::ListBox)
+                .aria_label("Models")
+                .relative()
+                .w_full()
+                .h((rows_height + px(2. * MODEL_PICKER_LIST_PADDING))
+                    .min(px(MODEL_PICKER_LIST_MAX_HEIGHT)))
+                .overflow_hidden()
+                .child(rows)
+                .child(
+                    div().absolute().inset_0().child(
+                        Scrollbar::vertical(&self.model_picker_scroll)
+                            .id("model-picker-scrollbar")
+                            .viewport_from_layout(),
+                    ),
+                )
+                .into_any_element()
+        };
 
-        let count_label = crate::state::format_model_count(filtered.len());
+        let count_label = crate::state::format_model_count(matches.len());
 
         div()
             .id("model-picker-backdrop")
@@ -1990,15 +1920,7 @@ impl ShaleRootView {
                             )
                             .child(kbd_chip("Esc", cx)),
                     )
-                    .child(
-                        div().max_h(px(380.)).w_full().overflow_hidden().child(
-                            v_flex()
-                                .id("model-picker-results-scroll")
-                                .max_h(px(380.))
-                                .overflow_y_scrollbar()
-                                .child(list),
-                        ),
-                    )
+                    .child(results)
                     .child(
                         h_flex()
                             .h(px(32.))
@@ -2881,41 +2803,231 @@ impl ShaleRootView {
     }
 }
 
-/// Returns the `(label, keys)` rows that the cheat sheet and Settings list for `section`, which
-/// can be empty on platforms where nothing in it has a shortcut.
-///
-/// Rows come from [`SHORTCUTS`]. The composer section also covers the keys that the text input
-/// handles itself, which depend on the send mode of `state`.
-pub(crate) fn shortcut_reference_rows(
-    section: ShortcutSection,
-    state: &ShaleUiState,
-) -> Vec<(&'static str, String)> {
-    let is_mac = cfg!(target_os = "macos");
-    let mut rows: Vec<(&'static str, String)> = Vec::new();
-    for shortcut in SHORTCUTS.iter().filter(|s| s.section == section) {
-        if shortcut.label == "Quick Ask" {
-            // The user can change the system-wide one.
-            rows.extend(state.quick_ask_shortcut_rows());
-        } else if let Some(keys) = shortcut.keys_label(is_mac) {
-            rows.push((shortcut.label, keys));
-        }
-    }
-    if section == ShortcutSection::Composer {
-        let enter = platform_keystroke_label("enter", "enter");
-        let newline = match state.send_mode {
-            SendMode::EnterSends => {
-                // Plain Enter sends in addition to the `SendPrompt` binding, which is listed first.
-                if let Some((_, keys)) = rows.first_mut() {
-                    *keys = format!("{enter} / {keys}");
-                }
-                platform_keystroke_label("shift-enter", "shift-enter")
+/// Whether the user has been shown the highlighted model of the picker since it last changed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ModelPickerMark {
+    Shown,
+    /// The user moved it, or opened or filtered the list. The next frame scrolls to it.
+    Moved,
+    /// Its model disappeared and another one took its place. The next frame scrolls to it, and
+    /// until then the user cannot know which model Return would pick.
+    Replaced,
+}
+
+/// Row heights of one [`ModelPickerMatches`] and their sum, kept between redraws.
+pub(crate) struct ModelPickerRowSizes {
+    matches: Arc<ModelPickerMatches>,
+    sizes: Rc<Vec<Size<Pixels>>>,
+    total_height: Pixels,
+}
+
+// The virtual list positions rows by these heights, so each row element is given its exact height.
+const MODEL_PICKER_OPTION_HEIGHT: f32 = 36.;
+const MODEL_PICKER_GROUP_HEIGHT: f32 = 34.;
+/// The first heading needs no gap to a group above it.
+const MODEL_PICKER_FIRST_GROUP_HEIGHT: f32 = 28.;
+const MODEL_PICKER_LIST_PADDING: f32 = 6.;
+const MODEL_PICKER_LIST_MAX_HEIGHT: f32 = 380.;
+
+fn model_picker_row_height(row: ModelPickerRow) -> Pixels {
+    px(match row {
+        ModelPickerRow::Group { group: 0, .. } => MODEL_PICKER_FIRST_GROUP_HEIGHT,
+        ModelPickerRow::Group { .. } => MODEL_PICKER_GROUP_HEIGHT,
+        ModelPickerRow::Option { .. } => MODEL_PICKER_OPTION_HEIGHT,
+    })
+}
+
+/// Distance from the top of the list's first row to the model at `position`.
+pub(crate) fn model_picker_option_top(matches: &ModelPickerMatches, position: usize) -> Pixels {
+    let row = matches.row_of(position).unwrap_or_default();
+    matches
+        .rows()
+        .iter()
+        .take(row)
+        .fold(px(0.), |top, &row| top + model_picker_row_height(row))
+}
+
+/// Number of models Page Up and Page Down move by. One less than fits, for context.
+pub(crate) fn model_picker_page_len(list_height: Pixels) -> usize {
+    let fitting = (list_height / px(MODEL_PICKER_OPTION_HEIGHT)) as usize;
+    fitting.saturating_sub(1).max(1)
+}
+
+fn render_model_picker_group(
+    group_idx: usize,
+    opt: &ModelPickerOption,
+    cx: &Context<ShaleRootView>,
+) -> impl IntoElement {
+    let p = ShalePalette::from_app(cx);
+    let (badge_color, badge_text) = if opt.is_configured {
+        (p.success, p.success)
+    } else if opt.provider.is_local() {
+        (p.tertiary, p.tertiary)
+    } else {
+        (p.warning, p.warning_on_tint)
+    };
+    h_flex()
+        .id(SharedString::from(format!(
+            "model-picker-group-{group_idx}"
+        )))
+        .test_support()
+        .aria_label(format!("{} · {}", opt.provider_label, opt.status_label))
+        .w_full()
+        .h_full()
+        .px(px(14.))
+        .pt(px(if group_idx == 0 { 4. } else { 10. }))
+        .pb(px(4.))
+        .items_center()
+        .justify_between()
+        .gap(px(8.))
+        .child(
+            h_flex()
+                .gap(px(6.))
+                .items_center()
+                .child(provider_dot(opt.provider, cx))
+                .child(
+                    div()
+                        .text_size(px(11.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.muted_foreground)
+                        .child(opt.provider_label.to_uppercase()),
+                ),
+        )
+        .child(
+            div()
+                .px(px(6.))
+                .py(px(1.))
+                .rounded(px(4.))
+                .bg(badge_color.opacity(0.12))
+                .border_1()
+                .border_color(badge_color.opacity(0.35))
+                .text_size(px(10.))
+                .font_weight(FontWeight::MEDIUM)
+                .font_family(cx.theme().mono_font_family.clone())
+                .text_color(badge_text)
+                .whitespace_nowrap()
+                .child(opt.status_label),
+        )
+}
+
+fn render_model_picker_option(
+    matches: &Arc<ModelPickerMatches>,
+    idx: usize,
+    opt: &ModelPickerOption,
+    is_highlighted: bool,
+    is_active: bool,
+    cx: &Context<ShaleRootView>,
+) -> impl IntoElement {
+    let p = ShalePalette::from_app(cx);
+    let show_raw_id = opt.display_name != opt.model_id;
+    let has_vision = opt.supports_vision == Some(true);
+    let clicked_in = Arc::clone(matches);
+    let option = div()
+        .id(SharedString::from(format!("model-picker-option-{idx}")))
+        .test_support()
+        // GPUI reports nothing about an element that has no role.
+        .role(gpui_kit::Role::ListBoxOption)
+        .aria_label(format!(
+            "{} · {} · {}{}{}",
+            opt.display_name,
+            opt.provider_label,
+            opt.status_label,
+            if has_vision { " · Vision" } else { "" },
+            if opt.supports_image_output {
+                " · Image"
+            } else {
+                ""
             }
-            SendMode::ModEnterSends => enter,
-        };
-        rows.insert(1, ("Insert Newline", newline));
-        rows.push(("Slash Commands & Prompt Library", "/".to_owned()));
-    }
-    rows
+        ))
+        .aria_selected(is_highlighted)
+        // Only visible rows exist, so assistive technology cannot count them itself.
+        .aria_position_in_set(idx + 1)
+        .aria_size_of_set(matches.len())
+        .cursor_pointer()
+        .h_full()
+        .px(px(10.))
+        .rounded(px(6.))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(8.))
+        .when(is_highlighted, |el| el.bg(p.sidebar_hover))
+        .hover(|s| s.bg(p.sidebar_hover))
+        .on_click(cx.listener(move |this, _, window, cx| {
+            if let Some(opt) = clicked_in.option_at(idx) {
+                this.apply_model_picker_option(opt, window, cx);
+            }
+        }))
+        .child(
+            h_flex()
+                .flex_1()
+                .min_w_0()
+                .gap(px(8.))
+                .items_center()
+                .child(
+                    div()
+                        .text_size(px(12.5))
+                        .font_weight(if is_active || is_highlighted {
+                            FontWeight::SEMIBOLD
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if opt.is_configured {
+                            p.foreground
+                        } else {
+                            p.muted_foreground
+                        })
+                        .truncate()
+                        .child(opt.display_name.clone()),
+                )
+                .when(show_raw_id, |row| {
+                    row.child(
+                        div()
+                            .text_size(px(11.))
+                            .font_family(cx.theme().mono_font_family.clone())
+                            .font_features(tabular_mono_features())
+                            .text_color(p.tertiary)
+                            .truncate()
+                            .child(opt.model_id.clone()),
+                    )
+                }),
+        )
+        .child(
+            h_flex()
+                .gap(px(6.))
+                .items_center()
+                .flex_shrink_0()
+                .when(has_vision, |row| {
+                    row.child(
+                        div()
+                            .id(SharedString::from(format!("model-picker-vision-{idx}")))
+                            .test_support()
+                            .px(px(6.))
+                            .py(px(1.))
+                            .rounded(px(4.))
+                            .bg(p.primary.opacity(0.12))
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.primary)
+                            .whitespace_nowrap()
+                            .child("Vision"),
+                    )
+                })
+                .when(opt.supports_image_output, |row| {
+                    row.child(
+                        div()
+                            .text_size(px(10.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.muted_foreground)
+                            .child("Image"),
+                    )
+                })
+                .when(is_active, |row| {
+                    row.child(Icon::new(IconName::Check).xsmall().text_color(p.primary))
+                }),
+        );
+    // The list lays rows out on their own, where a margin on the row itself would be ignored.
+    div().w_full().h_full().px(px(8.)).child(option)
 }
 
 /// Parses a search snippet into `(text, is_highlighted)` segments.
@@ -3019,35 +3131,11 @@ mod tests {
     use super::*;
     use crate::actions::sounds_consequential;
     use std::collections::HashSet;
-    use std::sync::Arc;
+    use std::sync::Mutex;
 
-    use gpui_kit::TestAppContext;
     use gpui_kit::base::Root;
-
-    #[gpui_kit::test]
-    fn palette_names_the_configured_quick_ask_shortcut(cx: &mut TestAppContext) {
-        cx.update(gpui_kit::init);
-        let mut state = crate::state::ShaleUiState::default();
-        let mut preferences = state.to_preferences();
-        preferences.global_quick_ask_shortcut = "Ctrl+Super+K".into();
-        state.apply_core_event(shale_core::CoreEvent::PreferencesLoaded { preferences });
-        let expected = crate::state::format_global_shortcut_display("Ctrl+Super+K");
-
-        let mut view = None;
-        cx.open_window(gpui_kit::size(px(1200.), px(800.)), |window, cx| {
-            let root = cx.new(|cx| ShaleRootView::with_state(state, Arc::new(|_| {}), window, cx));
-            view = Some(root.clone());
-            Root::new(root, window, cx)
-        });
-        view.expect("view mounted").update(cx, |view, cx| {
-            let entry = view
-                .filtered_palette_entries(cx)
-                .into_iter()
-                .find(|entry| matches!(entry.action, PaletteAction::OpenQuickAsk))
-                .expect("Quick Ask entry");
-            assert_eq!(entry.shortcut.as_deref(), Some(expected.as_str()));
-        });
-    }
+    use gpui_kit::test::TestWindowExt as _;
+    use gpui_kit::{App, Entity, TestAppContext};
 
     fn dummy_entry(group: &'static str, label: &str) -> PaletteEntry {
         PaletteEntry {
@@ -3227,5 +3315,159 @@ mod tests {
             palette_match_score("MODELS", "Alpha Beta", None, &[], &q3),
             Some(3)
         );
+    }
+    /// GPUI keystroke for a badge such as `⌘⇧Space` or `Ctrl+Shift+Space`.
+    fn keystroke_of(badge: &str) -> String {
+        if !cfg!(target_os = "macos") {
+            return badge.to_lowercase().replace('+', "-");
+        }
+        let mut keystroke = String::new();
+        let mut rest = badge;
+        while let Some(glyph) = rest.chars().next() {
+            let modifier = match glyph {
+                '⌘' => "cmd-",
+                '⇧' => "shift-",
+                '⌥' => "alt-",
+                '⌃' => "ctrl-",
+                _ => break,
+            };
+            keystroke.push_str(modifier);
+            rest = &rest[glyph.len_utf8()..];
+        }
+        keystroke + &rest.to_lowercase()
+    }
+
+    /// What a palette entry or its key can change, for comparing the two.
+    #[derive(Debug, PartialEq)]
+    struct Outcome {
+        mode: AppMode,
+        settings_tab: SettingsTab,
+        sidebar_collapsed: bool,
+        show_perf_chip: bool,
+        context_budget_open: bool,
+        cheatsheet_open: bool,
+        quick_ask_open: bool,
+        global_search_open: bool,
+        windows_requested: usize,
+        commands: Vec<std::mem::Discriminant<AppCommand>>,
+    }
+
+    /// Mounts a window prepared by `setup`, triggers one entry or key, and reports the result.
+    fn outcome_of(
+        cx: &mut TestAppContext,
+        setup: fn(&mut ShaleRootView, &mut Window, &mut Context<ShaleRootView>),
+        trigger: impl FnOnce(&Entity<ShaleRootView>, &mut Window, &mut App),
+    ) -> Outcome {
+        let commands = Arc::new(Mutex::new(Vec::new()));
+        let windows = Arc::new(Mutex::new(0));
+        let (command_sink, window_sink) = (Arc::clone(&commands), Arc::clone(&windows));
+        let mut mounted = None;
+        let handle = cx.open_window(size(px(1440.), px(900.)), |window, cx| {
+            let mut state = crate::state::demo_showcase_state();
+            // Not the tab that any entry opens.
+            state.settings_tab = SettingsTab::Appearance;
+            let view = cx.new(|cx| {
+                ShaleRootView::with_state(
+                    state,
+                    Arc::new(move |command| {
+                        command_sink
+                            .lock()
+                            .unwrap()
+                            .push(std::mem::discriminant(&command));
+                    }),
+                    window,
+                    cx,
+                )
+                .with_new_window_callback(Arc::new(move |_| *window_sink.lock().unwrap() += 1))
+            });
+            mounted = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = mounted.expect("root view mounted");
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            view.update(cx, |view, cx| setup(view, window, cx));
+            window.render_frame(cx);
+            commands.lock().unwrap().clear();
+            trigger(&view, window, cx);
+            // Windows left open would all be redrawn with every later one.
+            window.remove_window();
+            let state = view.read(cx).state();
+            Outcome {
+                mode: state.mode,
+                settings_tab: state.settings_tab,
+                sidebar_collapsed: state.sidebar_collapsed,
+                show_perf_chip: state.show_perf_chip,
+                context_budget_open: state.context_budget_popover_open,
+                cheatsheet_open: state.keyboard_cheatsheet_open,
+                quick_ask_open: state.quick_ask_open,
+                global_search_open: state.global_search_open,
+                windows_requested: *windows.lock().unwrap(),
+                commands: commands.lock().unwrap().clone(),
+            }
+        })
+        .unwrap()
+    }
+
+    /// Every fixed entry with a key badge, as `(label, badge, action)`.
+    fn entries_with_badges(
+        cx: &mut TestAppContext,
+        setup: fn(&mut ShaleRootView, &mut Window, &mut Context<ShaleRootView>),
+    ) -> Vec<(String, String, PaletteAction)> {
+        let mut found = Vec::new();
+        // Group names match all of a group's entries, past the limit of an empty query.
+        for query in ["suggested", "actions"] {
+            outcome_of(cx, setup, |view, window, cx| {
+                view.update(cx, |view, cx| {
+                    view.ensure_palette_input(window, cx)
+                        .update(cx, |input, cx| input.set_value(query, window, cx));
+                    for entry in view.filtered_palette_entries(cx) {
+                        if let Some(badge) = entry.shortcut {
+                            found.push((entry.label, badge.to_string(), entry.action));
+                        }
+                    }
+                });
+            });
+        }
+        found
+    }
+
+    #[gpui_kit::test]
+    fn palette_badges_show_only_keys_that_do_what_the_entry_does(cx: &mut TestAppContext) {
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            crate::register_keybindings(cx);
+        });
+        type Setup = fn(&mut ShaleRootView, &mut Window, &mut Context<ShaleRootView>);
+        let situations: [(&str, usize, Setup); 4] = [
+            ("Chat", 10, |_, _, _| {}),
+            ("Arena", 9, |view, window, cx| {
+                view.set_mode(AppMode::Arena, window, cx);
+            }),
+            ("Settings", 10, |view, window, cx| {
+                view.set_mode(AppMode::Settings, window, cx);
+            }),
+            ("Quick Ask", 8, |view, window, cx| {
+                view.open_quick_ask(window, cx)
+            }),
+        ];
+        for (situation, badge_count, setup) in situations {
+            let untouched = outcome_of(cx, setup, |_, _, _| {});
+            let entries = entries_with_badges(cx, setup);
+            let labels: Vec<&str> = entries.iter().map(|(label, ..)| label.as_str()).collect();
+            assert_eq!(labels.len(), badge_count, "{situation}: {labels:?}");
+            for (label, badge, action) in entries {
+                let from_entry = outcome_of(cx, setup, |view, window, cx| {
+                    view.update(cx, |view, cx| view.run_palette_action(action, window, cx));
+                });
+                let from_key = outcome_of(cx, setup, |_, window, cx| {
+                    window.press(&keystroke_of(&badge), cx);
+                });
+                assert_eq!(from_key, from_entry, "{situation}: {label} shows {badge}");
+                if situation == "Chat" {
+                    assert_ne!(from_key, untouched, "{label}: {badge} does nothing");
+                }
+            }
+        }
     }
 }

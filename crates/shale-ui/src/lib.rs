@@ -13,6 +13,7 @@ mod distinct_names;
 mod fallback;
 pub mod local_models;
 pub mod menus;
+mod model_picker;
 pub mod motion;
 mod plain_text;
 mod provider_choice;
@@ -36,6 +37,7 @@ pub use bench_probe::{
     dropped_frame_threshold_ms, input_phase_offset,
 };
 pub use menus::register_app_menus;
+pub use model_picker::{ModelPickerCatalog, ModelPickerMatches, ModelPickerRow};
 pub use plain_text::{strip_markdown_plain, try_strip_markdown_plain};
 pub use selection::AnswerSource;
 pub use state::{

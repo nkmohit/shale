@@ -55,6 +55,7 @@ mod mcp_context;
 mod menus;
 mod message_attachments;
 mod message_links;
+mod model_picker;
 mod over_budget;
 mod overlays;
 mod preset_routing;

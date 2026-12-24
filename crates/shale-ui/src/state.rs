@@ -50,6 +50,7 @@ use crate::actions::global_shortcut_rules;
 use crate::context_gauge::{ContextGauge, NextRequest, NextTurnEstimate};
 use crate::distinct_names::distinct_names;
 use crate::local_models::LocalModelsPanel;
+use crate::model_picker::ModelPickerCache;
 
 pub use shale_core::SendMode;
 
@@ -3008,6 +3009,7 @@ pub struct ShaleUiState {
     reasoning_text_cache: RefCell<MessageTextCache>,
     sidebar_cache: RefCell<SidebarCache>,
     branch_map_cache: RefCell<BranchMapCache>,
+    pub(crate) model_picker_cache: RefCell<ModelPickerCache>,
 }
 
 impl Default for ShaleUiState {
@@ -3276,6 +3278,7 @@ impl Default for ShaleUiState {
             reasoning_text_cache: RefCell::new(MessageTextCache::default()),
             sidebar_cache: RefCell::new(SidebarCache::default()),
             branch_map_cache: RefCell::new(BranchMapCache::default()),
+            model_picker_cache: RefCell::new(ModelPickerCache::default()),
         };
         state.sync_default_arena_slots();
         state
@@ -6543,6 +6546,7 @@ impl ShaleUiState {
                     self.models.retain(|m| m.provider_kind != provider);
                     self.models.extend(models);
                 }
+                self.invalidate_model_picker_catalog();
                 self.refresh_conversation_selection();
                 self.sync_active_model();
                 self.resolve_refresh_models_toast_on_update(provider_id, provider, model_count);
@@ -6602,6 +6606,7 @@ impl ShaleUiState {
                 self.configured_keys = configured_keys;
                 self.configured_provider_ids = configured_provider_ids;
                 self.session_only_provider_ids = session_only_provider_ids;
+                self.invalidate_model_picker_catalog();
                 self.link_scanned_selection();
                 effect.persist_preferences =
                     self.with_default_selection(Self::repair_active_provider_id);
@@ -7038,6 +7043,7 @@ impl ShaleUiState {
                     .iter()
                     .any(|r| r.online && r.kind == ProviderKind::Ollama);
                 self.discovered_runtimes = runtimes;
+                self.invalidate_model_picker_catalog();
                 self.local_runtimes_probed = true;
                 self.sync_active_model();
                 self.sync_default_arena_slots();
@@ -9513,7 +9519,10 @@ impl ShaleUiState {
         }
     }
 
-    /// Returns the provider-grouped list of selectable models for the filterable model picker.
+    /// Builds the provider-grouped list of selectable models for the filterable model picker.
+    ///
+    /// This copies the whole catalogue. Read [`Self::model_picker_catalog`] instead, which keeps
+    /// the result until its inputs change.
     ///
     /// Configured / online-local provider groups appear before unconfigured / offline ones,
     /// and all models belonging to the same provider stay contiguous under one group header.
@@ -9691,49 +9700,29 @@ impl ShaleUiState {
         ready_out
     }
 
-    /// Filters [`Self::model_picker_options`] by whitespace-separated case-insensitive tokens,
-    /// matching model display name, model ID, provider label, readiness status, or the word
-    /// "image" for image models.
+    /// Returns copies of the models matching `query`. [`Self::model_picker_matches`] copies nothing.
     #[must_use]
     pub fn filtered_model_picker_options(&self, query: &str) -> Vec<ModelPickerOption> {
-        let trimmed = query.trim().to_lowercase();
-        let all = self.model_picker_options();
-        if trimmed.is_empty() {
-            return all;
-        }
-        let tokens: Vec<&str> = trimmed.split_whitespace().collect();
-        all.into_iter()
-            .filter(|opt| {
-                let display_l = opt.display_name.to_lowercase();
-                let id_l = opt.model_id.to_lowercase();
-                let provider_l = opt.provider_label.to_lowercase();
-                let kind_l = opt.provider.display_name().to_lowercase();
-                let status_l = opt.status_label.to_lowercase();
-                tokens.iter().all(|tok| {
-                    display_l.contains(tok)
-                        || id_l.contains(tok)
-                        || provider_l.contains(tok)
-                        || kind_l.contains(tok)
-                        || status_l.contains(tok)
-                        || (opt.supports_image_output && "image".starts_with(tok))
-                })
-            })
-            .collect()
+        self.model_picker_matches(query).iter().cloned().collect()
     }
 
     /// Returns the models that may fill an Arena column the user did not choose.
     ///
     /// Models without a usable card are left out, because their column would be refused.
     fn arena_default_options(&self) -> Vec<ModelPickerOption> {
-        let mut options = self.model_picker_options();
-        options.retain(|opt| {
-            // While everything is loading, no card can be ruled out. Nothing is sent then.
-            matches!(
-                self.request_provider_id(opt.provider_id, opt.provider, &opt.model_id),
-                Ok(_) | Err(ProviderChoiceError::StillLoading)
-            )
-        });
-        options
+        let catalog = self.model_picker_catalog();
+        catalog
+            .options()
+            .iter()
+            .filter(|opt| {
+                // While everything is loading, no card can be ruled out. Nothing is sent then.
+                matches!(
+                    self.request_provider_id(opt.provider_id, opt.provider, &opt.model_id),
+                    Ok(_) | Err(ProviderChoiceError::StillLoading)
+                )
+            })
+            .cloned()
+            .collect()
     }
 
     /// Builds default Arena comparison targets from providers with configured keys

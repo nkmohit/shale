@@ -350,6 +350,7 @@ impl ShaleRootView {
                 InputEvent::Change => {
                     this.state.model_picker_query = state.read(cx).value().to_string();
                     this.state.model_picker_selected = 0;
+                    this.scroll_model_picker_to_top();
                     cx.notify();
                 }
                 InputEvent::PressEnter { .. } => {
