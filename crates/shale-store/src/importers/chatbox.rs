@@ -748,13 +748,14 @@ impl SessionGraph {
             }
         }
 
-        // Every message has one parent, so the way down from a first message ends.
-        let mut open = open_message?;
-        while let Some(&child) = self.nodes[open]
-            .children_order
-            .last()
-            .and_then(|id| self.index_by_id.get(id))
-        {
+        // A thread can also continue one that came before it, and then has no first message.
+        let mut open = open_message.or_else(|| self.nodes.len().checked_sub(1))?;
+        // Messages of a damaged file can point at each other in a circle.
+        for _ in 0..self.nodes.len() {
+            let last_reply = self.nodes[open].children_order.last();
+            let Some(&child) = last_reply.and_then(|id| self.index_by_id.get(id)) else {
+                break;
+            };
             open = child;
         }
         Some(self.nodes[open].source_id.clone())
