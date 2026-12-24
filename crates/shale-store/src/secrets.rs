@@ -600,6 +600,11 @@ impl SecretStore for KeyringSecretStore {
         })
     }
 
+    /// There is a place to keep secrets only while a Secret Service answers.
+    fn is_persistent(&self) -> bool {
+        futures::executor::block_on(SecretServiceClient::connect_session()).is_ok()
+    }
+
     fn stores_new_secrets_without_prompt(&self) -> bool {
         futures::executor::block_on(async {
             let client = SecretServiceClient::connect_session().await?;

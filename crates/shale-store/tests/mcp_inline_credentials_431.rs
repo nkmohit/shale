@@ -648,7 +648,13 @@ fn a_secret_lost_while_undoing_a_failed_save_is_reported() {
 #[test]
 fn secret_stores_tell_whether_secrets_survive_a_restart() {
     #[cfg(feature = "system-keyring")]
-    assert!(shale_store::KeyringSecretStore::new().is_persistent());
+    {
+        let system = shale_store::KeyringSecretStore::new();
+        // On Linux, only a machine with a Secret Service can keep secrets.
+        let can_keep_secrets = !cfg!(any(target_os = "linux", target_os = "freebsd"))
+            || system.get("shale:availability-probe").is_ok();
+        assert_eq!(system.is_persistent(), can_keep_secrets);
+    }
     assert!(!MemorySecretStore::new().is_persistent());
 
     let timeout = Duration::from_secs(30);
