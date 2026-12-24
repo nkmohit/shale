@@ -15,7 +15,6 @@ workspace = true
 [dependencies]
 chrono.workspace = true
 gpui-kit.workspace = true
-markdown.workspace = true
 serde_json.workspace = true
 shale-core.workspace = true
 tracing.workspace = true

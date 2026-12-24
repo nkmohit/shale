@@ -58,9 +58,6 @@ rusqlite = { version = "0.44", features = ["bundled", "functions", "modern_sqlit
 keyring = { version = "3", features = ["apple-native", "windows-native", "async-secret-service", "async-io", "crypto-rust"] }
 dirs = "7"
 
-# The Markdown parser gpui-kit renders with, used to compare link text with its destination
-markdown = "1.0.0"
-
 # Core data, serialization, errors & observability
 serde = { version = "1", features = ["derive"] }
 # Without `float_roundtrip`, a stored number can come back with a different last digit.
