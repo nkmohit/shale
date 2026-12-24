@@ -349,25 +349,24 @@ impl OpenAiProvider {
     }
 }
 
-/// Whether OpenAI documents that its own API refuses `temperature` and `top_p`
-/// for `model` at this reasoning effort. Models that the guide does not name are
-/// left to the server, whose answer is remembered.
+/// Whether OpenAI's own API is expected to refuse `temperature` and `top_p` for
+/// `model` at this reasoning effort.
 ///
-/// Source: <https://developers.openai.com/api/docs/guides/latest-model?model=gpt-5.4>
-/// (read 2026-12-24). GPT-5.2 and GPT-5.4 accept both at effort `none`, which is
-/// their default. The original GPT-5 models never do.
+/// Its reasoning models accept both only at effort `none`. Shale never sends
+/// that effort, so it applies only to the families that default to it: GPT-5.1,
+/// GPT-5.2 and GPT-5.4. OpenAI states the refusal for GPT-5, for these three, and
+/// for GPT-6 Astra, GPT-6.1 and GPT-6.2. For the others, such as `o4-mini` or
+/// `gpt-5.5`, it is inferred from the fact that they reason by default.
+///
+/// Sources (read 2026-12-24): the guides for `gpt-5.2`, `gpt-5.4`, `gpt-6-astra`
+/// and `gpt-6.2-astra` under
+/// <https://developers.openai.com/api/docs/guides/latest-model>.
 fn openai_refuses_sampling(model: &str, effort: Option<ReasoningEffort>) -> bool {
-    let model = bare_model(model);
-    // Matches the name itself and dated snapshots such as `gpt-5-2025-08-07`.
-    let is_any_of = |names: &[&str]| {
-        names.iter().any(|name| {
-            model
-                .strip_prefix(name)
-                .is_some_and(|rest| rest.is_empty() || rest.starts_with("-20"))
-        })
-    };
-    is_any_of(&["gpt-5", "gpt-5-mini", "gpt-5-nano"])
-        || (effort.is_some() && is_any_of(&["gpt-5.2", "gpt-5.4"]))
+    let bare = bare_model(model);
+    let reasons_only_on_request = ["gpt-5.1", "gpt-5.2", "gpt-5.4"]
+        .iter()
+        .any(|family| bare.starts_with(family));
+    is_openai_reasoning_model(model) && (effort.is_some() || !reasons_only_on_request)
 }
 
 /// Parameters, by their Inspector names, that are set in `params` but are not
@@ -1550,7 +1549,7 @@ mod tests {
     use super::*;
 
     #[test]
-    fn sampling_is_left_out_by_name_only_at_openai_and_only_where_documented() {
+    fn sampling_is_left_out_by_name_only_at_openai_and_only_for_models_that_reason() {
         use ProviderKind::{OpenAi, OpenAiCompatible};
         const OPENAI: &str = "https://api.openai.com/v1";
         let low = Some(ReasoningEffort::Low);
@@ -1559,12 +1558,24 @@ mod tests {
             (OpenAi, OPENAI, "gpt-5.4", low, false),
             (OpenAi, OPENAI, "gpt-5.2-2025-12-11", low, false),
             (OpenAi, OPENAI, "gpt-5.1", None, true),
+            (OpenAi, OPENAI, "gpt-5.1", low, false),
             (OpenAi, OPENAI, "gpt-5", None, false),
             (OpenAi, OPENAI, "gpt-5-mini-2025-08-07", None, false),
+            (OpenAi, OPENAI, "gpt-5.5", None, false),
+            (OpenAi, OPENAI, "gpt-6-astra", None, false),
+            (OpenAi, OPENAI, "gpt-6.2-sol", None, false),
+            (OpenAi, OPENAI, "o4-mini", None, false),
             // The address counts, not the provider kind.
             (OpenAiCompatible, OPENAI, "gpt-5", None, false),
             (OpenAi, "https://eu.api.openai.com/v1", "gpt-5", None, false),
             (OpenAi, "https://gateway.example/v1", "gpt-5", low, true),
+            (
+                OpenAi,
+                "https://gateway.example/v1",
+                "gpt-6.2-sol",
+                None,
+                true,
+            ),
             (
                 OpenAiCompatible,
                 "https://api.openai.com.example/v1",
