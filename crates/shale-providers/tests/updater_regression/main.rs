@@ -27,8 +27,14 @@ use shale_providers::updater::{
     validate_asset_redirect_url, verify_bytes_sha256,
 };
 
+#[path = "../support/release_signer.rs"]
+mod release_signer;
+
 mod checksums_and_platforms;
+mod manifest_signatures;
 mod redirects_and_prereleases;
+
+use release_signer::ReleaseSigner;
 
 async fn spawn_mock(app: Router) -> String {
     let listener = TcpListener::bind("127.0.0.1:0")

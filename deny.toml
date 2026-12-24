@@ -21,13 +21,12 @@ all-features = false
 yanked = "deny"
 unmaintained = "workspace"
 unsound = "workspace"
+# CI denies `advisory-not-detected`, so remove an entry once no locked crate
+# matches it. A stale entry would hide the advisory if the crate came back.
 ignore = [
     # No patched chrono release exists. Moving call sites to jiff or time is a
     # separate migration; this ignore is scoped to that advisory id.
     { id = "RUSTSEC-2026-0543", reason = "chrono is unmaintained and has no fixed release; jiff/time migration is out of scope for the supply-chain check.", expiry = "2027-06-14" },
-    # libsqlite3-sys 0.39 (rusqlite 0.41) bundles patched SQLite. The MSRV is
-    # now 1.100.0; the crate bump itself stays a separate change.
-    { id = "RUSTSEC-2026-0459", reason = "Patched rusqlite 0.41 is a separate dependency bump from the license policy.", expiry = "2027-06-14" },
 ]
 
 [licenses]

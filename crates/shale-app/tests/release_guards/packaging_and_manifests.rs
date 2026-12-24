@@ -607,3 +607,35 @@ fn publish_requires_every_artifact_before_writing_checksums() {
         fs::write(&path, "x").expect("restore artifact");
     }
 }
+
+#[test]
+fn linux_desktop_entry_matches_window_app_id() {
+    // Shells look up `<app id>.desktop` on Wayland and compare `StartupWMClass` with
+    // `WM_CLASS` on X11, so both must equal the id Shale puts on its windows.
+    let desktop_path = format!("packaging/linux/{}.desktop", shale_app::APP_ID);
+    assert!(
+        repo_root().join(&desktop_path).is_file(),
+        "expected a desktop entry named after the application id at {desktop_path}"
+    );
+
+    let desktop = read_repo_normalized(&desktop_path);
+    let startup_wm_class = desktop
+        .lines()
+        .find_map(|line| line.strip_prefix("StartupWMClass="));
+    assert_eq!(startup_wm_class, Some(shale_app::APP_ID));
+}
+
+#[test]
+fn windows_start_menu_shortcut_matches_process_app_id() {
+    // `set_app_identity` gives the Windows process an explicit AppUserModelID. The
+    // shortcut must declare the same one or the taskbar treats them as two apps.
+    let wxs = read_repo_normalized("packaging/windows/shale.wxs");
+    let shortcut_property = format!(
+        r#"<ShortcutProperty Key="System.AppUserModel.ID" Value="{}" />"#,
+        shale_app::APP_ID
+    );
+    assert!(
+        wxs.contains(&shortcut_property),
+        "shale.wxs Start menu shortcut must declare {shortcut_property}"
+    );
+}
