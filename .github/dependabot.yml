@@ -1,14 +1,36 @@
 version: 2
 updates:
+  # fuzz/ is a separate workspace with its own lockfile, which must hold the same versions
+  # as the root one. The group makes one pull request per dependency that updates both.
   - package-ecosystem: cargo
-    directory: /
+    directories:
+      - /
+      - /fuzz
     schedule:
       interval: weekly
-  # fuzz/ is a separate workspace with its own lockfile.
-  - package-ecosystem: cargo
-    directory: /fuzz
-    schedule:
-      interval: weekly
+    groups:
+      cargo:
+        group-by: dependency-name
+        patterns:
+          - "*"
+    # These follow the versions that gpui and gpui-kit use. A newer version would only link
+    # a second copy. Review the list when the gpui-kit revision in Cargo.toml changes.
+    ignore:
+      # gpui-kit parses HTML with html5ever 0.27, which needs markup5ever 0.12.
+      - dependency-name: markup5ever
+        versions: [">=0.13"]
+      # The syntax definitions that gpui-kit embeds for highlighting.
+      - dependency-name: two-face
+        versions: [">=0.5"]
+      # The font loader of gpui (zed-font-kit) needs dirs 6.
+      - dependency-name: dirs
+        versions: [">=7"]
+      # gpui and gpui-kit use the portals through ashpd 0.13 and zbus 5.
+      - dependency-name: ashpd
+        versions: [">=0.14"]
+      # The Windows backend of gpui uses windows 0.62.
+      - dependency-name: windows
+        versions: [">=0.63"]
   - package-ecosystem: github-actions
     directory: /
     schedule:

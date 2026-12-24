@@ -276,7 +276,9 @@ fn fuzz_dependencies_are_locked_and_checked() {
 
     let ci = read_repo(".github/workflows/ci.yml");
     assert!(ci.contains("cargo deny --manifest-path fuzz/Cargo.toml"));
-    assert!(read_repo(".github/dependabot.yml").contains("directory: /fuzz"));
+    let dependabot = read_repo(".github/dependabot.yml");
+    let covers = |directory: &str| dependabot.lines().any(|line| line.trim() == directory);
+    assert!(covers("- /") && covers("- /fuzz"));
 }
 
 #[test]

@@ -78,7 +78,7 @@ jobs:
       - name: Replay seed corpora and deterministic mutation smoke tests
         run: cargo test --manifest-path fuzz/Cargo.toml --locked --no-default-features
 
-      # Dependabot updates the root and the fuzz lockfile separately. Fuzzing is only
+      # Dependabot resolves the root and the fuzz lockfile separately. Fuzzing is only
       # meaningful for the versions that Shale ships, so report when they differ.
       # Not for pull requests: a root update would then need a second one to pass.
       - name: Compare the fuzz lockfile with the root lockfile
