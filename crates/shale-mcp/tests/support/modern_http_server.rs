@@ -8,7 +8,7 @@
 #![allow(dead_code)]
 
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -36,6 +36,18 @@ pub struct ModernState {
     /// Reject `subscriptions/listen` as an unknown method.
     pub refuse_subscriptions: AtomicBool,
     pub extra_tool: AtomicBool,
+    /// Answers everything with a plain `404`, like a proxy without a backend.
+    pub outage: AtomicBool,
+    /// Answers the next `server/discover` with `429`.
+    pub throttle_next_probe: AtomicBool,
+    /// Closes the event stream of the next `tools/list` before the reply.
+    pub break_next_list: AtomicBool,
+    /// With `legacy` off, refuse requests without a declared version with this
+    /// error code and no list of versions. 0 sends the usual error.
+    pub legacy_refusal_code: AtomicI64,
+    /// Refuse every request except `initialize` that has no session id, and
+    /// everything modern, with `400` and `-32000`.
+    pub sessions_only: AtomicBool,
     /// Number of subscription streams currently held open by clients.
     pub open_streams: AtomicUsize,
     /// Wakes subscription streams: `true` announces a change, `false` drops
@@ -100,6 +112,11 @@ impl ModernHttpServer {
             renamed_header: AtomicBool::new(false),
             refuse_subscriptions: AtomicBool::new(false),
             extra_tool: AtomicBool::new(false),
+            outage: AtomicBool::new(false),
+            throttle_next_probe: AtomicBool::new(false),
+            break_next_list: AtomicBool::new(false),
+            legacy_refusal_code: AtomicI64::new(0),
+            sessions_only: AtomicBool::new(false),
             open_streams: AtomicUsize::new(0),
             streams: broadcast::channel(16).0,
             log: Mutex::new(Vec::new()),
@@ -153,6 +170,14 @@ async fn endpoint(
         state.record(format!("notification {method}"));
         return StatusCode::ACCEPTED.into_response();
     };
+    if state.outage.load(Ordering::SeqCst) {
+        state.record(format!("outage {method}"));
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if method == "server/discover" && state.throttle_next_probe.swap(false, Ordering::SeqCst) {
+        state.record("throttled server/discover".into());
+        return StatusCode::TOO_MANY_REQUESTS.into_response();
+    }
     let params = &message["params"];
     let error = |status: StatusCode, code: i64, text: &str, data: Value| {
         state.record(format!("rejected {method}: {text}"));
@@ -165,7 +190,23 @@ async fn endpoint(
     let header = |name: &str| headers.get(name).and_then(|v| v.to_str().ok());
     let supported = state.supported.lock().unwrap().clone();
 
+    if state.sessions_only.load(Ordering::SeqCst)
+        && method != "initialize"
+        && header("mcp-session-id").is_none()
+    {
+        let text = "Bad Request: Mcp-Session-Id header is required";
+        return error(StatusCode::BAD_REQUEST, -32000, text, Value::Null);
+    }
     let Some(version) = params["_meta"][PROTOCOL_VERSION_KEY].as_str() else {
+        let code = state.legacy_refusal_code.load(Ordering::SeqCst);
+        if code != 0 {
+            return error(
+                StatusCode::BAD_REQUEST,
+                code,
+                "Invalid request",
+                Value::Null,
+            );
+        }
         if !state.legacy.load(Ordering::SeqCst) {
             let data = json!({"supported": supported, "requested": "legacy"});
             return error(
@@ -176,7 +217,12 @@ async fn endpoint(
             );
         }
         state.record(format!("legacy {method}"));
-        return respond(&state, &method, &id, params).await;
+        let mut response = respond(&state, &method, &id, params).await;
+        if method == "initialize" && state.sessions_only.load(Ordering::SeqCst) {
+            let session = axum::http::HeaderValue::from_static("sess-1");
+            response.headers_mut().insert("mcp-session-id", session);
+        }
+        return response;
     };
     if !supported.iter().any(|v| v == version) {
         let data = json!({"supported": supported, "requested": version});
@@ -218,6 +264,11 @@ async fn endpoint(
     state.record(format!("modern {method}"));
     if method == "subscriptions/listen" && !state.refuse_subscriptions.load(Ordering::SeqCst) {
         return subscription_stream(&state, &id, &params["notifications"]);
+    }
+    if method == "tools/list" && state.break_next_list.swap(false, Ordering::SeqCst) {
+        // An event id does not make a modern stream resumable.
+        let body = "id: 1\ndata:\n\n";
+        return ([(header::CONTENT_TYPE, "text/event-stream")], body).into_response();
     }
     respond(&state, &method, &id, params).await
 }

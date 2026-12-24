@@ -17,7 +17,8 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::client::CancelNotifyOnDrop;
-use crate::error::McpError;
+use crate::error::{FailureKind, McpError, McpResult};
+use crate::http_stream::BackgroundRetries;
 use crate::jsonrpc::codes;
 use crate::protocol::with_request_meta;
 use crate::transport::{Transport, TransportBinding};
@@ -35,20 +36,43 @@ struct Current {
     id: u64,
     /// An earlier subscription ended, so changes may have been missed.
     reopened: bool,
+    /// The server confirmed the subscription, so it worked at least once.
+    acknowledged: bool,
     /// The server does not report tool changes, so reopening is pointless.
     declined: bool,
     /// Wakes the task when the subscription ended without a response.
     ended: Arc<Notify>,
 }
 
+#[derive(Default)]
+struct State {
+    current: Option<Current>,
+    /// Not kept open until the server answers a request again.
+    paused: bool,
+    /// The server does not offer the subscription, so it is not opened again.
+    ended_for_good: bool,
+}
+
+/// What the task needs to open the subscription.
+#[derive(Clone)]
+struct Listener {
+    server_id: String,
+    transport: Arc<dyn Transport>,
+    next_id: Arc<AtomicU64>,
+    version: String,
+    /// Asks the client to check whether the server still works.
+    check_server: Arc<Notify>,
+    state: Arc<Mutex<State>>,
+}
+
 /// Keeps a tool-list subscription open until stopped or dropped.
 pub(crate) struct ToolSubscription {
     task: JoinHandle<()>,
-    current: Arc<Mutex<Option<Current>>>,
+    listener: Listener,
 }
 
-fn lock(current: &Mutex<Option<Current>>) -> MutexGuard<'_, Option<Current>> {
-    current
+fn lock(state: &Mutex<State>) -> MutexGuard<'_, State> {
+    state
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
@@ -68,23 +92,45 @@ impl ToolSubscription {
         transport: Arc<dyn Transport>,
         next_id: Arc<AtomicU64>,
         version: String,
+        check_server: Arc<Notify>,
     ) -> Self {
-        let current = Arc::new(Mutex::new(None));
-        let task = tokio::spawn(keep_open(
+        let listener = Listener {
             server_id,
             transport,
             next_id,
             version,
-            Arc::clone(&current),
-        ));
-        Self { task, current }
+            check_server,
+            state: Arc::new(Mutex::new(State::default())),
+        };
+        let task = tokio::spawn(keep_open(listener.clone(), false));
+        Self { task, listener }
+    }
+
+    /// Closes the subscription while the server cannot be reached.
+    pub fn pause(&mut self) {
+        self.task.abort();
+        let mut state = lock(&self.listener.state);
+        state.current = None;
+        state.paused = true;
+    }
+
+    /// Opens the subscription again if it was paused, or if its task gave up
+    /// after too many failures.
+    pub fn resume(&mut self) {
+        {
+            let mut state = lock(&self.listener.state);
+            if !std::mem::take(&mut state.paused) || state.ended_for_good {
+                return;
+            }
+        }
+        self.task = tokio::spawn(keep_open(self.listener.clone(), true));
     }
 
     /// Handles `notifications/subscriptions/acknowledged`. Returns `true` if
     /// the tool list must be read again because changes may have been missed.
     pub fn acknowledged(&self, params: Option<&Value>) -> bool {
-        let mut slot = lock(&self.current);
-        let Some(current) = slot.as_mut() else {
+        let mut state = lock(&self.listener.state);
+        let Some(current) = state.current.as_mut() else {
             return false;
         };
         let id = params.and_then(|p| p.get("_meta")?.get(META_SUBSCRIPTION_ID));
@@ -95,7 +141,9 @@ impl ToolSubscription {
             .and_then(|p| p.pointer("/notifications/toolsListChanged"))
             .and_then(Value::as_bool)
             .unwrap_or(false);
-        if !accepted {
+        if accepted {
+            current.acknowledged = true;
+        } else {
             current.declined = true;
             current.ended.notify_one();
         }
@@ -105,7 +153,7 @@ impl ToolSubscription {
     /// Handles `notifications/cancelled`, with which a stdio server ends a
     /// subscription.
     pub fn cancelled_by_server(&self, params: Option<&Value>) {
-        if let Some(current) = lock(&self.current).as_ref()
+        if let Some(current) = lock(&self.listener.state).current.as_ref()
             && is_id(params.and_then(|p| p.get("requestId")), current.id)
         {
             current.ended.notify_one();
@@ -125,22 +173,26 @@ impl Drop for ToolSubscription {
     }
 }
 
-async fn keep_open(
-    server_id: String,
-    transport: Arc<dyn Transport>,
-    next_id: Arc<AtomicU64>,
-    version: String,
-    current: Arc<Mutex<Option<Current>>>,
-) {
-    let mut reopened = false;
-    let mut failures = 0u32;
+async fn keep_open(listener: Listener, mut reopened: bool) {
+    let Listener {
+        server_id,
+        transport,
+        next_id,
+        version,
+        check_server,
+        state,
+    } = listener;
+    let mut short_lived = 0u32;
+    let mut failed_opens = BackgroundRetries::default();
+    let mut check_requested = false;
     loop {
         // Every attempt is a new request, so it needs a new id.
         let id = next_id.fetch_add(1, Ordering::Relaxed);
         let ended = Arc::new(Notify::new());
-        *lock(&current) = Some(Current {
+        lock(&state).current = Some(Current {
             id,
             reopened,
+            acknowledged: false,
             declined: false,
             ended: Arc::clone(&ended),
         });
@@ -162,49 +214,88 @@ async fn keep_open(
             response = transport.request(id, "subscriptions/listen", Some(params)) => Some(response),
             () = ended.notified() => None,
         };
-        if lock(&current).as_ref().is_some_and(|c| c.declined) {
+        let (acknowledged, declined) = lock(&state)
+            .current
+            .as_ref()
+            .map_or((false, false), |c| (c.acknowledged, c.declined));
+        if declined {
             tracing::debug!(server = %server_id, "mcp server does not report tool list changes");
+            lock(&state).ended_for_good = true;
             return; // the guard cancels the useless subscription
         }
         if let Some(guard) = cancel_on_drop.as_mut() {
             guard.disarm();
         }
-        if let Some(Err(err)) = &response
-            && !is_worth_retrying(err)
-        {
-            tracing::debug!(server = %server_id, error = %err, "mcp tool subscription not available");
+        reopened = true;
+        let lasted = opened_at.elapsed() >= STABLE_AFTER;
+        if acknowledged || lasted {
+            tracing::debug!(server = %server_id, ?response, "mcp tool subscription ended; reopening");
+            failed_opens.reset();
+            check_requested = false;
+            short_lived = if lasted {
+                0
+            } else {
+                short_lived.saturating_add(1)
+            };
+            tokio::time::sleep(reconnect_delay(short_lived)).await;
+            continue;
+        }
+
+        tracing::debug!(server = %server_id, ?response, "mcp tool subscription could not be opened");
+        if response.as_ref().is_some_and(is_not_offered) {
+            lock(&state).ended_for_good = true;
             return;
         }
-        tracing::debug!(server = %server_id, ?response, "mcp tool subscription ended; reopening");
-        failures = if opened_at.elapsed() >= STABLE_AFTER {
-            0
-        } else {
-            failures.saturating_add(1)
+        // Whether the server itself still works is for the client to find out.
+        // If it does not, the client pauses this task and tells the user.
+        if !std::mem::replace(&mut check_requested, true) {
+            check_server.notify_one();
+        }
+        let pause = match failure_kind(response.as_ref()) {
+            FailureKind::Temporary => failed_opens.next_pause(None),
+            FailureKind::Final => None,
         };
-        reopened = true;
-        tokio::time::sleep(reconnect_delay(failures)).await;
+        let Some(pause) = pause else {
+            tracing::debug!(
+                server = %server_id,
+                "giving up on the mcp tool subscription until the next successful call"
+            );
+            lock(&state).paused = true;
+            return;
+        };
+        tokio::time::sleep(pause).await;
     }
 }
 
-/// Pause before the next attempt after `failures` short-lived ones in a row.
-fn reconnect_delay(failures: u32) -> Duration {
+/// Pause before subscribing again after `short_lived` brief ones in a row.
+fn reconnect_delay(short_lived: u32) -> Duration {
     MIN_RECONNECT_DELAY
-        .saturating_mul(1 << failures.saturating_sub(1).min(16))
+        .saturating_mul(1 << short_lived.saturating_sub(1).min(16))
         .min(MAX_RECONNECT_DELAY)
 }
 
-/// Whether a failed subscription may succeed later on the same connection.
-fn is_worth_retrying(err: &McpError) -> bool {
-    match err {
-        McpError::Closed(_) | McpError::Unauthorized | McpError::UnsupportedVersion(_) => false,
-        // The next ordinary request renegotiates, which starts a new
-        // subscription if the server still supports one.
-        McpError::VersionRejected { .. } => false,
-        McpError::Rpc { code, .. } => {
-            !matches!(*code, codes::METHOD_NOT_FOUND | codes::INVALID_PARAMS)
-        }
-        McpError::HttpStatus { status, .. } => *status >= 500 || matches!(*status, 408 | 429),
-        _ => true,
+/// Whether the server answered that it has no such subscription. Over HTTP
+/// that is a `404` with a JSON-RPC body. A plain `404` or another error page
+/// may come from a proxy whose backend is restarting.
+fn is_not_offered(response: &McpResult<Value>) -> bool {
+    matches!(
+        response,
+        Err(McpError::Rpc {
+            code: codes::METHOD_NOT_FOUND | codes::INVALID_PARAMS,
+            ..
+        } | McpError::HttpStatus {
+            status: 405 | 501,
+            ..
+        })
+    )
+}
+
+/// Whether a subscription that was never confirmed may work later.
+fn failure_kind(response: Option<&McpResult<Value>>) -> FailureKind {
+    match response {
+        // An error such as "internal error" says nothing about later attempts.
+        None | Some(Ok(_) | Err(McpError::Rpc { .. })) => FailureKind::Temporary,
+        Some(Err(err)) => FailureKind::of_error(err),
     }
 }
 
@@ -222,19 +313,37 @@ mod tests {
 
     #[test]
     fn refusals_are_final_but_failures_are_retried() {
-        let rpc = |code| McpError::Rpc {
-            code,
-            message: String::new(),
+        let rpc = |code| {
+            Err(McpError::Rpc {
+                code,
+                message: String::new(),
+            })
         };
-        let status = |status| McpError::HttpStatus {
-            status,
-            body: String::new(),
+        let status = |status| {
+            Err(McpError::HttpStatus {
+                status,
+                body: String::new(),
+            })
         };
-        assert!(!is_worth_retrying(&rpc(-32601)));
-        assert!(!is_worth_retrying(&status(405)));
-        assert!(!is_worth_retrying(&McpError::Closed("gone".into())));
-        assert!(is_worth_retrying(&rpc(-32603)));
-        assert!(is_worth_retrying(&status(503)));
-        assert!(is_worth_retrying(&McpError::Http("reset".into())));
+        for refusal in [rpc(-32601), rpc(-32602), status(405), status(501)] {
+            assert!(is_not_offered(&refusal), "{refusal:?}");
+        }
+        for refusal in [
+            Err(McpError::Closed("gone".into())),
+            Err(McpError::Unauthorized),
+            status(403),
+        ] {
+            assert!(!is_not_offered(&refusal), "{refusal:?}");
+            assert_eq!(failure_kind(Some(&refusal)), FailureKind::Final);
+        }
+        for failure in [
+            rpc(-32603),
+            status(404),
+            status(503),
+            Err(McpError::Http("reset".into())),
+        ] {
+            assert!(!is_not_offered(&failure), "{failure:?}");
+            assert_eq!(failure_kind(Some(&failure)), FailureKind::Temporary);
+        }
     }
 }

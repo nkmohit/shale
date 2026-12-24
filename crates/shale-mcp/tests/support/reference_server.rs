@@ -6,11 +6,14 @@
 //! Usage: `shale-mcp-reference-server [--root DIR] [--log FILE]
 //! [--page-size N] [--string-ids] [--era legacy|modern|dual]
 //! [--versions A,B] [--on-probe error|silent|exit] [--startup-delay-ms N]
-//! [--omit-result-type]`
+//! [--omit-result-type] [--refuse-newer-versions list|text|other]`
 //!
 //! `--era` selects which protocol eras the server implements, and `--versions`
 //! the list a modern or dual-era server advertises. `--on-probe` selects how a
 //! legacy server reacts to a request that arrives before `initialize`.
+//! `--refuse-newer-versions` answers `initialize` for anything newer than
+//! `2025-03-26` with an error: one that lists the supported versions, one that
+//! only says so, or one that has nothing to do with the version.
 
 #[path = "tools.rs"]
 mod tools;
@@ -41,6 +44,7 @@ struct Config {
     on_probe: String,
     startup_delay: Duration,
     omit_result_type: bool,
+    refuse_newer_versions: Option<String>,
     root: PathBuf,
     log: Option<PathBuf>,
     page_size: usize,
@@ -275,6 +279,29 @@ impl Server {
         true
     }
 
+    /// Returns whether `initialize` was answered with an error.
+    fn refuse_version(&self, id: &Value, params: &Value) -> bool {
+        let Some(how) = self.config.refuse_newer_versions.as_deref() else {
+            return false;
+        };
+        let requested = params["protocolVersion"].as_str().unwrap_or("-");
+        if requested <= "2025-03-26" {
+            return false;
+        }
+        self.log(&format!("refused version {requested}"));
+        let error = match how {
+            "list" => json!({
+                "code": -32602,
+                "message": "Unsupported protocol version",
+                "data": {"supported": ["2024-11-05"], "requested": requested}
+            }),
+            "text" => json!({"code": -32602, "message": "Unsupported protocol version"}),
+            _ => json!({"code": -32603, "message": "database is locked"}),
+        };
+        self.send(&json!({"jsonrpc": "2.0", "id": self.id_out(id), "error": error}));
+        true
+    }
+
     fn handle(self: &Arc<Self>, message: &Value) {
         let method = message.get("method").and_then(Value::as_str);
         let id = message.get("id");
@@ -306,6 +333,7 @@ impl Server {
                         }
                     }));
                 }
+                "initialize" if self.refuse_version(id, &params) => {}
                 "initialize" => {
                     self.initialized.store(true, Ordering::SeqCst);
                     self.log("initialize");
@@ -375,6 +403,7 @@ fn parse_args() -> Config {
         on_probe: "error".to_owned(),
         startup_delay: Duration::ZERO,
         omit_result_type: false,
+        refuse_newer_versions: None,
         root: std::env::temp_dir(),
         log: None,
         page_size: 100,
@@ -409,6 +438,7 @@ fn parse_args() -> Config {
                 let ms = args.next().and_then(|v| v.parse().ok()).unwrap_or(0);
                 config.startup_delay = Duration::from_millis(ms);
             }
+            "--refuse-newer-versions" => config.refuse_newer_versions = args.next(),
             "--omit-result-type" => config.omit_result_type = true,
             _ => {}
         }

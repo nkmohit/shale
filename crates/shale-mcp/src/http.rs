@@ -841,9 +841,9 @@ impl HttpTransport {
 
     /// Extracts the JSON-RPC error a modern server puts in a `4xx` body.
     ///
-    /// Legacy requests keep the plain HTTP status unless the server names the
-    /// versions it supports, which means that it no longer speaks the
-    /// negotiated one.
+    /// Legacy requests keep the plain HTTP status unless the error is about the
+    /// protocol version: the server refuses the one in `initialize`, or no
+    /// longer speaks the negotiated one.
     fn rpc_error_from_body(&self, body: &[u8], era: &PostEra) -> Option<McpError> {
         let Incoming::Response {
             outcome: Err(mut error),
@@ -854,8 +854,12 @@ impl HttpTransport {
         };
         error.message = self.scrub_secrets(&error.message);
         let error = McpError::from(error);
-        (matches!(era, PostEra::Modern(_)) || matches!(error, McpError::VersionRejected { .. }))
-            .then_some(error)
+        let keep = match era {
+            PostEra::Modern(_) => true,
+            PostEra::LegacyHandshake => is_version_refusal(&error),
+            PostEra::Legacy => matches!(error, McpError::VersionRejected { .. }),
+        };
+        keep.then_some(error)
     }
 
     /// Answers a server-initiated JSON-RPC request with a bounded timeout.
@@ -902,6 +906,14 @@ impl HttpTransport {
             } => {
                 if id.is_some() && resp_id.as_ref().and_then(RequestId::as_client_id) == id {
                     Some(outcome.map_err(McpError::from))
+                } else if id.is_some()
+                    && resp_id.is_none()
+                    && let Err(refusal) = outcome.map_err(McpError::from)
+                    && is_version_refusal(&refusal)
+                {
+                    // Some servers refuse a version before they read the id.
+                    // The body answers this POST, so the error does as well.
+                    Some(Err(refusal))
                 } else {
                     tracing::debug!("ignoring http response with unmatched id");
                     None
@@ -990,6 +1002,14 @@ impl HttpTransport {
                 ))
             })
     }
+}
+
+/// Whether the server did not accept the protocol version of a request.
+fn is_version_refusal(err: &McpError) -> bool {
+    matches!(
+        err,
+        McpError::VersionRejected { .. } | McpError::InitializeVersionRefused { .. }
+    )
 }
 
 /// Classifies a `POST` that got no answer.

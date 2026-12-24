@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
 
+use axum::http::StatusCode;
 use serde_json::{Value, json};
 use shale_core::{McpServerConfig, ToolCallOutput, ToolCallRecord};
 use shale_mcp::{ClientOptions, McpClient, McpError, McpManager};
@@ -232,6 +233,33 @@ async fn manager_probes_a_legacy_server_only_once() {
     manager.shutdown().await;
 }
 
+#[tokio::test]
+async fn stdio_server_that_refuses_the_newest_version_gets_one_older_attempt() {
+    // (how the server refuses, version asked for next)
+    for (how, next) in [("list", "2024-11-05"), ("text", "2025-03-26")] {
+        let fx = StdioFixture::new();
+        let manager = connected_manager(fx.config("srv", &["--refuse-newer-versions", how])).await;
+        // The second connection skips the probe and must recover as well.
+        manager.disconnect("srv").await;
+        manager.connect("srv").await.unwrap();
+        assert_eq!(count(&fx, "request before initialize"), 1, "{how}");
+        assert_eq!(count(&fx, "refused version 2025-11-25"), 2, "{how}");
+        assert_eq!(count(&fx, "requested version"), 2, "{how}");
+        assert_eq!(count(&fx, &format!("requested version {next}")), 2, "{how}");
+        manager.shutdown().await;
+    }
+
+    // An error that is not about the version is reported at once.
+    let fx = StdioFixture::new();
+    let config = fx.config("srv", &["--refuse-newer-versions", "other"]);
+    let err = McpClient::connect(&config, ClientOptions::default())
+        .await
+        .expect_err("refused");
+    assert!(err.to_string().contains("database is locked"), "{err}");
+    assert_eq!(count(&fx, "refused version"), 1);
+    assert_eq!(count(&fx, "requested version"), 0);
+}
+
 // ---- Streamable HTTP ------------------------------------------------------
 
 fn http(url: &str) -> McpServerConfig {
@@ -294,6 +322,94 @@ async fn http_server_that_speaks_only_2025_11_25_connects() {
 }
 
 #[tokio::test]
+async fn http_version_refusals_lead_to_one_older_attempt() {
+    let error = |id: Value, error: Value| json!({"jsonrpc": "2.0", "id": id, "error": error});
+    // The example from the specification.
+    let listed = json!({
+        "code": -32602,
+        "message": "Unsupported protocol version",
+        "data": {"supported": ["2024-11-05", "2025-06-18"], "requested": "2025-11-25"}
+    });
+    // What GitLab's server answers: no list, and an `id` of `null`.
+    let gitlab = json!({
+        "code": -32602,
+        "message": "Invalid params",
+        "data": {"params": "Unsupported protocol version '2025-11-25'. Supported: 2025-03-26"}
+    });
+    let modern_code = json!({
+        "code": -32022,
+        "message": "Unsupported protocol version",
+        "data": {"supported": ["2025-06-18"], "requested": "2025-11-25"}
+    });
+    let bad = StatusCode::BAD_REQUEST;
+    for (status, body, accepted) in [
+        (bad, error(json!(1), listed), "2025-06-18"),
+        (bad, error(Value::Null, gitlab.clone()), "2025-03-26"),
+        (StatusCode::OK, error(Value::Null, gitlab), "2025-03-26"),
+        (bad, error(json!(1), modern_code), "2025-06-18"),
+        (bad, json!("Unsupported protocol version"), "2025-03-26"),
+    ] {
+        let fx = StdioFixture::new();
+        let server = TestHttpServer::start(fx.root.clone(), None).await;
+        *server.state.protocol_version.lock().unwrap() = accepted;
+        *server.state.initialize_refusal.lock().unwrap() = Some((status, body.clone()));
+        let client = McpClient::connect(&http(&server.url()), ClientOptions::default())
+            .await
+            .unwrap_or_else(|err| panic!("{status} {body}: {err}"));
+        assert_eq!(client.protocol_version().as_deref(), Some(accepted));
+        assert!(client.has_tool("read_file"));
+        assert_eq!(server.state.init_count.load(Ordering::SeqCst), 2, "{body}");
+        client.close().await;
+    }
+}
+
+#[tokio::test]
+async fn http_refusals_that_are_final_or_not_about_the_version_are_not_repeated() {
+    for (error, attempts, text) in [
+        // It refuses the older version too, so there is no third attempt.
+        (
+            json!({"code": -32602, "message": "Unsupported protocol version"}),
+            2,
+            "Unsupported protocol version",
+        ),
+        (
+            json!({"code": -32602, "message": "Invalid params"}),
+            1,
+            "Invalid params",
+        ),
+    ] {
+        let fx = StdioFixture::new();
+        let server = TestHttpServer::start(fx.root.clone(), None).await;
+        *server.state.protocol_version.lock().unwrap() = "2099-01-01";
+        let body = json!({"jsonrpc": "2.0", "id": 1, "error": error});
+        *server.state.initialize_refusal.lock().unwrap() = Some((StatusCode::BAD_REQUEST, body));
+        let err = McpClient::connect(&http(&server.url()), ClientOptions::default())
+            .await
+            .expect_err("refused");
+        assert!(err.to_string().contains(text), "{err}");
+        assert_eq!(server.state.init_count.load(Ordering::SeqCst), attempts);
+    }
+}
+
+#[tokio::test]
+async fn http_modern_server_is_recognized_when_only_initialize_names_its_version() {
+    // The probe is throttled, so only the refusal of `initialize` shows that
+    // the server is modern.
+    let server = ModernHttpServer::start(&[MODERN]).await;
+    server
+        .state
+        .throttle_next_probe
+        .store(true, Ordering::SeqCst);
+    let client = McpClient::connect(&http(&server.url()), ClientOptions::default())
+        .await
+        .expect("connect");
+    assert_eq!(client.protocol_version().as_deref(), Some(MODERN));
+    assert_eq!(server.state.count("throttled server/discover"), 1);
+    assert_eq!(server.state.count("rejected initialize"), 1);
+    client.close().await;
+}
+
+#[tokio::test]
 async fn http_modern_error_body_is_not_treated_as_legacy() {
     let server = ModernHttpServer::start(&["2099-01-01"]).await;
     let err = McpClient::connect(&http(&server.url()), ClientOptions::default())
@@ -322,6 +438,63 @@ async fn http_server_upgraded_while_connected_is_renegotiated_once() {
     assert_eq!(server.state.count("executed query"), 1);
     assert_eq!(server.state.count("modern tools/call"), 1);
     manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn http_server_that_changes_its_era_without_saying_so_is_recognized() {
+    // Legacy to modern: such servers answer `-32020` or `-32602`, without the
+    // versions they support.
+    for code in [-32020, -32602] {
+        let server = ModernHttpServer::start(&["2025-06-18"]).await;
+        server.state.legacy.store(true, Ordering::SeqCst);
+        let manager = connected_manager(http(&server.url())).await;
+        server.state.legacy.store(false, Ordering::SeqCst);
+        server
+            .state
+            .legacy_refusal_code
+            .store(code, Ordering::SeqCst);
+        *server.state.supported.lock().unwrap() = vec![MODERN.to_owned()];
+        expect_one_failed_call(&manager, &server, code).await;
+        assert_eq!(server.state.count("modern tools/call"), 1, "{code}");
+        manager.shutdown().await;
+    }
+
+    // Modern to legacy: the server wants a session.
+    let server = ModernHttpServer::start(&[MODERN]).await;
+    let manager = connected_manager(http(&server.url())).await;
+    server.state.legacy.store(true, Ordering::SeqCst);
+    server.state.sessions_only.store(true, Ordering::SeqCst);
+    expect_one_failed_call(&manager, &server, -32000).await;
+    assert_eq!(server.state.count("legacy tools/call"), 1);
+    manager.shutdown().await;
+}
+
+/// The call that meets the changed server is not repeated, but the next works.
+async fn expect_one_failed_call(manager: &McpManager, server: &ModernHttpServer, code: i64) {
+    let out = call(manager, "query", json!({}), LONG).await;
+    assert!(
+        out.is_error && out.content.contains("changed its protocol version"),
+        "{code}: {}",
+        out.content
+    );
+    assert_eq!(server.state.count("executed query"), 0, "{code}");
+    assert_eq!(manager.consecutive_failures("srv"), 0, "{code}");
+    let out = call(manager, "query", json!({}), LONG).await;
+    assert!(!out.is_error, "{code}: {}", out.content);
+    assert_eq!(server.state.count("executed query"), 1, "{code}");
+}
+
+#[tokio::test]
+async fn http_modern_tool_list_is_requested_again_when_its_stream_breaks() {
+    let server = ModernHttpServer::start(&[MODERN]).await;
+    server.state.break_next_list.store(true, Ordering::SeqCst);
+    let client = McpClient::connect(&http(&server.url()), ClientOptions::default())
+        .await
+        .expect("connect");
+    assert!(client.has_tool("query"));
+    assert_eq!(server.state.count("modern tools/list"), 2);
+    assert_eq!(server.state.count("GET"), 0, "modern streams cannot resume");
+    client.close().await;
 }
 
 #[tokio::test]
@@ -422,6 +595,30 @@ async fn http_dropped_subscription_is_reopened_and_missed_changes_are_read() {
     server.state.drop_streams();
     assert!(sees_extra_tool(&manager).await);
     assert_eq!(server.state.count("modern subscriptions/listen"), 2);
+    manager.shutdown().await;
+}
+
+#[tokio::test]
+async fn http_subscription_survives_a_proxy_that_answers_404_for_a_while() {
+    let server = ModernHttpServer::start(&[MODERN]).await;
+    let manager = connected_manager(http(&server.url())).await;
+    let open_streams = || server.state.open_streams.load(Ordering::SeqCst);
+    assert!(eventually(LONG, || open_streams() == 1).await);
+
+    server.state.extra_tool.store(true, Ordering::SeqCst);
+    server.state.outage.store(true, Ordering::SeqCst);
+    server.state.drop_streams();
+    // The client also checks whether the server itself is gone.
+    let refused = |method: &str| server.state.count(&format!("outage {method}")) > 0;
+    assert!(
+        eventually(LONG, || refused("subscriptions/listen")
+            && refused("tools/list"))
+        .await
+    );
+    server.state.outage.store(false, Ordering::SeqCst);
+
+    assert!(sees_extra_tool(&manager).await);
+    assert!(eventually(LONG, || open_streams() == 1).await);
     manager.shutdown().await;
 }
 

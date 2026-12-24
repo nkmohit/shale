@@ -178,8 +178,15 @@ fn header_text(argument: &Value) -> Option<String> {
     match argument {
         Value::String(text) => Some(text.clone()),
         Value::Bool(flag) => Some(flag.to_string()),
+        // JSON Schema also counts numbers such as `42.0` as integers.
         Value::Number(number) => number
             .as_i64()
+            .or_else(|| {
+                number
+                    .as_f64()
+                    .filter(|n| n.fract() == 0.0 && n.abs() <= MAX_SAFE_INTEGER as f64)
+                    .map(|n| n as i64)
+            })
             .filter(|n| (-MAX_SAFE_INTEGER..=MAX_SAFE_INTEGER).contains(n))
             .map(|n| n.to_string()),
         _ => None,
@@ -255,6 +262,24 @@ mod tests {
 
         let headers = mirrored_headers("tools/list", Some(&json!({})), &bindings);
         assert_eq!(headers.len(), 1);
+    }
+
+    #[test]
+    fn integral_floats_are_mirrored_as_integers() {
+        for (argument, expected) in [
+            (json!(42), Some("42")),
+            (json!(42.0), Some("42")),
+            (json!(-7.0), Some("-7")),
+            (json!(-0.0), Some("0")),
+            (json!(1e3), Some("1000")),
+            (json!(9_007_199_254_740_991.0), Some("9007199254740991")),
+            (json!(9_007_199_254_740_992.0), None),
+            (json!(u64::MAX), None),
+            (json!(1e300), None),
+            (json!(42.5), None),
+        ] {
+            assert_eq!(header_text(&argument).as_deref(), expected, "{argument}");
+        }
     }
 
     #[test]

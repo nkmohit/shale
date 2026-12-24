@@ -20,6 +20,12 @@ pub const PROTOCOL_VERSION: &str = "2025-11-25";
 pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
     &["2024-11-05", "2025-03-26", "2025-06-18", PROTOCOL_VERSION];
 
+/// Legacy revision to ask for when a server refuses [`PROTOCOL_VERSION`]
+/// without listing what it supports. The specification names no version for
+/// this case. This one introduced Streamable HTTP and is also what a server
+/// assumes for clients that send no version header.
+pub(crate) const FALLBACK_PROTOCOL_VERSION: &str = "2025-03-26";
+
 pub(crate) const META_PROTOCOL_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
 const META_CLIENT_INFO: &str = "io.modelcontextprotocol/clientInfo";
 const META_CLIENT_CAPABILITIES: &str = "io.modelcontextprotocol/clientCapabilities";
@@ -78,6 +84,40 @@ pub(crate) fn parse_versions(value: &Value) -> Option<Vec<String>> {
             .map(str::to_owned)
             .collect(),
     )
+}
+
+/// Reads the versions a server lists in the `data` of an error.
+pub(crate) fn listed_versions(data: Option<&Value>) -> Option<Vec<String>> {
+    data?.get("supported").and_then(parse_versions)
+}
+
+/// Whether a list contains a revision Shale speaks, and so is a list of
+/// protocol versions rather than of something else.
+pub(crate) fn names_known_version(listed: &[String]) -> bool {
+    newest_mutual(MODERN_PROTOCOL_VERSIONS, listed).is_some()
+        || newest_mutual(SUPPORTED_PROTOCOL_VERSIONS, listed).is_some()
+}
+
+/// Whether the text of an error says that a protocol version is not supported.
+///
+/// The specification's example is `-32602` "Unsupported protocol version", but
+/// servers differ in the code and in where they put the text. GitLab answers
+/// "Invalid params" and explains it in `data`. An error that only mentions the
+/// field, for example because it is missing, does not count.
+pub(crate) fn refuses_version(text: &str) -> bool {
+    let text = text.to_ascii_lowercase();
+    ["protocol version", "protocolversion", "protocol_version"]
+        .iter()
+        .any(|name| text.contains(name))
+        && [
+            "support",
+            "mismatch",
+            "incompatible",
+            "invalid protocol",
+            "unknown protocol",
+        ]
+        .iter()
+        .any(|refusal| text.contains(refusal))
 }
 
 /// Final error for a server that shares no protocol version with Shale.
@@ -208,6 +248,28 @@ mod tests {
         assert_eq!(found.supported, ["2026-07-28"]);
         assert_eq!(found.server_name.as_deref(), Some("srv"));
         assert!(found.supports_tools && found.tools_list_changed);
+    }
+
+    #[test]
+    fn only_errors_about_the_version_count_as_a_refusal() {
+        for text in [
+            "Unsupported protocol version",
+            "Bad Request: Unsupported protocol version (supported versions: 2025-06-18)",
+            r#"{"params":"Unsupported protocol version '2025-11-25'. Supported: 2025-06-18"}"#,
+            "protocolVersion 2025-11-25 is not supported",
+            "Protocol version mismatch",
+        ] {
+            assert!(refuses_version(text), "{text}");
+        }
+        for text in [
+            "",
+            "Invalid params",
+            "Internal error",
+            "Method not supported",
+            "missing required field `protocolVersion`",
+        ] {
+            assert!(!refuses_version(text), "{text}");
+        }
     }
 
     #[test]

@@ -56,6 +56,9 @@ pub struct ServerState {
     pub hang_delete: AtomicBool,
     /// The only protocol version the server speaks.
     pub protocol_version: Mutex<&'static str>,
+    /// Answers `initialize` for any other version than `protocol_version` with
+    /// this status and body instead of offering its own version.
+    pub initialize_refusal: Mutex<Option<(StatusCode, Value)>>,
     /// Replies of `drop_*` tool calls, delivered to a resuming `GET`.
     undelivered_replies: Mutex<HashMap<String, Value>>,
     /// Advertises `tools.listChanged` and serves the standalone `GET` stream.
@@ -112,6 +115,7 @@ impl TestHttpServer {
             root,
             hang_delete: AtomicBool::new(false),
             protocol_version: Mutex::new("2025-03-26"),
+            initialize_refusal: Mutex::new(None),
             undelivered_replies: Mutex::new(HashMap::new()),
             offer_server_stream: AtomicBool::new(false),
             advertise_list_changed: AtomicBool::new(false),
@@ -487,6 +491,12 @@ async fn handle_request(
                 "requested version {}",
                 params["protocolVersion"].as_str().unwrap_or("-")
             ));
+            let refusal = state.initialize_refusal.lock().unwrap().clone();
+            if let Some((status, body)) = refusal
+                && params["protocolVersion"] != *state.protocol_version.lock().unwrap()
+            {
+                return json_response(status, None, &body);
+            }
             let n = state.session_counter.fetch_add(1, Ordering::SeqCst) + 1;
             let session = format!("sess-{n}");
             state
