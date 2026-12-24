@@ -827,7 +827,7 @@ fn artifact_pane_narrow_mixed_utf8_horizontal_scroll_reaches_last_ascii_char(
             Some(u1),
             ProviderKind::Anthropic,
             "claude-sonnet-4-6",
-            format!("```text:mixed.txt\n{accented_row}\n{ascii_row}\n```"),
+            format!("```rust:mixed.rs\n{accented_row}\n{ascii_row}\n```"),
             MessageStatus::Complete,
         ))
         .expect("a1");
@@ -840,7 +840,7 @@ fn artifact_pane_narrow_mixed_utf8_horizontal_scroll_reaches_last_ascii_char(
             Some(u2),
             ProviderKind::Anthropic,
             "claude-sonnet-4-6",
-            format!("```text:mixed.txt\n{emoji_row}\n{ascii_150_row}"),
+            format!("```rust:mixed.rs\n{emoji_row}\n{ascii_150_row}"),
             MessageStatus::Streaming,
         ))
         .expect("a2");
@@ -868,7 +868,7 @@ fn artifact_pane_narrow_mixed_utf8_horizontal_scroll_reaches_last_ascii_char(
     // 1. Open v1 (100 `é` vs 180 ASCII `x...Z`) in the narrow pane.
     let list_center = vcx.update(|window, cx| {
         view.update(cx, |v, cx| {
-            v.open_artifact_by_id("file:mixed.txt".to_owned(), Some(0), None, window, cx);
+            v.open_artifact_by_id("file:mixed.rs".to_owned(), Some(0), None, window, cx);
         });
         window.render_frame(cx);
 
@@ -1125,4 +1125,261 @@ fn artifact_pane_shows_diff_without_hunk_ranges(cx: &mut TestAppContext) {
         );
     })
     .expect("window update");
+}
+
+/// Mounts a chat whose only reply is `reply` and opens the artifact `artifact_id` in the
+/// Code view of a narrow pane.
+fn open_artifact_source(
+    cx: &mut TestAppContext,
+    reply: String,
+    status: MessageStatus,
+    artifact_id: &str,
+) -> (
+    gpui_kit::VisualTestContext,
+    Entity<ShaleRootView>,
+    shale_core::ConversationId,
+    shale_core::MessageId,
+) {
+    let mut tree = ConversationTree::new(Conversation::new("Artifact source"));
+    let conv_id = tree.conversation().id;
+    let user = tree
+        .insert_message(Message::user(conv_id, None, "Write a file"))
+        .expect("user message");
+    let reply_id = tree
+        .insert_message(Message::assistant(
+            conv_id,
+            Some(user),
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-6",
+            reply,
+            status,
+        ))
+        .expect("assistant message");
+    let mut state = shale_ui::ShaleUiState::default();
+    state.active_tree = Some(tree);
+    state.artifact_pane.width_px = 360.0;
+
+    let (handle, view, _commands) = mount_window(cx, state);
+    let mut vcx = gpui_kit::VisualTestContext::from_window(handle.into(), cx);
+    vcx.update(|window, cx| {
+        view.update(cx, |v, cx| {
+            v.open_artifact_by_id(
+                artifact_id.to_owned(),
+                None,
+                Some(shale_ui::state::ArtifactViewMode::Code),
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+    });
+    (vcx, view, conv_id, reply_id)
+}
+
+fn element_bounds(
+    vcx: &mut gpui_kit::VisualTestContext,
+    id: &'static str,
+) -> gpui_kit::Bounds<gpui_kit::Pixels> {
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        window
+            .try_find(id)
+            .unwrap_or_else(|| panic!("{id} must render"))
+            .bounds()
+    })
+}
+
+fn code_scroll_offset(
+    vcx: &mut gpui_kit::VisualTestContext,
+    view: &Entity<ShaleRootView>,
+) -> gpui_kit::Point<gpui_kit::Pixels> {
+    vcx.update(|window, cx| {
+        window.render_frame(cx);
+        let handle = view.read(cx).artifact_code_scroll_handle().0.borrow();
+        handle.base_handle.offset()
+    })
+}
+
+fn scroll_source(vcx: &mut gpui_kit::VisualTestContext, dx: f32, dy: f32) {
+    let position = element_bounds(vcx, "artifact-code-list").center();
+    vcx.simulate_event(gpui_kit::ScrollEvent {
+        position,
+        delta: gpui_kit::ScrollDelta::Pixels(point(px(dx), px(dy))),
+        modifiers: gpui_kit::Modifiers::default(),
+        touch_phase: gpui_kit::TouchPhase::Moved,
+        source: gpui_kit::ScrollSource::Pointer,
+    });
+    vcx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn artifact_pane_long_code_line_scrolls_by_scrollbar_and_keys_and_copies_whole(
+    cx: &mut TestAppContext,
+) {
+    let long_line = format!("let words = \"{}\"; // end", "word ".repeat(200));
+    let (mut vcx, view, _, _) = open_artifact_source(
+        cx,
+        format!("```rust:src/long.rs\nfn main() {{\n{long_line}\n}}\n```"),
+        MessageStatus::Complete,
+        "file:src/long.rs",
+    );
+
+    let area = element_bounds(&mut vcx, "artifact-code-list");
+    let line_1 = element_bounds(&mut vcx, "artifact-line-1");
+    let line_2 = element_bounds(&mut vcx, "artifact-line-2");
+    assert_eq!(
+        line_1.size.height, line_2.size.height,
+        "a long code line must keep the height of one row"
+    );
+    assert!(line_2.right() > area.right(), "the long line must overflow");
+
+    // Mouse: a click in the track of the horizontal scrollbar at the bottom edge.
+    let track_point = point(area.left() + area.size.width * 0.8, area.bottom() - px(8.));
+    vcx.simulate_click(track_point, gpui_kit::Modifiers::default());
+    vcx.run_until_parked();
+    let after_track_click = code_scroll_offset(&mut vcx, &view).x;
+    assert!(
+        after_track_click < px(-100.),
+        "the horizontal scrollbar must react to the mouse, got {after_track_click:?}"
+    );
+
+    // Keyboard: a click on a line gives the source the focus.
+    let on_line_2 = point(area.left() + px(80.), line_2.center().y);
+    vcx.simulate_click(on_line_2, gpui_kit::Modifiers::default());
+    vcx.simulate_keystrokes("home");
+    assert_eq!(code_scroll_offset(&mut vcx, &view).x, px(0.));
+    vcx.simulate_keystrokes("right right");
+    let after_right = code_scroll_offset(&mut vcx, &view).x;
+    assert!(after_right < px(0.), "the right arrow must scroll right");
+    vcx.simulate_keystrokes("left");
+    let after_left = code_scroll_offset(&mut vcx, &view).x;
+    assert!(
+        after_left > after_right && after_left < px(0.),
+        "the left arrow must scroll back by one step"
+    );
+    vcx.simulate_keystrokes("end");
+    let line_2_text = element_bounds(&mut vcx, "artifact-line-code-2");
+    assert!(
+        line_2_text.right() <= area.right() - px(15.),
+        "the end of the longest line must be visible beside the vertical scrollbar"
+    );
+
+    // The copy holds the whole line, although only a part of it is on screen.
+    vcx.simulate_keystrokes("secondary-c");
+    let copied = vcx
+        .read_from_clipboard()
+        .and_then(|item| item.text())
+        .expect("copied text");
+    assert_eq!(copied, long_line);
+}
+
+#[gpui_kit::test]
+fn artifact_pane_text_and_markdown_source_wraps(cx: &mut TestAppContext) {
+    let paragraph = "some plain words ".repeat(40);
+    for (language, file) in [("text", "notes.txt"), ("markdown", "notes.md")] {
+        let lines = vec![paragraph.as_str(); 300].join("\n");
+        let (mut vcx, _view, _, _) = open_artifact_source(
+            cx,
+            format!("```{language}:{file}\nshort\n{lines}\n```"),
+            MessageStatus::Complete,
+            &format!("file:{file}"),
+        );
+
+        let area = element_bounds(&mut vcx, "artifact-code-list");
+        let short_line = element_bounds(&mut vcx, "artifact-line-1");
+        let long_line = element_bounds(&mut vcx, "artifact-line-2");
+        assert!(
+            long_line.size.height > short_line.size.height * 2.,
+            "{file}: a long line must wrap onto more rows"
+        );
+        assert!(
+            long_line.right() <= area.right(),
+            "{file}: a wrapped line must stay inside the pane"
+        );
+        vcx.update(|window, _| {
+            assert!(
+                window.try_find("artifact-line-200").is_none(),
+                "{file}: lines off screen must not be built"
+            );
+        });
+    }
+}
+
+#[gpui_kit::test]
+fn artifact_pane_keeps_scroll_position_while_the_artifact_is_written(cx: &mut TestAppContext) {
+    let stream = |vcx: &mut gpui_kit::VisualTestContext,
+                  view: &Entity<ShaleRootView>,
+                  conversation_id,
+                  message_id,
+                  text: &str| {
+        vcx.update(|window, cx| {
+            view.update(cx, |v, cx| {
+                v.apply_core_event(
+                    CoreEvent::StreamDelta {
+                        conversation_id,
+                        message_id,
+                        text_delta: text.to_owned(),
+                        reasoning_delta: None,
+                    },
+                    window,
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+        });
+        vcx.run_until_parked();
+    };
+    let long_line = "word ".repeat(60);
+    let lines = vec![long_line.as_str(); 200].join("\n");
+
+    // Code: the position is a pixel offset in both directions.
+    let (mut vcx, view, conv_id, reply_id) = open_artifact_source(
+        cx,
+        format!("```rust:src/live.rs\n{lines}"),
+        MessageStatus::Streaming,
+        "file:src/live.rs",
+    );
+    scroll_source(&mut vcx, 0., -900.);
+    scroll_source(&mut vcx, -200., 0.);
+    let before = code_scroll_offset(&mut vcx, &view);
+    assert!(before.x < px(0.) && before.y < px(0.), "got {before:?}");
+    stream(
+        &mut vcx,
+        &view,
+        conv_id,
+        reply_id,
+        " more\nlet added = 1;\n",
+    );
+    assert_eq!(code_scroll_offset(&mut vcx, &view), before);
+    vcx.update(|_, cx| {
+        let handle = view.read(cx).artifact_code_scroll_handle().0.borrow();
+        let rows = handle.last_item_size.expect("list was laid out");
+        assert_eq!(
+            rows.contents.height,
+            px(202. * 20.),
+            "new lines must show up"
+        );
+    });
+
+    // Text: the position is a line and an offset inside it, because the lines wrap.
+    let (mut vcx, view, conv_id, reply_id) = open_artifact_source(
+        cx,
+        format!("```text:live.txt\n{lines}"),
+        MessageStatus::Streaming,
+        "file:live.txt",
+    );
+    scroll_source(&mut vcx, 0., -900.);
+    let text_position = |vcx: &mut gpui_kit::VisualTestContext| {
+        vcx.update(|window, cx| {
+            window.render_frame(cx);
+            let list = view.read(cx).artifact_text_list_state();
+            let top = list.logical_scroll_top();
+            (top.item_ix, top.offset_in_item, list.item_count())
+        })
+    };
+    let (line, offset, count) = text_position(&mut vcx);
+    assert!(line > 0, "the text must be scrolled down");
+    assert_eq!(count, 200);
+    stream(&mut vcx, &view, conv_id, reply_id, " more\nadded\n");
+    assert_eq!(text_position(&mut vcx), (line, offset, 202));
 }

@@ -1,5 +1,6 @@
 //! GPUI keyboard actions and keybinding registration for Shale.
 
+use gpui_kit::component::input::Copy;
 use gpui_kit::{App, KeyBinding};
 
 gpui_kit::actions!(
@@ -68,6 +69,7 @@ gpui_kit::actions!(
 /// Call once during application startup after `gpui_kit::init(cx)`.
 pub fn register_keybindings(cx: &mut App) {
     let ctx = Some("Shale");
+    let artifact_code_ctx = Some("Shale > ArtifactCode");
     let approval_ctx = Some("Shale && PendingApproval");
     let approval_input_ctx = Some("(Shale && PendingApproval) > Input");
 
@@ -105,6 +107,7 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("alt-up", PrevDiffHunk, ctx),
         KeyBinding::new("alt-down", NextDiffHunk, ctx),
         KeyBinding::new("cmd-shift-c", CopyActiveArtifact, ctx),
+        KeyBinding::new("cmd-c", Copy, artifact_code_ctx),
         KeyBinding::new("cmd-u", AttachFile, ctx),
         KeyBinding::new("cmd-shift-v", PasteRaw, ctx),
         KeyBinding::new("cmd-shift-s", ToggleSystemPromptEditor, ctx),
@@ -163,6 +166,7 @@ pub fn register_keybindings(cx: &mut App) {
         KeyBinding::new("alt-up", PrevDiffHunk, ctx),
         KeyBinding::new("alt-down", NextDiffHunk, ctx),
         KeyBinding::new("ctrl-shift-c", CopyActiveArtifact, ctx),
+        KeyBinding::new("ctrl-c", Copy, artifact_code_ctx),
         KeyBinding::new("ctrl-u", AttachFile, ctx),
         KeyBinding::new("ctrl-shift-v", PasteRaw, ctx),
         KeyBinding::new("ctrl-shift-s", ToggleSystemPromptEditor, ctx),

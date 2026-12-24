@@ -20,6 +20,8 @@ Shale is keyboard-first: every panel, mode, preset, search view, and streaming c
 | Edit & branch last prompt | `⌘E` | `Ctrl+E` | `EditAndBranch` | Loads the latest user message and its attachments into the composer to create a non-destructive sibling branch (`AppCommand::EditAndBranch`); press `Esc` to cancel. Any unsent draft is set aside and comes back after you cancel or send |
 | Toggle theme | `⌘⇧T` | `Ctrl+Shift+T` | `ToggleTheme` | Toggles between Dark and Light color themes |
 | Toggle performance chip | `⌘⇧P` | `Ctrl+Shift+P` | `TogglePerfChip` | Shows or hides the live RSS & FPS indicator in the title bar |
+| Copy selected artifact lines | `⌘C` | `Ctrl+C` | `input::Copy` | Copies the lines selected in the Artifact Pane source, each in full. Needs keyboard focus there: click a line or press `Tab` |
+| Scroll artifact code sideways | `←` `→` `Home` `End` | `←` `→` `Home` `End` | — | Works while the Artifact Pane source has keyboard focus |
 | Dismiss overlay / cancel edit | `Esc` | `Esc` | `DismissOverlay` | Closes Command Palette, Global Search, In-Chat Find, Quick Ask, or cancels active Edit & Branch mode |
 
 > **Exporting conversations:** Export the active thread to Markdown or lossless branched JSON from **Settings → Data & Portability** (`⌘,` / `Ctrl+,`). An existing file is never replaced: if the name is taken, the export is saved as `name (2).md`. Individual named themes can also be switched from the Command Palette (`⌘K` / `Ctrl+K`) or **Settings → Appearance**.

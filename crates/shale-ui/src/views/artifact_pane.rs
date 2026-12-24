@@ -16,7 +16,8 @@ use std::sync::Arc;
 
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::scroll::{ScrollableElement as _, Scrollbar};
+use gpui_kit::component::input::Copy as CopySelection;
+use gpui_kit::component::scroll::{ScrollableElement as _, Scrollbar, ScrollbarMode};
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex,
@@ -49,6 +50,13 @@ const ARTIFACT_CODE_LINE_HEIGHT_PX: f32 = 20.0;
 
 /// Monospace font size (in pixels) used for code lines in the Artifact Pane.
 const ARTIFACT_CODE_FONT_SIZE_PX: f32 = 12.0;
+
+/// Space (in pixels) kept free along the right and bottom edges of the code viewer, as wide
+/// as a scrollbar track, so the scrollbars never cover the end of a line or the last line.
+const ARTIFACT_CODE_SCROLLBAR_GUTTER_PX: f32 = 16.0;
+
+/// Distance (in pixels) that one press of the left or right arrow key scrolls code sideways.
+const ARTIFACT_CODE_KEY_SCROLL_STEP_PX: f32 = 40.0;
 
 /// Entries per generation in the syntax-highlight cache (total max entries = `2 * 2,048 = 4,096`,
 /// large enough to keep a full `MAX_VISIBLE_ARTIFACT_LINES` view hot in the active generation).
@@ -281,11 +289,58 @@ impl ShaleRootView {
         cx.notify();
     }
 
+    /// Copies the selected source lines, each in full however long it is.
+    /// Returns `false` when no line is selected.
+    fn copy_selected_artifact_lines(&mut self, cx: &mut Context<Self>) -> bool {
+        let Some((first, last)) = self.state.artifact_pane.selected_line_range() else {
+            return false;
+        };
+        let Some((_, rev)) = self.state.active_artifact_revision() else {
+            return false;
+        };
+        cx.write_to_clipboard(ClipboardItem::new_string(source_lines_text(
+            &rev.content,
+            first,
+            last,
+        )));
+        true
+    }
+
+    /// Scrolls the code viewer sideways for the left, right, Home and End keys.
+    /// Returns `false` when the key is not one of these or no line is wider than the pane.
+    fn scroll_artifact_code_sideways(&self, event: &KeyDownEvent) -> bool {
+        // The function modifier is ignored, because some keyboards need it for Home and End.
+        let modifiers = event.keystroke.modifiers;
+        if modifiers.control || modifiers.alt || modifiers.shift || modifiers.platform {
+            return false;
+        }
+        let scroll = RefCell::borrow(&self.artifact_code_scroll_handle.0);
+        let max_x = scroll.base_handle.max_offset().x;
+        if max_x <= px(0.) {
+            return false;
+        }
+        let offset = scroll.base_handle.offset();
+        let step = px(ARTIFACT_CODE_KEY_SCROLL_STEP_PX);
+        let next_x = match event.keystroke.key.as_str() {
+            "left" => offset.x + step,
+            "right" => offset.x - step,
+            "home" => px(0.),
+            "end" => -max_x,
+            _ => return false,
+        };
+        scroll
+            .base_handle
+            .set_offset(point(next_x.clamp(-max_x, px(0.)), offset.y));
+        true
+    }
+
     /// Resets the virtualized Artifact Pane code viewer scroll offset back to line 1.
     pub(crate) fn reset_artifact_code_scroll(&self) {
         let mut scroll = self.artifact_code_scroll_handle.0.borrow_mut();
         scroll.deferred_scroll_to_item = None;
         scroll.base_handle.set_offset(point(px(0.), px(0.)));
+        // Emptying the list drops its position. The next frame fills it again.
+        self.artifact_text_list_state.reset(0);
     }
 
     /// Synchronizes `artifact_code_scroll_key` with the active revision and resets
@@ -957,6 +1012,10 @@ impl ShaleRootView {
         bar
     }
 
+    /// Renders the source of `rev`, building only the visible rows.
+    ///
+    /// Code keeps one row height and scrolls sideways, as in a code editor. Plain text and
+    /// Markdown wrap at the pane edge, so their rows differ in height.
     fn render_code_body(
         &self,
         rev: ArtifactRevision,
@@ -966,96 +1025,105 @@ impl ShaleRootView {
         window: &Window,
         cx: &mut Context<Self>,
     ) -> AnyElement {
-        let (content, line_ranges, total, widest_idx) = self
-            .artifact_code_layout_cache
-            .borrow_mut()
-            .resolve(rev.content, &mono, p.foreground, window);
-        let shown = line_ranges.len();
+        let wrap = wraps_long_lines(&rev);
         let lang: SharedString = rev.language.unwrap_or_default().into();
-        let gutter_w = if total >= 1000 { 46.0 } else { 36.0 };
+        let mut cache = self.artifact_code_layout_cache.borrow_mut();
+        let (content, line_ranges, total, widest_idx) =
+            cache.resolve(rev.content, wrap, &mono, p.foreground, window);
+        let shown = line_ranges.len();
 
-        let list_el = uniform_list(
-            "artifact-code-scroll",
-            shown,
-            cx.processor(move |_this, range: Range<usize>, _window, cx| {
-                let mut rows = Vec::with_capacity(range.len());
-                for idx in range {
-                    let Some(byte_range) = line_ranges.get(idx) else {
-                        continue;
-                    };
-                    let text = content.get(byte_range.clone()).unwrap_or("");
-                    let line_no = idx + 1;
-                    let is_selected =
-                        selected_range.is_some_and(|(lo, hi)| line_no >= lo && line_no <= hi);
+        let row_style = CodeRowStyle {
+            wrap,
+            gutter_width: px(if total >= 1000 { 46.0 } else { 36.0 }),
+            selected_range,
+            palette: p,
+            mono,
+        };
+
+        let (list_el, scrollbar) = if wrap {
+            let list_state = self.artifact_text_list_state.clone();
+            if cache.take_text_list_stale() || list_state.item_count() != shown {
+                sync_text_list_state(&list_state, shown);
+            }
+            let rows = list(
+                list_state.clone(),
+                cx.processor(move |_this, idx: usize, _window, cx| {
+                    let text = line_ranges
+                        .get(idx)
+                        .and_then(|range| content.get(range.clone()))
+                        .unwrap_or("");
                     let styled = highlight_code_line(text, lang.as_ref(), p);
-
-                    rows.push(
-                        h_flex()
-                            .id(SharedString::from(format!("artifact-line-{line_no}")))
-                            .test_support()
-                            .min_w_full()
-                            .h(px(ARTIFACT_CODE_LINE_HEIGHT_PX))
-                            .px(px(8.))
-                            .py(px(1.))
-                            .gap(px(10.))
-                            .items_center()
-                            .bg(if is_selected {
-                                p.selection
+                    row_style.render(idx + 1, styled, cx)
+                }),
+            )
+            .size_full()
+            .py(px(6.));
+            (
+                div()
+                    .id("artifact-code-scroll")
+                    .test_support()
+                    .size_full()
+                    .child(rows)
+                    .into_any_element(),
+                Scrollbar::vertical(&list_state),
+            )
+        } else {
+            // `uniform_list` builds the widest line twice per frame to measure it, and again
+            // when it is visible, so its highlighting must not be computed each time.
+            let widest_line = cache.highlighted_widest_line(&lang, p);
+            let rows = uniform_list(
+                "artifact-code-scroll",
+                shown,
+                cx.processor(move |_this, range: Range<usize>, _window, cx| {
+                    range
+                        .filter_map(|idx| {
+                            let text = content.get(line_ranges.get(idx)?.clone()).unwrap_or("");
+                            let styled = if idx == widest_idx {
+                                widest_line.to_styled_text()
                             } else {
-                                gpui_kit::transparent_black()
-                            })
-                            .hover(move |s| {
-                                s.bg(if is_selected {
-                                    p.selection
-                                } else {
-                                    p.sidebar_hover.opacity(0.6)
-                                })
-                            })
-                            .on_click(cx.listener(
-                                move |this, event: &gpui_kit::ClickEvent, _, cx| {
-                                    let extend = event.modifiers().shift;
-                                    this.state.artifact_pane.select_line(line_no, extend);
-                                    cx.notify();
-                                },
-                            ))
-                            .child(
-                                div()
-                                    .w(px(gutter_w))
-                                    .flex_shrink_0()
-                                    .text_right()
-                                    .font_family(mono.clone())
-                                    .font_features(tabular_mono_features())
-                                    .text_size(px(11.5))
-                                    .line_height(px(18.))
-                                    .text_color(if is_selected { p.primary } else { p.tertiary })
-                                    .cursor_pointer()
-                                    .child(format!("{line_no}")),
-                            )
-                            .child(
-                                div()
-                                    .id(SharedString::from(format!("artifact-line-code-{line_no}")))
-                                    .test_support()
-                                    .flex_shrink_0()
-                                    .font_family(mono.clone())
-                                    .text_size(px(ARTIFACT_CODE_FONT_SIZE_PX))
-                                    .line_height(px(18.))
-                                    .text_color(p.foreground)
-                                    .whitespace_nowrap()
-                                    .child(styled),
-                            ),
-                    );
-                }
-                rows
-            }),
-        )
-        .size_full()
-        .py(px(6.))
-        .track_scroll(&self.artifact_code_scroll_handle)
-        .with_width_from_item(Some(widest_idx))
-        .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
-        .test_support();
+                                highlight_code_line(text, lang.as_ref(), p)
+                            };
+                            Some(row_style.render(idx + 1, styled, cx))
+                        })
+                        .collect::<Vec<_>>()
+                }),
+            )
+            .size_full()
+            .pt(px(6.))
+            .pb(px(ARTIFACT_CODE_SCROLLBAR_GUTTER_PX))
+            .track_scroll(&self.artifact_code_scroll_handle)
+            .with_width_from_item(Some(widest_idx))
+            .with_horizontal_sizing_behavior(ListHorizontalSizingBehavior::Unconstrained)
+            .test_support();
+            (
+                rows.into_any_element(),
+                // Always shown, because nothing else tells that a line continues.
+                Scrollbar::new(&self.artifact_code_scroll_handle).mode(ScrollbarMode::Always),
+            )
+        };
 
         let scroll_area = div()
+            .id("artifact-code-list")
+            .test_support()
+            .key_context("ArtifactCode")
+            .track_focus(&self.artifact_code_focus)
+            // The pane clips the focus shadow, so the border inside it carries the focus color.
+            .border_1()
+            .border_color(gpui_kit::transparent_black())
+            .shale_focus_ring(p)
+            .on_action(cx.listener(|this, _: &CopySelection, _, cx| {
+                if !this.copy_selected_artifact_lines(cx) {
+                    cx.propagate();
+                }
+            }))
+            .when(!wrap, |area| {
+                area.on_key_down(cx.listener(|this, event: &KeyDownEvent, _, cx| {
+                    if this.scroll_artifact_code_sideways(event) {
+                        cx.stop_propagation();
+                        cx.notify();
+                    }
+                }))
+            })
             .relative()
             .flex_1()
             .w_full()
@@ -1065,7 +1133,7 @@ impl ShaleRootView {
             .child(list_el)
             .child(
                 div().absolute().inset_0().child(
-                    Scrollbar::vertical(&self.artifact_code_scroll_handle)
+                    scrollbar
                         .id("artifact-code-scrollbar")
                         .viewport_from_layout(),
                 ),
@@ -1861,6 +1929,15 @@ fn cached_highlight_code_line(line: &str, lang: &str, p: ShalePalette) -> Cached
     })
 }
 
+impl CachedHighlightedLine {
+    fn to_styled_text(&self) -> StyledText {
+        if self.text.is_empty() {
+            return StyledText::new(" ");
+        }
+        StyledText::new(self.text.clone()).with_highlights(self.highlights.iter().cloned())
+    }
+}
+
 /// Pure-Rust per-line syntax highlighter mapped to Shale's active theme palette.
 ///
 /// Handles comments, quoted strings, numbers, keywords, types/macros, and diff
@@ -1869,8 +1946,7 @@ fn highlight_code_line(line: &str, lang: &str, p: ShalePalette) -> StyledText {
     if line.is_empty() {
         return StyledText::new(" ");
     }
-    let cached = cached_highlight_code_line(line, lang, p);
-    StyledText::new(cached.text).with_highlights(cached.highlights.iter().cloned())
+    cached_highlight_code_line(line, lang, p).to_styled_text()
 }
 
 fn compute_code_line_highlights(
@@ -2125,6 +2201,150 @@ fn extract_tag_inner(source: &str, tag: &str) -> Option<String> {
     }
 }
 
+/// Returns `true` when the Code view wraps the lines of `rev` instead of scrolling sideways:
+/// for Markdown, plain text, and a block that names neither a language nor a file.
+fn wraps_long_lines(rev: &ArtifactRevision) -> bool {
+    if rev.kind != ArtifactKind::Code {
+        return false;
+    }
+    let Some(tag) = rev.language.as_deref().or(rev.filename.as_deref()) else {
+        return true;
+    };
+    // The tag can be a language, a file name, or a language field that holds a file name.
+    let extension = tag.rsplit('.').next().unwrap_or(tag);
+    ["md", "markdown", "txt", "text", "plain", "plaintext"]
+        .iter()
+        .any(|text_tag| extension.eq_ignore_ascii_case(text_tag))
+}
+
+/// Returns the 1-based inclusive source lines `first..=last` of `content` without the final
+/// line ending.
+fn source_lines_text(content: &str, first: usize, last: usize) -> String {
+    let first = first.max(1);
+    let lines: String = content
+        .split_inclusive('\n')
+        .skip(first - 1)
+        .take((last + 1).saturating_sub(first))
+        .collect();
+    let text = lines.strip_suffix('\n').unwrap_or(&lines);
+    text.strip_suffix('\r').unwrap_or(text).to_owned()
+}
+
+/// Gives the wrapped text list `line_count` rows and has their heights measured again, while
+/// the first visible row stays where it is.
+fn sync_text_list_state(list_state: &ListState, line_count: usize) {
+    let old_count = list_state.item_count();
+    let row_height = px(ARTIFACT_CODE_LINE_HEIGHT_PX);
+    if old_count == 0 {
+        list_state.reset_with_uniform_height(line_count, row_height);
+        return;
+    }
+    if line_count > old_count {
+        list_state.splice(old_count..old_count, line_count - old_count);
+    } else {
+        list_state.splice(line_count..old_count, 0);
+    }
+    // Marks every row as unmeasured. Known heights stay as estimates for the scrollbar.
+    let _ = list_state.clone().with_uniform_item_height(row_height);
+}
+
+/// Appearance shared by all source rows of the Code view in one frame.
+struct CodeRowStyle {
+    wrap: bool,
+    gutter_width: Pixels,
+    selected_range: Option<(usize, usize)>,
+    palette: ShalePalette,
+    mono: SharedString,
+}
+
+impl CodeRowStyle {
+    fn render(
+        &self,
+        line_no: usize,
+        styled: StyledText,
+        cx: &mut Context<ShaleRootView>,
+    ) -> AnyElement {
+        let p = self.palette;
+        let is_selected = self
+            .selected_range
+            .is_some_and(|(lo, hi)| line_no >= lo && line_no <= hi);
+
+        h_flex()
+            .id(SharedString::from(format!("artifact-line-{line_no}")))
+            .test_support()
+            .map(|row| {
+                if self.wrap {
+                    row.w_full().min_w_0().pr(px(8.)).items_start()
+                } else {
+                    row.min_w_full()
+                        .h(px(ARTIFACT_CODE_LINE_HEIGHT_PX))
+                        .pr(px(ARTIFACT_CODE_SCROLLBAR_GUTTER_PX))
+                        .items_center()
+                }
+            })
+            .pl(px(8.))
+            .py(px(1.))
+            .gap(px(10.))
+            .bg(if is_selected {
+                p.selection
+            } else {
+                gpui_kit::transparent_black()
+            })
+            .hover(move |s| {
+                s.bg(if is_selected {
+                    p.selection
+                } else {
+                    p.sidebar_hover.opacity(0.6)
+                })
+            })
+            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                let extend = event.modifiers().shift;
+                this.state.artifact_pane.select_line(line_no, extend);
+                cx.notify();
+            }))
+            .child(
+                div()
+                    .w(self.gutter_width)
+                    .flex_shrink_0()
+                    .text_right()
+                    .font_family(self.mono.clone())
+                    .font_features(tabular_mono_features())
+                    .text_size(px(11.5))
+                    .line_height(px(18.))
+                    .text_color(if is_selected { p.primary } else { p.tertiary })
+                    .cursor_pointer()
+                    .child(format!("{line_no}")),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("artifact-line-code-{line_no}")))
+                    .test_support()
+                    .map(|cell| {
+                        if self.wrap {
+                            cell.flex_1().min_w_0().whitespace_normal()
+                        } else {
+                            cell.flex_shrink_0().whitespace_nowrap()
+                        }
+                    })
+                    .font_family(self.mono.clone())
+                    .text_size(px(ARTIFACT_CODE_FONT_SIZE_PX))
+                    .line_height(px(18.))
+                    .text_color(p.foreground)
+                    .child(styled),
+            )
+            .into_any_element()
+    }
+}
+
+/// Highlighting of the widest line, kept apart from the shared line cache because that one
+/// skips very long and very dense lines.
+#[derive(Debug)]
+struct HighlightedWidestLine {
+    palette: HighlightPaletteKey,
+    lang: SharedString,
+    line: CachedHighlightedLine,
+}
+
 /// Cached line byte-ranges and measured widest line index for the active
 /// Artifact Pane code revision, avoiding redundant line scanning and text
 /// shaping across scroll, hover, and selection frames (and updating in
@@ -2139,14 +2359,54 @@ pub(crate) struct ArtifactCodeLayoutCache {
     total_lines: usize,
     widest_idx: usize,
     widest_width_px: Pixels,
+    widest_line: Option<HighlightedWidestLine>,
+    /// Whether the lines wrap, in which case no line width is measured.
+    wrap: bool,
+    /// Set when the lines changed since the wrapped text list last took them over.
+    text_list_stale: bool,
 }
 
 impl ArtifactCodeLayoutCache {
+    /// Returns whether the lines changed since the last call.
+    fn take_text_list_stale(&mut self) -> bool {
+        std::mem::take(&mut self.text_list_stale)
+    }
+
+    /// Returns the highlighted widest line, computed again only when the lines, the language
+    /// or the palette change.
+    fn highlighted_widest_line(
+        &mut self,
+        lang: &SharedString,
+        p: ShalePalette,
+    ) -> CachedHighlightedLine {
+        let palette = HighlightPaletteKey::from_palette(p);
+        if let Some(cached) = &self.widest_line
+            && cached.palette == palette
+            && cached.lang == *lang
+        {
+            return cached.line.clone();
+        }
+        let text = self
+            .line_ranges
+            .get(self.widest_idx)
+            .and_then(|range| self.content.get(range.clone()))
+            .unwrap_or("");
+        let line = cached_highlight_code_line(text, lang.as_ref(), p);
+        self.widest_line = Some(HighlightedWidestLine {
+            palette,
+            lang: lang.clone(),
+            line: line.clone(),
+        });
+        line
+    }
+
     /// Resolves `(content, line_ranges, total_lines, widest_idx)` for `content`
-    /// under `mono_font_family` and `window`'s active text system.
+    /// under `mono_font_family` and `window`'s active text system. With `wrap`, `widest_idx`
+    /// is only an estimate, because wrapped lines need no horizontal extent.
     pub(crate) fn resolve(
         &mut self,
         content: String,
+        wrap: bool,
         mono_font_family: &SharedString,
         color: Hsla,
         window: &Window,
@@ -2157,6 +2417,7 @@ impl ArtifactCodeLayoutCache {
         let scale_factor_bits = window.scale_factor().to_bits();
 
         let env_matches = self.font_id == Some(font_id)
+            && self.wrap == wrap
             && self.scale_factor_bits == scale_factor_bits
             && self.mono_font_family == *mono_font_family;
 
@@ -2170,8 +2431,12 @@ impl ArtifactCodeLayoutCache {
             );
         }
 
+        self.widest_line = None;
+        self.text_list_stale = true;
+
         // 2. Live streaming append fast path: preserve already-measured prefix lines.
         if env_matches
+            && !wrap
             && !self.content.is_empty()
             && content.len() > self.content.len()
             && content.starts_with(self.content.as_str())
@@ -2189,17 +2454,22 @@ impl ArtifactCodeLayoutCache {
         // 3. Cold open, revision switch, or font/DPI change: full scan + exact width resolution.
         let (ranges, total, heuristic_widest_idx) =
             compute_code_line_ranges(content.as_str(), MAX_VISIBLE_ARTIFACT_LINES);
-        let (widest_idx, widest_width_px) = resolve_widest_code_line_index(
-            content.as_str(),
-            &ranges,
-            heuristic_widest_idx,
-            window,
-            &mono_font,
-            font_id,
-            color,
-        );
+        let (widest_idx, widest_width_px) = if wrap {
+            (heuristic_widest_idx, px(0.))
+        } else {
+            resolve_widest_code_line_index(
+                content.as_str(),
+                &ranges,
+                heuristic_widest_idx,
+                window,
+                &mono_font,
+                font_id,
+                color,
+            )
+        };
 
         self.content = Arc::new(content);
+        self.wrap = wrap;
         self.mono_font_family = mono_font_family.clone();
         self.font_id = Some(font_id);
         self.scale_factor_bits = scale_factor_bits;
@@ -2927,6 +3197,76 @@ mod tests {
         );
         assert_eq!(admitted_cache.len(), 1);
         assert_eq!(admitted_cache.retained_weight_bytes(), normal_weight);
+    }
+
+    #[test]
+    fn widest_line_is_highlighted_once_even_when_the_line_cache_skips_it() {
+        let long_line = format!("let x = \"{}\";", "a".repeat(MAX_CACHED_CODE_LINE_BYTES));
+        let content = format!("fn main() {{}}\n{long_line}");
+        let (ranges, total_lines, widest_idx) = compute_code_line_ranges(&content, 100);
+        let mut cache = ArtifactCodeLayoutCache {
+            content: Arc::new(content),
+            line_ranges: Arc::new(ranges),
+            total_lines,
+            widest_idx,
+            ..Default::default()
+        };
+        let rust = SharedString::from("rust");
+
+        let first = cache.highlighted_widest_line(&rust, test_palette());
+        assert_eq!(first.text.as_ref(), long_line);
+        let second = cache.highlighted_widest_line(&rust, test_palette());
+        assert!(
+            Arc::ptr_eq(&first.highlights, &second.highlights),
+            "the widest line must not be highlighted again on every build"
+        );
+
+        let light = cache.highlighted_widest_line(&rust, test_light_palette());
+        assert!(!Arc::ptr_eq(&first.highlights, &light.highlights));
+        assert_eq!(
+            light.highlights[0].1.color,
+            Some(test_light_palette().primary)
+        );
+    }
+
+    #[test]
+    fn only_text_and_markdown_wrap_in_the_code_view() {
+        let wraps = |fence_info: Option<&str>| {
+            let history = ArtifactHistory::from_ad_hoc(
+                shale_core::MessageId::new(),
+                0,
+                fence_info,
+                "some words",
+                true,
+            );
+            wraps_long_lines(history.latest().expect("one revision"))
+        };
+        for info in [
+            None,
+            Some("text"),
+            Some("txt:notes.txt"),
+            Some("markdown"),
+            Some("md:README.md"),
+            Some(":docs/Guide.MD"),
+        ] {
+            assert!(wraps(info), "{info:?} must wrap");
+        }
+        for info in ["rust", "json:data.json", ":src/main.rs", "diff", "html"] {
+            assert!(!wraps(Some(info)), "{info} must scroll sideways");
+        }
+    }
+
+    #[test]
+    fn source_lines_text_returns_whole_lines() {
+        let long_line = "x".repeat(10_000);
+        let content = format!("first\r\n{long_line}\r\nthird\n");
+        assert_eq!(source_lines_text(&content, 2, 2), long_line);
+        assert_eq!(
+            source_lines_text(&content, 1, 2),
+            format!("first\r\n{long_line}")
+        );
+        assert_eq!(source_lines_text(&content, 3, 9), "third");
+        assert_eq!(source_lines_text(&content, 4, 4), "");
     }
 
     #[test]
