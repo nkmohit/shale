@@ -1847,6 +1847,9 @@ pub struct ShaleUiState {
     pub system_dark_theme: String,
     /// Whether the system last reported a dark appearance for this window.
     pub system_is_dark: bool,
+    /// The system's setting at startup, where it was known before GPUI could tell. On Linux
+    /// GPUI says light until the desktop portal answers.
+    pub reported_system_is_dark: Option<bool>,
     pub custom_themes: Vec<ShaleThemeTokens>,
     pub ui_font_scale: f32,
     pub prose_size_px: f32,
@@ -2041,6 +2044,7 @@ impl Default for ShaleUiState {
             system_light_theme: DEFAULT_SYSTEM_LIGHT_THEME.into(),
             system_dark_theme: DEFAULT_SYSTEM_DARK_THEME.into(),
             system_is_dark: true,
+            reported_system_is_dark: None,
             custom_themes: Vec::new(),
             ui_font_scale: 1.0,
             prose_size_px: 14.0,

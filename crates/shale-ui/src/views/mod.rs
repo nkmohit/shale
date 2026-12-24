@@ -255,7 +255,9 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        state.system_is_dark = system_appearance_is_dark(window.appearance());
+        state.system_is_dark = state
+            .reported_system_is_dark
+            .unwrap_or_else(|| system_appearance_is_dark(window.appearance()));
         state.sync_theme_with_system();
 
         if let Some(matched) = builtin_all_themes()
@@ -962,11 +964,21 @@ impl ShaleRootView {
             cx.notify();
         }));
 
-        subscriptions.push(cx.observe_window_appearance(window, |this, window, cx| {
-            this.set_system_appearance(window.appearance(), cx);
-        }));
+        // GPUI also calls this once for every window it opens. On Linux that call only repeats
+        // the light default from before the portal's answer, which must not undo
+        // `reported_system_is_dark`.
+        let mut last_appearance = window.appearance();
+        subscriptions.push(
+            cx.observe_window_appearance(window, move |this, window, cx| {
+                let appearance = window.appearance();
+                if appearance != last_appearance {
+                    last_appearance = appearance;
+                    this.set_system_appearance(appearance, cx);
+                }
+            }),
+        );
         #[cfg(any(target_os = "linux", target_os = "freebsd", test))]
-        subscriptions.push(primary_selection::publish_after_keystrokes(window, cx));
+        subscriptions.extend(primary_selection::publish_after_keystrokes(window, cx));
 
         focus_handle.focus(window, cx);
 

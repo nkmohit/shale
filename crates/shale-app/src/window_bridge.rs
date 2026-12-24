@@ -11,6 +11,7 @@ use shale_app::cli::{
     DatabaseLocationNotice, DbRecoveryNotice, adjust_event_for_secret_status,
     integrity_check_notification, secret_store_status_event,
 };
+use shale_app::system_appearance::StartupAppearance;
 use shale_app::{APP_ID, DeferredHotkeyDaemon, HotkeyEvent, HotkeyRequest};
 use shale_core::{
     AppCommand, AppPreferences, ConversationId, CoreEvent, NotificationLevel, WindowId,
@@ -58,6 +59,8 @@ pub(crate) struct PrimaryWindowBridgeConfig {
     pub(crate) folder_warning: Option<String>,
     /// Preferences the first frame takes its theme from.
     pub(crate) startup_preferences: AppPreferences,
+    /// The system's light or dark setting for the first frame, where GPUI learns it later.
+    pub(crate) startup_appearance: StartupAppearance,
     pub(crate) bench_ready_file: Option<PathBuf>,
     pub(crate) on_command: CommandCallback,
     pub(crate) on_new_window: NewWindowCallback,
@@ -369,6 +372,7 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
         location_notices,
         folder_warning,
         startup_preferences,
+        startup_appearance,
         bench_ready_file,
         on_command,
         on_new_window,
@@ -387,6 +391,9 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
     let primary_window_id = initial_state.window_id;
     initial_state.multi_window_scoped = true;
     initial_state.accept_initial_conversation = !quick_ask;
+    if startup_preferences.theme_follows_system {
+        initial_state.reported_system_is_dark = startup_appearance.is_dark();
+    }
     initial_state.load_theme_choice(&startup_preferences);
     initial_state.perf.rss_mb = rss_bytes_to_mb(rss_atomic.load(Ordering::Relaxed));
 

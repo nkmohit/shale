@@ -3,91 +3,294 @@
 //! Without this, macOS App Nap slows down a hidden Shale window, and a laptop that nobody
 //! touches goes to sleep in the middle of a reply. The screen may still turn off.
 //!
-//! The engine counts its work in [`RunningWork`]. The app holds one system activity while the
-//! count is above zero, see [`hold_system_activity_while`]:
+//! The engine reports its work to [`RunningWork`]. The app holds one system activity while some
+//! of it keeps the computer awake, see [`hold_system_activity_while`]:
 //! - macOS: `NSProcessInfo` activity, which prevents both App Nap and idle sleep.
 //! - Windows: a system-required power request, listed by `powercfg /requests`.
 //! - Linux: the suspend inhibitor of the desktop portal, where the desktop has one.
 //!
+//! A server that only keeps the connection open, or a model that never stops, must not keep a
+//! laptop awake all night. A reply therefore counts only while data arrives, and not without
+//! end, see [`SILENCE_LIMIT`] and [`TOTAL_LIMIT`]. The reply itself goes on.
+//!
 //! The system ends the activity itself if the process dies.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Arc;
+use std::time::Duration;
 
+use futures::StreamExt as _;
+use shale_providers::PartStream;
 use tokio::sync::watch;
+use tokio::time::Instant;
 
 /// Reason that system tools such as `pmset -g assertions` show to the user.
 #[cfg(any(target_os = "macos", target_os = "windows", target_os = "linux"))]
 const REASON: &str = "Generating response";
 
-/// Counts the replies, Arena columns and other model requests in progress.
-#[derive(Debug, Clone, Default)]
-pub struct RunningWork(Arc<watch::Sender<usize>>);
+/// A reply for which no data came for this long stops keeping the computer awake, until data
+/// comes again. Keep-alive messages of the server are not data.
+const SILENCE_LIMIT: Duration = Duration::from_secs(2 * 60);
+
+/// A reply keeps the computer awake for no longer than this in total, with all its tool calls
+/// but without the time it waited for the user.
+const TOTAL_LIMIT: Duration = Duration::from_secs(30 * 60);
+
+/// Tracks the replies, Arena columns and other model requests in progress.
+#[derive(Debug, Clone)]
+pub struct RunningWork(Arc<watch::Sender<WorkInProgress>>);
+
+impl Default for RunningWork {
+    fn default() -> Self {
+        Self::with_limits(SILENCE_LIMIT, TOTAL_LIMIT)
+    }
+}
 
 impl RunningWork {
+    fn with_limits(silence_limit: Duration, total_limit: Duration) -> Self {
+        Self(Arc::new(watch::Sender::new(WorkInProgress {
+            silence_limit,
+            total_limit,
+            next_id: 0,
+            pieces: HashMap::new(),
+        })))
+    }
+
     /// Counts one piece of work until the returned guard is dropped, which also happens when
     /// its task fails or is stopped.
     #[must_use]
     pub fn begin(&self) -> RunningWorkGuard {
-        self.0.send_modify(|count| *count += 1);
-        RunningWorkGuard(self.clone())
+        let mut id = 0;
+        self.0.send_modify(|work| {
+            let now = Instant::now();
+            id = work.next_id;
+            work.next_id += 1;
+            work.pieces.insert(
+                id,
+                Piece {
+                    began: now,
+                    last_data: now,
+                    phase: Phase::Receiving,
+                },
+            );
+        });
+        RunningWorkGuard {
+            work: self.clone(),
+            id,
+        }
     }
 
-    /// Leaves out one piece of work that [`Self::begin`] counted while it waits for the user.
-    /// An unanswered question must not keep the computer awake all night.
+    /// Follows the work in progress. The receiver is not told when a time limit passes.
     #[must_use]
-    pub fn wait_for_user(&self) -> WaitingForUserGuard {
-        self.0.send_modify(|count| *count = count.saturating_sub(1));
-        WaitingForUserGuard(self.clone())
-    }
-
-    /// Follows the number of pieces of work in progress.
-    #[must_use]
-    pub fn subscribe(&self) -> watch::Receiver<usize> {
+    pub fn subscribe(&self) -> watch::Receiver<WorkInProgress> {
         self.0.subscribe()
     }
+
+    fn data_arrived(&self, id: u64) {
+        // Called for every part of a reply, so receivers only hear about it if it matters.
+        self.0
+            .send_if_modified(|work| work.data_arrived(id, Instant::now()));
+    }
+
+    fn enter(&self, id: u64, phase: Phase) {
+        self.0
+            .send_modify(|work| work.enter(id, phase, Instant::now()));
+    }
+}
+
+/// The work that [`RunningWork`] tracks at one moment.
+#[derive(Debug)]
+pub struct WorkInProgress {
+    silence_limit: Duration,
+    total_limit: Duration,
+    next_id: u64,
+    pieces: HashMap<u64, Piece>,
+}
+
+impl WorkInProgress {
+    /// Number of pieces of work that keep the computer awake now.
+    #[must_use]
+    pub fn awake_count(&self) -> usize {
+        self.awake_count_at(Instant::now())
+    }
+
+    fn awake_count_at(&self, now: Instant) -> usize {
+        self.pieces
+            .values()
+            .filter(|piece| self.is_awake(piece, now))
+            .count()
+    }
+
+    /// When the computer may sleep unless something changes. `None` if it may already.
+    fn awake_until(&self, now: Instant) -> Option<Instant> {
+        self.pieces
+            .values()
+            .filter_map(|piece| self.piece_awake_until(piece))
+            .max()
+            .filter(|until| *until > now)
+    }
+
+    fn piece_awake_until(&self, piece: &Piece) -> Option<Instant> {
+        let total = piece.began + self.total_limit;
+        match piece.phase {
+            Phase::Receiving => Some(total.min(piece.last_data + self.silence_limit)),
+            // A tool reports nothing until it is done. `shale-mcp` limits how long it runs.
+            Phase::RunningTool => Some(total),
+            Phase::WaitingForUser { .. } => None,
+        }
+    }
+
+    fn is_awake(&self, piece: &Piece, now: Instant) -> bool {
+        self.piece_awake_until(piece)
+            .is_some_and(|until| until > now)
+    }
+
+    /// Returns whether the piece of work keeps the computer awake again after a silence.
+    fn data_arrived(&mut self, id: u64, now: Instant) -> bool {
+        let Some(mut piece) = self.pieces.get(&id).copied() else {
+            return false;
+        };
+        let was_awake = self.is_awake(&piece, now);
+        piece.last_data = now;
+        self.pieces.insert(id, piece);
+        !was_awake && self.is_awake(&piece, now)
+    }
+
+    fn enter(&mut self, id: u64, phase: Phase, now: Instant) {
+        if let Some(piece) = self.pieces.get_mut(&id) {
+            if let Phase::WaitingForUser { since } = piece.phase {
+                piece.began += now.saturating_duration_since(since);
+            }
+            piece.last_data = now;
+            piece.phase = phase;
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+struct Piece {
+    /// Start of the time that counts for the total limit. Moves on by every wait for the user.
+    began: Instant,
+    last_data: Instant,
+    phase: Phase,
+}
+
+#[derive(Debug, Clone, Copy)]
+enum Phase {
+    Receiving,
+    RunningTool,
+    /// An unanswered question must not keep the computer awake all night.
+    WaitingForUser {
+        since: Instant,
+    },
 }
 
 /// Keeps one piece of work counted, see [`RunningWork::begin`].
 #[derive(Debug)]
-pub struct RunningWorkGuard(RunningWork);
+pub struct RunningWorkGuard {
+    work: RunningWork,
+    id: u64,
+}
+
+impl RunningWorkGuard {
+    /// Passes `parts` on and notes when each one arrives. Keep-alive messages are not parts.
+    #[must_use]
+    pub fn note_data_from(&self, parts: PartStream) -> PartStream {
+        let work = self.work.clone();
+        let id = self.id;
+        Box::pin(parts.inspect(move |part| {
+            if part.is_ok() {
+                work.data_arrived(id);
+            }
+        }))
+    }
+
+    /// Marks a tool call until the returned guard is dropped. With `asks_user` it waits for an
+    /// answer first and does not count until [`ToolCallGuard::started`].
+    #[must_use]
+    pub fn tool_call(&self, asks_user: bool) -> ToolCallGuard<'_> {
+        let phase = if asks_user {
+            Phase::WaitingForUser {
+                since: Instant::now(),
+            }
+        } else {
+            Phase::RunningTool
+        };
+        self.work.enter(self.id, phase);
+        ToolCallGuard(self)
+    }
+}
 
 impl Drop for RunningWorkGuard {
     fn drop(&mut self) {
-        self.0
-            .0
-            .send_modify(|count| *count = count.saturating_sub(1));
+        self.work.0.send_modify(|work| {
+            work.pieces.remove(&self.id);
+        });
     }
 }
 
-/// Keeps one piece of work out of the count, see [`RunningWork::wait_for_user`].
+/// Marks a tool call of a reply, see [`RunningWorkGuard::tool_call`].
 #[derive(Debug)]
-pub struct WaitingForUserGuard(RunningWork);
+pub struct ToolCallGuard<'a>(&'a RunningWorkGuard);
 
-impl Drop for WaitingForUserGuard {
-    fn drop(&mut self) {
-        self.0.0.send_modify(|count| *count += 1);
+impl ToolCallGuard<'_> {
+    /// The user has allowed the call and the tool runs now.
+    pub fn started(&self) {
+        self.0.work.enter(self.0.id, Phase::RunningTool);
     }
 }
 
-/// Holds a system activity whenever `running` is above zero. Ends when the engine is gone;
-/// dropping the future, as a runtime shutdown does, ends the activity too.
-pub async fn hold_system_activity_while(running: watch::Receiver<usize>) {
+impl Drop for ToolCallGuard<'_> {
+    fn drop(&mut self) {
+        self.0.work.enter(self.0.id, Phase::Receiving);
+    }
+}
+
+/// Holds a system activity whenever `running` has work that keeps the computer awake. Ends
+/// when the engine is gone; dropping the future, as a runtime shutdown does, ends the activity
+/// too.
+pub async fn hold_system_activity_while(running: watch::Receiver<WorkInProgress>) {
     hold_while(running, platform::SystemActivity::begin).await;
 }
 
-async fn hold_while<F, A>(mut running: watch::Receiver<usize>, mut begin: impl FnMut() -> F)
-where
+async fn hold_while<F, A>(
+    mut running: watch::Receiver<WorkInProgress>,
+    mut begin: impl FnMut() -> F,
+) where
     F: Future<Output = Option<A>>,
 {
-    while running.wait_for(|count| *count > 0).await.is_ok() {
+    while running
+        .wait_for(|work| work.awake_count() > 0)
+        .await
+        .is_ok()
+    {
         // `begin` always runs to its end. Abandoning it halfway could leave an activity that
         // the system has granted but nobody ends.
         let activity = begin().await;
-        let idle = running.wait_for(|count| *count == 0).await.is_ok();
+        let engine_is_alive = wait_until_asleep(&mut running).await;
         drop(activity);
-        if !idle {
+        if !engine_is_alive {
             break;
+        }
+    }
+}
+
+/// Waits until no work keeps the computer awake. Returns `false` if the engine is gone.
+async fn wait_until_asleep(running: &mut watch::Receiver<WorkInProgress>) -> bool {
+    loop {
+        // Data that arrives moves this time without a notification, so it is read again then.
+        let awake_until = running.borrow_and_update().awake_until(Instant::now());
+        let Some(awake_until) = awake_until else {
+            return true;
+        };
+        tokio::select! {
+            changed = running.changed() => {
+                if changed.is_err() {
+                    return false;
+                }
+            }
+            () = tokio::time::sleep_until(awake_until) => {}
         }
     }
 }
@@ -237,6 +440,8 @@ mod platform {
     /// `Suspend`, without `Idle` (8), which would also keep the screen on.
     const INHIBIT_SUSPEND: u32 = 4;
     const PORTAL_TIMEOUT: Duration = Duration::from_secs(30);
+    /// Closing the connection ends the inhibitor as well, so a slow answer is not worth more.
+    const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
 
     /// An inhibitor of the desktop portal. It has its own bus connection, because the portal
     /// also ends the inhibitors of a client that disconnects.
@@ -296,17 +501,21 @@ mod platform {
             let connection = self.connection.clone();
             let request = self.request.clone();
             runtime.spawn(async move {
-                let closed = connection
-                    .call_method(
-                        Some(PORTAL_BUS_NAME),
-                        &request,
-                        Some(REQUEST_INTERFACE),
-                        "Close",
-                        &(),
-                    )
-                    .await;
-                if let Err(err) = closed {
-                    tracing::debug!(error = %err, "failed to end the portal's inhibitor");
+                let close = connection.call_method(
+                    Some(PORTAL_BUS_NAME),
+                    &request,
+                    Some(REQUEST_INTERFACE),
+                    "Close",
+                    &(),
+                );
+                match tokio::time::timeout(CLOSE_TIMEOUT, close).await {
+                    Ok(Ok(_)) => {}
+                    Ok(Err(err)) => {
+                        tracing::debug!(error = %err, "failed to end the portal's inhibitor");
+                    }
+                    Err(_) => {
+                        tracing::debug!("the desktop portal did not answer the request to close");
+                    }
                 }
                 let _ = connection.close().await;
             });
@@ -375,10 +584,12 @@ mod tests {
         assert_eq!(begun.load(Ordering::SeqCst), 1);
 
         // Waiting for the user ends it, and the answer starts it again.
-        let waiting = work.wait_for_user();
+        let tool_call = second.tool_call(true);
         wait_until("waiting releases it", || held.load(Ordering::SeqCst) == 0).await;
-        drop(waiting);
+        tool_call.started();
         wait_until("the answer resumes it", || held.load(Ordering::SeqCst) == 1).await;
+
+        drop(tool_call);
 
         // A task that is stopped or panics drops its guard as well.
         let stopped = tokio::spawn(async move {
@@ -393,6 +604,83 @@ mod tests {
         wait_until("new work holds one", || held.load(Ordering::SeqCst) == 1).await;
         task.abort();
         wait_until("quitting releases it", || held.load(Ordering::SeqCst) == 0).await;
+    }
+
+    const MINUTE: Duration = Duration::from_secs(60);
+
+    #[test]
+    fn a_reply_counts_only_while_data_arrives_and_for_half_an_hour() {
+        let work = RunningWork::default();
+        let reply = work.begin();
+        let start = work.0.borrow().pieces[&reply.id].began;
+        work.0.send_modify(|state| {
+            assert_eq!(state.awake_count_at(start + MINUTE), 1);
+            assert_eq!(state.awake_count_at(start + 2 * MINUTE), 0);
+
+            // Text after a silence takes it again, and more text soon after is no news.
+            assert!(state.data_arrived(reply.id, start + 5 * MINUTE));
+            assert!(!state.data_arrived(reply.id, start + 6 * MINUTE));
+            assert_eq!(state.awake_count_at(start + 7 * MINUTE), 1);
+            assert_eq!(state.awake_count_at(start + 8 * MINUTE), 0);
+
+            // A model that never stops lets go for good after the total limit.
+            for minute in 6..60 {
+                state.data_arrived(reply.id, start + minute * MINUTE);
+                let expected = usize::from(minute < 30);
+                assert_eq!(state.awake_count_at(start + minute * MINUTE), expected);
+            }
+        });
+    }
+
+    #[test]
+    fn a_running_tool_may_be_silent_and_waiting_for_the_user_takes_no_time() {
+        let work = RunningWork::default();
+        let reply = work.begin();
+        let start = work.0.borrow().pieces[&reply.id].began;
+        work.0.send_modify(|state| {
+            let id = reply.id;
+            let since = start + MINUTE;
+            state.enter(id, Phase::WaitingForUser { since }, since);
+            assert_eq!(state.awake_count_at(since), 0);
+
+            // The user answers after an hour. One minute of the reply was used before that.
+            let answered = since + 60 * MINUTE;
+            state.enter(id, Phase::RunningTool, answered);
+            assert_eq!(state.awake_count_at(answered + 9 * MINUTE), 1);
+            assert_eq!(state.awake_count_at(answered + 29 * MINUTE), 0);
+
+            state.enter(id, Phase::Receiving, answered + 9 * MINUTE);
+            assert_eq!(state.awake_count_at(answered + 10 * MINUTE), 1);
+            assert_eq!(state.awake_count_at(answered + 11 * MINUTE), 0);
+        });
+    }
+
+    #[tokio::test]
+    async fn silence_releases_the_activity_and_new_text_takes_it_again() {
+        use shale_providers::StreamPart;
+
+        let work = RunningWork::with_limits(Duration::from_millis(300), MINUTE);
+        let held = Arc::new(AtomicUsize::new(0));
+        let begun = Arc::new(AtomicUsize::new(0));
+        let (held_by_task, begun_by_task) = (Arc::clone(&held), Arc::clone(&begun));
+        let task = tokio::spawn(hold_while(work.subscribe(), move || {
+            held_by_task.fetch_add(1, Ordering::SeqCst);
+            begun_by_task.fetch_add(1, Ordering::SeqCst);
+            std::future::ready(Some(FakeActivity(Arc::clone(&held_by_task))))
+        }));
+        let reply = work.begin();
+        let (sender, receiver) = futures::channel::mpsc::unbounded();
+        let mut parts = reply.note_data_from(Box::pin(receiver));
+        wait_until("the reply holds one", || begun.load(Ordering::SeqCst) == 1).await;
+        wait_until("silence releases it", || held.load(Ordering::SeqCst) == 0).await;
+
+        sender
+            .unbounded_send(Ok(StreamPart::Text("more".into())))
+            .expect("the reply still listens");
+        assert!(parts.next().await.is_some());
+        wait_until("text takes it again", || begun.load(Ordering::SeqCst) == 2).await;
+        wait_until("silence releases it", || held.load(Ordering::SeqCst) == 0).await;
+        task.abort();
     }
 
     /// Kinds of power assertion that macOS lists for this process with [`REASON`].
@@ -441,11 +729,20 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[tokio::test]
     async fn linux_portal_inhibitor_blocks_suspend_only_and_is_closed() {
-        use std::collections::HashMap;
+        inhibit_and_release(true).await;
+    }
 
+    /// The fake portal's task ends only when the connection does, which releases the inhibitor.
+    #[cfg(target_os = "linux")]
+    #[tokio::test]
+    async fn linux_connection_is_closed_even_if_the_portal_does_not_answer() {
+        inhibit_and_release(false).await;
+    }
+
+    #[cfg(target_os = "linux")]
+    async fn inhibit_and_release(portal_answers_close: bool) {
         use ashpd::zbus;
         use ashpd::zbus::zvariant::{ObjectPath, OwnedValue};
-        use futures::StreamExt as _;
 
         const REQUEST: &str = "/org/freedesktop/portal/desktop/request/1_99/shale";
         let (client, server) = std::os::unix::net::UnixStream::pair().expect("socket pair");
@@ -459,6 +756,7 @@ mod tests {
                 .expect("portal side");
             let bus = zbus::Connection::from(&messages);
             let mut flags = None;
+            let mut closed = None;
             while let Some(Ok(message)) = messages.next().await {
                 let header = message.header();
                 match header.member().map(|member| member.as_str()) {
@@ -470,14 +768,16 @@ mod tests {
                         bus.reply(&header, &request).await.expect("reply");
                     }
                     Some("Close") => {
-                        let closed = header.path().map(|path| path.as_str().to_owned());
-                        bus.reply(&header, &()).await.expect("reply");
-                        return (flags, closed);
+                        closed = header.path().map(|path| path.as_str().to_owned());
+                        if portal_answers_close {
+                            bus.reply(&header, &()).await.expect("reply");
+                            break;
+                        }
                     }
                     _ => {}
                 }
             }
-            (flags, None)
+            (flags, closed)
         });
         let connection = zbus::connection::Builder::async_io_unix_stream(client)
             .p2p()
@@ -489,7 +789,7 @@ mod tests {
             .expect("portal grants the request");
         assert!(!portal.is_finished());
         drop(activity);
-        let (flags, closed) = tokio::time::timeout(Duration::from_secs(10), portal)
+        let (flags, closed) = tokio::time::timeout(Duration::from_secs(30), portal)
             .await
             .expect("the inhibitor is closed")
             .expect("portal task");

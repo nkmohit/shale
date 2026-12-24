@@ -169,9 +169,7 @@ pub(super) async fn handle_run_arena(
         let col_cancel = cancel.child_token();
         let prompt_clone = prompt.clone();
 
-        let running = state.running_work.begin();
         tokio::spawn(async move {
-            let _running = running;
             run_arena_column(s, session_id, col_idx, prompt_clone, target, col_cancel).await;
         });
     }
@@ -185,6 +183,7 @@ pub(super) async fn run_arena_column(
     target: ArenaTarget,
     cancel: CancellationToken,
 ) {
+    let running = state.running_work.begin();
     let mut guard = ArenaColumnGuard::new(Arc::clone(&state), session_id, column_index);
 
     if cancel.is_cancelled() {
@@ -316,7 +315,7 @@ pub(super) async fn run_arena_column(
         .with_window(state.config.coalesce_window)
         .with_pricing(pricing)
         .with_started_at(started);
-    let mut stream = coalesce_stream(part_stream, coalesce_cfg);
+    let mut stream = coalesce_stream(running.note_data_from(part_stream), coalesce_cfg);
 
     let mut final_usage = None;
     let mut final_latency = None;

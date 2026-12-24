@@ -197,6 +197,7 @@ impl CoalesceState {
                 self.flush_pending();
                 self.ready.push_back(Ok(CoalescedEvent::OutputStarted));
             }
+            Some(Ok(StreamPart::Progress)) => {}
             Some(Ok(StreamPart::Text(s))) => {
                 if !s.is_empty() {
                     self.record_first_token();

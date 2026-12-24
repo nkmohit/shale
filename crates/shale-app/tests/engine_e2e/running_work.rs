@@ -35,13 +35,13 @@ async fn wait_for_running(handle: &EngineHandle, expected: usize) {
     let mut running = handle.running_work().subscribe();
     let result = tokio::time::timeout(
         Duration::from_secs(5),
-        running.wait_for(|count| *count == expected),
+        running.wait_for(|work| work.awake_count() == expected),
     )
     .await;
     assert!(
         result.is_ok(),
         "expected {expected} running, got {}",
-        *handle.running_work().subscribe().borrow()
+        handle.running_work().subscribe().borrow().awake_count()
     );
 }
 
@@ -110,7 +110,7 @@ async fn replies_and_arena_runs_count_until_stopped() {
     handle.shutdown_and_wait().await;
     tokio::time::timeout(
         Duration::from_secs(5),
-        running.wait_for(|count| *count == 0),
+        running.wait_for(|work| work.awake_count() == 0),
     )
     .await
     .expect("quitting ends the work")

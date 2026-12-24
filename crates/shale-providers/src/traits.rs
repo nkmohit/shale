@@ -84,6 +84,9 @@ pub enum StreamPart {
     /// known whether it is reasoning. Sent at most once, before that text, so
     /// that latency is measured from the arrival of the first token.
     OutputStarted,
+    /// The model is still writing something that is held back until it is complete, such as
+    /// the arguments of a tool call. Sent only if no other part came for a while.
+    Progress,
     /// Visible answer text delta.
     Text(String),
     /// Reasoning / thinking text delta.

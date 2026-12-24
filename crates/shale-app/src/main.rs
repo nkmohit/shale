@@ -26,6 +26,7 @@ use shale_app::diagnostics::{self, Diagnostics};
 use shale_app::startup::report_startup_error;
 use shale_app::startup::{StartupResources, prepare_startup};
 use shale_app::system_activity::hold_system_activity_while;
+use shale_app::system_appearance::StartupAppearance;
 use shale_app::windows_console::attach_parent_console;
 use shale_app::{
     APP_ID, APP_NAME, CliAction, CliConfig, DeferredHotkeyDaemon, EngineConfig,
@@ -82,6 +83,9 @@ fn run_app(config: CliConfig, diagnostics: &Diagnostics) -> ExitCode {
     // locked keychain prompt or slow Secret Service daemon never stalls startup.
     let deferred_secrets = DeferredSecretStore::spawn_probe();
     let secrets: Arc<dyn SecretStore> = Arc::clone(&deferred_secrets) as Arc<dyn SecretStore>;
+
+    // Asked early, so that the answer is usually there when the first window opens.
+    let startup_appearance = StartupAppearance::request();
 
     let Ok(StartupResources {
         database,
@@ -240,6 +244,7 @@ fn run_app(config: CliConfig, diagnostics: &Diagnostics) -> ExitCode {
                         location_notices,
                         folder_warning,
                         startup_preferences,
+                        startup_appearance,
                         bench_ready_file,
                         on_command,
                         on_new_window,

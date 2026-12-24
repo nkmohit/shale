@@ -48,7 +48,7 @@ objc2-foundation = { version = "0.3", default-features = false, features = ["std
 [target.'cfg(target_os = "linux")'.dependencies]
 # Stay on the ashpd line (and runtime feature) that gpui-kit uses, so that no
 # second zbus 5 stack is linked.
-ashpd = { version = "0.13", default-features = false, features = ["async-io", "global_shortcuts"] }
+ashpd = { version = "0.13", default-features = false, features = ["async-io", "global_shortcuts", "settings"] }
 x11rb = "0.13.2"
 
 [build-dependencies]

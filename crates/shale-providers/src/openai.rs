@@ -1003,9 +1003,13 @@ impl SseDecoder for OpenAiSseDecoder {
                     if let Some(think) = self.think.as_mut() {
                         let mut segs = Vec::new();
                         think.push(&content, &mut segs);
-                        if think.is_holding_back() && !self.reported_held_output {
+                        if think.is_holding_back() {
+                            out.push_back(if self.reported_held_output {
+                                StreamPart::Progress
+                            } else {
+                                StreamPart::OutputStarted
+                            });
                             self.reported_held_output = true;
-                            out.push_back(StreamPart::OutputStarted);
                         }
                         Self::emit_think_segments(segs, out);
                     } else {
@@ -1015,6 +1019,7 @@ impl SseDecoder for OpenAiSseDecoder {
                 if let Some(calls) = delta.tool_calls {
                     for tc in calls {
                         self.tool_calls.push(tc, self.label)?;
+                        out.push_back(StreamPart::Progress);
                     }
                 }
             }
@@ -1288,6 +1293,29 @@ fn parse_compat_models(kind: ProviderKind, json: &Value) -> Vec<ModelInfo> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn tool_arguments_count_as_progress_but_an_empty_chunk_does_not() {
+        let mut decoder = OpenAiSseDecoder::new("test", None, None);
+        let mut parts_of = |data: &str| {
+            let mut out = VecDeque::new();
+            let event = SseEvent {
+                event: None,
+                data: data.into(),
+                id: None,
+            };
+            decoder.on_event(event, &mut out).expect("valid chunk");
+            Vec::from(out)
+        };
+        assert_eq!(
+            parts_of(
+                r#"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"c","function":{"name":"write","arguments":"{"}}]}}]}"#
+            ),
+            [StreamPart::Progress]
+        );
+        assert_eq!(parts_of(r#"{"choices":[]}"#), []);
+        assert_eq!(parts_of(r#"{"choices":[{"delta":{"content":""}}]}"#), []);
+    }
 
     #[test]
     fn inline_think_scope_matches_provider_and_model() {

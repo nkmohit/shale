@@ -25,6 +25,7 @@ pub mod hotkey;
 pub mod rss;
 pub mod startup;
 pub mod system_activity;
+pub mod system_appearance;
 pub mod windows_console;
 mod windows_dialog;
 

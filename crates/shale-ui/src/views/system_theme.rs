@@ -214,6 +214,34 @@ mod tests {
     }
 
     #[gpui_kit::test]
+    fn the_first_frame_uses_what_the_system_reported_at_startup(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let mut state = ShaleUiState::default();
+        state.reported_system_is_dark = Some(true);
+        state.load_theme_choice(&AppPreferences::for_new_profile());
+        let mut content = None;
+        // The window itself still reports light, as on Linux before the portal answers.
+        cx.open_window(size(px(1440.), px(900.)), |window, cx| {
+            assert!(!system_appearance_is_dark(window.appearance()));
+            let view = cx.new(|cx| ShaleRootView::with_state(state, Arc::new(|_| {}), window, cx));
+            content = Some(view.clone());
+            Root::new(view, window, cx)
+        });
+        let view = content.expect("root view");
+        cx.update(|cx| {
+            assert!(cx.theme().is_dark());
+            assert_eq!(active_theme(&view, cx), "Shale Dark");
+        });
+        // A change that comes later is followed.
+        cx.update(|cx| {
+            view.update(cx, |view, cx| {
+                view.set_system_appearance(WindowAppearance::Light, cx);
+            });
+            assert!(!cx.theme().is_dark());
+        });
+    }
+
+    #[gpui_kit::test]
     fn a_chosen_theme_ignores_the_system(cx: &mut TestAppContext) {
         let preferences = AppPreferences {
             active_theme_name: "Gruvbox Dark".into(),

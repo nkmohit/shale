@@ -18,6 +18,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::web_tools::WebTurn;
 use super::*;
+use crate::system_activity::RunningWorkGuard;
 
 pub(super) fn upsert_tool_call_record(list: &mut Vec<ToolCallRecord>, record: ToolCallRecord) {
     if let Some(slot) = list.iter_mut().find(|existing| existing.id == record.id) {
@@ -168,6 +169,7 @@ pub(super) struct ToolRoundContext<'a> {
     pub(super) cancel: &'a CancellationToken,
     pub(super) suppress_events: &'a AtomicBool,
     pub(super) persist_lock: &'a AsyncMutex<()>,
+    pub(super) running: &'a RunningWorkGuard,
 }
 
 /// Waits for approval, then runs the call on its MCP server or, for a built-in
@@ -357,7 +359,7 @@ pub(super) async fn execute_round_tool_calls(
                     // Waiting for an answer is not work, but running the tool is.
                     let asks_user =
                         assistant_msg.tool_calls[idx].approval == ToolApprovalState::Pending;
-                    let waiting = asks_user.then(|| state.running_work.wait_for_user());
+                    let tool_call = ctx.running.tool_call(asks_user);
                     break tokio::select! {
                         _ = ctx.cancel.cancelled() => {
                             // Dropping `await_and_execute` already ran. If
@@ -380,7 +382,7 @@ pub(super) async fn execute_round_tool_calls(
                             ctx,
                             tc_id,
                             builtin_web,
-                            move || drop(waiting),
+                            || tool_call.started(),
                         ) => {
                             match res {
                                 Ok(finished) => finished,

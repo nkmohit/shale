@@ -5,12 +5,14 @@
 //! every field. On other systems only the tests build this module, with a stand-in for the
 //! system's selection.
 
+use std::ops::Range;
+
 use gpui_kit::base::TextSelection;
 use gpui_kit::base::input::{InputBaseState, InputModeKind};
 use gpui_kit::component::WindowExt as _;
 use gpui_kit::component::input::AnyInputState;
 use gpui_kit::{
-    App, ClipboardItem, Context, DispatchPhase, Entity, Global, IntoElement, MouseButton,
+    App, ClipboardItem, Context, DispatchPhase, Entity, EntityId, Global, IntoElement, MouseButton,
     MouseDownEvent, MouseUpEvent, Pixels, Point, Styled as _, Subscription, WeakEntity, Window,
     canvas,
 };
@@ -22,11 +24,33 @@ use super::ShaleRootView;
 /// can see it.
 const FOCUS_FRAMES: u8 = 2;
 
-/// Text that Shale offered last, so that typing does not offer an old selection again and
-/// take PRIMARY away from another app.
-struct LastOffered(String);
+/// What is selected in a window: a range in the focused text field, and text in messages.
+#[derive(Clone, PartialEq)]
+struct Selection {
+    field: Option<(EntityId, Range<usize>)>,
+    message_text: Option<String>,
+}
 
-impl Global for LastOffered {}
+/// A left press in progress. Only a press that makes or changes a selection offers it. A click
+/// on a button leaves the selection of the focused field alone, and offering that one again
+/// would take PRIMARY away from another app.
+struct LeftPress {
+    position: Point<Pixels>,
+    before: Selection,
+    /// The selection differed from `before` at some point, so selecting the same text again
+    /// counts as well: the press first clears it.
+    changed: bool,
+}
+
+/// The [`LeftPress`] of the only mouse pointer.
+struct CurrentPress(Option<LeftPress>);
+
+impl Global for CurrentPress {}
+
+/// The selection before the current keystroke took effect.
+struct BeforeKeystroke(Option<Selection>);
+
+impl Global for BeforeKeystroke {}
 
 /// Invisible element that watches the mouse in the whole window. It works in the capture
 /// phase because overlays keep events from the elements behind them, and defers the work
@@ -36,9 +60,20 @@ pub(super) fn mouse_listeners(cx: &Context<ShaleRootView>) -> impl IntoElement +
     canvas(
         |_, _, _| (),
         move |_, (), window, _| {
+            window.on_mouse_event(|event: &MouseDownEvent, phase, window, cx| {
+                if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
+                    let before = current_selection(window, cx);
+                    cx.set_global(CurrentPress(Some(LeftPress {
+                        position: event.position,
+                        before,
+                        changed: false,
+                    })));
+                    window.defer(cx, note_change_by_press);
+                }
+            });
             window.on_mouse_event(|event: &MouseUpEvent, phase, window, cx| {
                 if phase == DispatchPhase::Capture && event.button == MouseButton::Left {
-                    window.defer(cx, |window, cx| offer_selection(true, window, cx));
+                    window.defer(cx, offer_after_press);
                 }
             });
             window.on_mouse_event(move |event: &MouseDownEvent, phase, window, cx| {
@@ -60,40 +95,131 @@ pub(super) fn mouse_listeners(cx: &Context<ShaleRootView>) -> impl IntoElement +
 pub(super) fn publish_after_keystrokes(
     window: &Window,
     cx: &mut Context<ShaleRootView>,
-) -> Subscription {
+) -> [Subscription; 2] {
     let own_window = window.window_handle();
-    cx.observe_keystrokes(move |_, _, window, cx| {
+    let before = cx.intercept_keystrokes(move |_, window, cx| {
         if window.window_handle() == own_window {
-            window.defer(cx, |window, cx| offer_selection(false, window, cx));
+            let selection = current_selection(window, cx);
+            cx.set_global(BeforeKeystroke(Some(selection)));
         }
-    })
+    });
+    let after = cx.observe_keystrokes(move |_, _, window, cx| {
+        if window.window_handle() == own_window {
+            window.defer(cx, offer_after_keystroke);
+        }
+    });
+    [before, after]
 }
 
-/// Writes the selected text to PRIMARY. Without `even_if_unchanged`, only when it differs
-/// from the text offered last. An empty selection leaves PRIMARY alone, as usual on Linux.
-fn offer_selection(even_if_unchanged: bool, window: &mut Window, cx: &mut App) {
-    let Some(text) = selected_text(window, cx).filter(|text| !text.is_empty()) else {
+/// Records whether the press in progress has changed the selection so far.
+fn note_change_by_press(window: &mut Window, cx: &mut App) {
+    let Some(before) = cx
+        .try_global::<CurrentPress>()
+        .and_then(|press| press.0.as_ref())
+        .filter(|press| !press.changed)
+        .map(|press| press.before.clone())
+    else {
         return;
     };
-    let unchanged = cx
-        .try_global::<LastOffered>()
-        .is_some_and(|last| last.0 == text);
-    if unchanged && !even_if_unchanged {
-        return;
+    if current_selection(window, cx) != before
+        && let Some(press) = cx.global_mut::<CurrentPress>().0.as_mut()
+    {
+        press.changed = true;
     }
-    write_primary(ClipboardItem::new_string(text.clone()), cx);
-    cx.set_global(LastOffered(text));
 }
 
-fn selected_text(window: &mut Window, cx: &mut App) -> Option<String> {
-    let in_field = match window.focused_input(cx) {
-        Some(AnyInputState::Input(state)) => selected_in_field(&state, cx),
-        Some(AnyInputState::Textarea(state)) => selected_in_field(&state, cx),
+fn offer_after_press(window: &mut Window, cx: &mut App) {
+    note_change_by_press(window, cx);
+    let Some(press) = cx
+        .try_global::<CurrentPress>()
+        .is_some()
+        .then(|| cx.global_mut::<CurrentPress>().0.take())
+        .flatten()
+    else {
+        return;
+    };
+    if press.changed {
+        offer_selection(&press.before, Some(press.position), window, cx);
+    }
+}
+
+fn offer_after_keystroke(window: &mut Window, cx: &mut App) {
+    let Some(before) = cx
+        .try_global::<BeforeKeystroke>()
+        .is_some()
+        .then(|| cx.global_mut::<BeforeKeystroke>().0.take())
+        .flatten()
+    else {
+        return;
+    };
+    if current_selection(window, cx) != before {
+        offer_selection(&before, None, window, cx);
+    }
+}
+
+/// Writes the selected text to PRIMARY after a press or keystroke that changed the selection.
+///
+/// A field that only took the focus, such as with Tab, may still hold an old selection, or one
+/// that Shale made. It is offered only if the field had the focus `before` as well, or if the
+/// press was on it. An empty selection leaves PRIMARY alone, as usual on Linux.
+fn offer_selection(
+    before: &Selection,
+    pressed_at: Option<Point<Pixels>>,
+    window: &mut Window,
+    cx: &mut App,
+) {
+    let now = current_selection(window, cx);
+    if let Some((id, _)) = now.field.filter(|(_, range)| !range.is_empty()) {
+        let had_focus = before.field.as_ref().is_some_and(|field| field.0 == id);
+        let text = match window.focused_input(cx) {
+            Some(AnyInputState::Input(state)) => {
+                selected_by_user(&state, had_focus, pressed_at, cx)
+            }
+            Some(AnyInputState::Textarea(state)) => {
+                selected_by_user(&state, had_focus, pressed_at, cx)
+            }
+            _ => None,
+        };
+        if let Some(text) = text {
+            write_primary(ClipboardItem::new_string(text), cx);
+        }
+    } else if now.message_text != before.message_text
+        && let Some(text) = now.message_text
+    {
+        write_primary(ClipboardItem::new_string(text), cx);
+    }
+}
+
+fn current_selection(window: &mut Window, cx: &mut App) -> Selection {
+    let field = match window.focused_input(cx) {
+        Some(AnyInputState::Input(state)) => {
+            Some((state.entity_id(), state.read(cx).selected_range()))
+        }
+        Some(AnyInputState::Textarea(state)) => {
+            Some((state.entity_id(), state.read(cx).selected_range()))
+        }
         _ => None,
     };
-    in_field.or_else(|| {
-        TextSelection::has_selection(window, cx).then(|| TextSelection::selected_text(window, cx))
-    })
+    let message_text = TextSelection::has_selection(window, cx)
+        .then(|| TextSelection::selected_text(window, cx))
+        .filter(|text| !text.is_empty());
+    Selection {
+        field,
+        message_text,
+    }
+}
+
+fn selected_by_user<M: InputModeKind>(
+    state: &Entity<InputBaseState<M>>,
+    had_focus: bool,
+    pressed_at: Option<Point<Pixels>>,
+    cx: &App,
+) -> Option<String> {
+    let pressed =
+        pressed_at.is_some_and(|position| state.read(cx).input_bounds().contains(&position));
+    (had_focus || pressed)
+        .then(|| selected_in_field(state, cx))
+        .flatten()
 }
 
 fn selected_in_field<M: InputModeKind>(
@@ -199,7 +325,9 @@ mod tests {
 
     use gpui_kit::component::Root;
     use gpui_kit::test::{ClickOptions, TestWindowExt as _};
-    use gpui_kit::{AppContext as _, TestAppContext, WindowHandle, px, size};
+    use gpui_kit::{
+        AppContext as _, Modifiers, TestAppContext, VisualTestContext, WindowHandle, px, size,
+    };
 
     use super::*;
     use crate::ShaleUiState;
@@ -260,6 +388,90 @@ mod tests {
         cx.update(|cx| assert_eq!(primary_text(cx).as_deref(), Some("hello worl")));
     }
 
+    /// Selects the first line of the composer with the mouse. Like on a real system, the app
+    /// finishes its work after every event.
+    fn drag_over_composer(
+        window: WindowHandle<Root>,
+        view: &Entity<ShaleRootView>,
+        cx: &mut TestAppContext,
+    ) {
+        let bounds = view.read_with(cx, |view, cx| view.composer_input.read(cx).input_bounds());
+        let middle = bounds.origin.y + px(10.);
+        let start = gpui_kit::point(bounds.left() + px(1.), middle);
+        let end = gpui_kit::point(bounds.right() - px(2.), middle);
+        let none = Modifiers::default();
+        let mut cx = VisualTestContext::from_window(window.into(), cx);
+        cx.simulate_mouse_move(start, None, none);
+        cx.simulate_mouse_down(start, MouseButton::Left, none);
+        cx.simulate_mouse_move(end, MouseButton::Left, none);
+        cx.simulate_mouse_up(end, MouseButton::Left, none);
+    }
+
+    #[gpui_kit::test]
+    fn only_a_new_selection_is_offered_not_an_old_one(cx: &mut TestAppContext) {
+        let (window, view) = mount(cx);
+        let (composer, search) = view.read_with(cx, |view, _| {
+            (
+                view.composer_input.clone(),
+                view.sidebar_search_input.clone(),
+            )
+        });
+        cx.update_window(window.into(), |_, window, cx| {
+            search.update(cx, |state, cx| {
+                state.set_value("old", window, cx);
+                state.set_selected_range(0..3, cx);
+            });
+            composer.update(cx, |state, cx| {
+                state.set_value("hello world", window, cx);
+                state.focus(window, cx);
+            });
+            window.render_frame(cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+        drag_over_composer(window, &view, cx);
+        cx.update(|cx| {
+            assert_eq!(primary_text(cx).as_deref(), Some("hello world"));
+            write_primary(ClipboardItem::new_string("other app".into()), cx);
+        });
+
+        // The button leaves the focus and the selection in the composer.
+        cx.update_window(window.into(), |_, window, cx| {
+            window.click("toggle-theme", cx);
+        })
+        .unwrap();
+        cx.run_until_parked();
+        composer.read_with(cx, |state, _| assert_eq!(state.selected_range(), 0..11));
+        cx.update(|cx| assert_eq!(primary_text(cx).as_deref(), Some("other app")));
+
+        // A field that takes the focus with an old selection does not offer it either.
+        cx.update_window(window.into(), |_, window, cx| {
+            let before = current_selection(window, cx);
+            search.update(cx, |state, cx| state.focus(window, cx));
+            window.render_frame(cx);
+            window.render_frame(cx);
+            assert!(selected_in_field(&search, cx).is_some());
+            let focused = current_selection(window, cx).field;
+            assert_eq!(focused, Some((search.entity_id(), 0..3)));
+            offer_selection(&before, None, window, cx);
+            assert_eq!(primary_text(cx).as_deref(), Some("other app"));
+            composer.update(cx, |state, cx| {
+                state.focus(window, cx);
+                state.set_selected_range(0..11, cx);
+            });
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let focused = current_selection(window, cx).field;
+            assert_eq!(focused, Some((composer.entity_id(), 0..11)));
+        })
+        .unwrap();
+
+        // Selecting the same text again is a new selection.
+        drag_over_composer(window, &view, cx);
+        composer.read_with(cx, |state, _| assert_eq!(state.selected_range(), 0..11));
+        cx.update(|cx| assert_eq!(primary_text(cx).as_deref(), Some("hello world")));
+    }
+
     #[gpui_kit::test]
     fn masked_fields_are_not_offered(cx: &mut TestAppContext) {
         let (window, view) = mount(cx);
@@ -272,11 +484,15 @@ mod tests {
                 state.set_selected_range(0..6, cx);
             });
             window.render_frame(cx);
-            offer_selection(true, window, cx);
+            let before = Selection {
+                field: Some((search.entity_id(), 0..0)),
+                message_text: None,
+            };
+            offer_selection(&before, None, window, cx);
             assert_eq!(primary_text(cx), None);
 
             search.update(cx, |state, cx| state.set_masked(false, window, cx));
-            offer_selection(true, window, cx);
+            offer_selection(&before, None, window, cx);
             assert_eq!(primary_text(cx).as_deref(), Some("secret"));
         })
         .unwrap();

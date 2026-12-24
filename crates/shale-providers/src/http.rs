@@ -18,6 +18,7 @@ use futures::{Stream, StreamExt};
 use reqwest::dns::{Addrs, Name, Resolve, Resolving};
 use reqwest::header::{CONTENT_TYPE, HeaderMap, HeaderValue, RETRY_AFTER};
 use shale_core::provider::{ProviderKind, SecretKey};
+use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
 use url::Url;
 
@@ -1544,6 +1545,9 @@ pub(crate) fn byte_stream(
     )
 }
 
+/// How long a stream yields nothing before [`StreamPart::Progress`] is passed on.
+const PROGRESS_INTERVAL: Duration = Duration::from_secs(30);
+
 /// Control flow returned by an [`SseDecoder`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Flow {
@@ -1580,6 +1584,7 @@ struct DriveState<D> {
     pending_err: Option<ProviderError>,
     done: bool,
     events: Vec<SseEvent>,
+    last_part_at: Instant,
 }
 
 enum Step {
@@ -1589,6 +1594,20 @@ enum Step {
 }
 
 impl<D: SseDecoder> DriveState<D> {
+    /// Takes the next part to yield, leaving out [`StreamPart::Progress`] unless nothing else
+    /// was yielded for [`PROGRESS_INTERVAL`].
+    fn next_part(&mut self, now: Instant) -> Option<StreamPart> {
+        while let Some(part) = self.queue.pop_front() {
+            let is_news = !matches!(part, StreamPart::Progress)
+                || now.saturating_duration_since(self.last_part_at) >= PROGRESS_INTERVAL;
+            if is_news {
+                self.last_part_at = now;
+                return Some(part);
+            }
+        }
+        None
+    }
+
     /// Ends the stream with `err` after releasing content held by the decoder.
     fn abort(&mut self, err: ProviderError) {
         self.decoder.on_abort(&mut self.queue);
@@ -1658,10 +1677,11 @@ pub(crate) fn drive_sse<D: SseDecoder>(
         pending_err: None,
         done: false,
         events: Vec::new(),
+        last_part_at: Instant::now(),
     };
     Box::pin(futures::stream::unfold(state, |mut st| async move {
         loop {
-            if let Some(part) = st.queue.pop_front() {
+            if let Some(part) = st.next_part(Instant::now()) {
                 return Some((Ok(part), st));
             }
             if let Some(err) = st.pending_err.take() {
@@ -1752,6 +1772,56 @@ pub(crate) fn with_api_version(base: &str, version: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    struct NoDecoder;
+
+    impl SseDecoder for NoDecoder {
+        fn on_event(
+            &mut self,
+            _event: SseEvent,
+            _out: &mut VecDeque<StreamPart>,
+        ) -> Result<Flow, ProviderError> {
+            Ok(Flow::Continue)
+        }
+
+        fn on_eof(&mut self, _out: &mut VecDeque<StreamPart>) -> Result<(), ProviderError> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn progress_is_passed_on_only_after_a_quiet_time() {
+        let start = Instant::now();
+        let mut state = DriveState {
+            bytes: Box::pin(futures::stream::empty()),
+            parser: SseParser::new(),
+            decoder: NoDecoder,
+            cancel: CancellationToken::new(),
+            idle: Duration::from_secs(60),
+            label: "test",
+            queue: VecDeque::new(),
+            pending_err: None,
+            done: false,
+            events: Vec::new(),
+            last_part_at: start,
+        };
+        let mut parts_at = |seconds: u64, parts: &[StreamPart]| {
+            state.queue.extend(parts.iter().cloned());
+            let now = start + Duration::from_secs(seconds);
+            std::iter::from_fn(|| state.next_part(now)).collect::<Vec<_>>()
+        };
+        let text = StreamPart::Text("a".into());
+        assert_eq!(parts_at(1, &[StreamPart::Progress]), []);
+        assert_eq!(
+            parts_at(20, &[StreamPart::Progress, text.clone()]),
+            [text.clone()]
+        );
+        assert_eq!(parts_at(45, &[StreamPart::Progress]), []);
+        assert_eq!(
+            parts_at(50, &[StreamPart::Progress, StreamPart::Progress]),
+            [StreamPart::Progress]
+        );
+    }
 
     #[test]
     fn api_version_is_appended_only_when_the_last_segment_lacks_one() {
