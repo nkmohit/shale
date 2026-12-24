@@ -1181,7 +1181,7 @@ async fn openai_refusal_stream_renders_and_persists_across_sqlite_reopen() {
         })
         .unwrap();
     let conv_id = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
-        CoreEvent::ConversationLoaded { tree } => Some(tree.conversation().id),
+        CoreEvent::ConversationCreated { tree, .. } => Some(tree.conversation().id),
         _ => None,
     })
     .await;
