@@ -16,8 +16,8 @@ use std::ops::Range;
 use super::{hex_nibble, is_pdf_delimiter, is_pdf_whitespace};
 
 /// How often one pass over a file or a content stream may look at each byte, on
-/// average. A normal pass needs less than ten looks. The limit only matters for
-/// input that makes the pass go back again and again.
+/// average. A normal pass needs at most about half of that. The limit only matters
+/// for input that makes the pass go back again and again.
 pub(super) const MAX_LOOKS_PER_BYTE: usize = 32;
 
 /// Allowance of a pass over very little data.
