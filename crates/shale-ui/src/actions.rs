@@ -70,9 +70,11 @@ gpui_kit::actions!(
 /// Root workspace context that every binding is scoped to.
 const WORKSPACE: &[&str] = &["Shale"];
 
-/// Contexts for the tool-approval keys. The second one matches at the depth of the composer's own
-/// `Input`, whose editing keys would otherwise win. Other text inputs are deliberately not matched, so the
-/// deny key edits text there. They pass the approve key on, so the first context still handles it.
+/// Contexts for the tool-approval keys. gpui-kit's `Input` binds the same keys to editing commands,
+/// and the deepest matching context wins. The second context therefore sits at the depth of the
+/// composer's own `Input`, so that Shale's handler runs first and can answer from an empty composer.
+/// When it does not answer, it calls `cx.propagate()`, which hands the key on to the editing command.
+/// Other text inputs are deliberately not matched.
 const PENDING_APPROVAL: &[&str] = &[
     "Shale && PendingApproval",
     "(Shale && PendingApproval) > ShaleComposer > Input",
@@ -367,7 +369,7 @@ pub(crate) static SHORTCUTS: &[Shortcut] = &[
     Shortcut {
         section: ShortcutSection::ToolApproval,
         label: "Approve Tool Call",
-        notes: "Approves the first pending MCP tool call. Active in Chat while an approval card is waiting and no overlay is open",
+        notes: "Approves the first pending MCP tool call. Active in Chat while an approval card is waiting, no overlay is open, the composer is empty, and focus is in the composer or outside text inputs",
         contexts: PENDING_APPROVAL,
         needs_explicit_choice: true,
         actions: &[keys::<ApprovePendingTool>(&["cmd-enter"], &["ctrl-enter"])],

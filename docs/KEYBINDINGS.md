@@ -47,7 +47,7 @@ These tables are generated from the `SHORTCUTS` table in `crates/shale-ui/src/ac
 
 | Action | macOS | Windows / Linux | GPUI Action (`shale::*`) | Notes |
 | --- | --- | --- | --- | --- |
-| Approve Tool Call | `⌘↵` | `Ctrl+Enter` | `ApprovePendingTool` | Approves the first pending MCP tool call. Active in Chat while an approval card is waiting and no overlay is open |
+| Approve Tool Call | `⌘↵` | `Ctrl+Enter` | `ApprovePendingTool` | Approves the first pending MCP tool call. Active in Chat while an approval card is waiting, no overlay is open, the composer is empty, and focus is in the composer or outside text inputs |
 | Deny Tool Call | `⌘⌫` | `Ctrl+Backspace` | `DenyPendingTool` | Denies the first pending MCP tool call, under the same conditions |
 
 ### Conversation & Presets
@@ -123,15 +123,15 @@ The chat composer and the Arena composer handle these keys themselves. Slash com
 
 Change the send mode in **Settings → General** or with **Toggle Send-Key Mode** in the Command Palette. In the other mode, `Enter` inserts a newline and only `⌘↵` / `Ctrl+Enter` sends.
 
-**MCP tool approvals:** Pending MCP tool calls pause execution and display an inline approval card with the server name, tool name, and pretty-printed JSON arguments. Click **Approve** (`AppCommand::ApproveToolCall`) or **Deny** (`AppCommand::DenyToolCall`) on the card, or press `⌘↵` / `Ctrl+Enter` to approve and `⌘⌫` / `Ctrl+Backspace` to deny. While a call is pending, these keys do not send the composer or delete text in it.
+**MCP tool approvals:** Pending MCP tool calls pause execution and display an inline approval card with the server name, tool name, and pretty-printed JSON arguments. Click **Approve** (`AppCommand::ApproveToolCall`) or **Deny** (`AppCommand::DenyToolCall`) on the card, or press `⌘↵` / `Ctrl+Enter` to approve and `⌘⌫` / `Ctrl+Backspace` to deny. The keys answer the call only while the composer is empty (no text, no attachments, no URL still being fetched, no open template fields, and no send waiting for the over-budget confirmation) and focus is in the composer or outside text inputs. With a draft in the focused composer, they edit or send the draft as usual. With a draft and focus elsewhere, they do not answer the call or send the draft. A key that is held down answers one call at most: release both `⌘` / `Ctrl` and the key before you answer the next one. The card shows the key hints only while the keys answer the call.
 
-Other text inputs in Chat, such as the find bar and the sidebar filter, treat the two keys differently. `⌘⌫` / `Ctrl+Backspace` only deletes text there and does not deny the call. `⌘↵` / `Ctrl+Enter` goes to the field, where it jumps to the next match in the find bar, for example, and also approves the pending call. When no call is pending, it sends the composer's prompt instead. While an overlay is open, the keys do not act on the approval card, but `⌘↵` / `Ctrl+Enter` can still decide the call:
+Other text inputs in Chat, such as the find bar and the sidebar filter, keep both keys, and neither key approves or denies the call from there. `⌘⌫` / `Ctrl+Backspace` deletes text. `⌘↵` / `Ctrl+Enter` does what the field uses it for, such as jumping to the next match in the find bar. It sends the composer's draft from there only when no call is waiting. While an overlay is open, the keys do not act on the approval card, but `⌘↵` / `Ctrl+Enter` can still decide the call:
 
-- With the Command Palette, Global Search, the model picker, or the cheat sheet open over Chat, it sends the composer's prompt if there is one. Sending a new message ends the waiting turn, which denies or cancels the call, whatever is selected in the overlay.
-- In the Command Palette without a prompt in the composer, it runs the selected entry, like `Enter`. If you moved to **Approve Tool Call**, **Deny Tool Call**, or **Stop Generation**, that entry decides the call. With a prompt in the composer, use `Enter` to run the entry, because it does not send the prompt.
+- With the Command Palette, Global Search, or the model picker open over Chat, it runs the selected entry, like `Enter`, and does not send the composer's prompt. In the Command Palette, if you moved to **Approve Tool Call**, **Deny Tool Call**, or **Stop Generation**, that entry decides the call.
+- With the cheat sheet open, the key goes to whatever still has focus. In the composer, it sends the prompt, which ends the waiting turn and denies the call.
 - In Quick Ask, it opens the exchange in a full chat and leaves the call waiting.
 
-**Approve Tool Call** and **Deny Tool Call** in the Command Palette name the tool and its server. They act only on the call that was waiting when you opened the palette. If another call has taken its place, they disappear until you open the palette again.
+**Approve Tool Call** and **Deny Tool Call** in the Command Palette name the tool and its server. They act only on the call that was waiting when you opened the palette. If another call has taken its place, they disappear until you open the palette again. They work with a draft in the composer too. If you scrolled the selected entry out of view, the first `Enter` only brings it back.
 
 Press `⌘.` / `Ctrl+.` (`StopGeneration`) to cancel the turn.
 
@@ -184,8 +184,8 @@ Quick Ask is designed for sub-second single-turn queries without leaving your wo
 Actions are declared with `gpui_kit::actions!` in `crates/shale-ui/src/actions.rs`. The `SHORTCUTS` table in the same file gives each action its keys, label, and context, and `register_keybindings` binds them. Input and overlay key handlers in `crates/shale-ui/src/views/mod.rs` cover the rest:
 
 - **`"Shale"`**: root workspace context that every shortcut is scoped to.
-- **`"Shale && PendingApproval"`**: added while a tool approval is waiting in Chat. It makes the approve and deny keys take precedence over `SendPrompt`.
-- **`"ShaleComposer"`**: wraps the chat composer's text input. The approve and deny keys are also bound at its depth, so they are handled before the input's own editing keys. Other text inputs keep `⌘⌫` / `Ctrl+Backspace` for editing. They handle `⌘↵` / `Ctrl+Enter` first and then pass it on, so it still reaches the workspace binding and approves the call.
+- **`"Shale && PendingApproval"`**: added while a tool approval is waiting in Chat and no overlay is open. The approve and deny keys take precedence over `SendPrompt` here. Their handler answers the call only while the composer is empty and focus is in the composer or outside text inputs. Otherwise it passes the key on.
+- **`"ShaleComposer"`**: wraps the chat composer's text input. The approve and deny keys are also bound at its depth, so their handler runs before the input's own editing keys. With a draft, it passes the key on to the editing or send command. Other text inputs are not matched. They handle the key first, and the workspace handler then declines it.
 - **macOS menu bar (`register_app_menus`)**: `crates/shale-ui/src/menus.rs` binds menu items to the same actions. GPUI reads the key equivalents from the keymap, so it runs after `register_keybindings`.
 - **Input subscriptions (`InputEvent::PressEnter`)**: the composer, Arena composer, Quick Ask, Command Palette, Global Search, and In-Chat Find fields handle `Enter`, `Shift+Enter`, and `Cmd/Ctrl+Enter`.
 - **Capture-phase keys (`handle_capture_key_down`)**: plain `Up`, `Down`, `Enter`, and `Esc` inside the Command Palette, Global Search, Quick Ask, In-Chat Find, Edit & Branch mode, and Sidebar thread list.

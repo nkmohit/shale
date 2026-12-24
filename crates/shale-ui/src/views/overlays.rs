@@ -32,6 +32,7 @@ use crate::state::{
 use crate::theme::{
     ShalePalette, builtin_all_themes, kbd_chip, popover_shadow, provider_dot, tabular_mono_features,
 };
+use crate::views::approval_keys::ApprovalKeyGuard;
 use crate::views::{ShaleRootView, approval_args};
 
 #[derive(Clone)]
@@ -1042,6 +1043,23 @@ impl ShaleRootView {
         }
     }
 
+    /// Whether the selected row was completely inside the result list in the last frame.
+    fn selected_palette_row_is_visible(&self) -> bool {
+        let Some((Some(selected_child), _)) = self.palette_scrolled_to else {
+            return false;
+        };
+        let list = self.palette_scroll_handle.bounds();
+        // `bounds_for_item` does not include the scroll position.
+        let scrolled_by = self.palette_scroll_handle.offset().y;
+        let rounding = px(0.5);
+        self.palette_scroll_handle
+            .bounds_for_item(selected_child)
+            .is_some_and(|row| {
+                row.top() + scrolled_by >= list.top() - rounding
+                    && row.bottom() + scrolled_by <= list.bottom() + rounding
+            })
+    }
+
     pub(crate) fn execute_selected_palette_entry(
         &mut self,
         window: &mut Window,
@@ -1062,7 +1080,21 @@ impl ShaleRootView {
             .selected_palette_index(&entries)
             .and_then(|idx| entries.get(idx))
         {
-            self.palette_enter_held = true;
+            if entry.needs_explicit_choice {
+                // A key that is held down did not choose anything, for example after the press that
+                // only scrolled the row into view.
+                if ApprovalKeyGuard::current(cx).press_is_held() {
+                    return;
+                }
+                // The user can scroll away from the selected row. Bring it back first, so that Enter
+                // only runs what is on screen.
+                if !self.selected_palette_row_is_visible() {
+                    self.palette_scrolled_to = None;
+                    cx.notify();
+                    return;
+                }
+            }
+            ApprovalKeyGuard::update(cx, ApprovalKeyGuard::enter_ran_palette_entry);
             self.run_palette_action(entry.action.clone(), window, cx);
         }
     }
@@ -2435,6 +2467,19 @@ impl ShaleRootView {
         match action {
             PaletteAction::Dispatch(build) => {
                 let action = build();
+                // The user chose this entry by name, so it acts even with a draft in the composer,
+                // where the handlers of the shortcuts leave their key to the draft. The check above
+                // made sure that the first pending call is the one that the entry named.
+                if action.as_any().is::<ApprovePendingTool>() {
+                    self.focus_handle.focus(window, cx);
+                    self.approve_first_pending_tool_call(cx);
+                    return;
+                }
+                if action.as_any().is::<DenyPendingTool>() {
+                    self.focus_handle.focus(window, cx);
+                    self.deny_first_pending_tool_call(cx);
+                    return;
+                }
                 // Raw paste only acts on a focused composer. Everything else starts from the root,
                 // and the action runs after this so that it can move focus itself.
                 if action.as_any().is::<PasteRaw>() {
