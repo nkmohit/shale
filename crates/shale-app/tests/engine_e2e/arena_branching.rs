@@ -986,6 +986,29 @@ async fn arena_asks_before_a_chat_that_ran_locally_reaches_a_hosted_column() {
     h.finished(&[0, 1]).await;
     assert_eq!(server.requests().len(), 2);
 
+    // The first column became hosted while the question about the second one was open. The new
+    // question names both, so that agreeing to it is enough.
+    let both_hosted = |may_leave_device| AppCommand::RunArenaFromConversation {
+        window_id: WindowId::new(),
+        conversation_id,
+        leaf_id: seeded.conversation().active_leaf.unwrap(),
+        prompt: "follow-up".into(),
+        targets: vec![
+            on_card(Some(card.id), "moved-model"),
+            on_card(Some(card.id), "hosted-model"),
+        ],
+        use_knowledge: false,
+        may_leave_device,
+    };
+    h.handle.send(both_hosted(vec![1])).unwrap();
+    let (_, columns) = asked(&mut h).await;
+    assert_eq!(columns, vec![0, 1]);
+    assert_eq!(server.requests().len(), 2);
+    h.handle.send(both_hosted(columns)).unwrap();
+    h.started().await;
+    h.finished(&[0, 1]).await;
+    assert_eq!(server.requests().len(), 4);
+
     // The agreement was for that run only.
     let retry = |may_leave_device| AppCommand::RetryArenaColumn {
         window_id: WindowId::new(),
@@ -997,10 +1020,10 @@ async fn arena_asks_before_a_chat_that_ran_locally_reaches_a_hosted_column() {
     h.handle.send(retry(false)).unwrap();
     let request = shale_core::ArenaRequest::Retry { session_id };
     assert_eq!(asked(&mut h).await, (request, vec![1]));
-    assert_eq!(server.requests().len(), 2);
+    assert_eq!(server.requests().len(), 4);
     h.handle.send(retry(true)).unwrap();
     h.finished(&[1]).await;
-    assert_eq!(server.requests().len(), 3);
+    assert_eq!(server.requests().len(), 5);
 
     // "Local Private" cannot be overruled here.
     let mut private = Conversation::new("Private");
@@ -1030,6 +1053,6 @@ async fn arena_asks_before_a_chat_that_ran_locally_reaches_a_hosted_column() {
         _ => None,
     })
     .await;
-    assert_eq!(server.requests().len(), 3);
+    assert_eq!(server.requests().len(), 5);
     h.handle.shutdown();
 }

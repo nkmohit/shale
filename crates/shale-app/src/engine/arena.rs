@@ -312,7 +312,7 @@ pub(super) async fn handle_run_arena(
         match choose_column_provider(state, context, target).await {
             Ok((id, leaves_device)) => {
                 target.provider_id = id;
-                if leaves_device && !may_leave_device.contains(&index) {
+                if leaves_device {
                     leaving.push(index);
                 }
             }
@@ -332,8 +332,11 @@ pub(super) async fn handle_run_arena(
         state.ask_for_provider(refused.join("\n"));
         return;
     }
+    // The question names every hosted column, because the next answer replaces the earlier one.
     if let Some(context) = context
-        && !leaving.is_empty()
+        && leaving
+            .iter()
+            .any(|index| !may_leave_device.contains(index))
     {
         state.emit(CoreEvent::ArenaPromptReturned {
             window_id,
