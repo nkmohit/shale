@@ -6,11 +6,13 @@
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash as _, Hasher as _};
+use std::sync::Arc;
 
 use shale_core::{
-    Attachment, AttachmentId, ContextWindowBudget, ImageSize, ImageTokenRule,
-    KNOWLEDGE_RESERVE_TOKENS, ProviderKind, RequestContents, TokenMeasurement, calibration_factor,
-    estimate_attachment_tokens, inline_image_data,
+    Attachment, AttachmentId, ContextWindowBudget, ConversationId, ImageSize, ImageTokenRule,
+    KNOWLEDGE_RESERVE_TOKENS, MESSAGE_OVERHEAD_TOKENS, MessageId, ProviderKind, RequestContents,
+    TokenCalibration, TokenMeasurement, estimate_attachment_tokens, inline_image_data,
+    max_input_tokens, scale_tokens,
 };
 
 /// Estimates of text attachments kept at once. Far more than a composer holds.
@@ -19,6 +21,9 @@ const MAX_CACHED_TEXT_ATTACHMENTS: usize = 64;
 /// What the next request carries, as known to the UI state.
 #[derive(Clone, Copy)]
 pub(crate) struct NextRequest<'a> {
+    pub(crate) conversation_id: Option<ConversationId>,
+    /// Messages on the active path, which the request sends as its history.
+    pub(crate) path_rows: &'a HashMap<MessageId, usize>,
     pub(crate) provider: ProviderKind,
     pub(crate) model_id: &'a str,
     pub(crate) context_window: usize,
@@ -32,6 +37,20 @@ pub(crate) struct NextRequest<'a> {
     pub(crate) uses_knowledge: bool,
 }
 
+/// All token counts shown for the next request. They come from one calculation, so the
+/// attachment chips and the draft readout agree with the gauge beside them.
+#[derive(Debug, Clone, PartialEq)]
+pub(crate) struct NextTurnEstimate {
+    pub(crate) budget: ContextWindowBudget,
+    /// One entry per staged attachment, adding up to `budget.breakdown.attachment_tokens`.
+    pub(crate) attachment_tokens: Vec<usize>,
+    /// The draft and its attachments. Unlike the "Current draft" row this leaves out the few
+    /// tokens that frame the message, so an empty draft shows nothing.
+    pub(crate) draft_readout_tokens: usize,
+}
+
+type ModelKey = (ProviderKind, String);
+
 #[derive(Debug, Clone, Default)]
 pub(crate) struct ContextGauge {
     /// Read from the image headers by the engine. An image that is missing here is
@@ -40,11 +59,16 @@ pub(crate) struct ContextGauge {
     /// Counts the updates of `image_sizes`, so the memoized budget notices them.
     image_sizes_revision: u64,
     tool_schema_tokens: usize,
-    /// Latest ratio between reported and estimated input tokens of each model.
-    calibration: HashMap<(ProviderKind, String), f64>,
+    /// Counts the updates of both calibration maps, for the same reason.
+    calibration_revision: u64,
+    /// Latest comparison of reported and estimated input tokens of each model.
+    calibration: HashMap<ModelKey, TokenCalibration>,
+    /// Same for each conversation, with the reply to the measured request. Only a path that
+    /// holds this reply repeats the measured text.
+    conversation_calibration: HashMap<(ConversationId, ModelKey), (MessageId, TokenCalibration)>,
     /// Estimates of draft attachments other than images. Working them out decodes the text.
     text_attachment_tokens: RefCell<HashMap<AttachmentId, usize>>,
-    latest: RefCell<Option<(u64, ContextWindowBudget)>>,
+    latest: RefCell<Option<(u64, Arc<NextTurnEstimate>)>>,
     #[cfg(test)]
     computations: std::cell::Cell<u64>,
 }
@@ -58,15 +82,21 @@ impl ContextGauge {
             }
             TokenMeasurement::ToolSchemas { tokens } => self.tool_schema_tokens = tokens,
             TokenMeasurement::Request {
+                conversation_id,
+                message_id,
                 provider,
                 model_id,
                 estimated_tokens,
                 reported_input_tokens,
             } => {
-                if let Some(factor) =
-                    calibration_factor(provider, estimated_tokens, reported_input_tokens)
+                if let Some(calibration) =
+                    TokenCalibration::new(provider, estimated_tokens, reported_input_tokens)
                 {
-                    self.calibration.insert((provider, model_id), factor);
+                    let model = (provider, model_id);
+                    self.calibration.insert(model.clone(), calibration);
+                    self.conversation_calibration
+                        .insert((conversation_id, model), (message_id, calibration));
+                    self.calibration_revision += 1;
                 }
             }
         }
@@ -76,10 +106,7 @@ impl ContextGauge {
         rule.tokens(self.image_sizes.get(&id).copied())
     }
 
-    pub(crate) fn attachment_tokens(&self, att: &Attachment, rule: ImageTokenRule) -> usize {
-        if inline_image_data(att).is_some() {
-            return self.image_tokens(att.id, rule);
-        }
+    fn text_attachment_tokens(&self, att: &Attachment) -> usize {
         let mut cache = self.text_attachment_tokens.borrow_mut();
         if let Some(&tokens) = cache.get(&att.id) {
             return tokens;
@@ -92,38 +119,33 @@ impl ContextGauge {
         tokens
     }
 
-    pub(crate) fn budget(&self, next: &NextRequest<'_>) -> ContextWindowBudget {
-        let factor = self
-            .calibration
-            .get(&(next.provider, next.model_id.to_owned()))
-            .copied()
-            .unwrap_or(1.0);
-        let key = self.key(next, factor);
-        if let Some((latest_key, budget)) = *self.latest.borrow()
-            && latest_key == key
+    pub(crate) fn estimate(&self, next: &NextRequest<'_>) -> Arc<NextTurnEstimate> {
+        let key = self.key(next);
+        if let Some((latest_key, estimate)) = &*self.latest.borrow()
+            && *latest_key == key
         {
-            return budget;
+            return Arc::clone(estimate);
         }
 
         #[cfg(test)]
         self.computations.set(self.computations.get() + 1);
-        let rule = ImageTokenRule::for_model(next.provider, next.model_id);
-        let draft_attachment_tokens: Vec<usize> = next
+        let is_image = |attachment: &Attachment| inline_image_data(attachment).is_some();
+        let text_attachments: Vec<usize> = next
             .draft_attachments
             .iter()
-            .map(|attachment| self.attachment_tokens(attachment, rule))
+            .map(|attachment| {
+                if is_image(attachment) {
+                    0
+                } else {
+                    self.text_attachment_tokens(attachment)
+                }
+            })
             .collect();
-        let history_tokens = next
-            .history_images
-            .iter()
-            .fold(next.history_text_tokens, |total, &id| {
-                total.saturating_add(self.image_tokens(id, rule))
-            });
-        let breakdown = RequestContents {
+        let text = RequestContents {
             system_prompt: next.system_prompt,
-            history_tokens,
+            history_tokens: next.history_text_tokens,
             draft_text: next.draft_text,
-            draft_attachment_tokens: &draft_attachment_tokens,
+            draft_attachment_tokens: &text_attachments,
             tools_tokens: self.tool_schema_tokens,
             retrieval_tokens: if next.uses_knowledge {
                 KNOWLEDGE_RESERVE_TOKENS
@@ -131,22 +153,74 @@ impl ContextGauge {
                 0
             },
         }
-        .breakdown()
-        .scaled(factor);
-        let budget = ContextWindowBudget::for_request(
-            breakdown,
-            next.context_window,
-            next.reserved_output_tokens,
-        );
-        *self.latest.borrow_mut() = Some((key, budget));
-        budget
+        .breakdown();
+        let calibration = self.calibration_for(next);
+        let new_text_factor = calibration.map_or(1.0, |(found, _)| found.new_text_factor());
+        let mut breakdown =
+            calibration.map_or(text, |(found, same_path)| found.correct(text, same_path));
+
+        // Images join after the correction, which was learned from text alone.
+        let rule = ImageTokenRule::for_model(next.provider, next.model_id);
+        let attachment_tokens: Vec<usize> = next
+            .draft_attachments
+            .iter()
+            .zip(&text_attachments)
+            .map(|(attachment, &tokens)| {
+                if is_image(attachment) {
+                    self.image_tokens(attachment.id, rule)
+                } else {
+                    scale_tokens(tokens, new_text_factor)
+                }
+            })
+            .collect();
+        breakdown.attachment_tokens = attachment_tokens
+            .iter()
+            .fold(0, |total, &tokens| total.saturating_add(tokens));
+        breakdown.history_tokens = next
+            .history_images
+            .iter()
+            .fold(breakdown.history_tokens, |total, &id| {
+                total.saturating_add(self.image_tokens(id, rule))
+            });
+
+        let estimate = Arc::new(NextTurnEstimate {
+            budget: ContextWindowBudget::for_request(
+                breakdown,
+                next.context_window,
+                next.reserved_output_tokens,
+                max_input_tokens(next.model_id),
+            ),
+            draft_readout_tokens: scale_tokens(
+                text.draft_tokens.saturating_sub(MESSAGE_OVERHEAD_TOKENS),
+                new_text_factor,
+            )
+            .saturating_add(breakdown.attachment_tokens),
+            attachment_tokens,
+        });
+        *self.latest.borrow_mut() = Some((key, Arc::clone(&estimate)));
+        estimate
+    }
+
+    /// The calibration for the next request, and whether that request repeats the measured one.
+    fn calibration_for(&self, next: &NextRequest<'_>) -> Option<(TokenCalibration, bool)> {
+        let model = (next.provider, next.model_id.to_owned());
+        let latest = self.calibration.get(&model).copied()?;
+        let same_path = next
+            .conversation_id
+            .and_then(|id| self.conversation_calibration.get(&(id, model)))
+            .filter(|(reply, _)| next.path_rows.contains_key(reply));
+        Some(same_path.map_or((latest, false), |&(_, calibration)| (calibration, true)))
     }
 
     /// Hash of everything the budget depends on. The text of an attachment never changes
     /// under the same id.
-    fn key(&self, next: &NextRequest<'_>, factor: f64) -> u64 {
+    fn key(&self, next: &NextRequest<'_>) -> u64 {
         let mut hasher = DefaultHasher::new();
         (
+            next.conversation_id,
+            // Stands for the path: the measured reply is on it or not.
+            self.calibration_for(next)
+                .is_some_and(|(_, same_path)| same_path),
             next.provider,
             next.model_id,
             next.context_window,
@@ -164,7 +238,7 @@ impl ContextGauge {
         (
             self.image_sizes_revision,
             self.tool_schema_tokens,
-            factor.to_bits(),
+            self.calibration_revision,
         )
             .hash(&mut hasher);
         hasher.finish()

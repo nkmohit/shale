@@ -42,7 +42,8 @@ fn composer_live_token_estimate_updates_on_typing_and_attachment_removal(cx: &mu
             .label()
             .expect("draft-only token estimate")
             .to_owned();
-        assert_eq!(after_remove_label, "~15 tok");
+        // Same estimator as the gauge beside it, and not a quarter of the 60 characters.
+        assert_eq!(after_remove_label, "~12 tok");
     })
     .unwrap();
 }
@@ -798,6 +799,35 @@ fn composer_context_gauge_reacts_to_model_switch_and_surfaces_compact_branch_chi
             .any(|cmd| matches!(cmd, AppCommand::CompactBranch { .. })),
         "clicking Compact branch chip must emit AppCommand::CompactBranch"
     );
+}
+
+#[gpui_kit::test]
+fn pasted_jpeg_counts_by_its_size_before_it_is_sent(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.composer_attachments.clear();
+    state.select_model(ProviderKind::Anthropic, "claude-opus-5-6");
+    let (handle, view, _commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        // Start of image, then a frame header for 400 x 300 pixels.
+        let clip = gpui_kit::ClipboardItem {
+            entries: vec![gpui_kit::ClipboardEntry::Image(gpui_kit::Image {
+                format: gpui_kit::ImageFormat::Jpeg,
+                bytes: b"\xFF\xD8\xFF\xC0\0\x11\x08\x01\x2C\x01\x90".to_vec(),
+                id: 1,
+            })],
+        };
+        assert!(view.update(cx, |v, cx| v.handle_composer_paste(&clip, window, cx)));
+        let state = view.read(cx).state();
+        assert_eq!(
+            state.composer_attachments[0].name,
+            "pasted-image-400x300.jpg"
+        );
+        let budget = state.next_turn_context_budget("");
+        assert_eq!(budget.breakdown.attachment_tokens, 15 * 11);
+    })
+    .unwrap();
 }
 
 fn edit_test_attachment(name: &str) -> shale_core::Attachment {

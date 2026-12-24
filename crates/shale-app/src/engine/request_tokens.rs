@@ -2,8 +2,8 @@
 //! attached images, and how the estimate of a request compares with the provider's count.
 
 use shale_core::{
-    Attachment, CoreEvent, ImageSize, ImageTokenRule, ProviderKind, RequestContents,
-    TokenMeasurement, TokenUsage, estimate_message_tokens_for, estimate_tool_schema_tokens,
+    Attachment, AttachmentKind, CoreEvent, ImageSize, Message, ProviderKind, RequestContents,
+    TokenMeasurement, TokenUsage, estimate_message_tokens, estimate_tool_schema_tokens,
     inline_image_data,
 };
 use shale_providers::ChatRequest;
@@ -53,19 +53,26 @@ impl EngineState {
     /// Reports the estimate of a finished request together with the provider's own count.
     ///
     /// Both describe the same round of the tool loop, after tool outputs were shortened, so
-    /// the ratio only holds the error of the estimate.
+    /// the ratio only holds the error of the estimate. A request with images is not reported:
+    /// their cost is an upper bound for some models, and that error must not change how text
+    /// is counted.
     pub(super) fn emit_request_measurement(
         &self,
+        reply: &Message,
         request: &ChatRequest,
         provider: ProviderKind,
         usage: &TokenUsage,
     ) {
-        if usage.input_tokens == 0 {
+        let has_images = request
+            .messages
+            .iter()
+            .flat_map(|message| &message.attachments)
+            .any(|attachment| attachment.kind == AttachmentKind::Image);
+        if usage.input_tokens == 0 || has_images {
             return;
         }
-        let rule = ImageTokenRule::for_model(provider, &request.model);
         let history_tokens = request.messages.iter().fold(0usize, |total, message| {
-            total.saturating_add(estimate_message_tokens_for(message, rule))
+            total.saturating_add(estimate_message_tokens(message))
         });
         let contents = RequestContents {
             system_prompt: request.params.system_prompt.as_deref(),
@@ -74,6 +81,8 @@ impl EngineState {
             ..RequestContents::default()
         };
         self.emit(CoreEvent::TokensMeasured(TokenMeasurement::Request {
+            conversation_id: reply.conversation_id,
+            message_id: reply.id,
             provider,
             model_id: request.model.clone(),
             estimated_tokens: contents.breakdown().total(),
@@ -84,7 +93,7 @@ impl EngineState {
 
 #[cfg(test)]
 mod tests {
-    use shale_core::{AttachmentId, AttachmentKind, Conversation, ConversationTree, Message};
+    use shale_core::{AttachmentId, Conversation, ConversationId, ConversationTree};
 
     use super::super::tests::test_engine_state;
     use super::*;
@@ -131,5 +140,51 @@ mod tests {
         assert!(events.try_recv().is_err());
         // The damaged image is remembered too, so it is not read again.
         assert_eq!(state.image_sizes.lock().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn only_requests_without_images_are_measured() {
+        let (state, mut events) = test_engine_state();
+        let conversation_id = ConversationId::new();
+        let mut question = Message::user(conversation_id, None, "What is wrong here?");
+        let reply = Message::assistant(
+            conversation_id,
+            Some(question.id),
+            ProviderKind::OpenRouter,
+            "a-model",
+            "",
+            shale_core::MessageStatus::Streaming,
+        );
+        let usage = TokenUsage {
+            input_tokens: 2_000,
+            ..TokenUsage::default()
+        };
+        let measure = |question: &Message| {
+            let request = ChatRequest::new(
+                "a-model",
+                vec![question.clone()],
+                shale_core::ModelParams::default(),
+            );
+            state.emit_request_measurement(&reply, &request, ProviderKind::OpenRouter, &usage);
+        };
+
+        measure(&question);
+        assert!(matches!(
+            events.try_recv().unwrap(),
+            CoreEvent::TokensMeasured(TokenMeasurement::Request { message_id, .. })
+                if message_id == reply.id
+        ));
+
+        question.attachments.push(Attachment {
+            id: AttachmentId::new(),
+            name: "shot.png".into(),
+            mime_type: "image/png".into(),
+            kind: AttachmentKind::Image,
+            size_bytes: 1,
+            path: None,
+            data_base64: Some("AAAA".into()),
+        });
+        measure(&question);
+        assert!(events.try_recv().is_err());
     }
 }

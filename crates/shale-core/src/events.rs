@@ -803,8 +803,12 @@ pub enum TokenMeasurement {
     },
     /// Estimated cost of all tool definitions. Sent before [`CoreEvent::McpServersUpdated`].
     ToolSchemas { tokens: usize },
-    /// Estimate of a finished request next to the input tokens the provider reported for it.
+    /// Estimate of a finished request without images next to the input tokens the provider
+    /// reported for it.
     Request {
+        conversation_id: ConversationId,
+        /// The assistant message that the request produced.
+        message_id: MessageId,
         provider: ProviderKind,
         model_id: String,
         estimated_tokens: usize,

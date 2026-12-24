@@ -3672,12 +3672,14 @@ impl ShaleRootView {
                         continue;
                     };
                     let id = AttachmentId::new();
-                    let size = parse_image_dimensions(&img.bytes);
-                    if let Some((width, height)) = size {
-                        self.state
-                            .record_image_size(id, shale_core::ImageSize { width, height });
+                    // Looks only at the header bytes of the picture already in memory.
+                    let size = shale_core::ImageSize::from_bytes(&img.bytes);
+                    if let Some(size) = size {
+                        self.state.record_image_size(id, size);
                     }
-                    let dims = size.map(|(w, h)| format!("-{w}x{h}")).unwrap_or_default();
+                    let dims = size
+                        .map(|size| format!("-{}x{}", size.width, size.height))
+                        .unwrap_or_default();
                     let name = format!("pasted-image{dims}.{ext}");
                     let size_bytes = img.bytes.len() as u64;
                     let data_base64 = encode_base64(&img.bytes);
@@ -6328,27 +6330,6 @@ pub(crate) fn estimate_in_chat_match_offset_px(msg: &Message, m: InChatFindMatch
     } else {
         px(estimated_px - TOP_LEAD_IN_PX)
     }
-}
-
-/// Extracts pixel `(width, height)` from PNG IHDR or GIF headers without any I/O or image decoder crate.
-fn parse_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
-    // PNG: 8-byte signature + 4-byte length + "IHDR" + 4-byte width + 4-byte height
-    if bytes.len() >= 24 && bytes.starts_with(&[0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A]) {
-        let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
-        let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
-        if w > 0 && h > 0 {
-            return Some((w, h));
-        }
-    }
-    // GIF: "GIF87a" or "GIF89a" + 2-byte LE width + 2-byte LE height
-    if bytes.len() >= 10 && (bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a")) {
-        let w = u32::from(u16::from_le_bytes([bytes[6], bytes[7]]));
-        let h = u32::from(u16::from_le_bytes([bytes[8], bytes[9]]));
-        if w > 0 && h > 0 {
-            return Some((w, h));
-        }
-    }
-    None
 }
 
 /// Converts a UTF-8 byte offset in `text` into a 0-based `(line, char_col)` [`gpui_kit::component::input::Position`].

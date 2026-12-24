@@ -10,6 +10,7 @@ use std::collections::HashSet;
 use serde::{Deserialize, Serialize};
 
 use crate::ids::MessageId;
+use crate::image_tokens::{bare_model_name, model_version};
 use crate::provider::ProviderKind;
 use crate::text::{grapheme_count, truncate_graphemes};
 use crate::tokens::{
@@ -38,6 +39,9 @@ const MIN_CALIBRATION_TOKENS: usize = 1_000;
 
 /// Default utilization percentage at which UI surfaces a branch-compaction chip.
 pub const DEFAULT_COMPACTION_SUGGEST_PCT: f64 = 85.0;
+
+/// Expected size of the summary that replaces the history of a compacted branch.
+const COMPACTION_SUMMARY_TOKENS: usize = 512;
 
 /// Maximum length, in user-perceived characters (grapheme clusters) and including the
 /// ellipsis, of every conversation title Shale derives: heuristic, LLM-written, or imported.
@@ -102,20 +106,6 @@ impl ContextBudgetBreakdown {
             .saturating_add(self.tools_tokens)
             .saturating_add(self.retrieval_tokens)
     }
-
-    /// Multiplies every component by a factor from [`calibration_factor`].
-    #[must_use]
-    pub fn scaled(self, factor: f64) -> Self {
-        let scale = |tokens: usize| (tokens as f64 * factor).round() as usize;
-        Self {
-            system_tokens: scale(self.system_tokens),
-            history_tokens: scale(self.history_tokens),
-            attachment_tokens: scale(self.attachment_tokens),
-            draft_tokens: scale(self.draft_tokens),
-            tools_tokens: scale(self.tools_tokens),
-            retrieval_tokens: scale(self.retrieval_tokens),
-        }
-    }
 }
 
 /// Everything a request carries. The composer gauge fills it with the next request, and the
@@ -165,14 +155,18 @@ impl RequestContents<'_> {
 /// Output tokens that a request reserves in the context window.
 ///
 /// Anthropic requires `max_tokens`, so Shale sends the model's maximum when the user set no
-/// limit. Other providers get a limit only when the user set one.
+/// limit. Other providers get a limit only when the user set one. Gemini 2.5 and 3 reserve
+/// nothing, because they count input and output against separate limits
+/// (<https://aistudio.google.com/docs/tokens>) and their input limit is stored as the window.
 #[must_use]
 pub fn reserved_output_tokens(
     provider: ProviderKind,
+    model_id: &str,
     max_tokens: Option<u32>,
     model_max_output: u32,
 ) -> usize {
     let requested = match max_tokens {
+        Some(_) if has_separate_output_budget(model_id) => return 0,
         Some(limit) => limit.max(1),
         None if provider == ProviderKind::Anthropic => model_max_output,
         None => return 0,
@@ -185,24 +179,130 @@ pub fn reserved_output_tokens(
     reserved as usize
 }
 
-/// Ratio between the input tokens a provider reported and Shale's estimate of that request.
+fn has_separate_output_budget(model_id: &str) -> bool {
+    bare_model_name(model_id)
+        .split_once("gemini")
+        .and_then(|(_, version)| model_version(version))
+        .is_some_and(|version| ((2, 5)..(4, 0)).contains(&version))
+}
+
+/// Largest prompt that OpenAI accepts for a model, which is lower than its context window.
 ///
-/// Returns `None` for requests too small to compare. The ratio is limited to 0.5 to 2.0, so
-/// one odd report cannot make the gauge useless. Runtimes that may run locally can only
-/// raise the estimate, because they report fewer tokens when they cut the prompt or reuse
-/// a cached one.
+/// The model name decides, so the limit also applies behind OpenRouter and other gateways.
+/// Returns `None` when the window is the only known limit.
 #[must_use]
-pub fn calibration_factor(
-    provider: ProviderKind,
-    estimated_tokens: usize,
-    reported_input_tokens: u64,
-) -> Option<f64> {
-    if estimated_tokens < MIN_CALIBRATION_TOKENS || reported_input_tokens == 0 {
-        return None;
+pub fn max_input_tokens(model_id: &str) -> Option<usize> {
+    // "Maximum input tokens" on https://developers.openai.com/api/docs/models/<id>.md, read on
+    // 2026-12-24. The first matching prefix wins.
+    const LIMITS: &[(&str, usize)] = &[
+        // gpt-6-astra, gpt-6-sol, gpt-6-luna, gpt-6.1-terra, gpt-6.2-sol, gpt-6.3-astra
+        ("gpt-6", 922_000),
+        ("gpt-5.6", 922_000),
+        // The pages of gpt-5.5 and gpt-5.4 list no maximum input. They have the same window
+        // and output limit as gpt-5.6, so the same maximum is assumed.
+        ("gpt-5.5", 922_000),
+        ("gpt-5.4-mini", 272_000),
+        ("gpt-5.4-nano", 272_000),
+        ("gpt-5.4", 922_000),
+        // gpt-5, gpt-5-mini, gpt-5-nano. Assumed for gpt-5.1 and gpt-5.2, whose pages list
+        // the same window and output limit but no maximum input.
+        ("gpt-5", 272_000),
+    ];
+    let name = bare_model_name(model_id);
+    // gpt-5-chat-latest and its successors have a window of 128,000 tokens, less than the
+    // maximum input on their pages and than the window Shale assumes for gpt-5 models.
+    if name.starts_with("gpt-5") && name.contains("-chat") {
+        return Some(128_000);
     }
-    let may_underreport = provider.is_local() || provider == ProviderKind::OpenAiCompatible;
-    let lowest = if may_underreport { 1.0 } else { 0.5 };
-    Some((reported_input_tokens as f64 / estimated_tokens as f64).clamp(lowest, 2.0))
+    LIMITS
+        .iter()
+        .find(|(prefix, _)| name.starts_with(prefix))
+        .map(|&(_, limit)| limit)
+}
+
+/// How the input tokens that a provider reported compare with Shale's estimate of the same
+/// text-only request.
+///
+/// Pictures must stay out of the measured request and out of the corrected estimate: their
+/// rules are upper bounds for some models, and that error says nothing about text.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct TokenCalibration {
+    ratio: f64,
+    measured_tokens: usize,
+}
+
+impl TokenCalibration {
+    /// Returns `None` for requests too small to compare.
+    ///
+    /// Runtimes that may run locally can only raise the estimate, because they report fewer
+    /// tokens when they cut the prompt or reuse a cached one.
+    #[must_use]
+    pub fn new(
+        provider: ProviderKind,
+        estimated_tokens: usize,
+        reported_input_tokens: u64,
+    ) -> Option<Self> {
+        if estimated_tokens < MIN_CALIBRATION_TOKENS || reported_input_tokens == 0 {
+            return None;
+        }
+        let may_underreport = provider.is_local() || provider == ProviderKind::OpenAiCompatible;
+        let lowest = if may_underreport { 1.0 } else { 0.5 };
+        Some(Self {
+            ratio: (reported_input_tokens as f64 / estimated_tokens as f64).max(lowest),
+            measured_tokens: estimated_tokens,
+        })
+    }
+
+    /// Factor for text that the provider has not counted yet, such as a draft or a pasted log.
+    ///
+    /// It only raises the estimate, so a chat of prose cannot shrink a log, and by at most
+    /// 2.0, so one odd report cannot make the gauge useless.
+    #[must_use]
+    pub fn new_text_factor(&self) -> f64 {
+        self.ratio.clamp(1.0, 2.0)
+    }
+
+    /// Corrects the estimated text of the next request.
+    ///
+    /// `repeats_measured_request` says that the next request continues the measured one. Then
+    /// the ratio applies in full to as many tokens as the provider has already counted, so
+    /// the result never falls below its count.
+    #[must_use]
+    pub fn correct(
+        &self,
+        text: ContextBudgetBreakdown,
+        repeats_measured_request: bool,
+    ) -> ContextBudgetBreakdown {
+        let repeated = text
+            .system_tokens
+            .saturating_add(text.history_tokens)
+            .saturating_add(text.tools_tokens);
+        let counted = if repeats_measured_request {
+            repeated.min(self.measured_tokens)
+        } else {
+            0
+        };
+        let new_text = self.new_text_factor();
+        let repeated_factor = if repeated == 0 {
+            1.0
+        } else {
+            (counted as f64 * self.ratio + (repeated - counted) as f64 * new_text) / repeated as f64
+        };
+        ContextBudgetBreakdown {
+            system_tokens: scale_tokens(text.system_tokens, repeated_factor),
+            history_tokens: scale_tokens(text.history_tokens, repeated_factor),
+            tools_tokens: scale_tokens(text.tools_tokens, repeated_factor),
+            attachment_tokens: scale_tokens(text.attachment_tokens, new_text),
+            draft_tokens: scale_tokens(text.draft_tokens, new_text),
+            retrieval_tokens: scale_tokens(text.retrieval_tokens, new_text),
+        }
+    }
+}
+
+/// Multiplies an estimate by a factor from [`TokenCalibration`].
+#[must_use]
+pub fn scale_tokens(tokens: usize, factor: f64) -> usize {
+    (tokens as f64 * factor).round() as usize
 }
 
 /// Live context-window budget snapshot for the composer gauge and inspector telemetry.
@@ -210,7 +310,8 @@ pub fn calibration_factor(
 pub struct ContextWindowBudget {
     /// Total estimated tokens for the next turn.
     pub used_tokens: usize,
-    /// Tokens the prompt may use: the model's context window minus `reserved_output_tokens`.
+    /// Tokens the prompt may use: the model's context window minus `reserved_output_tokens`,
+    /// or the largest prompt the provider accepts when that is less.
     pub limit_tokens: usize,
     /// Part of the context window set aside for the reply.
     #[serde(default)]
@@ -291,17 +392,19 @@ impl ContextWindowBudget {
     }
 
     /// Constructs a [`ContextWindowBudget`] for a request that reserves part of the model's
-    /// `context_window` for its output.
+    /// `context_window` for its output. `max_input_tokens` is the largest prompt that the
+    /// provider accepts, when it documents one ([`max_input_tokens`]).
     #[must_use]
     pub fn for_request(
         breakdown: ContextBudgetBreakdown,
         context_window: usize,
         reserved_output_tokens: usize,
+        max_input_tokens: Option<usize>,
     ) -> Self {
         let reserved_output_tokens = reserved_output_tokens.min(context_window);
         let mut budget = Self::from_breakdown(
             breakdown,
-            context_window - reserved_output_tokens,
+            (context_window - reserved_output_tokens).min(max_input_tokens.unwrap_or(usize::MAX)),
             BudgetThresholds::default(),
         );
         budget.reserved_output_tokens = reserved_output_tokens;
@@ -319,10 +422,24 @@ impl ContextWindowBudget {
         self.used_tokens > self.limit_tokens
     }
 
-    /// Returns `true` when branch compaction should be surfaced to the user (`>= 85%` or over limit).
+    /// Returns `true` when branch compaction should be surfaced to the user: the prompt fills
+    /// at least 85% of the limit, and replacing the history by a summary would help.
+    ///
+    /// Compaction cannot shrink tools, the system prompt, or the draft. It helps when it
+    /// brings the prompt below 85%, makes a prompt fit that is over the limit, or when the
+    /// history alone fills 85%, so that nothing else can solve the problem.
     #[must_use]
     pub fn should_suggest_compaction(&self) -> bool {
-        self.is_over_budget() || self.utilization_pct >= DEFAULT_COMPACTION_SUGGEST_PCT
+        let is_nearly_full = |used_tokens: usize| {
+            used_tokens as f64 * 100.0 >= self.limit_tokens as f64 * DEFAULT_COMPACTION_SUGGEST_PCT
+        };
+        let history = self.breakdown.history_tokens;
+        let after_compaction =
+            self.used_tokens.saturating_sub(history) + history.min(COMPACTION_SUMMARY_TOKENS);
+        let makes_it_fit = self.is_over_budget() && after_compaction <= self.limit_tokens;
+        is_nearly_full(self.used_tokens)
+            && after_compaction < self.used_tokens
+            && (!is_nearly_full(after_compaction) || makes_it_fit || is_nearly_full(history))
     }
 }
 
@@ -436,7 +553,7 @@ impl Default for CompactionConfig {
         Self {
             keep_recent_turns: 6,
             target_utilization_pct: 50.0,
-            summary_token_reserve: 512,
+            summary_token_reserve: COMPACTION_SUMMARY_TOKENS,
             min_compact_messages: 2,
         }
     }

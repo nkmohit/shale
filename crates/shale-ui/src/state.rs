@@ -31,7 +31,7 @@ use shale_core::{
     normalize_lowercase_char, reserved_output_tokens,
 };
 
-use crate::context_gauge::{ContextGauge, NextRequest};
+use crate::context_gauge::{ContextGauge, NextRequest, NextTurnEstimate};
 
 pub use shale_core::SendMode;
 
@@ -4392,24 +4392,11 @@ impl ShaleUiState {
     /// Computes live estimated tokens for the composer draft plus all attached files/images.
     #[must_use]
     pub fn composer_token_estimate(&self, draft_text: &str) -> usize {
-        let draft_tokens = estimate_tokens(draft_text);
-        let attachment_tokens: usize = self
-            .composer_attachments
-            .iter()
-            .map(|attachment| self.attachment_tokens(attachment))
-            .sum();
-        draft_tokens.saturating_add(attachment_tokens)
+        self.next_turn_estimate(draft_text).draft_readout_tokens
     }
 
     fn image_token_rule(&self) -> ImageTokenRule {
         ImageTokenRule::for_model(self.active_provider, &self.active_model_id)
-    }
-
-    /// Estimated tokens of one staged attachment on the active model.
-    #[must_use]
-    pub fn attachment_tokens(&self, attachment: &Attachment) -> usize {
-        self.context_gauge
-            .attachment_tokens(attachment, self.image_token_rule())
     }
 
     /// Records the size of an image that the UI itself created, such as a pasted one.
@@ -4658,11 +4645,17 @@ impl ShaleUiState {
     /// system prompt (`model_params.system_prompt` with fallback to the active preset),
     /// the `O(1)` cached active conversation path token sum, staged draft attachments,
     /// current composer `draft_text`, MCP tool definitions, and knowledge passages, measured
-    /// against the context window minus the output the request reserves.
+    /// against the context window minus the output the request reserves, or against the
+    /// largest prompt the provider accepts when that is less.
     ///
     /// Repeated calls with unchanged inputs return the previous result.
     #[must_use]
     pub fn next_turn_context_budget(&self, draft_text: &str) -> ContextWindowBudget {
+        self.next_turn_estimate(draft_text).budget
+    }
+
+    /// Every token count that the composer and the inspector show for the next request.
+    pub(crate) fn next_turn_estimate(&self, draft_text: &str) -> Arc<NextTurnEstimate> {
         let system_prompt = self
             .model_params
             .system_prompt
@@ -4677,12 +4670,15 @@ impl ShaleUiState {
         self.ensure_active_path_cache();
         let path_cache = self.active_path_cache.borrow();
 
-        self.context_gauge.budget(&NextRequest {
+        self.context_gauge.estimate(&NextRequest {
+            conversation_id: path_cache.conversation_id,
+            path_rows: &path_cache.row_index_by_id,
             provider: self.active_provider,
             model_id: &self.active_model_id,
             context_window: model.map_or(200_000, |m| m.context_window as usize),
             reserved_output_tokens: reserved_output_tokens(
                 self.active_provider,
+                &self.active_model_id,
                 self.model_params.max_tokens,
                 model.map_or(0, |m| m.max_output_tokens),
             ),
@@ -10169,6 +10165,8 @@ mod tests {
 
         // The provider counted a quarter more than the estimate.
         state.apply_core_event(CoreEvent::TokensMeasured(TokenMeasurement::Request {
+            conversation_id: ConversationId::new(),
+            message_id: MessageId::new(),
             provider: ProviderKind::OpenAi,
             model_id: "gpt-4o".into(),
             estimated_tokens: 10_000,
@@ -10183,6 +10181,118 @@ mod tests {
         state.select_model(ProviderKind::Anthropic, "claude-opus-5-6");
         assert!(state.active_history_tokens() > on_openai + 3_000);
         assert_eq!(state.active_path_cache_rebuilds(), rebuilds);
+    }
+
+    #[test]
+    fn a_picture_or_a_cheap_reply_does_not_shrink_a_large_paste() {
+        const MODEL: &str = "mistralai/mistral-small-3.2-24b-instruct";
+        let provider = ProviderKind::OpenRouter;
+        let mut state = ShaleUiState::default();
+        state.select_model(provider, MODEL);
+        state.model_params = ModelParams::default();
+        state.models = vec![ModelInfo {
+            id: MODEL.into(),
+            provider_kind: provider,
+            display_name: MODEL.into(),
+            context_window: 131_072,
+            max_output_tokens: 16_384,
+            supports_vision: true,
+            supports_tools: true,
+            supports_reasoning: false,
+            pricing: None,
+        }];
+        let conversation = Conversation::new("Log");
+        let conversation_id = conversation.id;
+        let question = Message::user(conversation_id, None, "word ".repeat(4_000));
+        let reply = Message::assistant(
+            conversation_id,
+            Some(question.id),
+            provider,
+            MODEL,
+            "Done.",
+            MessageStatus::Complete,
+        );
+        let reply_id = reply.id;
+        state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(
+                ConversationTree::from_messages(conversation, vec![question, reply]).expect("tree"),
+            ),
+        });
+        let estimated_tokens = state.next_turn_context_budget("").used_tokens;
+        let measured = |message_id| {
+            CoreEvent::TokensMeasured(TokenMeasurement::Request {
+                conversation_id,
+                message_id,
+                provider,
+                model_id: MODEL.into(),
+                estimated_tokens,
+                reported_input_tokens: estimated_tokens as u64 / 2,
+            })
+        };
+
+        // Measured on another branch: this path was never counted, so nothing is lowered.
+        state.apply_core_event(measured(MessageId::new()));
+        assert_eq!(
+            state.next_turn_context_budget("").used_tokens,
+            estimated_tokens
+        );
+
+        state.apply_core_event(measured(reply_id));
+        let lowered = state.next_turn_context_budget("").used_tokens;
+        assert!(lowered.abs_diff(estimated_tokens / 2) <= 2, "{lowered}");
+
+        // The pasted log is new text. It must not be halved too.
+        let log = "word ".repeat(140_000);
+        let log_tokens = shale_core::estimate_tokens(&log);
+        let with_log = state.next_turn_context_budget(&log);
+        assert!(with_log.breakdown.draft_tokens >= log_tokens);
+        assert_eq!(with_log.status, BudgetStatus::Critical);
+    }
+
+    #[test]
+    fn chips_and_readout_agree_with_the_gauge() {
+        let mut state = ShaleUiState::default();
+        state.select_model(ProviderKind::OpenAi, "gpt-4o");
+        let attachment = |kind, mime_type: &str, data: String| Attachment {
+            id: AttachmentId::new(),
+            name: "attached".into(),
+            mime_type: mime_type.into(),
+            kind,
+            size_bytes: 1,
+            path: None,
+            data_base64: Some(data),
+        };
+        let log = shale_core::encode_base64("one line of a log file\n".repeat(500).as_bytes());
+        state.composer_attachments = vec![
+            attachment(AttachmentKind::TextSnippet, "text/plain", log),
+            attachment(AttachmentKind::Image, "image/png", "AAAA".into()),
+        ];
+        let before = state.next_turn_estimate("Why does this fail?");
+        state.apply_core_event(CoreEvent::TokensMeasured(TokenMeasurement::Request {
+            conversation_id: ConversationId::new(),
+            message_id: MessageId::new(),
+            provider: ProviderKind::OpenAi,
+            model_id: "gpt-4o".into(),
+            estimated_tokens: 10_000,
+            reported_input_tokens: 15_000,
+        }));
+        let after = state.next_turn_estimate("Why does this fail?");
+
+        assert_eq!(after.attachment_tokens.len(), 2);
+        assert!(after.attachment_tokens[0].abs_diff(before.attachment_tokens[0] * 3 / 2) <= 1);
+        // The cost of a picture follows its own rule and not the ratio learned from text.
+        assert_eq!(after.attachment_tokens[1], before.attachment_tokens[1]);
+        let breakdown = after.budget.breakdown;
+        assert_eq!(
+            after.attachment_tokens.iter().sum::<usize>(),
+            breakdown.attachment_tokens
+        );
+        let framing = breakdown.draft_tokens + breakdown.attachment_tokens
+            - state.composer_token_estimate("Why does this fail?");
+        assert!((5..=7).contains(&framing), "{framing}");
+
+        state.composer_attachments.clear();
+        assert_eq!(state.composer_token_estimate(""), 0);
     }
 
     /// Loads a two-message thread whose assistant reply is mid-stream with the given text.

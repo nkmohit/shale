@@ -9,6 +9,10 @@
 //! - OpenAI: <https://developers.openai.com/api/docs/guides/images-vision>
 //! - Google: <https://ai.google.dev/gemini-api/docs/image-understanding> and
 //!   <https://ai.google.dev/gemini-api/docs/media-resolution>
+//! - Gemma: <https://gemma.ai/models/gemma-3/>,
+//!   <https://ai.google.dev/gemma/docs/gemma-3n/model_card>, and
+//!   <https://ai.google.dev/gemma/docs/core/model_card_4>
+//! - Mistral: <https://docs.mistral.ai/capabilities/vision/>
 //!
 //! Shale sends no `detail` (OpenAI) or `media_resolution` (Google), so the defaults apply.
 
@@ -150,7 +154,9 @@ pub enum ImageTokenRule {
     OpenAiTiles { base: u32, per_tile: u32 },
     /// Gemini before version 3: 258 tokens per tile.
     GeminiTiles,
-    /// Gemini 3 and later: the same cost for every image.
+    /// Pixtral: 16 px patches after a resize to at most 1,024 px.
+    PixtralPatches,
+    /// Gemini 3 and later, and Gemma: the same cost for every image.
     Flat(u32),
 }
 
@@ -170,6 +176,12 @@ const CLAUDE_HIGH_RESOLUTION: ImageTokenRule = ImageTokenRule::ClaudePatches {
     max_tokens: 4_784,
 };
 
+/// Mistral publishes `w * h / 784`, which is 28 px patches, with at most 1,540 px per side.
+const MISTRAL: ImageTokenRule = ImageTokenRule::ClaudePatches {
+    max_edge: 1_540,
+    max_tokens: 3_025,
+};
+
 const CLAUDE_STANDARD: ImageTokenRule = ImageTokenRule::ClaudePatches {
     max_edge: 1_568,
     max_tokens: 1_568,
@@ -182,8 +194,8 @@ impl ImageTokenRule {
     /// serve the same models under names such as `anthropic/claude-opus-4.7`.
     #[must_use]
     pub fn for_model(provider: ProviderKind, model_id: &str) -> Self {
-        let lower = model_id.to_ascii_lowercase();
-        let name = lower.rsplit('/').next().unwrap_or(&lower);
+        let name = bare_model_name(model_id);
+        let name = name.as_str();
 
         if let Some((_, version)) = name.split_once("claude") {
             // Higher limits start with Claude 4.7. A name without a version is a new preview.
@@ -199,6 +211,28 @@ impl ImageTokenRule {
             } else {
                 Self::GeminiTiles
             };
+        }
+        if let Some((_, version)) = name.split_once("gemma") {
+            match model_version(version) {
+                Some((3, _)) => return Self::Flat(256),
+                // The largest budget a server can choose. The default is not documented.
+                Some((4, _)) => return Self::Flat(1_120),
+                _ => {}
+            }
+        }
+        if name.contains("pixtral") {
+            return Self::PixtralPatches;
+        }
+        if [
+            "mistral-small",
+            "mistral-medium",
+            "mistral-large",
+            "ministral",
+        ]
+        .iter()
+        .any(|family| name.contains(family))
+        {
+            return MISTRAL;
         }
         openai_rule(name).unwrap_or(if provider == ProviderKind::OpenAi {
             OPENAI_NEWEST
@@ -245,6 +279,10 @@ impl ImageTokenRule {
                     let crop_unit = (f64::from(width.min(height)) / 1.5).floor().max(256.0);
                     cells(f64::from(width), f64::from(height), crop_unit) * 258
                 }
+            }
+            Self::PixtralPatches => {
+                let (w, h) = fit_within(f64::from(width), f64::from(height), 1_024);
+                cells(w, h, 16.0)
             }
             Self::Flat(tokens) => u64::from(tokens),
         };
@@ -302,8 +340,14 @@ const fn tiles(base: u32, per_tile: u32) -> ImageTokenRule {
     ImageTokenRule::OpenAiTiles { base, per_tile }
 }
 
+/// Lowercase model name without the vendor that gateways put in front of it.
+pub(crate) fn bare_model_name(model_id: &str) -> String {
+    let name = model_id.rsplit('/').next().unwrap_or(model_id);
+    name.to_ascii_lowercase()
+}
+
 /// First two numbers in a model name, skipping dates: `-opus-4-20250514` is `(4, 0)`.
-fn model_version(name: &str) -> Option<(u32, u32)> {
+pub(crate) fn model_version(name: &str) -> Option<(u32, u32)> {
     let mut numbers = name
         .split(|c: char| !c.is_ascii_digit())
         .filter_map(|part| part.parse::<u32>().ok())
@@ -479,6 +523,31 @@ mod tests {
         assert_eq!(google("gemini-2.5-flash", 4_000, 10), 16 * 258);
         assert_eq!(google("gemini-3-pro-preview", 960, 540), 1_120);
         assert_eq!(google("gemini-flash-latest", 200, 200), 1_120);
+    }
+
+    #[test]
+    fn gemma_costs_match_the_model_cards() {
+        for (provider, model) in [
+            (ProviderKind::Ollama, "gemma3:4b"),
+            (ProviderKind::LmStudio, "google/gemma-3-12b"),
+            (ProviderKind::OpenRouter, "google/gemma-3-27b-it"),
+            (ProviderKind::Ollama, "gemma3n:e4b"),
+        ] {
+            assert_eq!(tokens(provider, model, 2_560, 1_600), 256, "{model}");
+        }
+        let gemma_4 = tokens(ProviderKind::Ollama, "gemma4:31b", 2_560, 1_600);
+        assert_eq!(gemma_4, 1_120);
+    }
+
+    #[test]
+    fn mistral_costs_match_the_published_formulas() {
+        let mistral = |model, w, h| tokens(ProviderKind::OpenAiCompatible, model, w, h);
+        assert_eq!(mistral("mistral-small-latest", 1_540, 1_540), 3_025);
+        assert_eq!(mistral("mistral-large-2512", 4_000, 4_000), 3_025);
+        let screenshot = mistral("mistralai/mistral-small-3.2-24b-instruct", 2_560, 1_600);
+        assert!((1_880..=1_930).contains(&screenshot), "{screenshot}");
+        assert_eq!(mistral("pixtral-12b", 1_024, 1_024), 4_096);
+        assert_eq!(mistral("pixtral-large-latest", 4_096, 4_096), 4_096);
     }
 
     #[test]
