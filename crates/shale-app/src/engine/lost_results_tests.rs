@@ -29,7 +29,7 @@ const REPLY: &str = "The whole answer, including its end.";
 /// An engine on a database file, so that a second connection can make storage fail.
 struct Fixture {
     state: Arc<EngineState>,
-    events: mpsc::UnboundedReceiver<CoreEvent>,
+    events: crate::event_channel::CoreEventReceiver,
     dir: TempDir,
 }
 

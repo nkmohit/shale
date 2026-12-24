@@ -21,7 +21,8 @@ use super::*;
 
 pub(super) async fn run_engine_loop(
     state: Arc<EngineState>,
-    mut cmd_rx: mpsc::UnboundedReceiver<WindowCommand>,
+    mut cmd_rx: mpsc::Receiver<WindowCommand>,
+    refused_tx: watch::Sender<RefusedCommands>,
     startup_max_seq: Option<i64>,
 ) {
     if state.shutdown.is_cancelled() {
@@ -32,6 +33,7 @@ pub(super) async fn run_engine_loop(
     }
 
     let bootstrap_tasks = spawn_bootstrap(&state, startup_max_seq);
+    let mut announced_refusals = 0;
 
     loop {
         tokio::select! {
@@ -42,6 +44,10 @@ pub(super) async fn run_engine_loop(
                     break;
                 };
                 dispatch_command(&state, cmd);
+                // Only now can the windows send what they need to recover.
+                if cmd_rx.is_empty() {
+                    announce_refused_commands(&state, &refused_tx, &mut announced_refusals);
+                }
             }
         }
     }
@@ -57,10 +63,7 @@ pub(super) async fn run_engine_loop(
 }
 
 /// Saves what the user sent or typed right before quitting. Drops all other commands.
-fn take_in_last_commands(
-    state: &Arc<EngineState>,
-    cmd_rx: &mut mpsc::UnboundedReceiver<WindowCommand>,
-) {
+fn take_in_last_commands(state: &Arc<EngineState>, cmd_rx: &mut mpsc::Receiver<WindowCommand>) {
     cmd_rx.close();
     while let Ok(cmd) = cmd_rx.try_recv() {
         match cmd.command {
@@ -72,6 +75,35 @@ fn take_in_last_commands(
             | AppCommand::AddDraftAttachment { .. }) => state.queue_draft_command(command),
             _ => {}
         }
+    }
+}
+
+/// Tells the windows about commands that were refused since the last call, if any.
+fn announce_refused_commands(
+    state: &EngineState,
+    refused_tx: &watch::Sender<RefusedCommands>,
+    announced: &mut u64,
+) {
+    let mut creations = Vec::new();
+    let has_new = refused_tx.send_if_modified(|refused| {
+        creations = std::mem::take(&mut refused.creations);
+        let has_new = refused.total != *announced;
+        *announced = refused.total;
+        has_new
+    });
+    for request_id in creations {
+        // The window that waits for the conversation gives a first message back to the user.
+        state.emit(CoreEvent::ConversationCreateFailed {
+            request_id: Some(request_id),
+            error: "Shale was too busy to create the conversation.".into(),
+        });
+    }
+    if has_new {
+        state.notify(
+            NotificationLevel::Error,
+            "Action Not Carried Out",
+            "Shale was too busy to accept your last action. Please check the result and try again.",
+        );
     }
 }
 

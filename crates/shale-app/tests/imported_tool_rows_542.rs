@@ -19,7 +19,7 @@ const FOLLOW_UP: &str = "What did the tools report?";
 
 async fn recv_until<T>(
     what: &str,
-    rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
+    rx: &mut shale_app::CoreEventReceiver,
     mut pred: impl FnMut(CoreEvent) -> Option<T>,
 ) -> T {
     tokio::time::timeout(Duration::from_secs(20), async {

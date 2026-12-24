@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::Duration;
 
 use serde_json::Value;
-use shale_app::{EngineConfig, ShaleEngine, ToolOutputBudget};
+use shale_app::{CoreEventReceiver, EngineConfig, ShaleEngine, ToolOutputBudget};
 use shale_core::{
     AppCommand, ConversationId, CoreEvent, McpServerConfig, McpServerStatus, McpTransport,
     MessageStatus, ModelParams, ProviderConfig, ProviderKind, SecretKey, TokenMeasurement,
@@ -17,13 +17,9 @@ use shale_mcp::TOOL_OUTPUT_OMITTED_PREFIX;
 use shale_store::{MemorySecretStore, Store};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::Mutex;
 
-async fn recv_until<F, T>(
-    rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
-    timeout: Duration,
-    mut pred: F,
-) -> T
+async fn recv_until<F, T>(rx: &mut CoreEventReceiver, timeout: Duration, mut pred: F) -> T
 where
     F: FnMut(CoreEvent) -> Option<T>,
 {
@@ -39,7 +35,7 @@ where
     .expect("timed out waiting for expected CoreEvent")
 }
 
-async fn wait_bootstrap(rx: &mut mpsc::UnboundedReceiver<CoreEvent>) {
+async fn wait_bootstrap(rx: &mut CoreEventReceiver) {
     let mut got_convs = false;
     let mut got_providers = false;
     let mut got_cost = false;

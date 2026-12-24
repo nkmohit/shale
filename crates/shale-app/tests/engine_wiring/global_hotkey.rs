@@ -6,7 +6,7 @@ use shale_app::{
 };
 use shale_core::{GlobalHotkeyState, GlobalHotkeyStatus};
 
-async fn next_hotkey_status(rx: &mut mpsc::UnboundedReceiver<CoreEvent>) -> GlobalHotkeyStatus {
+async fn next_hotkey_status(rx: &mut CoreEventReceiver) -> GlobalHotkeyStatus {
     recv_until(rx, Duration::from_secs(5), |ev| match ev {
         CoreEvent::GlobalHotkeyStatusUpdated { status } => Some(status),
         _ => None,

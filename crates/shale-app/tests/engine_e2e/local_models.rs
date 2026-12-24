@@ -97,7 +97,7 @@ async fn spawn_mock_ollama(
 
 struct TestEngine {
     handle: shale_app::EngineHandle,
-    rx: mpsc::UnboundedReceiver<CoreEvent>,
+    rx: shale_app::CoreEventReceiver,
     store: Arc<Store>,
     /// The latest [`CoreEvent::ToolRefusalsUpdated`] seen by [`Self::send`].
     refused_models: Vec<String>,

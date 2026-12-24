@@ -1887,7 +1887,7 @@ mod folder_change_tests {
     use std::path::Path;
     use std::sync::mpsc as std_mpsc;
 
-    use tokio::sync::{mpsc::UnboundedReceiver, oneshot};
+    use tokio::sync::oneshot;
 
     use super::super::tests::test_engine_state;
     use super::*;
@@ -1901,7 +1901,7 @@ mod folder_change_tests {
     }
 
     async fn next_event<T>(
-        rx: &mut UnboundedReceiver<CoreEvent>,
+        rx: &mut crate::event_channel::CoreEventReceiver,
         mut pick: impl FnMut(CoreEvent) -> Option<T>,
     ) -> T {
         in_time(async {

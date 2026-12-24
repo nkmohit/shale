@@ -116,7 +116,7 @@ async fn engine_with_one_turn(
     base_url: String,
 ) -> (
     shale_app::EngineHandle,
-    mpsc::UnboundedReceiver<CoreEvent>,
+    shale_app::CoreEventReceiver,
     Arc<Store>,
     ConversationId,
 ) {

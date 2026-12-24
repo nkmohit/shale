@@ -16,10 +16,10 @@ use shale_core::{
 use shale_store::{MemorySecretStore, Store, export_conversation_markdown};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex, mpsc};
+use tokio::sync::Mutex;
 
 async fn recv_until<F, T>(
-    rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
+    rx: &mut shale_app::CoreEventReceiver,
     timeout: Duration,
     mut pred: F,
 ) -> T
@@ -49,7 +49,7 @@ fn test_engine_config() -> EngineConfig {
     }
 }
 
-async fn wait_bootstrap(rx: &mut mpsc::UnboundedReceiver<CoreEvent>) {
+async fn wait_bootstrap(rx: &mut shale_app::CoreEventReceiver) {
     let mut got_convs = false;
     let mut got_providers = false;
     let mut got_cost = false;
@@ -163,7 +163,7 @@ async fn spawn_server() -> (SocketAddr, Arc<Mutex<Vec<Value>>>) {
     (addr, captured)
 }
 
-type Events = mpsc::UnboundedReceiver<CoreEvent>;
+type Events = shale_app::CoreEventReceiver;
 
 /// Saves an OpenAI-compatible provider and returns it with the id the store gave it.
 async fn save_provider(

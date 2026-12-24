@@ -95,7 +95,7 @@ async fn spawn_scripted_server(replies: Vec<Reply>) -> (String, Requests) {
 
 struct Harness {
     handle: shale_app::EngineHandle,
-    rx: mpsc::UnboundedReceiver<CoreEvent>,
+    rx: shale_app::CoreEventReceiver,
     store: Arc<Store>,
     requests: Requests,
     conversation_id: ConversationId,

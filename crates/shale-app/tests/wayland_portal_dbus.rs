@@ -327,10 +327,7 @@ mod mock_bus_portal_tests {
         desktop: &str,
         socket: &Path,
         bind_timeout: Duration,
-    ) -> (
-        HotkeyDaemon,
-        tokio::sync::mpsc::UnboundedReceiver<HotkeyEvent>,
-    ) {
+    ) -> (HotkeyDaemon, tokio::sync::mpsc::Receiver<HotkeyEvent>) {
         let env = wayland_env(desktop, Some(format!("unix:path={}", socket.display())));
         let transport = transport(&env, bind_timeout);
         HotkeyDaemon::new(Box::new(WaylandPortalBackend::with_transport(
@@ -341,7 +338,7 @@ mod mock_bus_portal_tests {
 
     /// Waits for the next `Triggered` event and returns the shortcut it names.
     fn next_triggered_shortcut(
-        events: &mut tokio::sync::mpsc::UnboundedReceiver<HotkeyEvent>,
+        events: &mut tokio::sync::mpsc::Receiver<HotkeyEvent>,
     ) -> GlobalShortcut {
         let deadline = Instant::now() + Duration::from_secs(2);
         loop {
@@ -358,7 +355,7 @@ mod mock_bus_portal_tests {
 
     /// Collects the timestamps of all `Triggered` events that arrive within `window`.
     fn triggered_timestamps(
-        events: &mut tokio::sync::mpsc::UnboundedReceiver<HotkeyEvent>,
+        events: &mut tokio::sync::mpsc::Receiver<HotkeyEvent>,
         window: Duration,
     ) -> Vec<Option<u64>> {
         std::thread::sleep(window);

@@ -15,7 +15,7 @@ struct Workspace {
     alpha: String,
     beta: String,
     handle: EngineHandle,
-    rx: mpsc::UnboundedReceiver<CoreEvent>,
+    rx: shale_app::CoreEventReceiver,
 }
 
 /// Starts an engine over folders `alpha` and `beta`, both matching [`QUESTION`],

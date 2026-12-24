@@ -74,7 +74,7 @@ impl HotkeyDaemon {
     /// Creates a new [`HotkeyDaemon`] wrapping `backend` and returns its
     /// non-blocking [`HotkeyEvent`] receiver.
     #[must_use]
-    pub fn new(backend: Box<dyn HotkeyBackend>) -> (Self, mpsc::UnboundedReceiver<HotkeyEvent>) {
+    pub fn new(backend: Box<dyn HotkeyBackend>) -> (Self, mpsc::Receiver<HotkeyEvent>) {
         let (sink, rx) = HotkeyEventSink::channel();
         (Self::with_sink(backend, sink), rx)
     }
@@ -82,7 +82,7 @@ impl HotkeyDaemon {
     /// Creates a [`HotkeyDaemon`] using the auto-detected backend for the
     /// current operating system and desktop session.
     #[must_use]
-    pub fn with_default_backend() -> (Self, mpsc::UnboundedReceiver<HotkeyEvent>) {
+    pub fn with_default_backend() -> (Self, mpsc::Receiver<HotkeyEvent>) {
         Self::new(select_default_backend())
     }
 

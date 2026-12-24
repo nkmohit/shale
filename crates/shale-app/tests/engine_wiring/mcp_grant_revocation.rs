@@ -7,7 +7,7 @@ use shale_core::{McpToolSpec, ToolCallRecord};
 
 const TOOL_KEY: &str = "srv_a::echo_tool";
 
-type Events = mpsc::UnboundedReceiver<CoreEvent>;
+type Events = shale_app::CoreEventReceiver;
 
 /// Waits for the preferences event whose grants equal `expected`.
 async fn wait_grants(rx: &mut Events, expected: &[&str]) {

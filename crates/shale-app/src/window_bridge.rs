@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use gpui_kit::component::TitleBar;
 use gpui_kit::{
-    AnyWindowHandle, AppContext as _, Bounds, Entity, Pixels, WeakEntity, WindowBounds,
+    AnyWindowHandle, AppContext as _, AsyncApp, Bounds, Entity, Pixels, WeakEntity, WindowBounds,
     WindowOptions, px, size,
 };
 use shale_app::cli::{
@@ -17,8 +17,9 @@ use shale_app::cli::{
 };
 use shale_app::engine::InitialConversation;
 use shale_app::{
-    APP_ID, DeferredHotkeyDaemon, HotkeyEvent, HotkeyRequest, LazyEventBroadcaster,
-    RssDemandTracker, RssSnapshot, RssTelemetryControl, StartupTracer, rss_bytes_to_mib,
+    APP_ID, CoreEventReceiver, DeferredHotkeyDaemon, HotkeyEvent, HotkeyRequest,
+    LazyEventBroadcaster, RefusedCommands, RssDemandTracker, RssSnapshot, RssTelemetryControl,
+    StartupTracer, rss_bytes_to_mib,
 };
 use shale_core::session::WindowPlacement;
 use shale_core::{
@@ -255,9 +256,10 @@ fn report_window_closed(
 
 pub(crate) struct SecondaryWindowBridgeConfig {
     pub(crate) event_broadcaster: LazyEventBroadcaster,
-    pub(crate) new_window_rx: mpsc::UnboundedReceiver<Option<ConversationId>>,
+    pub(crate) new_window_rx: mpsc::Receiver<Option<ConversationId>>,
     /// Sends a command to the engine on behalf of the given secondary window.
     pub(crate) on_window_command: Arc<dyn Fn(WindowId, AppCommand) + Send + Sync>,
+    pub(crate) refused_commands: watch::Receiver<RefusedCommands>,
     pub(crate) on_new_window: NewWindowCallback,
     pub(crate) rss_atomic: Arc<AtomicU64>,
     pub(crate) rss_coordinator: Arc<RssWindowCoordinator>,
@@ -280,9 +282,10 @@ pub(crate) struct PrimaryWindowBridgeConfig {
     pub(crate) startup_trace: StartupTracer,
     pub(crate) on_command: CommandCallback,
     pub(crate) on_new_window: NewWindowCallback,
-    pub(crate) event_rx: mpsc::UnboundedReceiver<CoreEvent>,
-    pub(crate) notice_rx: Option<mpsc::UnboundedReceiver<Notice>>,
-    pub(crate) hotkey_rx: mpsc::UnboundedReceiver<HotkeyEvent>,
+    pub(crate) event_rx: CoreEventReceiver,
+    pub(crate) notice_rx: Option<mpsc::Receiver<Notice>>,
+    pub(crate) refused_commands: watch::Receiver<RefusedCommands>,
+    pub(crate) hotkey_rx: mpsc::Receiver<HotkeyEvent>,
     pub(crate) hotkey_router: HotkeyWindowRouter,
     pub(crate) session: Arc<SessionRecorder>,
     pub(crate) initial_conversation: InitialConversation,
@@ -391,6 +394,7 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
         event_broadcaster,
         mut new_window_rx,
         on_window_command,
+        refused_commands,
         on_new_window,
         rss_atomic,
         rss_coordinator,
@@ -504,6 +508,8 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
 
             // Per-window broadcast CoreEvent consumer.
             let resync_cmd = Arc::clone(&on_command);
+            let mut refused_rx = refused_commands.clone();
+            refused_rx.borrow_and_update();
             cx.spawn(async move |cx| {
                 let _close_subscription = close_subscription;
                 loop {
@@ -511,6 +517,13 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
                     let first_event = tokio::select! {
                         biased;
                         () = win_closed.cancelled() => break,
+                        // Reload as after a lag: the window may already show the result
+                        // of a refused command, or wait for a chat nobody is loading.
+                        Ok(()) = refused_rx.changed() => {
+                            refused_rx.borrow_and_update();
+                            lagged_skipped = 1;
+                            None
+                        }
                         res = win_rx.recv() => match res {
                             Ok(ev) => Some(ev),
                             Err(broadcast::error::RecvError::Lagged(skipped)) => {
@@ -573,7 +586,7 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
                     if lagged_skipped > 0 {
                         tracing::warn!(
                             skipped = lagged_skipped,
-                            "secondary window CoreEvent broadcast receiver lagged; resyncing workspace state"
+                            "secondary window missed events or had a command refused; resyncing workspace state"
                         );
                         // Before the resync, which announces deletions that still wait.
                         let resync_conv = win_handle.update(cx, |_, _, cx| {
@@ -610,7 +623,7 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
 /// can block on a user prompt.
 pub(crate) fn spawn_hotkey_request_loop(
     cx: &mut gpui::App,
-    mut requests: mpsc::UnboundedReceiver<HotkeyRequest>,
+    mut requests: mpsc::Receiver<HotkeyRequest>,
     daemon: Arc<DeferredHotkeyDaemon>,
     ui_stop: CancellationToken,
 ) {
@@ -652,8 +665,9 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
         startup_trace,
         on_command,
         on_new_window,
-        mut event_rx,
+        event_rx,
         notice_rx,
+        refused_commands,
         hotkey_rx,
         hotkey_router,
         session,
@@ -708,6 +722,7 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
         );
     }
 
+    let resync_cmd = Arc::clone(&on_command);
     if let Some(notice) = restore_notice {
         initial_state.database_restore_prepared = notice.still_pending;
         // Stays until dismissed: it says where the previous database is.
@@ -1026,63 +1041,127 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
             .detach();
         }
 
-        // Stream CoreEvents from the primary unbounded mpsc channel (created prior
-        // to startup bootstrap so no early bootstrap events are missed, and dropped
-        // cleanly if this window closes while secondary windows stay open).
+        // The queue was created before startup bootstrap, so no early event is missed. It
+        // is dropped if this window closes while secondary windows stay open.
+        let bridge = PrimaryEventBridge {
+            window_handle: window_handle.into(),
+            view,
+            window_id: primary_window_id,
+            event_rx,
+            refused_commands,
+            on_command: resync_cmd,
+            deferred_secrets,
+            ui_stop: window_closed,
+        };
+        bridge.run(cx).await;
+    })
+    .detach();
+}
+
+/// Applies engine events to the primary window until it closes or the app quits.
+struct PrimaryEventBridge {
+    window_handle: AnyWindowHandle,
+    view: WeakEntity<ShaleRootView>,
+    window_id: WindowId,
+    event_rx: CoreEventReceiver,
+    refused_commands: watch::Receiver<RefusedCommands>,
+    on_command: CommandCallback,
+    deferred_secrets: Arc<DeferredSecretStore>,
+    /// Ends when the window closes or the app quits.
+    ui_stop: CancellationToken,
+}
+
+impl PrimaryEventBridge {
+    async fn run(self, cx: &mut AsyncApp) {
+        let Self {
+            window_handle,
+            view,
+            window_id,
+            mut event_rx,
+            refused_commands: mut refused_rx,
+            on_command,
+            deferred_secrets,
+            ui_stop,
+        } = self;
         loop {
+            let mut must_resync = false;
             let first_event = tokio::select! {
                 biased;
-                () = window_closed.cancelled() => break,
-                res = event_rx.recv() => match res {
-                    Some(ev) => ev,
+                () = ui_stop.cancelled() => break,
+                // See the secondary window's loop.
+                Ok(()) = refused_rx.changed() => {
+                    refused_rx.borrow_and_update();
+                    must_resync = true;
+                    None
+                }
+                event = event_rx.recv() => match event {
+                    Some(event) => Some(event),
                     None => break,
                 },
             };
 
             let mut batch = Vec::with_capacity(8);
-            if should_deliver_event_to_window(&first_event, primary_window_id, true) {
+            if let Some(first_event) = first_event {
                 batch.push(first_event);
-            }
-            let mut drained = 1usize;
-            while drained < MAX_EVENTS_PER_TICK {
-                match event_rx.try_recv() {
-                    Ok(ev) => {
-                        drained += 1;
-                        if should_deliver_event_to_window(&ev, primary_window_id, true) {
-                            batch.push(ev);
-                        }
-                    }
-                    Err(_) => break,
+                while batch.len() < MAX_EVENTS_PER_TICK
+                    && let Ok(event) = event_rx.try_recv()
+                {
+                    batch.push(event);
                 }
+                batch.retain(|event| should_deliver_event_to_window(event, window_id, true));
             }
-            if batch.is_empty() {
+
+            let missed = event_rx.take_missed();
+            if missed > 0 {
+                tracing::warn!(
+                    missed,
+                    "primary window fell behind; resyncing workspace state"
+                );
+                must_resync = true;
+            }
+            if batch.is_empty() && !must_resync {
                 continue;
             }
 
             let secret_status = deferred_secrets.try_status();
             let updated = window_handle.update(cx, |_, window, cx| {
-                let _ = view.update(cx, |v, cx| {
-                    for ev in batch {
-                        let ev = adjust_event_for_secret_status(ev, secret_status.as_ref());
-                        v.apply_broadcast_core_event(ev, window, cx);
+                view.update(cx, |v, cx| {
+                    for event in batch {
+                        let event = adjust_event_for_secret_status(event, secret_status.as_ref());
+                        v.apply_broadcast_core_event(event, window, cx);
                     }
-                });
+                    if must_resync {
+                        // As in the secondary window's loop.
+                        v.forget_after_missed_events(cx);
+                        v.recover_activity(cx);
+                        v.state_mut().begin_lag_resync()
+                    } else {
+                        v.state_mut().take_deferred_resync()
+                    }
+                })
             });
-            if updated.is_err() {
+            let Ok(reload) = updated.flatten() else {
                 break;
+            };
+            if must_resync {
+                on_command(AppCommand::SyncWindowState);
+            }
+            if let Some(conversation_id) = reload {
+                on_command(AppCommand::SelectConversation { conversation_id });
             }
         }
-    })
-    .detach();
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use gpui::TestAppContext;
+    use shale_app::event_channel::{CORE_EVENT_QUEUE_CAPACITY, core_event_channel};
     use shale_app::rss_sampler::rss_telemetry_channel;
     use shale_app::{EngineConfig, HotkeyDaemon, MockHotkeyBackend, Platform, ShaleEngine};
     use shale_core::{Conversation, ConversationTree, SecretStore};
     use shale_store::secrets::MemorySecretStore;
+    use shale_ui::state::PendingSend;
 
     use super::*;
 
@@ -1120,7 +1199,7 @@ mod tests {
         let ui_stop = CancellationToken::new();
         let (events, initial_rx) = broadcast::channel(16);
         drop(initial_rx);
-        let (new_window_tx, new_window_rx) = mpsc::unbounded_channel();
+        let (new_window_tx, new_window_rx) = mpsc::channel(4);
         cx.update(|cx| {
             gpui_kit::init(cx);
             spawn_secondary_window_loop(
@@ -1130,6 +1209,7 @@ mod tests {
                     event_broadcaster: events.clone().into(),
                     new_window_rx,
                     on_window_command: Arc::new(|_, _| {}),
+                    refused_commands: watch::channel(RefusedCommands::default()).1,
                     on_new_window: Arc::new(|_| {}),
                     rss_atomic: Arc::new(AtomicU64::new(0)),
                     rss_coordinator: RssWindowCoordinator::new(rss_telemetry_channel(0).0),
@@ -1142,7 +1222,7 @@ mod tests {
         cx.run_until_parked();
 
         for _ in 0..2 {
-            new_window_tx.send(None).expect("window loop is alive");
+            new_window_tx.try_send(None).expect("window loop is alive");
             cx.run_until_parked();
             assert_eq!(events.receiver_count(), 1);
 
@@ -1184,7 +1264,7 @@ mod tests {
         );
 
         let router = HotkeyWindowRouter::default();
-        let (event_tx, event_rx) = mpsc::unbounded_channel();
+        let (event_tx, event_rx) = core_event_channel();
         let rss_atomic = Arc::new(AtomicU64::new(0));
         cx.update(|cx| {
             gpui_kit::init(cx);
@@ -1205,6 +1285,7 @@ mod tests {
                     on_new_window: Arc::new(|_| {}),
                     event_rx,
                     notice_rx: None,
+                    refused_commands: watch::channel(RefusedCommands::default()).1,
                     hotkey_rx,
                     hotkey_router: router.clone(),
                     deferred_hotkey_inline: None,
@@ -1221,7 +1302,7 @@ mod tests {
 
         close_newest_and_assert_released(&router, cx);
         assert!(
-            event_tx.is_closed(),
+            !event_tx.send(CoreEvent::QuickAskTriggered),
             "the event task must end with its window"
         );
         assert_eq!(
@@ -1350,8 +1431,8 @@ mod tests {
     #[gpui::test]
     fn lagging_secondary_window_recovers_from_selecting_a_deleted_chat(cx: &mut TestAppContext) {
         let (events, _) = broadcast::channel(2);
-        let (new_window_tx, new_window_rx) = mpsc::unbounded_channel();
-        let (command_tx, mut command_rx) = mpsc::unbounded_channel();
+        let (new_window_tx, new_window_rx) = mpsc::channel(1);
+        let (command_tx, mut command_rx) = mpsc::channel(64);
         let ui_stop = CancellationToken::new();
         let _stop_on_exit = ui_stop.clone().drop_guard();
         let secrets = DeferredSecretStore::from_probe_fn(Duration::from_secs(5), || {
@@ -1366,8 +1447,9 @@ mod tests {
                     event_broadcaster: events.clone().into(),
                     new_window_rx,
                     on_window_command: Arc::new(move |_, command| {
-                        let _ = command_tx.send(command);
+                        command_tx.try_send(command).expect("room for the command");
                     }),
+                    refused_commands: watch::channel(RefusedCommands::default()).1,
                     on_new_window: Arc::new(|_| {}),
                     rss_atomic: Arc::new(AtomicU64::new(0)),
                     rss_coordinator: RssWindowCoordinator::new(rss_telemetry_channel(0).0),
@@ -1398,7 +1480,9 @@ mod tests {
 
         let open_chat = Conversation::new("Open");
         let open_id = open_chat.id;
-        new_window_tx.send(Some(open_id)).expect("window loop runs");
+        new_window_tx
+            .try_send(Some(open_id))
+            .expect("window loop runs");
         cx.run_until_parked();
         let _ = events.send(CoreEvent::ConversationLoaded {
             tree: Box::new(ConversationTree::new(open_chat)),
@@ -1441,6 +1525,186 @@ mod tests {
         });
     }
 
+    type Commands = mpsc::Receiver<AppCommand>;
+
+    /// Opens a primary window showing `state` and runs its event loop.
+    fn open_primary(
+        state: ShaleUiState,
+        event_rx: CoreEventReceiver,
+        refused_commands: watch::Receiver<RefusedCommands>,
+        cx: &mut TestAppContext,
+    ) -> (Entity<ShaleRootView>, Commands, tokio_util::sync::DropGuard) {
+        let ui_stop = CancellationToken::new();
+        let stop_on_exit = ui_stop.clone().drop_guard();
+        let (command_tx, command_rx) = mpsc::channel(64);
+        let on_command: CommandCallback = Arc::new(move |command| {
+            command_tx.try_send(command).expect("room for the command");
+        });
+        let deferred_secrets = DeferredSecretStore::from_probe_fn(Duration::from_secs(5), || {
+            Ok(Arc::new(MemorySecretStore::new()) as Arc<dyn SecretStore>)
+        });
+        let opened_view = std::rc::Rc::new(std::cell::RefCell::new(None));
+        let view_slot = std::rc::Rc::clone(&opened_view);
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            let window_id = state.window_id;
+            let window_command = Arc::clone(&on_command);
+            let opened = gpui_kit::open_window(WindowOptions::default(), cx, |window, cx| {
+                cx.new(|cx| ShaleRootView::with_state(state, window_command, window, cx))
+            });
+            cx.spawn(async move |cx| {
+                let (window_handle, view) = opened.await.expect("open window");
+                *view_slot.borrow_mut() = Some(view.clone());
+                let bridge = PrimaryEventBridge {
+                    window_handle: window_handle.into(),
+                    view: view.downgrade(),
+                    window_id,
+                    event_rx,
+                    refused_commands,
+                    on_command,
+                    deferred_secrets,
+                    ui_stop,
+                };
+                bridge.run(cx).await;
+            })
+            .detach();
+        });
+        cx.run_until_parked();
+        let view = opened_view.borrow_mut().take().expect("window is open");
+        (view, command_rx, stop_on_exit)
+    }
+
+    /// The commands with which a window loads its state again.
+    fn resyncs(commands: &mut Commands) -> Vec<Option<ConversationId>> {
+        std::iter::from_fn(|| commands.try_recv().ok())
+            .filter_map(|command| match command {
+                AppCommand::SyncWindowState => Some(None),
+                AppCommand::SelectConversation { conversation_id } => Some(Some(conversation_id)),
+                _ => None,
+            })
+            .collect()
+    }
+
+    fn window_showing(conversation: Conversation) -> ShaleUiState {
+        let mut state = ShaleUiState::default();
+        state.multi_window_scoped = true;
+        state.active_tree = Some(ConversationTree::new(conversation));
+        state
+    }
+
+    /// Issue #292: a primary window that was too slow loads its state again, first the chat
+    /// the user clicked and then the open one, even if no event in the batch is for it.
+    #[gpui::test]
+    fn primary_window_loads_its_state_again_after_an_overflow(cx: &mut TestAppContext) {
+        let (events, event_rx) = core_event_channel();
+        let open_chat = Conversation::new("Open");
+        let open_id = open_chat.id;
+        let clicked_id = ConversationId::new();
+        let mut state = window_showing(open_chat);
+        state.pending_conversation_id = Some(clicked_id);
+
+        // The first batch holds nothing for this window.
+        for _ in 0..=CORE_EVENT_QUEUE_CAPACITY {
+            events.send(CoreEvent::ConversationLoadFailed {
+                window_id: Some(WindowId::new()),
+                conversation_id: open_id,
+            });
+        }
+        events.send(CoreEvent::ConversationUpdated {
+            conversation: Conversation::new("Dropped"),
+        });
+        let (_, refused) = watch::channel(RefusedCommands::default());
+        let (view, mut commands, _stop) = open_primary(state, event_rx, refused, cx);
+        assert_eq!(resyncs(&mut commands), [None, Some(clicked_id)]);
+
+        events.send(CoreEvent::ConversationLoadFailed {
+            window_id: None,
+            conversation_id: clicked_id,
+        });
+        cx.run_until_parked();
+        assert_eq!(resyncs(&mut commands), [Some(open_id)]);
+        let shown = cx.update(|cx| view.read(cx).state().active_conversation_id());
+        assert_eq!(shown, Some(open_id));
+    }
+
+    /// Issue #292: a refused command makes the window load its state again, and a refused first
+    /// message comes back instead of being lost.
+    #[gpui::test]
+    fn refused_creation_returns_the_first_message_to_the_composer(cx: &mut TestAppContext) {
+        // The engine gets no processor time until `block_on`, so its queue fills up.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
+        let store = Arc::new(Store::open_in_memory(Arc::clone(&secrets)).expect("in-memory store"));
+        let config = EngineConfig {
+            auto_detect_local: false,
+            ..EngineConfig::default()
+        };
+        let (engine, mut engine_events) =
+            ShaleEngine::spawn_on(runtime.handle(), store, secrets, config);
+        let refused = engine.refused_commands();
+        while engine
+            .send(AppCommand::CancelQuickAsk {
+                window_id: WindowId::new(),
+                request_id: None,
+            })
+            .is_ok()
+        {}
+
+        let mut state = ShaleUiState::default();
+        let request_id = state.begin_create_conversation();
+        let first_message = PendingSend {
+            request_id,
+            content: "first message".into(),
+            attachments: Vec::new(),
+            provider_id: None,
+            provider: state.active_provider,
+            model_id: state.active_model_id.clone(),
+            params: state.model_params.clone(),
+            use_knowledge: false,
+            knowledge_overrides: Default::default(),
+        };
+        engine
+            .send(AppCommand::StartConversation {
+                request_id: Some(request_id),
+                conversation_id: ConversationId::new(),
+                title: None,
+                preset_id: None,
+                content: first_message.content.clone(),
+                attachments: Vec::new(),
+                provider_id: None,
+                provider: first_message.provider,
+                model_id: first_message.model_id.clone(),
+                params: first_message.params.clone(),
+                use_knowledge: false,
+                knowledge_overrides: Default::default(),
+            })
+            .expect_err("the queue is full");
+        state.pending_sends.push(first_message);
+        let failed = runtime.block_on(async {
+            loop {
+                let event = engine_events.recv().await.expect("the refusal is reported");
+                if matches!(event, CoreEvent::ConversationCreateFailed { .. }) {
+                    break event;
+                }
+            }
+        });
+
+        let (events, event_rx) = core_event_channel();
+        events.send(failed);
+        let (view, mut commands, _stop) = open_primary(state, event_rx, refused, cx);
+        assert_eq!(resyncs(&mut commands), [None]);
+        cx.update(|cx| {
+            let view = view.read(cx);
+            assert!(view.state().pending_sends.is_empty());
+            assert!(view.state().pending_create_request_id.is_none());
+            let composer = view.composer_input().read(cx).value();
+            assert_eq!(composer.as_ref(), "first message");
+        });
+    }
+
     #[gpui::test]
     fn every_window_carries_the_desktop_entry_app_id(cx: &mut TestAppContext) {
         // The release guard `linux_desktop_entry_matches_window_app_id` ties `APP_ID`
@@ -1472,7 +1736,7 @@ mod tests {
         coordinator: Arc<RssWindowCoordinator>,
         windows: Vec<RssTestWindow>,
         ui_stop: CancellationToken,
-        _new_window_tx: mpsc::UnboundedSender<Option<ConversationId>>,
+        _new_window_tx: mpsc::Sender<Option<ConversationId>>,
         _events: LazyEventBroadcaster,
     }
 
@@ -1490,7 +1754,7 @@ mod tests {
             let coordinator = RssWindowCoordinator::new(control.clone());
             let ui_stop = CancellationToken::new();
             let events = LazyEventBroadcaster::default();
-            let (new_window_tx, new_window_rx) = mpsc::unbounded_channel();
+            let (new_window_tx, new_window_rx) = mpsc::channel(4);
             let secrets = DeferredSecretStore::from_probe_fn(Duration::from_secs(5), || {
                 Ok(Arc::new(MemorySecretStore::new()) as Arc<dyn SecretStore>)
             });
@@ -1509,6 +1773,7 @@ mod tests {
                         event_broadcaster: events.clone(),
                         new_window_rx,
                         on_window_command: Arc::new(|_, _| {}),
+                        refused_commands: watch::channel(RefusedCommands::default()).1,
                         on_new_window: Arc::new(|_| {}),
                         rss_atomic: Arc::new(AtomicU64::new(0)),
                         rss_coordinator: Arc::clone(&coordinator),
@@ -1519,7 +1784,7 @@ mod tests {
                 );
             });
             for _ in 0..2 {
-                new_window_tx.send(None).expect("window loop is alive");
+                new_window_tx.try_send(None).expect("window loop is alive");
             }
             cx.run_until_parked();
 

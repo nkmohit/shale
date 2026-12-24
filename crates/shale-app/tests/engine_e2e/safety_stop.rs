@@ -53,7 +53,7 @@ async fn spawn_sse_server(sse: String) -> String {
 async fn start_engine(
     kind: ProviderKind,
     sse: String,
-) -> (EngineHandle, mpsc::UnboundedReceiver<CoreEvent>, Arc<Store>) {
+) -> (EngineHandle, shale_app::CoreEventReceiver, Arc<Store>) {
     let base_url = spawn_sse_server(sse).await;
     let secrets = Arc::new(MemorySecretStore::new());
     let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
@@ -83,7 +83,7 @@ async fn start_engine(
     (handle, rx, store)
 }
 
-async fn early_stop_notification(rx: &mut mpsc::UnboundedReceiver<CoreEvent>) -> (String, String) {
+async fn early_stop_notification(rx: &mut shale_app::CoreEventReceiver) -> (String, String) {
     recv_until(rx, Duration::from_secs(5), |ev| match ev {
         CoreEvent::Notification {
             level: NotificationLevel::Warning,

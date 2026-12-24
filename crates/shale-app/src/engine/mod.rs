@@ -84,6 +84,7 @@ use tokio::sync::{broadcast, mpsc, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::diagnostics::PanicNotice;
+use crate::event_channel::{CoreEventReceiver, CoreEventSender, core_event_channel};
 use crate::hotkey::HotkeyRequestSender;
 use crate::rss::sample_process_rss_bytes;
 use crate::rss_sampler::{
@@ -154,6 +155,16 @@ impl LazyEventBroadcaster {
         }
     }
 }
+
+/// Commands that can wait for the engine loop. The loop only hands commands on, so
+/// more than a few wait only if the engine gets no processor time at all.
+const COMMAND_CAPACITY: usize = 1024;
+
+/// Slots of [`COMMAND_CAPACITY`] that only [urgent](is_urgent) commands may use.
+const COMMAND_SLOTS_FOR_URGENT: usize = 64;
+
+/// Notices that can wait for the UI thread. Half of the slots are kept for warnings and errors.
+const NOTICE_CAPACITY: usize = 256;
 
 /// Default interval between intermediate SQLite checkpoints while streaming.
 pub const DEFAULT_STREAM_PERSIST_INTERVAL: Duration = Duration::from_millis(500);
@@ -409,15 +420,85 @@ struct SelectionToken {
     seq: u64,
 }
 
+/// Whether `command` may use the last slots of a nearly full queue.
+///
+/// These answer, stop or repair something that already runs, or create the conversation
+/// that a queued first message waits for.
+fn is_urgent(command: &AppCommand) -> bool {
+    matches!(
+        command,
+        AppCommand::ApproveToolCall { .. }
+            | AppCommand::DenyToolCall { .. }
+            | AppCommand::StopGeneration { .. }
+            | AppCommand::StopArena { .. }
+            | AppCommand::StopArenaColumn { .. }
+            | AppCommand::RespondToElicitation { .. }
+            | AppCommand::StopDictation { .. }
+            | AppCommand::CancelDictation { .. }
+            | AppCommand::StopReadAloud { .. }
+            | AppCommand::CancelQuickAsk { .. }
+            | AppCommand::SyncWindowState
+            | AppCommand::SelectConversation { .. }
+            | AppCommand::RevealMessage { .. }
+            | AppCommand::CreateConversation { .. }
+            // These carry text that exists nowhere else.
+            | AppCommand::StartConversation { .. }
+            | AppCommand::SaveComposerDraft { .. }
+            | AppCommand::AddDraftAttachment { .. }
+    )
+}
+
+/// Counts the commands that a full queue refused, so that windows can repair what they
+/// already show as done.
+#[derive(Debug, Default)]
+pub struct RefusedCommands {
+    total: u64,
+    /// Request ids of refused new conversations that no window has heard about yet.
+    creations: Vec<u64>,
+}
+
+impl RefusedCommands {
+    /// Number of commands refused so far.
+    #[must_use]
+    pub fn total(&self) -> u64 {
+        self.total
+    }
+
+    fn record(&mut self, command: &WindowCommand) {
+        self.total += 1;
+        if let AppCommand::CreateConversation {
+            request_id: Some(request_id),
+            ..
+        }
+        | AppCommand::StartConversation {
+            request_id: Some(request_id),
+            ..
+        } = &command.command
+        {
+            self.creations.push(*request_id);
+        }
+    }
+}
+
 /// Cloneable, non-blocking sender of [`AppCommand`]s to [`ShaleEngine`].
+///
+/// All commands share one queue, so a window's commands are carried out in the order in
+/// which it sent them.
 #[derive(Clone)]
 pub struct CommandSender {
-    cmd_tx: mpsc::UnboundedSender<WindowCommand>,
+    cmd_tx: mpsc::Sender<WindowCommand>,
+    refused_tx: watch::Sender<RefusedCommands>,
 }
 
 impl CommandSender {
+    fn channel() -> (Self, mpsc::Receiver<WindowCommand>) {
+        let (cmd_tx, cmd_rx) = mpsc::channel(COMMAND_CAPACITY);
+        let refused_tx = watch::Sender::new(RefusedCommands::default());
+        (Self { cmd_tx, refused_tx }, cmd_rx)
+    }
+
     /// Enqueues a command issued by the primary window. Never blocks.
-    pub fn send(&self, cmd: AppCommand) -> Result<(), Box<mpsc::error::SendError<AppCommand>>> {
+    pub fn send(&self, cmd: AppCommand) -> Result<(), Box<mpsc::error::TrySendError<AppCommand>>> {
         self.send_scoped(None, cmd)
     }
 
@@ -426,7 +507,7 @@ impl CommandSender {
         &self,
         window_id: WindowId,
         cmd: AppCommand,
-    ) -> Result<(), Box<mpsc::error::SendError<AppCommand>>> {
+    ) -> Result<(), Box<mpsc::error::TrySendError<AppCommand>>> {
         self.send_scoped(Some(window_id), cmd)
     }
 
@@ -434,10 +515,62 @@ impl CommandSender {
         &self,
         window_id: Option<WindowId>,
         command: AppCommand,
-    ) -> Result<(), Box<mpsc::error::SendError<AppCommand>>> {
-        self.cmd_tx
-            .send(WindowCommand { window_id, command })
-            .map_err(|err| Box::new(mpsc::error::SendError(err.0.command)))
+    ) -> Result<(), Box<mpsc::error::TrySendError<AppCommand>>> {
+        let command = WindowCommand { window_id, command };
+        let result = match self.try_send(command) {
+            Err(mpsc::error::TrySendError::Full(command)) => self.send_or_record(command),
+            result => result,
+        };
+        result.map_err(|err| {
+            Box::new(match err {
+                mpsc::error::TrySendError::Full(refused) => {
+                    mpsc::error::TrySendError::Full(refused.command)
+                }
+                mpsc::error::TrySendError::Closed(refused) => {
+                    mpsc::error::TrySendError::Closed(refused.command)
+                }
+            })
+        })
+    }
+
+    #[expect(
+        clippy::result_large_err,
+        reason = "the caller boxes the error, which hands the command back"
+    )]
+    fn try_send(
+        &self,
+        command: WindowCommand,
+    ) -> Result<(), mpsc::error::TrySendError<WindowCommand>> {
+        if !is_urgent(&command.command)
+            && self.cmd_tx.capacity() <= COMMAND_SLOTS_FOR_URGENT
+            && !self.cmd_tx.is_closed()
+        {
+            return Err(mpsc::error::TrySendError::Full(command));
+        }
+        self.cmd_tx.try_send(command)
+    }
+
+    /// Tries once more and records the refusal under the lock that the engine loop takes
+    /// after it has emptied the queue. A refusal can therefore not slip in between, where
+    /// nothing would announce it.
+    #[expect(
+        clippy::result_large_err,
+        reason = "the caller boxes the error, which hands the command back"
+    )]
+    fn send_or_record(
+        &self,
+        command: WindowCommand,
+    ) -> Result<(), mpsc::error::TrySendError<WindowCommand>> {
+        let mut result = Ok(());
+        self.refused_tx.send_if_modified(|refused| {
+            result = self.try_send(command);
+            if let Err(mpsc::error::TrySendError::Full(command)) = &result {
+                refused.record(command);
+            }
+            // The engine loop notifies the windows once it can take commands again.
+            false
+        });
+        result
     }
 }
 
@@ -445,7 +578,7 @@ impl CommandSender {
 pub struct EngineHandle {
     commands: CommandSender,
     event_broadcaster: LazyEventBroadcaster,
-    notice_rx: Option<mpsc::UnboundedReceiver<Notice>>,
+    notice_rx: Option<mpsc::Receiver<Notice>>,
     rss_bytes: Arc<AtomicU64>,
     rss_control: RssTelemetryControl,
     rss_update_tx: watch::Sender<RssSnapshot>,
@@ -461,14 +594,20 @@ pub struct EngineHandle {
 
 impl EngineHandle {
     /// Enqueues a primary-window command for off-thread execution. Never blocks.
-    pub fn send(&self, cmd: AppCommand) -> Result<(), Box<mpsc::error::SendError<AppCommand>>> {
+    pub fn send(&self, cmd: AppCommand) -> Result<(), Box<mpsc::error::TrySendError<AppCommand>>> {
         self.commands.send(cmd)
     }
 
-    /// Clones the underlying unbounded command sender (for GPUI view callbacks).
+    /// Clones the underlying command sender (for GPUI view callbacks).
     #[must_use]
     pub fn command_sender(&self) -> CommandSender {
         self.commands.clone()
+    }
+
+    /// Reports commands that a full queue refused, once the queue has room again.
+    #[must_use]
+    pub fn refused_commands(&self) -> watch::Receiver<RefusedCommands> {
+        self.commands.refused_tx.subscribe()
     }
 
     /// Subscribes an additional consumer (such as a secondary GPUI window) to the
@@ -487,7 +626,7 @@ impl EngineHandle {
 
     /// Takes the receiver of every [`Notice`] since the engine started. The app reads it
     /// once for all windows; later calls return `None`.
-    pub fn take_notices(&mut self) -> Option<mpsc::UnboundedReceiver<Notice>> {
+    pub fn take_notices(&mut self) -> Option<mpsc::Receiver<Notice>> {
         self.notice_rx.take()
     }
 
@@ -631,9 +770,9 @@ struct EngineState {
     store: Arc<Store>,
     secrets: Arc<dyn SecretStore>,
     mcp: Arc<McpManager>,
-    event_tx: mpsc::UnboundedSender<CoreEvent>,
+    event_tx: CoreEventSender,
     event_broadcaster: LazyEventBroadcaster,
-    notice_tx: mpsc::UnboundedSender<Notice>,
+    notice_tx: mpsc::Sender<Notice>,
     config: EngineConfig,
     shutdown: CancellationToken,
     drafts: DraftBook,
@@ -722,7 +861,7 @@ impl ShaleEngine {
         store: Arc<Store>,
         secrets: Arc<dyn SecretStore>,
         config: EngineConfig,
-    ) -> anyhow::Result<(EngineHandle, mpsc::UnboundedReceiver<CoreEvent>)> {
+    ) -> anyhow::Result<(EngineHandle, CoreEventReceiver)> {
         let runtime = RuntimeBuilder::new_multi_thread()
             .worker_threads(4)
             .thread_name("shale-engine")
@@ -742,11 +881,11 @@ impl ShaleEngine {
         store: Arc<Store>,
         secrets: Arc<dyn SecretStore>,
         config: EngineConfig,
-    ) -> (EngineHandle, mpsc::UnboundedReceiver<CoreEvent>) {
-        let (cmd_tx, cmd_rx) = mpsc::unbounded_channel();
-        let (event_tx, event_rx) = mpsc::unbounded_channel();
+    ) -> (EngineHandle, CoreEventReceiver) {
+        let (commands, cmd_rx) = CommandSender::channel();
+        let (event_tx, event_rx) = core_event_channel();
         let event_broadcaster = LazyEventBroadcaster::default();
-        let (notice_tx, notice_rx) = mpsc::unbounded_channel();
+        let (notice_tx, notice_rx) = mpsc::channel(NOTICE_CAPACITY);
         let shutdown = CancellationToken::new();
         // Starts at 0: the RSS sampler takes the first sample off this cold-start thread, as
         // soon as a visible window shows it.
@@ -861,12 +1000,13 @@ impl ShaleEngine {
 
         // Main command loop + startup bootstrap.
         let loop_state = Arc::clone(&state);
+        let refused_tx = commands.refused_tx.clone();
         let engine_loop_handle = rt.spawn(async move {
-            run_engine_loop(loop_state, cmd_rx, startup_max_seq).await;
+            run_engine_loop(loop_state, cmd_rx, refused_tx, startup_max_seq).await;
         });
 
         let handle = EngineHandle {
-            commands: CommandSender { cmd_tx },
+            commands,
             event_broadcaster,
             notice_rx: Some(notice_rx),
             rss_bytes,
@@ -920,9 +1060,7 @@ impl EngineState {
         self.forward_notice(&event);
         self.emit_image_sizes_for(&event);
         self.event_broadcaster.send(&event);
-        if !self.event_tx.is_closed() {
-            let _ = self.event_tx.send(event);
-        }
+        self.event_tx.send(event);
     }
 
     fn notify(

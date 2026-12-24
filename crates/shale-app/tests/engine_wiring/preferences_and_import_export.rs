@@ -696,7 +696,7 @@ async fn external_config_import_keeps_a_working_provider_key_over_a_placeholder(
 /// Sends one import and returns the level and message of its final notification.
 async fn import_external_config(
     handle: &shale_app::EngineHandle,
-    rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
+    rx: &mut CoreEventReceiver,
     path: &std::path::Path,
     json: &str,
 ) -> (NotificationLevel, String) {
@@ -1746,10 +1746,7 @@ async fn unknown_preference_value_survives_restart_and_first_ui_toggle() {
 }
 
 /// Waits for the next success notification titled `expected` and returns its message.
-async fn recv_success_message(
-    rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
-    expected: &str,
-) -> String {
+async fn recv_success_message(rx: &mut CoreEventReceiver, expected: &str) -> String {
     recv_until(rx, Duration::from_secs(5), |ev| match ev {
         CoreEvent::Notification {
             level: NotificationLevel::Success,
@@ -1923,10 +1920,7 @@ async fn exports_and_artifact_saves_never_replace_unconfirmed_files_491() {
 
 #[tokio::test]
 async fn database_backup_and_prepared_restore_from_settings_305() {
-    async fn notification(
-        rx: &mut tokio::sync::mpsc::UnboundedReceiver<CoreEvent>,
-        expected: &str,
-    ) -> String {
+    async fn notification(rx: &mut shale_app::CoreEventReceiver, expected: &str) -> String {
         recv_until(rx, Duration::from_secs(10), |ev| match ev {
             CoreEvent::Notification { title, message, .. } if title == expected => Some(message),
             CoreEvent::Notification {

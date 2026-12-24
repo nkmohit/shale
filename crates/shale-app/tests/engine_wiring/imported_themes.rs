@@ -28,9 +28,7 @@ fn store_with(themes: &Value, active_theme_name: &str, is_dark: bool) -> Arc<Sto
     Arc::new(store)
 }
 
-fn spawn_engine(
-    store: &Arc<Store>,
-) -> (shale_app::EngineHandle, mpsc::UnboundedReceiver<CoreEvent>) {
+fn spawn_engine(store: &Arc<Store>) -> (shale_app::EngineHandle, shale_app::CoreEventReceiver) {
     ShaleEngine::spawn_on(
         &tokio::runtime::Handle::current(),
         Arc::clone(store),
@@ -40,7 +38,7 @@ fn spawn_engine(
 }
 
 /// Returns the names of the themes received before the next `PreferencesLoaded`.
-async fn themes_before_preferences(rx: &mut mpsc::UnboundedReceiver<CoreEvent>) -> Vec<String> {
+async fn themes_before_preferences(rx: &mut shale_app::CoreEventReceiver) -> Vec<String> {
     let mut names = Vec::new();
     recv_until(rx, Duration::from_secs(5), |ev| match ev {
         CoreEvent::ThemesImported { themes } => {
@@ -54,7 +52,7 @@ async fn themes_before_preferences(rx: &mut mpsc::UnboundedReceiver<CoreEvent>) 
     names
 }
 
-async fn theme_warning(rx: &mut mpsc::UnboundedReceiver<CoreEvent>) -> String {
+async fn theme_warning(rx: &mut shale_app::CoreEventReceiver) -> String {
     recv_until(rx, Duration::from_secs(5), |ev| match ev {
         CoreEvent::Notification {
             level: NotificationLevel::Warning,
@@ -137,7 +135,7 @@ async fn unreadable_active_theme_warns_and_keeps_the_other_themes_and_stored_dat
     handle.shutdown_and_wait().await;
 }
 
-async fn imported_names(rx: &mut mpsc::UnboundedReceiver<CoreEvent>) -> Vec<String> {
+async fn imported_names(rx: &mut shale_app::CoreEventReceiver) -> Vec<String> {
     recv_until(rx, Duration::from_secs(5), |ev| match ev {
         CoreEvent::ThemesImported { themes } => {
             Some(themes.into_iter().map(|theme| theme.name).collect())

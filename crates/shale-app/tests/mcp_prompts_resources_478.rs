@@ -10,7 +10,6 @@ use shale_core::{
     McpTransport, decode_base64_utf8,
 };
 use shale_store::{MemorySecretStore, Store};
-use tokio::sync::mpsc;
 
 const SERVER: &str = r#"
 import json, sys
@@ -57,7 +56,7 @@ for raw in sys.stdin:
 "#;
 
 async fn recv_until<T>(
-    rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
+    rx: &mut shale_app::CoreEventReceiver,
     mut pred: impl FnMut(CoreEvent) -> Option<T>,
 ) -> T {
     tokio::time::timeout(Duration::from_secs(15), async {

@@ -22,7 +22,6 @@ use shale_core::{
 };
 use shale_store::{MemorySecretStore, Store};
 use tempfile::TempDir;
-use tokio::sync::mpsc;
 
 use crate::budgets::{
     DEFAULT_SOAK_MAX_RSS_GROWTH_MIB, DEFAULT_SOAK_MAX_RSS_GROWTH_PCT, SOAK_MAX_ENGINE_CACHED_TREES,
@@ -547,7 +546,7 @@ fn evaluate_engine_soak(
 /// Sends commands to a running engine and waits for the events that complete them.
 struct EngineDriver {
     handle: EngineHandle,
-    events: mpsc::UnboundedReceiver<CoreEvent>,
+    events: shale_app::CoreEventReceiver,
     fast_provider: ProviderId,
     slow_provider: ProviderId,
     workload: EngineSoakWorkload,

@@ -1,7 +1,7 @@
 use super::*;
 
 pub(super) async fn recv_until<F, T>(
-    rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
+    rx: &mut CoreEventReceiver,
     timeout: Duration,
     mut pred: F,
 ) -> T
@@ -26,10 +26,7 @@ where
 /// The engine limits the connection itself and reports a failure as an error status, so this
 /// waits for that report. The outer limit only keeps an engine that never reports from hanging
 /// the test run.
-pub(super) async fn wait_mcp_connected(
-    rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
-    server_id: &str,
-) {
+pub(super) async fn wait_mcp_connected(rx: &mut shale_app::CoreEventReceiver, server_id: &str) {
     recv_until(rx, Duration::from_secs(60), |ev| {
         let CoreEvent::McpServersUpdated { servers, tools } = ev else {
             return None;
@@ -62,7 +59,7 @@ pub(super) fn test_engine_config() -> EngineConfig {
 
 pub(super) async fn configure_openai_compat_provider(
     handle: &shale_app::EngineHandle,
-    rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
+    rx: &mut CoreEventReceiver,
     base_url: String,
     kind: ProviderKind,
 ) {
@@ -83,7 +80,7 @@ pub(super) async fn configure_openai_compat_provider(
     .await;
 }
 
-pub(super) async fn wait_bootstrap(rx: &mut mpsc::UnboundedReceiver<CoreEvent>) {
+pub(super) async fn wait_bootstrap(rx: &mut CoreEventReceiver) {
     let mut got_convs = false;
     let mut got_providers = false;
     let mut got_cost = false;
