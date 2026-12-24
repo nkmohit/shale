@@ -636,8 +636,10 @@ fn remove_abandoned_temp_files(folder: &Path, now: SystemTime) {
             .and_then(|id| uuid::Uuid::try_parse(id).ok())
             // A UUID can be spelled in several ways, but Shale only uses one.
             .filter(|id| name.to_str() == Some(temp_file_name(*id).as_str()))
+            // Shale only makes version 7. Others can hold a date that `SystemTime` cannot.
+            .filter(|id| id.get_version_num() == 7)
             .and_then(|id| id.get_timestamp())
-            .map(|time| UNIX_EPOCH + Duration::from_secs(time.to_unix().0));
+            .and_then(|time| UNIX_EPOCH.checked_add(Duration::from_secs(time.to_unix().0)));
         if created.is_some_and(is_old)
             // Does not follow symbolic links.
             && entry.metadata().is_ok_and(|meta| {
@@ -1086,6 +1088,11 @@ mod tests {
             create(super::temp_file_name(id_from(now)), old),
             create(super::temp_file_name(id_from(old)), now),
             create(super::temp_file_name(uuid::Uuid::new_v4()), old),
+            // Version 1 with a date in 1582, which Windows cannot represent as a system time.
+            create(
+                ".shale-export-00000000-0000-1000-8000-000000000000.tmp".into(),
+                old,
+            ),
             create(format!(".shale-export-{}.tmp", id_from(old).simple()), old),
             create(format!(".shale-export-{}.tmp.md", id_from(old)), old),
             create(".shale-export-notes.tmp".into(), old),
