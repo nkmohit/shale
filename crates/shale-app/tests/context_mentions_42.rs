@@ -86,7 +86,10 @@ async fn attach_files_ingests_text_and_png_rejects_binary_and_asks_before_adding
 
     engine
         .send(AppCommand::AttachFiles {
-            window_id,
+            target: shale_core::ComposerTarget {
+                window_id,
+                conversation_id: None,
+            },
             paths: vec![rust_file.to_string_lossy().into_owned()],
         })
         .expect("send attach rust file");
@@ -116,7 +119,10 @@ async fn attach_files_ingests_text_and_png_rejects_binary_and_asks_before_adding
 
     engine
         .send(AppCommand::AttachFiles {
-            window_id,
+            target: shale_core::ComposerTarget {
+                window_id,
+                conversation_id: None,
+            },
             paths: vec![png_file.to_string_lossy().into_owned()],
         })
         .expect("send attach png");
@@ -139,7 +145,10 @@ async fn attach_files_ingests_text_and_png_rejects_binary_and_asks_before_adding
 
     engine
         .send(AppCommand::AttachFiles {
-            window_id,
+            target: shale_core::ComposerTarget {
+                window_id,
+                conversation_id: None,
+            },
             paths: vec![bin_file.to_string_lossy().into_owned()],
         })
         .expect("send attach binary");
@@ -169,7 +178,10 @@ async fn attach_files_ingests_text_and_png_rejects_binary_and_asks_before_adding
 
     engine
         .send(AppCommand::AttachFiles {
-            window_id,
+            target: shale_core::ComposerTarget {
+                window_id,
+                conversation_id: None,
+            },
             paths: vec![kb_dir.to_string_lossy().into_owned()],
         })
         .expect("send attach folder");
@@ -289,7 +301,10 @@ async fn dropped_folders_that_cannot_be_added_explain_why_and_change_nothing() {
     for (folder, expected_title, expected_message) in cases {
         engine
             .send(AppCommand::AttachFiles {
-                window_id,
+                target: shale_core::ComposerTarget {
+                    window_id,
+                    conversation_id: None,
+                },
                 paths: vec![folder.to_string_lossy().into_owned()],
             })
             .expect("send attach folder");

@@ -1694,13 +1694,25 @@ fn failed_create_restores_composer_draft_and_subsequent_unrelated_load_or_create
                 .any(|c| matches!(c, AppCommand::SendMessage { .. })),
             "unrelated ConversationLoaded / ConversationCreated after a failed create must emit zero SendMessage commands"
         );
+        // The user picked another chat, so the draft waits for the next one without a chat.
+        assert!(composer.read(cx).value().is_empty());
+        assert!(view.read(cx).state().composer_attachments.is_empty());
+        let stored = cmds.iter().rev().find_map(|c| match c {
+            AppCommand::SaveComposerDraft {
+                conversation_id: None,
+                text,
+                attachments,
+                closing: true,
+                ..
+            } => Some((text.as_str(), attachments.clone())),
+            _ => None,
+        });
         assert_eq!(
-            composer.read(cx).value().as_ref(),
-            "Investigate failed persistence draft"
-        );
-        assert_eq!(
-            view.read(cx).state().composer_attachments,
-            vec![att_text, att_image]
+            stored,
+            Some((
+                "Investigate failed persistence draft",
+                Some(vec![att_text, att_image])
+            ))
         );
     })
     .unwrap();

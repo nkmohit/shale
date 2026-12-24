@@ -2576,15 +2576,19 @@ fn held_enter_in_an_overlay_does_not_press_the_restored_button(cx: &mut TestAppC
                 !any_of_these_overlays_open(view.read(cx).state()),
                 "{name} must be closed"
             );
+            // A search hit opens its chat, and that moves the focus to the composer.
             assert_eq!(
                 window.find("mcp-approve-btn").focused(),
-                Some(true),
+                Some(name != "global search"),
                 "{name}"
             );
         })
         .unwrap();
         assert!(!has_command(&commands, is_approval), "{name}");
 
+        if name == "global search" {
+            continue;
+        }
         send_enter(true, Default::default(), handle.into(), cx);
         send_enter(false, Default::default(), handle.into(), cx);
         assert!(has_command(&commands, is_approval), "{name}");

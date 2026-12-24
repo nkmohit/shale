@@ -1020,6 +1020,8 @@ fn unsent_draft_turns_the_shortcuts_off_outside_the_composer(cx: &mut TestAppCon
     // Focus is on the window root, then in the find bar.
     cx.update_window(handle.into(), |_, window, cx| {
         composer.update(cx, |input, cx| input.set_value("Draft", window, cx));
+        // The composer has the focus at launch.
+        view.focus_handle(cx).focus(window, cx);
     })
     .unwrap();
     for focus_find_bar in [false, true] {

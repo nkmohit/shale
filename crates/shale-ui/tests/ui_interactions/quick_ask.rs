@@ -2282,10 +2282,13 @@ fn overlay_open_in_full_chat_keeps_the_answer_and_moves_newer_text_to_the_compos
     cx.run_until_parked();
     let (_, response, _) = only_promotion(&commands);
     assert_eq!(response, "WAL appends");
-    // This window has a composer, so nothing needs to be stored for later.
+    // The new chat gets the newer text as its draft.
     assert_eq!(
         promoted_question_and_draft(&commands),
-        ("Explain WAL".to_owned(), None)
+        (
+            "Explain WAL".to_owned(),
+            Some("And checkpoints?".to_owned())
+        )
     );
     assert!(
         !commands
@@ -2298,51 +2301,8 @@ fn overlay_open_in_full_chat_keeps_the_answer_and_moves_newer_text_to_the_compos
     cx.update_window(win, |_, _, cx| {
         assert_eq!(
             view.read(cx).composer_input().read(cx).value().as_ref(),
-            "Older draft\n\nAnd checkpoints?"
-        );
-    })
-    .unwrap();
-}
-
-#[gpui_kit::test]
-fn stored_draft_reaches_the_composer_of_the_window_that_shows_the_chat(cx: &mut TestAppContext) {
-    let (handle, view, commands) = mount_window(cx, demo_showcase_state());
-    let shown = view
-        .read_with(cx, |v, _| v.state().active_conversation_id())
-        .expect("demo state shows a chat");
-    let clears = |commands: &Arc<Mutex<Vec<AppCommand>>>| {
-        commands
-            .lock()
-            .unwrap()
-            .iter()
-            .filter(|c| matches!(c, AppCommand::ClearComposerDraft { .. }))
-            .count()
-    };
-    cx.update_window(handle.into(), |_, window, cx| {
-        let offer = |conversation_id, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
-            view.update(cx, |v, cx| {
-                v.apply_core_event(
-                    CoreEvent::ComposerDraftLoaded {
-                        conversation_id,
-                        text: "And checkpoints?".into(),
-                    },
-                    window,
-                    cx,
-                );
-            });
-        };
-        // A draft of a chat that is not on screen stays stored.
-        offer(shale_core::ConversationId::new(), window, cx);
-        assert_eq!(clears(&commands), 0);
-        assert_eq!(view.read(cx).composer_input().read(cx).value().as_ref(), "");
-
-        // Offered twice before the store has forgotten it, but shown once.
-        offer(shown, window, cx);
-        offer(shown, window, cx);
-        assert_eq!(clears(&commands), 2);
-        assert_eq!(
-            view.read(cx).composer_input().read(cx).value().as_ref(),
-            "And checkpoints?"
+            "Older draft",
+            "the draft of the chat on screen stays as it is"
         );
     })
     .unwrap();

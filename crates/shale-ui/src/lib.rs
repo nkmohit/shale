@@ -59,6 +59,7 @@ pub use theme::{
     shale_light_tokens, shale_strata_mark, tabular_mono_features,
 };
 pub use views::activity::register_system_notification_responses;
+pub use views::composer_drafts::flush_composer_drafts;
 pub use views::damaged_database::{DamagedDatabaseAction, DamagedDatabaseView, DamagedHistory};
 pub use views::overlays::parse_highlighted_snippet;
 pub use views::quick_ask::STANDALONE_QUICK_ASK_MIN_SIZE;

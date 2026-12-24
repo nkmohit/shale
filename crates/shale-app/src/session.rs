@@ -182,7 +182,10 @@ pub(crate) fn expect_initial_conversation(state: &mut ShaleUiState, initial: Ini
         InitialConversation::First => state.accept_initial_conversation = true,
         // Waiting for this exact chat keeps the window on an empty new chat if it
         // was deleted, instead of adopting the next chat another window opens.
-        InitialConversation::Saved(id) => state.pending_conversation_id = Some(id),
+        InitialConversation::Saved(id) => {
+            state.pending_conversation_id = Some(id);
+            state.initial_conversation_id = Some(id);
+        }
         InitialConversation::NewChat => {}
     }
 }

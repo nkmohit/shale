@@ -39,8 +39,8 @@ use shale_core::{
     ProviderConfig, ProviderId, ProviderKind, ReadAloudStatus, ReasoningEffort, ResponseLatency,
     Role, SearchHit, SearchIndexStatus, ShaleThemeTokens, SpendGuardrail, SpendScope, SpendStatus,
     TokenEstimator, TokenMeasurement, TokenUsage, ToolApprovalState, ToolCallId, ToolCallRecord,
-    ToolRefusal, UpdateCheckStatus, VoiceConfig, VoiceSessionId, WindowId, builtin_model_catalog,
-    builtin_presets, estimate_cost_for_model, estimate_message_tokens,
+    ToolRefusal, UnsentDraft, UpdateCheckStatus, VoiceConfig, VoiceSessionId, WindowId,
+    builtin_model_catalog, builtin_presets, estimate_cost_for_model, estimate_message_tokens,
     estimate_message_tokens_without_images, estimate_tokens, estimate_tool_schema_tokens,
     estimate_turn_cost_usd, extract_tree_artifacts, fold_for_match, inline_image_data,
     is_builtin_theme_name, move_text_to_reasoning, normalize_lowercase_char,
@@ -1167,20 +1167,6 @@ pub struct QuickAskState {
     pub error: Option<String>,
     /// Request held until the user confirms spending past the monthly budget.
     pub pending_over_budget_confirm: Option<QuickAskPaidAction>,
-}
-
-/// Puts `added` below an unsent `draft`, so neither text is lost. Text that is already there
-/// is not repeated.
-#[must_use]
-pub fn join_drafts(draft: &str, added: &str) -> String {
-    let separator_and_added = format!("\n\n{added}");
-    if draft.trim().is_empty() || draft == added {
-        added.to_owned()
-    } else if draft.ends_with(&separator_and_added) {
-        draft.to_owned()
-    } else {
-        format!("{draft}{separator_and_added}")
-    }
 }
 
 impl QuickAskState {
@@ -2620,6 +2606,9 @@ pub struct ShaleUiState {
     pub notices_shown_by_app: bool,
     /// Conversation this window selected and is still waiting to load.
     pub pending_conversation_id: Option<ConversationId>,
+    /// Set while [`Self::pending_conversation_id`] is the chat of the last launch, which the user
+    /// did not pick. Text typed before it has loaded belongs to it.
+    pub initial_conversation_id: Option<ConversationId>,
     /// Open conversation that missed engine events and was not reloaded, because the lag
     /// resync asked for [`Self::pending_conversation_id`] instead.
     pub unrefreshed_conversation_id: Option<ConversationId>,
@@ -2934,6 +2923,7 @@ impl Default for ShaleUiState {
             saved_chat_settings: None,
             notices_shown_by_app: false,
             pending_conversation_id: None,
+            initial_conversation_id: None,
             unrefreshed_conversation_id: None,
             pending_create_request_id: None,
             auto_title_conversations: true,
@@ -4766,19 +4756,40 @@ impl ShaleUiState {
         None
     }
 
-    /// Adds `text` to the draft that Edit & Branch mode has set aside. Returns `false` when no
+    /// The draft that Edit & Branch mode has set aside, as text and attachments. `None` when no
     /// edit is active, so the composer itself holds the draft.
-    #[must_use]
-    pub fn add_to_stashed_draft(&mut self, text: &str) -> bool {
-        let Some(draft) = self.stashed_composer_draft.as_mut() else {
+    pub(crate) fn stashed_draft(&self) -> Option<(&str, &[Attachment])> {
+        self.stashed_composer_draft
+            .as_ref()
+            .map(|draft| (draft.text.as_str(), &draft.attachments[..]))
+    }
+
+    /// `@url` pages still loading for the unsent draft, not for an edit.
+    pub(crate) fn draft_url_fetches(&self) -> &[String] {
+        self.stashed_composer_draft
+            .as_ref()
+            .map_or(&self.pending_url_fetches, |draft| {
+                &draft.pending_url_fetches
+            })
+    }
+
+    /// Adds an older `draft` above the one that Edit & Branch mode has set aside. Returns `false`
+    /// when no edit is active.
+    pub(crate) fn put_before_stashed_draft(&mut self, draft: &UnsentDraft) -> bool {
+        let Some(stashed) = self.stashed_composer_draft.as_mut() else {
             return false;
         };
-        draft.text = join_drafts(&draft.text, text);
+        let joined = draft.clone().followed_by(UnsentDraft {
+            text: std::mem::take(&mut stashed.text),
+            attachments: std::mem::take(&mut stashed.attachments),
+        });
+        stashed.text = joined.text;
+        stashed.attachments = joined.attachments;
         true
     }
 
     /// Closes composer menus, previews, and confirmations that refer to replaced contents.
-    fn reset_composer_transients(&mut self) {
+    pub(crate) fn reset_composer_transients(&mut self) {
         self.slash_menu_open = false;
         self.slash_menu_selected = 0;
         self.slash_menu_navigated = false;
@@ -4932,6 +4943,11 @@ impl ShaleUiState {
                     self.pending_conversation_id = None;
                 }
             }
+            // The root view owns the composer and handles these.
+            CoreEvent::ComposerDraftLoaded { .. }
+            | CoreEvent::SendRejected { .. }
+            | CoreEvent::EditRejected { .. }
+            | CoreEvent::QuickAskPromotionFailed { .. } => {}
             CoreEvent::ConversationUpdated { conversation } => {
                 let mut leaf_changed = false;
                 if let Some(tree) = &mut self.active_tree
@@ -5691,8 +5707,6 @@ impl ShaleUiState {
                     self.quick_ask.error = Some(error);
                 }
             }
-            // Both are handled by the root view, which owns the composer and the save in progress.
-            CoreEvent::ComposerDraftLoaded { .. } | CoreEvent::QuickAskPromotionFailed { .. } => {}
             CoreEvent::QuickAskTriggered => {
                 effect.open_quick_ask = true;
             }
@@ -6172,10 +6186,12 @@ impl ShaleUiState {
                     .collect();
                 self.indexed_files = files;
             }
+            // The root view has already turned away files for another window or chat.
             CoreEvent::ContextAttachmentReady {
                 window_id,
                 attachment,
                 source_url,
+                ..
             } => {
                 if window_id != self.window_id {
                     return effect;
@@ -15190,6 +15206,7 @@ mod tests {
         let window_id = WindowId::new();
         let page_ready = |url: &str| CoreEvent::ContextAttachmentReady {
             window_id,
+            target: None,
             attachment: Attachment {
                 id: AttachmentId::new(),
                 name: url.into(),
@@ -15768,8 +15785,11 @@ mod tests {
         }
 
         // 4 characters: one token by chars/4, four by the core estimator.
+        let open = Conversation::new("Open");
+        let conversation_id = open.id;
+        state.active_tree = Some(ConversationTree::new(open));
         state.apply_core_event(CoreEvent::StreamDelta {
-            conversation_id: ConversationId::new(),
+            conversation_id,
             message_id: MessageId::new(),
             text_delta: "你好世界".into(),
             reasoning_delta: None,
@@ -17071,6 +17091,7 @@ mod tests {
 
         requester.pending_url_fetches.push(url.clone());
         let ready = CoreEvent::ContextAttachmentReady {
+            target: None,
             window_id: requester.window_id,
             attachment: Attachment {
                 id: AttachmentId::new(),

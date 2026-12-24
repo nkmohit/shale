@@ -13,10 +13,11 @@ use crate::db::Store;
 use crate::error::{StoreError, StoreResult};
 use crate::knowledge::copy_conversation_knowledge_overrides_tx;
 
+use super::composer_drafts::{composer_draft_key, delete_composer_draft_tx};
 use super::messages::{
     MESSAGE_COLUMNS, MessageRow, insert_message_tx, insert_message_without_spend_tx,
 };
-use super::settings::{delete_setting_tx, set_setting_tx};
+use super::settings::set_setting_tx;
 use super::{
     expect_one, from_micros, parse_id, parse_opt_id, to_micros, validate_message_in_conversation,
     validate_parent_in_conversation,
@@ -24,11 +25,6 @@ use super::{
 
 pub(super) const CONVERSATION_COLUMNS: &str =
     "id, title, folder_id, pinned, preset_id, created_at, updated_at, active_leaf";
-
-/// `app_settings` key of a conversation's unsent composer text.
-fn composer_draft_key(id: ConversationId) -> String {
-    format!("composer_draft:{id}")
-}
 
 pub(super) struct ConversationRow {
     id: String,
@@ -465,7 +461,7 @@ impl Store {
         self.with_tx(|tx| {
             save_tree_tx(tx, tree, insert_message_without_spend_tx)?;
             if let Some(draft) = draft {
-                set_setting_tx(tx, &composer_draft_key(tree.conversation().id), draft)?;
+                set_setting_tx(tx, &composer_draft_key(Some(tree.conversation().id)), draft)?;
             }
             insert_branch_choices_tx(tx, tree)
         })
@@ -479,16 +475,6 @@ impl Store {
             save_tree_tx(tx, fork, insert_message_tx)?;
             copy_conversation_knowledge_overrides_tx(tx, source, fork.conversation().id)
         })
-    }
-
-    /// Reads the unsent composer text stored with a conversation.
-    pub fn composer_draft(&self, id: ConversationId) -> StoreResult<Option<String>> {
-        self.get_setting(&composer_draft_key(id))
-    }
-
-    /// Forgets the unsent composer text stored with a conversation, if any.
-    pub fn clear_composer_draft(&self, id: ConversationId) -> StoreResult<bool> {
-        self.delete_setting(&composer_draft_key(id))
     }
 
     /// Lists conversations: pinned first, then most recently updated.
@@ -694,7 +680,7 @@ impl Store {
     /// Returns `false` if it did not exist.
     pub fn delete_conversation(&self, id: ConversationId) -> StoreResult<bool> {
         self.with_tx(|tx| {
-            delete_setting_tx(tx, &composer_draft_key(id))?;
+            delete_composer_draft_tx(tx, Some(id))?;
             Ok(tx.execute(
                 "DELETE FROM conversations WHERE id = ?1",
                 params![id.to_string()],

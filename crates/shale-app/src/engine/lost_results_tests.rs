@@ -117,6 +117,7 @@ impl Fixture {
         handle_send_message(
             &self.state,
             SendMessageParams {
+                send_id: 0,
                 conversation_id,
                 parent_id: None,
                 content: "zebra".into(),

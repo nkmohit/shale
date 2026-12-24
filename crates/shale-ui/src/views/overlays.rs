@@ -1246,6 +1246,8 @@ impl ShaleRootView {
         }
         let idx = self.state.global_search_selected.min(hits.len() - 1);
         if let Some(hit) = hits.get(idx).cloned() {
+            // The composer gets the focus, and a held key would send the draft it shows.
+            ApprovalKeyGuard::update(cx, ApprovalKeyGuard::ignore_enter_until_release);
             self.jump_to_search_hit(&hit, window, cx);
         }
     }
@@ -1290,7 +1292,8 @@ impl ShaleRootView {
                 s.scroll_to_item(row_ix, cx);
             });
         }
-        self.restore_dialog_overlay_origin(window, cx);
+        self.dialog_overlay_origin = None;
+        self.focus_composer(window, cx);
         cx.notify();
     }
 
@@ -2672,6 +2675,7 @@ impl ShaleRootView {
             return;
         }
         self.close_command_palette(window, cx);
+        let opens_chat = matches!(action, PaletteAction::SelectConversation(_));
         match action {
             PaletteAction::Dispatch(build) => {
                 let action = build();
@@ -2803,7 +2807,10 @@ impl ShaleRootView {
         }
         // An overlay opened by the action keeps the origin and returns to it when it closes.
         // Opening Quick Ask consumes the origin, and restoring then focuses its input.
-        if !self.is_dialog_overlay_open() {
+        if opens_chat {
+            self.dialog_overlay_origin = None;
+            self.focus_composer(window, cx);
+        } else if !self.is_dialog_overlay_open() {
             self.restore_dialog_overlay_origin(window, cx);
         }
         cx.notify();

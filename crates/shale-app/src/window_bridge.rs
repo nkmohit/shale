@@ -63,6 +63,7 @@ fn should_deliver_event_to_window(
         | CoreEvent::ArenaSessionsListed { window_id, .. }
         | CoreEvent::ArenaSessionsListFailed { window_id }
         | CoreEvent::ArenaSessionLoaded { window_id, .. }
+        | CoreEvent::ComposerDraftLoaded { window_id, .. }
         | CoreEvent::ExportNeedsReplaceConfirmation { window_id, .. } => {
             *window_id == target_window_id
         }

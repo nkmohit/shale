@@ -7,9 +7,9 @@ use std::time::Duration;
 use gpui_kit::base::Root;
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    Animation, AnimationExt as _, AnyElement, AppContext as _, Context, Entity, IntoElement,
-    ParentElement as _, Render, Styled as _, TestAppContext, Window, WindowHandle, div, hsla, px,
-    size,
+    Animation, AnimationExt as _, AnyElement, AppContext as _, Context, Entity, Focusable as _,
+    IntoElement, ParentElement as _, Render, Styled as _, TestAppContext, VisualTestContext,
+    Window, WindowHandle, div, hsla, px, size,
 };
 use shale_core::{
     Attachment, AttachmentId, AttachmentKind, Conversation, ConversationId, ConversationTree,
@@ -337,7 +337,8 @@ fn perf_chip_lets_an_idle_window_sleep(cx: &mut TestAppContext) {
             })
             .expect("the window must run out of requested frames")
     };
-    pass_frames(cx, handle, FRAMES_PER_SECOND);
+    // The caret of the focused composer stops blinking first.
+    pass_frames(cx, handle, 6 * FRAMES_PER_SECOND);
     assert_eq!(
         frames_until_idle(cx),
         0,
@@ -360,4 +361,45 @@ fn perf_chip_lets_an_idle_window_sleep(cx: &mut TestAppContext) {
     });
     cx.run_until_parked();
     assert_eq!(frames_until_idle(cx), 0);
+}
+
+#[gpui_kit::test]
+fn the_caret_does_not_redraw_an_idle_or_inactive_window(cx: &mut TestAppContext) {
+    let (handle, view) = mount(cx, ShaleUiState::default());
+    let renders_in_seconds = |cx: &mut TestAppContext, seconds: usize| {
+        let before = cx.read_entity(&view, |view, _| view.render_count);
+        pass_frames(cx, handle, seconds * FRAMES_PER_SECOND);
+        cx.read_entity(&view, |view, _| view.render_count) - before
+    };
+    let composer_is_focused = |cx: &mut TestAppContext| {
+        cx.update_window(handle.into(), |_, window, cx| {
+            let input = view.read(cx).composer_input().read(cx);
+            input.focus_handle(cx).is_focused(window)
+        })
+        .unwrap()
+    };
+
+    // Opened in the background. Entrance transitions end within the first second.
+    VisualTestContext::from_window(handle.into(), cx).deactivate_window();
+    pass_frames(cx, handle, FRAMES_PER_SECOND);
+    assert!(composer_is_focused(cx));
+    assert_eq!(renders_in_seconds(cx, 3), 0, "opened in the background");
+
+    // Active: the caret blinks, and rests when nobody types.
+    cx.update_window(handle.into(), |_, window, _| window.activate_window())
+        .unwrap();
+    cx.run_until_parked();
+    let blinks = renders_in_seconds(cx, 3);
+    assert!((4..=8).contains(&blinks), "{blinks} renders while blinking");
+    pass_frames(cx, handle, 3 * FRAMES_PER_SECOND);
+    assert_eq!(renders_in_seconds(cx, 3), 0, "no input for a while");
+
+    // A key press starts it again, and it stops at once when the window goes to the background.
+    cx.update_window(handle.into(), |_, window, cx| window.input("a", cx))
+        .unwrap();
+    assert!(renders_in_seconds(cx, 2) > 0);
+    VisualTestContext::from_window(handle.into(), cx).deactivate_window();
+    pass_frames(cx, handle, FRAMES_PER_SECOND);
+    assert!(composer_is_focused(cx));
+    assert_eq!(renders_in_seconds(cx, 3), 0, "sent to the background");
 }

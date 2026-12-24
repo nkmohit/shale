@@ -46,6 +46,9 @@ fn sidebar_keyboard_arrow_navigation_and_enter_opens_thread(cx: &mut TestAppCont
         let visible = view.read(cx).state().visible_sidebar_conversation_ids();
         assert!(visible.len() >= 4);
 
+        // The composer has focus at launch. F6 moves on to the sidebar list.
+        window.press("f6", cx);
+
         // Starts from the open thread, the first of the two pinned ones. The folder comes next.
         let folder_id = view.read(cx).state().folders[0].id;
         window.press("down", cx);
@@ -161,7 +164,7 @@ fn sidebar_folder_and_conversation_crud_emits_all_typed_commands(cx: &mut TestAp
 }
 
 #[gpui_kit::test]
-fn sidebar_click_focuses_list_for_arrow_nav_and_cmd_f_focuses_filter(cx: &mut TestAppContext) {
+fn sidebar_click_focuses_composer_and_f6_returns_to_list_and_filter(cx: &mut TestAppContext) {
     let (handle, view, commands) = mount_window(cx, demo_showcase_state());
 
     cx.update_window(handle.into(), |_, window, cx| {
@@ -169,12 +172,16 @@ fn sidebar_click_focuses_list_for_arrow_nav_and_cmd_f_focuses_filter(cx: &mut Te
 
         let visible = view.read(cx).state().visible_sidebar_conversation_ids();
 
-        // Clicking a sidebar row selects it AND moves focus to the sidebar list.
+        // Clicking a sidebar row selects it and moves focus to the composer (#716).
         window.click("sidebar-thread-0", cx);
         window.render_frame(cx);
         assert_eq!(view.read(cx).state().sidebar_focus, thread(visible[0]));
 
-        // Arrow navigation works immediately after the row click.
+        let composer = view.read(cx).composer_input().clone();
+        assert!(composer.read(cx).focus_handle(cx).is_focused(window));
+
+        // F6 returns to the list, where arrow navigation continues from the clicked row.
+        window.press("f6", cx);
         window.press("down", cx);
         window.render_frame(cx);
         assert_eq!(view.read(cx).state().sidebar_focus, thread(visible[1]));
@@ -186,6 +193,10 @@ fn sidebar_click_focuses_list_for_arrow_nav_and_cmd_f_focuses_filter(cx: &mut Te
             c,
             AppCommand::SelectConversation { conversation_id } if *conversation_id == visible[1]
         )));
+
+        // Opening a chat with Enter focuses the composer as well.
+        assert!(composer.read(cx).focus_handle(cx).is_focused(window));
+        window.press("f6", cx);
 
         // While the sidebar has focus, Cmd/Ctrl+F focuses the sidebar filter instead of opening
         // in-chat find.
@@ -706,6 +717,9 @@ fn sidebar_preserves_scroll_position_across_updates_and_keyboard_reveal(cx: &mut
             "collapsing a folder must preserve scroll position instead of resetting to 0, got {after_collapse_ix}"
         );
 
+        // Arrow keys belong to the composer until the list has focus.
+        window.press("f6", cx);
+
         // 6. Keyboard navigation after a sidebar_generation bump (before render) must keep
         //    scroll_to_reveal_item's scroll offset across the subsequent render_sidebar.
         view.update(cx, |v, cx| {
@@ -994,6 +1008,8 @@ fn enter_opens_the_focused_thread_after_another_window_reorders_the_list(cx: &mu
 
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
+        // The composer has the focus until F6 moves it to the list.
+        window.press("f6", cx);
         window.press("down", cx);
         let target = view.read(cx).state().visible_sidebar_conversation_ids()[1];
         assert_eq!(view.read(cx).state().sidebar_focus, thread(target));
@@ -1016,6 +1032,8 @@ fn enter_opens_the_focused_thread_after_another_window_reorders_the_list(cx: &mu
             c,
             AppCommand::SelectConversation { conversation_id } if *conversation_id == target
         )));
+
+        window.press("f6", cx);
 
         // Once it is deleted, Enter must not open the row that took its place.
         view.update(cx, |v, cx| {
@@ -1044,6 +1062,8 @@ fn sidebar_keys_toggle_folders_rename_rows_and_open_the_action_tray(cx: &mut Tes
 
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
+        // The composer has the focus until F6 moves it to the list.
+        window.press("f6", cx);
         let folder_id = view.read(cx).state().folders[0].id;
         let target = view.read(cx).state().visible_sidebar_conversation_ids()[1];
         let is_collapsed =
@@ -1152,6 +1172,8 @@ fn superseded_selection_is_not_revived_by_another_windows_load(cx: &mut TestAppC
 
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
+        // The composer has the focus until F6 moves it to the list.
+        window.press("f6", cx);
         let active_id = view.read(cx).state().active_conversation_id();
         let visible = view.read(cx).state().visible_sidebar_conversation_ids();
         let row = visible
@@ -1243,6 +1265,7 @@ fn every_way_out_of_the_action_tray_gives_the_focus_back_to_the_list(cx: &mut Te
                 v.state_mut()
                     .focus_sidebar_row(SidebarFocusTarget::Conversation(target))
             });
+            window.press("f6", cx);
             window.press("shift-f10", cx);
             window.render_frame(cx);
             if action == "sidebar-rename-cancel" {
@@ -1285,6 +1308,8 @@ fn delete_key_asks_about_the_focused_thread_after_the_list_moved(cx: &mut TestAp
 
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
+        // The composer has the focus until F6 moves it to the list.
+        window.press("f6", cx);
         window.press("down", cx);
         let target = view.read(cx).state().visible_sidebar_conversation_ids()[1];
         let mut moved = view.read(cx).state().conversations[5].clone();
@@ -1354,6 +1379,8 @@ fn enter_shows_the_focused_thread_in_a_window_of_the_app(cx: &mut TestAppContext
 
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
+        // The composer has the focus until F6 moves it to the list.
+        window.press("f6", cx);
         window.press("down", cx);
         let target = view.read(cx).state().visible_sidebar_conversation_ids()[1];
         assert_eq!(view.read(cx).state().sidebar_focus, thread(target));
@@ -1421,6 +1448,8 @@ fn sidebar_keys_keep_the_focused_row_in_view_without_a_jump(cx: &mut TestAppCont
             |cx: &gpui_kit::App| view.read(cx).state().collapsed_folders.contains(&folder_id);
 
         window.render_frame(cx);
+        // The composer has the focus until F6 moves it to the list.
+        window.press("f6", cx);
         view.update(cx, |v, _| {
             v.state_mut()
                 .focus_sidebar_row(SidebarFocusTarget::Folder(folder_id));

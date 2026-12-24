@@ -19,8 +19,8 @@ use super::attachments::{handle_attach_files, handle_fetch_url_context};
 use super::bootstrap::dispatch_sync_window_state;
 use super::compaction::{CompactBranchParams, dispatch_compact_branch};
 use super::conversations::{
-    handle_clear_composer_draft, handle_count_conversation_branches, handle_create_conversation,
-    handle_create_folder, handle_delete_conversation, handle_delete_folder, handle_delete_message,
+    handle_count_conversation_branches, handle_create_conversation, handle_create_folder,
+    handle_delete_conversation, handle_delete_folder, handle_delete_message,
     handle_fork_conversation, handle_move_conversation_to_folder, handle_pin_conversation,
     handle_rename_conversation, handle_rename_folder, handle_reveal_message,
     handle_select_branch_node, handle_select_conversation, handle_switch_branch,
@@ -29,6 +29,7 @@ use super::costs::handle_update_monthly_budget;
 use super::database_backup::{
     handle_backup_database, handle_cancel_database_restore, handle_prepare_database_restore,
 };
+use super::drafts::{SendOutcome, end_send};
 use super::import_export::{
     ExportDestination, dispatch_check_save_destination, dispatch_export_artifact,
     dispatch_export_conversation, dispatch_export_usage_csv, handle_import_auto,
@@ -111,12 +112,14 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
             use_knowledge,
             preset_id,
         } => {
+            let send_id = state.begin_send(Some(conversation_id), &content, &attachments);
             let tool_scope = state.request_tool_scope(preset_id);
             let s = Arc::clone(state);
             state.enqueue_reply_task(conversation_id, async move {
                 handle_send_message(
                     &s,
                     SendMessageParams {
+                        send_id,
                         conversation_id,
                         parent_id,
                         content,
@@ -402,11 +405,11 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
         } => {
             state.enqueue_search(window_id, request_seq, query, limit);
         }
-        AppCommand::ClearComposerDraft { conversation_id } => {
-            let s = Arc::clone(state);
-            state.enqueue_conversation_task(conversation_id, async move {
-                handle_clear_composer_draft(&s, conversation_id).await;
-            });
+        command @ (AppCommand::SaveComposerDraft { .. }
+        | AppCommand::LoadComposerDraft { .. }
+        | AppCommand::AddDraftAttachment { .. }) => {
+            state.queue_draft_command(command);
+            state.spawn_draft_worker();
         }
         AppCommand::SelectConversation { conversation_id } => {
             let s = Arc::clone(state);
@@ -458,11 +461,17 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
             conv.id = conversation_id;
             conv.preset_id = preset_id;
             let tool_scope = state.request_tool_scope(preset_id);
+            // A draft of a chat that does not exist yet would not be stored.
+            let send_id = state.begin_send(None, &content, &attachments);
             let s = Arc::clone(state);
             let start = async move {
                 // After a failure the window gives the text back to the user, so a second try
                 // here could save a message that the user then sends again.
                 if !handle_create_conversation(&s, window_id, conv, request_id).await {
+                    // Not while quitting: the window is gone, so the draft keeps the message.
+                    if !s.shutdown.is_cancelled() {
+                        end_send(&s, send_id, conversation_id, SendOutcome::KeptByWindow).await;
+                    }
                     return;
                 }
                 for (folder_id, enabled) in knowledge_overrides {
@@ -477,6 +486,7 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
                 handle_send_message(
                     &s,
                     SendMessageParams {
+                        send_id,
                         conversation_id,
                         parent_id: None,
                         content,
@@ -881,10 +891,10 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
                 handle_test_knowledge_embeddings(&s, config).await;
             });
         }
-        AppCommand::AttachFiles { window_id, paths } => {
+        AppCommand::AttachFiles { target, paths } => {
             let s = Arc::clone(state);
             tokio::spawn(async move {
-                handle_attach_files(&s, window_id, paths).await;
+                handle_attach_files(&s, target, paths).await;
             });
         }
         AppCommand::FetchUrlContext { window_id, url } => {

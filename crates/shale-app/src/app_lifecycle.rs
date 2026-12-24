@@ -291,8 +291,15 @@ pub(crate) fn install_quit_hooks(
     cx.on_window_closed(move |cx, _window_id| {
         if cx.windows().is_empty() {
             // GPUI drops the closed window, and with it the view, only after this callback.
-            close_shutdown.begin_shutdown(close_windows.unsaved_preference_changes(cx));
-            cx.quit();
+            let unsaved = close_windows.unsaved_preference_changes(cx);
+            // Deferred, so that the closed window has reported its unsent text by then, whether
+            // from its own close handler or when its view was dropped.
+            let shutdown = Arc::clone(&close_shutdown);
+            cx.defer(move |cx| {
+                shale_ui::flush_composer_drafts(cx);
+                shutdown.begin_shutdown(unsaved);
+                cx.quit();
+            });
         }
     })
     .detach();
@@ -306,6 +313,7 @@ pub(crate) fn install_quit_hooks(
     let quit_shutdown = Arc::clone(shutdown);
     let quit_windows = windows.clone();
     cx.on_app_quit(move |cx| {
+        shale_ui::flush_composer_drafts(cx);
         quit_shutdown.begin_shutdown(quit_windows.unsaved_preference_changes(cx));
         quit_shutdown.wait_finished_for(QUIT_CALLBACK_DRAIN_TIMEOUT);
         std::future::ready(())
@@ -329,6 +337,7 @@ pub(crate) fn quit_on_termination_signal(
             // `begin_shutdown` must run here, on the main thread, because macOS
             // hotkey teardown is main-thread-only.
             cx.update(|cx| {
+                shale_ui::flush_composer_drafts(cx);
                 shutdown.begin_shutdown(windows.unsaved_preference_changes(cx));
                 cx.quit();
             });

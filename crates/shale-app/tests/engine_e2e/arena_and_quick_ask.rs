@@ -1345,7 +1345,8 @@ async fn arena_runs_of_two_windows_stream_side_by_side() {
     let mut finished = Vec::new();
     let mut ended = Vec::new();
     tokio::time::timeout(Duration::from_secs(10), async {
-        while ended.len() < 2 {
+        // The end of a run is reported before the result of its last column.
+        while ended.len() < 2 || finished.len() < 4 {
             match rx.recv().await.expect("channel closed") {
                 CoreEvent::ArenaColumnFinished {
                     session_id, status, ..
@@ -1900,27 +1901,50 @@ async fn promote_quick_ask_offers_the_unsent_draft_until_a_window_takes_it() {
         "the draft must not be stored as a message"
     );
 
-    // Offered on every selection, because the first window may have moved on before it arrived.
-    for _ in 0..2 {
+    // Offered to every window until one has taken it, because the first may close before it shows
+    // the text.
+    for request_seq in 1..=2 {
+        let window_id = WindowId::new();
         handle
-            .send(AppCommand::SelectConversation { conversation_id })
+            .send(AppCommand::LoadComposerDraft {
+                window_id,
+                conversation_id: Some(conversation_id),
+                request_seq,
+                take_new_chat_draft: false,
+            })
             .unwrap();
         let text = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
             CoreEvent::ComposerDraftLoaded {
-                conversation_id: id,
-                text,
-            } if id == conversation_id => Some(text),
+                window_id: id,
+                draft,
+                ..
+            } if id == window_id => Some(draft.text),
             _ => None,
         })
         .await;
         assert_eq!(text, "And checkpoints?");
+        handle
+            .send(AppCommand::SaveComposerDraft {
+                window_id,
+                conversation_id: Some(conversation_id),
+                text: if request_seq == 1 {
+                    text
+                } else {
+                    String::new()
+                },
+                attachments: None,
+                includes_loaded: true,
+                closing: true,
+            })
+            .unwrap();
     }
 
-    handle
-        .send(AppCommand::ClearComposerDraft { conversation_id })
-        .unwrap();
     tokio::time::timeout(Duration::from_secs(3), async {
-        while store.composer_draft(conversation_id).unwrap().is_some() {
+        while !store
+            .composer_draft(Some(conversation_id))
+            .unwrap()
+            .is_empty()
+        {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
@@ -1975,8 +1999,8 @@ async fn failed_quick_ask_promotion_names_the_conversation_it_could_not_save() {
     .await;
     assert!(!error.is_empty());
     assert_eq!(
-        store.composer_draft(conversation_id).unwrap(),
-        None,
+        store.composer_draft(Some(conversation_id)).unwrap(),
+        shale_core::UnsentDraft::default(),
         "a failed save must store nothing, the draft included"
     );
     handle.shutdown();

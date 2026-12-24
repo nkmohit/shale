@@ -309,6 +309,7 @@ fn test_engine_state_with_store_and_notices(
         knowledge_index_jobs: Mutex::new(KnowledgeIndexJobs::default()),
         knowledge_folders_emit: tokio::sync::Mutex::new(()),
         search: SearchCoordinator::new(),
+        drafts: DraftBook::default(),
         selection_seqs: Mutex::new(HashMap::new()),
         active_arenas: Mutex::new(HashMap::new()),
         active_arena_count: Arc::new(AtomicUsize::new(0)),
@@ -1155,6 +1156,7 @@ async fn a_message_sent_during_a_deletion_replies_to_the_surviving_branch() {
     });
     state.enqueue_conversation_task(conv_id, async move {
         let request = SendMessageParams {
+            send_id: 0,
             conversation_id: conv_id,
             parent_id: None,
             content: "My next question".into(),
@@ -3297,6 +3299,7 @@ async fn assert_next_send_keeps_reply(
     handle_send_message(
         state,
         SendMessageParams {
+            send_id: 0,
             conversation_id,
             parent_id: Some(reply_id),
             content: "Second question".into(),
@@ -4158,6 +4161,7 @@ async fn silent_server_ends_chat_arena_and_quick_ask_at_the_preferred_header_dea
     super::turns::handle_send_message(
         &state,
         super::turns::SendMessageParams {
+            send_id: 0,
             conversation_id,
             parent_id: None,
             content: "ping".into(),
@@ -4245,6 +4249,7 @@ async fn url_context_with_little_text_is_attached_and_warned_about() {
         window_id: target,
         attachment,
         source_url: emitted_url,
+        ..
     }) = rx.try_recv()
     else {
         panic!("the page must be attached");

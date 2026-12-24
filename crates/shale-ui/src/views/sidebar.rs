@@ -1022,7 +1022,7 @@ fn render_sidebar_row(
                             this.state.mode = AppMode::Chat;
                             this.state
                                 .focus_sidebar_row(SidebarFocusTarget::Conversation(conv_id));
-                            this.sidebar_list_focus.focus(window, cx);
+                            this.focus_composer(window, cx);
                             this.discard_dictation_when_leaving_chat(Some(conv_id));
                             this.state.pending_create_request_id = None;
                             this.emit_navigation(AppCommand::SelectConversation {

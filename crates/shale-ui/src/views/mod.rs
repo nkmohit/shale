@@ -9,6 +9,7 @@ mod arena_history;
 mod arena_params;
 mod artifact_pane;
 mod composer;
+pub(crate) mod composer_drafts;
 mod composer_paste;
 mod composer_turn;
 pub mod damaged_database;
@@ -61,14 +62,14 @@ use shale_core::mcp_credentials::{
 };
 use shale_core::{
     AppCommand, ArenaTarget, AssistantPreset, Attachment, AttachmentId, AttachmentKind,
-    ConversationId, CoreEvent, DEFAULT_MCP_TOOL_TIMEOUT_SECS, ElicitationId, ExternalAppKind,
-    Folder, FolderId, MAX_ARENA_COLUMNS, MAX_MCP_TOOL_TIMEOUT_SECS, MIN_MCP_TOOL_TIMEOUT_SECS,
-    McpServerConfig, McpTransport, MentionCategory, Message, MessageId, ModelParams,
-    NotificationLevel, PresetId, PromptBuiltinContext, PromptCategory, PromptImportMode,
-    PromptTemplate, PromptVariable, ProviderConfig, ProviderId, ProviderKind, ReasoningEffort,
-    RenderedPrompt, SavePermission, ShaleThemeTokens, ThemeAppearance, ToolApprovalState,
-    ToolCallId, builtin_presets, decode_base64_utf8, encode_base64, is_portal_document,
-    parse_mention_trigger, parse_slash_invocation, strip_mention_trigger,
+    ComposerTarget, ConversationId, CoreEvent, DEFAULT_MCP_TOOL_TIMEOUT_SECS, ElicitationId,
+    ExternalAppKind, Folder, FolderId, MAX_ARENA_COLUMNS, MAX_MCP_TOOL_TIMEOUT_SECS,
+    MIN_MCP_TOOL_TIMEOUT_SECS, McpServerConfig, McpTransport, MentionCategory, Message, MessageId,
+    ModelParams, NotificationLevel, PresetId, PromptBuiltinContext, PromptCategory,
+    PromptImportMode, PromptTemplate, PromptVariable, ProviderConfig, ProviderId, ProviderKind,
+    ReasoningEffort, RenderedPrompt, SavePermission, ShaleThemeTokens, ThemeAppearance,
+    ToolApprovalState, ToolCallId, builtin_presets, decode_base64_utf8, encode_base64,
+    is_portal_document, parse_mention_trigger, parse_slash_invocation, strip_mention_trigger,
 };
 
 use self::approval_keys::{ApprovalKeyGuard, platform_reports_repeat};
@@ -97,7 +98,7 @@ use crate::state::{
     AppMode, CommandCallback, FrameTimingTracker, InChatFindField, InChatFindMatch, McpBlankValue,
     McpSecretsForm, MentionEntry, ModelPickerOption, ModelPickerTarget, ModelSelection, PaidAction,
     PendingSend, ProviderPreset, QuickAskPaidAction, SendMode, SettingsTab, ShaleUiState,
-    SidebarFocusTarget, SlashMenuItem, join_drafts,
+    SidebarFocusTarget, SlashMenuItem,
 };
 use crate::status::AnnouncedAction;
 use crate::theme::{
@@ -329,6 +330,7 @@ pub struct ShaleRootView {
     pub(crate) new_folder_input: Option<Entity<InputState>>,
     pub(crate) rename_input: Option<Entity<InputState>>,
     pub(crate) composer_input: Entity<TextareaState>,
+    drafts: composer_drafts::ComposerDrafts,
     /// Whether the composer held a draft at any time since the last modifier key change. See
     /// [`Self::approval_shortcut_applies`].
     composer_had_draft_since_modifier_change: bool,
@@ -534,6 +536,8 @@ impl ShaleRootView {
                 cx,
             );
         }
+        // Before the inputs exist, because they do not hear of a change made in this function.
+        crate::theme::sync_caret_blink(window, cx);
 
         let focus_handle = cx.focus_handle();
         let sidebar_list_focus = cx.focus_handle();
@@ -589,6 +593,7 @@ impl ShaleRootView {
             if !this.state.window_inactive {
                 cx.set_global(LastActiveWindow(this.window_handle.window_id()));
             }
+            crate::theme::sync_caret_blink(window, cx);
             this.ensure_toast_timer(cx);
         }));
 
@@ -621,6 +626,7 @@ impl ShaleRootView {
             window,
             |this, input_state, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
+                    this.schedule_composer_draft_save(cx);
                     let (val, cursor) = {
                         let input = input_state.read(cx);
                         (input.value(), input.cursor())
@@ -629,7 +635,9 @@ impl ShaleRootView {
                     // The composer holds text now, or held some until this edit.
                     this.composer_had_draft_since_modifier_change = true;
                     let matches = this.state.filtered_slash_menu_items(&val);
-                    this.state.slash_menu_open = !matches.is_empty();
+                    // An inserted prompt that is only a command, such as `/clear`, stays text.
+                    this.state.slash_menu_open =
+                        !matches.is_empty() && this.plain_text_draft.as_deref() != Some(val.trim());
                     // Typing re-sorts the list. A selection kept by position could
                     // point at a server prompt after a command was typed in full.
                     this.state.slash_menu_selected = 0;
@@ -963,6 +971,7 @@ impl ShaleRootView {
             new_folder_input: None,
             rename_input: None,
             composer_input,
+            drafts: composer_drafts::ComposerDrafts::default(),
             composer_had_draft_since_modifier_change: false,
             shortcut_modifier_seen_down: false,
             composer_area_focus: cx.focus_handle(),
@@ -1057,6 +1066,8 @@ impl ShaleRootView {
         view.sync_frame_sampler(window, cx);
         view.ensure_toast_timer(cx);
         view.schedule_sidebar_day_refresh(cx);
+        view.init_composer_drafts(window, cx);
+        view.focus_composer(window, cx);
         view
     }
 
@@ -1171,22 +1182,12 @@ impl ShaleRootView {
                 _ => {}
             }
         }
-        // The standalone window has no composer on screen, so it leaves the draft stored.
-        if let CoreEvent::ComposerDraftLoaded {
-            conversation_id,
-            text,
-        } = &event
-            && !self.state.standalone_quick_ask
-            && self.state.active_conversation_id() == Some(*conversation_id)
-        {
-            self.add_unsent_draft(text, window, cx);
-            self.emit_command(AppCommand::ClearComposerDraft {
-                conversation_id: *conversation_id,
-            });
-        }
         if matches!(event, CoreEvent::ArenaStarted { window_id, .. } if window_id == self.state.window_id)
         {
             self.bump_arena_entrance_generation();
+        }
+        if self.redirect_late_attachment(&event) {
+            return;
         }
         if let CoreEvent::SaveDestinationChecked {
             window_id,
@@ -1253,6 +1254,7 @@ impl ShaleRootView {
             _ => None,
         };
         let was_hydrated = self.state.preferences_hydrated;
+        let draft_context = self.before_core_event(&event, window, cx);
         let mut effect = self.state.apply_core_event(event);
         if was_confirming_delete && self.state.pending_delete.is_none() {
             // The thread is gone, and with it the focused dialog and the button that opened it.
@@ -1436,6 +1438,7 @@ impl ShaleRootView {
                 });
             }
         }
+        self.after_core_event(&draft_context, window, cx);
         if effect.repeat_global_search {
             let cmd = self.state.repeat_global_search(50);
             self.emit_command(cmd);
@@ -4190,10 +4193,8 @@ impl ShaleRootView {
         self.plain_text_draft = Some(rendered.text.trim().to_owned());
         // Holding the key must not send the prompt before the user could read it.
         ApprovalKeyGuard::update(cx, ApprovalKeyGuard::ignore_enter_until_release);
-        self.composer_input.update(cx, |s, cx| {
-            s.set_value(rendered.text, window, cx);
-            s.focus(window, cx);
-        });
+        self.replace_composer_text_undoably(rendered.text, window, cx);
+        self.composer_input.update(cx, |s, cx| s.focus(window, cx));
         cx.notify();
     }
 
@@ -4414,8 +4415,7 @@ impl ShaleRootView {
         let fields_scroll = ScrollHandle::new();
         fields_scroll.scroll_to_item(first_to_fill);
 
-        self.composer_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.replace_composer_text_undoably(String::new(), window, cx);
         // Holding the key must not insert the fields before the user could check them.
         ApprovalKeyGuard::update(cx, ApprovalKeyGuard::ignore_enter_until_release);
         let fields = variables
@@ -4511,17 +4511,19 @@ impl ShaleRootView {
             .take()
             .map(|active| active.typed_line)
             .unwrap_or_default();
-        self.composer_input.update(cx, |s, cx| {
-            let draft = s.value();
-            if draft.trim().is_empty() {
-                if !typed_line.is_empty() {
-                    s.set_value(typed_line, window, cx);
-                }
-            } else if typed_line.trim().contains(char::is_whitespace) {
-                s.set_value(format!("{typed_line}\n\n{draft}"), window, cx);
-            }
-            s.focus(window, cx);
-        });
+        let draft = self.composer_input.read(cx).value();
+        let restored = if draft.trim().is_empty() {
+            (!typed_line.is_empty()).then_some(typed_line)
+        } else {
+            typed_line
+                .trim()
+                .contains(char::is_whitespace)
+                .then(|| format!("{typed_line}\n\n{draft}"))
+        };
+        if let Some(text) = restored {
+            self.replace_composer_text_undoably(text, window, cx);
+        }
+        self.composer_input.update(cx, |s, cx| s.focus(window, cx));
         cx.notify();
     }
 
@@ -4607,8 +4609,7 @@ impl ShaleRootView {
 
         match item {
             SlashMenuItem::Action(cmd) => {
-                self.composer_input
-                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.replace_composer_text_undoably(String::new(), window, cx);
                 match cmd.name {
                     "/fork" => {
                         if let Some(tree) = self.state.active_tree.as_ref() {
@@ -4765,6 +4766,7 @@ impl ShaleRootView {
                         s.set_value(next.clone(), window, cx);
                         s.set_cursor_position(pos, window, cx);
                     });
+                    self.schedule_composer_draft_save(cx);
                     self.sync_mention_trigger(&next, next_cursor_byte, cx);
                 }
                 cx.notify();
@@ -4772,7 +4774,7 @@ impl ShaleRootView {
             MentionEntry::AttachIndexedFile(file) => {
                 self.strip_active_mention_from_composer(&val, trigger.as_ref(), window, cx);
                 self.emit_command(AppCommand::AttachFiles {
-                    window_id: self.state.window_id,
+                    target: self.composer_target(),
                     paths: vec![file.absolute_path],
                 });
                 cx.notify();
@@ -4862,11 +4864,14 @@ impl ShaleRootView {
                 s.set_value(stripped, window, cx);
                 s.set_cursor_position(pos, window, cx);
             });
+            self.schedule_composer_draft_save(cx);
         }
     }
 
     /// Opens the native OS file picker to attach one or more local files to the composer.
     pub(crate) fn prompt_attach_files(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        // The user may open another chat before choosing a file.
+        let target = self.composer_target();
         let rx = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
             files: true,
             directories: false,
@@ -4878,7 +4883,7 @@ impl ShaleRootView {
                 && !paths.is_empty()
             {
                 let _ = weak.update(cx, |this, cx| {
-                    this.handle_dropped_paths(paths, cx);
+                    this.attach_paths(target, paths, cx);
                 });
             }
         })
@@ -5221,11 +5226,19 @@ impl ShaleRootView {
         cx.notify();
     }
 
-    /// Handles external file/folder paths dropped onto the thread/composer or chosen via picker.
-    ///
+    /// Handles external file/folder paths dropped or pasted onto the thread/composer.
+    pub fn handle_dropped_paths(&mut self, paths: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
+        self.attach_paths(self.composer_target(), paths, cx);
+    }
+
     /// Emits [`AppCommand::AttachFiles`] so all disk I/O runs off-thread on `ShaleEngine`.
     /// Folders come back as a proposal that the user must confirm in the composer.
-    pub fn handle_dropped_paths(&mut self, paths: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
+    fn attach_paths(
+        &mut self,
+        target: ComposerTarget,
+        paths: Vec<std::path::PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
         let path_strings: Vec<String> = paths
             .into_iter()
             .map(|p| p.to_string_lossy().into_owned())
@@ -5236,7 +5249,7 @@ impl ShaleRootView {
             return;
         }
         self.emit_command(AppCommand::AttachFiles {
-            window_id: self.state.window_id,
+            target,
             paths: path_strings,
         });
         cx.notify();
@@ -5488,6 +5501,7 @@ impl ShaleRootView {
             s.set_value(next, window, cx);
             s.focus(window, cx);
         });
+        self.schedule_composer_draft_save(cx);
         cx.notify();
     }
 
@@ -5730,13 +5744,12 @@ impl ShaleRootView {
             self.save_standalone_quick_ask(prompt, unsent_draft, cx);
             return;
         }
-        if let Some(draft) = unsent_draft {
+        if unsent_draft.is_some() {
             // Moved, not copied, so the text is not asked again when Quick Ask reopens.
             self.state.quick_ask.prompt.clear();
             if let Some(input) = &self.quick_ask_input {
                 input.update(cx, |input, cx| input.set_value("", window, cx));
             }
-            self.add_unsent_draft(&draft, window, cx);
         }
         let response = if can_promote_answer {
             self.state.quick_ask.response.clone()
@@ -5775,9 +5788,10 @@ impl ShaleRootView {
                 use_knowledge: false,
                 knowledge_overrides: self.state.draft_knowledge_overrides.clone(),
             });
+            let conversation_id = ConversationId::new();
             self.emit_command(AppCommand::StartConversation {
                 request_id: Some(request_id),
-                conversation_id: ConversationId::new(),
+                conversation_id,
                 title: Some(title),
                 preset_id: self.state.active_preset_id,
                 content: prompt,
@@ -5789,8 +5803,27 @@ impl ShaleRootView {
                 use_knowledge: false,
                 knowledge_overrides: self.state.draft_knowledge_overrides.clone(),
             });
+            self.composer_message_sent(conversation_id, cx);
+            if let Some(text) = unsent_draft {
+                self.keep_quick_ask_draft(conversation_id, Some(request_id), text);
+            }
         } else {
-            self.emit_promote_to_chat(prompt, response, provider, model_id, usage, latency);
+            let answer = PromotedAnswer {
+                text: response,
+                status: shale_core::MessageStatus::Complete,
+                usage,
+                latency,
+            };
+            let conversation_id = self.emit_promotion(
+                prompt,
+                provider,
+                model_id,
+                Some(answer),
+                unsent_draft.clone(),
+            );
+            if let Some(text) = unsent_draft {
+                self.keep_quick_ask_draft(conversation_id, None, text);
+            }
         }
 
         // Cmd/Ctrl+Enter may still be held, and must not send the draft in the chat composer too.
@@ -6485,6 +6518,7 @@ impl ShaleRootView {
         if self.state.inspector_system_prompt_open {
             self.sync_system_prompt_from_editor(cx);
         }
+        self.watch_composer_attachments(cx);
         // Sync slash menu visibility when composer value changes programmatically (e.g. tests)
         if self.state.mode == AppMode::Chat {
             self.composer_turn
@@ -6555,7 +6589,7 @@ impl ShaleRootView {
 
     /// Opens the focused conversation or toggles the focused folder. Returns `false` if the
     /// focused row is no longer listed, so that Enter never acts on another one.
-    fn activate_sidebar_focus(&mut self, cx: &mut Context<Self>) -> bool {
+    fn activate_sidebar_focus(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
         let conv_id = match self.state.visible_sidebar_focus() {
             Some(SidebarFocusTarget::Conversation(id)) => id,
             Some(SidebarFocusTarget::Folder(id)) => {
@@ -6573,6 +6607,9 @@ impl ShaleRootView {
         self.emit_navigation(AppCommand::SelectConversation {
             conversation_id: conv_id,
         });
+        // A held key would send the draft that the composer shows.
+        ApprovalKeyGuard::update(cx, ApprovalKeyGuard::ignore_enter_until_release);
+        self.focus_composer(window, cx);
         cx.notify();
         true
     }
@@ -6861,7 +6898,7 @@ impl ShaleRootView {
                     "enter"
                         if sidebar_list_active
                             && !event.is_held
-                            && self.activate_sidebar_focus(cx) =>
+                            && self.activate_sidebar_focus(window, cx) =>
                     {
                         cx.stop_propagation();
                     }
@@ -6918,14 +6955,6 @@ impl ShaleRootView {
         if let Some(content) = self.state.begin_message_edit(message_id, &current_text) {
             self.replace_composer_text(content, window, cx);
             self.composer_input.update(cx, |s, cx| s.focus(window, cx));
-        }
-    }
-
-    /// Adds `text` to the unsent chat draft, below anything the user has already written there.
-    fn add_unsent_draft(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.state.add_to_stashed_draft(text) {
-            let joined = join_drafts(&self.composer_input.read(cx).value(), text);
-            self.replace_composer_text(joined, window, cx);
         }
     }
 
@@ -7363,6 +7392,7 @@ impl ShaleRootView {
         // window's pending load on the same commands. A leftover pending id would let
         // another window's later load of that conversation switch this window to it.
         if command.supersedes_selection() {
+            self.state.initial_conversation_id = None;
             self.state.pending_conversation_id = match &command {
                 AppCommand::SelectConversation { conversation_id }
                 | AppCommand::RevealMessage {
@@ -7410,6 +7440,7 @@ impl ShaleRootView {
         self.state.active_tree = None;
         self.state.invalidate_active_path_cache();
         self.cancel_edit_and_branch(window, cx);
+        self.leave_chat_draft(window, cx);
         self.state.highlighted_message_id = None;
         self.state.draft_knowledge_overrides.clear();
         self.scroller.update(cx, |s, cx| s.reset(0, cx));
@@ -7461,6 +7492,7 @@ impl ShaleRootView {
             self.state.draft_knowledge_overrides = failed.knowledge_overrides;
         }
         self.replace_composer_text(failed.content, window, cx);
+        self.schedule_composer_draft_save(cx);
     }
 
     /// Reopens a failed first message as an unsent draft in a blank chat, so sending it again
@@ -7664,8 +7696,8 @@ impl ShaleRootView {
         }
         let attachments = std::mem::take(&mut self.state.composer_attachments);
         self.state.composer_draft_model = None;
-        self.composer_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.replace_composer_text_undoably(String::new(), window, cx);
+        self.focus_composer(window, cx);
         self.composer_had_draft_since_modifier_change = true;
 
         let use_knowledge = self.state.uses_knowledge();
@@ -7701,6 +7733,7 @@ impl ShaleRootView {
                 use_knowledge,
                 preset_id: self.state.active_preset_id,
             });
+            self.composer_edit_sent(conv_id);
             cx.notify();
             return;
         }
@@ -7724,6 +7757,7 @@ impl ShaleRootView {
                 use_knowledge,
                 preset_id: self.state.active_preset_id,
             });
+            self.composer_message_sent(conv_id, cx);
         } else {
             let request_id = self.state.begin_create_conversation();
             let title = if self.state.auto_title_mode != shale_core::AutoTitleMode::Off {
@@ -7742,9 +7776,10 @@ impl ShaleRootView {
                 use_knowledge,
                 knowledge_overrides: self.state.draft_knowledge_overrides.clone(),
             });
+            let conversation_id = ConversationId::new();
             self.emit_command(AppCommand::StartConversation {
                 request_id: Some(request_id),
-                conversation_id: ConversationId::new(),
+                conversation_id,
                 title,
                 preset_id: self.state.active_preset_id,
                 content,
@@ -7756,6 +7791,7 @@ impl ShaleRootView {
                 use_knowledge,
                 knowledge_overrides: self.state.draft_knowledge_overrides.clone(),
             });
+            self.composer_message_sent(conversation_id, cx);
         }
         cx.notify();
     }

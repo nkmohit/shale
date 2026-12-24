@@ -266,6 +266,7 @@ impl ShaleRootView {
             input.set_value(combined, window, cx);
             input.focus(window, cx);
         });
+        self.schedule_composer_draft_save(cx);
         cx.notify();
     }
 
