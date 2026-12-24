@@ -1,0 +1,127 @@
+use super::knowledge::{KnowledgeCitation, KnowledgeSkipReason, KnowledgeSkippedFile};
+
+#[test]
+fn skipped_file_text_says_when_earlier_passages_are_still_used() {
+    let mut file = KnowledgeSkippedFile {
+        relative_path: "notes.md".into(),
+        reason: KnowledgeSkipReason::OnlineOnly,
+        earlier_passages_kept: false,
+    };
+    assert_eq!(file.status_text(), "Online-only, not downloaded");
+    file.earlier_passages_kept = true;
+    assert_eq!(
+        file.status_text(),
+        "Online-only, not downloaded · last indexed version still used"
+    );
+}
+
+fn portable(citation: KnowledgeCitation) -> Option<KnowledgeCitation> {
+    let once = citation.into_portable()?;
+    assert_eq!(once.clone().into_portable().as_ref(), Some(&once));
+    Some(once)
+}
+
+fn portable_path(path: &str) -> String {
+    portable(KnowledgeCitation {
+        relative_path: path.into(),
+        ..KnowledgeCitation::default()
+    })
+    .unwrap()
+    .relative_path
+}
+
+fn web(title: &str, url: &str) -> Option<(String, String)> {
+    let page = portable(KnowledgeCitation {
+        relative_path: title.into(),
+        url: Some(url.into()),
+        ..KnowledgeCitation::default()
+    })?;
+    Some((page.relative_path, page.url.unwrap()))
+}
+
+#[test]
+fn portable_paths_stay_below_their_folder() {
+    assert_eq!(portable_path("docs/a b.md"), "docs/a b.md");
+    for (path, expected) in [
+        ("/etc/passwd", "passwd"),
+        ("a/../../b.md", "b.md"),
+        ("a/.\u{200E}./b.md", "b.md"),
+        (r"C:\Users\sam\b.md", "b.md"),
+        ("a/C:/b.md", "b.md"),
+        ("a/C:b.md", "b.md"),
+        ("a/C:D:", "a"),
+        ("..", ""),
+    ] {
+        assert_eq!(portable_path(path), expected, "{path}");
+    }
+}
+
+#[test]
+fn portable_text_is_short_and_has_no_invisible_direction_changes() {
+    let long = "x".repeat(5_000);
+    let cleaned = portable(KnowledgeCitation {
+        folder_id: long.clone(),
+        folder_name: format!("do\u{202E}cs\n{long}"),
+        relative_path: format!("a\u{2066}\r\n.md{long}"),
+        excerpt: "one\n\ttwo\u{202E}\u{0}".into(),
+        file_hash: Some(long.replace('x', "0")),
+        ..KnowledgeCitation::default()
+    })
+    .unwrap();
+    assert!(cleaned.folder_name.starts_with("docsx"));
+    assert!(cleaned.relative_path.starts_with("a.mdx"));
+    assert_eq!(cleaned.excerpt, "one\n\ttwo");
+    assert_eq!(cleaned.folder_id.chars().count(), 128);
+    assert_eq!(cleaned.folder_name.chars().count(), 1024);
+    assert_eq!(cleaned.relative_path.chars().count(), 1024);
+    assert_eq!(cleaned.file_hash, None);
+}
+
+#[test]
+fn portable_web_pages_keep_their_title_and_only_the_host() {
+    let origin = "https://example.com";
+    for (title, expected) in [
+        ("AC/DC: a history", "AC/DC: a history"),
+        (" ", origin),
+        ("https://example.com/s/token", origin),
+        ("example.com/s/token", "example.com/…"),
+    ] {
+        assert_eq!(
+            web(title, "https://me:pw@example.com/s/token?key=1#x"),
+            Some((expected.into(), origin.into()))
+        );
+    }
+    assert_eq!(
+        web("localhost/a", "http://localhost:8080/a").unwrap(),
+        ("localhost/…".into(), "http://localhost:8080".into())
+    );
+    for url in [
+        "file:///etc/passwd",
+        "javascript:alert(1)",
+        "https://a>b/",
+        "",
+    ] {
+        assert_eq!(web("Title", url), None, "{url}");
+    }
+}
+
+#[test]
+fn portable_lists_allow_high_numbers_but_no_repeated_or_impossible_ones() {
+    let numbers = |numbers: &[usize]| -> Vec<usize> {
+        let citations: Vec<_> = numbers
+            .iter()
+            .map(|&citation_index| KnowledgeCitation {
+                citation_index,
+                relative_path: "a.md".into(),
+                ..KnowledgeCitation::default()
+            })
+            .collect();
+        KnowledgeCitation::portable_list(&citations)
+            .iter()
+            .map(|cite| cite.citation_index)
+            .collect()
+    };
+    assert_eq!(numbers(&[27, 32, 27, 0, 1023, 1024]), [27, 32, 1023]);
+    let many: Vec<usize> = (1..=100).collect();
+    assert_eq!(numbers(&many), many);
+}
