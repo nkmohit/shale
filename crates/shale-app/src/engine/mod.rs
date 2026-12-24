@@ -19,6 +19,7 @@ mod mcp;
 mod models;
 mod providers;
 mod quick_ask;
+mod ratings;
 mod scheduler;
 mod secret_upgrade;
 mod settings;

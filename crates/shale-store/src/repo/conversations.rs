@@ -12,6 +12,7 @@ use crate::error::{StoreError, StoreResult};
 use super::messages::{
     MESSAGE_COLUMNS, MessageRow, insert_message_tx, insert_message_without_spend_tx,
 };
+use super::ratings::conversation_ratings;
 use super::{
     expect_one, from_micros, parse_id, parse_opt_id, to_micros, validate_message_in_conversation,
     validate_parent_in_conversation,
@@ -154,10 +155,11 @@ impl Store {
         self.with_read_conn(|conn| load_conversation(conn, id))
     }
 
-    /// Loads the whole conversation (every branch) in one indexed query.
+    /// Loads the whole conversation (every branch) and its ratings, with one indexed
+    /// query for each.
     pub fn load_tree(&self, id: ConversationId) -> StoreResult<ConversationTree> {
         self.record_load_tree_call();
-        let (conversation, raw_rows) = self.with_read_snapshot(|conn| {
+        let (conversation, raw_rows, ratings) = self.with_read_snapshot(|conn| {
             let conversation = load_conversation(conn, id)?;
             let sql = format!(
                 "SELECT {MESSAGE_COLUMNS} FROM messages WHERE conversation_id = ?1 ORDER BY created_at ASC"
@@ -168,13 +170,17 @@ impl Store {
             for row in rows {
                 raw_rows.push(row?);
             }
-            Ok((conversation, raw_rows))
+            Ok((conversation, raw_rows, conversation_ratings(conn, id)?))
         })?;
         let mut messages = Vec::with_capacity(raw_rows.len());
         for row in raw_rows {
             messages.push(row.into_message()?);
         }
-        Ok(ConversationTree::from_messages(conversation, messages)?)
+        let mut tree = ConversationTree::from_messages(conversation, messages)?;
+        for (message_id, rating) in ratings {
+            tree.set_rating(message_id, Some(rating));
+        }
+        Ok(tree)
     }
 
     /// Persists a complete tree (header and every message) atomically.

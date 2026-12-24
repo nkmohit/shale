@@ -26,6 +26,7 @@ pub(super) enum LaneKey {
     Mcp,
     Themes,
     Arena,
+    Ratings,
     GlobalHotkey,
 }
 

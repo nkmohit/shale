@@ -42,6 +42,7 @@ mod menus;
 mod overlays;
 mod quick_ask;
 mod quick_ask_models;
+mod ratings;
 mod settings;
 mod settings_mcp;
 mod settings_prompts;

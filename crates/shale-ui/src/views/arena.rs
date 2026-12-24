@@ -21,7 +21,7 @@ use gpui_kit::{
     Styled as _, Window, div, point, prelude::*, px,
 };
 use shale_core::diff::{DiffLine, LineDiff, compute_line_diff};
-use shale_core::{AppCommand, MAX_ARENA_COLUMNS, MessageStatus, NotificationLevel};
+use shale_core::{AppCommand, MAX_ARENA_COLUMNS, MessageStatus, NotificationLevel, RatedReply};
 
 use crate::motion::{
     ARENA_COLUMN_SLIDE_PX, SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_EXPANDED_WIDTH,
@@ -35,6 +35,7 @@ use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, format_number, format_usd, platform_shortcut,
     provider_dot, tabular_mono_features,
 };
+use crate::views::rating::{RatingFocus, render_rating_buttons, render_rating_note};
 use crate::views::rich_blocks::uuid_element_key;
 use crate::views::thread::{
     build_blockquote_style, build_markdown_style_with_typography, code_block_copy_actions,
@@ -552,6 +553,17 @@ impl ShaleRootView {
                 let is_error = error_message.is_some();
                 let can_select_or_continue =
                     matches!(col.status, MessageStatus::Complete) && !col.content.trim().is_empty();
+                let rated_reply = RatedReply::ArenaColumn {
+                    session_id: sess_id,
+                    column_index: idx,
+                };
+                let rating_buttons = col.can_be_rated().then(|| {
+                    let prefix = format!("arena-rate-{idx}");
+                    let focus = RatingFocus::new(&prefix, window, cx);
+                    let rating = sess.ratings.get(&idx);
+                    render_rating_buttons(&cx.entity(), &prefix, rated_reply, rating, &focus)
+                });
+                let rating_note = render_rating_note(&cx.entity(), self, rated_reply);
                 let col_badges = badges.get(idx).copied().unwrap_or_default();
                 let is_fastest_ttft = col_badges.fastest_ttft;
                 let is_cheapest = col_badges.lowest_cost;
@@ -1351,6 +1363,7 @@ impl ShaleRootView {
                                         }
                                     })),
                             )
+                            .when_some(rating_buttons, |this, buttons| this.child(buttons))
                             .child(
                                 Button::new(SharedString::from(format!(
                                     "arena-continue-chat-{idx}"
@@ -1383,7 +1396,8 @@ impl ShaleRootView {
                                     },
                                 )),
                             ),
-                    );
+                    )
+                    .when_some(rating_note, |this, note| this.child(note));
 
                 cols_row = cols_row.child(apply_arena_column_stagger(
                     col_el,

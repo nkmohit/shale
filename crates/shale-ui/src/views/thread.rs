@@ -21,8 +21,8 @@ use gpui_kit::{
 };
 use shale_core::markdown::{MarkdownBlockKind, RichBlock, split_rich_blocks};
 use shale_core::{
-    AppCommand, ConversationId, MessageId, MessageStatus, ProviderKind, Role, ToolApprovalState,
-    ToolCallRecord,
+    AppCommand, ConversationId, MessageId, MessageStatus, ProviderKind, RatedReply, Role,
+    ToolApprovalState, ToolCallRecord,
 };
 
 use crate::motion::{
@@ -37,6 +37,7 @@ use crate::theme::{
     popover_shadow, provider_dot_color, provider_short_badge, tabular_mono_features, text_tooltip,
 };
 use crate::views::artifact_pane::compute_artifact_pane_effective_width;
+use crate::views::rating::{RatingFocus, render_rating_buttons, render_rating_note};
 use crate::views::rich_blocks::uuid_element_key;
 use crate::views::{ShaleRootView, approval_args, keyed_focus_handle, tool_output_preview};
 
@@ -254,6 +255,9 @@ fn render_message_row(
     let p = ShalePalette::from_app(cx);
     let mono = cx.theme().mono_font_family.clone();
     let row_group: SharedString = format!("msg-row-grp-{ix}").into();
+    let rating_prefix = format!("msg-rate-{ix}");
+    let rating_focus = RatingFocus::new(&rating_prefix, window, cx);
+    let rating_focused = rating_focus.is_focused(window);
 
     // Build all elements that only need `&App` while borrowing `&Message` directly from the
     // active tree via `ActivePathCache`, avoiding per-frame path rebuilds, sibling `Vec`
@@ -887,6 +891,14 @@ fn render_message_row(
                 })
         });
 
+        let rated_reply = RatedReply::Message {
+            conversation_id: conv_id,
+            message_id: msg_id,
+        };
+        let rating = tree.rating(msg_id);
+        // Keep the actions of a rated reply visible, so that its rating can be seen.
+        let show_rating = rating.is_some() || rating_focused;
+
         let mut secondary_left = h_flex().items_center().gap(px(4.)).flex_wrap();
 
         if !is_user {
@@ -919,6 +931,16 @@ fn render_message_row(
                         });
                     }),
             );
+        }
+
+        if msg.can_be_rated() {
+            secondary_left = secondary_left.child(render_rating_buttons(
+                view,
+                &rating_prefix,
+                rated_reply,
+                rating,
+                &rating_focus,
+            ));
         }
 
         if is_assistant {
@@ -1056,7 +1078,11 @@ fn render_message_row(
             .justify_between()
             .gap(px(6.))
             .flex_wrap()
-            .opacity(if always_show_secondary { 1.0 } else { 0.0 })
+            .opacity(if always_show_secondary || show_rating {
+                1.0
+            } else {
+                0.0
+            })
             .group_hover(row_group.clone(), |s| s.opacity(1.0))
             .child(secondary_left)
             .when_some(word_tok_badge, |this, badge| this.child(badge));
@@ -1466,6 +1492,15 @@ fn render_message_row(
         ));
     }
 
+    let rating_note = render_rating_note(
+        view,
+        view.read(cx),
+        RatedReply::Message {
+            conversation_id: conv_id,
+            message_id: msg_id,
+        },
+    );
+
     let row_gap = if compact { px(4.) } else { px(6.) };
     let inner = if is_user {
         v_flex()
@@ -1489,6 +1524,7 @@ fn render_message_row(
             .when_some(sources_block, |this, src| this.child(src))
             .when_some(error_banner, |this, err| this.child(err))
             .child(div().pt(px(2.)).child(actions_row))
+            .when_some(rating_note, |this, note| this.child(note))
     };
 
     let user_py = if compact { px(6.) } else { px(8.) };

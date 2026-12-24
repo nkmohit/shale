@@ -1,6 +1,6 @@
 use std::sync::Arc;
 
-use shale_core::{AppCommand, Conversation, ConversationId, NotificationLevel};
+use shale_core::{AppCommand, Conversation, ConversationId, NotificationLevel, RatedReply};
 
 use crate::hotkey::HotkeyCommand;
 
@@ -38,6 +38,7 @@ use super::quick_ask::{
     PromoteQuickAskRequest, dispatch_cancel_quick_ask, dispatch_run_quick_ask,
     handle_promote_quick_ask,
 };
+use super::ratings::handle_rate_reply;
 use super::scheduler::{BackgroundTaskKey, LaneKey};
 use super::settings::{
     dispatch_hotkey_command, handle_check_for_updates, handle_delete_preset,
@@ -169,6 +170,18 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             let s = Arc::clone(state);
             state.enqueue_lane(LaneKey::Arena, async move {
                 handle_pick_arena_winner(&s, session_id, column_index).await;
+            });
+        }
+        AppCommand::RateReply { reply, rating } => {
+            let lane = match reply {
+                RatedReply::Message {
+                    conversation_id, ..
+                } => LaneKey::Conversation(conversation_id),
+                RatedReply::ArenaColumn { .. } => LaneKey::Arena,
+            };
+            let s = Arc::clone(state);
+            state.enqueue_lane(lane, async move {
+                handle_rate_reply(&s, reply, rating).await;
             });
         }
         AppCommand::RunQuickAsk {
@@ -634,6 +647,7 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
         }
         AppCommand::RequestCostSummary { period } => {
             state.dispatch_cost_summary(period);
+            state.dispatch_rating_summary();
         }
         AppCommand::RebindGlobalShortcut { shortcut } => {
             dispatch_hotkey_command(state, HotkeyCommand::RebindQuickAsk { shortcut });

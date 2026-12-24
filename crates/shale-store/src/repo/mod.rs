@@ -9,6 +9,7 @@ mod messages;
 mod presets;
 mod prompts;
 mod providers;
+mod ratings;
 mod settings;
 mod usage_ledger;
 

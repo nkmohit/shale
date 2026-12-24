@@ -3,7 +3,7 @@ use std::sync::Arc;
 
 use shale_core::{
     Conversation, ConversationId, ConversationTree, CoreEvent, FolderId, Message, MessageId,
-    MessageStatus, PresetId, ToolCallRecord,
+    MessageStatus, PresetId, ReplyRating, ToolCallRecord,
 };
 
 use super::*;
@@ -167,6 +167,18 @@ impl TreeCache {
             && let Some(slot) = entry.tree.get_mut(msg.id)
         {
             *slot = msg.clone();
+        }
+    }
+
+    fn update_rating(
+        &mut self,
+        conversation_id: ConversationId,
+        message_id: MessageId,
+        rating: Option<ReplyRating>,
+    ) {
+        self.bump_version(conversation_id);
+        if let Some(entry) = self.entries.get_mut(&conversation_id) {
+            entry.tree.set_rating(message_id, rating);
         }
     }
 
@@ -457,6 +469,17 @@ impl EngineState {
     pub(super) fn update_cached_message(&self, conversation_id: ConversationId, message: &Message) {
         if let Ok(mut cache) = self.tree_cache.lock() {
             cache.update_message(conversation_id, message);
+        }
+    }
+
+    pub(super) fn update_cached_rating(
+        &self,
+        conversation_id: ConversationId,
+        message_id: MessageId,
+        rating: Option<ReplyRating>,
+    ) {
+        if let Ok(mut cache) = self.tree_cache.lock() {
+            cache.update_rating(conversation_id, message_id, rating);
         }
     }
 

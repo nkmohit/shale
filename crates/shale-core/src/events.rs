@@ -21,6 +21,7 @@ use crate::provider::{
     DEFAULT_MODEL_ID, ModelInfo, ModelParams, ProviderConfig, ProviderKind, ResponseLatency,
     SecretKey, TokenUsage,
 };
+use crate::rating::{ModelRatings, RatedReply, ReplyRating};
 use crate::theme::ShaleThemeTokens;
 use crate::tree::{Attachment, Conversation, ConversationTree, Folder, Message, MessageStatus};
 
@@ -557,6 +558,12 @@ pub enum AppCommand {
         session_id: ArenaSessionId,
         column_index: usize,
     },
+    /// Rates a finished chat reply or Arena column, replacing any earlier rating.
+    /// `None` takes the rating back, together with its note.
+    RateReply {
+        reply: RatedReply,
+        rating: Option<ReplyRating>,
+    },
     /// Streams an ephemeral Quick Ask response in place inside the Quick Ask overlay.
     RunQuickAsk {
         request_id: u64,
@@ -859,6 +866,16 @@ pub enum CoreEvent {
     ArenaWinnerPicked {
         session_id: ArenaSessionId,
         column_index: usize,
+    },
+    /// The stored rating of `reply` is now `rating` (`None` if it was taken back).
+    ReplyRated {
+        reply: RatedReply,
+        rating: Option<ReplyRating>,
+    },
+    /// Ratings per provider and model for replies written in `period`.
+    RatingSummaryUpdated {
+        period: CostPeriod,
+        by_model: Vec<ModelRatings>,
     },
     /// Incremental streamed text delta for an in-place Quick Ask request.
     QuickAskDelta {

@@ -21,11 +21,12 @@ use shale_core::{
     GlobalHotkeyState, GlobalHotkeyStatus, ImportSummary, IndexedFileEntry, KnowledgePreviewHit,
     MAX_ARENA_COLUMNS, McpServerConfig, McpServerStatus, McpToolSpec, McpTransport,
     MentionCategory, MentionTrigger, Message, MessageId, MessageStatus, ModelCostBreakdown,
-    ModelInfo, ModelParams, NotificationLevel, PresetId, PromptLibrary, PromptTemplate,
-    ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, ResponseLatency, Role, SearchHit,
-    SearchIndexStatus, ShaleThemeTokens, SpendGuardrail, SpendScope, SpendStatus, TokenEstimator,
-    TokenUsage, ToolCallId, ToolCallRecord, UpdateCheckStatus, WindowId, builtin_model_catalog,
-    builtin_presets, calculate_context_budget_from_history_tokens, estimate_attachment_tokens,
+    ModelInfo, ModelParams, ModelRatings, NotificationLevel, PresetId, PromptLibrary,
+    PromptTemplate, ProviderConfig, ProviderId, ProviderKind, RatedReply, ReasoningEffort,
+    ReplyRating, ResponseLatency, Role, SearchHit, SearchIndexStatus, ShaleThemeTokens,
+    SpendGuardrail, SpendScope, SpendStatus, Thumb, TokenEstimator, TokenUsage, ToolCallId,
+    ToolCallRecord, UpdateCheckStatus, WindowId, builtin_model_catalog, builtin_presets,
+    calculate_context_budget_from_history_tokens, estimate_attachment_tokens,
     estimate_cost_for_model, estimate_message_tokens, estimate_turn_cost_usd,
     extract_tree_artifacts, fold_for_match, normalize_lowercase_char,
 };
@@ -752,6 +753,14 @@ struct ComposerDraft {
     attachments: Vec<Attachment>,
     /// `@url` pages still loading for this draft; see [`ShaleUiState::pending_url_fetches`].
     pending_url_fetches: Vec<String>,
+}
+
+/// The reply whose rating note is being written in this window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RatingNoteEditor {
+    pub reply: RatedReply,
+    /// Verdict the note is saved with. Follows changes made in other windows.
+    pub thumb: Thumb,
 }
 
 /// Side effects requested by [`ShaleUiState::apply_core_event`] for the view layer.
@@ -1894,6 +1903,9 @@ pub struct ShaleUiState {
     pub cost_summaries: HashMap<CostPeriod, CostSummary>,
     pub monthly_cost_summary: CostSummary,
     pub cost_period: CostPeriod,
+    /// Ratings per model for each period the engine has reported.
+    pub rating_summaries: HashMap<CostPeriod, Vec<ModelRatings>>,
+    pub rating_note_editor: Option<RatingNoteEditor>,
     pub monthly_budget_usd: f64,
     pub budget_warning_pct: f64,
     /// Seconds a chat request may wait for response headers before it fails.
@@ -2059,6 +2071,8 @@ impl Default for ShaleUiState {
             cost_summaries: HashMap::new(),
             monthly_cost_summary: CostSummary::default(),
             cost_period: CostPeriod::Last30Days,
+            rating_summaries: HashMap::new(),
+            rating_note_editor: None,
             monthly_budget_usd: 25.0,
             budget_warning_pct: 80.0,
             response_header_timeout_secs: shale_core::DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS,
@@ -3272,6 +3286,46 @@ impl ShaleUiState {
                 {
                     let _ = session.pick_winner(column_index);
                 }
+            }
+            CoreEvent::ReplyRated { reply, rating } => {
+                if let Some(editor) = self
+                    .rating_note_editor
+                    .as_mut()
+                    .filter(|editor| editor.reply == reply)
+                {
+                    match &rating {
+                        Some(rating) => editor.thumb = rating.thumb,
+                        None => self.rating_note_editor = None,
+                    }
+                }
+                if let Some(row_ix) = self.rated_row(reply) {
+                    effect.push_remeasure_row(row_ix);
+                }
+                match reply {
+                    RatedReply::Message {
+                        conversation_id,
+                        message_id,
+                    } => {
+                        if let Some(tree) = &mut self.active_tree
+                            && tree.conversation().id == conversation_id
+                        {
+                            tree.set_rating(message_id, rating);
+                        }
+                    }
+                    RatedReply::ArenaColumn {
+                        session_id,
+                        column_index,
+                    } => {
+                        if let Some(session) = &mut self.arena_session
+                            && session.id == session_id
+                        {
+                            session.set_rating(column_index, rating);
+                        }
+                    }
+                }
+            }
+            CoreEvent::RatingSummaryUpdated { period, by_model } => {
+                self.rating_summaries.insert(period, by_model);
             }
             CoreEvent::QuickAskDelta {
                 request_id,
@@ -4554,6 +4608,47 @@ impl ShaleUiState {
             .get(&self.cost_period)
             .cloned()
             .unwrap_or_else(|| self.cost_summary.clone())
+    }
+
+    /// Returns the ratings per model for the currently selected period, or an empty
+    /// slice until the backend responds.
+    #[must_use]
+    pub fn displayed_ratings(&self) -> &[ModelRatings] {
+        self.rating_summaries
+            .get(&self.cost_period)
+            .map_or(&[], Vec::as_slice)
+    }
+
+    /// Returns the rating of `reply` if that reply is loaded in this window.
+    #[must_use]
+    pub fn rating(&self, reply: RatedReply) -> Option<&ReplyRating> {
+        match reply {
+            RatedReply::Message {
+                conversation_id,
+                message_id,
+            } => self
+                .active_tree
+                .as_ref()
+                .filter(|tree| tree.conversation().id == conversation_id)?
+                .rating(message_id),
+            RatedReply::ArenaColumn {
+                session_id,
+                column_index,
+            } => self
+                .arena_session
+                .as_ref()
+                .filter(|session| session.id == session_id)?
+                .ratings
+                .get(&column_index),
+        }
+    }
+
+    /// Row index of a rated chat reply on the open branch.
+    pub(crate) fn rated_row(&self, reply: RatedReply) -> Option<usize> {
+        match reply {
+            RatedReply::Message { message_id, .. } => self.active_row_index(message_id),
+            RatedReply::ArenaColumn { .. } => None,
+        }
     }
 
     /// Returns the calendar-month ("This month") spend summary for the sidebar

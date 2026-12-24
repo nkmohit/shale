@@ -8,6 +8,7 @@ mod empty_state;
 mod inspector;
 pub mod overlays;
 mod quick_ask;
+mod rating;
 pub mod rich_blocks;
 mod settings;
 mod sidebar;
@@ -152,6 +153,7 @@ pub struct ShaleRootView {
     pub(crate) sidebar_search_input: Entity<InputState>,
     pub(crate) new_folder_input: Entity<InputState>,
     pub(crate) rename_input: Entity<InputState>,
+    pub(crate) rating_note_input: Entity<InputState>,
     pub(crate) composer_input: Entity<TextareaState>,
     pub(crate) active_prompt_vars: Option<ActivePromptVarFill>,
     pub(crate) arena_composer_input: Entity<TextareaState>,
@@ -400,6 +402,8 @@ impl ShaleRootView {
         let new_folder_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Folder name..."));
         let rename_input = cx.new(|cx| InputState::new(window, cx).placeholder("New title..."));
+        let rating_note_input = cx
+            .new(|cx| InputState::new(window, cx).placeholder("What was good or bad? (optional)"));
         let knowledge_folder_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("/path/to/docs or ./notes"));
         let knowledge_embed_endpoint_input = cx.new(|cx| {
@@ -796,6 +800,17 @@ impl ShaleRootView {
             },
         ));
 
+        // Rating note Enter-to-save
+        subscriptions.push(cx.subscribe_in(
+            &rating_note_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::PressEnter { .. }) {
+                    this.save_rating_note(window, cx);
+                }
+            },
+        ));
+
         // Knowledge folder Enter-to-add
         subscriptions.push(cx.subscribe_in(
             &knowledge_folder_input,
@@ -964,6 +979,7 @@ impl ShaleRootView {
             sidebar_search_input,
             new_folder_input,
             rename_input,
+            rating_note_input,
             composer_input,
             active_prompt_vars: None,
             arena_composer_input,
@@ -4968,6 +4984,12 @@ impl ShaleRootView {
         &self.rename_input
     }
 
+    /// Returns the inline rating note input state entity.
+    #[must_use]
+    pub fn rating_note_input(&self) -> &Entity<InputState> {
+        &self.rating_note_input
+    }
+
     /// Returns the Knowledge Base add-folder [`InputState`] entity.
     #[must_use]
     pub fn knowledge_folder_input(&self) -> &Entity<InputState> {
@@ -5928,6 +5950,10 @@ impl Render for ShaleRootView {
                 this.regenerate_active_title(cx);
             }))
             .on_action(cx.listener(|this, _: &DismissOverlay, window, cx| {
+                if this.is_rating_note_focused(window, cx) {
+                    this.close_rating_note(window, cx);
+                    return;
+                }
                 if this.state.quick_ask_open
                     && !this.state.command_palette_open
                     && this.state.model_picker_target.is_none()

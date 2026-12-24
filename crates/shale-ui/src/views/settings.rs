@@ -16,9 +16,9 @@ use gpui_kit::{
 };
 use shale_core::{
     AppCommand, CostPeriod, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, ExportFormat, GlobalHotkeyState,
-    McpServerStatus, McpTransport, NotificationLevel, PromptCategory, PromptImportMode,
-    ProviderKind, ReasoningEffort, SecretKey, ShaleThemeTokens, ThemeAppearance, UpdateCheckStatus,
-    builtin_presets, discover_template_variables,
+    McpServerStatus, McpTransport, ModelCostBreakdown, NotificationLevel, PromptCategory,
+    PromptImportMode, ProviderKind, ReasoningEffort, SecretKey, ShaleThemeTokens, ThemeAppearance,
+    TokenUsage, UpdateCheckStatus, builtin_presets, discover_template_variables,
 };
 
 use crate::state::{
@@ -2163,6 +2163,7 @@ impl ShaleRootView {
         };
         let period = self.state.cost_period;
         let period_heading = period.heading();
+        let ratings = self.state.displayed_ratings();
 
         let period_btn =
             |target_period: CostPeriod, window: &mut Window, cx: &mut Context<Self>| {
@@ -2259,9 +2260,34 @@ impl ShaleRootView {
         let col_in_w = if compact_table { px(78.) } else { px(102.) };
         let col_out_w = if compact_table { px(78.) } else { px(102.) };
         let col_cost_w = if compact_table { px(64.) } else { px(78.) };
+        let col_approval_w = px(112.);
+
+        // Shows how many ratings stand behind the share, because "100%" of one reply
+        // says little.
+        let approval_cell = |id: SharedString, name: &str, up: u64, rated: u64| {
+            let (text, label) = if rated == 0 {
+                ("–".to_owned(), format!("{name}: no rated replies"))
+            } else {
+                let pct = up as f64 * 100.0 / rated as f64;
+                (
+                    format!("{pct:.0}% ({}/{})", format_number(up), format_number(rated)),
+                    format!("{name}: {pct:.0}% approval, {up} thumbs up of {rated} rated replies"),
+                )
+            };
+            div()
+                .id(id)
+                .test_support()
+                .aria_label(label)
+                .w(col_approval_w)
+                .text_right()
+                .font_family(mono.clone())
+                .font_features(tabular_mono_features())
+                .whitespace_nowrap()
+                .child(text)
+        };
 
         // Per-model breakdown table inside horizontal-scroll wrapper so COST & SHARE never clip at 1024px/900px
-        let mut table_inner = v_flex().w_full().min_w(px(520.)).child(
+        let mut table_inner = v_flex().w_full().min_w(px(632.)).child(
             h_flex()
                 .h(px(34.))
                 .px(px(12.))
@@ -2303,6 +2329,13 @@ impl ShaleRootView {
                 )
                 .child(
                     div()
+                        .w(col_approval_w)
+                        .text_right()
+                        .whitespace_nowrap()
+                        .child("APPROVAL"),
+                )
+                .child(
+                    div()
                         .flex_1()
                         .min_w(px(88.))
                         .pl(px(12.))
@@ -2318,7 +2351,30 @@ impl ShaleRootView {
             .fold(0.0_f64, f64::max)
             .max(0.0001);
 
-        for (idx, row) in summary.by_model.iter().enumerate() {
+        // A model can have ratings without usage: replies in an imported chat can be
+        // rated, but were not paid for here.
+        let rated_only = ratings
+            .iter()
+            .filter(|rated| {
+                !summary.by_model.iter().any(|used| {
+                    used.provider_kind == rated.provider_kind && used.model_id == rated.model_id
+                })
+            })
+            .map(|rated| ModelCostBreakdown {
+                provider_kind: rated.provider_kind,
+                model_id: rated.model_id.clone(),
+                request_count: 0,
+                unpriced_requests: 0,
+                usage: TokenUsage::default(),
+                cost_usd: 0.0,
+            });
+        let rows = summary.by_model.iter().cloned().chain(rated_only);
+
+        for (idx, row) in rows.enumerate() {
+            let (up, rated) = ratings
+                .iter()
+                .find(|r| r.provider_kind == row.provider_kind && r.model_id == row.model_id)
+                .map_or((0, 0), |r| (r.up, r.rated()));
             let share_pct = if total_cost > 0.0 {
                 (row.cost_usd / total_cost) * 100.0
             } else {
@@ -2401,6 +2457,15 @@ impl ShaleRootView {
                                 p.foreground
                             })
                             .child(format_usd(row.cost_usd)),
+                    )
+                    .child(
+                        approval_cell(
+                            SharedString::from(format!("cost-approval-{idx}")),
+                            &format!("{} {}", row.provider_kind.display_name(), row.model_id),
+                            up,
+                            rated,
+                        )
+                        .text_color(p.muted_foreground),
                     )
                     .child(
                         h_flex()
@@ -2489,6 +2554,12 @@ impl ShaleRootView {
                         .whitespace_nowrap()
                         .child(format_usd(total_cost)),
                 )
+                .child(approval_cell(
+                    "cost-approval-total".into(),
+                    "All models",
+                    ratings.iter().map(|r| r.up).sum(),
+                    ratings.iter().map(|r| r.rated()).sum(),
+                ))
                 .child(
                     div()
                         .flex_1()
@@ -2741,6 +2812,16 @@ impl ShaleRootView {
                     )
             })
             .child(table)
+            .child(
+                div()
+                    .text_size(px(11.5))
+                    .text_color(p.muted_foreground)
+                    .child(
+                        "Approval is the share of thumbs up among the replies you rated, by the \
+                         date of the reply. Ratings stay on this computer and are never sent to a \
+                         provider.",
+                    ),
+            )
     }
 
     fn render_settings_presets(

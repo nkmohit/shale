@@ -513,6 +513,32 @@ WHERE id IN (SELECT session_id FROM usage_ledger_arena_seed);
 DROP TABLE usage_ledger_arena_seed;
 "#;
 
+/// Ratings the user gives to chat replies and Arena columns, one row per rated reply.
+///
+/// `provider_id`, `model_id` and `replied_at` are copied from the reply, where they
+/// never change once it is finished, so the per-model summary walks one covering
+/// index, already in group order, however many messages there are. `conversation_id` serves loading a chat.
+/// Rows go away with their reply through the foreign keys.
+const V11_REPLY_RATINGS: &str = r#"
+CREATE TABLE reply_ratings (
+    id               INTEGER PRIMARY KEY,
+    message_id       TEXT UNIQUE REFERENCES messages(id) ON DELETE CASCADE,
+    conversation_id  TEXT,
+    arena_session_id TEXT REFERENCES arena_sessions(id) ON DELETE CASCADE,
+    arena_column     INTEGER,
+    provider_id      TEXT NOT NULL,
+    model_id         TEXT NOT NULL,
+    replied_at       INTEGER NOT NULL,
+    rating           INTEGER NOT NULL CHECK (rating IN (-1, 1)),
+    note             TEXT,
+    UNIQUE (arena_session_id, arena_column),
+    CHECK ((message_id IS NULL) <> (arena_session_id IS NULL))
+);
+CREATE INDEX idx_reply_ratings_conversation ON reply_ratings(conversation_id);
+CREATE INDEX idx_reply_ratings_summary
+    ON reply_ratings(provider_id, model_id, replied_at, rating);
+"#;
+
 /// All migrations in ascending version order.
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -564,6 +590,11 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 10,
         name: "usage_ledger",
         sql: V10_USAGE_LEDGER,
+    },
+    Migration {
+        version: 11,
+        name: "reply_ratings",
+        sql: V11_REPLY_RATINGS,
     },
 ];
 

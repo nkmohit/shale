@@ -18,6 +18,7 @@ use crate::error::{CoreError, CoreResult};
 use crate::ids::{AttachmentId, ConversationId, FolderId, MessageId, PresetId};
 use crate::mcp::ToolCallRecord;
 use crate::provider::{ProviderKind, ResponseLatency, TokenUsage};
+use crate::rating::ReplyRating;
 
 /// Non-cryptographic per-map randomly-seeded hasher for 16-byte UUID keys (`MessageId`).
 ///
@@ -496,6 +497,9 @@ pub struct ConversationTree {
     messages: IdMap<MessageId, Message>,
     children: IdMap<Option<MessageId>, Vec<MessageId>>,
     preferred_child: IdMap<MessageId, MessageId>,
+    /// Kept beside the messages, not in them: see [`crate::rating`].
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    ratings: IdMap<MessageId, ReplyRating>,
 }
 
 impl ConversationTree {
@@ -507,6 +511,7 @@ impl ConversationTree {
             messages: IdMap::default(),
             children: IdMap::default(),
             preferred_child: IdMap::default(),
+            ratings: IdMap::default(),
         }
     }
 
@@ -634,6 +639,7 @@ impl ConversationTree {
             messages: msg_map,
             children,
             preferred_child: IdMap::default(),
+            ratings: IdMap::default(),
         };
 
         if has_branches && let Some(leaf) = tree.conversation.active_leaf {
@@ -675,6 +681,25 @@ impl ConversationTree {
     /// Looks up a mutable message by ID.
     pub fn get_mut(&mut self, id: MessageId) -> Option<&mut Message> {
         self.messages.get_mut(&id)
+    }
+
+    /// Returns the user's rating of message `id`, if it has one.
+    #[must_use]
+    pub fn rating(&self, id: MessageId) -> Option<&ReplyRating> {
+        self.ratings.get(&id)
+    }
+
+    /// Sets the rating of message `id`, or takes it back with `None`. Does nothing
+    /// if the tree has no such message.
+    pub fn set_rating(&mut self, id: MessageId, rating: Option<ReplyRating>) {
+        match rating {
+            Some(rating) if self.messages.contains_key(&id) => {
+                self.ratings.insert(id, rating);
+            }
+            _ => {
+                self.ratings.remove(&id);
+            }
+        }
     }
 
     /// Iterates over all messages across all branches in arbitrary order.
@@ -860,7 +885,7 @@ impl ConversationTree {
     ///
     /// Cloned messages have their `usage` and `latency` cleared because those metrics
     /// belong to the original conversation's API calls and must not be double-counted
-    /// in cost analytics.
+    /// in cost analytics. Ratings are not copied either, so that each one counts once.
     pub fn fork_from(&self, pivot_id: MessageId, new_title: impl Into<String>) -> CoreResult<Self> {
         if !self.messages.contains_key(&pivot_id) {
             return Err(CoreError::MessageNotFound(pivot_id));
@@ -880,6 +905,7 @@ impl ConversationTree {
                 FastIdBuildHasher::default(),
             ),
             preferred_child: IdMap::default(),
+            ratings: IdMap::default(),
         };
 
         let mut new_parent: Option<MessageId> = None;

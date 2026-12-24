@@ -144,6 +144,7 @@ pub(super) async fn handle_delete_conversation(
         Ok(Ok(_deleted)) => {
             state.invalidate_cached_tree(conversation_id);
             state.emit(CoreEvent::ConversationDeleted { conversation_id });
+            state.dispatch_rating_summary();
         }
         Ok(Err(err)) => {
             state.clear_conversation_deleted(conversation_id);

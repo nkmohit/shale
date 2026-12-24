@@ -11,7 +11,9 @@ use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize, Serializer};
-use shale_core::{Attachment, Conversation, ConversationTree, Message, MessageStatus, Role};
+use shale_core::{
+    Attachment, Conversation, ConversationTree, Message, MessageStatus, ReplyRating, Role,
+};
 
 use crate::error::{StoreError, StoreResult};
 use crate::importers::update_fence_state;
@@ -143,11 +145,28 @@ pub(crate) fn redact_attachment_sources(message: &Message) -> Cow<'_, Message> {
 
 /// Serializes a message through [`redact_attachment_sources`], so that a copy
 /// lives only while this one message is written.
-struct PortableMessage<'a>(&'a Message);
+struct PortableMessage<'a> {
+    message: &'a Message,
+    rating: Option<&'a ReplyRating>,
+}
+
+/// Fields of one exported message. `rating` is optional: only rated replies have it,
+/// and readers may ignore it, as Shale's own importer does.
+#[derive(Serialize)]
+struct PortableMessageFields<'a> {
+    #[serde(flatten)]
+    message: &'a Message,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    rating: Option<&'a ReplyRating>,
+}
 
 impl Serialize for PortableMessage<'_> {
     fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        redact_attachment_sources(self.0).serialize(serializer)
+        PortableMessageFields {
+            message: &redact_attachment_sources(self.message),
+            rating: self.rating,
+        }
+        .serialize(serializer)
     }
 }
 
@@ -168,7 +187,8 @@ fn sorted_messages(tree: &ConversationTree) -> Vec<&Message> {
 /// Exports the full tree (every branch) as pretty-printed JSON.
 ///
 /// The output round-trips through [`parse_conversation_json`], except that local
-/// attachment paths are left out and attachment URLs are reduced to their host.
+/// attachment paths are left out, attachment URLs are reduced to their host, and
+/// the user's ratings (the optional `rating` of a message) are not read back.
 pub fn export_conversation_json(tree: &ConversationTree) -> StoreResult<String> {
     let export = JsonExportRef {
         format: EXPORT_FORMAT,
@@ -176,7 +196,10 @@ pub fn export_conversation_json(tree: &ConversationTree) -> StoreResult<String> 
         conversation: tree.conversation(),
         messages: sorted_messages(tree)
             .into_iter()
-            .map(PortableMessage)
+            .map(|message| PortableMessage {
+                message,
+                rating: tree.rating(message.id),
+            })
             .collect(),
     };
     Ok(serde_json::to_string_pretty(&export)?)

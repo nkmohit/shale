@@ -1,11 +1,12 @@
 //! Arena session persistence.
 
-use rusqlite::{OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 use shale_core::{ArenaSession, ArenaSessionId, CoreError};
 
 use crate::db::Store;
 use crate::error::{StoreError, StoreResult};
 
+use super::ratings::arena_ratings;
 use super::usage_ledger::sync_arena_usage_tx;
 use super::{from_micros, parse_id, parse_json, to_micros};
 
@@ -74,7 +75,7 @@ impl Store {
                 )
                 .optional()?
                 .ok_or_else(|| StoreError::not_found("arena session", id))?;
-            arena_from_row(row)
+            arena_from_row(conn, row)
         })
     }
 
@@ -88,7 +89,9 @@ impl Store {
             let rows = stmt
                 .query_map(params![i64::try_from(limit).unwrap_or(i64::MAX)], arena_row)?
                 .collect::<Result<Vec<_>, _>>()?;
-            rows.into_iter().map(arena_from_row).collect()
+            rows.into_iter()
+                .map(|row| arena_from_row(conn, row))
+                .collect()
         })
     }
 
@@ -110,12 +113,16 @@ fn arena_row(r: &Row<'_>) -> rusqlite::Result<ArenaRow> {
     Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
 }
 
-fn arena_from_row((id, prompt, columns, winner, created): ArenaRow) -> StoreResult<ArenaSession> {
+fn arena_from_row(
+    conn: &Connection,
+    (id, prompt, columns, winner, created): ArenaRow,
+) -> StoreResult<ArenaSession> {
     Ok(ArenaSession {
         id: parse_id("arena id", &id)?,
         prompt,
         columns: parse_json("arena columns", &columns)?,
         winner: winner.and_then(|w| usize::try_from(w).ok()),
         created_at: from_micros("arena created_at", created)?,
+        ratings: arena_ratings(conn, &id)?,
     })
 }

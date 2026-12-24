@@ -1,11 +1,14 @@
 //! Multi-model side-by-side arena comparison models.
 
+use std::collections::BTreeMap;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::error::{CoreError, CoreResult};
 use crate::ids::ArenaSessionId;
 use crate::provider::{ModelParams, ProviderKind, ResponseLatency, TokenUsage};
+use crate::rating::ReplyRating;
 use crate::tree::MessageStatus;
 
 /// Maximum number of concurrent model columns in an arena comparison.
@@ -59,6 +62,10 @@ pub struct ArenaSession {
     pub columns: Vec<ArenaColumn>,
     pub winner: Option<usize>,
     pub created_at: DateTime<Utc>,
+    /// The user's ratings by column index. Independent of `winner`: picking a winner
+    /// rates nothing, and a rating picks no winner.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub ratings: BTreeMap<usize, ReplyRating>,
 }
 
 impl ArenaSession {
@@ -76,6 +83,7 @@ impl ArenaSession {
             columns,
             winner: None,
             created_at: Utc::now(),
+            ratings: BTreeMap::new(),
         })
     }
 
@@ -118,6 +126,18 @@ impl ArenaSession {
         }
         self.winner = Some(column_index);
         Ok(())
+    }
+
+    /// Sets the rating of `column_index`, or takes it back with `None`.
+    pub fn set_rating(&mut self, column_index: usize, rating: Option<ReplyRating>) {
+        match rating {
+            Some(rating) if column_index < self.columns.len() => {
+                self.ratings.insert(column_index, rating);
+            }
+            _ => {
+                self.ratings.remove(&column_index);
+            }
+        }
     }
 
     /// Returns the winning column, if one has been picked.

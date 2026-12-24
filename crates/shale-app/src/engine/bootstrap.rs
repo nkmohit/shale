@@ -404,6 +404,7 @@ pub(super) fn spawn_bootstrap(
             if !wait_for_bootstrap_signal(&mut ready_rx, &cost_state.shutdown).await {
                 return;
             }
+            cost_state.dispatch_rating_summary();
             cost_state.emit_cost_summary().await;
         }));
     }
@@ -645,6 +646,7 @@ pub(super) fn dispatch_sync_window_state(state: &Arc<EngineState>) {
             return;
         }
         s.emit_mcp_snapshot();
+        s.dispatch_rating_summary();
         s.emit_cost_summary().await;
     });
 }

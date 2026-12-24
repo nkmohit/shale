@@ -12,7 +12,7 @@ use gpui_kit::{
     SharedString, Styled as _, Window, div, prelude::*, px,
 };
 use shale_core::{
-    AppCommand, ProviderId, ProviderKind, Role, SearchHit, ShaleThemeTokens, ThemeAppearance,
+    AppCommand, ProviderId, ProviderKind, Role, SearchHit, ShaleThemeTokens, ThemeAppearance, Thumb,
 };
 
 use crate::state::{
@@ -51,6 +51,7 @@ pub(crate) enum PaletteAction {
     CompactBranch,
     RegenerateTitle,
     ToggleContextBudget,
+    RateLastReply(Thumb),
     ApplyTheme(ShaleThemeTokens),
     SelectConversation(shale_core::ConversationId),
     SelectModel(shale_core::ProviderKind, String),
@@ -314,7 +315,26 @@ impl ShaleRootView {
             ),
         ];
 
-        for (group, icon, label, subtitle, shortcut, action) in static_entries {
+        let rating_entries = [
+            (IconName::ThumbsUp, "Rate Last Reply: Good", Thumb::Up),
+            (IconName::ThumbsDown, "Rate Last Reply: Bad", Thumb::Down),
+        ]
+        .into_iter()
+        .filter(|_| self.last_rateable_reply().is_some())
+        .map(|(icon, label, thumb)| {
+            (
+                "ACTIONS",
+                icon,
+                label,
+                Some("Thumbs up or down; run it again to take the rating back"),
+                None,
+                PaletteAction::RateLastReply(thumb),
+            )
+        });
+
+        for (group, icon, label, subtitle, shortcut, action) in
+            static_entries.into_iter().chain(rating_entries)
+        {
             if let Some(score) = palette_match_score(group, label, subtitle, &[], &query) {
                 matched.push((
                     score,
@@ -1971,6 +1991,13 @@ impl ShaleRootView {
             PaletteAction::CompactBranch => self.compact_active_branch(cx),
             PaletteAction::RegenerateTitle => self.regenerate_active_title(cx),
             PaletteAction::ToggleContextBudget => self.toggle_context_budget_popover(cx),
+            PaletteAction::RateLastReply(thumb) => {
+                self.rate_last_reply(thumb, window, cx);
+                if self.is_rating_note_focused(window, cx) {
+                    // The note field has just taken the focus and must keep it.
+                    return;
+                }
+            }
             PaletteAction::ApplyTheme(tokens) => self.apply_named_theme(tokens, cx),
             PaletteAction::SelectConversation(conversation_id) => {
                 self.close_quick_ask_state(cx);
