@@ -33,8 +33,6 @@ use crate::http::{
 const MAX_MODEL_NAME_BYTES: usize = 512;
 /// Longest accepted line of Ollama's download progress.
 const MAX_PROGRESS_LINE_BYTES: usize = 1024 * 1024;
-/// Silence allowed while Ollama checks a finished download, which it does without reporting.
-const FINISHING_IDLE_TIMEOUT: Duration = Duration::from_secs(15 * 60);
 /// How often LM Studio is asked about a download.
 const LM_STUDIO_POLL_INTERVAL: Duration = Duration::from_secs(1);
 /// First wait before resuming a download after a lost connection. It doubles every time.
@@ -92,6 +90,8 @@ pub struct LocalModelClient {
     api_key: Option<SecretKey>,
     stream_client: HardenedClient,
     meta_client: HardenedClient,
+    /// Longest silence of Ollama while it still downloads.
+    idle_timeout: Duration,
     reconnect_delay: Duration,
     poll_interval: Duration,
 }
@@ -132,6 +132,7 @@ impl LocalModelClient {
             api_key,
             stream_client,
             meta_client,
+            idle_timeout: DEFAULT_IDLE_TIMEOUT,
             reconnect_delay: RECONNECT_DELAY,
             poll_interval: LM_STUDIO_POLL_INTERVAL,
         })
@@ -265,25 +266,28 @@ impl LocalModelClient {
         )
         .await?;
         download.reached_server = true;
+        download.stage = LocalModelPullStage::Preparing;
 
         let mut bytes = byte_stream(resp, self.label(), self.api_key.clone());
         let mut lines = LineBuffer::default();
         loop {
-            let idle = if progress.borrow().stage == LocalModelPullStage::Finishing {
-                FINISHING_IDLE_TIMEOUT
+            let chunk = if download.stage == LocalModelPullStage::Finishing {
+                // Ollama says nothing while it checks a file, which can take minutes on a slow
+                // disk. Hanging up and asking again would make it skip that check, so only the
+                // end of the connection counts. TCP keepalive notices a server that is gone.
+                bytes.next().await
             } else {
-                DEFAULT_IDLE_TIMEOUT
-            };
-            let chunk = tokio::time::timeout(idle, bytes.next())
-                .await
-                .map_err(|_| {
-                    ProviderError::Network(format!(
-                        "{}: no data received for {}s",
-                        self.label(),
-                        idle.as_secs()
-                    ))
-                })?
-                .transpose()?;
+                tokio::time::timeout(self.idle_timeout, bytes.next())
+                    .await
+                    .map_err(|_| {
+                        ProviderError::Network(format!(
+                            "{}: no data received for {}s",
+                            self.label(),
+                            self.idle_timeout.as_secs()
+                        ))
+                    })?
+            }
+            .transpose()?;
             let ended = chunk.is_none();
             match chunk {
                 Some(chunk) => lines.push(&chunk),
@@ -569,6 +573,8 @@ fn parse_lm_studio_models(listed: &Value) -> Vec<InstalledLocalModel> {
 /// What is known about an Ollama download across all its connections.
 #[derive(Debug, Default)]
 struct OllamaDownload {
+    /// What Ollama is doing, as far as its last line says.
+    stage: LocalModelPullStage,
     /// Completed and total bytes of each file, by digest.
     files: HashMap<String, (u64, u64)>,
     reached_server: bool,
@@ -578,29 +584,49 @@ struct OllamaDownload {
 }
 
 impl OllamaDownload {
+    /// Adds one report, in the order in which Ollama's `PullModel` (`server/images.go`) sends
+    /// them: `pulling manifest`, then `pulling <digest>` with sizes for one file after the
+    /// other, `verifying sha256 digest`, `writing manifest`, `removing unused layers`.
+    ///
+    /// The sizes come from a ticker that stops with the file, so the last report of a new file
+    /// is usually short of its total. Only the status text tells that all files have arrived.
     fn apply(&mut self, report: &Value) -> LocalModelPullProgress {
+        let status = report
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
         let bytes = |key: &str| report.get(key).and_then(Value::as_u64).unwrap_or(0);
         let total = bytes("total");
-        let stage = if total > 0 {
+        if total > 0 {
             let digest = report
                 .get("digest")
                 .and_then(Value::as_str)
                 .unwrap_or_default();
-            self.files
-                .insert(digest.to_owned(), (bytes("completed").min(total), total));
-            LocalModelPullStage::Downloading
-        } else if self.files.is_empty() || !self.is_complete() {
-            LocalModelPullStage::Preparing
-        } else {
-            LocalModelPullStage::Finishing
-        };
+            let completed = bytes("completed").min(total);
+            self.files.insert(digest.to_owned(), (completed, total));
+            self.stage = if completed == total {
+                LocalModelPullStage::Finishing
+            } else {
+                LocalModelPullStage::Downloading
+            };
+        } else if status == "pulling manifest" {
+            self.stage = LocalModelPullStage::Preparing;
+        } else if ["verifying", "writing manifest", "removing"]
+            .iter()
+            .any(|step| status.starts_with(step))
+        {
+            self.stage = LocalModelPullStage::Finishing;
+            for (completed, total) in self.files.values_mut() {
+                *completed = *total;
+            }
+        }
         let (completed, total) = self.sums();
         if completed > self.most_completed {
             self.most_completed = completed;
             self.advanced = true;
         }
         LocalModelPullProgress {
-            stage,
+            stage: self.stage,
             completed_bytes: completed,
             total_bytes: (total > 0).then_some(total),
         }
@@ -612,11 +638,6 @@ impl OllamaDownload {
             .fold((0, 0), |(done, all), (completed, total)| {
                 (done.saturating_add(*completed), all.saturating_add(*total))
             })
-    }
-
-    fn is_complete(&self) -> bool {
-        let (completed, total) = self.sums();
-        completed >= total
     }
 
     /// Whether asking again can go on with the download after `err`.
@@ -632,6 +653,10 @@ impl OllamaDownload {
                     && ![
                         "no space left",
                         "not enough space",
+                        // The same limit on Linux, macOS and Windows.
+                        "disk quota exceeded",
+                        "disc quota exceeded",
+                        "storage quota was exceeded",
                         "digest mismatch",
                         "permission denied",
                         "access is denied",
@@ -673,6 +698,11 @@ mod tests {
 
     use super::*;
 
+    /// Longest silence that the test client accepts while a file is downloading.
+    const TEST_IDLE_TIMEOUT: Duration = Duration::from_millis(300);
+    /// Makes the mock server say nothing for several times that long.
+    const SILENCE: &str = "<silence>";
+
     /// Serves one scripted response per connection, repeating the last, and records each
     /// request as `METHOD path body`. An empty response closes the connection unanswered.
     async fn serve(responses: Vec<String>) -> (String, Arc<Mutex<Vec<String>>>) {
@@ -710,7 +740,14 @@ mod tests {
                 }
                 let response = &responses[served.min(responses.len() - 1)];
                 served += 1;
-                let _ = stream.write_all(response.as_bytes()).await;
+                for (index, part) in response.split(SILENCE).enumerate() {
+                    if index > 0 {
+                        tokio::time::sleep(TEST_IDLE_TIMEOUT * 4).await;
+                    }
+                    if stream.write_all(part.as_bytes()).await.is_err() {
+                        break;
+                    }
+                }
             }
         });
         (base, seen)
@@ -728,12 +765,30 @@ mod tests {
         format!("HTTP/1.1 200 OK\r\nContent-Length: 9999\r\n\r\n{body}")
     }
 
+    /// A streamed body that ends with its connection, like the ones Ollama sends.
+    fn stream_reply(body: &str) -> String {
+        format!("HTTP/1.1 200 OK\r\nConnection: close\r\n\r\n{body}")
+    }
+
+    /// What Ollama sends for two new files up to the check: the ticker's last report of `a` is
+    /// short of its total, and `b` was done before the ticker saw any of it (`completed` is
+    /// left out when it is 0).
+    const NEW_FILES_UP_TO_THE_CHECK: &str = "{\"status\":\"pulling manifest\"}\n\
+         {\"status\":\"pulling a\",\"digest\":\"sha256:a\",\"total\":100,\"completed\":40}\n\
+         {\"status\":\"pulling a\",\"digest\":\"sha256:a\",\"total\":100,\"completed\":97}\n\
+         {\"status\":\"pulling b\",\"digest\":\"sha256:b\",\"total\":20}\n\
+         {\"status\":\"verifying sha256 digest\"}\n";
+    const AFTER_THE_CHECK: &str = "{\"status\":\"writing manifest\"}\n\
+         {\"status\":\"removing unused layers\"}\n\
+         {\"status\":\"success\"}\n";
+
     fn client(kind: ProviderKind, base_url: &str) -> Result<LocalModelClient, LocalModelError> {
         let config = ProviderConfig {
             base_url: base_url.to_owned(),
             ..ProviderConfig::for_kind(kind)
         };
         let mut client = LocalModelClient::new(&config, None, &HttpClientPool::new())?;
+        client.idle_timeout = TEST_IDLE_TIMEOUT;
         client.reconnect_delay = Duration::from_millis(1);
         client.poll_interval = Duration::from_millis(1);
         Ok(client)
@@ -883,6 +938,130 @@ mod tests {
                 r#"POST /api/pull {"model":"qwen3:8b","stream":true}"#
             );
         }
+    }
+
+    /// Follows a download of `base` and returns what was shown once it reached the check.
+    async fn pull_through_the_check(base: &str) -> LocalModelPullProgress {
+        let tx = progress();
+        let mut shown = tx.subscribe();
+        let ollama = client(ProviderKind::Ollama, base).expect("client");
+        let (pulled, checking) = tokio::join!(ollama.pull("qwen3:8b", &tx), async {
+            *shown
+                .wait_for(|now| now.stage == LocalModelPullStage::Finishing)
+                .await
+                .expect("the download reaches the check")
+        });
+        pulled.expect("installed");
+        checking
+    }
+
+    const ALL_ARRIVED: LocalModelPullProgress = LocalModelPullProgress {
+        stage: LocalModelPullStage::Finishing,
+        completed_bytes: 120,
+        total_bytes: Some(120),
+    };
+
+    #[tokio::test]
+    async fn a_long_silent_check_is_shown_and_not_taken_for_a_lost_connection() {
+        let (base, seen) = serve(vec![stream_reply(&format!(
+            "{NEW_FILES_UP_TO_THE_CHECK}{SILENCE}{AFTER_THE_CHECK}"
+        ))])
+        .await;
+        assert_eq!(pull_through_the_check(&base).await, ALL_ARRIVED);
+        // A second request would make Ollama skip the check.
+        assert_eq!(seen.lock().expect("log").len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_connection_that_ends_during_the_check_is_asked_for_again() {
+        // Files that are on Ollama's disk are reported once, as complete.
+        let resumed = format!(
+            "{{\"status\":\"pulling manifest\"}}\n\
+             {{\"status\":\"pulling a\",\"digest\":\"sha256:a\",\"total\":100,\"completed\":100}}\n\
+             {{\"status\":\"pulling b\",\"digest\":\"sha256:b\",\"total\":20,\"completed\":20}}\n\
+             {{\"status\":\"verifying sha256 digest\"}}\n{AFTER_THE_CHECK}"
+        );
+        let (base, seen) = serve(vec![
+            stream_reply(NEW_FILES_UP_TO_THE_CHECK),
+            String::new(),
+            stream_reply(&resumed),
+        ])
+        .await;
+        assert_eq!(pull_through_the_check(&base).await, ALL_ARRIVED);
+        assert_eq!(seen.lock().expect("log").len(), 3);
+    }
+
+    #[tokio::test]
+    async fn silence_in_the_middle_of_a_file_is_a_lost_connection() {
+        let (base, seen) = serve(vec![
+            stream_reply(&format!(
+                "{{\"digest\":\"sha256:a\",\"total\":100,\"completed\":40}}\n{SILENCE}"
+            )),
+            stream_reply(&format!("{NEW_FILES_UP_TO_THE_CHECK}{AFTER_THE_CHECK}")),
+        ])
+        .await;
+        assert_eq!(pull_through_the_check(&base).await, ALL_ARRIVED);
+        assert_eq!(seen.lock().expect("log").len(), 2);
+    }
+
+    #[test]
+    fn the_stage_follows_the_status_text() {
+        let mut download = OllamaDownload::default();
+        let mut stage = |report: Value| download.apply(&report).stage;
+        let file = |completed: u64| json!({ "status": "pulling a", "digest": "a", "total": 9, "completed": completed });
+        for (report, expected) in [
+            (
+                json!({ "status": "pulling manifest" }),
+                LocalModelPullStage::Preparing,
+            ),
+            (file(8), LocalModelPullStage::Downloading),
+            // The last bytes are there, and Ollama may say nothing for a while.
+            (file(9), LocalModelPullStage::Finishing),
+            (
+                json!({ "status": "verifying sha256 digest" }),
+                LocalModelPullStage::Finishing,
+            ),
+            (
+                json!({ "status": "writing manifest" }),
+                LocalModelPullStage::Finishing,
+            ),
+            (
+                json!({ "status": "removing unused layers" }),
+                LocalModelPullStage::Finishing,
+            ),
+            (
+                json!({ "status": "couldn't remove unused layers: busy" }),
+                LocalModelPullStage::Finishing,
+            ),
+            // Asked again after a lost connection.
+            (
+                json!({ "status": "pulling manifest" }),
+                LocalModelPullStage::Preparing,
+            ),
+        ] {
+            assert_eq!(stage(report.clone()), expected, "{report}");
+        }
+    }
+
+    #[test]
+    fn a_full_disk_or_quota_is_final() {
+        let download = OllamaDownload {
+            most_completed: 1,
+            ..OllamaDownload::default()
+        };
+        let error = |message: &str| LocalModelError::Server {
+            server: "Ollama",
+            message: message.to_owned(),
+        };
+        for message in [
+            "write blob: no space left on device",
+            "max retries exceeded: write blob: disk quota exceeded",
+            "max retries exceeded: write blob: disc quota exceeded",
+            "The requested file operation failed because the storage quota was exceeded.",
+        ] {
+            assert!(!download.can_resume(&error(message)), "{message}");
+        }
+        assert!(download.can_resume(&error("max retries exceeded: EOF")));
     }
 
     #[tokio::test]

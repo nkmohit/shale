@@ -19,21 +19,39 @@ use shale_core::{
     ConversationSummary, ConversationTree, CoreEvent, CostPeriod, CostSummary,
     DEFAULT_DIFF_CONTEXT_LINES, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DEFAULT_MODEL_ID,
     DEFAULT_OPENAI_MODEL_ID, DiscoveredRuntimeSummary, ExportFormat, Folder, FolderId,
-    GlobalHotkeyState, GlobalHotkeyStatus, ImportSummary, IndexedFileEntry, KnowledgePreviewHit,
-    MAX_ARENA_COLUMNS, McpServerConfig, McpServerStatus, McpToolSpec, McpTransport,
-    MentionCategory, MentionTrigger, Message, MessageId, MessageStatus, ModelCostBreakdown,
-    ModelInfo, ModelParams, NotificationLevel, PresetId, PromptLibrary, PromptTemplate,
-    ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, ResponseLatency, Role, SearchHit,
-    SearchIndexStatus, ShaleThemeTokens, SpendGuardrail, SpendScope, SpendStatus, TokenEstimator,
-    TokenUsage, ToolCallId, ToolCallRecord, UpdateCheckStatus, WindowId, builtin_model_catalog,
-    builtin_presets, calculate_context_budget_from_history_tokens, estimate_attachment_tokens,
-    estimate_cost_for_model, estimate_message_tokens, estimate_tokens, estimate_turn_cost_usd,
-    extract_tree_artifacts, fold_for_match, normalize_lowercase_char,
+    GlobalHotkeyState, GlobalHotkeyStatus, ImportSummary, IndexedFileEntry, InstalledLocalModel,
+    KnowledgePreviewHit, MAX_ARENA_COLUMNS, McpServerConfig, McpServerStatus, McpToolSpec,
+    McpTransport, MentionCategory, MentionTrigger, Message, MessageId, MessageStatus,
+    ModelCostBreakdown, ModelInfo, ModelParams, NotificationLevel, PresetId, PromptLibrary,
+    PromptTemplate, ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, ResponseLatency,
+    Role, SearchHit, SearchIndexStatus, ShaleThemeTokens, SpendGuardrail, SpendScope, SpendStatus,
+    TokenEstimator, TokenUsage, ToolCallId, ToolCallRecord, UpdateCheckStatus, WindowId,
+    builtin_model_catalog, builtin_presets, calculate_context_budget_from_history_tokens,
+    estimate_attachment_tokens, estimate_cost_for_model, estimate_message_tokens, estimate_tokens,
+    estimate_turn_cost_usd, extract_tree_artifacts, fold_for_match, normalize_lowercase_char,
 };
 
 use crate::local_models::{LocalModelsPanel, is_same_local_server};
 
 pub use shale_core::SendMode;
+
+/// Item that a [`PendingDelete`] removes once the user confirms it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum DeleteTarget {
+    LocalModel {
+        provider_id: ProviderId,
+        /// Replaced when the server lists the model again while the dialog is open.
+        model: InstalledLocalModel,
+    },
+}
+
+/// Delete request awaiting confirmation. Nothing is removed and no command is emitted until then.
+#[derive(Debug, Clone, PartialEq)]
+pub struct PendingDelete {
+    pub target: DeleteTarget,
+    /// User-visible name of the item, shown in the dialog.
+    pub name: String,
+}
 
 /// Callback invoked by the UI whenever user interaction emits a [`shale_core::AppCommand`].
 pub type CommandCallback = Arc<dyn Fn(AppCommand) + Send + Sync>;
@@ -1799,6 +1817,8 @@ pub struct ShaleUiState {
     pub global_search_selected: usize,
     pub keyboard_cheatsheet_open: bool,
     pub quick_ask_open: bool,
+    /// Destructive action waiting for the user's answer in the confirmation dialog.
+    pub pending_delete: Option<PendingDelete>,
     pub slash_menu_open: bool,
     pub slash_menu_selected: usize,
     pub mention_menu_open: bool,
@@ -2004,6 +2024,7 @@ impl Default for ShaleUiState {
             global_search_selected: 0,
             keyboard_cheatsheet_open: false,
             quick_ask_open: false,
+            pending_delete: None,
             slash_menu_open: false,
             slash_menu_selected: 0,
             mention_menu_open: false,
@@ -2772,6 +2793,7 @@ impl ShaleUiState {
             && !self.command_palette_open
             && !self.global_search_open
             && !self.keyboard_cheatsheet_open
+            && self.pending_delete.is_none()
             && self.model_picker_target.is_none()
             && self.first_pending_tool_call().is_some()
     }
@@ -2990,6 +3012,30 @@ impl ShaleUiState {
                 && is_same_local_server(&runtime.base_url, &config.base_url)
             {
                 runtime.models = models.to_vec();
+            }
+        }
+    }
+
+    /// Gives an open delete dialog the newest size and use of its model, or closes it if the
+    /// model is no longer installed.
+    fn update_pending_model_delete(
+        &mut self,
+        provider_id: ProviderId,
+        installed: &[InstalledLocalModel],
+    ) {
+        if let Some(PendingDelete {
+            target:
+                DeleteTarget::LocalModel {
+                    provider_id: id,
+                    model,
+                },
+            ..
+        }) = &mut self.pending_delete
+            && *id == provider_id
+        {
+            match installed.iter().find(|entry| entry.name == model.name) {
+                Some(newest) => *model = newest.clone(),
+                None => self.pending_delete = None,
             }
         }
     }
@@ -3545,11 +3591,13 @@ impl ShaleUiState {
             CoreEvent::LocalModelsListed {
                 provider_id,
                 models,
-            } => self
-                .local_models
-                .entry(provider_id)
-                .or_default()
-                .set_installed(models),
+            } => {
+                self.update_pending_model_delete(provider_id, &models);
+                self.local_models
+                    .entry(provider_id)
+                    .or_default()
+                    .set_installed(models);
+            }
             CoreEvent::LocalModelsListFailed { provider_id, error } => self
                 .local_models
                 .entry(provider_id)

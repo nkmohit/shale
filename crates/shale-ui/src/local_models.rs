@@ -24,7 +24,6 @@ pub struct LocalModelsPanel {
     pub download: Option<LocalModelDownload>,
     /// Model and error of the last download, if it failed.
     pub failed_download: Option<(String, String)>,
-    confirm_delete: Option<String>,
 }
 
 impl LocalModelsPanel {
@@ -38,12 +37,10 @@ impl LocalModelsPanel {
         self.opened_for = Some(config.base_url.clone());
         self.installed = None;
         self.list_error = None;
-        self.confirm_delete = None;
     }
 
     pub fn close(&mut self) {
         self.opened_for = None;
-        self.confirm_delete = None;
     }
 
     pub(crate) fn set_installed(&mut self, models: Vec<InstalledLocalModel>) {
@@ -67,22 +64,6 @@ impl LocalModelsPanel {
             LocalModelPullOutcome::Failed { error } => Some((model, error)),
             LocalModelPullOutcome::Completed | LocalModelPullOutcome::Stopped => None,
         };
-    }
-
-    pub fn ask_to_delete(&mut self, model: &str) {
-        self.confirm_delete = Some(model.to_owned());
-    }
-
-    pub fn cancel_delete(&mut self) {
-        self.confirm_delete = None;
-    }
-
-    /// The model the user is being asked about, with its newest size and use. `None` when
-    /// it is no longer installed.
-    #[must_use]
-    pub fn delete_candidate(&self) -> Option<&InstalledLocalModel> {
-        let name = self.confirm_delete.as_deref()?;
-        self.installed.as_ref()?.iter().find(|m| m.name == name)
     }
 }
 
@@ -116,21 +97,26 @@ pub fn installed_model_detail(model: &InstalledLocalModel) -> String {
     }
 }
 
-/// Question asked before an installed Ollama model is deleted.
+/// Text of the dialog shown before an installed Ollama model is deleted.
 #[must_use]
 pub fn delete_question(model: &InstalledLocalModel) -> String {
+    let name = &model.name;
+    if model.hosted {
+        return format!(
+            "Delete {name} from Ollama? Chats that use it will stop working until you choose another model. It runs on Ollama's servers, so to use it again, you have to add it in Ollama itself."
+        );
+    }
     let size = model
         .size_bytes
         .map_or_else(|| "size unknown".to_owned(), format_model_size);
-    let name = &model.name;
     let in_use = match model.in_use {
-        Some(true) => {
-            " This model is in use: Ollama has it loaded in memory now, and chats that use it will stop working."
-        }
+        Some(true) => " It is in use: Ollama has it loaded in memory now.",
         Some(false) => "",
-        None => " Ollama did not say whether this model is in use.",
+        None => " Ollama did not say whether it is in use now.",
     };
-    format!("Delete {name} ({size}) from Ollama?{in_use} To use it again, you have to download it.")
+    format!(
+        "Delete {name} ({size}) from Ollama?{in_use} Chats that use it will stop working until you download it again or choose another model."
+    )
 }
 
 /// One line about a running download.
@@ -200,8 +186,25 @@ mod tests {
         let idle = delete_question(&model("qwen3:8b", Some(false)));
         assert!(idle.contains("qwen3:8b (5.2 GB)"), "{idle}");
         assert!(!idle.contains("in use"), "{idle}");
-        assert!(delete_question(&model("qwen3:8b", Some(true))).contains("This model is in use"));
+        assert!(delete_question(&model("qwen3:8b", Some(true))).contains("It is in use"));
         assert!(delete_question(&model("qwen3:8b", None)).contains("did not say"));
+        // Chats are affected whether or not the model is in memory at the moment.
+        for in_use in [Some(true), Some(false), None] {
+            let question = delete_question(&model("qwen3:8b", in_use));
+            assert!(question.contains("Chats that use it"), "{question}");
+            assert!(question.contains("download it again"), "{question}");
+        }
+    }
+
+    #[test]
+    fn deleting_a_cloud_entry_does_not_promise_a_download() {
+        let question = delete_question(&InstalledLocalModel {
+            hosted: true,
+            ..model("gpt-oss:120b-cloud", Some(false))
+        });
+        assert!(question.contains("Chats that use it"), "{question}");
+        assert!(question.contains("add it in Ollama itself"), "{question}");
+        assert!(!question.contains("download"), "{question}");
     }
 
     #[test]
@@ -230,18 +233,6 @@ mod tests {
         assert!(panel.is_open_for(&config));
         config.base_url = "http://192.168.1.20:11434".into();
         assert!(!panel.is_open_for(&config));
-    }
-
-    #[test]
-    fn a_model_that_is_gone_is_no_longer_asked_about() {
-        let mut panel = LocalModelsPanel::default();
-        panel.set_installed(vec![model("a", None)]);
-        panel.ask_to_delete("a");
-        // The question uses what the server said last.
-        panel.set_installed(vec![model("a", Some(true))]);
-        assert_eq!(panel.delete_candidate(), Some(&model("a", Some(true))));
-        panel.set_installed(Vec::new());
-        assert_eq!(panel.delete_candidate(), None);
     }
 
     #[test]

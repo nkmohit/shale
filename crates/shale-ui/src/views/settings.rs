@@ -788,7 +788,7 @@ impl ShaleRootView {
                                     }))
                             }),
                     );
-                let card = if kind.is_local() {
+                let card = if self.shows_local_models(cfg) {
                     card.child(self.render_local_models(cfg, &id_slug, window, cx))
                 } else {
                     card

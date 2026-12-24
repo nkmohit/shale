@@ -21,6 +21,7 @@ pub mod mermaid;
 pub mod preset;
 pub mod prompts;
 pub mod provider;
+pub mod provider_choice;
 pub mod proxy_env;
 pub mod text;
 pub mod theme;
@@ -110,6 +111,7 @@ pub use provider::{
     estimate_cost_for_model, estimate_cost_for_model_at, pricing_change_instants,
     scheduled_model_pricing_at,
 };
+pub use provider_choice::{EndpointClass, endpoint_class};
 pub use text::{fold_for_match, grapheme_count, normalize_lowercase_char, truncate_graphemes};
 pub use theme::{
     LayoutTokens, RgbaColor, ShaleThemeTokens, SyntaxColors, ThemeAppearance, TypographyTokens,

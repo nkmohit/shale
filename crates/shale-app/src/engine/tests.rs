@@ -246,6 +246,7 @@ fn test_engine_state_with_store(
         model_catalog_by_provider: Mutex::new(HashMap::new()),
         provider_cache: Mutex::new(ProviderClientCache::default()),
         http_client_pool: Arc::new(HttpClientPool::new()),
+        local_model_pulls: Mutex::default(),
         saved_always_allow: Mutex::new(SavedAlwaysAllow::default()),
         pending_always_allow_revocations: Mutex::new(HashMap::new()),
         preferences: Mutex::new(AppPreferences::default()),

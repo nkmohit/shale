@@ -73,18 +73,49 @@ fn ollama_models_are_listed_on_request_and_deleted_only_after_a_question(cx: &mu
             cx.notify();
         });
         window.render_frame(cx);
-        let question = label(window, "local-models-question-Ollama");
+        let question = label(window, "delete-confirm-message");
         assert!(question.contains("qwen3:8b (5.2 GB)"), "{question}");
-        assert!(question.contains("This model is in use"), "{question}");
+        assert!(question.contains("It is in use"), "{question}");
+        assert!(question.contains("Chats that use it"), "{question}");
 
-        window.click("local-models-keep-Ollama", cx);
-        window.render_frame(cx);
-        assert!(window.try_find("local-models-question-Ollama").is_none());
-        assert!(take(&commands).is_empty());
-
+        // Cancel has the focus, so Enter keeps the model, as do Escape and the button.
+        window.press("enter", cx);
+        assert!(window.try_find("shale-delete-confirm").is_none());
         window.click("local-models-delete-Ollama-0", cx);
-        window.render_frame(cx);
-        window.click("local-models-confirm-Ollama", cx);
+        window.click("delete-confirm-cancel", cx);
+        assert!(window.try_find("shale-delete-confirm").is_none());
+
+        // With the keyboard, the focus returns to the trash button.
+        let on_trash_button = |window: &gpui_kit::Window| {
+            window.find("local-models-delete-Ollama-0").focused() == Some(true)
+        };
+        for _ in 0..80 {
+            if on_trash_button(window) {
+                break;
+            }
+            window.press("tab", cx);
+        }
+        assert!(on_trash_button(window), "Tab reaches the trash button");
+        window.press("enter", cx);
+        assert!(window.try_find("shale-delete-confirm").is_some());
+        window.press("escape", cx);
+        assert!(window.try_find("shale-delete-confirm").is_none());
+        assert!(on_trash_button(window));
+        assert!(
+            take(&commands)
+                .iter()
+                .all(|command| matches!(command, AppCommand::ListLocalModels { .. }))
+        );
+
+        // Shortcuts do nothing behind the dialog, and Tab stays inside it.
+        window.click("local-models-delete-Ollama-0", cx);
+        window.press(&mod_shortcut("k"), cx);
+        assert!(!view.read(cx).state().command_palette_open);
+        window.press("tab", cx);
+        window.press("tab", cx);
+        window.press("tab", cx);
+        window.press("enter", cx);
+        assert!(window.try_find("shale-delete-confirm").is_none());
         assert!(matches!(
             take(&commands).as_slice(),
             [
@@ -92,6 +123,78 @@ fn ollama_models_are_listed_on_request_and_deleted_only_after_a_question(cx: &mu
                 AppCommand::DeleteLocalModel { model, .. },
             ] if model == "qwen3:8b"
         ));
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn the_question_closes_when_the_model_is_gone(cx: &mut TestAppContext) {
+    let (state, provider_id) = local_state(ProviderKind::Ollama);
+    let (handle, view, commands) = mount_window_with_size(cx, state, size(px(1440.), px(1400.)));
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("local-models-toggle-Ollama", cx);
+        let list = |id, models, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
+            view.update(cx, |v, cx| {
+                v.apply_core_event(
+                    CoreEvent::LocalModelsListed {
+                        provider_id: id,
+                        models,
+                    },
+                    window,
+                    cx,
+                );
+                cx.notify();
+            });
+            window.render_frame(cx);
+        };
+        list(provider_id, vec![installed("a", false)], window, cx);
+        window.click("local-models-delete-Ollama-0", cx);
+        // The list of another server says nothing about this model.
+        list(ProviderId::new(), Vec::new(), window, cx);
+        assert!(window.try_find("shale-delete-confirm").is_some());
+        list(provider_id, Vec::new(), window, cx);
+        assert!(window.try_find("shale-delete-confirm").is_none());
+        assert!(
+            !take(&commands)
+                .iter()
+                .any(|command| matches!(command, AppCommand::DeleteLocalModel { .. }))
+        );
+        // The workspace has the focus again, so its shortcuts work.
+        window.press(&mod_shortcut("k"), cx);
+        assert!(view.read(cx).state().command_palette_open);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn a_hosted_address_has_no_model_section(cx: &mut TestAppContext) {
+    let (mut state, provider_id) = local_state(ProviderKind::Ollama);
+    state.providers[0].base_url = "https://ollama.com".into();
+    let (handle, view, _) = mount_window_with_size(cx, state, size(px(1440.), px(1400.)));
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("local-models-Ollama").is_none());
+
+        // A download from before the address changed can still be stopped, but not repeated.
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::LocalModelPullProgressed {
+                    provider_id,
+                    model: "qwen3:8b".into(),
+                    progress: LocalModelPullProgress::default(),
+                },
+                window,
+                cx,
+            );
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(window.try_find("local-models-stop-Ollama").is_some());
+        assert!(window.try_find("local-models-toggle-Ollama").is_none());
+        assert!(window.try_find("local-models-download-Ollama").is_none());
     })
     .unwrap();
 }

@@ -3,7 +3,8 @@
 //! Every action starts with a command from the user. Nothing here runs at startup, and a
 //! download that was stopped or cut off by quitting is not picked up again by itself.
 
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, MutexGuard, PoisonError};
 use std::time::Duration;
 
 use shale_core::{
@@ -20,6 +21,61 @@ use super::scheduler::{BackgroundTaskCancel, BackgroundTaskKey, LaneKey};
 
 /// Shortest gap between two progress events. Each one wakes every window.
 const PROGRESS_EVENT_INTERVAL: Duration = Duration::from_millis(250);
+
+/// Model and newest progress of each running download.
+pub(super) type LocalModelPulls = HashMap<ProviderId, (String, LocalModelPullProgress)>;
+
+impl EngineState {
+    // The events below are sent under this lock, so that a repeated progress can never overtake
+    // the end of its download and bring it back.
+    fn local_model_pulls(&self) -> MutexGuard<'_, LocalModelPulls> {
+        self.local_model_pulls
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn publish_pull_progress(
+        &self,
+        provider_id: ProviderId,
+        model: &str,
+        progress: LocalModelPullProgress,
+    ) {
+        let mut pulls = self.local_model_pulls();
+        pulls.insert(provider_id, (model.to_owned(), progress));
+        self.emit(CoreEvent::LocalModelPullProgressed {
+            provider_id,
+            model: model.to_owned(),
+            progress,
+        });
+    }
+
+    fn publish_pull_end(
+        &self,
+        provider_id: ProviderId,
+        model: &str,
+        outcome: LocalModelPullOutcome,
+    ) {
+        let mut pulls = self.local_model_pulls();
+        pulls.remove(&provider_id);
+        self.emit(CoreEvent::LocalModelPullEnded {
+            provider_id,
+            model: model.to_owned(),
+            outcome,
+        });
+    }
+
+    /// Repeats the state of all running downloads for a new window. One that stands still
+    /// sends nothing by itself.
+    pub(super) fn resend_local_model_pulls(&self) {
+        for (provider_id, (model, progress)) in self.local_model_pulls().iter() {
+            self.emit(CoreEvent::LocalModelPullProgressed {
+                provider_id: *provider_id,
+                model: model.clone(),
+                progress: *progress,
+            });
+        }
+    }
+}
 
 /// Builds a client for the server the user set up as `provider_id`.
 async fn local_model_client(
@@ -190,11 +246,7 @@ async fn pull_local_model(
         ),
         LocalModelPullOutcome::Stopped => {}
     }
-    state.emit(CoreEvent::LocalModelPullEnded {
-        provider_id,
-        model: model.to_owned(),
-        outcome,
-    });
+    state.publish_pull_end(provider_id, model, outcome);
     if let Some(config) = installed_on {
         refresh_after_change(state, &config);
     }
@@ -210,11 +262,7 @@ async fn forward_progress(
 ) {
     loop {
         let newest = *progress.borrow_and_update();
-        state.emit(CoreEvent::LocalModelPullProgressed {
-            provider_id,
-            model: model.to_owned(),
-            progress: newest,
-        });
+        state.publish_pull_progress(provider_id, model, newest);
         tokio::time::sleep(PROGRESS_EVENT_INTERVAL).await;
         if progress.changed().await.is_err() {
             // The sender lives as long as the download, whose end is handled by the caller.

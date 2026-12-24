@@ -4,6 +4,7 @@ mod approval_args;
 mod arena;
 mod artifact_pane;
 mod composer;
+mod delete_confirm;
 mod empty_state;
 mod inspector;
 mod local_models;
@@ -135,6 +136,10 @@ pub struct ShaleRootView {
     on_new_window: Option<NewWindowCallback>,
     focus_handle: FocusHandle,
     quick_ask_previous_focus: Option<FocusHandle>,
+    /// Focus-trap container of the delete confirmation dialog.
+    delete_confirm_focus: FocusHandle,
+    delete_confirm_cancel_focus: FocusHandle,
+    delete_confirm_previous_focus: Option<FocusHandle>,
     pub(crate) sidebar_list_focus: FocusHandle,
     pub(crate) thread_focus: FocusHandle,
     pub(crate) inspector_focus: FocusHandle,
@@ -965,6 +970,9 @@ impl ShaleRootView {
             on_new_window: None,
             focus_handle,
             quick_ask_previous_focus: None,
+            delete_confirm_focus: cx.focus_handle(),
+            delete_confirm_cancel_focus: cx.focus_handle(),
+            delete_confirm_previous_focus: None,
             sidebar_list_focus,
             thread_focus,
             inspector_focus,
@@ -1083,7 +1091,14 @@ impl ShaleRootView {
         if matches!(event, CoreEvent::ArenaStarted { .. }) {
             self.bump_arena_entrance_generation();
         }
+        let was_confirming_delete = self.state.pending_delete.is_some();
         let mut effect = self.state.apply_core_event(event);
+        if was_confirming_delete && self.state.pending_delete.is_none() {
+            // The item is gone, and with it the focused dialog and the button that opened it.
+            // Without a rendered focus target the workspace shortcuts would stop working.
+            self.delete_confirm_previous_focus = None;
+            self.focus_handle.focus(window, cx);
+        }
         if let Some(text) = effect.restore_composer_text.take() {
             self.replace_composer_text(text, window, cx);
         }
@@ -1448,6 +1463,9 @@ impl ShaleRootView {
         self.close_quick_ask_state(cx);
         self.state.mode = mode;
         self.state.recording_global_shortcut = false;
+        if self.state.pending_delete.is_some() {
+            self.cancel_pending_delete(window, cx);
+        }
         self.close_command_palette(window, cx);
         self.close_model_picker(window, cx);
         self.state.global_search_open = false;
@@ -1470,6 +1488,11 @@ impl ShaleRootView {
     /// Opens the in-window Quick Ask floating overlay over the current workspace mode,
     /// capturing the previously focused element so dismissing restores focus.
     pub fn open_quick_ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.pending_delete.is_some() {
+            // Return focus to the control that opened the dialog before it is captured below.
+            // The dialog's own buttons are not rendered once Quick Ask replaces it.
+            self.cancel_pending_delete(window, cx);
+        }
         if !self.state.quick_ask_open {
             let qa_fh = self.quick_ask_input.read(cx).focus_handle(cx);
             let palette_fh = self.palette_input.read(cx).focus_handle(cx);
@@ -3461,6 +3484,7 @@ impl ShaleRootView {
             || self.state.quick_ask_open
             || self.state.model_picker_target.is_some()
             || self.state.keyboard_cheatsheet_open
+            || self.state.pending_delete.is_some()
     }
 
     /// Returns `true` when keyboard focus is inside one of the active inline prompt-variable inputs.
@@ -4819,6 +4843,14 @@ impl ShaleRootView {
         }
         let key = ks.key.as_str();
 
+        if self.state.pending_delete.is_some() {
+            if key == "escape" {
+                self.cancel_pending_delete(window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+
         if self.state.keyboard_cheatsheet_open {
             if key == "escape" {
                 self.state.keyboard_cheatsheet_open = false;
@@ -5873,6 +5905,10 @@ impl Render for ShaleRootView {
             && self.state.settings_tab == SettingsTab::Keybindings;
         let key_ctx = if recording_global_shortcut {
             "ShaleRecordingShortcut"
+        } else if self.state.pending_delete.is_some() {
+            // No workspace shortcut may act behind the dialog; Escape is handled in
+            // `handle_capture_key_down`.
+            "ShaleConfirmingDelete"
         } else if self.state.has_active_pending_approval() {
             "Shale PendingApproval"
         } else {
@@ -5934,9 +5970,6 @@ impl Render for ShaleRootView {
                     this.set_mode(next, window, cx);
                 }
             }))
-            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
-                this.set_mode(AppMode::Settings, window, cx);
-            }))
             .on_action(cx.listener(|this, _: &SelectPreset1, window, cx| {
                 this.select_preset_hotkey(1, window, cx);
             }))
@@ -5986,11 +6019,6 @@ impl Render for ShaleRootView {
             .on_action(cx.listener(|this, _: &OpenGlobalSearch, window, cx| {
                 this.open_global_search(window, cx);
             }))
-            .on_action(
-                cx.listener(|this, _: &ToggleKeyboardCheatSheet, window, cx| {
-                    this.toggle_keyboard_cheatsheet(window, cx);
-                }),
-            )
             .on_action(cx.listener(|this, _: &ZoomIn, _, cx| {
                 this.step_ui_font_scale(0.05, cx);
                 let pct = (this.state.ui_font_scale * 100.0).round() as u32;
@@ -6040,14 +6068,6 @@ impl Render for ShaleRootView {
             }))
             .on_action(cx.listener(|this, _: &StopGeneration, _, cx| {
                 this.stop_generation(cx);
-            }))
-            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
-                this.state.sidebar_collapsed = !this.state.sidebar_collapsed;
-                this.persist_preferences();
-                cx.notify();
-            }))
-            .on_action(cx.listener(|this, _: &ToggleInspector, window, cx| {
-                this.toggle_inspector(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleArtifactPane, window, cx| {
                 this.toggle_artifact_pane(window, cx);
@@ -6190,6 +6210,28 @@ impl Render for ShaleRootView {
                 this.focus_handle.focus(window, cx);
                 cx.notify();
             }))
+            // The menu bar dispatches these without going through the key context, so they are left
+            // out while the delete dialog is open. macOS then disables their menu items.
+            .when(self.state.pending_delete.is_none(), |root| {
+                root.on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
+                    this.set_mode(AppMode::Settings, window, cx);
+                }))
+                .on_action(
+                    cx.listener(|this, _: &ToggleKeyboardCheatSheet, window, cx| {
+                        this.toggle_keyboard_cheatsheet(window, cx);
+                    }),
+                )
+                .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
+                    this.state.sidebar_collapsed = !this.state.sidebar_collapsed;
+                    this.persist_preferences();
+                    cx.notify();
+                }))
+                .on_action(cx.listener(
+                    |this, _: &ToggleInspector, window, cx| {
+                        this.toggle_inspector(window, cx);
+                    },
+                ))
+            })
             .on_mouse_move(
                 cx.listener(|this, event: &gpui_kit::MouseMoveEvent, _, cx| {
                     if let Some((start_x, start_w)) = this.state.artifact_pane.resizing_anchor {
@@ -6266,6 +6308,10 @@ impl Render for ShaleRootView {
 
         if self.state.keyboard_cheatsheet_open {
             root = root.child(self.render_keyboard_cheatsheet(window, cx));
+        }
+
+        if let Some(pending) = &self.state.pending_delete {
+            root = root.child(self.render_delete_confirm(pending, cx));
         }
 
         if !self.state.notifications.is_empty() {

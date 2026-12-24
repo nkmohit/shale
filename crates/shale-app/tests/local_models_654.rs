@@ -17,7 +17,8 @@ use tokio::sync::mpsc;
 
 const TIMEOUT: Duration = Duration::from_secs(15);
 
-/// Mock Ollama. `tiny` installs after about a second, any other download never ends.
+/// Mock Ollama. `tiny` installs after about a second, `stalled` stops sending at 40%, and any
+/// other download never ends. The lines follow `PullModel` in Ollama's `server/images.go`.
 #[derive(Default)]
 struct MockOllama {
     installed: Mutex<Vec<String>>,
@@ -123,8 +124,17 @@ impl MockOllama {
             let (completed, total) = if model == "tiny" {
                 (step, 100)
             } else {
-                (step, 1_000_000)
+                (step, if model == "stalled" { 100 } else { 1_000_000 })
             };
+            if model == "stalled" && step == 40 {
+                // Says nothing more until the client hangs up.
+                let _ = stream.read(&mut [0u8; 1]).await;
+                return;
+            }
+            // The ticker behind these reports stops with the file, short of its total.
+            if model == "tiny" && step == 98 {
+                break;
+            }
             let line = format!(
                 "{{\"status\":\"pulling a\",\"digest\":\"sha256:a\",\"total\":{total},\"completed\":{completed}}}\n"
             );
@@ -132,10 +142,13 @@ impl MockOllama {
                 self.download_dropped.store(true, Ordering::SeqCst);
                 return;
             }
-            if completed == total {
-                break;
-            }
         }
+        let _ = stream
+            .write_all(
+                b"{\"status\":\"pulling b\",\"digest\":\"sha256:b\",\"total\":20}\n\
+                  {\"status\":\"verifying sha256 digest\"}\n{\"status\":\"writing manifest\"}\n",
+            )
+            .await;
         self.installed
             .lock()
             .expect("installed")
@@ -218,7 +231,7 @@ async fn a_model_is_downloaded_offered_and_deleted() {
     })
     .await;
     assert_eq!(outcome, LocalModelPullOutcome::Completed);
-    // The server sent 100 reports. At most four per second may reach the windows.
+    // The server sent about 100 reports. At most four per second may reach the windows.
     let most = started.elapsed().as_millis() / 250 + 1;
     assert!(
         progress_events > 1 && progress_events <= most,
@@ -291,6 +304,55 @@ async fn stopping_a_download_closes_its_connection() {
     .await
     .expect("the server sees the closed connection");
     assert_eq!(mock.requests(), ["POST /api/pull"], "it does not resume");
+    handle.shutdown_and_wait().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_new_window_sees_a_download_that_stands_still() {
+    let (base, _mock) = MockOllama::start().await;
+    let (handle, mut rx) = start_engine();
+    let provider_id = use_ollama_at(&handle, &mut rx, &base).await;
+    handle
+        .send(AppCommand::PullLocalModel {
+            provider_id,
+            model: "stalled".into(),
+        })
+        .expect("send");
+    let progress = |event| match event {
+        CoreEvent::LocalModelPullProgressed {
+            model, progress, ..
+        } => Some((model, progress.completed_bytes)),
+        _ => None,
+    };
+    // Nothing is sent after this one, because nothing changes any more.
+    while next_event(&mut rx, progress).await.1 < 39 {}
+
+    // A window sends this when it opens.
+    handle.send(AppCommand::SyncWindowState).expect("send");
+    assert_eq!(
+        next_event(&mut rx, progress).await,
+        ("stalled".to_owned(), 39)
+    );
+    let synced = |event| matches!(event, CoreEvent::PresetsUpdated { .. }).then_some(());
+    next_event(&mut rx, synced).await;
+
+    // Once the download has ended, there is nothing left to repeat.
+    handle
+        .send(AppCommand::StopLocalModelPull { provider_id })
+        .expect("send");
+    next_event(&mut rx, |event| {
+        matches!(event, CoreEvent::LocalModelPullEnded { .. }).then_some(())
+    })
+    .await;
+    handle.send(AppCommand::SyncWindowState).expect("send");
+    let repeated = next_event(&mut rx, |event| match event {
+        CoreEvent::LocalModelPullProgressed { .. } => Some(true),
+        // Sent after the downloads would have been.
+        CoreEvent::PresetsUpdated { .. } => Some(false),
+        _ => None,
+    })
+    .await;
+    assert!(!repeated);
     handle.shutdown_and_wait().await;
 }
 

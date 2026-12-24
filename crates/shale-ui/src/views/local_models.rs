@@ -10,16 +10,29 @@ use gpui_kit::{
     AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
     SharedString, Styled as _, TestSupportExt as _, Window, div, prelude::*, px, relative,
 };
-use shale_core::{AppCommand, InstalledLocalModel, ProviderConfig, ProviderKind};
+use shale_core::{AppCommand, EndpointClass, InstalledLocalModel, ProviderConfig, ProviderKind};
 
 use crate::local_models::{
-    LocalModelDownload, LocalModelsPanel, delete_question, download_note, download_status,
-    installed_model_detail,
+    LocalModelDownload, LocalModelsPanel, download_note, download_status, installed_model_detail,
 };
+use crate::state::DeleteTarget;
 use crate::theme::ShalePalette;
 use crate::views::ShaleRootView;
 
 impl ShaleRootView {
+    /// Whether the card has a model section. Shale manages models only on this computer or the
+    /// local network. A download that still runs after the card got a hosted address stays
+    /// visible, so that it can be stopped.
+    pub(crate) fn shows_local_models(&self, config: &ProviderConfig) -> bool {
+        config.kind.is_local()
+            && (config.endpoint_class() == EndpointClass::Local
+                || self
+                    .state
+                    .local_models
+                    .get(&config.id)
+                    .is_some_and(|panel| panel.download.is_some()))
+    }
+
     /// Renders the section. It asks the server for nothing until the user opens it.
     pub(crate) fn render_local_models(
         &self,
@@ -32,7 +45,8 @@ impl ShaleRootView {
         let provider_id = config.id;
         let closed = LocalModelsPanel::default();
         let panel = self.state.local_models.get(&provider_id).unwrap_or(&closed);
-        let is_open = panel.is_open_for(config);
+        let is_local = config.endpoint_class() == EndpointClass::Local;
+        let is_open = is_local && panel.is_open_for(config);
         let config_for_toggle = config.clone();
 
         let mut section = v_flex()
@@ -56,22 +70,31 @@ impl ShaleRootView {
                             .text_color(p.muted_foreground)
                             .child("Models on this server"),
                     )
-                    .child(
-                        Button::new(SharedString::from(format!("local-models-toggle-{id_slug}")))
+                    .when(is_local, |row| {
+                        row.child(
+                            Button::new(SharedString::from(format!(
+                                "local-models-toggle-{id_slug}"
+                            )))
                             .outline()
                             .xsmall()
                             .label(if is_open { "Close" } else { "Manage models" })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let panel = this.state.local_models.entry(provider_id).or_default();
-                                if is_open {
-                                    panel.close();
-                                } else {
-                                    panel.open_for(&config_for_toggle);
-                                    this.emit_command(AppCommand::ListLocalModels { provider_id });
-                                }
-                                cx.notify();
-                            })),
-                    ),
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    let panel =
+                                        this.state.local_models.entry(provider_id).or_default();
+                                    if is_open {
+                                        panel.close();
+                                    } else {
+                                        panel.open_for(&config_for_toggle);
+                                        this.emit_command(AppCommand::ListLocalModels {
+                                            provider_id,
+                                        });
+                                    }
+                                    cx.notify();
+                                },
+                            )),
+                        )
+                    }),
             );
 
         // A download stays visible when the section is closed, so it can always be stopped.
@@ -119,10 +142,6 @@ impl ShaleRootView {
                 p.muted_foreground,
             )),
         };
-
-        if let Some(model) = panel.delete_candidate() {
-            section = section.child(render_delete_question(model, config, id_slug, p, cx));
-        }
 
         let placeholder = if config.kind == ProviderKind::LmStudio {
             "ibm/granite-4-micro or a Hugging Face link"
@@ -293,6 +312,8 @@ fn render_installed(
     for (index, model) in models.iter().enumerate() {
         let detail = installed_model_detail(model);
         let name = model.name.clone();
+        let in_use = model.in_use == Some(true);
+        let model = model.clone();
         list = list.child(
             h_flex()
                 .id(SharedString::from(format!(
@@ -318,11 +339,7 @@ fn render_installed(
                     div()
                         .flex_shrink_0()
                         .text_size(px(11.))
-                        .text_color(if model.in_use == Some(true) {
-                            p.success
-                        } else {
-                            p.tertiary
-                        })
+                        .text_color(if in_use { p.success } else { p.tertiary })
                         .child(detail),
                 )
                 .when(can_delete, |row| {
@@ -335,83 +352,20 @@ fn render_installed(
                         .xsmall()
                         .icon(IconName::Delete)
                         .accessibility_label(format!("Delete model {name}"))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.state
-                                .local_models
-                                .entry(provider_id)
-                                .or_default()
-                                .ask_to_delete(&name);
-                            // The question should say whether the model is in use right now.
-                            this.emit_command(AppCommand::ListLocalModels { provider_id });
-                            cx.notify();
-                        })),
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                let target = DeleteTarget::LocalModel {
+                                    provider_id,
+                                    model: model.clone(),
+                                };
+                                this.request_delete(target, name.clone(), window, cx);
+                                // The dialog should say whether the model is in use right now.
+                                this.emit_command(AppCommand::ListLocalModels { provider_id });
+                            },
+                        )),
                     )
                 }),
         );
     }
     list
-}
-
-fn render_delete_question(
-    model: &InstalledLocalModel,
-    config: &ProviderConfig,
-    id_slug: &str,
-    p: ShalePalette,
-    cx: &mut Context<ShaleRootView>,
-) -> impl IntoElement {
-    let provider_id = config.id;
-    let name = model.name.clone();
-    v_flex()
-        .w_full()
-        .min_w_0()
-        .p(px(10.))
-        .gap(px(8.))
-        .rounded(px(6.))
-        .border_1()
-        .border_color(p.danger)
-        .child(notice(
-            format!("local-models-question-{id_slug}"),
-            delete_question(model),
-            p.foreground,
-        ))
-        .child(
-            h_flex()
-                .justify_end()
-                .gap(px(6.))
-                .child(
-                    Button::new(SharedString::from(format!("local-models-keep-{id_slug}")))
-                        .outline()
-                        .xsmall()
-                        .label("Keep")
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            this.state
-                                .local_models
-                                .entry(provider_id)
-                                .or_default()
-                                .cancel_delete();
-                            cx.notify();
-                        })),
-                )
-                .child(
-                    Button::new(SharedString::from(format!(
-                        "local-models-confirm-{id_slug}"
-                    )))
-                    .danger()
-                    .xsmall()
-                    .label("Delete")
-                    .accessibility_label(format!("Delete model {name} now"))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.state
-                            .local_models
-                            .entry(provider_id)
-                            .or_default()
-                            .cancel_delete();
-                        this.emit_command(AppCommand::DeleteLocalModel {
-                            provider_id,
-                            model: name.clone(),
-                        });
-                        cx.notify();
-                    })),
-                ),
-        )
 }
