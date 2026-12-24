@@ -257,6 +257,7 @@ fn test_engine_state_with_store(
         knowledge_override_emit_lock: tokio::sync::Mutex::new(()),
         unsaved_knowledge_exclusions: Mutex::new(HashSet::new()),
         knowledge_folders_being_removed: Mutex::new(HashSet::new()),
+        partial_knowledge_search_reported: AtomicBool::new(false),
         rss_bytes: Arc::new(AtomicU64::new(0)),
     });
     (state, event_rx)
@@ -2155,4 +2156,23 @@ async fn folder_turned_off_but_not_saved_stays_out_of_retrieval_and_forks() {
     // A later choice that is saved replaces the exclusion.
     state.track_unsaved_knowledge_exclusion(conversation.id, folder.id.clone(), None, true);
     assert_eq!(selected(conversation.id), [folder.id]);
+}
+
+#[tokio::test]
+async fn search_that_compared_only_some_passages_is_reported_once() {
+    let (state, mut rx) = test_engine_state();
+    let coverage = |compared| shale_store::KnowledgeVectorCoverage {
+        compared,
+        total: 130_000,
+    };
+    state.report_partial_knowledge_search(coverage(130_000));
+    assert!(rx.try_recv().is_err());
+    state.report_partial_knowledge_search(coverage(12_000));
+    state.report_partial_knowledge_search(coverage(12_000));
+    let Ok(CoreEvent::Notification { level, message, .. }) = rx.try_recv() else {
+        panic!("the user must be told");
+    };
+    assert_eq!(level, NotificationLevel::Warning);
+    assert!(message.contains("130000 passages") && message.contains("12000 of them"));
+    assert!(rx.try_recv().is_err());
 }

@@ -681,6 +681,29 @@ impl EngineState {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Tells the user, once per start, that the folders of a chat are too large to
+    /// compare every passage with the message.
+    pub(super) fn report_partial_knowledge_search(
+        &self,
+        coverage: shale_store::KnowledgeVectorCoverage,
+    ) {
+        if coverage.is_complete()
+            || self
+                .partial_knowledge_search_reported
+                .swap(true, Ordering::Relaxed)
+        {
+            return;
+        }
+        self.notify(
+            NotificationLevel::Warning,
+            "Not All Passages Were Compared",
+            format!(
+                "The knowledge folders that are on in this chat have {} passages, more than Shale can keep in memory. Passages that share no word with your message were only looked for among {} of them. To search all of them, turn off folders that this chat does not need.",
+                coverage.total, coverage.compared
+            ),
+        );
+    }
+
     /// Keeps a folder out of every search until its queued removal has run.
     pub(super) fn exclude_knowledge_folder_being_removed(&self, folder_id: &str) {
         self.lock_knowledge_folders_being_removed()
@@ -914,6 +937,7 @@ pub(super) async fn inject_knowledge_context(
             DEFAULT_KNOWLEDGE_TOP_K,
             sem_ref,
         )?;
+        state_search.report_partial_knowledge_search(search_res.vector_coverage);
         for passage in &mut search_res.passages {
             passage.citation_index += numbers_in_use;
         }

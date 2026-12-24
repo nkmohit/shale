@@ -734,6 +734,10 @@ impl Store {
             })?;
         }
 
+        if chunks_written > 0 || files_removed > 0 {
+            self.knowledge_vectors.forget_folder(folder_id);
+        }
+
         Ok(IndexStats {
             files_indexed,
             files_skipped: files_unchanged + skipped_files.len(),

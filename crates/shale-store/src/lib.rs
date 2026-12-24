@@ -45,11 +45,12 @@ pub use integrity::{
     run_throttled_integrity_check, run_throttled_integrity_check_weak,
 };
 pub use knowledge::{
-    CitedContext, CitedPassage, EMBEDDING_DIM, EmbedError, IndexStats, KnowledgeEmbedder,
-    KnowledgeFolder, KnowledgeRetrievalMode, KnowledgeSearchResult, LineChunk,
-    MAX_INDEXABLE_FILE_BYTES, chunk_document, cosine_similarity_f32_le,
-    cosine_similarity_quantized, embed_text, encode_semantic_vector, extract_pdf_text,
-    format_cited_context, normalize_f32_vector, quantize_embedding,
+    CitedContext, CitedPassage, DEFAULT_KNOWLEDGE_VECTOR_MEMORY_BYTES, EMBEDDING_DIM, EmbedError,
+    IndexStats, KnowledgeEmbedder, KnowledgeFolder, KnowledgeRetrievalMode, KnowledgeSearchResult,
+    KnowledgeVectorCoverage, KnowledgeVectorMemory, LineChunk, MAX_INDEXABLE_FILE_BYTES,
+    chunk_document, cosine_similarity_f32_le, cosine_similarity_quantized, embed_text,
+    encode_semantic_vector, extract_pdf_text, format_cited_context, normalize_f32_vector,
+    quantize_embedding,
 };
 pub use relocate::{
     DefaultDatabase, DefaultDatabaseStatus, PreparedDatabase, is_windows_network_path,

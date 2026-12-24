@@ -9,6 +9,7 @@ use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use shale_core::SecretStore;
 
 use crate::error::{StoreError, StoreResult};
+use crate::knowledge::VectorMemory;
 use crate::migrations;
 use crate::profile::{ProfileStorage, profile_storage};
 
@@ -664,6 +665,7 @@ pub struct Store {
     pub(crate) mcp_change_lock: Mutex<()>,
     path: Option<PathBuf>,
     load_tree_calls: AtomicU64,
+    pub(crate) knowledge_vectors: VectorMemory,
 }
 
 impl std::fmt::Debug for Store {
@@ -812,6 +814,7 @@ impl Store {
             mcp_change_lock: Mutex::new(()),
             path,
             load_tree_calls: AtomicU64::new(0),
+            knowledge_vectors: VectorMemory::default(),
         };
         store.seed_defaults()?;
         Ok(store)

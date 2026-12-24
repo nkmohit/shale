@@ -6,6 +6,12 @@ use serde::{Deserialize, Serialize};
 
 use crate::stats::SummaryStats;
 
+/// Time limits of `shale-bench knowledge-scale` for a search among 10,000 or
+/// 50,000 passages with the vectors in memory. Many times the usual values, so that
+/// a busy machine passes and only a fundamentally slower search fails.
+pub const KNOWLEDGE_SCALE_P50_LIMIT_MS: f64 = 200.0;
+pub const KNOWLEDGE_SCALE_P95_LIMIT_MS: f64 = 500.0;
+
 /// Deterministic CI performance budgets passable on headless CI hosts.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct CiBudgets {

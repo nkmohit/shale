@@ -41,7 +41,7 @@ pub use settings::persisted_quick_ask_shortcut;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -78,6 +78,9 @@ const EVENT_BROADCAST_CAPACITY: usize = 2048;
 
 /// Default interval between intermediate SQLite checkpoints while streaming.
 pub const DEFAULT_STREAM_PERSIST_INTERVAL: Duration = Duration::from_millis(500);
+
+/// How long the vectors of a knowledge folder stay in memory after the last search.
+const KNOWLEDGE_VECTOR_IDLE_TIME: Duration = Duration::from_mins(10);
 
 /// Default maximum number of consecutive MCP tool-calling rounds per turn.
 pub const DEFAULT_MAX_TOOL_ROUNDS: usize = 10;
@@ -463,6 +466,8 @@ struct EngineState {
     unsaved_knowledge_exclusions: Mutex<HashSet<(ConversationId, String)>>,
     /// Folders whose removal is queued or running. No conversation searches them.
     knowledge_folders_being_removed: Mutex<HashSet<String>>,
+    /// Whether the user was told that a search did not compare all passages.
+    partial_knowledge_search_reported: AtomicBool,
 }
 
 /// Background application engine wiring `shale-store`, `shale-providers`, and `shale-mcp`.
@@ -553,9 +558,10 @@ impl ShaleEngine {
             knowledge_override_emit_lock: tokio::sync::Mutex::new(()),
             unsaved_knowledge_exclusions: Mutex::new(HashSet::new()),
             knowledge_folders_being_removed: Mutex::new(HashSet::new()),
+            partial_knowledge_search_reported: AtomicBool::new(false),
         });
 
-        // Background RSS sampler task (runs off UI thread).
+        // Background task that samples RSS and frees idle vectors (runs off UI thread).
         let rss_state = Arc::clone(&state);
         rt.spawn(async move {
             let mut ticker = tokio::time::interval(rss_state.config.rss_poll_interval);
@@ -567,6 +573,9 @@ impl ShaleEngine {
                         if let Some(bytes) = sample_process_rss_bytes() {
                             rss_state.rss_bytes.store(bytes, Ordering::Relaxed);
                         }
+                        rss_state
+                            .store
+                            .release_idle_knowledge_vectors(KNOWLEDGE_VECTOR_IDLE_TIME);
                     }
                 }
             }

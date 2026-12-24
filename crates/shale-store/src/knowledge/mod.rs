@@ -40,6 +40,7 @@ mod retrieval;
 mod security;
 #[cfg(test)]
 mod tests;
+mod vector_memory;
 
 pub use crate::pdf::extract_pdf_text;
 pub use chunking::chunk_document;
@@ -49,8 +50,10 @@ pub use embeddings::{
     normalize_f32_vector, quantize_embedding,
 };
 pub use security::{is_sensitive_file_name, redact_secrets};
+pub use vector_memory::{DEFAULT_KNOWLEDGE_VECTOR_MEMORY_BYTES, KnowledgeVectorMemory};
 
 pub(crate) use overrides::copy_conversation_knowledge_overrides_tx;
+pub(crate) use vector_memory::VectorMemory;
 
 /// Dimensionality of the built-in 256-dim lexical feature-hashed vector
 /// (signed FNV-1a token/n-gram hashing, not a learned neural embedding).
@@ -150,7 +153,8 @@ const EMBED_STALL_AFTER: Duration = Duration::from_secs(5);
 const EMBED_STALL_BUDGET: Duration = Duration::from_secs(75);
 /// Automatically scan all enabled vectors alongside FTS5 up to this chunk count.
 const VECTOR_FULL_SCAN_THRESHOLD: i64 = 4_000;
-/// Upper bound on rows scanned during pure-vector fallback for very large indexes.
+/// Rows compared by the SQLite scan that replaces the vectors in memory when the
+/// searched folders do not fit there.
 const MAX_VECTOR_FALLBACK_SCAN: i64 = 12_000;
 /// Maximum terms included in the disjunctive FTS5 fallback query.
 const MAX_OR_TERMS: usize = 12;
@@ -312,6 +316,37 @@ pub struct KnowledgeSearchResult {
     /// built-in lexical BM25 + feature-hashed fallback.
     #[serde(default)]
     pub retrieval_mode: KnowledgeRetrievalMode,
+    /// How many of the stored vectors the query was compared with.
+    #[serde(default)]
+    pub vector_coverage: KnowledgeVectorCoverage,
+}
+
+/// Part of the searched folders that was compared with the query by similarity.
+/// Matching words are always looked up in all chunks.
+///
+/// Both numbers are zero if matching words alone gave enough results.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnowledgeVectorCoverage {
+    /// Vectors compared with the query.
+    pub compared: u64,
+    /// Vectors stored for the searched folders.
+    pub total: u64,
+}
+
+impl KnowledgeVectorCoverage {
+    fn new(compared: i64, total: i64) -> Self {
+        Self {
+            compared: u64::try_from(compared).unwrap_or(0),
+            total: u64::try_from(total).unwrap_or(0),
+        }
+    }
+
+    /// `false` if the folders need more memory than
+    /// [`Store::knowledge_vector_memory`] may use, and some chunks were left out.
+    #[must_use]
+    pub const fn is_complete(self) -> bool {
+        self.compared >= self.total
+    }
 }
 
 /// One line-accurate chunk produced by [`chunk_document`].
@@ -523,6 +558,7 @@ impl Store {
             )?;
             Ok(deleted > 0)
         })
+        .inspect(|_| self.knowledge_vectors.forget_folder(folder_id))
     }
 
     /// Sets whether a knowledge folder is used by default. Conversations with
@@ -537,7 +573,29 @@ impl Store {
                 return Err(StoreError::not_found("knowledge folder", folder_id));
             }
             Ok(())
-        })
+        })?;
+        if !enabled {
+            self.knowledge_vectors.forget_folder(folder_id);
+        }
+        Ok(())
+    }
+
+    /// Frees the vectors that no search has used for `idle_for`. A later search
+    /// loads them again.
+    pub fn release_idle_knowledge_vectors(&self, idle_for: Duration) {
+        self.knowledge_vectors.release_idle(idle_for);
+    }
+
+    /// Memory that vectors of knowledge folders take in this store.
+    #[must_use]
+    pub fn knowledge_vector_memory(&self) -> KnowledgeVectorMemory {
+        self.knowledge_vectors.usage()
+    }
+
+    /// Changes how many bytes those vectors may take, and frees all of them. With
+    /// `0`, every search scans SQLite.
+    pub fn set_knowledge_vector_memory_limit(&self, bytes: usize) {
+        self.knowledge_vectors.set_limit(bytes);
     }
 }
 

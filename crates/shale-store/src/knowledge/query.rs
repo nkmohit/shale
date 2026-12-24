@@ -17,10 +17,12 @@ use super::retrieval::{
     extract_cjk_query_terms, extract_lexical_evidence_terms, fetch_chunks_by_rowids,
     has_lexical_vector_evidence, run_cjk_substring_candidates, run_fts_candidates,
     sanitize_fts_or_query, scan_semantic_vector_candidates, scan_vector_candidates,
+    searched_folder_ids,
 };
+use super::vector_memory::{SearchVectors, VectorKind, best_hashed, best_semantic};
 use super::{
     CitedPassage, HASHED_WEIGHT, KnowledgeEmbedder, KnowledgeRetrievalMode, KnowledgeSearchResult,
-    LEXICAL_MODE_FTS_WEIGHT, MAX_ESCAPED_EXCERPT_CHARS, MAX_EXCERPT_CHARS,
+    KnowledgeVectorCoverage, LEXICAL_MODE_FTS_WEIGHT, MAX_ESCAPED_EXCERPT_CHARS, MAX_EXCERPT_CHARS,
     MAX_VECTOR_FALLBACK_SCAN, MIN_RANKED_SIMILARITY, MIN_SEMANTIC_SIMILARITY,
     MIN_VECTOR_SIMILARITY, PROMPT_PASSAGE_CHARS, RRF_K, SEMANTIC_MODE_FTS_WEIGHT, SEMANTIC_WEIGHT,
     VECTOR_FULL_SCAN_THRESHOLD, elapsed_ms, last_covered_line, truncate_chars,
@@ -89,6 +91,7 @@ impl Store {
                 passages: Vec::new(),
                 elapsed_ms: 0,
                 retrieval_mode: KnowledgeRetrievalMode::LexicalHybrid,
+                vector_coverage: KnowledgeVectorCoverage::default(),
             });
         }
 
@@ -155,6 +158,7 @@ impl Store {
                 passages: Vec::new(),
                 elapsed_ms: elapsed_ms(started),
                 retrieval_mode: KnowledgeRetrievalMode::LexicalHybrid,
+                vector_coverage: KnowledgeVectorCoverage::default(),
             });
         }
 
@@ -170,6 +174,7 @@ impl Store {
                 passages: Vec::new(),
                 elapsed_ms: elapsed_ms(started),
                 retrieval_mode: KnowledgeRetrievalMode::LexicalHybrid,
+                vector_coverage: KnowledgeVectorCoverage::default(),
             });
         }
 
@@ -188,25 +193,25 @@ impl Store {
         let fts_limit = (top_k.saturating_mul(8)).clamp(40, 200);
         let vec_limit = (top_k.saturating_mul(6)).clamp(30, 120);
 
-        let (passages, retrieval_mode) = self.with_read_snapshot(|conn| {
-            let active_semantic: Option<(&str, &[f32])> = if let Some((model_id, ref unit_vec)) =
-                normalized_semantic
-            {
-                let expected_blob_len = unit_vec.len().saturating_mul(std::mem::size_of::<f32>());
-                let semantic_chunks = count_eligible_semantic_chunks(
-                    conn,
-                    filtered_folders.as_deref(),
-                    model_id,
-                    Some(expected_blob_len),
-                )?;
-                if semantic_chunks > 0 {
-                    Some((model_id, unit_vec.as_slice()))
-                } else {
-                    None
+        let (passages, retrieval_mode, vector_coverage) = self.with_read_snapshot(|conn| {
+            let searched_folders = searched_folder_ids(conn, filtered_folders.as_deref())?;
+            let semantic_vectors = match &normalized_semantic {
+                Some((model_id, unit_vec)) => {
+                    let kind = VectorKind::Semantic {
+                        model_id: (*model_id).to_owned(),
+                        dims: unit_vec.len(),
+                    };
+                    let vectors = self
+                        .knowledge_vectors
+                        .load(conn, &searched_folders, &kind)?;
+                    (vectors.rows > 0).then_some((*model_id, unit_vec.as_slice(), vectors))
                 }
-            } else {
-                None
+                None => None,
             };
+            let active_semantic: Option<(&str, &[f32])> = semantic_vectors
+                .as_ref()
+                .map(|(model_id, unit_vec, _)| (*model_id, *unit_vec));
+            let mut coverage = KnowledgeVectorCoverage::default();
 
             let score_hit_similarity = |hit: &FtsHitRow| -> (f32, bool) {
                 if let Some((model_id, unit_vec)) = active_semantic
@@ -317,18 +322,26 @@ impl Store {
 
             // Stage 2: Vector candidate augmentation.
             // When neural semantic embeddings are available for the active model,
-            // scan them directly so paraphrased queries with zero lexical overlap
+            // compare them directly so paraphrased queries with zero lexical overlap
             // retrieve the right passages. Otherwise run the built-in lexical
-            // feature-hashed vector scan.
-            if let Some((model_id, unit_vec)) = active_semantic {
-                let top_sem_rowids = scan_semantic_vector_candidates(
-                    conn,
-                    unit_vec,
-                    model_id,
-                    filtered_folders.as_deref(),
-                    vec_limit,
-                    MAX_VECTOR_FALLBACK_SCAN,
-                )?;
+            // feature-hashed vector scan. Vectors in memory cover every chunk. If
+            // they do not fit there, a bounded scan of SQLite has to do.
+            if let Some((model_id, unit_vec, vectors)) = &semantic_vectors {
+                let (top_sem_rowids, compared) = match &vectors.sets {
+                    Some(sets) => (
+                        best_semantic(conn, sets, unit_vec, vec_limit)?,
+                        vectors.rows,
+                    ),
+                    None => scan_semantic_vector_candidates(
+                        conn,
+                        unit_vec,
+                        model_id,
+                        filtered_folders.as_deref(),
+                        vec_limit,
+                        MAX_VECTOR_FALLBACK_SCAN,
+                    )?,
+                };
+                coverage = KnowledgeVectorCoverage::new(compared, vectors.rows);
 
                 let missing_rowids: Vec<(i64, f32)> = top_sem_rowids
                     .into_iter()
@@ -349,13 +362,22 @@ impl Store {
                         || fts_order.len() < (top_k.saturating_mul(3)).max(15));
 
                 if need_vector_scan {
-                    let top_vec_rowids = scan_vector_candidates(
+                    let SearchVectors { rows, sets } = self.knowledge_vectors.load(
                         conn,
-                        &query_vec,
-                        filtered_folders.as_deref(),
-                        vec_limit,
-                        MAX_VECTOR_FALLBACK_SCAN,
+                        &searched_folders,
+                        &VectorKind::Hashed,
                     )?;
+                    let (top_vec_rowids, compared) = match sets {
+                        Some(sets) => (best_hashed(&sets, &query_vec, vec_limit), rows),
+                        None => scan_vector_candidates(
+                            conn,
+                            &query_vec,
+                            filtered_folders.as_deref(),
+                            vec_limit,
+                            MAX_VECTOR_FALLBACK_SCAN,
+                        )?,
+                    };
+                    coverage = KnowledgeVectorCoverage::new(compared, rows);
 
                     let missing_rowids: Vec<(i64, f32)> = top_vec_rowids
                         .into_iter()
@@ -429,13 +451,21 @@ impl Store {
                 None => KnowledgeRetrievalMode::LexicalHybrid,
             };
 
-            Ok((passages, mode))
+            Ok((passages, mode, coverage))
         })?;
+        if !vector_coverage.is_complete() {
+            tracing::warn!(
+                compared = vector_coverage.compared,
+                total = vector_coverage.total,
+                "the searched knowledge folders do not fit into memory; only some chunks were compared by similarity"
+            );
+        }
 
         Ok(KnowledgeSearchResult {
             passages,
             elapsed_ms: elapsed_ms(started),
             retrieval_mode,
+            vector_coverage,
         })
     }
 }

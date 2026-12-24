@@ -6,6 +6,7 @@ pub mod budgets;
 pub mod compare;
 pub mod hardware;
 pub mod knowledge;
+pub mod knowledge_scale;
 pub mod mock_server;
 pub mod runner;
 pub mod seed;
