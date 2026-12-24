@@ -6,8 +6,8 @@
 //! until the user chooses.
 
 use shale_core::{
-    DiscoveredRuntimeSummary, EndpointClass, LOCAL_PRIVATE_PRESET_ID, ProviderChoiceError,
-    ProviderConfig, ProviderId, ProviderKind, only_card_of_kind, resolve_provider_card,
+    AssistantPreset, DiscoveredRuntimeSummary, EndpointClass, ProviderChoiceError, ProviderConfig,
+    ProviderId, ProviderKind, endpoint_class, only_card_of_kind, resolve_provider_card,
 };
 
 use crate::state::ShaleUiState;
@@ -229,36 +229,42 @@ impl ShaleUiState {
         }
     }
 
-    /// Returns the ID to store when a preset switches to `kind`.
+    /// Returns the ID to store when `preset` switches to `kind` from the card `current`.
     ///
-    /// The active card stays if it fits. Otherwise there must be exactly one that does. "Local
+    /// The current card stays if it fits. Otherwise there must be exactly one that does. "Local
     /// Private" accepts only cards on this computer or the local network. Which OpenAI-compatible
     /// card a preset means is not recorded yet (#571), so for those the ID stays as it is.
-    pub(crate) fn provider_id_for_preset(&self, kind: ProviderKind) -> Option<ProviderId> {
+    pub(crate) fn provider_id_for_preset(
+        &self,
+        preset: &AssistantPreset,
+        kind: ProviderKind,
+        current: Option<ProviderId>,
+    ) -> Option<ProviderId> {
         if kind == ProviderKind::OpenAiCompatible || !self.providers.iter().any(|c| c.kind == kind)
         {
-            return self.active_provider_id;
+            return current;
         }
         let fitting: Vec<ProviderId> = self
             .providers
             .iter()
             .filter(|c| {
                 c.kind == kind
-                    && (!self.must_stay_local(kind) || c.endpoint_class() == EndpointClass::Local)
+                    && (!preset.stays_local() || c.endpoint_class() == EndpointClass::Local)
             })
             .map(|c| c.id)
             .collect();
-        match (self.active_provider_id, fitting.as_slice()) {
-            (Some(active), _) if fitting.contains(&active) => Some(active),
+        match (current, fitting.as_slice()) {
+            (Some(current), _) if fitting.contains(&current) => Some(current),
             (_, [only]) => Some(*only),
             _ => Some(ProviderId::UNRESOLVED),
         }
     }
 
-    /// Whether "Local Private" is active and `kind` is a local runtime, so that a hosted address
-    /// would break the promise of the preset.
+    /// Whether "Local Private" is in force and `kind` is a local runtime, so that a hosted address
+    /// would break the promise of the preset. For models that the user picked beside the chat: an
+    /// Arena column or a Quick Ask model. The chat itself must stay local with every kind.
     pub(crate) fn must_stay_local(&self, kind: ProviderKind) -> bool {
-        kind.is_local() && self.active_preset_id == Some(LOCAL_PRIVATE_PRESET_ID)
+        kind.is_local() && self.model_params.local_only
     }
 
     /// Returns the cards under which a picker offers a catalog model that no card lists.
@@ -283,7 +289,8 @@ impl ShaleUiState {
             .collect()
     }
 
-    /// Decides which card a request goes to. Chat, Quick Ask and every Arena column use this.
+    /// Decides which card the request of an Arena column goes to. Chat and Quick Ask use the same
+    /// rule.
     ///
     /// # Errors
     /// Returns [`ProviderChoiceError`] if the user has to choose. Nothing may be sent then.
@@ -293,10 +300,19 @@ impl ShaleUiState {
         kind: ProviderKind,
         model_id: &str,
     ) -> Result<Option<ProviderId>, ProviderChoiceError> {
+        self.card_for_request(provider_id, kind, model_id, self.must_stay_local(kind))
+    }
+
+    fn card_for_request(
+        &self,
+        provider_id: Option<ProviderId>,
+        kind: ProviderKind,
+        model_id: &str,
+        must_stay_local: bool,
+    ) -> Result<Option<ProviderId>, ProviderChoiceError> {
         if provider_id == Some(ProviderId::UNRESOLVED) {
             return Err(ProviderChoiceError::NotSetUp(kind));
         }
-        let must_stay_local = self.must_stay_local(kind);
         // Until the engine has reported the stored cards, only the engine can decide. It applies
         // the same rule and returns the prompt if the card is unclear, but knows no presets.
         if !self.providers_loaded {
@@ -310,6 +326,10 @@ impl ShaleUiState {
             // Built-in kinds have a default address, custom endpoints have none.
             return if kind == ProviderKind::OpenAiCompatible {
                 Err(ProviderChoiceError::NoCard(kind))
+            } else if must_stay_local
+                && endpoint_class(kind.default_base_url()) == EndpointClass::Hosted
+            {
+                Err(ProviderChoiceError::NotLocal(kind))
             } else {
                 Ok(provider_id)
             };
@@ -344,10 +364,11 @@ impl ShaleUiState {
     /// # Errors
     /// Returns [`ProviderChoiceError`] if the user has to choose.
     pub fn active_request_provider_id(&self) -> Result<Option<ProviderId>, ProviderChoiceError> {
-        self.request_provider_id(
+        self.card_for_request(
             self.active_provider_id,
             self.active_provider,
             &self.active_model_id,
+            self.model_params.local_only,
         )
     }
 
@@ -358,13 +379,19 @@ impl ShaleUiState {
     pub fn quick_ask_request_provider_id(&self) -> Result<Option<ProviderId>, ProviderChoiceError> {
         let quick_ask = &self.quick_ask;
         // The Chat selection helps only if it is the same model, not just the same kind.
-        let chat_id = self.active_provider_id.filter(|_| {
-            self.active_provider == quick_ask.provider && self.active_model_id == quick_ask.model_id
-        });
-        self.request_provider_id(
+        let chat_id = self
+            .active_provider_id
+            .filter(|_| self.quick_ask_uses_chat_model());
+        let must_stay_local = if self.quick_ask_uses_chat_model() {
+            self.model_params.local_only
+        } else {
+            self.must_stay_local(quick_ask.provider)
+        };
+        self.card_for_request(
             quick_ask.provider_id.or(chat_id),
             quick_ask.provider,
             &quick_ask.model_id,
+            must_stay_local,
         )
     }
 }
@@ -372,7 +399,8 @@ impl ShaleUiState {
 #[cfg(test)]
 mod tests {
     use shale_core::{
-        ArenaColumn, ArenaSession, CoreEvent, DiscoveredRuntimeSummary, ModelInfo, ModelParams,
+        ArenaColumn, ArenaSession, CoreEvent, DiscoveredRuntimeSummary, LOCAL_PRIVATE_PRESET_ID,
+        ModelInfo, ModelParams,
     };
 
     use super::*;

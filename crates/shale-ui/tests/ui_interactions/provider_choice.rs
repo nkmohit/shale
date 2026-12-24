@@ -288,7 +288,13 @@ fn local_private_holds_back_an_arena_column_on_a_hosted_card(cx: &mut TestAppCon
         model_id: "some-model".into(),
         params: shale_core::ModelParams::default(),
     };
-    state.active_preset_id = Some(shale_core::LOCAL_PRIVATE_PRESET_ID);
+    let local_private = state
+        .presets
+        .iter()
+        .find(|p| p.id == shale_core::LOCAL_PRIVATE_PRESET_ID)
+        .cloned()
+        .unwrap();
+    state.apply_preset(&local_private);
     state.mode = AppMode::Arena;
     state.arena_slots_customized = true;
     state.arena_slots = vec![

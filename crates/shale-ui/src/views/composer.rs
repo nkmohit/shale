@@ -23,7 +23,7 @@ use shale_core::{
     estimate_attachment_tokens,
 };
 
-use crate::state::{MentionEntry, SendMode, ShaleUiState, SlashMenuItem, short_preset_label};
+use crate::state::{MentionEntry, SendMode, ShaleUiState, SlashMenuItem};
 use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, focus_ring_shadow, format_bytes, format_number,
     format_usd, kbd_chip, platform_shortcut, popover_shadow, provider_dot, tabular_mono_features,
@@ -277,14 +277,11 @@ impl ShaleRootView {
 
         let model_label = self.state.active_model_short_name();
         let provider = self.state.active_provider;
-        let preset_name = self
-            .state
-            .active_preset()
-            .map(|pr| short_preset_label(&pr.name))
-            .unwrap_or_else(|| "General".into());
+        let preset_name = self.state.active_preset_label();
         let preset_slot = self
             .state
             .active_preset()
+            .filter(|_| self.state.is_active_preset_in_force())
             .and_then(|pr| pr.hotkey_slot)
             .map(|s| {
                 if cfg!(target_os = "macos") {

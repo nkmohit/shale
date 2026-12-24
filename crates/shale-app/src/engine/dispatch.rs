@@ -730,10 +730,19 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             provider_id,
             provider,
             model_id,
+            local_only,
         } => {
             let s = Arc::clone(state);
             state.enqueue_lane(LaneKey::Conversation(conversation_id), async move {
-                handle_regenerate_title(&s, conversation_id, provider_id, provider, model_id).await;
+                handle_regenerate_title(
+                    &s,
+                    conversation_id,
+                    provider_id,
+                    provider,
+                    model_id,
+                    local_only,
+                )
+                .await;
             });
         }
         AppCommand::UpdateMonthlyBudget {

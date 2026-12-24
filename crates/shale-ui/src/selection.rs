@@ -6,11 +6,21 @@
 //! browsing old chats never changes the default and vice versa.
 
 use shale_core::{
-    AppCommand, AssistantPreset, Conversation, ConversationTree, EndpointClass, ModelBinding,
-    ModelParams, PresetId, ProviderId, ProviderKind, Role,
+    AppCommand, ArenaColumn, AssistantPreset, Conversation, ConversationId, ConversationTree,
+    EndpointClass, LOCAL_PRIVATE_PRESET_ID, ModelBinding, ModelParams, PresetId, ProviderId,
+    ProviderKind, Role,
 };
 
-use crate::state::ShaleUiState;
+use crate::state::{ShaleUiState, short_preset_label};
+
+/// What wrote an answer outside of a chat (Quick Ask or Arena). A chat made from the answer
+/// continues with exactly this, whatever was selected in the meantime.
+#[derive(Debug, Clone, PartialEq)]
+pub struct AnswerSource {
+    pub preset_id: Option<PresetId>,
+    pub model: ModelBinding,
+    pub params: ModelParams,
+}
 
 /// Complete set of choices that determine how the next turn is generated.
 #[derive(Debug, Clone, PartialEq)]
@@ -62,7 +72,45 @@ fn preset_params(preset: &AssistantPreset) -> ModelParams {
     if params.system_prompt.is_none() && !preset.system_prompt.is_empty() {
         params.system_prompt = Some(preset.system_prompt.clone());
     }
+    params.local_only = preset.stays_local();
     params
+}
+
+fn names_a_model(preset: &AssistantPreset) -> bool {
+    preset.default_provider.is_some() || preset.default_model.is_some()
+}
+
+fn preset_allows_model(preset: &AssistantPreset, provider: ProviderKind, model_id: &str) -> bool {
+    preset.default_provider.is_none_or(|p| p == provider)
+        && preset
+            .default_model
+            .as_deref()
+            .is_none_or(|m| m == model_id)
+}
+
+/// Whether a request with these values uses everything that `preset` decides. What the preset
+/// leaves open does not count.
+fn is_preset_in_force(
+    preset: &AssistantPreset,
+    provider: ProviderKind,
+    model_id: &str,
+    params: &ModelParams,
+) -> bool {
+    fn is_kept<T: PartialEq>(wanted: Option<T>, actual: Option<T>) -> bool {
+        wanted.is_none() || wanted == actual
+    }
+    let wanted = preset_params(preset);
+    let prompt = |params: &ModelParams| {
+        let prompt = params.system_prompt.as_deref().unwrap_or_default().trim();
+        (!prompt.is_empty()).then(|| prompt.to_owned())
+    };
+    preset_allows_model(preset, provider, model_id)
+        && (params.local_only || !wanted.local_only)
+        && is_kept(prompt(&wanted), prompt(params))
+        && is_kept(wanted.temperature, params.temperature)
+        && is_kept(wanted.top_p, params.top_p)
+        && is_kept(wanted.max_tokens, params.max_tokens)
+        && is_kept(wanted.reasoning_effort, params.reasoning_effort)
 }
 
 /// Returns the model that wrote the latest assistant message on the active branch.
@@ -168,6 +216,7 @@ impl ShaleUiState {
             return;
         }
         if let Some(pending) = &self.pending_send {
+            // The preset was sent with the command that created the chat.
             self.active_provider_id = pending.provider_id;
             self.active_scanned_url = None;
             self.active_provider = pending.provider;
@@ -175,6 +224,9 @@ impl ShaleUiState {
             self.active_model_chosen = pending.model_chosen;
             self.model_params = pending.params.clone();
         } else if created_here && self.preferences_hydrated {
+            if let Some(shown) = self.workspace_selection.clone() {
+                self.set_active_selection(shown);
+            }
             self.active_model_chosen = picked_before_loading;
         } else {
             return;
@@ -202,43 +254,199 @@ impl ShaleUiState {
         workspace: &ChatSelection,
     ) -> ChatSelection {
         let conversation = tree.conversation();
-        let mut selection = workspace.clone();
-        selection.model_chosen = false;
-        let preset = conversation
+        let preset = conversation.preset_id.and_then(|id| self.preset(id));
+        // The ID of "Local Private" stays even if the preset was deleted, because it can be the
+        // only record that the chat must stay local.
+        let preset_id = conversation
             .preset_id
-            .and_then(|id| self.presets.iter().find(|p| p.id == id));
+            .filter(|id| preset.is_some() || *id == LOCAL_PRIVATE_PRESET_ID);
+        let is_local_preset = preset.map_or(preset_id.is_some(), AssistantPreset::stays_local);
 
-        if let Some(params) = &conversation.model_params {
-            // The snapshot stays valid even when its preset has since been deleted.
-            selection.preset_id = preset.map(|p| p.id);
-            selection.params = params.clone();
-        } else if conversation.preset_id.is_some() && conversation.preset_id != workspace.preset_id
-        {
-            selection.preset_id = preset.map(|p| p.id);
-            match preset {
-                Some(preset) => selection.params = preset_params(preset),
-                // The persona is gone: continue without one rather than borrowing the
-                // workspace's unrelated system prompt.
-                None => selection.params.system_prompt = None,
-            }
-        }
-
-        if let Some(mut binding) = conversation
+        let Some(mut binding) = conversation
             .model_binding
             .clone()
             .or_else(|| last_answering_model(tree))
-        {
-            self.resolve_bound_provider(&mut binding);
-            selection.endpoint = binding
-                .endpoint
-                .or_else(|| binding.current_endpoint(&self.providers));
-            selection.provider_id = binding.provider_id;
-            selection.scanned_url = binding.scanned_url;
-            selection.provider = binding.provider;
-            selection.model_id = binding.model_id;
-            selection.model_chosen = binding.chosen_by_user;
+        else {
+            // Nothing says which model the chat used. Its preset decides, and only what that
+            // leaves open comes from the default.
+            let without_preset = ChatSelection {
+                preset_id,
+                model_chosen: false,
+                params: ModelParams {
+                    local_only: is_local_preset,
+                    ..ModelParams::default()
+                },
+                ..workspace.clone()
+            };
+            let mut selection = match preset {
+                Some(preset) => self.with_preset(without_preset, preset),
+                None => without_preset,
+            };
+            if let Some(params) = &conversation.model_params {
+                selection.params.clone_from(params);
+            }
+            return selection;
+        };
+        self.resolve_bound_provider(&mut binding);
+        let endpoint = binding
+            .endpoint
+            .or_else(|| binding.current_endpoint(&self.providers));
+        // The snapshot stays valid even when its preset has since been edited or deleted. Older
+        // and imported chats have none. They never borrow the prompt of the default.
+        let params = conversation.model_params.clone().unwrap_or_else(|| {
+            let mut params = preset.map_or_else(ModelParams::default, preset_params);
+            // An older chat may have moved on to another model than that of "Local Private".
+            params.local_only = is_local_preset
+                && endpoint != Some(EndpointClass::Hosted)
+                && preset
+                    .is_none_or(|p| preset_allows_model(p, binding.provider, &binding.model_id));
+            params
+        });
+        ChatSelection {
+            preset_id,
+            provider_id: binding.provider_id,
+            scanned_url: binding.scanned_url,
+            provider: binding.provider,
+            model_id: binding.model_id,
+            model_chosen: binding.chosen_by_user,
+            endpoint,
+            params,
         }
+    }
+
+    fn preset(&self, id: PresetId) -> Option<&AssistantPreset> {
+        self.presets.iter().find(|p| p.id == id)
+    }
+
+    /// Returns `base` with everything that `preset` decides.
+    fn with_preset(&self, base: ChatSelection, preset: &AssistantPreset) -> ChatSelection {
+        let mut selection = base;
+        selection.preset_id = Some(preset.id);
+        selection.params = preset_params(preset);
+        if !names_a_model(preset) {
+            return selection;
+        }
+        selection.scanned_url = None;
+        if let Some(provider) = preset.default_provider {
+            selection.provider_id =
+                self.provider_id_for_preset(preset, provider, selection.provider_id);
+            selection.provider = provider;
+        }
+        if let Some(model) = &preset.default_model {
+            selection.model_id.clone_from(model);
+        }
+        selection.endpoint = selection.binding().current_endpoint(&self.providers);
         selection
+    }
+
+    /// Whether everything that the active preset decides applies to the next message.
+    #[must_use]
+    pub fn is_active_preset_in_force(&self) -> bool {
+        self.active_preset().is_some_and(|preset| {
+            is_preset_in_force(
+                preset,
+                self.active_provider,
+                &self.active_model_id,
+                &self.model_params,
+            )
+        })
+    }
+
+    /// Whether lists of presets mark `id` as the active one.
+    pub(crate) fn is_preset_active(&self, id: PresetId) -> bool {
+        self.active_preset_id == Some(id) && self.is_active_preset_in_force()
+    }
+
+    /// Returns the active preset if its name may be shown. "Local Private" may only be named
+    /// while the engine refuses hosted endpoints for this chat.
+    pub(crate) fn nameable_preset(&self) -> Option<&AssistantPreset> {
+        self.active_preset()
+            .filter(|p| !p.stays_local() || self.model_params.local_only)
+    }
+
+    /// Returns the preset label of the composer.
+    #[must_use]
+    pub fn active_preset_label(&self) -> String {
+        match (self.nameable_preset(), self.active_preset()) {
+            (Some(preset), _) => {
+                let name = short_preset_label(&preset.name);
+                if self.is_active_preset_in_force() {
+                    name
+                } else {
+                    format!("{name} (changed)")
+                }
+            }
+            (None, Some(_)) => "Changed preset".into(),
+            // The preset was deleted, but its promise still holds.
+            (None, None) if self.model_params.local_only => "Local only".into(),
+            (None, None) => "No preset".into(),
+        }
+    }
+
+    /// Marks a default from an older version, which has "Local Private" and its model but not
+    /// yet [`ModelParams::local_only`].
+    pub(crate) fn adopt_local_promise_of_default(&mut self) {
+        if !self.preferences_hydrated || !self.providers_loaded {
+            return;
+        }
+        let default = self.default_selection();
+        let keeps_promise = default
+            .preset_id
+            .and_then(|id| self.preset(id))
+            .is_some_and(|p| {
+                p.stays_local() && preset_allows_model(p, default.provider, &default.model_id)
+            })
+            && default.binding().current_endpoint(&self.providers) != Some(EndpointClass::Hosted);
+        if keeps_promise {
+            match &mut self.workspace_selection {
+                Some(workspace) => workspace.params.local_only = true,
+                None => self.model_params.local_only = true,
+            }
+        }
+    }
+
+    /// Whether Quick Ask uses the model of the chat, and not one picked in Quick Ask.
+    pub(crate) fn quick_ask_uses_chat_model(&self) -> bool {
+        self.active_provider == self.quick_ask.provider
+            && self.active_model_id == self.quick_ask.model_id
+    }
+
+    /// Returns what answers a Quick Ask question that is sent to the card `provider_id` now.
+    pub(crate) fn quick_ask_source(&self, provider_id: Option<ProviderId>) -> AnswerSource {
+        let mut params = self.model_params.clone();
+        params.local_only &= self.quick_ask_uses_chat_model();
+        AnswerSource {
+            preset_id: self.active_preset_id,
+            model: ModelBinding {
+                provider_id,
+                provider: self.quick_ask.provider,
+                model_id: self.quick_ask.model_id.clone(),
+                endpoint: None,
+                scanned_url: None,
+                chosen_by_user: self.quick_ask.custom_model_selected,
+            },
+            params,
+        }
+    }
+
+    /// Returns what wrote the answer in an Arena column. A column runs with its own parameters,
+    /// so it has a preset only if these are the ones of the active preset.
+    pub(crate) fn arena_answer_source(&self, column: &ArenaColumn) -> AnswerSource {
+        let preset = self.active_preset().filter(|p| {
+            is_preset_in_force(p, column.provider_kind, &column.model_id, &column.params)
+        });
+        AnswerSource {
+            preset_id: preset.map(|p| p.id),
+            model: ModelBinding {
+                provider_id: column.provider_id,
+                provider: column.provider_kind,
+                model_id: column.model_id.clone(),
+                endpoint: None,
+                scanned_url: None,
+                chosen_by_user: true,
+            },
+            params: column.params.clone(),
+        }
     }
 
     /// Links `binding` to its card, or marks it as undecided. Never moves it to another card.
@@ -283,7 +491,11 @@ impl ShaleUiState {
         }
     }
 
-    /// Records an explicit model choice for this chat and for new chats.
+    /// Records a model that the user picked by hand.
+    ///
+    /// The preset stays only as a changed one. "Local Private" ends, unless the pick is its own
+    /// model on a local card. The pick also becomes the default for new chats, but never at the
+    /// expense of the default preset: a preset that decides on a model keeps it.
     pub(crate) fn commit_model_choice(&mut self) {
         self.selection_follows_conversation = false;
         self.active_model_chosen = true;
@@ -291,6 +503,29 @@ impl ShaleUiState {
             .active_selection()
             .binding()
             .current_endpoint(&self.providers);
+        let is_local = self.active_endpoint == Some(EndpointClass::Local);
+        self.model_params.local_only = is_local
+            && self.active_preset().is_some_and(|p| {
+                p.stays_local()
+                    && preset_allows_model(p, self.active_provider, &self.active_model_id)
+            });
+        let breaks_default_preset = self.workspace_selection.as_ref().is_some_and(|workspace| {
+            let is_preset_kept = |provider, model_id: &str| {
+                workspace
+                    .preset_id
+                    .and_then(|id| self.preset(id))
+                    .is_some_and(|p| is_preset_in_force(p, provider, model_id, &workspace.params))
+            };
+            (workspace.params.local_only && !is_local)
+                || (is_preset_kept(workspace.provider, &workspace.model_id)
+                    && !is_preset_kept(self.active_provider, &self.active_model_id))
+        });
+        if !breaks_default_preset {
+            self.copy_model_to_default();
+        }
+    }
+
+    fn copy_model_to_default(&mut self) {
         if let Some(workspace) = &mut self.workspace_selection {
             workspace.provider_id = self.active_provider_id;
             workspace.scanned_url.clone_from(&self.active_scanned_url);
@@ -302,31 +537,20 @@ impl ShaleUiState {
 
     /// Applies an [`AssistantPreset`]'s model and parameters to active UI state.
     pub fn apply_preset(&mut self, preset: &AssistantPreset) {
-        self.active_preset_id = Some(preset.id);
+        let mut selection = self.with_preset(self.active_selection(), preset);
         // A preset without a model keeps this chat's model, which must not become the
         // default for new chats.
-        let names_a_model = preset.default_provider.is_some() || preset.default_model.is_some();
-        if names_a_model {
-            self.active_scanned_url = None;
-        }
-        if let Some(provider) = preset.default_provider {
-            self.active_provider_id = self.provider_id_for_preset(provider);
-            self.active_provider = provider;
-        }
-        if let Some(model) = &preset.default_model {
-            self.active_model_id = model.clone();
-        }
-        self.model_params = preset_params(preset);
-        self.system_prompt_edited = false;
+        let names_a_model = names_a_model(preset);
+        selection.model_chosen |= names_a_model;
+        self.set_active_selection(selection);
         self.selection_follows_conversation = false;
         if let Some(workspace) = &mut self.workspace_selection {
             workspace.preset_id = self.active_preset_id;
             workspace.params = self.model_params.clone();
         }
         if names_a_model {
-            self.commit_model_choice();
+            self.copy_model_to_default();
         }
-        self.sync_quick_ask_model();
     }
 
     /// Records an explicit sampling change (temperature, top-p, max tokens, reasoning
@@ -336,6 +560,7 @@ impl ShaleUiState {
         if let Some(workspace) = &mut self.workspace_selection {
             workspace.params = ModelParams {
                 system_prompt: workspace.params.system_prompt.take(),
+                local_only: workspace.params.local_only,
                 ..self.model_params.clone()
             };
         }
@@ -388,6 +613,35 @@ impl ShaleUiState {
             return None;
         }
         self.bind_active_conversation()
+    }
+
+    /// Like [`Self::bind_edited_conversation`], for a chat that is about to send. A preset that
+    /// this window no longer shows, such as a deleted one, must not stay on the chat.
+    pub(crate) fn bind_conversation_for_turn(&mut self) -> Option<AppCommand> {
+        let stored = self.active_tree.as_ref()?.conversation().preset_id;
+        // Without a parked default, no chat has loaded its selection yet.
+        if stored == self.active_preset_id || self.workspace_selection.is_none() {
+            self.bind_edited_conversation()
+        } else {
+            self.bind_active_conversation()
+        }
+    }
+
+    /// Stops waiting for a choice of this window that could not be saved, so that changes from
+    /// other windows count again. The next message still uses the choice.
+    pub(crate) fn forget_unsaved_selection(
+        &mut self,
+        conversation_id: ConversationId,
+        preset_id: Option<PresetId>,
+        model: &ModelBinding,
+        params: &ModelParams,
+    ) {
+        self.unconfirmed_selection.take_if(|(id, selection)| {
+            *id == conversation_id
+                && selection.preset_id == preset_id
+                && selection.params == *params
+                && selection.binding() == *model
+        });
     }
 
     /// Keeps a choice made in this window while older versions of the chat still arrive.
@@ -845,5 +1099,248 @@ mod tests {
             .map(|p| p.id);
         assert!(expected.is_some());
         assert_eq!(state.active_provider_id, expected);
+    }
+
+    fn local_private() -> AssistantPreset {
+        shale_core::builtin_presets()
+            .into_iter()
+            .find(|p| p.id == LOCAL_PRIVATE_PRESET_ID)
+            .expect("Local Private")
+    }
+
+    /// State with the default cards, presets and "Local Private" as the default for new chats.
+    fn state_with_local_private_default() -> ShaleUiState {
+        let mut state = ShaleUiState::default();
+        let cards = ProviderConfig::default_configs();
+        load_providers(&mut state, &cards.iter().collect::<Vec<_>>());
+        state.preferences_hydrated = true;
+        state.apply_preset(&local_private());
+        assert_eq!(state.active_preset_label(), "Local Private");
+        state
+    }
+
+    fn move_ollama_to(state: &mut ShaleUiState, base_url: &str) {
+        let mut cards = state.providers.clone();
+        for card in cards.iter_mut().filter(|c| c.kind == ProviderKind::Ollama) {
+            card.base_url = base_url.into();
+        }
+        load_providers(state, &cards.iter().collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn an_imported_chat_has_no_preset_and_keeps_the_model_that_answered() {
+        let mut state = state_with_local_private_default();
+        open(&mut state, &unbound_chat(ProviderKind::OpenAi, "gpt-old"));
+        assert_eq!(state.active_preset_id, None);
+        assert_eq!(state.active_preset_label(), "No preset");
+        assert_eq!(prompt(&state), None);
+        assert_eq!(state.active_model_id, "gpt-old");
+        assert!(!state.model_params.local_only);
+        assert!(!is_refused(&state));
+        assert!(state.bind_edited_conversation().is_none());
+
+        // The default is untouched.
+        state.restore_workspace_selection();
+        assert_eq!(state.active_preset_label(), "Local Private");
+        assert!(state.model_params.local_only);
+    }
+
+    #[test]
+    fn an_older_local_private_chat_without_an_answer_uses_the_model_of_the_preset() {
+        let mut state = state_with_local_private_default();
+        state.select_model(ProviderKind::OpenAi, "hosted-default");
+        let mut old = ConversationTree::new(Conversation::new("Old"));
+        old.conversation_mut().preset_id = Some(LOCAL_PRIVATE_PRESET_ID);
+        open(&mut state, &old);
+        assert_eq!(state.active_provider, ProviderKind::Ollama);
+        assert_eq!(state.active_preset_label(), "Local Private");
+        assert!(!is_refused(&state));
+
+        move_ollama_to(&mut state, "https://ollama.example.com");
+        assert!(is_refused(&state));
+    }
+
+    #[test]
+    fn an_older_local_private_chat_that_a_hosted_model_answered_is_not_shown_as_private() {
+        let mut state = state_with_local_private_default();
+        let mut old = unbound_chat(ProviderKind::OpenAi, "gpt-old");
+        old.conversation_mut().preset_id = Some(LOCAL_PRIVATE_PRESET_ID);
+        open(&mut state, &old);
+        assert_eq!(state.active_model_id, "gpt-old");
+        assert!(!state.model_params.local_only);
+        assert_eq!(state.active_preset_label(), "Changed preset");
+        assert!(!state.is_preset_active(LOCAL_PRIVATE_PRESET_ID));
+        assert!(!state.system_prompt_scope_label().0.contains("Private"));
+    }
+
+    #[test]
+    fn a_model_picked_by_hand_ends_local_private_and_leaves_the_default_alone() {
+        let mut state = state_with_local_private_default();
+        let defaults = state.to_preferences();
+        let private = bound_chat(
+            &local_private(),
+            model(
+                ProviderKind::Ollama,
+                local_private().default_model.as_deref().unwrap(),
+            ),
+        );
+        open(&mut state, &private);
+        assert_eq!(state.active_preset_label(), "Local Private");
+
+        // Its own model on its own card changes nothing.
+        let own_model = state.active_model_id.clone();
+        state.select_model(ProviderKind::Ollama, own_model.clone());
+        assert_eq!(state.active_preset_label(), "Local Private");
+
+        state.select_model(ProviderKind::OpenAi, "gpt-picked");
+        assert_eq!(state.active_preset_label(), "Changed preset");
+        assert!(!is_refused(&state));
+        let Some(AppCommand::SetConversationSelection { params, .. }) =
+            state.bind_active_conversation()
+        else {
+            panic!("a pick is saved on the chat");
+        };
+        assert!(!params.local_only);
+        assert_eq!(state.to_preferences(), defaults);
+        state.restore_workspace_selection();
+        assert_eq!(state.active_model_id, own_model);
+        assert_eq!(state.active_preset_label(), "Local Private");
+
+        // A default preset without a model still follows the pick.
+        state.active_tree = None;
+        let general = preset("General");
+        state.presets.push(general.clone());
+        state.apply_preset(&general);
+        open(&mut state, &private);
+        state.select_model(ProviderKind::OpenAi, "gpt-picked");
+        assert_eq!(state.to_preferences().active_model_id, "gpt-picked");
+    }
+
+    #[test]
+    fn a_preset_is_shown_as_changed_once_one_of_its_values_is_not_used() {
+        let mut state = ShaleUiState::default();
+        let mut reviewer = preset("Reviewer");
+        reviewer.default_provider = Some(ProviderKind::OpenAi);
+        reviewer.default_model = Some("gpt".into());
+        state.presets = vec![reviewer.clone()];
+        state.apply_preset(&reviewer);
+        assert_eq!(state.active_preset_label(), "Reviewer");
+        // The preset leaves this open.
+        state.model_params.max_tokens = Some(100);
+        assert_eq!(state.active_preset_label(), "Reviewer");
+
+        state.model_params.temperature = Some(0.1);
+        assert_eq!(state.active_preset_label(), "Reviewer (changed)");
+        state.apply_preset(&reviewer);
+        state.set_system_prompt(Some("Other".into()));
+        assert_eq!(state.active_preset_label(), "Reviewer (changed)");
+        state.apply_preset(&reviewer);
+        state.select_model(ProviderKind::OpenAi, "gpt-other");
+        assert_eq!(state.active_preset_label(), "Reviewer (changed)");
+    }
+
+    #[test]
+    fn deleting_local_private_does_not_end_its_check() {
+        let bound = bound_chat(
+            &local_private(),
+            model(
+                ProviderKind::Ollama,
+                local_private().default_model.as_deref().unwrap(),
+            ),
+        );
+        let mut older = unbound_chat(ProviderKind::Ollama, "any-model");
+        older.conversation_mut().preset_id = Some(LOCAL_PRIVATE_PRESET_ID);
+        for tree in [bound, older] {
+            let mut state = state_with_local_private_default();
+            open(&mut state, &tree);
+            let presets = vec![preset("Other")];
+            state.apply_core_event(CoreEvent::PresetsUpdated {
+                presets,
+                active_preset_id: None,
+            });
+            assert!(!is_refused(&state));
+            assert_eq!(state.active_preset_label(), "Local only");
+            move_ollama_to(&mut state, "https://ollama.example.com");
+            assert!(is_refused(&state));
+            // A turn does not erase what older chats know only by the ID.
+            assert_eq!(state.active_preset_id, Some(LOCAL_PRIVATE_PRESET_ID));
+        }
+    }
+
+    #[test]
+    fn a_failed_save_does_not_make_the_window_ignore_others() {
+        let shared = preset("Shared");
+        let tree = bound_chat(&shared, model(ProviderKind::Ollama, "start"));
+        let mut state = ShaleUiState::default();
+        load_providers(&mut state, &[]);
+        open(&mut state, &tree);
+        state.select_model(ProviderKind::Ollama, "not-saved");
+        let Some(AppCommand::SetConversationSelection {
+            conversation_id,
+            preset_id,
+            model: sent,
+            params,
+        }) = state.bind_active_conversation()
+        else {
+            panic!("a pick is saved on the chat");
+        };
+        state.apply_core_event(CoreEvent::ConversationSelectionNotSaved {
+            conversation_id,
+            preset_id,
+            model: Box::new(sent),
+            params: Box::new(params),
+        });
+        assert_eq!(state.active_model_id, "not-saved");
+
+        let mut changed = tree.conversation().clone();
+        changed.model_binding = Some(model(ProviderKind::Ollama, "from-other-window"));
+        state.apply_core_event(CoreEvent::ConversationUpdated {
+            conversation: changed,
+        });
+        assert_eq!(state.active_model_id, "from-other-window");
+    }
+
+    #[test]
+    fn a_default_from_an_older_version_gets_the_local_check() {
+        let private = local_private();
+        for (model_id, is_private) in [
+            (private.default_model.as_deref().unwrap(), true),
+            ("picked-later", false),
+        ] {
+            let mut state = ShaleUiState::default();
+            state.apply_core_event(CoreEvent::PreferencesLoaded {
+                preferences: shale_core::AppPreferences {
+                    active_provider: ProviderKind::Ollama,
+                    active_model_id: model_id.into(),
+                    model_params: ModelParams {
+                        local_only: false,
+                        ..preset_params(&private)
+                    },
+                    ..shale_core::AppPreferences::default()
+                },
+            });
+            state.apply_core_event(CoreEvent::PresetsUpdated {
+                presets: vec![private.clone()],
+                active_preset_id: Some(private.id),
+            });
+            let cards = ProviderConfig::default_configs();
+            load_providers(&mut state, &cards.iter().collect::<Vec<_>>());
+            assert_eq!(state.model_params.local_only, is_private);
+            assert_eq!(state.active_preset_label() == "Local Private", is_private);
+        }
+    }
+
+    #[test]
+    fn an_arena_answer_has_a_preset_only_if_its_column_used_it() {
+        let mut state = ShaleUiState::default();
+        let reviewer = preset("Reviewer");
+        state.presets = vec![reviewer.clone()];
+        state.apply_preset(&reviewer);
+        let column = |params| ArenaColumn::new(ProviderKind::OpenAi, "gpt", params);
+        let plain = state.arena_answer_source(&column(ModelParams::default()));
+        assert_eq!(plain.preset_id, None);
+        assert_eq!(plain.params, ModelParams::default());
+        let same = state.arena_answer_source(&column(preset_params(&reviewer)));
+        assert_eq!(same.preset_id, Some(reviewer.id));
     }
 }

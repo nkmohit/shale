@@ -914,3 +914,86 @@ fn quick_ask_open_in_full_chat_switches_initiating_window_and_preserves_second_w
     })
     .unwrap();
 }
+
+/// Issue #464: "Open in full chat" takes over what answered, even if the preset, the prompt and
+/// the model were changed after the answer arrived.
+#[gpui_kit::test]
+fn a_promoted_quick_ask_answer_keeps_the_preset_prompt_and_model_that_wrote_it(
+    cx: &mut TestAppContext,
+) {
+    let mut state = demo_showcase_state();
+    state.active_tree = None;
+    let presets = state.presets.clone();
+    state.apply_preset(&presets[0]);
+    state.select_model(ProviderKind::Ollama, "answering-model");
+    let (handle, view, commands) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("titlebar-quick-ask", cx);
+        let input = view.read(cx).quick_ask_input().clone();
+        input.update(cx, |s, cx| {
+            s.set_value("Question", window, cx);
+            s.focus(window, cx);
+        });
+        window.render_frame(cx);
+        window.press("enter", cx);
+        let (window_id, request_id, sent) = commands
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|c| match c {
+                AppCommand::RunQuickAsk {
+                    window_id,
+                    request_id,
+                    params,
+                    ..
+                } => Some((*window_id, *request_id, params.clone())),
+                _ => None,
+            })
+            .expect("Quick Ask runs");
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::QuickAskDelta {
+                    window_id,
+                    request_id,
+                    text_delta: "Answer".into(),
+                    reasoning_delta: None,
+                },
+                window,
+                cx,
+            );
+            v.apply_core_event(
+                CoreEvent::QuickAskCompleted {
+                    window_id,
+                    request_id,
+                    usage: None,
+                    latency: None,
+                    status: MessageStatus::Complete,
+                },
+                window,
+                cx,
+            );
+            v.state_mut().apply_preset(&presets[2]);
+        });
+        window.render_frame(cx);
+        window.click("quick-ask-promote", cx);
+        let commands = commands.lock().unwrap();
+        let promoted = commands
+            .iter()
+            .find_map(|c| match c {
+                AppCommand::PromoteQuickAsk {
+                    model_id,
+                    preset_id,
+                    params,
+                    ..
+                } => Some((model_id.as_str(), *preset_id, params.clone())),
+                _ => None,
+            })
+            .expect("the answer is promoted");
+        assert_eq!(
+            promoted,
+            ("answering-model", Some(presets[0].id), Some(sent))
+        );
+    })
+    .unwrap();
+}

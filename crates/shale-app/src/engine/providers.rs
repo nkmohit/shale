@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use shale_core::late_keychain_note;
 use shale_core::{
-    CoreEvent, ModelBinding, NotificationLevel, ProviderChoiceError, ProviderConfig, ProviderId,
-    ProviderKind, SecretKey, resolve_provider_card,
+    CoreEvent, EndpointClass, ModelBinding, NotificationLevel, ProviderChoiceError, ProviderConfig,
+    ProviderId, ProviderKind, SecretKey, resolve_provider_card,
 };
 use shale_providers::{
     build_provider_with_pool, find_provider_preset, find_provider_preset_by_url,
@@ -91,6 +91,18 @@ pub(super) fn select_provider_config(
         }
         Err(err) => Err(err),
     }
+}
+
+/// Refuses a hosted card for a request that must stay local, see
+/// [`shale_core::ModelParams::local_only`].
+fn require_allowed_endpoint(
+    chosen: (ProviderCacheKey, ProviderConfig),
+    local_only: bool,
+) -> Result<(ProviderCacheKey, ProviderConfig), ProviderChoiceError> {
+    if local_only && chosen.1.endpoint_class() == EndpointClass::Hosted {
+        return Err(ProviderChoiceError::NotLocal(chosen.1.kind));
+    }
+    Ok(chosen)
 }
 
 /// Fills in what the engine knows about a model choice before it is stored with a chat: the card
@@ -460,6 +472,7 @@ impl EngineState {
         &self,
         provider_id: Option<ProviderId>,
         provider_kind: ProviderKind,
+        local_only: bool,
     ) -> Result<Option<ProviderId>, String> {
         loop {
             let generation = {
@@ -468,7 +481,9 @@ impl EngineState {
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 if let Some(configs) = cache.configs.as_ref() {
-                    return match select_provider_config(configs, provider_id, provider_kind) {
+                    let chosen = select_provider_config(configs, provider_id, provider_kind)
+                        .and_then(|chosen| require_allowed_endpoint(chosen, local_only));
+                    return match chosen {
                         Ok((ProviderCacheKey::ById(id), _)) => Ok(Some(id)),
                         Ok((ProviderCacheKey::DefaultKind(_), _)) => Ok(None),
                         Err(err) => Err(err.to_string()),
@@ -487,10 +502,14 @@ impl EngineState {
 
     /// Loads or reuses the card that [`select_provider_config`] picks and its
     /// [`LlmProvider`] client.
+    ///
+    /// `local_only` is checked again here, against the address that the client really uses: the
+    /// card may have been edited since [`Self::choose_provider`].
     pub(super) async fn resolve_provider_client(
         self: &Arc<Self>,
         provider_id: Option<ProviderId>,
         provider_kind: ProviderKind,
+        local_only: bool,
     ) -> Result<(ProviderConfig, Arc<dyn shale_providers::LlmProvider>), String> {
         enum LookupStep {
             Hit(ProviderConfig, Arc<dyn shale_providers::LlmProvider>),
@@ -514,6 +533,7 @@ impl EngineState {
                 if let Some(configs) = cache.configs.as_ref() {
                     let (cache_key, cfg) =
                         select_provider_config(configs, provider_id, provider_kind)
+                            .and_then(|chosen| require_allowed_endpoint(chosen, local_only))
                             .map_err(|e| e.to_string())?;
                     if let Some(entry) = cache.entries.get(&cache_key)
                         && entry.config == cfg

@@ -838,3 +838,68 @@ async fn manual_update_checker_never_pings_on_startup_and_verifies_loopback_rele
     handle.shutdown();
     srv_task.abort();
 }
+
+/// Issue #464: Quick Ask answers with the parameters the window shows, not with those of the
+/// default preset for new chats.
+#[tokio::test]
+async fn quick_ask_uses_the_prompt_of_the_window() {
+    let (mock_url, captured, mock_task) = spawn_capturing_openai_mock("m", "Answer").await;
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store,
+        secrets,
+        base_test_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+    let mut card = ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+    card.base_url = mock_url;
+    let default_preset = &shale_core::builtin_presets()[0];
+    handle
+        .send(AppCommand::SaveProviderConfig { config: card })
+        .unwrap();
+    recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ProvidersUpdated { .. } => Some(()),
+        _ => None,
+    })
+    .await;
+    handle
+        .send(AppCommand::SelectPreset {
+            preset_id: default_preset.id,
+        })
+        .unwrap();
+    recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::PresetsUpdated {
+            active_preset_id, ..
+        } if active_preset_id == Some(default_preset.id) => Some(()),
+        _ => None,
+    })
+    .await;
+
+    handle
+        .send(AppCommand::RunQuickAsk {
+            window_id: shale_core::WindowId::new(),
+            request_id: 1,
+            prompt: "Question".into(),
+            provider_id: None,
+            provider: ProviderKind::OpenAiCompatible,
+            model_id: "m".into(),
+            params: ModelParams {
+                system_prompt: Some("Prompt of the open chat".into()),
+                ..ModelParams::default()
+            },
+        })
+        .unwrap();
+    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::QuickAskCompleted { .. } => Some(()),
+        CoreEvent::QuickAskError { error, .. } => panic!("unexpected error: {error}"),
+        _ => None,
+    })
+    .await;
+    let body = captured.lock().unwrap().last().unwrap().body.clone();
+    assert!(body.contains("Prompt of the open chat"), "{body}");
+    assert!(!body.contains(&default_preset.system_prompt));
+    handle.shutdown();
+    mock_task.abort();
+}

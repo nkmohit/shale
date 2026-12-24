@@ -90,7 +90,7 @@ pub(super) async fn collect_provider_completion(
     timeout: Duration,
 ) -> Option<String> {
     let (_cfg, client) = state
-        .resolve_provider_client(provider_id, provider)
+        .resolve_provider_client(provider_id, provider, params.local_only)
         .await
         .ok()?;
     let cancel = state.shutdown.child_token();
@@ -119,6 +119,7 @@ pub(super) async fn collect_provider_completion(
 /// Spawns a fire-and-forget background task to refine a new conversation's title
 /// after its first completed assistant turn. Never blocks streaming and never
 /// overwrites titles manually set via [`AppCommand::RenameConversation`].
+#[allow(clippy::too_many_arguments)]
 pub(super) fn maybe_spawn_background_auto_title(
     state: Arc<EngineState>,
     conversation_id: ConversationId,
@@ -127,6 +128,7 @@ pub(super) fn maybe_spawn_background_auto_title(
     model_id: String,
     first_user_content: String,
     first_assistant_content: String,
+    local_only: bool,
 ) {
     let mode = state.current_preferences().auto_title_mode;
     if mode == AutoTitleMode::Off || state.is_manually_renamed(conversation_id) {
@@ -186,6 +188,7 @@ pub(super) fn maybe_spawn_background_auto_title(
         let params = ModelParams {
             temperature: Some(0.2),
             max_tokens: Some(24),
+            local_only,
             ..ModelParams::default()
         };
 
@@ -249,8 +252,12 @@ pub(super) async fn handle_regenerate_title(
     provider_id: Option<ProviderId>,
     provider: ProviderKind,
     model_id: String,
+    local_only: bool,
 ) {
-    let provider_id = match state.choose_provider(provider_id, provider).await {
+    let provider_id = match state
+        .choose_provider(provider_id, provider, local_only)
+        .await
+    {
         Ok(id) => id,
         Err(reason) => {
             state.ask_for_provider(format!("{model_id}: {reason}"));
@@ -334,6 +341,7 @@ pub(super) async fn handle_regenerate_title(
     let params = ModelParams {
         temperature: Some(0.2),
         max_tokens: Some(24),
+        local_only,
         ..ModelParams::default()
     };
 

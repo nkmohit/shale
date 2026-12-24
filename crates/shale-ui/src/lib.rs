@@ -16,6 +16,7 @@ pub mod views;
 
 pub use actions::register_keybindings;
 pub use menus::register_app_menus;
+pub use selection::AnswerSource;
 pub use state::{
     ActivePathNode, AppMode, ArenaColumnBadges, ArtifactPaneState, ArtifactViewMode,
     BUILTIN_PROVIDER_PRESETS, BUILTIN_SLASH_COMMANDS, CommandCallback, CoreEventEffect,

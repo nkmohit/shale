@@ -8,7 +8,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::ops::Range;
 use std::sync::Arc;
 
-use crate::selection::ChatSelection;
+use crate::selection::{AnswerSource, ChatSelection};
 use chrono::{DateTime, Duration, FixedOffset, Local, TimeZone, Utc};
 use serde_json::json;
 use shale_core::late_keychain_note;
@@ -21,14 +21,14 @@ use shale_core::{
     DEFAULT_DIFF_CONTEXT_LINES, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DEFAULT_MODEL_ID,
     DEFAULT_OPENAI_MODEL_ID, DiscoveredRuntimeSummary, EndpointClass, ExportFormat, Folder,
     FolderId, GlobalHotkeyState, GlobalHotkeyStatus, ImportSummary, IndexedFileEntry,
-    KnowledgePreviewHit, MAX_ARENA_COLUMNS, McpServerConfig, McpServerStatus, McpToolSpec,
-    McpTransport, MentionCategory, MentionTrigger, Message, MessageId, MessageStatus,
-    ModelCostBreakdown, ModelInfo, ModelParams, NotificationLevel, PresetId, PromptLibrary,
-    PromptTemplate, ProviderChoiceError, ProviderConfig, ProviderId, ProviderKind, ReasoningEffort,
-    ResponseLatency, ReturnedPromptSource, Role, SearchHit, SearchIndexStatus, ShaleThemeTokens,
-    SpendGuardrail, SpendScope, SpendStatus, TokenEstimator, TokenUsage, ToolCallId,
-    ToolCallRecord, UpdateCheckStatus, WindowId, builtin_model_catalog, builtin_presets,
-    calculate_context_budget_from_history_tokens, estimate_attachment_tokens,
+    KnowledgePreviewHit, LOCAL_PRIVATE_PRESET_ID, MAX_ARENA_COLUMNS, McpServerConfig,
+    McpServerStatus, McpToolSpec, McpTransport, MentionCategory, MentionTrigger, Message,
+    MessageId, MessageStatus, ModelCostBreakdown, ModelInfo, ModelParams, NotificationLevel,
+    PresetId, PromptLibrary, PromptTemplate, ProviderChoiceError, ProviderConfig, ProviderId,
+    ProviderKind, ReasoningEffort, ResponseLatency, ReturnedPromptSource, Role, SearchHit,
+    SearchIndexStatus, ShaleThemeTokens, SpendGuardrail, SpendScope, SpendStatus, TokenEstimator,
+    TokenUsage, ToolCallId, ToolCallRecord, UpdateCheckStatus, WindowId, builtin_model_catalog,
+    builtin_presets, calculate_context_budget_from_history_tokens, estimate_attachment_tokens,
     estimate_cost_for_model, estimate_message_tokens, estimate_tokens, estimate_turn_cost_usd,
     extract_tree_artifacts, fold_for_match, normalize_lowercase_char,
 };
@@ -658,6 +658,8 @@ pub struct QuickAskState {
     pub prompt: String,
     /// Prompt text that `response` / `error` / `latency` / `usage` / `response_status` belong to.
     pub answered_prompt: Option<String>,
+    /// Card, model, preset and parameters that `response` was requested with.
+    pub answered_by: Option<Box<AnswerSource>>,
     pub response: String,
     pub provider_id: Option<ProviderId>,
     pub provider: ProviderKind,
@@ -679,6 +681,7 @@ impl QuickAskState {
     /// Clears the ephemeral in-place answer, error, latency, usage, and provenance.
     pub fn clear_answer(&mut self) {
         self.answered_prompt = None;
+        self.answered_by = None;
         self.response.clear();
         self.error = None;
         self.latency = None;
@@ -705,6 +708,7 @@ impl Default for QuickAskState {
         Self {
             prompt: String::new(),
             answered_prompt: None,
+            answered_by: None,
             response: String::new(),
             provider_id: None,
             provider: ProviderKind::Anthropic,
@@ -3144,6 +3148,14 @@ impl ShaleUiState {
                     effect.sync_model_params = self.model_params != previous_params;
                 }
             }
+            CoreEvent::ConversationSelectionNotSaved {
+                conversation_id,
+                preset_id,
+                model,
+                params,
+            } => {
+                self.forget_unsaved_selection(conversation_id, preset_id, &model, &params);
+            }
             CoreEvent::ConversationSummaryUpdated { summary } => {
                 if let Some(existing) = self.conversations.iter_mut().find(|c| c.id == summary.id) {
                     *existing = summary;
@@ -3630,6 +3642,7 @@ impl ShaleUiState {
                 self.configured_keys = configured_keys;
                 self.configured_provider_ids = configured_provider_ids;
                 self.link_scanned_selection();
+                self.adopt_local_promise_of_default();
                 self.refresh_conversation_selection();
                 self.sync_quick_ask_model();
                 self.sync_default_arena_slots();
@@ -3644,12 +3657,16 @@ impl ShaleUiState {
                     // The event carries the workspace default, not this chat's preset.
                     workspace.preset_id = active_preset_id;
                     self.refresh_conversation_selection();
-                    if self.active_preset().is_none() {
+                    // The ID of "Local Private" stays, see `resolve_conversation_selection`.
+                    if self.active_preset().is_none()
+                        && self.active_preset_id != Some(LOCAL_PRIVATE_PRESET_ID)
+                    {
                         self.active_preset_id = None;
                     }
                 } else {
                     self.active_preset_id = active_preset_id;
                 }
+                self.adopt_local_promise_of_default();
                 effect.sync_model_params = true;
             }
             CoreEvent::PromptTemplatesUpdated { templates } => {
@@ -3708,6 +3725,7 @@ impl ShaleUiState {
                     self.link_scanned_selection();
                     self.model_params = preferences.model_params;
                 }
+                self.adopt_local_promise_of_default();
                 self.sync_quick_ask_model();
                 self.sync_default_arena_slots();
                 effect.apply_preferences_theme = Some((
@@ -5140,7 +5158,7 @@ impl ShaleUiState {
                 | ProviderChoiceError::Unclear(_)
                 | ProviderChoiceError::NoCard(_))
         );
-        let keeps_chat_model = is_undecided || self.must_stay_local(self.active_provider);
+        let keeps_chat_model = is_undecided || self.model_params.local_only;
         if !self.active_model_id.trim().is_empty()
             && (keeps_chat_model || self.is_provider_ready(active_pid, self.active_provider))
         {
@@ -6435,7 +6453,7 @@ impl ShaleUiState {
             .as_deref()
             .unwrap_or("")
             .trim();
-        if let Some(preset) = self.active_preset() {
+        if let Some(preset) = self.nameable_preset() {
             let preset_prompt = preset.system_prompt.trim();
             if active_prompt.is_empty() || active_prompt == preset_prompt {
                 return (format!("Inherited from {}", preset.name), false);
@@ -7434,6 +7452,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
     let quick_ask = QuickAskState {
         prompt: "Fastest Rust link and release size flags on Linux?".into(),
         answered_prompt: Some("Fastest Rust link and release size flags on Linux?".into()),
+        answered_by: None,
         response: "Use `mold` with `clang` in `.cargo/config.toml` for sub-second incremental dev links, and combine `lto = \"thin\"`, `strip = true`, `codegen-units = 1`, and `opt-level = \"z\"` in `[profile.release]` to keep a full GPUI desktop binary well under **30 MB**.\n\n```toml\n[profile.release]\nlto = \"thin\"\nstrip = true\ncodegen-units = 1\nopt-level = \"z\"\n```".into(),
         provider_id: None,
         provider: ProviderKind::OpenAi,
@@ -7534,6 +7553,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
                 "You are a senior Rust and systems engineer. Prefer zero-copy, idiomatic, benchmark-backed answers."
                     .into(),
             ),
+            local_only: false,
         },
         configured_keys: vec![
             ProviderKind::Anthropic,

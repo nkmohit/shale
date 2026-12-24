@@ -105,7 +105,10 @@ pub(super) async fn handle_compact_branch(
     }
 
     // An offline summary would hide that the chosen model was never asked.
-    let provider_id = match state.choose_provider(provider_id, provider).await {
+    let provider_id = match state
+        .choose_provider(provider_id, provider, params.local_only)
+        .await
+    {
         Ok(id) => id,
         Err(reason) => {
             state.emit(CoreEvent::BranchCompactionFailed {
@@ -174,6 +177,7 @@ pub(super) async fn handle_compact_branch(
     let summary_params = ModelParams {
         temperature: Some(0.2),
         max_tokens: Some(params.max_tokens.unwrap_or(1024).min(1024)),
+        local_only: params.local_only,
         ..ModelParams::default()
     };
 

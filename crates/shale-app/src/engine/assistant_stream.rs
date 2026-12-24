@@ -177,7 +177,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
         }
 
         let (resolved_cfg, client) = match state
-            .resolve_provider_client(provider_id, provider_kind)
+            .resolve_provider_client(provider_id, provider_kind, params.local_only)
             .await
         {
             Ok(pair) => pair,
@@ -208,6 +208,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
         };
 
         let own_system_prompt = params.system_prompt.clone();
+        let local_only = params.local_only;
         let knowledge_citations = if use_knowledge {
             inject_knowledge_context(
                 &state,
@@ -717,6 +718,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                             model_id.clone(),
                             first_user.content.clone(),
                             assistant_msg.content.clone(),
+                            local_only,
                         );
                     }
                 }

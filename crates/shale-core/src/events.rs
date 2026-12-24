@@ -877,6 +877,8 @@ pub enum AppCommand {
         provider_id: Option<ProviderId>,
         provider: ProviderKind,
         model_id: String,
+        /// See [`ModelParams::local_only`].
+        local_only: bool,
     },
     /// Updates the monthly spend guardrail budget and optional warning/confirmation rules.
     UpdateMonthlyBudget {
@@ -910,6 +912,14 @@ pub enum CoreEvent {
     ConversationLoaded { tree: Box<ConversationTree> },
     /// Conversation metadata (title, pin state, active leaf, timestamp) changed.
     ConversationUpdated { conversation: Conversation },
+    /// An [`AppCommand::SetConversationSelection`] could not be stored. Carries its values, so
+    /// that the window that sent it stops waiting for the confirmation.
+    ConversationSelectionNotSaved {
+        conversation_id: ConversationId,
+        preset_id: Option<PresetId>,
+        model: Box<ModelBinding>,
+        params: Box<ModelParams>,
+    },
     /// Incremental sidebar upsert for a single conversation summary.
     ///
     /// Emitted instead of resending the entire conversation list via

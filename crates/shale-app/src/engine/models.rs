@@ -33,7 +33,7 @@ pub(super) async fn handle_refresh_models(
     let resolved = tokio::select! {
         biased;
         _ = cancel.cancelled() => return,
-        res = state.resolve_provider_client(provider_id, provider) => res,
+        res = state.resolve_provider_client(provider_id, provider, false) => res,
     };
 
     match resolved {

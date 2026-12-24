@@ -38,11 +38,11 @@ use shale_core::{
     AppCommand, ArenaTarget, AssistantPreset, Attachment, AttachmentId, AttachmentKind,
     ConversationId, CoreEvent, DEFAULT_MCP_TOOL_TIMEOUT_SECS, ExternalAppKind, Folder, FolderId,
     MAX_ARENA_COLUMNS, MAX_MCP_TOOL_TIMEOUT_SECS, MIN_MCP_TOOL_TIMEOUT_SECS, McpServerConfig,
-    McpTransport, MentionCategory, Message, MessageId, ModelBinding, ModelParams,
-    NotificationLevel, PresetId, PromptBuiltinContext, PromptCategory, PromptImportMode,
-    PromptTemplate, PromptVariable, ProviderChoiceError, ProviderConfig, ProviderId, ProviderKind,
-    ReasoningEffort, ReturnedPromptSource, ShaleThemeTokens, ThemeAppearance, ToolApprovalState,
-    ToolCallId, builtin_presets, decode_base64_utf8, encode_base64, parse_mention_trigger,
+    McpTransport, MentionCategory, Message, MessageId, ModelParams, NotificationLevel, PresetId,
+    PromptBuiltinContext, PromptCategory, PromptImportMode, PromptTemplate, PromptVariable,
+    ProviderChoiceError, ProviderConfig, ProviderId, ProviderKind, ReasoningEffort,
+    ReturnedPromptSource, ShaleThemeTokens, ThemeAppearance, ToolApprovalState, ToolCallId,
+    builtin_presets, decode_base64_utf8, encode_base64, parse_mention_trigger,
     strip_mention_trigger,
 };
 
@@ -57,6 +57,7 @@ use crate::actions::{
     TogglePerfChip, ToggleQuickAsk, ToggleSidebar, ToggleSystemPromptEditor, ToggleTheme, ZoomIn,
     ZoomOut, ZoomReset,
 };
+use crate::selection::AnswerSource;
 use crate::state::{
     AppMode, CommandCallback, FrameTimingTracker, InChatFindField, InChatFindMatch, McpBlankValue,
     McpSecretsForm, MentionEntry, ModelPickerOption, ModelPickerTarget, PendingSend,
@@ -1405,7 +1406,9 @@ impl ShaleRootView {
     ) -> Result<Option<ProviderId>, ProviderChoiceError> {
         let provider_id = self.chat_request_provider(cx)?;
         // The engine records the turn's model and parameters with the message itself.
-        self.bind_edited_conversation();
+        if let Some(command) = self.state.bind_conversation_for_turn() {
+            self.emit_command(command);
+        }
         Ok(provider_id)
     }
 
@@ -2376,6 +2379,7 @@ impl ShaleRootView {
         let mut copy = preset.clone();
         copy.id = PresetId::new();
         copy.name = format!("{} (Copy)", preset.name);
+        copy.default_params.local_only = preset.stays_local();
         copy.hotkey_slot = None;
         self.state.presets.push(copy.clone());
         self.emit_command(AppCommand::SavePreset {
@@ -2539,6 +2543,16 @@ impl ShaleRootView {
             max_tokens,
             reasoning_effort: self.preset_editor_reasoning_effort,
             system_prompt: None,
+            // The form does not show this. A copy of "Local Private" keeps it until it gets a
+            // provider that is always hosted.
+            local_only: self
+                .state
+                .presets
+                .iter()
+                .any(|p| p.id == preset_id && p.default_params.local_only)
+                && self
+                    .preset_editor_provider
+                    .is_none_or(|p| p.is_local() || p == ProviderKind::OpenAiCompatible),
         };
         let preset = AssistantPreset {
             id: preset_id,
@@ -2646,7 +2660,7 @@ impl ShaleRootView {
         }
         let base_name = self
             .state
-            .active_preset()
+            .nameable_preset()
             .map(|p| format!("{} (Custom)", p.name))
             .unwrap_or_else(|| "Custom System Preset".into());
         let preset = AssistantPreset {
@@ -4169,11 +4183,10 @@ impl ShaleRootView {
 
         let request_id = self.state.quick_ask.next_request_id.max(1);
         self.state.quick_ask.next_request_id = request_id.saturating_add(1);
-        let provider = self.state.quick_ask.provider;
-        let model_id = self.state.quick_ask.model_id.clone();
-        let params = self.state.model_params.clone();
+        let source = self.state.quick_ask_source(provider_id);
 
         self.state.quick_ask.clear_answer();
+        self.state.quick_ask.answered_by = Some(Box::new(source.clone()));
         self.state.quick_ask.prompt = prompt.clone();
         self.state.quick_ask.answered_prompt = Some(prompt.clone());
         self.state.quick_ask.is_streaming = true;
@@ -4184,9 +4197,9 @@ impl ShaleRootView {
             request_id,
             prompt,
             provider_id,
-            provider,
-            model_id,
-            params,
+            provider: source.model.provider,
+            model_id: source.model.model_id,
+            params: source.params,
         });
         cx.notify();
     }
@@ -4229,21 +4242,32 @@ impl ShaleRootView {
             cx.notify();
             return;
         }
-        // A finished answer is only saved. Anything else is sent and needs a card.
-        let provider_id = match self.state.quick_ask_request_provider_id() {
-            Ok(id) => id,
-            // The chat says which card it needs once the user continues it.
-            Err(_) if can_promote_answer => {
-                let id = self.state.quick_ask.provider_id;
-                id.or(Some(ProviderId::UNRESOLVED))
-            }
-            Err(err) => {
-                self.state.quick_ask.prompt = prompt;
-                self.state.quick_ask.error =
-                    Some(format!("{}: {err}", self.state.quick_ask.model_id));
-                cx.notify();
-                return;
-            }
+        // A finished answer is only saved, with what wrote it. Anything else is sent and needs a
+        // card.
+        let answered_by = self
+            .state
+            .quick_ask
+            .answered_by
+            .take_if(|_| can_promote_answer);
+        let source = if let Some(source) = answered_by {
+            *source
+        } else {
+            let provider_id = match self.state.quick_ask_request_provider_id() {
+                Ok(id) => id,
+                // The chat says which card it needs once the user continues it.
+                Err(_) if can_promote_answer => {
+                    let id = self.state.quick_ask.provider_id;
+                    id.or(Some(ProviderId::UNRESOLVED))
+                }
+                Err(err) => {
+                    self.state.quick_ask.prompt = prompt;
+                    self.state.quick_ask.error =
+                        Some(format!("{}: {err}", self.state.quick_ask.model_id));
+                    cx.notify();
+                    return;
+                }
+            };
+            self.state.quick_ask_source(provider_id)
         };
         self.cancel_quick_ask(cx);
         self.state.quick_ask.prompt = prompt.clone();
@@ -4262,8 +4286,6 @@ impl ShaleRootView {
         } else {
             None
         };
-        let provider = self.state.quick_ask.provider;
-        let model_id = self.state.quick_ask.model_id.clone();
 
         // Clear stale answer state so reopening Quick Ask never pairs an old answer with a new prompt.
         self.state.quick_ask.clear_answer();
@@ -4279,29 +4301,20 @@ impl ShaleRootView {
             self.state.pending_send = Some(PendingSend {
                 content: prompt,
                 attachments: Vec::new(),
-                provider_id,
-                provider,
-                model_id,
-                model_chosen: self.state.quick_ask.custom_model_selected,
-                params: self.state.model_params.clone(),
+                provider_id: source.model.provider_id,
+                provider: source.model.provider,
+                model_id: source.model.model_id,
+                model_chosen: source.model.chosen_by_user,
+                params: source.params,
                 use_knowledge: false,
             });
             self.emit_command(AppCommand::CreateConversation {
                 title: Some(title),
                 folder_id: None,
-                preset_id: self.state.active_preset_id,
+                preset_id: source.preset_id,
             });
         } else {
-            let model = ModelBinding {
-                provider_id,
-                provider,
-                model_id,
-                endpoint: None,
-                scanned_url: None,
-                chosen_by_user: self.state.quick_ask.custom_model_selected,
-            };
-            let params = self.state.model_params.clone();
-            self.emit_promote_to_chat(prompt, response, model, params, usage, latency);
+            self.emit_promote_to_chat(prompt, response, source, usage, latency);
         }
 
         if self.state.standalone_quick_ask {
@@ -4321,8 +4334,7 @@ impl ShaleRootView {
         &mut self,
         prompt: String,
         response: String,
-        model: ModelBinding,
-        params: ModelParams,
+        source: AnswerSource,
         usage: Option<shale_core::TokenUsage>,
         latency: Option<shale_core::ResponseLatency>,
     ) -> ConversationId {
@@ -4337,12 +4349,12 @@ impl ShaleRootView {
             conversation_id: Some(conversation_id),
             prompt,
             response,
-            provider_id: model.provider_id,
-            provider: model.provider,
-            model_id: model.model_id,
-            model_chosen: model.chosen_by_user,
-            preset_id: self.state.active_preset_id,
-            params: Some(params),
+            provider_id: source.model.provider_id,
+            provider: source.model.provider,
+            model_id: source.model.model_id,
+            model_chosen: source.model.chosen_by_user,
+            preset_id: source.preset_id,
+            params: Some(source.params),
             usage,
             latency,
         });
@@ -5769,6 +5781,7 @@ impl ShaleRootView {
             provider_id,
             provider: self.state.active_provider,
             model_id: self.state.active_model_id.clone(),
+            local_only: self.state.model_params.local_only,
         });
         cx.notify();
     }

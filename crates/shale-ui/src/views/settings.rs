@@ -16,9 +16,9 @@ use gpui_kit::{
 };
 use shale_core::{
     AppCommand, CostPeriod, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, ExportFormat, ExternalAppKind,
-    GlobalHotkeyState, McpServerStatus, McpTransport, NotificationLevel, PromptCategory,
-    PromptImportMode, ProviderKind, ReasoningEffort, SecretKey, ShaleThemeTokens, ThemeAppearance,
-    UpdateCheckStatus, builtin_presets, discover_template_variables,
+    GlobalHotkeyState, LOCAL_PRIVATE_PRESET_ID, McpServerStatus, McpTransport, NotificationLevel,
+    PromptCategory, PromptImportMode, ProviderKind, ReasoningEffort, SecretKey, ShaleThemeTokens,
+    ThemeAppearance, UpdateCheckStatus, builtin_presets, discover_template_variables,
 };
 
 use crate::state::{
@@ -2769,7 +2769,6 @@ impl ShaleRootView {
     ) -> impl IntoElement {
         let p = ShalePalette::from_app(cx);
         let mono = cx.theme().mono_font_family.clone();
-        let active_id = self.state.active_preset_id;
         let builtin_ids: std::collections::HashSet<_> =
             builtin_presets().into_iter().map(|b| b.id).collect();
         let content_w = self.settings_content_width(window);
@@ -2780,7 +2779,7 @@ impl ShaleRootView {
         let mut list = v_flex().w_full().min_w_0().gap(px(10.));
         for (idx, preset) in self.state.presets.iter().enumerate() {
             let pid = preset.id;
-            let selected = active_id == Some(pid);
+            let selected = self.state.is_preset_active(pid);
             let is_builtin = builtin_ids.contains(&pid);
             let preset_for_activate = preset.clone();
             let preset_for_edit = preset.clone();
@@ -2974,7 +2973,8 @@ impl ShaleRootView {
                                             // not be relabelled as another preset.
                                             this.state.active_preset_id =
                                                 if this.state.active_tree.is_some() {
-                                                    None
+                                                    // Keeps the check of "Local Private".
+                                                    (pid == LOCAL_PRIVATE_PRESET_ID).then_some(pid)
                                                 } else {
                                                     this.state.presets.first().map(|pr| pr.id)
                                                 };

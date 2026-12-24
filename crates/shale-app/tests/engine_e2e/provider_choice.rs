@@ -31,9 +31,13 @@ fn all_requests(
     user_id: MessageId,
     assistant_id: MessageId,
     provider_id: Option<ProviderId>,
+    local_only: bool,
 ) -> Vec<(&'static str, AppCommand, HeldBack)> {
     let model_id = || "mock-model".to_owned();
-    let params = ModelParams::default;
+    let params = || ModelParams {
+        local_only,
+        ..ModelParams::default()
+    };
     let chat = |editing_message_id| ReturnedPromptSource::Chat {
         conversation_id,
         editing_message_id,
@@ -95,6 +99,7 @@ fn all_requests(
                 provider_id,
                 provider: KIND,
                 model_id: model_id(),
+                local_only,
             },
             HeldBack::Asked,
         ),
@@ -127,7 +132,13 @@ fn all_requests(
             "arena",
             AppCommand::RunArena {
                 prompt: "secret".into(),
-                targets: vec![arena_target(provider_id), arena_target(provider_id)],
+                targets: vec![
+                    ArenaTarget {
+                        params: params(),
+                        ..arena_target(provider_id)
+                    };
+                    2
+                ],
             },
             HeldBack::Returned(ReturnedPromptSource::Arena, "secret".into()),
         ),
@@ -192,7 +203,7 @@ async fn unclear_card_holds_back_every_kind_of_request() {
 
         for provider_id in [None, Some(ProviderId::new()), Some(ProviderId::UNRESOLVED)] {
             for (label, command, expected) in
-                all_requests(conversation_id, user_id, assistant_id, provider_id)
+                all_requests(conversation_id, user_id, assistant_id, provider_id, false)
             {
                 handle.send(command).unwrap();
                 let mut returned = None;
@@ -264,6 +275,7 @@ async fn unclear_card_holds_back_every_kind_of_request() {
                 provider_id: Some(cards[1].id),
                 provider: KIND,
                 model_id: "mock-model".into(),
+                local_only: false,
             })
             .unwrap();
         recv_until(&mut rx, Duration::from_secs(5), |ev| {
@@ -322,4 +334,99 @@ async fn arena_columns_carry_the_card_they_ran_on() {
 
     handle.shutdown();
     server.shutdown().await;
+}
+
+/// A request marked as local only is refused if its card points to a hosted service. The window
+/// checks this too, but the address may have changed since.
+#[tokio::test]
+async fn local_only_requests_never_go_to_a_hosted_card() {
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let mut card = ProviderConfig::for_kind(KIND);
+    card.base_url = "https://api.example.invalid/v1".into();
+    store.upsert_provider_config(&card).unwrap();
+
+    let mut tree = shale_core::ConversationTree::new(shale_core::Conversation::new("Private"));
+    let conversation_id = tree.conversation().id;
+    let user_id = tree
+        .insert_message(shale_core::Message::user(conversation_id, None, "hello"))
+        .unwrap();
+    let assistant_id = tree
+        .insert_message(shale_core::Message::assistant(
+            conversation_id,
+            Some(user_id),
+            KIND,
+            "mock-model",
+            "Hi",
+            MessageStatus::Complete,
+        ))
+        .unwrap();
+    store.save_tree(&tree).unwrap();
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+
+    for (label, command, _) in
+        all_requests(conversation_id, user_id, assistant_id, Some(card.id), true)
+    {
+        handle.send(command).unwrap();
+        let reason = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+            CoreEvent::Notification { title, message, .. } if title == "Choose a Provider" => {
+                Some(message)
+            }
+            CoreEvent::QuickAskError { error, .. } => Some(error),
+            _ => None,
+        })
+        .await;
+        assert!(reason.contains("Local Private"), "{label}: {reason}");
+    }
+    let after = store.load_tree(conversation_id).unwrap();
+    assert_eq!(after.all_messages().count(), 2, "nothing was stored");
+    handle.shutdown();
+}
+
+/// The window must learn that its choice was not stored, or it would ignore other windows.
+#[tokio::test]
+async fn a_selection_that_cannot_be_saved_is_reported_with_its_values() {
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store,
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+    let missing = ConversationId::new();
+    let sent = shale_core::ModelBinding {
+        provider_id: None,
+        provider: ProviderKind::Ollama,
+        model_id: "picked".into(),
+        endpoint: None,
+        scanned_url: None,
+        chosen_by_user: true,
+    };
+    handle
+        .send(AppCommand::SetConversationSelection {
+            conversation_id: missing,
+            preset_id: None,
+            model: sent.clone(),
+            params: ModelParams::default(),
+        })
+        .unwrap();
+    let model = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::ConversationSelectionNotSaved {
+            conversation_id,
+            model,
+            ..
+        } if conversation_id == missing => Some(model),
+        _ => None,
+    })
+    .await;
+    assert_eq!(*model, sent);
+    handle.shutdown();
 }

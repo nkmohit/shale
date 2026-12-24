@@ -117,7 +117,11 @@ pub(super) async fn handle_run_arena(
     let mut refused = Vec::new();
     for (index, target) in targets.iter_mut().enumerate() {
         match state
-            .choose_provider(target.provider_id, target.provider_kind)
+            .choose_provider(
+                target.provider_id,
+                target.provider_kind,
+                target.params.local_only,
+            )
             .await
         {
             Ok(id) => target.provider_id = id,
@@ -237,7 +241,11 @@ pub(super) async fn run_arena_column(
     }
 
     let (resolved_cfg, client) = match state
-        .resolve_provider_client(target.provider_id, target.provider_kind)
+        .resolve_provider_client(
+            target.provider_id,
+            target.provider_kind,
+            target.params.local_only,
+        )
         .await
     {
         Ok(pair) => pair,

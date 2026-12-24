@@ -118,7 +118,9 @@ pub(super) fn resolve_active_preset_params(
                 .into_iter()
                 .find(|p| p.id == pid)
                 .map(|p| {
+                    let local_only = p.stays_local();
                     let mut params = p.default_params;
+                    params.local_only = local_only;
                     if params.system_prompt.is_none() && !p.system_prompt.trim().is_empty() {
                         params.system_prompt = Some(p.system_prompt);
                     }
@@ -151,7 +153,7 @@ pub(super) async fn run_quick_ask_stream(
     }
 
     let (resolved_cfg, client) = match state
-        .resolve_provider_client(req.provider_id, req.provider)
+        .resolve_provider_client(req.provider_id, req.provider, req.params.local_only)
         .await
     {
         Ok(pair) => pair,
@@ -186,17 +188,11 @@ pub(super) async fn run_quick_ask_stream(
         return;
     }
 
-    let store = Arc::clone(&state.store);
-    let resolved_params = tokio::task::spawn_blocking(move || resolve_active_preset_params(&store))
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .flatten()
-        .unwrap_or(req.params);
-
+    // The window sends the parameters it shows. The stored active preset is only the default for
+    // new chats and may differ from the open chat.
     let synthetic_conv = ConversationId::new();
     let user_msg = Message::user(synthetic_conv, None, req.prompt);
-    let chat_req = ChatRequest::new(req.model_id.clone(), vec![user_msg], resolved_params)
+    let chat_req = ChatRequest::new(req.model_id.clone(), vec![user_msg], req.params)
         .with_prompt_reuse(PromptReuse::OneOff)
         .with_response_header_timeout(state.response_header_timeout());
     let started = Instant::now();

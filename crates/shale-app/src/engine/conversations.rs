@@ -99,6 +99,12 @@ pub(super) async fn handle_set_conversation_selection(
     model: ModelBinding,
     params: ModelParams,
 ) {
+    let not_saved = CoreEvent::ConversationSelectionNotSaved {
+        conversation_id,
+        preset_id,
+        model: Box::new(model.clone()),
+        params: Box::new(params.clone()),
+    };
     let store = Arc::clone(&state.store);
     match tokio::task::spawn_blocking(move || {
         let model = complete_binding(&store, model)?;
@@ -114,13 +120,17 @@ pub(super) async fn handle_set_conversation_selection(
         Ok(Err(shale_store::StoreError::NotFound { .. }))
             if state.is_conversation_deleted(conversation_id) => {}
         Ok(Err(err)) => {
+            state.emit(not_saved);
             state.notify(
                 NotificationLevel::Error,
                 "Model Selection Not Saved",
                 format!("Could not save this chat's preset and model: {err}"),
             );
         }
-        Err(err) => tracing::error!(error = %err, "set_conversation_selection panicked"),
+        Err(err) => {
+            state.emit(not_saved);
+            tracing::error!(error = %err, "set_conversation_selection panicked");
+        }
     }
 }
 

@@ -510,6 +510,11 @@ pub struct ModelParams {
     pub max_tokens: Option<u32>,
     pub reasoning_effort: Option<ReasoningEffort>,
     pub system_prompt: Option<String>,
+    /// The request may only go to this computer or the local network. Set by presets that promise
+    /// this ("Local Private"). It travels with every request and is stored with the chat, so the
+    /// engine refuses a hosted endpoint even after the preset was edited or deleted.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub local_only: bool,
 }
 
 impl Default for ModelParams {
@@ -520,6 +525,7 @@ impl Default for ModelParams {
             max_tokens: None,
             reasoning_effort: None,
             system_prompt: None,
+            local_only: false,
         }
     }
 }

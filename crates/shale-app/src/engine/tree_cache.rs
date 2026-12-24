@@ -2,8 +2,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use shale_core::{
-    AttachmentKind, Conversation, ConversationId, ConversationTree, CoreEvent, FolderId, Message,
-    MessageId, MessageStatus, PresetId, ToolCallRecord,
+    AttachmentKind, Conversation, ConversationId, ConversationTree, CoreEvent, FolderId,
+    LOCAL_PRIVATE_PRESET_ID, Message, MessageId, MessageStatus, PresetId, ToolCallRecord,
 };
 
 use super::*;
@@ -243,6 +243,11 @@ impl TreeCache {
 
     fn clear_preset(&mut self, preset_id: PresetId) {
         self.global_epoch = self.global_epoch.saturating_add(1);
+        // A chat without stored parameters knows only by this ID that it must stay local. The
+        // next turn would store the cleared ID.
+        if preset_id == LOCAL_PRIVATE_PRESET_ID {
+            return;
+        }
         for entry in self.entries.values_mut() {
             if entry.tree.conversation().preset_id == Some(preset_id) {
                 entry.tree.conversation_mut().preset_id = None;

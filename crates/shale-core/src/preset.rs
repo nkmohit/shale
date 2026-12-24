@@ -30,6 +30,15 @@ pub struct AssistantPreset {
     pub hotkey_slot: Option<u8>,
 }
 
+impl AssistantPreset {
+    /// Whether the preset promises that requests stay on this computer or the local network.
+    /// Copies of "Local Private" keep the promise in [`ModelParams::local_only`].
+    #[must_use]
+    pub fn stays_local(&self) -> bool {
+        self.id == LOCAL_PRIVATE_PRESET_ID || self.default_params.local_only
+    }
+}
+
 /// Returns the deterministic built-in assistant presets shipped with Shale.
 #[must_use]
 pub fn builtin_presets() -> Vec<AssistantPreset> {

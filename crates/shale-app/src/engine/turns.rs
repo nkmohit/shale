@@ -113,7 +113,10 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
         params,
         use_knowledge,
     } = req;
-    let provider_id = match state.choose_provider(provider_id, provider).await {
+    let provider_id = match state
+        .choose_provider(provider_id, provider, params.local_only)
+        .await
+    {
         Ok(id) => id,
         Err(reason) => {
             state.emit(CoreEvent::PromptReturned {
@@ -296,7 +299,10 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
         params,
         use_knowledge,
     } = req;
-    let provider_id = match state.choose_provider(provider_id, provider).await {
+    let provider_id = match state
+        .choose_provider(provider_id, provider, params.local_only)
+        .await
+    {
         Ok(id) => id,
         Err(reason) => {
             // The window already shows the edited branch. Show the stored chat again before
@@ -419,7 +425,10 @@ pub(super) async fn handle_regenerate(state: &Arc<EngineState>, req: RegenerateP
         params,
         use_knowledge,
     } = req;
-    let provider_id = match state.choose_provider(provider_id, provider).await {
+    let provider_id = match state
+        .choose_provider(provider_id, provider, params.local_only)
+        .await
+    {
         Ok(id) => id,
         Err(reason) => {
             state.ask_for_provider(format!("{model_id}: {reason}"));
