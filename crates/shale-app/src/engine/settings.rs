@@ -117,10 +117,11 @@ pub(super) async fn handle_save_preferences_snapshot(
     }
 }
 
+/// Returns whether the preferences were saved. The user is told when they were not.
 pub(super) async fn handle_save_preferences(
     state: &Arc<EngineState>,
     mut preferences: AppPreferences,
-) {
+) -> bool {
     preferences.sanitize();
     let store = Arc::clone(&state.store);
     let to_save = preferences.clone();
@@ -130,12 +131,15 @@ pub(super) async fn handle_save_preferences(
             reconcile_mcp_always_allow_from_preferences(state, &preferences.always_allow_tools);
             state.emit(CoreEvent::PreferencesLoaded { preferences });
             state.reevaluate_monthly_spend_guardrail_from_cache();
+            return true;
         }
         Ok(Err(err)) => {
             state.report_persistence_error("Failed to persist preferences", err);
         }
         Err(err) => tracing::error!(error = %err, "save_preferences panicked"),
     }
+    state.emit(CoreEvent::PreferencesNotSaved);
+    false
 }
 
 pub(super) async fn handle_save_preset(state: &Arc<EngineState>, preset: AssistantPreset) {

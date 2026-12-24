@@ -401,8 +401,8 @@ impl AppPreferences {
     /// Applies the settings that differ between `before` and `after`, keeping all others.
     ///
     /// Settings that only make sense together (provider and model, theme and its brightness)
-    /// are taken together. Tool grants are never touched: they change only through
-    /// [`AppCommand::SetToolAlwaysAllow`].
+    /// are taken together. Tool grants are never touched: [`AppCommand::SetToolAlwaysAllow`]
+    /// is the command that changes them.
     pub fn apply_changes(&mut self, before: &Self, after: &Self) {
         use serde_json::{Value, to_value};
 
@@ -922,13 +922,13 @@ pub enum AppCommand {
     CheckForUpdates,
     /// Persists user workspace preferences under `ui.preferences.v1`.
     SavePreferences { preferences: AppPreferences },
-    /// Saves only what differs between `before` and `after`, on top of the stored preferences.
-    /// Sent by a window that has not received them yet: its other settings are defaults,
-    /// which [`Self::SavePreferences`] would write over the stored ones.
-    SavePreferenceChanges {
-        before: Box<AppPreferences>,
-        after: Box<AppPreferences>,
-    },
+    /// Saves only what changed from each of `states` to the next, on top of the stored
+    /// preferences. Sent by a window that has not received them yet: its other settings are
+    /// defaults, which [`Self::SavePreferences`] would write over the stored ones.
+    ///
+    /// Starts with the defaults and holds every change made since, because the engine may have
+    /// refused the earlier ones. Applying a change a second time does no harm.
+    SavePreferenceChanges { states: Vec<AppPreferences> },
     /// Activates an assistant preset for the current workspace context.
     SelectPreset { preset_id: PresetId },
     /// Creates or updates a custom assistant preset.
@@ -1130,6 +1130,8 @@ pub enum CoreEvent {
     PromptTemplatesUpdated { templates: Vec<PromptTemplate> },
     /// Persisted user preferences loaded or updated.
     PreferencesLoaded { preferences: AppPreferences },
+    /// A change of the preferences was not saved. A notification tells the user why.
+    PreferencesNotSaved,
     /// Registered local knowledge folders list updated.
     KnowledgeFoldersUpdated {
         folders: Vec<KnowledgeFolderSummary>,

@@ -294,9 +294,18 @@ async fn spend_guardrail_emits_single_event_per_threshold_crossing() {
         test_engine_config(),
     );
 
-    // Wait for bootstrap cost summary to load the $9.00 spend.
+    // Wait for bootstrap to load the $9.00 spend and the settings, in either order. A budget
+    // sent before the settings are loaded is refused.
+    let (mut spend_loaded, mut settings_loaded) = (false, false);
     let _ = recv_matching(&mut rx, Duration::from_secs(5), |ev| {
-        matches!(ev, CoreEvent::CostSummaryUpdated { summary, .. } if summary.total_cost_usd >= 8.9)
+        match ev {
+            CoreEvent::CostSummaryUpdated { summary, .. } => {
+                spend_loaded |= summary.total_cost_usd >= 8.9;
+            }
+            CoreEvent::PreferencesLoaded { .. } => settings_loaded = true,
+            _ => {}
+        }
+        spend_loaded && settings_loaded
     })
     .await;
 

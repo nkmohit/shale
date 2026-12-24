@@ -761,10 +761,14 @@ impl ShaleRootView {
             window,
             |this, state, event: &InputEvent, _, cx| {
                 if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    // Without the stored settings, the shown budget may be one that was refused,
+                    // so Enter sends it again.
+                    let retries = matches!(event, InputEvent::PressEnter { .. })
+                        && !this.state.preference_states_before_hydration.is_empty();
                     if let Ok(parsed) = state.read(cx).value().trim().parse::<f64>()
                         && parsed.is_finite()
                         && parsed >= 0.0
-                        && (this.state.monthly_budget_usd - parsed).abs() > 1e-6
+                        && (retries || (this.state.monthly_budget_usd - parsed).abs() > 1e-6)
                     {
                         this.state.monthly_budget_usd = parsed;
                         this.persist_preferences();

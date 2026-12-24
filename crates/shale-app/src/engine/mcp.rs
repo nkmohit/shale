@@ -15,7 +15,7 @@ use shale_providers::ChatRequest;
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
-use super::preferences::{read_preferences, write_preferences};
+use super::preferences::{ensure_preferences_loaded, read_preferences, write_preferences};
 use super::*;
 
 pub(super) fn upsert_tool_call_record(list: &mut Vec<ToolCallRecord>, record: ToolCallRecord) {
@@ -558,6 +558,8 @@ pub(super) async fn handle_set_tool_always_allow(
         return;
     }
 
+    // The windows are sent the stored preferences below, and take them for the loaded ones.
+    ensure_preferences_loaded(state).await;
     if let Err(err) = state.mcp.set_always_allow(&server_id, &tool_name, allowed) {
         state.notify(
             NotificationLevel::Warning,

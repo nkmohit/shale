@@ -1814,9 +1814,12 @@ pub struct ShaleUiState {
     /// Tracks whether this window has already hydrated persisted preferences at least once,
     /// so subsequent `PreferencesLoaded` broadcasts do not clobber window-local pane collapse state.
     pub preferences_hydrated: bool,
-    /// The preferences last sent by this window before it was hydrated, so that its next
-    /// change is told apart from the earlier ones. `None` while it still has its defaults.
-    pub preferences_sent_before_hydration: Option<Box<AppPreferences>>,
+    /// The defaults and the preferences after each change made before this window was
+    /// hydrated. All are sent again with the next change, because the engine may have refused
+    /// them. Empty while nothing was changed, and after hydration.
+    pub preference_states_before_hydration: Vec<AppPreferences>,
+    /// The budget the user asked to save, until the engine reports whether it was saved.
+    pub budget_awaiting_confirmation: Option<f64>,
     pub pending_conversation_id: Option<ConversationId>,
     pub awaiting_new_conversation: bool,
     pub auto_title_conversations: bool,
@@ -1992,7 +1995,8 @@ impl Default for ShaleUiState {
             accept_initial_conversation: false,
             conversations_loaded: false,
             preferences_hydrated: false,
-            preferences_sent_before_hydration: None,
+            preference_states_before_hydration: Vec::new(),
+            budget_awaiting_confirmation: None,
             pending_conversation_id: None,
             awaiting_new_conversation: false,
             auto_title_conversations: true,
@@ -3468,6 +3472,7 @@ impl ShaleUiState {
             CoreEvent::PromptTemplatesUpdated { templates } => {
                 self.prompt_library = PromptLibrary::from_templates(templates);
             }
+            CoreEvent::PreferencesNotSaved => self.budget_awaiting_confirmation = None,
             CoreEvent::PreferencesLoaded { mut preferences } => {
                 preferences.sanitize();
                 self.send_mode = preferences.send_mode;
@@ -3484,6 +3489,7 @@ impl ShaleUiState {
                     self.inspector_collapsed = preferences.inspector_collapsed;
                 }
                 self.preferences_hydrated = true;
+                self.preference_states_before_hydration.clear();
                 self.reduced_motion = preferences.reduced_motion;
                 self.always_visible_focus_rings = preferences.always_visible_focus_rings;
                 self.monthly_budget_usd = preferences.monthly_budget_usd;
@@ -3516,6 +3522,21 @@ impl ShaleUiState {
                 ));
                 effect.sync_send_mode = Some(self.send_mode);
                 effect.sync_monthly_budget = Some(self.monthly_budget_usd);
+                // Older settings can still arrive between the request and its answer.
+                if self
+                    .budget_awaiting_confirmation
+                    .take_if(|budget| (*budget - preferences.monthly_budget_usd).abs() < 1e-6)
+                    .is_some()
+                {
+                    self.push_notification(
+                        NotificationLevel::Success,
+                        "Budget updated",
+                        format!(
+                            "Monthly budget set to {}",
+                            crate::theme::format_usd(self.monthly_budget_usd)
+                        ),
+                    );
+                }
                 effect.sync_knowledge_embeddings = true;
                 effect.sync_model_params = true;
             }
@@ -4630,12 +4651,17 @@ impl ShaleUiState {
         if !self.awaits_stored_preferences() {
             return AppCommand::SavePreferences { preferences };
         }
-        let after = Box::new(preferences);
-        let before = self
-            .preferences_sent_before_hydration
-            .replace(after.clone())
-            .unwrap_or_else(|| Box::new(Self::default().to_preferences()));
-        AppCommand::SavePreferenceChanges { before, after }
+        let states = &mut self.preference_states_before_hydration;
+        if states.is_empty() {
+            states.push(Self::default().to_preferences());
+        }
+        // The same change made again adds no step, but the earlier steps are sent again.
+        if states.last() != Some(&preferences) {
+            states.push(preferences);
+        }
+        AppCommand::SavePreferenceChanges {
+            states: states.clone(),
+        }
     }
 
     /// Computes the live next-turn [`ContextWindowBudget`] across the active thread's

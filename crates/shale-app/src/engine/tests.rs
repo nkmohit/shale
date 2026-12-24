@@ -742,11 +742,13 @@ async fn preference_change_in_a_window_without_the_stored_settings_changes_only_
     dispatch_command(
         &state,
         AppCommand::SavePreferenceChanges {
-            before: Box::new(defaults.clone()),
-            after: Box::new(AppPreferences {
-                sidebar_collapsed: !defaults.sidebar_collapsed,
-                ..defaults.clone()
-            }),
+            states: vec![
+                defaults.clone(),
+                AppPreferences {
+                    sidebar_collapsed: !defaults.sidebar_collapsed,
+                    ..defaults.clone()
+                },
+            ],
         },
     );
     dispatch_command(&state, AppCommand::SyncWindowState);
@@ -761,6 +763,79 @@ async fn preference_change_in_a_window_without_the_stored_settings_changes_only_
     // The last settings the window hears of include the change.
     let events = drain_events(&mut event_rx);
     assert_eq!(loaded_preferences(&events), Some(&expected));
+}
+
+/// A change that was refused because the settings could not be read is saved when it is made
+/// again, both in a window that never got the stored settings and in one that has them.
+#[tokio::test]
+async fn refused_preference_change_is_saved_when_it_is_repeated() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let db_path = dir.path().join("settings.db");
+    let secrets: Arc<dyn SecretStore> = Arc::new(shale_store::MemorySecretStore::new());
+    let store = Store::open(&db_path, Arc::clone(&secrets)).expect("store");
+    let (state, mut event_rx) = test_engine_state_with_store(store, secrets);
+    let with_budget = |monthly_budget_usd| AppPreferences {
+        monthly_budget_usd,
+        ..AppPreferences::default()
+    };
+    let original = AppPreferences {
+        confirm_over_budget_send: true,
+        ..with_budget(300.0)
+    };
+    write_preferences(&state.store, &original).expect("seed preferences");
+    let database = rusqlite::Connection::open(&db_path).expect("second connection");
+    let hide = "ALTER TABLE app_settings RENAME TO hidden_settings;";
+    let restore = "ALTER TABLE hidden_settings RENAME TO app_settings;";
+    let refused = |events: &[CoreEvent]| {
+        has_warning(events, "Setting Not Saved")
+            && events
+                .iter()
+                .any(|event| matches!(event, CoreEvent::PreferencesNotSaved))
+    };
+
+    // The settings cannot be read at startup, so the window shows defaults.
+    database.execute_batch(hide).expect("hide settings");
+    let change = || AppCommand::SavePreferenceChanges {
+        states: vec![AppPreferences::default(), with_budget(500.0)],
+    };
+    dispatch_command(&state, change());
+    finish_preferences_lane(&state).await;
+    let events = drain_events(&mut event_rx);
+    assert!(refused(&events));
+    assert_eq!(loaded_preferences(&events), None);
+
+    database.execute_batch(restore).expect("restore settings");
+    dispatch_command(&state, change());
+    finish_preferences_lane(&state).await;
+    let expected = AppPreferences {
+        monthly_budget_usd: 500.0,
+        ..original
+    };
+    let saved = read_preferences(&state.store).unwrap().expect("saved");
+    assert_eq!(saved.preferences, expected);
+    let events = drain_events(&mut event_rx);
+    assert!(!refused(&events));
+    assert_eq!(loaded_preferences(&events), Some(&expected));
+
+    // Now the window has the stored settings, and they become unreadable again.
+    let change = || AppCommand::UpdateMonthlyBudget {
+        monthly_budget_usd: 600.0,
+        warning_pct: None,
+        confirm_over_budget: None,
+    };
+    database.execute_batch(hide).expect("hide settings");
+    dispatch_command(&state, change());
+    finish_preferences_lane(&state).await;
+    let events = drain_events(&mut event_rx);
+    assert!(refused(&events));
+    // The window goes back to showing what is stored.
+    assert_eq!(loaded_preferences(&events), Some(&expected));
+
+    database.execute_batch(restore).expect("restore settings");
+    dispatch_command(&state, change());
+    finish_preferences_lane(&state).await;
+    let saved = read_preferences(&state.store).unwrap().expect("saved");
+    assert!((saved.preferences.monthly_budget_usd - 600.0).abs() < 1e-9);
 }
 
 #[tokio::test]

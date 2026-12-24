@@ -570,10 +570,10 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
                 handle_save_preferences_snapshot(&s, preferences, based_on_loaded).await;
             });
         }
-        AppCommand::SavePreferenceChanges { before, after } => {
+        AppCommand::SavePreferenceChanges { states } => {
             let s = Arc::clone(state);
             state.enqueue_lane(LaneKey::Preferences, async move {
-                handle_save_preference_changes(&s, &before, &after).await;
+                handle_save_preference_changes(&s, &states).await;
             });
         }
         AppCommand::SelectPreset { preset_id } => {

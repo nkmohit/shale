@@ -2643,15 +2643,9 @@ impl ShaleRootView {
                                                     && parsed >= 0.0
                                                 {
                                                     this.state.monthly_budget_usd = parsed;
+                                                    this.state.budget_awaiting_confirmation =
+                                                        Some(parsed);
                                                     this.persist_budget();
-                                                    this.state.push_notification(
-                                                        NotificationLevel::Success,
-                                                        "Budget updated",
-                                                        format!(
-                                                            "Monthly budget set to {}",
-                                                            format_usd(parsed)
-                                                        ),
-                                                    );
                                                     cx.notify();
                                                 }
                                             })),

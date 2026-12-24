@@ -111,16 +111,18 @@ fn unreadable_fields_message(fields: &[String]) -> String {
     };
     format!(
         "Reset to safe values: {listed}{more}. They may come from a newer version of Shale. \
-         The stored settings stay unchanged until you change a setting, and the original is \
-         then kept in the local database as `{UNREADABLE_PREFERENCES_BACKUP_KEY}`."
+         Check them in Settings. To keep the original values, update Shale before you change \
+         a setting. After a change, the original is kept in the local database as \
+         `{UNREADABLE_PREFERENCES_BACKUP_KEY}`."
     )
 }
 
 /// Changes the stored preferences and nothing else in them. All edits of single settings go
-/// through here.
+/// through here, except tool grants.
 ///
 /// Starts from the stored row, so that no outdated copy can bring back an older value or a
 /// withdrawn tool grant. When the row cannot be read, nothing is saved and the user is told.
+/// After a failed edit, the windows are shown the stored preferences again.
 /// Must run on [`LaneKey::Preferences`], which keeps other writers out between the read and
 /// the write.
 pub(super) async fn edit_stored_preferences(
@@ -136,22 +138,28 @@ pub(super) async fn edit_stored_preferences(
         mut preferences, ..
     }) = stored
     else {
+        state.emit(CoreEvent::PreferencesNotSaved);
         notify_not_saved_after_failed_read(state);
+        state.show_last_known_preferences();
         return;
     };
     state.drop_withdrawn_grants(&mut preferences);
     edit(&mut preferences);
-    handle_save_preferences(state, preferences).await;
+    if !handle_save_preferences(state, preferences).await {
+        state.show_last_known_preferences();
+    }
 }
 
-/// Saves what the user changed in a window that has not received the stored preferences yet.
+/// Saves what the user changed in a window that has not received the stored preferences yet:
+/// the step from each of `states` to the next.
 pub(super) async fn handle_save_preference_changes(
     state: &Arc<EngineState>,
-    before: &AppPreferences,
-    after: &AppPreferences,
+    states: &[AppPreferences],
 ) {
     edit_stored_preferences(state, |preferences| {
-        preferences.apply_changes(before, after);
+        for step in states.windows(2) {
+            preferences.apply_changes(&step[0], &step[1]);
+        }
     })
     .await;
 }
@@ -160,6 +168,7 @@ pub(super) async fn handle_save_preference_changes(
 /// defaults plus one change, so saving it would wipe the stored settings. They are loaded
 /// instead, and the user is asked to repeat the change.
 pub(super) async fn reject_change_based_on_defaults(state: &Arc<EngineState>) {
+    state.emit(CoreEvent::PreferencesNotSaved);
     if ensure_preferences_loaded(state).await {
         state.notify(
             NotificationLevel::Warning,
@@ -235,6 +244,12 @@ impl EngineState {
     /// are left, so that none of them saves the withdrawn ones again.
     pub(super) fn report_unsaved_withdrawal(&self, err: impl std::fmt::Display) {
         self.report_persistence_error("Failed to persist always-allow removal", err);
+        self.show_last_known_preferences();
+    }
+
+    /// Sends every window the preferences as they were last read or saved, so that none keeps
+    /// showing a change that was not saved. Before the load there is nothing to show.
+    fn show_last_known_preferences(&self) {
         if self.preferences_loaded.load(Ordering::SeqCst) {
             self.emit(CoreEvent::PreferencesLoaded {
                 preferences: self.current_preferences(),
