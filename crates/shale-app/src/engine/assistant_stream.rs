@@ -1,13 +1,13 @@
 use std::collections::HashMap;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, PoisonError};
 use std::time::Instant;
 
 use serde_json::Value;
 use shale_core::mcp::McpToolSpec;
 use shale_core::{
     BUILTIN_WEB_SERVER_ID, ConversationId, CoreEvent, Message, MessageStatus, ModelParams,
-    NoticeScope, NotificationLevel, ProviderId, ProviderKind, Role, TokenUsage, ToolRefusal,
+    NotificationLevel, ProviderId, ProviderKind, RequestLimits, Role, TokenUsage, ToolRefusal,
     move_text_to_reasoning,
 };
 use shale_mcp::{ToolOutputBudget, apply_tool_output_budget};
@@ -18,7 +18,10 @@ use shale_providers::{
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
 use super::image_metadata::clean_history_images;
-use super::images::{fit_history_images, omitted_images_warning};
+use super::images::{
+    OmittedImage, SmallerImage, fit_history_images, fit_request, left_out_images_notice,
+    omit_oldest_images, sent_images,
+};
 use super::knowledge::{inject_knowledge_context, save_message_citations};
 use super::local_runtime::local_prompt_tokens;
 use super::mcp::{
@@ -89,6 +92,55 @@ pub(super) fn omit_images_for_text_only_model(history: &mut [Message]) -> usize 
         }
     }
     omitted
+}
+
+impl EngineState {
+    /// Tells the user which images a request limit left out, once for each image.
+    pub(super) fn report_left_out_images(
+        &self,
+        omitted: &[OmittedImage],
+        limits: RequestLimits,
+        provider: ProviderKind,
+    ) {
+        let mut reported = self
+            .reported_omitted_images
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let new: Vec<OmittedImage> = omitted
+            .iter()
+            .filter(|image| reported.insert((image.id, provider)))
+            .cloned()
+            .collect();
+        drop(reported);
+        if !new.is_empty() {
+            self.notify(
+                NotificationLevel::Warning,
+                "Older Images Not Sent",
+                left_out_images_notice(&new, limits, provider),
+            );
+        }
+    }
+
+    /// Tells the user which images of earlier messages are made smaller, once for each image
+    /// and size. The stored images stay as they are, so every turn makes them smaller again.
+    /// Images in `left_out` are not sent at all, which the user is told instead.
+    pub(super) fn report_smaller_history_images(
+        &self,
+        smaller: Vec<SmallerImage>,
+        left_out: &[OmittedImage],
+    ) {
+        let mut reported = self
+            .reported_smaller_images
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let new: Vec<SmallerImage> = smaller
+            .into_iter()
+            .filter(|image| !left_out.iter().any(|omitted| omitted.id == image.id))
+            .filter(|image| reported.insert(image.clone()))
+            .collect();
+        drop(reported);
+        self.notify_images_made_smaller(&new);
+    }
 }
 
 async fn checkpoint_stream_progress(
@@ -364,21 +416,42 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             }
         }
 
-        // Images are replayed on every turn, and those stored by older versions or imported
-        // still hold their metadata. This turn may also use another provider than the one they
-        // were attached for. Clean and fit them once, before the tool rounds. The stored message
-        // does not change. An image that cannot be prepared is replaced by a note.
+        let request_limits = shale_core::request_limits(
+            resolved_cfg.kind,
+            &resolved_cfg.base_url,
+            state.cached_context_window(Some(resolved_cfg.id), provider_kind, &model_id),
+        );
+        let mut left_out_images = Vec::new();
+        let mut smaller_images = Vec::new();
+        // Images are replayed on every turn. Those stored by older versions or imported still hold
+        // their metadata, and this turn may use another provider than the one they were attached
+        // for. Prepare them once, before the tool rounds. The stored messages do not change.
         if history.iter().any(|msg| !msg.attachments.is_empty()) {
-            let limits = shale_providers::image_limits(resolved_cfg.kind);
             let fit_cancel = cancel.clone();
             let task_state = Arc::clone(&state);
+            let provider_kind = resolved_cfg.kind;
+            let base_url = resolved_cfg.base_url.clone();
             let fit_task = tokio::task::spawn_blocking(move || {
-                // Clean first: this also turns the picture, so that fitting finds it upright.
+                // Clean first: this also turns a picture, so that fitting finds it upright.
                 let mut omitted = clean_history_images(&mut history);
-                // Fitted pictures must not go in here, their limits belong to one provider.
+                // The cached tree gets the cleaned images, but none of the changes below. They
+                // depend on the provider of this turn.
                 task_state.cache_cleaned_images(conversation_id, &history);
-                omitted.extend(fit_history_images(&mut history, limits, &fit_cancel));
-                (history, omitted)
+                // Images that are not sent anyway need no work. How many are left also decides
+                // how large each may be.
+                let image_count_limit = RequestLimits {
+                    max_body_bytes: None,
+                    ..request_limits
+                };
+                let left_out = omit_oldest_images(&mut history, image_count_limit, 0);
+                let limits = shale_providers::image_limits_for_request(
+                    provider_kind,
+                    &base_url,
+                    sent_images(&history).images,
+                );
+                let fitted = fit_history_images(&mut history, limits, &fit_cancel);
+                omitted.extend(fitted.omitted);
+                (history, omitted, fitted.smaller, left_out)
             });
             // Stop ends the turn at once. The task sees the same token and ends soon after.
             let fitted = tokio::select! {
@@ -399,14 +472,12 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                 return;
             };
             match fitted {
-                Ok((fitted_history, omitted)) => {
+                Ok((fitted_history, omitted, smaller, left_out)) => {
                     history = fitted_history;
-                    if !omitted.is_empty() && !suppress_events.load(Ordering::SeqCst) {
-                        state.notify(
-                            NotificationLevel::Warning,
-                            "Image Not Sent",
-                            omitted_images_warning(&omitted),
-                        );
+                    left_out_images = left_out;
+                    smaller_images = smaller;
+                    if !suppress_events.load(Ordering::SeqCst) {
+                        state.notify_images_not_sent(&omitted);
                     }
                 }
                 Err(err) => {
@@ -545,7 +616,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             } else {
                 PromptReuse::Conversation
             };
-            let chat_req = ChatRequest::new(model_id.clone(), req_history, params.clone())
+            let mut chat_req = ChatRequest::new(model_id.clone(), req_history, params.clone())
                 .with_tools(tools)
                 .with_native_web_search(web.as_ref().is_some_and(|w| w.native_search))
                 .with_replay_state(replay_state.clone())
@@ -557,6 +628,16 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                     provider_kind,
                     &model_id,
                 ));
+
+            left_out_images.extend(fit_request(&mut chat_req, request_limits));
+            if !suppress_events.load(Ordering::SeqCst) {
+                state.report_left_out_images(&left_out_images, request_limits, provider_kind);
+                // Only now is it known which of them are sent.
+                state.report_smaller_history_images(
+                    std::mem::take(&mut smaller_images),
+                    &left_out_images,
+                );
+            }
 
             let round_started = Instant::now();
             let stream_result = client.stream_chat(chat_req.clone(), cancel.clone()).await;

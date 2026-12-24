@@ -17,7 +17,7 @@ mod costs;
 mod database_backup;
 mod diagnostics;
 mod dispatch;
-mod drafts;
+mod foreign_image;
 mod image_metadata;
 mod images;
 mod import_export;
@@ -37,7 +37,7 @@ mod secret_upgrade;
 mod settings;
 mod stream_recovery;
 mod streaming;
-mod terminal_snapshots;
+mod system_codec;
 mod themes;
 mod titles;
 mod tool_scope;
@@ -76,9 +76,9 @@ use std::sync::{Arc, Mutex, OnceLock, PoisonError, Weak};
 use std::time::Duration;
 
 use shale_core::{
-    AppCommand, AppPreferences, ArenaSessionId, ConversationId, CoreEvent, CostPeriod,
-    McpOAuthIndexStore, MessageId, ModelInfo, ModelParams, Notice, NotificationLevel, ProviderId,
-    ProviderKind, SecretStore, ToolRefusal, WindowId,
+    AppCommand, AppPreferences, ArenaSessionId, AttachmentId, ConversationId, CoreEvent,
+    CostPeriod, MessageId, ModelInfo, ModelParams, NotificationLevel, ProviderId, ProviderKind,
+    SecretStore, ToolRefusal, WindowId,
 };
 use shale_mcp::{McpManager, OAuthOptions, ToolOutputBudget};
 use shale_providers::{DEFAULT_COALESCE_WINDOW, HttpClientPool, LocalRuntimeTarget};
@@ -102,7 +102,7 @@ use self::arena::ArenaRun;
 use self::bootstrap::run_engine_loop;
 use self::compaction::CompactionRegistry;
 use self::costs::{BudgetAlertState, CostSummaryCache};
-use self::drafts::DraftBook;
+use self::images::SmallerImage;
 use self::knowledge::KnowledgeIndexJobs;
 use self::local_runtime::LocalContexts;
 use self::mcp::SavedAlwaysAllow;
@@ -876,11 +876,11 @@ struct EngineState {
     /// Requested message deletions that have not been answered yet. Events about them are
     /// emitted while this is locked, so a repeated announcement cannot follow the answer.
     pending_message_deletions: Mutex<HashSet<(ConversationId, MessageId)>>,
-    /// Messages deleted since the start. An Arena run on screen can still hold their text and
-    /// must not add it again. No run can be reopened after a restart, so memory is enough.
-    deleted_messages: Mutex<HashSet<MessageId>>,
-    /// The last warning that semantic retrieval fell back to keyword search.
-    reported_semantic_fallback: Mutex<Option<String>>,
+    /// Images that the user was told are left out because of a request limit. Later turns
+    /// leave them out again, which is no news.
+    reported_omitted_images: Mutex<HashSet<(AttachmentId, ProviderKind)>>,
+    /// Images of earlier messages that the user was told are made smaller for a provider.
+    reported_smaller_images: Mutex<HashSet<SmallerImage>>,
     budget_alert_state: Mutex<BudgetAlertState>,
     active_cost_period: Mutex<CostPeriod>,
     cost_cache: Mutex<Option<CostSummaryCache>>,
@@ -1020,6 +1020,8 @@ impl ShaleEngine {
             manually_renamed_conversations: Mutex::new(HashSet::new()),
             pending_message_deletions: Mutex::new(HashSet::new()),
             local_contexts: Mutex::default(),
+            reported_omitted_images: Mutex::new(HashSet::new()),
+            reported_smaller_images: Mutex::new(HashSet::new()),
             budget_alert_state: Mutex::new(BudgetAlertState::default()),
             active_cost_period: Mutex::new(CostPeriod::Last30Days),
             cost_cache: Mutex::new(None),
@@ -1180,7 +1182,22 @@ impl EngineState {
             self.notify(
                 NotificationLevel::Warning,
                 "Image Not Sent",
-                omitted.join("\n"),
+                images::omitted_images_warning(omitted),
+            );
+        }
+    }
+
+    /// Tells the user which images were made smaller. Does nothing if there are none.
+    fn notify_images_made_smaller(&self, smaller: &[SmallerImage]) {
+        if !smaller.is_empty() {
+            self.notify(
+                NotificationLevel::Info,
+                if smaller.len() == 1 {
+                    "Image Made Smaller"
+                } else {
+                    "Images Made Smaller"
+                },
+                images::smaller_images_notice(smaller),
             );
         }
     }

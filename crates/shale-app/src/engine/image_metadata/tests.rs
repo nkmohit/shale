@@ -620,3 +620,16 @@ fn images_that_cannot_be_cleaned_are_replaced_by_a_note() {
         format!("look\n\n[Image {first}]\n\n[Image {second}]")
     );
 }
+
+/// The decoder fills the missing part with gray, so rotating the pixels would hide the damage.
+#[test]
+fn cut_off_photo_is_not_rotated_into_a_complete_one() {
+    let jpeg = jpeg_with_metadata(6);
+    let end = jpeg
+        .windows(2)
+        .rposition(|pair| pair == [0xFF, 0xD9])
+        .expect("end marker");
+    let stripped = strip_image_metadata(&jpeg[..end - 10]).expect("metadata is removed");
+    assert_eq!(stripped.reencoded_mime, None);
+    assert!(!contains(&stripped.bytes, &[0xFF, 0xD9]));
+}

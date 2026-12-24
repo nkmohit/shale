@@ -1282,7 +1282,12 @@ impl ShaleRootView {
         }
 
         // Context chips: local knowledge folder pills + pending URL and MCP pills + attached files
-        if !attachments.is_empty() || !knowledge_folders.is_empty() || !pending_fetches.is_empty() {
+        let image_total = self.state.composer_image_total();
+        if !attachments.is_empty()
+            || !knowledge_folders.is_empty()
+            || !pending_fetches.is_empty()
+            || image_total.is_some()
+        {
             let mut chip_row = h_flex().px(px(12.)).pt(px(10.)).gap(px(6.)).flex_wrap();
             for (idx, folder) in knowledge_folders.into_iter().enumerate() {
                 let folder_active = self.state.is_knowledge_folder_active(&folder);
@@ -1556,6 +1561,47 @@ impl ShaleRootView {
                                 }))
                                 .child(Icon::new(IconName::Close).xsmall()),
                         ),
+                );
+            }
+            if let Some(total) = image_total {
+                let label = if total.count == 0 {
+                    "Oldest images will not be sent".to_owned()
+                } else {
+                    format!(
+                        "{} image{} · {}{}",
+                        total.count,
+                        if total.count == 1 { "" } else { "s" },
+                        format_bytes(total.size_bytes),
+                        if total.is_over_limit {
+                            " · oldest images will not be sent"
+                        } else {
+                            ""
+                        }
+                    )
+                };
+                let limit_hint = format!(
+                    "This conversation has more images than Shale sends in one request to {}.",
+                    self.state.active_provider.display_name()
+                );
+                chip_row = chip_row.child(
+                    div()
+                        .id("composer-image-total")
+                        .test_support()
+                        .aria_label(label.clone())
+                        .px(px(4.))
+                        .text_size(px(11.))
+                        .font_family(mono.clone())
+                        .font_features(tabular_mono_features())
+                        .text_color(if total.is_over_limit {
+                            p.warning
+                        } else {
+                            p.tertiary
+                        })
+                        .whitespace_nowrap()
+                        .when(total.is_over_limit, |this| {
+                            this.tooltip(text_tooltip(limit_hint))
+                        })
+                        .child(label),
                 );
             }
             card = card.child(chip_row);

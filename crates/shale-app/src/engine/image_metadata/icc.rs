@@ -22,7 +22,7 @@ const COLOR_TAGS: [&[u8; 4]; 26] = [
 
 /// Returns `profile` with only its color values, or `None` when it is unreadable or too large.
 /// Cleaning a clean profile returns the same bytes.
-pub(super) fn clean_icc_profile(profile: &[u8]) -> Option<Vec<u8>> {
+pub(in crate::engine) fn clean_icc_profile(profile: &[u8]) -> Option<Vec<u8>> {
     if profile.len() > MAX_ICC_BYTES || profile.get(36..40)? != b"acsp" {
         return None;
     }

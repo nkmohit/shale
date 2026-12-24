@@ -24,29 +24,26 @@ use shale_core::shortcut::{GlobalShortcut, Platform, parse_shortcut};
 use shale_core::usage_by_day::{UsageByDay, UsageChart, UsageTotals};
 use shale_core::vision::{ModelVisionSupport, vision_support_by_name};
 use shale_core::{
-    ActivePreset, AppCommand, AppPreferences, ArenaColumn, ArenaSession, ArenaSessionId,
-    ArenaSessionSummary, ArenaTarget, ArtifactHistory, ArtifactRevision, AssistantPreset,
-    Attachment, AttachmentId, AttachmentKind, AudioCapability, AutoTitleMode, BranchMapRow,
-    BudgetStatus, ContextWindowBudget, Conversation, ConversationId, ConversationSummary,
-    ConversationTree, CoreEvent, CostPeriod, CostSummary, DEFAULT_DIFF_CONTEXT_LINES,
-    DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DEFAULT_MODEL_ID, DEFAULT_OPENAI_MODEL_ID,
-    DEFAULT_SYSTEM_DARK_THEME, DEFAULT_SYSTEM_LIGHT_THEME, DictationStatus,
-    DiscoveredRuntimeSummary, ExportFormat, Folder, FolderId, GlobalHotkeyState,
-    GlobalHotkeyStatus, ImageSize, ImageTokenRule, ImportSummary, IndexedFileEntry,
-    KnowledgeFileStatus, KnowledgeIndexReport, KnowledgeIndexState, KnowledgePreviewHit,
-    MAX_ARENA_COLUMNS, McpCatalog, McpPromptSpec, McpRequestId, McpResourceSpec,
-    McpResourceTemplateSpec, McpServerAuth, McpServerConfig, McpServerStatus, McpToolAnnotations,
-    McpToolHint, McpToolSpec, McpTransport, MentionCategory, MentionTrigger, Message, MessageId,
-    MessageStatus, ModelCostBreakdown, ModelInfo, ModelParams, Notice, NoticeScope,
-    NotificationDuration, NotificationLevel, PresetId, PromptLibrary, PromptTemplate,
-    ProviderConfig, ProviderId, ProviderKind, ReadAloudStatus, ReasoningEffort, ResponseLatency,
-    Role, SearchHit, SearchIndexStatus, ShaleThemeTokens, SpendGuardrail, SpendScope, SpendStatus,
-    TokenEstimator, TokenMeasurement, TokenUsage, ToolApprovalState, ToolCallId, ToolCallRecord,
-    ToolRefusal, UnsentDraft, UpdateCheckStatus, VoiceConfig, VoiceSessionId, WindowId,
-    builtin_model_catalog, builtin_presets, estimate_cost_for_model, estimate_message_tokens,
+    AppCommand, AppPreferences, ArenaColumn, ArenaSession, ArenaSessionId, ArenaTarget,
+    ArtifactHistory, ArtifactRevision, AssistantPreset, Attachment, AttachmentId, AttachmentKind,
+    AttachmentRefusal, AutoTitleMode, BranchMapRow, BudgetStatus, ContextWindowBudget,
+    Conversation, ConversationId, ConversationSummary, ConversationTree, CoreEvent, CostPeriod,
+    CostSummary, DEFAULT_DIFF_CONTEXT_LINES, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DEFAULT_MODEL_ID,
+    DEFAULT_OPENAI_MODEL_ID, DiscoveredRuntimeSummary, ExportFormat, Folder, FolderId,
+    GlobalHotkeyState, GlobalHotkeyStatus, ImageSize, ImageTokenRule, ImageUsage, ImportSummary,
+    IndexedFileEntry, KnowledgeFileStatus, KnowledgeIndexReport, KnowledgeIndexState,
+    KnowledgePreviewHit, MAX_ARENA_COLUMNS, McpCatalog, McpPromptSpec, McpRequestId,
+    McpResourceSpec, McpResourceTemplateSpec, McpServerConfig, McpServerStatus, McpToolSpec,
+    McpTransport, MentionCategory, MentionTrigger, Message, MessageId, MessageStatus,
+    ModelCostBreakdown, ModelInfo, ModelParams, NotificationLevel, PresetId, PromptLibrary,
+    PromptTemplate, ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, RequestLimits,
+    ResponseLatency, Role, SearchHit, SearchIndexStatus, ShaleThemeTokens, SpendGuardrail,
+    SpendScope, SpendStatus, TokenEstimator, TokenMeasurement, TokenUsage, ToolCallId,
+    ToolCallRecord, ToolRefusal, UpdateCheckStatus, WindowId, builtin_model_catalog,
+    builtin_presets, estimate_cost_for_model, estimate_message_tokens,
     estimate_message_tokens_without_images, estimate_tokens, estimate_tool_schema_tokens,
     estimate_turn_cost_usd, extract_tree_artifacts, fold_for_match, inline_image_data,
-    is_builtin_theme_name, move_text_to_reasoning, normalize_lowercase_char,
+    is_builtin_theme_name, move_text_to_reasoning, normalize_lowercase_char, request_limits,
     reserved_output_tokens,
 };
 
@@ -1458,6 +1455,16 @@ impl InChatFindMatch {
     }
 }
 
+/// Running total of the images in the composer, as shown next to their chips. The count is zero
+/// for a message without images that comes after too many of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ComposerImageTotal {
+    pub count: usize,
+    pub size_bytes: u64,
+    /// Whether the oldest images of the conversation will be left out of the next request.
+    pub is_over_limit: bool,
+}
+
 /// Precomputed per-row metadata for a single node on the active conversation path.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ActivePathNode {
@@ -1494,6 +1501,8 @@ struct ActivePathCache {
     history_tokens: usize,
     /// Images on the path that are sent as pixels. Their cost depends on the selected model.
     history_images: Vec<AttachmentId>,
+    /// For each row, the images of all messages above it, and one more entry for all rows.
+    images_before_row: Vec<ImageUsage>,
     /// Message last known to be generating anywhere in the tree, on or off the active path.
     /// Readers must re-check its status, which changes in place without a rebuild.
     generating_message_id: Option<MessageId>,
@@ -1634,6 +1643,8 @@ impl ActivePathCache {
         self.active_cost_usd = 0.0;
         self.history_tokens = 0;
         self.history_images.clear();
+        self.images_before_row.clear();
+        self.images_before_row.push(ImageUsage::default());
         self.generating_message_id = None;
         self.generating_branch_row = None;
         self.streaming_tokens = None;
@@ -1667,6 +1678,14 @@ impl ActivePathCache {
                             .filter(|attachment| inline_image_data(attachment).is_some())
                             .map(|attachment| attachment.id),
                     );
+                    // Images of other roles are never sent.
+                    let sent_images = msg
+                        .attachments
+                        .iter()
+                        .filter(|_| msg.role == Role::User)
+                        .map(ImageUsage::of)
+                        .fold(self.images_before_row[ix], ImageUsage::plus);
+                    self.images_before_row.push(sent_images);
                     let (sibling_index, sibling_count, siblings) = t.sibling_slice(msg.id);
                     let prev_sibling_id = sibling_index
                         .checked_sub(1)
@@ -2752,6 +2771,8 @@ pub struct ShaleUiState {
     pub copied_plain_message_id: Option<MessageId>,
     pub editing_message_id: Option<MessageId>,
     pub composer_attachments: Vec<Attachment>,
+    /// Names of the attachments that the notification on screen says were refused.
+    refused_attachments: Vec<String>,
     /// Draft replaced by [`Self::begin_message_edit`], restored by [`Self::end_message_edit`].
     stashed_composer_draft: Option<ComposerDraft>,
     /// Model the restored draft in the composer was written for. It applies to that one message
@@ -3029,6 +3050,7 @@ impl Default for ShaleUiState {
             copied_plain_message_id: None,
             editing_message_id: None,
             composer_attachments: Vec::new(),
+            refused_attachments: Vec::new(),
             stashed_composer_draft: None,
             composer_draft_model: None,
             arena_session: None,
@@ -3653,6 +3675,128 @@ impl ShaleUiState {
             .fold(cache.history_tokens, |total, &id| {
                 total.saturating_add(self.context_gauge.image_tokens(id, rule))
             })
+    }
+
+    /// Documented limits for one request to the active provider and model.
+    #[must_use]
+    pub fn active_request_limits(&self) -> RequestLimits {
+        // A restored draft can go to another model than that of the window.
+        let selection = self.composer_model();
+        let provider = selection.provider;
+        let base_url = self
+            .providers
+            .iter()
+            .find(|config| Some(config.id) == selection.provider_id)
+            .or_else(|| self.providers.iter().find(|config| config.kind == provider))
+            .filter(|config| config.kind == provider)
+            .map_or(provider.default_base_url(), |config| {
+                config.base_url.as_str()
+            });
+        let context_window = self
+            .model_info(provider, &selection.model_id)
+            .filter(|model| model.provider_kind == provider)
+            .map(|model| model.context_window);
+        request_limits(provider, base_url, context_window)
+    }
+
+    /// Images of the messages that the next turn replays: all of the active branch, or those
+    /// before the message being edited.
+    fn replayed_images(&self) -> ImageUsage {
+        self.ensure_active_path_cache();
+        let cache = self.active_path_cache.borrow();
+        self.editing_message_id
+            .and_then(|id| cache.row_index_by_id.get(&id))
+            .map_or_else(
+                || cache.images_before_row.last(),
+                |row| cache.images_before_row.get(*row),
+            )
+            .copied()
+            .unwrap_or_default()
+    }
+
+    /// Number and total size of the images in the composer, or `None` when it has none and all
+    /// earlier images fit into the next request.
+    #[must_use]
+    pub fn composer_image_total(&self) -> Option<ComposerImageTotal> {
+        let images = || {
+            self.composer_attachments
+                .iter()
+                .filter(|attachment| attachment.kind == AttachmentKind::Image)
+        };
+        let count = images().count();
+        // A text-only model gets no earlier image, and the user is told so on its own.
+        let replayed = if self.active_model_vision_support() == Some(false) {
+            ImageUsage::default()
+        } else {
+            self.replayed_images()
+        };
+        if count == 0 && replayed.images == 0 {
+            return None;
+        }
+        let new_images = ImageUsage::of_new(&self.composer_attachments);
+        let is_over_limit = !self
+            .active_request_limits()
+            .allows(replayed.plus(new_images));
+        (count > 0 || is_over_limit).then(|| ComposerImageTotal {
+            count,
+            size_bytes: images().map(|image| image.size_bytes).sum(),
+            is_over_limit,
+        })
+    }
+
+    /// Adds `attachment` to the composer, or tells the user why one more does not fit into a
+    /// request to the active provider. Returns whether it was added.
+    pub fn attach_to_composer(&mut self, attachment: Attachment) -> bool {
+        let limits = self.active_request_limits();
+        match limits.check_new_attachment(&self.composer_attachments, &attachment) {
+            Ok(()) => {
+                self.composer_attachments.push(attachment);
+                true
+            }
+            Err(refusal) => {
+                self.notify_attachment_refused(attachment.name, refusal);
+                false
+            }
+        }
+    }
+
+    /// Shows one notification for all attachments refused in a row, because a drop or paste
+    /// can hold hundreds.
+    pub(crate) fn notify_attachment_refused(&mut self, name: String, refusal: AttachmentRefusal) {
+        const KEY: &str = "attachment-refused";
+        const MAX_NAMED: usize = 3;
+
+        let is_showing = self
+            .notifications
+            .iter()
+            .any(|toast| toast.key.as_deref() == Some(KEY));
+        if !is_showing {
+            self.refused_attachments.clear();
+        }
+        self.refused_attachments.push(name);
+        let mut names: Vec<String> = self
+            .refused_attachments
+            .iter()
+            .take(MAX_NAMED)
+            .map(|name| format!("`{name}`"))
+            .collect();
+        if self.refused_attachments.len() > MAX_NAMED {
+            names.push(format!(
+                "{} more",
+                self.refused_attachments.len() - MAX_NAMED
+            ));
+        }
+        self.upsert_keyed_notification(
+            KEY,
+            NotificationLevel::Warning,
+            "Attachment Not Added",
+            format!(
+                "{} did not fit: with {}, {refusal}.",
+                names.join(", "),
+                self.active_provider.display_name()
+            ),
+            Some(default_toast_duration_ms(NotificationLevel::Warning)),
+        );
     }
 
     /// Number of times a stream delta had to scan a whole message to start its running token
@@ -6193,6 +6337,7 @@ impl ShaleUiState {
                 }
                 // A page belongs to the composer contents that asked for it, which Edit & Branch
                 // may have set aside or discarded while the page was loading.
+                let limits = self.active_request_limits();
                 match source_url {
                     Some(url) => {
                         if let Some(draft) = self
@@ -6201,13 +6346,20 @@ impl ShaleUiState {
                             .filter(|draft| draft.pending_url_fetches.contains(&url))
                         {
                             draft.pending_url_fetches.retain(|u| u != &url);
-                            draft.attachments.push(attachment);
+                            match limits.check_new_attachment(&draft.attachments, &attachment) {
+                                Ok(()) => draft.attachments.push(attachment),
+                                Err(refusal) => {
+                                    self.notify_attachment_refused(attachment.name, refusal);
+                                }
+                            }
                         } else if self.pending_url_fetches.contains(&url) {
                             self.pending_url_fetches.retain(|u| u != &url);
-                            self.composer_attachments.push(attachment);
+                            self.attach_to_composer(attachment);
                         }
                     }
-                    None => self.composer_attachments.push(attachment),
+                    None => {
+                        self.attach_to_composer(attachment);
+                    }
                 }
             }
             CoreEvent::ContextAttachmentFailed {
@@ -15175,6 +15327,103 @@ mod tests {
         }
         assert_eq!(staged(&state), ["draft", "slow"]);
         assert!(state.pending_url_fetches.is_empty());
+    }
+
+    fn test_image(name: &str, bytes: usize) -> Attachment {
+        Attachment {
+            id: AttachmentId::new(),
+            name: name.into(),
+            mime_type: "image/png".into(),
+            kind: AttachmentKind::Image,
+            size_bytes: bytes as u64,
+            path: None,
+            data_base64: Some("A".repeat(bytes.div_ceil(3) * 4)),
+        }
+    }
+
+    #[test]
+    fn images_over_the_request_limit_are_refused_with_one_notification() {
+        let mut state = ShaleUiState {
+            active_provider: ProviderKind::OpenRouter,
+            ..ShaleUiState::default()
+        };
+        for index in 0..150 {
+            let _ = state.apply_core_event(CoreEvent::ContextAttachmentReady {
+                window_id: state.window_id,
+                attachment: test_image(&format!("shot-{index}.png"), 30),
+                source_url: None,
+            });
+        }
+        assert_eq!(state.composer_attachments.len(), 100);
+        assert_eq!(state.notifications.len(), 1);
+        let message = &state.notifications[0].message;
+        assert!(message.contains("`shot-100.png`"), "{message}");
+        assert!(message.contains("47 more"), "{message}");
+        assert!(message.contains("at most 100 images"), "{message}");
+    }
+
+    #[test]
+    fn composer_warns_when_images_push_older_ones_out_of_the_request() {
+        let conversation = Conversation::new("Images");
+        let mut earlier = Message::user(conversation.id, None, "Look");
+        earlier.attachments = vec![test_image("old.png", 3_000_000); 4];
+        let earlier_id = earlier.id;
+        let mut tree = ConversationTree::new(conversation);
+        tree.insert_message(earlier).expect("message");
+        let mut state = ShaleUiState {
+            active_provider: ProviderKind::Google,
+            active_tree: Some(tree),
+            ..ShaleUiState::default()
+        };
+        state.rebuild_active_path_cache();
+        assert_eq!(state.composer_image_total(), None);
+
+        // A message without images also sends the earlier ones again.
+        state.active_provider = ProviderKind::OpenRouter;
+        let tree = state.active_tree.as_mut().expect("tree");
+        let mut many = Message::user(tree.conversation().id, Some(earlier_id), "More");
+        many.attachments = vec![test_image("small.png", 30); 100];
+        let many_id = tree.insert_message(many).expect("message");
+        state.rebuild_active_path_cache();
+        let total = state.composer_image_total().expect("a warning");
+        assert_eq!((total.count, total.is_over_limit), (0, true));
+        // An Arena session stays set after the user goes back to the chat.
+        let column = ArenaColumn::new(ProviderKind::OpenAi, "gpt-4.1", ModelParams::default());
+        state.arena_session = Some(ArenaSession::new("Compare", vec![column]).expect("session"));
+        assert_eq!(state.composer_image_total(), Some(total));
+        state.active_provider = ProviderKind::OpenAi;
+        assert_eq!(state.composer_image_total(), None);
+        // Only the images before an edited message are sent with it.
+        state.active_provider = ProviderKind::OpenRouter;
+        state.editing_message_id = Some(many_id);
+        assert_eq!(state.composer_image_total(), None);
+
+        state.active_provider = ProviderKind::Google;
+        assert!(state.attach_to_composer(test_image("new.png", 3_000_000)));
+        let total = state.composer_image_total().expect("an image");
+        assert_eq!((total.count, total.size_bytes), (1, 3_000_000));
+        assert!(
+            total.is_over_limit,
+            "20 MB of base64 with the earlier images"
+        );
+
+        // An edit replaces the earlier message, so its images are not sent next to the new ones.
+        state.editing_message_id = Some(earlier_id);
+        assert!(
+            !state
+                .composer_image_total()
+                .expect("an image")
+                .is_over_limit
+        );
+
+        state.editing_message_id = None;
+        state.active_provider = ProviderKind::OpenAi;
+        assert!(
+            !state
+                .composer_image_total()
+                .expect("an image")
+                .is_over_limit
+        );
     }
 
     #[test]

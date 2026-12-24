@@ -98,6 +98,16 @@ async fn follow_up_succeeds_in_a_conversation_with_rejected_images() {
     };
     let webp = encoded(image::ImageFormat::WebP);
     let small_png = encoded(image::ImageFormat::Png);
+    let wide_png = |width| {
+        let mut bytes = Vec::new();
+        image::DynamicImage::new_rgb8(width, 4)
+            .write_to(
+                &mut std::io::Cursor::new(&mut bytes),
+                image::ImageFormat::Png,
+            )
+            .expect("encode image");
+        bytes
+    };
     let small_jpeg = encoded(image::ImageFormat::Jpeg);
     let mut not_base64 = image("edited.png", "image/png", &small_png);
     not_base64.data_base64 = Some("iVBORw0KGgo*".into());
@@ -131,6 +141,8 @@ async fn follow_up_succeeds_in_a_conversation_with_rejected_images() {
         image("cut.jpg", "image/jpeg", &small_jpeg[..small_jpeg.len() / 2]),
         not_base64,
         without_data,
+        // Few bytes, but wider than the limit.
+        image("stored.png", "image/png", &wide_png(8_100)),
     ];
     store.insert_message(&stuck).expect("message");
     store
@@ -162,7 +174,7 @@ async fn follow_up_succeeds_in_a_conversation_with_rejected_images() {
             conversation_id: conversation.id,
             parent_id: Some(stuck.id),
             content: "Still there?".into(),
-            attachments: Vec::new(),
+            attachments: vec![image("pasted.png", "image/png", &wide_png(8_200))],
             provider_id: Some(provider.id),
             provider: ProviderKind::Anthropic,
             model_id: "claude-sonnet-4-5".into(),
@@ -174,18 +186,22 @@ async fn follow_up_succeeds_in_a_conversation_with_rejected_images() {
 
     let wait_for_result = async {
         let mut warning = None;
+        let mut smaller = Vec::new();
         loop {
             match events.recv().await.expect("engine event") {
                 CoreEvent::Notification { title, message, .. } if title == "Image Not Sent" => {
                     warning = Some(message);
                 }
+                CoreEvent::Notification { title, message, .. } if title == "Image Made Smaller" => {
+                    smaller.push(message);
+                }
                 CoreEvent::StreamError { error, .. } => panic!("stream failed: {error}"),
-                CoreEvent::StreamFinished { .. } => break warning,
+                CoreEvent::StreamFinished { .. } => break (warning, smaller),
                 _ => {}
             }
         }
     };
-    let (body, warning) = tokio::time::timeout(Duration::from_secs(60), async {
+    let (body, (warning, smaller)) = tokio::time::timeout(Duration::from_secs(60), async {
         tokio::join!(capture_one_request(listener), wait_for_result)
     })
     .await
@@ -199,6 +215,14 @@ async fn follow_up_succeeds_in_a_conversation_with_rejected_images() {
         }),
         "the user is told which images were left out"
     );
+    assert_eq!(
+        smaller,
+        [
+            "`pasted.png`, 8200 x 4 to 8000 x 4",
+            "`stored.png`, 8100 x 4 to 8000 x 4"
+        ],
+        "and which were made smaller, each once"
+    );
     let blocks: Vec<&serde_json::Value> = body["messages"]
         .as_array()
         .expect("messages")
@@ -207,12 +231,16 @@ async fn follow_up_succeeds_in_a_conversation_with_rejected_images() {
         .collect();
     let images: Vec<_> = blocks.iter().filter(|b| b["type"] == "image").collect();
     let media_types: Vec<_> = images.iter().map(|b| &b["source"]["media_type"]).collect();
-    assert_eq!(media_types, ["image/jpeg", "image/webp"]);
+    assert_eq!(
+        media_types,
+        ["image/jpeg", "image/webp", "image/jpeg", "image/jpeg"]
+    );
     for block in &images {
         let decoded = base64::engine::general_purpose::STANDARD
             .decode(block["source"]["data"].as_str().expect("data"))
             .expect("valid base64");
-        assert!(decoded.len() <= limits.max_bytes);
+        // The address is not that of Anthropic, so the lower limit of Amazon Bedrock applies.
+        assert!(decoded.len() <= shale_core::MAX_STORED_IMAGE_BYTES);
     }
     for name in left_out {
         let note = format!("[Image `{name}` was not sent");
