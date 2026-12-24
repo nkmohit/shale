@@ -11,6 +11,9 @@ use shale_providers::{UpdateChecker, UpdateStatus};
 use crate::cli::{APP_VERSION, acknowledge_startup_notice};
 use crate::hotkey::{HotkeyCommand, HotkeyReply};
 
+use super::preferences::{
+    edit_stored_preferences, read_preferences, reject_change_based_on_defaults, write_preferences,
+};
 use super::*;
 
 pub(super) async fn handle_select_preset(state: &Arc<EngineState>, preset_id: PresetId) {
@@ -95,23 +98,40 @@ pub(super) async fn handle_check_for_updates(state: &Arc<EngineState>) {
     }
 }
 
+/// Saves a full preferences snapshot sent by the UI.
+///
+/// `based_on_loaded` tells whether the stored preferences had been loaded when the UI sent
+/// the snapshot. If not, the snapshot is made of defaults plus one change, and saving it
+/// would wipe the stored settings, so the stored ones are (re)loaded instead.
+pub(super) async fn handle_save_preferences_snapshot(
+    state: &Arc<EngineState>,
+    preferences: AppPreferences,
+    based_on_loaded: bool,
+) {
+    if based_on_loaded {
+        handle_save_preferences(state, preferences).await;
+    } else {
+        reject_change_based_on_defaults(state).await;
+    }
+}
+
+/// Returns whether the preferences were saved. The user is told when they were not.
 pub(super) async fn handle_save_preferences(
     state: &Arc<EngineState>,
     mut preferences: AppPreferences,
-) {
+) -> bool {
     preferences.sanitize();
     let listed_by_ui = preferences.always_allow_tools.clone();
     state.bind_always_allow_preferences(&mut preferences);
     let store = Arc::clone(&state.store);
     let to_save = preferences.clone();
     let result = tokio::task::spawn_blocking(move || {
-        let previous_embeddings = store
-            .get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)
+        let previous_embeddings = read_preferences(&store)
             .ok()
             .flatten()
-            .unwrap_or_default()
-            .knowledge_embeddings;
-        store.set_setting_json(PREFERENCES_SETTING_KEY, &to_save)?;
+            .map(|decoded| decoded.preferences.knowledge_embeddings)
+            .unwrap_or_default();
+        write_preferences(&store, &to_save)?;
         Ok::<_, shale_store::StoreError>(previous_embeddings != to_save.knowledge_embeddings)
     })
     .await
@@ -130,6 +150,7 @@ pub(super) async fn handle_save_preferences(
                     s.emit_knowledge_folders_updated().await;
                 });
             }
+            return true;
         }
         Err(err) => {
             state.report_persistence_error("Failed to persist preferences", err);
@@ -142,6 +163,8 @@ pub(super) async fn handle_save_preferences(
             }
         }
     }
+    state.emit(CoreEvent::PreferencesNotSaved);
+    false
 }
 
 pub(super) async fn handle_save_preset(state: &Arc<EngineState>, preset: AssistantPreset) {
@@ -466,41 +489,17 @@ impl EngineState {
 /// startup, falling back to the default when none is saved or it is unreadable.
 #[must_use]
 pub fn persisted_quick_ask_shortcut(store: &Store) -> String {
-    let mut preferences = match store.get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY) {
-        Ok(saved) => saved.unwrap_or_default(),
-        Err(err) => {
-            tracing::warn!(
-                error = %err,
-                "failed to load the saved global Quick Ask shortcut; using the default"
-            );
-            AppPreferences::default()
-        }
-    };
-    preferences.sanitize();
-    preferences.global_quick_ask_shortcut
-}
-
-/// Saves `shortcut` as the Quick Ask preference and tells every window.
-async fn save_accepted_quick_ask_shortcut(state: &Arc<EngineState>, shortcut: String) {
-    let store = Arc::clone(&state.store);
-    match tokio::task::spawn_blocking(move || {
-        store.get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)
-    })
-    .await
-    {
-        Ok(Ok(saved)) => {
-            let mut preferences = saved.unwrap_or_else(|| state.current_preferences());
-            if preferences.global_quick_ask_shortcut != shortcut {
-                preferences.global_quick_ask_shortcut = shortcut;
-                handle_save_preferences(state, preferences).await;
-            }
-        }
-        // Saving now would replace every other preference with a default.
-        Ok(Err(err)) => {
-            state.report_persistence_error("Failed to save the global shortcut", err);
-        }
-        Err(err) => tracing::error!(error = %err, "load preferences panicked"),
-    }
+    let saved = read_preferences(store).unwrap_or_else(|err| {
+        tracing::warn!(
+            error = %err,
+            "failed to load the saved global Quick Ask shortcut; using the default"
+        );
+        None
+    });
+    saved
+        .map(|decoded| decoded.preferences)
+        .unwrap_or_default()
+        .global_quick_ask_shortcut
 }
 
 /// Forwards `command` to the app's hotkey daemon and broadcasts the resulting
@@ -545,7 +544,10 @@ pub(super) fn dispatch_hotkey_command(state: &Arc<EngineState>, command: HotkeyC
             let (saved_tx, saved_rx) = tokio::sync::oneshot::channel::<()>();
             let saver = Arc::clone(&s);
             s.enqueue_lane(LaneKey::Preferences, async move {
-                save_accepted_quick_ask_shortcut(&saver, shortcut).await;
+                edit_stored_preferences(&saver, |preferences| {
+                    preferences.global_quick_ask_shortcut = shortcut;
+                })
+                .await;
                 let _ = saved_tx.send(());
             });
             let _ = saved_rx.await;

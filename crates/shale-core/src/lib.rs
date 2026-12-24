@@ -73,13 +73,14 @@ pub use error::{CoreError, CoreResult};
 pub use events::{
     AppCommand, AppPreferences, ArenaTarget, AutoTitleMode, ConversationKnowledgeOverride,
     ConversationSummary, CoreEvent, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT,
-    DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS, DiscoveredRuntimeSummary, ExportFormat, ExternalAppKind,
-    GlobalHotkeyState, GlobalHotkeyStatus, ImportSummary, IndexedFileEntry, KnowledgeCitation,
-    KnowledgeEmbeddingConfig, KnowledgeFileStatus, KnowledgeFolderProposal, KnowledgeFolderSummary,
-    KnowledgeIndexReport, KnowledgeIndexRun, KnowledgeIndexState, KnowledgePreviewHit,
-    KnowledgeSkipReason, KnowledgeSkippedFile, MAX_RESPONSE_HEADER_TIMEOUT_SECS,
-    MIN_RESPONSE_HEADER_TIMEOUT_SECS, NotificationDuration, NotificationLevel, SearchIndexStatus,
-    SendMode, TokenMeasurement, ToolRefusal, UpdateCheckStatus,
+    DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS, DecodedPreferences, DiscoveredRuntimeSummary,
+    ExportFormat, ExternalAppKind, GlobalHotkeyState, GlobalHotkeyStatus, ImportSummary,
+    IndexedFileEntry, KnowledgeCitation, KnowledgeEmbeddingConfig, KnowledgeFileStatus,
+    KnowledgeFolderProposal, KnowledgeFolderSummary, KnowledgeIndexReport, KnowledgeIndexRun,
+    KnowledgeIndexState, KnowledgePreviewHit, KnowledgeSkipReason, KnowledgeSkippedFile,
+    MAX_RESPONSE_HEADER_TIMEOUT_SECS, MIN_RESPONSE_HEADER_TIMEOUT_SECS, NotificationDuration,
+    NotificationLevel, SearchIndexStatus, SendMode, TokenMeasurement, ToolRefusal,
+    UpdateCheckStatus,
 };
 pub use filename::{ascii_fallback_file_name, export_filename_stem, portable_file_name};
 pub use hidden_text::{is_invisible_char, strip_invisible_chars};
@@ -1109,6 +1110,148 @@ mod tests {
         let roundtrip: AppPreferences =
             serde_json::from_str(&roundtrip_json).expect("deserialize roundtrip");
         assert_eq!(prefs, roundtrip);
+    }
+
+    #[test]
+    fn decode_stored_preferences_keeps_readable_fields_next_to_unreadable_ones() {
+        for (bad_field, bad_value) in [
+            ("active_provider", json!("some_future_provider")),
+            ("auto_title_mode", json!("future_mode")),
+            ("send_mode", json!("future_send_mode")),
+            ("line_height", json!(null)),
+        ] {
+            let mut blob = json!({
+                "is_dark": false,
+                "monthly_budget_usd": 500.0,
+                "always_allow_tools": ["s::t"],
+                "active_model_id": "my-model",
+            });
+            blob[bad_field] = bad_value;
+            let decoded = AppPreferences::decode_stored(&blob.to_string());
+            assert_eq!(decoded.unreadable_fields, vec![bad_field.to_owned()]);
+            let expected = AppPreferences {
+                is_dark: false,
+                monthly_budget_usd: 500.0,
+                always_allow_tools: vec!["s::t".into()],
+                active_model_id: "my-model".into(),
+                ..AppPreferences::default()
+            };
+            assert_eq!(decoded.preferences, expected, "bad field {bad_field}");
+        }
+
+        let decoded = AppPreferences::decode_stored(
+            r#"{"monthly_budget_usd": null, "always_allow_tools": ["s::t"]}"#,
+        );
+        assert_eq!(decoded.unreadable_fields, vec!["monthly_budget_usd"]);
+        assert_eq!(decoded.preferences.always_allow_tools, vec!["s::t"]);
+    }
+
+    #[test]
+    fn decode_stored_preferences_recovers_inside_nested_settings() {
+        let decoded = AppPreferences::decode_stored(
+            &json!({
+                "model_params": {
+                    "temperature": null,
+                    "reasoning_effort": "extreme",
+                    "system_prompt": "Be brief."
+                },
+                "knowledge_embeddings": { "enabled": "yes", "model": "nomic-embed-text" }
+            })
+            .to_string(),
+        );
+        assert_eq!(
+            decoded.unreadable_fields,
+            vec![
+                "knowledge_embeddings.enabled",
+                "model_params.reasoning_effort"
+            ]
+        );
+        let params = &decoded.preferences.model_params;
+        assert_eq!(params.system_prompt.as_deref(), Some("Be brief."));
+        assert_eq!(params.temperature, None);
+        assert_eq!(params.reasoning_effort, None);
+        let embeddings = &decoded.preferences.knowledge_embeddings;
+        assert_eq!(embeddings.model, "nomic-embed-text");
+        assert!(!embeddings.enabled);
+    }
+
+    #[test]
+    fn decode_stored_preferences_fails_closed_for_guarded_settings() {
+        let decoded = AppPreferences::decode_stored(
+            r#"{
+                "always_allow_tools": ["s::t", {"key": "s::u", "until": "tomorrow"}],
+                "confirm_over_budget_send": "always",
+                "knowledge_rag_enabled": "ask",
+                "monthly_budget_usd": 500.0
+            }"#,
+        );
+        assert!(decoded.preferences.always_allow_tools.is_empty());
+        assert!(decoded.preferences.confirm_over_budget_send);
+        assert!(!decoded.preferences.knowledge_rag_enabled);
+        assert!((decoded.preferences.monthly_budget_usd - 500.0).abs() < 1e-9);
+
+        // A duplicated key is ambiguous even though each value is readable.
+        let duplicated = AppPreferences::decode_stored(
+            r#"{"always_allow_tools": [], "is_dark": false, "always_allow_tools": ["s::t"]}"#,
+        );
+        assert!(duplicated.preferences.always_allow_tools.is_empty());
+        assert!(!duplicated.preferences.is_dark);
+        assert!(!duplicated.unreadable_fields.is_empty());
+
+        for raw in ["", "{\"is_dark\": fal", "[]", "null"] {
+            let decoded = AppPreferences::decode_stored(raw);
+            assert!(!decoded.unreadable_fields.is_empty(), "blob {raw:?}");
+            assert!(decoded.preferences.always_allow_tools.is_empty());
+            assert!(decoded.preferences.confirm_over_budget_send);
+        }
+    }
+
+    #[test]
+    fn apply_changes_keeps_every_setting_that_did_not_change() {
+        let before = AppPreferences::default();
+        let mut after = before.clone();
+        after.reduced_motion = true;
+        after.model_params.temperature = None;
+        after.active_model_id = "another-model".into();
+        after.active_theme_name = "Tokyo Night".into();
+        after.always_allow_tools = vec!["other::tool".into()];
+
+        let mut stored = AppPreferences {
+            monthly_budget_usd: 500.0,
+            is_dark: false,
+            active_provider_id: Some(ProviderId::new()),
+            active_provider: ProviderKind::Ollama,
+            always_allow_tools: vec!["s::t".into()],
+            ..AppPreferences::default()
+        };
+        stored.model_params.system_prompt = Some("Be brief.".into());
+        let mut expected = stored.clone();
+        stored.apply_changes(&before, &after);
+
+        expected.reduced_motion = true;
+        expected.model_params.temperature = None;
+        // The model belongs to its provider, and the theme to its brightness.
+        expected.active_provider_id = before.active_provider_id;
+        expected.active_provider = before.active_provider;
+        expected.active_model_id = "another-model".into();
+        expected.active_theme_name = "Tokyo Night".into();
+        expected.is_dark = before.is_dark;
+        assert_eq!(stored, expected);
+    }
+
+    #[test]
+    fn decode_stored_preferences_reports_nothing_for_a_clean_blob() {
+        let prefs = AppPreferences {
+            monthly_budget_usd: 42.0,
+            always_allow_tools: vec!["s::t".into()],
+            ..AppPreferences::default()
+        };
+        let decoded = AppPreferences::decode_stored(&serde_json::to_string(&prefs).unwrap());
+        assert_eq!(decoded.preferences, prefs);
+        assert!(decoded.unreadable_fields.is_empty());
+        // Unknown fields written by a newer build are not damage.
+        let newer = AppPreferences::decode_stored(r#"{"future_setting": 1}"#);
+        assert!(newer.unreadable_fields.is_empty());
     }
 
     #[test]

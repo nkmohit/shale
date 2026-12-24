@@ -2,8 +2,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use shale_core::{
-    AppPreferences, CoreEvent, DiscoveredRuntimeSummary, ModelInfo, NotificationLevel, PresetId,
-    ProviderId, ProviderKind, SearchIndexStatus,
+    CoreEvent, DiscoveredRuntimeSummary, ModelInfo, NotificationLevel, PresetId, ProviderId,
+    ProviderKind, SearchIndexStatus,
 };
 use shale_providers::detect_local_servers;
 use tokio::sync::{mpsc, oneshot, watch};
@@ -13,6 +13,7 @@ use super::conversations::handle_select_conversation;
 use super::dispatch::dispatch_command;
 use super::knowledge::resume_interrupted_indexing;
 use super::mcp::reconcile_saved_always_allow;
+use super::preferences::{load_preferences, send_preferences_to_new_window};
 use super::*;
 
 pub(super) async fn run_engine_loop(
@@ -198,37 +199,9 @@ pub(super) fn spawn_bootstrap(
             if !wait_for_bootstrap_signal(&mut ready_rx, &pref_state.shutdown).await {
                 return;
             }
-            let store = Arc::clone(&pref_state.store);
-            match tokio::task::spawn_blocking(move || {
-                store.get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)
-            })
-            .await
-            {
-                Ok(Ok(opt_prefs)) => {
-                    let mut prefs = opt_prefs.unwrap_or_default();
-                    prefs.sanitize();
-                    if let Ok(mut saved) = pref_state.saved_always_allow.lock() {
-                        *saved = SavedAlwaysAllow::from_preferences(&prefs);
-                    }
-                    pref_state.set_cached_preferences(&prefs);
-                    pref_state.emit(CoreEvent::PreferencesLoaded { preferences: prefs });
-                }
-                Ok(Err(err)) => {
-                    tracing::warn!(
-                        error = %err,
-                        "failed to load AppPreferences during bootstrap; using defaults"
-                    );
-                    pref_state.emit(CoreEvent::PreferencesLoaded {
-                        preferences: AppPreferences::default(),
-                    });
-                }
-                Err(err) => {
-                    tracing::error!(
-                        error = %err,
-                        "blocking task panicked while loading AppPreferences"
-                    );
-                }
-            }
+            // After a failed load the windows keep the defaults they start with. Sending them
+            // defaults as loaded preferences would let them save those over the stored ones.
+            load_preferences(&pref_state).await;
         });
     }
 
@@ -546,6 +519,26 @@ async fn reindex_unspaced_text(state: &Arc<EngineState>) {
 }
 
 pub(super) fn dispatch_sync_window_state(state: &Arc<EngineState>) {
+    // On the Preferences lane, so that a change made in the new window meanwhile cannot be
+    // followed by an event that still shows the older settings.
+    let preference_state = Arc::clone(state);
+    state.enqueue_lane(LaneKey::Preferences, async move {
+        // Themes go first: the preferences may name an imported theme as active.
+        let store = Arc::clone(&preference_state.store);
+        match tokio::task::spawn_blocking(move || super::themes::read_imported_themes(&store)).await
+        {
+            Ok(Ok(themes)) if !themes.is_empty() => {
+                preference_state.emit(CoreEvent::ThemesImported { themes });
+            }
+            Ok(Ok(_)) => {}
+            Ok(Err(err)) => {
+                tracing::warn!(error = %err, "failed to load imported themes for a new window");
+            }
+            Err(err) => tracing::error!(error = %err, "loading imported themes panicked"),
+        }
+        send_preferences_to_new_window(&preference_state).await;
+    });
+
     let s = Arc::clone(state);
     tokio::spawn(async move {
         if s.shutdown.is_cancelled() {
@@ -558,41 +551,22 @@ pub(super) fn dispatch_sync_window_state(state: &Arc<EngineState>) {
             let restore_prepared = store.path().is_some_and(shale_store::is_restore_prepared);
             let conversations = store.list_conversations().unwrap_or_default();
             let folders = store.list_folders().unwrap_or_default();
-            let preferences = store
-                .get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)
-                .ok()
-                .flatten()
-                .unwrap_or_default();
             let presets = store.list_presets().unwrap_or_default();
             let active_preset_id = store
                 .get_setting(ACTIVE_PRESET_SETTING_KEY)
                 .ok()
                 .flatten()
                 .and_then(|raw| raw.parse::<PresetId>().ok());
-            let themes = super::themes::read_imported_themes(&store).unwrap_or_else(|err| {
-                tracing::warn!(error = %err, "failed to load imported themes for a new window");
-                Vec::new()
-            });
             (
                 conversations,
                 folders,
-                preferences,
                 presets,
                 active_preset_id,
-                themes,
                 restore_prepared,
             )
         })
         .await;
-        if let Ok((
-            conversations,
-            folders,
-            mut preferences,
-            presets,
-            active_preset_id,
-            themes,
-            restore_prepared,
-        )) = snapshot
+        if let Ok((conversations, folders, presets, active_preset_id, restore_prepared)) = snapshot
         {
             if s.shutdown.is_cancelled() {
                 return;
@@ -601,19 +575,10 @@ pub(super) fn dispatch_sync_window_state(state: &Arc<EngineState>) {
             if restore_prepared {
                 s.emit(CoreEvent::DatabaseRestoreChanged { prepared: true });
             }
-            // The disk may still list a grant whose removal could not be saved, and
-            // every window would then show that tool as allowed.
-            preferences.always_allow_tools = s.saved_always_allow().into_keys();
-            preferences.sanitize();
             s.emit(CoreEvent::ConversationsLoaded {
                 conversations,
                 folders,
             });
-            // Themes go first: the preferences may name an imported theme as active.
-            if !themes.is_empty() {
-                s.emit(CoreEvent::ThemesImported { themes });
-            }
-            s.emit(CoreEvent::PreferencesLoaded { preferences });
             s.emit(CoreEvent::PresetsUpdated {
                 presets,
                 active_preset_id,

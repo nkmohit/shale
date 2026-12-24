@@ -204,3 +204,15 @@ async fn rejected_rebind_is_not_saved_and_the_working_shortcut_survives_restart(
     restarted.start_inline_with_factory(move || Box::new(backend));
     assert!(controller.simulate_shortcut_press(parse_shortcut("Ctrl+Alt+K").unwrap(), None));
 }
+
+#[test]
+fn saved_shortcut_survives_another_unreadable_preference() {
+    let store = Store::open_in_memory(Arc::new(MemorySecretStore::new())).unwrap();
+    store
+        .set_setting(
+            "ui.preferences.v1",
+            r#"{"active_provider":"some_future_provider","global_quick_ask_shortcut":"Ctrl+Alt+K"}"#,
+        )
+        .unwrap();
+    assert_eq!(persisted_quick_ask_shortcut(&store), "Ctrl+Alt+K");
+}

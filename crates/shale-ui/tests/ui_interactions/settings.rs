@@ -380,6 +380,150 @@ fn knowledge_sources_drawer_provider_presets_update_check_and_copy_plain(cx: &mu
     );
 }
 
+/// Until the engine sends the stored preferences, a window shows defaults. It must send only
+/// what the user changed, because the rest would overwrite the stored settings.
+#[gpui_kit::test]
+fn preferences_changed_before_hydration_are_sent_as_single_changes(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.multi_window_scoped = true;
+    // What the demo state itself differs in is not a change made by the user.
+    state.preference_states_before_hydration = vec![state.to_preferences()];
+    let (handle, view, commands) = mount_window(cx, state);
+    let original = shale_core::AppPreferences {
+        monthly_budget_usd: 500.0,
+        confirm_over_budget_send: true,
+        sidebar_collapsed: true,
+        always_allow_tools: vec!["s::t".into()],
+        ..shale_core::AppPreferences::default()
+    };
+    // The commands are applied to these, as the engine does with the stored preferences.
+    let mut stored = original.clone();
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("toggle-sidebar", cx);
+        window.click("toggle-sidebar", cx);
+        window.render_frame(cx);
+        window.click("sidebar-settings", cx);
+        window.click("settings-nav-Usage & Cost", cx);
+        window.click("cost-threshold-90", cx);
+        // The engine refused all of them, so the user makes the last change again.
+        window.click("cost-threshold-90", cx);
+
+        let mut changes = Vec::new();
+        for command in commands.lock().unwrap().drain(..) {
+            match command {
+                AppCommand::SavePreferenceChanges { states } => changes.push(states),
+                AppCommand::SavePreferences { .. } | AppCommand::UpdateMonthlyBudget { .. } => {
+                    panic!("defaults must not be sent as the user's settings")
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(changes.len(), 4);
+        // Only the last command is applied, twice, because repeating it must do no harm.
+        let last = changes.last().unwrap();
+        for step in last.windows(2).chain(last.windows(2)) {
+            stored.apply_changes(&step[0], &step[1]);
+        }
+        assert_eq!(
+            stored,
+            shale_core::AppPreferences {
+                budget_warning_pct: 90.0,
+                // Toggling back is a change too, although it ends at the default.
+                sidebar_collapsed: false,
+                ..original.clone()
+            }
+        );
+
+        view.update(cx, |view, cx| {
+            view.apply_core_event(
+                shale_core::CoreEvent::PreferencesLoaded {
+                    preferences: stored.clone(),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        window.click("cost-threshold-75", cx);
+        assert!(commands.lock().unwrap().iter().any(|command| matches!(
+            command,
+            AppCommand::UpdateMonthlyBudget { monthly_budget_usd, confirm_over_budget: Some(true), .. }
+                if (monthly_budget_usd - 500.0).abs() < 1e-9
+        )));
+    })
+    .unwrap();
+}
+
+/// "Budget updated" is shown once the engine confirms the save. After a refused save the window
+/// shows the stored budget, and the same change can be made again.
+#[gpui_kit::test]
+fn budget_is_reported_as_updated_only_after_the_save_was_confirmed(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.multi_window_scoped = true;
+    let (handle, view, commands) = mount_window(cx, state);
+    let with_budget = |monthly_budget_usd| shale_core::AppPreferences {
+        monthly_budget_usd,
+        ..shale_core::AppPreferences::default()
+    };
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let send = |event: shale_core::CoreEvent,
+                    window: &mut gpui_kit::Window,
+                    cx: &mut gpui_kit::App| {
+            view.update(cx, |view, cx| view.apply_core_event(event, window, cx));
+            window.render_frame(cx);
+        };
+        let loaded = |budget| shale_core::CoreEvent::PreferencesLoaded {
+            preferences: with_budget(budget),
+        };
+        let reported = |cx: &gpui_kit::App| {
+            let state = view.read(cx).state();
+            state
+                .notifications
+                .iter()
+                .any(|toast| toast.title == "Budget updated")
+        };
+        window.render_frame(cx);
+        send(loaded(300.0), window, cx);
+        window.click("sidebar-settings", cx);
+        window.click("settings-nav-Usage & Cost", cx);
+        window.render_frame(cx);
+        let budget_input = view.read(cx).monthly_budget_input().clone();
+        let save_600 = |window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
+            commands.lock().unwrap().clear();
+            budget_input.update(cx, |input, cx| input.set_value("600", window, cx));
+            window.render_frame(cx);
+            window.click("cost-monthly-budget-save", cx);
+            window.render_frame(cx);
+            commands.lock().unwrap().iter().any(|command| {
+                matches!(
+                    command,
+                    AppCommand::UpdateMonthlyBudget { monthly_budget_usd, .. }
+                        if (monthly_budget_usd - 600.0).abs() < 1e-9
+                )
+            })
+        };
+
+        // Refused: the engine answers with the stored budget.
+        assert!(save_600(window, cx));
+        assert!(!reported(cx));
+        send(shale_core::CoreEvent::PreferencesNotSaved, window, cx);
+        send(loaded(300.0), window, cx);
+        assert!(!reported(cx));
+        assert_eq!(budget_input.read(cx).value().as_ref(), "300.00");
+
+        // Repeated: settings sent before the save do not confirm it.
+        assert!(save_600(window, cx));
+        send(loaded(300.0), window, cx);
+        assert!(!reported(cx));
+        send(loaded(600.0), window, cx);
+        assert!(reported(cx));
+    })
+    .unwrap();
+}
+
 #[gpui_kit::test]
 fn persisted_preferences_emit_save_and_hydrate_without_feedback_loop(cx: &mut TestAppContext) {
     let (handle, view, commands) = mount_window(cx, demo_showcase_state());

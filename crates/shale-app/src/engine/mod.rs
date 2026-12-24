@@ -23,6 +23,7 @@ mod knowledge;
 mod mcp;
 mod mcp_context;
 mod models;
+mod preferences;
 mod providers;
 mod quick_ask;
 mod request_tokens;
@@ -167,9 +168,6 @@ const ACTIVE_PRESET_SETTING_KEY: &str = "ui.active_preset_id";
 
 /// Key in `app_settings` storing user-imported Zed themes.
 const IMPORTED_THEMES_SETTING_KEY: &str = "ui.imported_themes_json";
-
-/// Key in `app_settings` storing versioned user workspace preferences.
-const PREFERENCES_SETTING_KEY: &str = "ui.preferences.v1";
 
 /// Prefix of the keys in `app_settings` storing which models of a provider accept images.
 /// The provider id follows.
@@ -610,6 +608,9 @@ struct EngineState {
     /// of the data they were read from. An edited message can keep the id of a shrunk image.
     image_sizes: Mutex<HashMap<shale_core::AttachmentId, (usize, Option<shale_core::ImageSize>)>>,
     preferences: Mutex<AppPreferences>,
+    /// Set once the stored preferences were read. Until then the caches above hold defaults
+    /// and no window can know the stored values, so nothing may replace the stored blob.
+    preferences_loaded: AtomicBool,
     manually_renamed_conversations: Mutex<HashSet<ConversationId>>,
     /// Requested message deletions that have not been answered yet. Events about them are
     /// emitted while this is locked, so a repeated announcement cannot follow the answer.
@@ -723,6 +724,7 @@ impl ShaleEngine {
             pending_always_allow_revocations: Mutex::new(HashMap::new()),
             image_sizes: Mutex::new(HashMap::new()),
             preferences: Mutex::new(AppPreferences::default()),
+            preferences_loaded: AtomicBool::new(false),
             manually_renamed_conversations: Mutex::new(HashSet::new()),
             pending_message_deletions: Mutex::new(HashSet::new()),
             deleted_messages: Mutex::new(HashSet::new()),

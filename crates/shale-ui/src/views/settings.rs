@@ -2811,11 +2811,7 @@ impl ShaleRootView {
                     let btn = if active { btn.primary() } else { btn.outline() };
                     btn.on_click(cx.listener(move |this, _, _, cx| {
                         this.state.budget_warning_pct = pct;
-                        this.emit_command(AppCommand::UpdateMonthlyBudget {
-                            monthly_budget_usd: this.state.monthly_budget_usd,
-                            warning_pct: Some(pct),
-                            confirm_over_budget: Some(this.state.confirm_over_budget_send),
-                        });
+                        this.persist_budget();
                         cx.notify();
                     }))
                 };
@@ -2881,25 +2877,9 @@ impl ShaleRootView {
                                                     && parsed >= 0.0
                                                 {
                                                     this.state.monthly_budget_usd = parsed;
-                                                    this.emit_command(
-                                                        AppCommand::UpdateMonthlyBudget {
-                                                            monthly_budget_usd: parsed,
-                                                            warning_pct: Some(
-                                                                this.state.budget_warning_pct,
-                                                            ),
-                                                            confirm_over_budget: Some(
-                                                                this.state.confirm_over_budget_send,
-                                                            ),
-                                                        },
-                                                    );
-                                                    this.state.push_notification(
-                                                        NotificationLevel::Success,
-                                                        "Budget updated",
-                                                        format!(
-                                                            "Monthly budget set to {}",
-                                                            format_usd(parsed)
-                                                        ),
-                                                    );
+                                                    this.state.budget_awaiting_confirmation =
+                                                        Some(parsed);
+                                                    this.persist_budget();
                                                     cx.notify();
                                                 }
                                             })),
@@ -2963,11 +2943,7 @@ impl ShaleRootView {
                                         if !*checked {
                                             this.state.clear_over_budget_confirms();
                                         }
-                                        this.emit_command(AppCommand::UpdateMonthlyBudget {
-                                            monthly_budget_usd: this.state.monthly_budget_usd,
-                                            warning_pct: Some(this.state.budget_warning_pct),
-                                            confirm_over_budget: Some(*checked),
-                                        });
+                                        this.persist_budget();
                                         cx.notify();
                                     })),
                             ),

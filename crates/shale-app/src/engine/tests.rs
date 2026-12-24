@@ -4,6 +4,7 @@ use super::conversations::{
     handle_fork_conversation, handle_reveal_message, handle_select_branch_node,
     handle_select_conversation, handle_switch_branch,
 };
+use super::costs::handle_update_monthly_budget;
 use super::dispatch::dispatch_command;
 use super::import_export::{
     handle_import_auto, handle_import_default_external_config, resolve_export_path,
@@ -12,6 +13,10 @@ use super::import_export::{
 use super::mcp::{
     handle_save_mcp_server, handle_set_tool_always_allow, reconcile_saved_always_allow,
     saved_grant_fingerprint, settle_saved_always_allow_for_tool,
+};
+use super::preferences::{
+    PREFERENCES_SETTING_KEY, UNREADABLE_PREFERENCES_BACKUP_KEY, load_preferences, read_preferences,
+    write_preferences,
 };
 use super::providers::{
     ProviderCacheKey, handle_install_provider_preset, resolve_env_api_key_with,
@@ -22,7 +27,7 @@ use super::resume::{ResumedReply, RunUsage, TurnProgress};
 use super::scheduler::BackgroundTaskCancel;
 use super::settings::{
     handle_delete_prompt_template, handle_record_prompt_template_use, handle_save_preferences,
-    handle_save_prompt_template,
+    handle_save_preferences_snapshot, handle_save_prompt_template,
 };
 use super::streaming::ActiveStreamGuard;
 use super::titles::{
@@ -42,7 +47,6 @@ use shale_core::{
     ToolCallRecord, WindowId,
 };
 use shale_store::repo::TitleOrigin;
-use std::sync::atomic::AtomicBool;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
@@ -273,6 +277,7 @@ fn test_engine_state_with_store(
         pending_always_allow_revocations: Mutex::new(HashMap::new()),
         image_sizes: Mutex::new(HashMap::new()),
         preferences: Mutex::new(AppPreferences::default()),
+        preferences_loaded: AtomicBool::new(false),
         manually_renamed_conversations: Mutex::new(HashSet::new()),
         pending_message_deletions: Mutex::new(HashSet::new()),
         deleted_messages: Mutex::new(HashSet::new()),
@@ -1217,6 +1222,386 @@ async fn deleting_a_source_message_replaces_a_model_written_title_and_blocks_a_l
     assert_eq!(stored_title(&state, conv_id), "Plan a garden");
 }
 
+/// A stored blob with one value from a newer build next to settings worth keeping.
+const PARTLY_UNREADABLE_PREFERENCES: &str = r#"{"is_dark":false,"monthly_budget_usd":500.0,"always_allow_tools":["s::t"],"active_provider":"some_future_provider"}"#;
+
+fn dispatch_from_main_window(state: &Arc<EngineState>, command: AppCommand) {
+    let window_id = None;
+    dispatch_command(state, WindowCommand { window_id, command });
+}
+
+fn drain_events(rx: &mut mpsc::UnboundedReceiver<CoreEvent>) -> Vec<CoreEvent> {
+    std::iter::from_fn(|| rx.try_recv().ok()).collect()
+}
+
+fn loaded_preferences(events: &[CoreEvent]) -> Option<&AppPreferences> {
+    events.iter().rev().find_map(|ev| match ev {
+        CoreEvent::PreferencesLoaded { preferences } => Some(preferences),
+        _ => None,
+    })
+}
+
+fn has_warning(events: &[CoreEvent], expected_title: &str) -> bool {
+    events.iter().any(|ev| {
+        matches!(ev, CoreEvent::Notification { level: NotificationLevel::Warning, title, .. }
+            if title == expected_title)
+    })
+}
+
+#[tokio::test]
+async fn partly_unreadable_preferences_are_recovered_and_backed_up_before_replacement() {
+    let (state, mut event_rx) = test_engine_state();
+    let stored = |key: &str| state.store.get_setting(key).expect("read setting");
+    state
+        .store
+        .set_setting(PREFERENCES_SETTING_KEY, PARTLY_UNREADABLE_PREFERENCES)
+        .expect("seed preferences");
+
+    assert!(load_preferences(&state).await);
+    let events = drain_events(&mut event_rx);
+    let mut prefs = loaded_preferences(&events).expect("loaded").clone();
+    assert!((prefs.monthly_budget_usd - 500.0).abs() < 1e-9);
+    assert_eq!(prefs.always_allow_tools, vec!["s::t"]);
+    assert!(!prefs.is_dark);
+    assert!(has_warning(&events, "Some Settings Could Not Be Read"));
+    assert!((state.current_preferences().monthly_budget_usd - 500.0).abs() < 1e-9);
+
+    // Loading alone changes nothing on disk.
+    assert_eq!(
+        stored(PREFERENCES_SETTING_KEY).as_deref(),
+        Some(PARTLY_UNREADABLE_PREFERENCES)
+    );
+    assert_eq!(stored(UNREADABLE_PREFERENCES_BACKUP_KEY), None);
+
+    // The first edit replaces the blob and keeps the original; the next one leaves it alone.
+    for collapsed in [true, false] {
+        prefs.sidebar_collapsed = collapsed;
+        handle_save_preferences_snapshot(&state, prefs.clone(), true).await;
+        let saved = read_preferences(&state.store).unwrap().expect("saved");
+        assert!(saved.unreadable_fields.is_empty());
+        assert_eq!(saved.preferences, prefs);
+        assert_eq!(
+            stored(UNREADABLE_PREFERENCES_BACKUP_KEY).as_deref(),
+            Some(PARTLY_UNREADABLE_PREFERENCES)
+        );
+    }
+}
+
+#[tokio::test]
+async fn tool_grant_update_keeps_other_settings_of_a_partly_unreadable_blob() {
+    let (state, _event_rx) = test_engine_state();
+    state
+        .store
+        .set_setting(PREFERENCES_SETTING_KEY, PARTLY_UNREADABLE_PREFERENCES)
+        .expect("seed preferences");
+    state
+        .mcp
+        .upsert_server(shale_core::McpServerConfig {
+            id: "s".into(),
+            name: "s".into(),
+            transport: shale_core::McpTransport::Stdio {
+                command: "unused".into(),
+                args: Vec::new(),
+                env: Default::default(),
+            },
+            enabled: false,
+            tool_timeout_secs: None,
+        })
+        .await;
+
+    handle_set_tool_always_allow(&state, "s".into(), "t".into(), false).await;
+
+    let saved = read_preferences(&state.store).unwrap().expect("saved");
+    assert!(saved.preferences.always_allow_tools.is_empty());
+    assert!((saved.preferences.monthly_budget_usd - 500.0).abs() < 1e-9);
+    assert_eq!(
+        state
+            .store
+            .get_setting(UNREADABLE_PREFERENCES_BACKUP_KEY)
+            .unwrap()
+            .as_deref(),
+        Some(PARTLY_UNREADABLE_PREFERENCES)
+    );
+}
+
+#[tokio::test]
+async fn preferences_are_not_overwritten_before_they_were_loaded() {
+    let (state, mut event_rx) = test_engine_state();
+    let original = AppPreferences {
+        monthly_budget_usd: 500.0,
+        always_allow_tools: vec!["s::t".into()],
+        ..AppPreferences::default()
+    };
+    write_preferences(&state.store, &original).expect("seed preferences");
+
+    // The UI toggled something while it still showed defaults.
+    let from_defaults = AppPreferences {
+        sidebar_collapsed: true,
+        ..AppPreferences::default()
+    };
+    handle_save_preferences_snapshot(&state, from_defaults, false).await;
+    let saved = read_preferences(&state.store).unwrap().expect("saved");
+    assert_eq!(saved.preferences, original);
+    let events = drain_events(&mut event_rx);
+    assert_eq!(loaded_preferences(&events), Some(&original));
+    assert!(has_warning(&events, "Setting Not Saved"));
+}
+
+#[tokio::test]
+async fn budget_update_before_the_load_edits_the_stored_preferences() {
+    let (state, _event_rx) = test_engine_state();
+    let original = AppPreferences {
+        always_allow_tools: vec!["s::t".into()],
+        ..AppPreferences::default()
+    };
+    write_preferences(&state.store, &original).expect("seed preferences");
+
+    handle_update_monthly_budget(&state, 75.0, None, None).await;
+    let saved = read_preferences(&state.store).unwrap().expect("saved");
+    assert_eq!(
+        saved.preferences,
+        AppPreferences {
+            monthly_budget_usd: 75.0,
+            ..original
+        }
+    );
+}
+
+/// Waits until the work queued on the Preferences lane so far is done.
+async fn finish_preferences_lane(state: &Arc<EngineState>) {
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    state.enqueue_lane(LaneKey::Preferences, async move {
+        let _ = done_tx.send(());
+    });
+    tokio::time::timeout(Duration::from_secs(10), done_rx)
+        .await
+        .expect("preferences lane is stuck")
+        .expect("preferences lane dropped the task");
+}
+
+/// The budget controls send all three budget settings, so before the load two of them are
+/// defaults that the user never chose.
+#[tokio::test]
+async fn budget_command_before_the_load_does_not_save_the_defaults_it_carries() {
+    let (state, mut event_rx) = test_engine_state();
+    let original = AppPreferences {
+        monthly_budget_usd: 500.0,
+        confirm_over_budget_send: true,
+        ..AppPreferences::default()
+    };
+    write_preferences(&state.store, &original).expect("seed preferences");
+    let update = || AppCommand::UpdateMonthlyBudget {
+        monthly_budget_usd: 25.0,
+        warning_pct: Some(90.0),
+        confirm_over_budget: Some(false),
+    };
+
+    dispatch_from_main_window(&state, update());
+    finish_preferences_lane(&state).await;
+    let saved = read_preferences(&state.store).unwrap().expect("saved");
+    assert_eq!(saved.preferences, original);
+    let events = drain_events(&mut event_rx);
+    assert_eq!(loaded_preferences(&events), Some(&original));
+    assert!(has_warning(&events, "Setting Not Saved"));
+
+    // Now the windows know the stored values, so the same command is what the user means.
+    dispatch_from_main_window(&state, update());
+    finish_preferences_lane(&state).await;
+    let saved = read_preferences(&state.store).unwrap().expect("saved");
+    assert!((saved.preferences.monthly_budget_usd - 25.0).abs() < 1e-9);
+    assert!(!saved.preferences.confirm_over_budget_send);
+}
+
+#[tokio::test]
+async fn preference_change_in_a_window_without_the_stored_settings_changes_only_itself() {
+    let (state, mut event_rx) = test_engine_state();
+    let original = AppPreferences {
+        monthly_budget_usd: 500.0,
+        confirm_over_budget_send: true,
+        always_allow_tools: vec!["s::t".into()],
+        ..AppPreferences::default()
+    };
+    write_preferences(&state.store, &original).expect("seed preferences");
+    assert!(load_preferences(&state).await);
+
+    // A second window opens and its sidebar is toggled before it is told the settings.
+    let defaults = AppPreferences::default();
+    dispatch_from_main_window(
+        &state,
+        AppCommand::SavePreferenceChanges {
+            states: vec![
+                defaults.clone(),
+                AppPreferences {
+                    sidebar_collapsed: !defaults.sidebar_collapsed,
+                    ..defaults.clone()
+                },
+            ],
+        },
+    );
+    dispatch_from_main_window(&state, AppCommand::SyncWindowState);
+    finish_preferences_lane(&state).await;
+
+    let expected = AppPreferences {
+        sidebar_collapsed: !defaults.sidebar_collapsed,
+        ..original
+    };
+    let saved = read_preferences(&state.store).unwrap().expect("saved");
+    assert_eq!(saved.preferences, expected);
+    // The last settings the window hears of include the change.
+    let events = drain_events(&mut event_rx);
+    assert_eq!(loaded_preferences(&events), Some(&expected));
+}
+
+/// A change that was refused because the settings could not be read is saved when it is made
+/// again, both in a window that never got the stored settings and in one that has them.
+#[tokio::test]
+async fn refused_preference_change_is_saved_when_it_is_repeated() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let db_path = dir.path().join("settings.db");
+    let secrets: Arc<dyn SecretStore> = Arc::new(shale_store::MemorySecretStore::new());
+    let store = Store::open(&db_path, Arc::clone(&secrets)).expect("store");
+    let (state, mut event_rx) = test_engine_state_with_store(store, secrets);
+    let with_budget = |monthly_budget_usd| AppPreferences {
+        monthly_budget_usd,
+        ..AppPreferences::default()
+    };
+    let original = AppPreferences {
+        confirm_over_budget_send: true,
+        ..with_budget(300.0)
+    };
+    write_preferences(&state.store, &original).expect("seed preferences");
+    let database = rusqlite::Connection::open(&db_path).expect("second connection");
+    let hide = "ALTER TABLE app_settings RENAME TO hidden_settings;";
+    let restore = "ALTER TABLE hidden_settings RENAME TO app_settings;";
+    let refused = |events: &[CoreEvent]| {
+        has_warning(events, "Setting Not Saved")
+            && events
+                .iter()
+                .any(|event| matches!(event, CoreEvent::PreferencesNotSaved))
+    };
+
+    // The settings cannot be read at startup, so the window shows defaults.
+    database.execute_batch(hide).expect("hide settings");
+    let change = || AppCommand::SavePreferenceChanges {
+        states: vec![AppPreferences::default(), with_budget(500.0)],
+    };
+    dispatch_from_main_window(&state, change());
+    finish_preferences_lane(&state).await;
+    let events = drain_events(&mut event_rx);
+    assert!(refused(&events));
+    assert_eq!(loaded_preferences(&events), None);
+
+    database.execute_batch(restore).expect("restore settings");
+    dispatch_from_main_window(&state, change());
+    finish_preferences_lane(&state).await;
+    let expected = AppPreferences {
+        monthly_budget_usd: 500.0,
+        ..original
+    };
+    let saved = read_preferences(&state.store).unwrap().expect("saved");
+    assert_eq!(saved.preferences, expected);
+    let events = drain_events(&mut event_rx);
+    assert!(!refused(&events));
+    assert_eq!(loaded_preferences(&events), Some(&expected));
+
+    // Now the window has the stored settings, and they become unreadable again.
+    let change = || AppCommand::UpdateMonthlyBudget {
+        monthly_budget_usd: 600.0,
+        warning_pct: None,
+        confirm_over_budget: None,
+    };
+    database.execute_batch(hide).expect("hide settings");
+    dispatch_from_main_window(&state, change());
+    finish_preferences_lane(&state).await;
+    let events = drain_events(&mut event_rx);
+    assert!(refused(&events));
+    // The window goes back to showing what is stored.
+    assert_eq!(loaded_preferences(&events), Some(&expected));
+
+    database.execute_batch(restore).expect("restore settings");
+    dispatch_from_main_window(&state, change());
+    finish_preferences_lane(&state).await;
+    let saved = read_preferences(&state.store).unwrap().expect("saved");
+    assert!((saved.preferences.monthly_budget_usd - 600.0).abs() < 1e-9);
+}
+
+#[tokio::test]
+async fn budget_change_does_not_restore_a_grant_revoked_since_the_load() {
+    let (state, _event_rx) = test_engine_state();
+    let original = AppPreferences {
+        always_allow_tools: vec!["srv::danger_tool".into()],
+        ..AppPreferences::default()
+    };
+    write_preferences(&state.store, &original).expect("seed preferences");
+    assert!(load_preferences(&state).await);
+
+    handle_set_tool_always_allow(&state, "srv".into(), "danger_tool".into(), false).await;
+    assert!(state.current_preferences().always_allow_tools.is_empty());
+    handle_update_monthly_budget(&state, 42.0, None, None).await;
+
+    let saved = read_preferences(&state.store).unwrap().expect("saved");
+    assert!(saved.preferences.always_allow_tools.is_empty());
+    assert!((saved.preferences.monthly_budget_usd - 42.0).abs() < 1e-9);
+}
+
+/// While the settings cannot be read, nothing is saved, the user is told, and no window is
+/// handed a grant that was just withdrawn. Once they can be read again, the row that still
+/// lists the grant does not bring it back either.
+#[tokio::test]
+async fn unreadable_settings_storage_never_restores_a_revoked_grant() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let db_path = dir.path().join("settings.db");
+    let secrets: Arc<dyn SecretStore> = Arc::new(shale_store::MemorySecretStore::new());
+    let store = Store::open(&db_path, Arc::clone(&secrets)).expect("store");
+    let (state, mut event_rx) = test_engine_state_with_store(store, secrets);
+    let original = AppPreferences {
+        always_allow_tools: vec!["srv::danger_tool".into()],
+        ..AppPreferences::default()
+    };
+    write_preferences(&state.store, &original).expect("seed preferences");
+    assert!(load_preferences(&state).await);
+    drain_events(&mut event_rx);
+
+    let database = rusqlite::Connection::open(&db_path).expect("second connection");
+    database
+        .execute_batch("ALTER TABLE app_settings RENAME TO hidden_settings;")
+        .expect("hide settings");
+
+    handle_set_tool_always_allow(&state, "srv".into(), "danger_tool".into(), false).await;
+    let events = drain_events(&mut event_rx);
+    let shown = loaded_preferences(&events).expect("windows are told");
+    assert!(shown.always_allow_tools.is_empty());
+
+    // A new window gets no settings instead of outdated ones.
+    dispatch_from_main_window(&state, AppCommand::SyncWindowState);
+    finish_preferences_lane(&state).await;
+    let events = drain_events(&mut event_rx);
+    assert_eq!(loaded_preferences(&events), None);
+    assert!(events.iter().any(|ev| matches!(
+        ev,
+        CoreEvent::Notification { level: NotificationLevel::Error, title, .. }
+            if title == "Storage Error"
+    )));
+
+    handle_update_monthly_budget(&state, 42.0, None, None).await;
+    assert!(has_warning(
+        &drain_events(&mut event_rx),
+        "Setting Not Saved"
+    ));
+
+    database
+        .execute_batch("ALTER TABLE hidden_settings RENAME TO app_settings;")
+        .expect("restore settings");
+    let saved = read_preferences(&state.store).unwrap().expect("saved");
+    assert_eq!(saved.preferences, original);
+
+    handle_update_monthly_budget(&state, 43.0, None, None).await;
+    let saved = read_preferences(&state.store).unwrap().expect("saved");
+    assert!(saved.preferences.always_allow_tools.is_empty());
+    assert!((saved.preferences.monthly_budget_usd - 43.0).abs() < 1e-9);
+    assert!(state.mcp.always_allowed_canonical_keys().is_empty());
+}
+
 /// With no cached tree, a branch switch reads SQLite while a stream may be checkpointing. The
 /// read must wait for that checkpoint, and must cache only persisted text so that the next
 /// checkpoint appends to the right place.
@@ -1609,6 +1994,7 @@ impl UnreliableStorage {
         let secrets: Arc<dyn SecretStore> = Arc::new(shale_store::MemorySecretStore::new());
         let store = Store::open(&db_path, Arc::clone(&secrets)).expect("store");
         let (state, event_rx) = test_engine_state_with_store(store, secrets);
+        state.preferences_loaded.store(true, Ordering::SeqCst);
         for id in ["notes", "other"] {
             let mut config = write_note_server(&widened_flag);
             config.id = id.into();
@@ -1955,7 +2341,7 @@ async fn preferences_save_overlapping_a_server_edit_does_not_bring_its_grant_bac
         let mut save = std::pin::pin!(handle_save_preferences(&state, from_ui));
         tokio::select! {
             biased;
-            () = &mut save => unreachable!("the write lock is held"),
+            _ = &mut save => unreachable!("the write lock is held"),
             () = std::future::ready(()) => {}
         }
         let _ = bound_tx.send(());
