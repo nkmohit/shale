@@ -31,8 +31,9 @@ use shale_mcp::transport::{
     LineRead, OVERSIZED_PREFIX_BYTES, read_line_capped, transport_event_channel,
 };
 use shale_providers::config_import::{
-    detect_and_import_external_config, import_claude_desktop_mcp_json, import_continue_config_json,
-    import_cursor_mcp_json, import_vscode_mcp_json, import_zed_settings_json,
+    detect_and_import_external_config, import_claude_desktop_mcp_json, import_continue_config,
+    import_continue_config_json, import_cursor_mcp_json, import_vscode_mcp_json,
+    import_zed_settings_json,
 };
 use shale_providers::sse::{SseEvent, SseParser, ThinkSegment, ThinkTagSplitter};
 use shale_providers::{strip_html_to_text, validate_context_url};
@@ -320,7 +321,7 @@ pub fn fuzz_importers(data: &[u8]) {
     }
 }
 
-/// Fuzz driver for `shale-providers` external IDE/app config importers (JSON & JSONC).
+/// Fuzz driver for `shale-providers` external IDE/app config importers (JSON, JSONC & YAML).
 pub fn fuzz_config_import(data: &[u8]) {
     let text = String::from_utf8_lossy(data);
 
@@ -356,6 +357,14 @@ pub fn fuzz_config_import(data: &[u8]) {
             let _ = s.to_mcp_server_config();
         }
         for m in &zed.provider_models {
+            let _ = m.to_provider_config();
+        }
+    }
+    if let Ok(imported) = import_continue_config(&text) {
+        for s in &imported.mcp_servers {
+            let _ = s.to_mcp_server_config();
+        }
+        for m in &imported.provider_models {
             let _ = m.to_provider_config();
         }
     }
@@ -949,6 +958,13 @@ mod tests {
                 .len(),
             2
         );
+        let continue_yaml = detect_and_import_external_config(
+            None,
+            &read_seed_str("fuzz_config_import", "continue_config.yaml"),
+        )
+        .expect("auto-detect continue_config.yaml");
+        assert_eq!(continue_yaml.provider_models.len(), 1);
+        assert_eq!(continue_yaml.mcp_servers.len(), 1);
         let vscode_cfg = read_seed_str("fuzz_config_import", "vscode_mcp.json");
         assert_eq!(
             detect_and_import_external_config(None, &vscode_cfg)

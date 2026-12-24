@@ -17,7 +17,7 @@ Switching from a browser tab, Electron wrapper, or IDE chat panel to Shale takes
 | **Cursor** | — | OpenAI / Anthropic / Gemini / OpenRouter / Presets | **Settings → MCP Servers → Cursor** (one-click) or **Settings → Data** (`.cursor/mcp.json`) | `.cursorrules` → `AssistantPreset` | Repo folder → Knowledge Base (`[1]` file:line) | 8 built-in + Zed JSON |
 | **VS Code (Copilot / Cline / Roo)** | — | Same provider keys (moved to OS Keychain) | **Settings → MCP Servers → VS Code** (one-click) or **Settings → Data** (`.vscode/mcp.json`) | Custom instructions → `AssistantPreset` | Repo folder → Knowledge Base | 8 built-in + Zed JSON |
 | **Zed** | — | **Settings → MCP Servers → Zed** or **Settings → Data** (`settings.json` providers) + env vars | **Settings → MCP Servers → Zed** (one-click) or **Settings → Data** (`context_servers`) | Assistant profiles → `AssistantPreset` | Repo folder → Knowledge Base | **Direct Zed Theme JSON import** |
-| **Continue** | — | **Settings → Data → Import External IDE / App Config** (`~/.continue/config.json` JSON) | Manual `McpServerConfig` in **Settings → MCP Servers** | Rules / slash prompts → `AssistantPreset` | `@codebase`/`@folder` → Knowledge Base | 8 built-in + Zed JSON |
+| **Continue** | — | **Settings → Data → Import External IDE / App Config** (`~/.continue/config.yaml` or `config.json`) | **Settings → Data → Import External IDE / App Config** (same file, or `.continue/mcpServers/*.yaml`) | Rules / slash prompts → `AssistantPreset` | `@codebase`/`@folder` → Knowledge Base | 8 built-in + Zed JSON |
 
 ---
 
@@ -220,11 +220,15 @@ Shale is built on GPUI (`gpui = "=0.3.0"` via `gpui-kit`), so Zed users will fee
 
 ## 10. Migrating from Continue
 
-1. **Import Models & Providers from `~/.continue/config.json`**:
-   - Open **Settings → Data → Import External IDE / App Config**, enter the path to `~/.continue/config.json`, and click **Import config** (`AppCommand::ImportExternalConfig` / `import_continue_config_json`). Shale imports provider/model entries and isolates any API keys into your OS Keychain.
-   - If you use Continue's newer YAML format (`~/.continue/config.yaml`), configure providers manually in **Settings → Providers** (native OpenAI/Anthropic/Gemini/OpenRouter, [Built-In Provider Presets](PROVIDERS.md#built-in-provider-presets), auto-detected Ollama/LM Studio, or **OpenAI-Compatible** for custom `apiBase` endpoints).
-2. **Continue `mcpServers` → Shale `McpServerConfig`**:
-   Add MCP server entries (`stdio` or Streamable `http`) in **Settings → MCP Servers**.
+1. **Import Models, Providers & MCP Servers from `~/.continue/config.yaml`**:
+   - Open **Settings → Data → Import External IDE / App Config**, enter the path to `~/.continue/config.yaml`, and click **Import config** (`AppCommand::ImportExternalConfig` / `import_continue_config`). Shale imports the `models` and `mcpServers` entries and isolates any API keys into your OS Keychain.
+   - The deprecated `~/.continue/config.json` also works, including its `experimental.modelContextProtocolServers` entries. Continue ignores it when `config.yaml` exists, so prefer the YAML file.
+   - Imported MCP servers are turned off. Check what each one runs, then enable it in **Settings → MCP Servers**.
+   - Shale cannot read Continue's secrets. An API key, environment variable, or header that contains a `${{ secrets.NAME }}` reference is left unset, and a notification names it so you can enter the value in Shale. A model with such a reference in `apiBase`, and an MCP server with one in `url`, `command` or `args`, is skipped.
+   - Models whose `roles` do not include `chat`, and Continue Hub blocks (`uses: owner/block`), are skipped with a warning.
+   - A file may list up to 500 models and 500 MCP servers. The other rules are the same as for every [MCP and provider import](MCP.md#configuring-mcp-servers).
+2. **Standalone MCP server files**:
+   Import each `.continue/mcpServers/*.yaml` file the same way, one path at a time.
 3. **Continue Rules & Custom Prompts → Assistant Presets**: Move your `.continue/rules/*.md` or custom system prompts into `AssistantPreset` profiles (`⌘1`–`⌘9` / `Ctrl+1`–`Ctrl+9`).
 4. **`@codebase` / `@folder` → Local Folder Knowledge Base**: Register your repository directory in **Settings → Data → Local Knowledge Base (RAG)** (see [Local Folder Knowledge Base](KNOWLEDGE.md)) to replace Continue's local embedding index with Shale's zero-dependency 256-dim `i8` + SQLite FTS5 hybrid search and `[1]` inline citations.
 

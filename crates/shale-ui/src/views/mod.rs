@@ -2699,7 +2699,7 @@ impl ShaleRootView {
             self.state.push_notification(
                 NotificationLevel::Warning,
                 "Config path required",
-                "Enter the path to a Claude Desktop, Cursor, VS Code, Zed, or Continue JSON config.",
+                "Enter the path to a Claude Desktop, Cursor, VS Code, Zed, or Continue config.",
             );
             cx.notify();
             return;
