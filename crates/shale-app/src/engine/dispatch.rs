@@ -17,8 +17,9 @@ use super::conversations::{
 };
 use super::costs::handle_update_monthly_budget;
 use super::import_export::{
-    ExportDestination, dispatch_export_artifact, dispatch_export_conversation, handle_import_auto,
-    handle_import_chatgpt, handle_import_external_config,
+    ExportDestination, dispatch_check_save_destination, dispatch_export_artifact,
+    dispatch_export_conversation, handle_import_auto, handle_import_chatgpt,
+    handle_import_external_config,
 };
 use super::knowledge::{
     handle_add_knowledge_folder, handle_list_indexed_files, handle_reindex_knowledge_folder,
@@ -433,19 +434,25 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             format,
             ExportDestination::Requested(destination_path),
         ),
+        AppCommand::CheckSaveDestination {
+            window_id,
+            request_id,
+            destination,
+        } => dispatch_check_save_destination(state, window_id, request_id, destination),
         AppCommand::ExportConversationToConfirmedPath {
+            window_id,
             conversation_id,
             format,
             destination,
-            replace_confirmed,
+            permission,
         } => dispatch_export_conversation(
             state,
             conversation_id,
             format,
-            if replace_confirmed {
-                ExportDestination::Confirmed(destination)
-            } else {
-                ExportDestination::AskBeforeReplacing(destination)
+            ExportDestination::Picked {
+                path: destination,
+                permission,
+                window_id,
             },
         ),
         AppCommand::ExportArtifact { filename, content } => {

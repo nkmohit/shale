@@ -37,9 +37,9 @@ use shale_core::{
     MAX_MCP_TOOL_TIMEOUT_SECS, MIN_MCP_TOOL_TIMEOUT_SECS, McpServerConfig, McpTransport,
     MentionCategory, Message, MessageId, ModelParams, NotificationLevel, PresetId,
     PromptBuiltinContext, PromptCategory, PromptImportMode, PromptTemplate, PromptVariable,
-    ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, ShaleThemeTokens, ThemeAppearance,
-    ToolApprovalState, ToolCallId, builtin_presets, decode_base64_utf8, encode_base64,
-    parse_mention_trigger, strip_mention_trigger,
+    ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, SavePermission, ShaleThemeTokens,
+    ThemeAppearance, ToolApprovalState, ToolCallId, builtin_presets, decode_base64_utf8,
+    encode_base64, parse_mention_trigger, strip_mention_trigger,
 };
 
 use crate::actions::{
@@ -180,9 +180,13 @@ pub struct ShaleRootView {
     picked_export: Option<PickedExport>,
     /// The latest click on an export button, used to ignore repeated clicks.
     last_export_click: Option<ExportClick>,
-    /// The export that may lead to a question about replacing a file. Every window receives the
-    /// engine's answer, and only the window that sent the export may ask.
-    unconfirmed_export: Option<(ConversationId, shale_core::ExportFormat, std::path::PathBuf)>,
+    /// Counts the save dialogs of this window, so that a late answer about an earlier choice is
+    /// not used for the current one.
+    last_save_request: u64,
+    /// Questions about replacing a file that wait for an answer. The first one is on screen.
+    /// They are asked one by one, because GPUI's own prompt, used where the system has none,
+    /// drops the previous question when another one opens.
+    export_questions: std::collections::VecDeque<ExportQuestion>,
     pub(crate) monthly_budget_input: Entity<InputState>,
     pub(crate) editing_preset_id: Option<PresetId>,
     pub(crate) new_preset_name_input: Entity<InputState>,
@@ -997,7 +1001,8 @@ impl ShaleRootView {
             export_path_input,
             picked_export: None,
             last_export_click: None,
-            unconfirmed_export: None,
+            last_save_request: 0,
+            export_questions: std::collections::VecDeque::new(),
             monthly_budget_input,
             editing_preset_id: None,
             new_preset_name_input,
@@ -1077,13 +1082,40 @@ impl ShaleRootView {
         if matches!(event, CoreEvent::ArenaStarted { .. }) {
             self.bump_arena_entrance_generation();
         }
+        if let CoreEvent::SaveDestinationChecked {
+            window_id,
+            request_id,
+            permission,
+        } = event
+        {
+            if window_id == self.state.window_id
+                && let Some(picked) = &mut self.picked_export
+                && picked.request_id == request_id
+            {
+                picked.permission = permission;
+            }
+            return;
+        }
         if let CoreEvent::ExportNeedsReplaceConfirmation {
+            window_id,
             conversation_id,
             format,
             destination,
+            existing,
         } = event
         {
-            self.ask_before_replacing_export(conversation_id, format, destination, window, cx);
+            if window_id == self.state.window_id {
+                self.export_questions.push_back(ExportQuestion {
+                    conversation_id,
+                    format,
+                    destination,
+                    existing,
+                });
+                // Otherwise the answer to the question on screen brings up this one.
+                if self.export_questions.len() == 1 {
+                    self.ask_before_replacing_export(window, cx);
+                }
+            }
             return;
         }
         let mut effect = self.state.apply_core_event(event);
@@ -3704,8 +3736,21 @@ impl ShaleRootView {
                 }
                 this.apply_picked_path(&input, selection, window, cx);
                 if let Some(path) = picked {
+                    this.last_save_request += 1;
+                    let request_id = this.last_save_request;
+                    // The panel may have asked about another name than this one. Then there is
+                    // no permission to replace anything, and Shale asks itself.
+                    if !(cfg!(target_os = "macos") && save_panel_may_have_shortened(&path)) {
+                        this.emit_command(AppCommand::CheckSaveDestination {
+                            window_id: this.state.window_id,
+                            request_id,
+                            destination: path.clone(),
+                        });
+                    }
                     this.picked_export = Some(PickedExport {
                         conversation_id,
+                        request_id,
+                        permission: SavePermission::CreateOnly,
                         path,
                         shown: this.export_path_input.read(cx).value().to_string(),
                     });
@@ -3782,16 +3827,12 @@ impl ShaleRootView {
             && !picked_for_other
             && picked.shown == text
         {
-            let replace_confirmed =
-                !(cfg!(target_os = "macos") && save_panel_may_have_shortened(&picked.path));
-            if !replace_confirmed {
-                self.unconfirmed_export = Some((conversation_id, format, picked.path.clone()));
-            }
             self.emit_command(AppCommand::ExportConversationToConfirmedPath {
+                window_id: self.state.window_id,
                 conversation_id,
                 format,
                 destination: picked.path,
-                replace_confirmed,
+                permission: picked.permission,
             });
             cx.notify();
             return;
@@ -3810,47 +3851,49 @@ impl ShaleRootView {
         cx.notify();
     }
 
-    /// Asks whether an export may replace `destination`, and exports again if the user agrees.
-    ///
-    /// Does nothing in a window that did not send this export.
-    fn ask_before_replacing_export(
-        &mut self,
-        conversation_id: ConversationId,
-        format: shale_core::ExportFormat,
-        destination: std::path::PathBuf,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) {
-        let sent = (conversation_id, format, destination);
-        if self.unconfirmed_export.as_ref() != Some(&sent) {
+    /// Asks the first of `export_questions`, exports again if the user agrees, and then asks the
+    /// next one.
+    fn ask_before_replacing_export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(question) = self.export_questions.front() else {
             return;
-        }
-        self.unconfirmed_export = None;
-        let (conversation_id, format, destination) = sent;
+        };
+        let destination = &question.destination;
         let name = destination.file_name().unwrap_or_default();
-        let folder = destination.parent().unwrap_or(&destination);
-        // The first button gets the Return key on macOS, so Replace must not come first.
+        let folder = destination.parent().unwrap_or(destination);
+        // The order matters on macOS. GPUI gives the first keyboard focus, and with it the Space
+        // key, to the last button that is not Cancel. Keep Both must be that button, because it
+        // loses nothing. The first button would get the Return key, so it must not be Replace.
         let answer = window.prompt(
             gpui_kit::PromptLevel::Warning,
             &format!("Replace \u{201c}{}\u{201d}?", name.display()),
             Some(&format!(
-                "A file with this name already exists in {}. Replacing it overwrites its contents.",
+                "A file with this name already exists in {}. Replacing it overwrites its contents. Keep Both saves the export under a new name.",
                 folder.display()
             )),
-            &["Cancel", "Replace"],
+            &["Cancel", "Replace", "Keep Both"],
             cx,
         );
         cx.spawn_in(window, async move |weak, cx| {
-            if answer.await != Ok(1) {
-                return;
-            }
-            let _ = weak.update_in(cx, |this, _, cx| {
-                this.emit_command(AppCommand::ExportConversationToConfirmedPath {
-                    conversation_id,
-                    format,
-                    destination,
-                    replace_confirmed: true,
-                });
+            let answer = answer.await;
+            let _ = weak.update_in(cx, |this, window, cx| {
+                let Some(question) = this.export_questions.pop_front() else {
+                    return;
+                };
+                let permission = match answer {
+                    Ok(1) => Some(SavePermission::Replace(question.existing)),
+                    Ok(2) => Some(SavePermission::KeepBoth),
+                    _ => None,
+                };
+                if let Some(permission) = permission {
+                    this.emit_command(AppCommand::ExportConversationToConfirmedPath {
+                        window_id: this.state.window_id,
+                        conversation_id: question.conversation_id,
+                        format: question.format,
+                        destination: question.destination,
+                        permission,
+                    });
+                }
+                this.ask_before_replacing_export(window, cx);
                 cx.notify();
             });
         })
@@ -6399,9 +6442,24 @@ struct PickedExport {
     /// Exactly what GPUI returned for the panel. On macOS, the name can be shorter than the one
     /// the panel showed: see [`save_panel_may_have_shortened`].
     path: std::path::PathBuf,
+    /// Identifies the engine's answer about `path`.
+    request_id: u64,
+    /// What the panel's answer allows. Until the engine has looked at `path`, nothing may be
+    /// replaced, so an export that comes sooner leads to a question.
+    permission: SavePermission,
     /// The field text after it was filled. The field can drop or replace characters of `path`,
     /// so this only serves to notice that the user edited it.
     shown: String,
+}
+
+/// A question whether an export may replace the file at its destination.
+struct ExportQuestion {
+    conversation_id: ConversationId,
+    format: shale_core::ExportFormat,
+    destination: std::path::PathBuf,
+    /// The file that the question is about. If it is another one by the time of the answer, the
+    /// engine keeps it and Shale asks again.
+    existing: shale_core::FileIdentity,
 }
 
 /// A click on one of the export buttons.

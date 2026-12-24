@@ -976,84 +976,222 @@ fn repeated_export_clicks_write_the_picked_destination_only_426(cx: &mut TestApp
     }
 }
 
-/// GPUI can shorten `a.md.md` to `a.md` after the macOS save panel closed, so the panel may never
-/// have asked about `a.md`. Shale asks before it replaces such a file.
-#[cfg(target_os = "macos")]
-#[gpui_kit::test]
-fn picked_name_that_may_be_shortened_is_replaced_only_after_a_question_426(
-    cx: &mut TestAppContext,
-) {
-    let mut state = demo_showcase_state();
-    state.mode = AppMode::Settings;
-    state.settings_tab = SettingsTab::Data;
-    let (handle, view, commands) = mount_window(cx, state);
-    // The path and whether replacing was confirmed, for each export sent since the last call.
-    let exports = || {
-        let mut commands = commands.lock().unwrap();
-        commands
-            .drain(..)
-            .filter_map(|c| match c {
-                AppCommand::ExportConversationToConfirmedPath {
-                    conversation_id,
-                    destination,
-                    replace_confirmed,
-                    ..
-                } => Some((conversation_id, destination, replace_confirmed)),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-    };
-    let export_to = |cx: &mut TestAppContext, path: &'static str| {
-        for id in ["settings-export-browse-btn", "export-md-btn"] {
-            cx.update_window(handle.into(), |_, window, cx| {
-                window.render_frame(cx);
-                window.click(id, cx);
-            })
-            .unwrap();
-            if cx.did_prompt_for_new_path() {
-                cx.simulate_new_path_selection(|_| Some(path.into()));
-                cx.run_until_parked();
-            }
+/// A window with the data settings open, and helpers to export to a picked file.
+struct ExportWindow {
+    handle: WindowHandle<Root>,
+    view: Entity<ShaleRootView>,
+    commands: Arc<Mutex<Vec<AppCommand>>>,
+}
+
+impl ExportWindow {
+    fn open(cx: &mut TestAppContext) -> Self {
+        let mut state = demo_showcase_state();
+        state.mode = AppMode::Settings;
+        state.settings_tab = SettingsTab::Data;
+        let (handle, view, commands) = mount_window(cx, state);
+        Self {
+            handle,
+            view,
+            commands,
         }
-    };
-    let report_existing_file = |cx: &mut TestAppContext, conversation_id, path: &str| {
-        cx.update_window(handle.into(), |_, window, cx| {
-            view.update(cx, |v, cx| {
-                v.apply_core_event(
-                    CoreEvent::ExportNeedsReplaceConfirmation {
-                        conversation_id,
-                        format: shale_core::ExportFormat::Markdown,
-                        destination: path.into(),
-                    },
-                    window,
-                    cx,
-                );
-            });
+    }
+
+    fn id(&self, cx: &mut TestAppContext) -> shale_core::WindowId {
+        cx.update(|cx| self.view.read(cx).state().window_id)
+    }
+
+    fn click(&self, cx: &mut TestAppContext, id: &'static str) {
+        cx.update_window(self.handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.click(id, cx);
         })
         .unwrap();
+    }
+
+    fn pick(&self, cx: &mut TestAppContext, path: &'static str) {
+        self.click(cx, "settings-export-browse-btn");
+        cx.simulate_new_path_selection(|_| Some(path.into()));
+        cx.run_until_parked();
+    }
+
+    fn receive(&self, cx: &mut TestAppContext, event: CoreEvent) {
+        cx.update_window(self.handle.into(), |_, window, cx| {
+            self.view
+                .update(cx, |v, cx| v.apply_core_event(event, window, cx));
+        })
+        .unwrap();
+    }
+
+    /// The request IDs of the checks sent since the last call, and the exports with their
+    /// permissions. Every command must name this window.
+    fn sent(&self, cx: &mut TestAppContext) -> (Vec<u64>, Vec<(String, SavePermission)>) {
+        let own_id = self.id(cx);
+        let (mut checks, mut exports) = (Vec::new(), Vec::new());
+        for command in self.commands.lock().unwrap().drain(..) {
+            match command {
+                AppCommand::CheckSaveDestination {
+                    window_id,
+                    request_id,
+                    ..
+                } => {
+                    assert_eq!(window_id, own_id);
+                    checks.push(request_id);
+                }
+                AppCommand::ExportConversationToConfirmedPath {
+                    window_id,
+                    destination,
+                    permission,
+                    ..
+                } => {
+                    assert_eq!(window_id, own_id);
+                    exports.push((destination.display().to_string(), permission));
+                }
+                _ => {}
+            }
+        }
+        (checks, exports)
+    }
+}
+
+/// A file as the engine reports it. Different numbers stand for different files.
+fn file_identity(number: u64) -> shale_core::FileIdentity {
+    shale_core::FileIdentity {
+        file_id: Some((1, number)),
+        size: 10,
+        modified: None,
+    }
+}
+
+fn existing_file_question(
+    window_id: shale_core::WindowId,
+    path: &str,
+    existing: shale_core::FileIdentity,
+) -> CoreEvent {
+    CoreEvent::ExportNeedsReplaceConfirmation {
+        window_id,
+        conversation_id: shale_core::ConversationId::new(),
+        format: shale_core::ExportFormat::Markdown,
+        destination: path.into(),
+        existing,
+    }
+}
+
+/// An export may replace only the file that the engine saw when the save panel closed. Without
+/// that answer, or with one for another panel or window, it may replace nothing.
+#[gpui_kit::test]
+fn picked_export_carries_what_the_engine_saw_when_the_panel_closed_426(cx: &mut TestAppContext) {
+    let window = ExportWindow::open(cx);
+    let own_id = window.id(cx);
+    let path = "/tmp/picked/notes.v2.md";
+    let replace = |number| SavePermission::Replace(file_identity(number));
+    let checked = |window_id, request_id, permission| CoreEvent::SaveDestinationChecked {
+        window_id,
+        request_id,
+        permission,
     };
 
-    // GPUI never changes a name into one with two dots, so the panel's own question counts.
-    export_to(cx, "/tmp/picked/notes.v2.md");
-    let sent = exports();
-    let id = sent[0].0;
-    assert_eq!(sent, [(id, "/tmp/picked/notes.v2.md".into(), true)]);
+    // The export comes before the answer.
+    window.pick(cx, path);
+    window.click(cx, "export-md-btn");
+    let (checks, exports) = window.sent(cx);
+    let [first] = checks[..] else {
+        panic!("one check per panel: {checks:?}");
+    };
+    assert_eq!(exports, [(path.to_owned(), SavePermission::CreateOnly)]);
 
-    for (answer, resent) in [("Cancel", false), ("Replace", true)] {
-        export_to(cx, "/tmp/picked/notes.md");
-        assert_eq!(exports(), [(id, "/tmp/picked/notes.md".into(), false)]);
-        // Every window gets the event. One that did not send this export stays quiet.
-        report_existing_file(cx, id, "/tmp/other/window.md");
-        assert!(!cx.has_pending_prompt());
+    // Late answers about the first panel, and answers for another window, change nothing.
+    window.pick(cx, path);
+    let (checks, _) = window.sent(cx);
+    let [second] = checks[..] else {
+        panic!("one check per panel: {checks:?}");
+    };
+    assert_ne!(first, second);
+    window.receive(cx, checked(own_id, second, replace(2)));
+    window.receive(cx, checked(own_id, first, replace(1)));
+    window.receive(cx, checked(shale_core::WindowId::new(), second, replace(3)));
+    window.click(cx, "export-md-btn");
+    assert_eq!(window.sent(cx).1, [(path.to_owned(), replace(2))]);
+}
 
-        report_existing_file(cx, id, "/tmp/picked/notes.md");
-        let (question, detail) = cx.pending_prompt().expect("Shale asks before replacing");
-        assert!(question.contains("notes.md"), "{question}");
-        assert!(detail.contains("/tmp/picked"), "{detail}");
+/// Every export that finds another file gets its own question, in the window that sent it.
+#[gpui_kit::test]
+fn several_exports_at_once_each_get_their_question_426(cx: &mut TestAppContext) {
+    let windows = [ExportWindow::open(cx), ExportWindow::open(cx)];
+    let own_id = windows[0].id(cx);
+    assert_ne!(own_id, windows[1].id(cx));
+
+    // GPUI's own prompt would drop the first question if the second one opened over it, so the
+    // second one waits.
+    for (path, number) in [("/tmp/a.md", 1), ("/tmp/b.md", 2), ("/tmp/c.md", 3)] {
+        for window in &windows {
+            window.receive(
+                cx,
+                existing_file_question(own_id, path, file_identity(number)),
+            );
+        }
+    }
+    let answers = [
+        ("a.md", "Cancel", None),
+        (
+            "b.md",
+            "Replace",
+            Some(SavePermission::Replace(file_identity(2))),
+        ),
+        ("c.md", "Keep Both", Some(SavePermission::KeepBoth)),
+    ];
+    for (name, answer, permission) in answers {
+        let (question, detail) = cx.pending_prompt().expect("a question is open");
+        assert!(question.contains(name), "{question}");
+        assert!(detail.contains("/tmp"), "{detail}");
         cx.simulate_prompt_answer(answer);
         cx.run_until_parked();
-        let expected = resent.then(|| (id, "/tmp/picked/notes.md".into(), true));
-        assert_eq!(exports(), Vec::from_iter(expected));
+        let expected = permission.map(|permission| (format!("/tmp/{name}"), permission));
+        assert_eq!(windows[0].sent(cx).1, Vec::from_iter(expected));
+    }
+    assert!(!cx.has_pending_prompt());
+    assert_eq!(windows[1].sent(cx).1, []);
+}
+
+/// On macOS, GPUI puts the keyboard focus on the last button that is not Cancel, so Space presses
+/// it. The first button would get the Return key. Neither may be Replace.
+#[gpui_kit::test]
+fn no_key_that_is_pressed_by_habit_replaces_a_file_426(cx: &mut TestAppContext) {
+    let window = ExportWindow::open(cx);
+    let own_id = window.id(cx);
+    let buttons = Arc::new(Mutex::new(Vec::new()));
+    let sink = buttons.clone();
+    cx.update(|cx| {
+        cx.set_prompt_builder(move |level, message, detail, actions, handle, window, cx| {
+            *sink.lock().unwrap() = actions.to_vec();
+            gpui_kit::fallback_prompt_renderer(level, message, detail, actions, handle, window, cx)
+        });
+    });
+    window.receive(
+        cx,
+        existing_file_question(own_id, "/tmp/a.md", file_identity(1)),
+    );
+    let buttons = buttons.lock().unwrap();
+    assert!(buttons[0].is_cancel());
+    let focused = buttons.iter().rev().find(|button| !button.is_cancel());
+    assert_eq!(focused.unwrap().label().as_ref(), "Keep Both");
+}
+
+/// GPUI can shorten `a.md.md` to `a.md` after the macOS save panel closed, so the panel may never
+/// have asked about `a.md`. A file with that name is then never replaced without a question.
+#[cfg(target_os = "macos")]
+#[gpui_kit::test]
+fn picked_name_that_may_be_shortened_gives_no_permission_to_replace_426(cx: &mut TestAppContext) {
+    let window = ExportWindow::open(cx);
+    // GPUI never changes a name into one with two dots, so the panel's own question counts.
+    for (path, is_checked) in [
+        ("/tmp/picked/notes.v2.md", true),
+        ("/tmp/picked/notes.md", false),
+    ] {
+        window.pick(cx, path);
+        window.click(cx, "export-md-btn");
+        let (checks, exports) = window.sent(cx);
+        assert_eq!(!checks.is_empty(), is_checked, "{path}");
+        assert_eq!(exports, [(path.to_owned(), SavePermission::CreateOnly)]);
     }
 }
 

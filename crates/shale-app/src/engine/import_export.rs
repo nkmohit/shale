@@ -4,8 +4,8 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use shale_core::{
-    ConversationId, CoreEvent, ExportFormat, ImportSummary, McpServerConfig, McpTransport,
-    NotificationLevel,
+    ConversationId, CoreEvent, ExportFormat, FileIdentity, ImportSummary, McpServerConfig,
+    McpTransport, NotificationLevel, SavePermission, WindowId,
 };
 use shale_providers::{
     ExternalConfigImport, MAX_CONFIG_IMPORT_BYTES, detect_and_import_external_config,
@@ -13,8 +13,8 @@ use shale_providers::{
 use shale_store::import_chatgpt::import_chatgpt_export_with_progress_cancellable;
 use shale_store::repo::McpServerImport;
 use shale_store::{
-    ImportOptions, export_conversation_json, export_conversation_markdown,
-    write_private_file_atomic, write_private_file_unique,
+    ImportOptions, PermittedWrite, export_conversation_json, export_conversation_markdown,
+    permission_for_existing_file, write_permitted_file, write_private_file_unique,
 };
 
 use super::mcp::prune_saved_always_allow_for_server;
@@ -25,11 +25,13 @@ use super::*;
 pub(super) enum ExportDestination {
     /// A typed path or default file name, resolved by [`resolve_export_path`].
     Requested(String),
-    /// The path a save dialog returned, used unchanged. May replace a file.
-    Confirmed(PathBuf),
-    /// Like [`Self::Confirmed`], but the dialog may have asked about another name, so an
-    /// existing file is reported instead of replaced.
-    AskBeforeReplacing(PathBuf),
+    /// The path a save dialog returned, used unchanged. Replaces only what `permission` names.
+    Picked {
+        path: PathBuf,
+        permission: SavePermission,
+        /// The window that is asked if another file is there.
+        window_id: WindowId,
+    },
 }
 
 /// What the blocking part of a conversation export did.
@@ -39,12 +41,36 @@ enum ExportOutcome {
         requested: PathBuf,
         written: PathBuf,
     },
-    /// A file exists at this path. Nothing was written.
-    NeedsReplaceConfirmation(PathBuf),
+    /// The user has not agreed to replace the file at this path. Nothing was written.
+    NeedsReplaceConfirmation {
+        path: PathBuf,
+        existing: FileIdentity,
+        window_id: WindowId,
+    },
     WriteFailed {
         path: PathBuf,
         error: shale_store::StoreError,
     },
+}
+
+/// Finds out what a save dialog that has just closed allows, and tells its window.
+pub(super) fn dispatch_check_save_destination(
+    state: &Arc<EngineState>,
+    window_id: WindowId,
+    request_id: u64,
+    destination: PathBuf,
+) {
+    let state = Arc::clone(state);
+    // Runs at once and not in a lane: a file that appears before the look would count as the one
+    // that the dialog asked about.
+    tokio::task::spawn_blocking(move || {
+        let permission = permission_for_existing_file(&destination);
+        state.emit(CoreEvent::SaveDestinationChecked {
+            window_id,
+            request_id,
+            permission,
+        });
+    });
 }
 
 /// Starts a conversation export unless one is already running for the same conversation.
@@ -112,9 +138,7 @@ async fn handle_export_conversation(
             ExportDestination::Requested(raw) => {
                 resolve_export_path(raw, title, format, export_dir_override.as_deref())?
             }
-            ExportDestination::Confirmed(path) | ExportDestination::AskBeforeReplacing(path) => {
-                path.clone()
-            }
+            ExportDestination::Picked { path, .. } => path.clone(),
         };
         let payload = match format {
             ExportFormat::Markdown => export_conversation_markdown(&tree),
@@ -124,20 +148,25 @@ async fn handle_export_conversation(
             return Ok(ExportOutcome::Cancelled);
         }
         let result = match &destination {
-            // Only a path that the user confirmed in a dialog may replace a file.
-            ExportDestination::Confirmed(_) => {
-                write_private_file_atomic(&resolved, payload.as_bytes()).map(|()| resolved.clone())
-            }
-            ExportDestination::AskBeforeReplacing(_)
-                if std::fs::symlink_metadata(&resolved).is_ok_and(|meta| meta.is_file()) =>
-            {
-                return Ok(ExportOutcome::NeedsReplaceConfirmation(resolved));
-            }
+            ExportDestination::Picked {
+                permission,
+                window_id,
+                ..
+            } => match write_permitted_file(&resolved, payload.as_bytes(), permission) {
+                Ok(PermittedWrite::Written(written)) => Ok(written),
+                Ok(PermittedWrite::Taken(existing)) => {
+                    return Ok(ExportOutcome::NeedsReplaceConfirmation {
+                        path: resolved,
+                        existing,
+                        window_id: *window_id,
+                    });
+                }
+                Err(error) => Err(error),
+            },
             ExportDestination::Requested(raw) if is_generated_export_name(raw, title, format) => {
                 write_generated_file(&resolved, "conversation", payload.as_bytes())
             }
-            // A file that appears after the check above is kept as well.
-            ExportDestination::AskBeforeReplacing(_) | ExportDestination::Requested(_) => {
+            ExportDestination::Requested(_) => {
                 write_private_file_unique(&resolved, payload.as_bytes())
             }
         };
@@ -172,11 +201,17 @@ async fn handle_export_conversation(
             );
         }
         Ok(Ok(ExportOutcome::Cancelled)) => {}
-        Ok(Ok(ExportOutcome::NeedsReplaceConfirmation(destination))) => {
+        Ok(Ok(ExportOutcome::NeedsReplaceConfirmation {
+            path,
+            existing,
+            window_id,
+        })) => {
             state.emit(CoreEvent::ExportNeedsReplaceConfirmation {
+                window_id,
                 conversation_id,
                 format,
-                destination,
+                destination: path,
+                existing,
             });
         }
         // Names the path, because the view no longer shows a picked destination.

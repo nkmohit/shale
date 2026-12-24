@@ -3,6 +3,8 @@
 //! The UI sends [`AppCommand`] messages to the background engine and renders state
 //! updates driven exclusively by incoming [`CoreEvent`] notifications.
 
+use std::path::PathBuf;
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -21,6 +23,7 @@ use crate::provider::{
     DEFAULT_MODEL_ID, ModelInfo, ModelParams, ProviderConfig, ProviderKind, ResponseLatency,
     SecretKey, TokenUsage,
 };
+use crate::save::{FileIdentity, SavePermission};
 use crate::theme::ShaleThemeTokens;
 use crate::tree::{Attachment, Conversation, ConversationTree, Folder, Message, MessageStatus};
 
@@ -689,21 +692,31 @@ pub enum AppCommand {
         format: ExportFormat,
         destination_path: String,
     },
+    /// Looks at once whether a file exists at the path that a save dialog just returned.
+    ///
+    /// Answered by [`CoreEvent::SaveDestinationChecked`]. Send it as soon as the dialog closes,
+    /// because its answer is about the file that exists then, not when the save starts.
+    CheckSaveDestination {
+        window_id: WindowId,
+        /// Returned unchanged, so that the window can tell its dialogs apart.
+        request_id: u64,
+        destination: PathBuf,
+    },
     /// Exports a conversation to the exact file that the user chose in a save dialog.
     ///
-    /// This is the only export that may replace an existing file.
+    /// This is the only export that may replace an existing file, and only the one that
+    /// `permission` names. If another file is there, nothing is written and the engine answers
+    /// with [`CoreEvent::ExportNeedsReplaceConfirmation`].
     ///
     /// The path is not text: trimming it or converting it to a `String` could name another
     /// existing file that the dialog never asked about.
     ExportConversationToConfirmedPath {
+        /// The window that gets the question, if there is one.
+        window_id: WindowId,
         conversation_id: ConversationId,
         format: ExportFormat,
-        destination: std::path::PathBuf,
-        /// Whether the dialog, or Shale itself, asked about replacing this exact file.
-        ///
-        /// If not, an existing file is kept, nothing is written, and the engine answers with
-        /// [`CoreEvent::ExportNeedsReplaceConfirmation`].
-        replace_confirmed: bool,
+        destination: PathBuf,
+        permission: SavePermission,
     },
     /// Exports an artifact revision's raw content to a file on disk off the UI thread.
     ///
@@ -1038,12 +1051,23 @@ pub enum CoreEvent {
         conversation_id: ConversationId,
         reason: String,
     },
-    /// An export wrote nothing, because a file exists at `destination` and the user has not
-    /// confirmed replacing it. Answers [`AppCommand::ExportConversationToConfirmedPath`].
+    /// What a save to the chosen path may replace. Answers
+    /// [`AppCommand::CheckSaveDestination`] and is meant for that window only.
+    SaveDestinationChecked {
+        window_id: WindowId,
+        request_id: u64,
+        permission: SavePermission,
+    },
+    /// An export was not written, because its path holds a file that the user has not agreed to
+    /// replace. Answers [`AppCommand::ExportConversationToConfirmedPath`] and is meant for the
+    /// window that sent it only.
     ExportNeedsReplaceConfirmation {
+        window_id: WindowId,
         conversation_id: ConversationId,
         format: ExportFormat,
-        destination: std::path::PathBuf,
+        destination: PathBuf,
+        /// The file that the question is about. The answer covers no other file.
+        existing: FileIdentity,
     },
     /// User-facing status toast notification.
     Notification {

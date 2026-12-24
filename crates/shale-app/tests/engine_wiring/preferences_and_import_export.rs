@@ -577,10 +577,11 @@ async fn safe_atomic_private_export_resolves_relative_paths_and_rejects_symlinks
         let confirmed = export_dir.path().join("report ");
         handle
             .send(AppCommand::ExportConversationToConfirmedPath {
+                window_id: WindowId::new(),
                 conversation_id: conv_id,
                 format: ExportFormat::Markdown,
                 destination: confirmed.clone(),
-                replace_confirmed: true,
+                permission: SavePermission::CreateOnly,
             })
             .unwrap();
         recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
@@ -685,22 +686,27 @@ async fn exports_and_artifact_saves_never_replace_unconfirmed_files_491() {
     export(1, absolute.to_string_lossy().into_owned());
     recv_success_message(&mut rx, "Export Complete").await;
     assert_eq!(read("привет.md"), "edited by the user");
-    let export_picked = |destination: &std::path::Path, replace_confirmed: bool| {
+    let export_picked = |destination: &std::path::Path, permission: SavePermission| {
         handle
             .send(AppCommand::ExportConversationToConfirmedPath {
+                window_id: WindowId::new(),
                 conversation_id: conversation_ids[1],
                 format: ExportFormat::Markdown,
                 destination: destination.to_path_buf(),
-                replace_confirmed,
+                permission,
             })
             .unwrap();
     };
-    // If the dialog may have asked about another name, the engine asks back and writes nothing.
+    // Without permission for this file, the engine asks back and writes nothing.
     let count_files = || std::fs::read_dir(export_dir.path()).unwrap().count();
     let files_before = count_files();
-    export_picked(&absolute, false);
-    let asked = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
-        CoreEvent::ExportNeedsReplaceConfirmation { destination, .. } => Some(destination),
+    export_picked(&absolute, SavePermission::CreateOnly);
+    let (asked, existing) = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ExportNeedsReplaceConfirmation {
+            destination,
+            existing,
+            ..
+        } => Some((destination, existing)),
         CoreEvent::Notification { message, .. } => panic!("no question: {message}"),
         _ => None,
     })
@@ -709,10 +715,10 @@ async fn exports_and_artifact_saves_never_replace_unconfirmed_files_491() {
     assert_eq!(read("привет.md"), "edited by the user");
     assert_eq!(count_files(), files_before);
     // A free name needs no question.
-    export_picked(&path_of("free.md"), false);
+    export_picked(&path_of("free.md"), SavePermission::CreateOnly);
     recv_success_message(&mut rx, "Export Complete").await;
     assert!(read("free.md").contains("Привет"));
-    export_picked(&absolute, true);
+    export_picked(&absolute, SavePermission::Replace(existing));
     recv_success_message(&mut rx, "Export Complete").await;
     assert!(read("привет.md").contains("Привет"));
     assert_eq!(count_files(), files_before + 1, "no temporary file is left");
@@ -765,6 +771,167 @@ async fn exports_and_artifact_saves_never_replace_unconfirmed_files_491() {
         let message = recv_success_message(&mut rx, "Export Complete").await;
         assert!(message.contains("trip-plan"), "{message}");
     }
+
+    handle.shutdown();
+}
+
+/// Two windows pick the same file for two threads. Whatever happens after the dialogs closed, a
+/// window only replaces the file that existed when its own dialog, or question, was answered.
+#[tokio::test]
+async fn picked_exports_of_two_windows_never_replace_an_unseen_file_426() {
+    let export_dir = tempdir().unwrap();
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let cfg = base_test_config().with_export_dir(export_dir.path());
+    let (handle, mut rx) =
+        ShaleEngine::spawn_on(&tokio::runtime::Handle::current(), store, secrets, cfg);
+    wait_bootstrap(&mut rx).await;
+
+    let mut windows = Vec::new();
+    for title in ["First thread", "Second thread"] {
+        handle
+            .send(AppCommand::CreateConversation {
+                title: Some(title.into()),
+                folder_id: None,
+                preset_id: None,
+            })
+            .unwrap();
+        let id = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+            CoreEvent::ConversationLoaded { tree } if tree.conversation().title == title => {
+                Some(tree.conversation().id)
+            }
+            _ => None,
+        })
+        .await;
+        windows.push((WindowId::new(), id, title));
+    }
+
+    /// The answer of the engine to a picked export.
+    enum Answer {
+        Written,
+        Asked(WindowId, shale_core::FileIdentity),
+    }
+    let mut request_id = 0;
+    for (first, second) in [(0, 1), (1, 0)] {
+        for existed in [false, true] {
+            // What another program does after the first export: nothing, an edit, or a deletion.
+            for between in ["nothing", "changes", "disappears"] {
+                let case = format!("window {first} first, existed: {existed}, then {between}");
+                let target = export_dir.path().join("notes.md");
+                let _ = std::fs::remove_file(&target);
+                if existed {
+                    std::fs::write(&target, "old").unwrap();
+                }
+                let read = || std::fs::read_to_string(&target).unwrap();
+
+                // Both dialogs return before either window exports.
+                let mut permissions = Vec::new();
+                for (window_id, ..) in &windows {
+                    request_id += 1;
+                    handle
+                        .send(AppCommand::CheckSaveDestination {
+                            window_id: *window_id,
+                            request_id,
+                            destination: target.clone(),
+                        })
+                        .unwrap();
+                    let answered = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+                        CoreEvent::SaveDestinationChecked {
+                            window_id,
+                            request_id,
+                            permission,
+                        } => Some((window_id, request_id, permission)),
+                        _ => None,
+                    })
+                    .await;
+                    assert_eq!((answered.0, answered.1), (*window_id, request_id));
+                    assert_eq!(
+                        matches!(answered.2, SavePermission::Replace(_)),
+                        existed,
+                        "{case}"
+                    );
+                    permissions.push(answered.2);
+                }
+
+                let mut export = async |window: usize, permission: SavePermission| {
+                    let (window_id, conversation_id, _) = windows[window];
+                    let command = AppCommand::ExportConversationToConfirmedPath {
+                        window_id,
+                        conversation_id,
+                        format: ExportFormat::Markdown,
+                        destination: target.clone(),
+                        permission,
+                    };
+                    // The engine reports a finished export just before it accepts the next one
+                    // for the same thread, so a refused command is sent again.
+                    loop {
+                        handle.send(command.clone()).unwrap();
+                        let answer = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+                            CoreEvent::Notification { title, message, .. } => {
+                                match title.as_str() {
+                                    "Export Complete" => Some(Some(Answer::Written)),
+                                    "Export Already Running" => Some(None),
+                                    _ => panic!("{title}: {message}"),
+                                }
+                            }
+                            CoreEvent::ExportNeedsReplaceConfirmation {
+                                window_id,
+                                existing,
+                                ..
+                            } => Some(Some(Answer::Asked(window_id, existing))),
+                            _ => None,
+                        })
+                        .await;
+                        if let Some(answer) = answer {
+                            break answer;
+                        }
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                };
+
+                // The first window finds what its dialog saw.
+                let answer = export(first, permissions[first].clone()).await;
+                assert!(matches!(answer, Answer::Written), "{case}");
+                assert!(read().contains(windows[first].2), "{case}");
+                match between {
+                    "changes" => std::fs::write(&target, "edited by the user").unwrap(),
+                    "disappears" => std::fs::remove_file(&target).unwrap(),
+                    _ => {}
+                }
+
+                // The second one finds a file that its dialog never saw, or none.
+                let answer = export(second, permissions[second].clone()).await;
+                if between == "disappears" {
+                    assert!(matches!(answer, Answer::Written), "{case}");
+                    assert!(read().contains(windows[second].2), "{case}");
+                    continue;
+                }
+                let kept = if between == "changes" {
+                    "edited by the user"
+                } else {
+                    windows[first].2
+                };
+                let Answer::Asked(asked, existing) = answer else {
+                    panic!("{case}: replaced without a question");
+                };
+                assert_eq!(asked, windows[second].0, "{case}");
+                assert!(read().contains(kept), "{case}");
+
+                // While the question is open, the file changes again. The answer does not cover
+                // that, so Shale asks once more, and then the answer counts.
+                std::fs::write(&target, "changed during the question").unwrap();
+                let answer = export(second, SavePermission::Replace(existing)).await;
+                let Answer::Asked(_, existing) = answer else {
+                    panic!("{case}: the answer was used for another file");
+                };
+                assert_eq!(read(), "changed during the question", "{case}");
+                let answer = export(second, SavePermission::Replace(existing)).await;
+                assert!(matches!(answer, Answer::Written), "{case}");
+                assert!(read().contains(windows[second].2), "{case}");
+            }
+        }
+    }
+    assert_eq!(std::fs::read_dir(export_dir.path()).unwrap().count(), 1);
 
     handle.shutdown();
 }

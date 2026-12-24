@@ -4,9 +4,10 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
-use shale_core::SecretStore;
+use shale_core::{FileIdentity, SavePermission, SecretStore};
 
 use crate::error::{StoreError, StoreResult};
 use crate::migrations;
@@ -258,21 +259,129 @@ pub fn write_private_file(path: impl AsRef<Path>, contents: &[u8]) -> StoreResul
     Ok(())
 }
 
-/// Atomically writes `contents` to `path` via a sibling temporary file with
-/// owner-only permissions (`0o600` on Unix) followed by `rename`, refusing to
-/// follow or overwrite symbolic links.
+/// What [`write_permitted_file`] did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum PermittedWrite {
+    /// The contents are now at this path.
+    Written(PathBuf),
+    /// Nothing was written. The path holds this file, which the user did not agree to replace.
+    Taken(FileIdentity),
+}
+
+/// Looks which file exists at `path` right now, or returns `None` if there is nothing.
 ///
-/// Guarantees that concurrent readers or crashes never observe a truncated file
-/// and that the file is never world-readable at any point during creation.
+/// A symbolic link or non-regular file is an error, because Shale never writes over one.
+fn identify_file(path: &Path) -> std::io::Result<Option<FileIdentity>> {
+    let meta = match std::fs::symlink_metadata(path) {
+        Ok(meta) => meta,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e),
+    };
+    if !meta.is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            format!("not a regular file: {}", path.display()),
+        ));
+    }
+    #[cfg(unix)]
+    let file_id = {
+        use std::os::unix::fs::MetadataExt as _;
+        Some((meta.dev(), meta.ino()))
+    };
+    #[cfg(windows)]
+    let file_id = {
+        use std::os::windows::fs::OpenOptionsExt as _;
+        const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+        // Asks for no access to the contents, so this also works while another program has the
+        // file open. If it fails, the size and the time of the last change still count.
+        std::fs::OpenOptions::new()
+            .access_mode(0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+            .open(path)
+            .and_then(|file| winapi_util::file::information(&file))
+            .ok()
+            .map(|info| (info.volume_serial_number(), info.file_index()))
+    };
+    #[cfg(not(any(unix, windows)))]
+    let file_id = None;
+    Ok(Some(FileIdentity {
+        file_id,
+        size: meta.len(),
+        modified: meta.modified().ok(),
+    }))
+}
+
+/// Returns what a save dialog that has just returned `path` allows.
 ///
-/// Replaces an existing regular file. Use [`write_private_file_unique`] unless the user
-/// confirmed that.
-pub fn write_private_file_atomic(path: impl AsRef<Path>, contents: &[u8]) -> StoreResult<()> {
+/// Call this at once: a file that exists now is the one that the dialog asked about. A file that
+/// appears later is not.
+pub fn permission_for_existing_file(path: impl AsRef<Path>) -> SavePermission {
+    match identify_file(path.as_ref()) {
+        Ok(Some(existing)) => SavePermission::Replace(existing),
+        // Without a clear answer, the save asks before it replaces anything.
+        Ok(None) | Err(_) => SavePermission::CreateOnly,
+    }
+}
+
+/// Held from the last look at a file until it is replaced, so that two Shale windows cannot both
+/// see the old file and then replace each other's export.
+static REPLACING_FILE: Mutex<()> = Mutex::new(());
+
+/// Writes `contents` to a path that the user chose in a dialog, within what `permission` allows.
+///
+/// This is the only function that replaces a file the user chose, and it replaces exactly the
+/// file that the user agreed to. If another file is there, or the same one has changed, it
+/// writes nothing and returns [`PermittedWrite::Taken`]. A free name is claimed with a rename
+/// that fails if a file appears at the last moment.
+///
+/// The contents go to a private sibling file (`0o600` on Unix) that is renamed when complete, so
+/// nobody ever sees half a file. Symbolic links are refused.
+///
+/// Another program can still replace the file between the last look and the rename. No system
+/// offers a rename that checks the file it replaces, so that moment cannot be closed.
+pub fn write_permitted_file(
+    path: impl AsRef<Path>,
+    contents: &[u8],
+    permission: &SavePermission,
+) -> StoreResult<PermittedWrite> {
     let path = path.as_ref();
-    let tmp = write_private_temp_sibling(path, contents)?;
-    // Re-check destination right before atomic rename to reject symlink races.
-    reject_symlink_or_non_file(path)?;
-    tmp.persist(path)
+    let may_replace = match permission {
+        SavePermission::KeepBoth => {
+            return write_private_file_unique(path, contents).map(PermittedWrite::Written);
+        }
+        SavePermission::Replace(agreed) => Some(agreed),
+        SavePermission::CreateOnly => None,
+    };
+    // Usually spares writing a file that has to be thrown away. The look below decides.
+    if let Some(existing) = identify_file(path)?
+        && may_replace != Some(&existing)
+    {
+        return Ok(PermittedWrite::Taken(existing));
+    }
+    let mut tmp = write_private_temp_sibling(path, contents)?;
+
+    let _replacing = REPLACING_FILE
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    // Looks again if a file appears between the look and the rename. More than one repeat means
+    // that the name is blocked in a way that looking does not show.
+    for _ in 0..3 {
+        match identify_file(path)? {
+            Some(existing) if may_replace == Some(&existing) => {
+                tmp.persist(path)?;
+                return Ok(PermittedWrite::Written(path.to_path_buf()));
+            }
+            Some(existing) => return Ok(PermittedWrite::Taken(existing)),
+            None if tmp.persist_if_free(path)? => {
+                return Ok(PermittedWrite::Written(path.to_path_buf()));
+            }
+            None => {}
+        }
+    }
+    Err(StoreError::Io(std::io::Error::new(
+        std::io::ErrorKind::AlreadyExists,
+        format!("the file name is in use: {}", path.display()),
+    )))
 }
 
 /// Highest number that [`write_private_file_unique`] tries before it gives up.
@@ -281,7 +390,7 @@ const MAX_NUMBERED_NAME: u32 = 9_999;
 /// Longest file name, in bytes, that common file systems accept.
 const MAX_FILE_NAME_BYTES: usize = 255;
 
-/// Like [`write_private_file_atomic`], but never replaces an existing file.
+/// Writes `contents` to a new private file (`0o600` on Unix) and never replaces an existing one.
 ///
 /// If `path` is taken, tries `name (2).ext`, `name (3).ext` and so on. Returns the path
 /// that was written. A symbolic link or non-regular file at `path` itself is an error.
@@ -299,17 +408,8 @@ pub fn write_private_file_unique(path: impl AsRef<Path>, contents: &[u8]) -> Sto
         } else {
             numbered_path(path, number)
         };
-        match tmp.persist_new(&candidate) {
-            Ok(()) => return Ok(candidate),
-            Err(e) if is_name_taken(&e, &candidate) => {}
-            // The systems report "not supported" with different errors, so every other
-            // error leads to the second method. It fails too if the problem is real, and
-            // that ends the export: only a taken name may lead to the next number.
-            Err(_) => {
-                if tmp.persist_over_placeholder(&candidate)? {
-                    return Ok(candidate);
-                }
-            }
+        if tmp.persist_if_free(&candidate)? {
+            return Ok(candidate);
         }
     }
     Err(StoreError::Io(std::io::Error::new(
@@ -352,10 +452,22 @@ struct TempFileGuard {
 
 impl TempFileGuard {
     /// Moves the file to `destination`, replacing a regular file there.
-    fn persist(mut self, destination: &Path) -> StoreResult<()> {
+    fn persist(&mut self, destination: &Path) -> std::io::Result<()> {
         std::fs::rename(&self.path, destination)?;
         self.armed = false;
         Ok(())
+    }
+
+    /// Moves the file to `destination` if that name is free. Returns `false` if it is taken.
+    fn persist_if_free(&mut self, destination: &Path) -> std::io::Result<bool> {
+        match self.persist_new(destination) {
+            Ok(()) => Ok(true),
+            Err(e) if is_name_taken(&e, destination) => Ok(false),
+            // The systems report "not supported" with different errors, so every other error
+            // leads to the second method. It fails too if the problem is real, and that ends
+            // the export: only a taken name may count as one.
+            Err(_) => self.persist_over_placeholder(destination),
+        }
     }
 
     /// Moves the file to `destination` in one step that fails if the name is taken.
@@ -465,8 +577,9 @@ fn write_private_temp_sibling(path: &Path, contents: &[u8]) -> StoreResult<TempF
         Err(e) => return Err(StoreError::Io(e)),
     }
 
-    let tmp_name = format!(".shale-export-{}.tmp", uuid::Uuid::now_v7());
-    let tmp_path = parent.join(tmp_name);
+    remove_abandoned_temp_files(parent, SystemTime::now());
+
+    let tmp_path = parent.join(temp_file_name(uuid::Uuid::now_v7()));
     let guard = TempFileGuard {
         path: tmp_path.clone(),
         armed: true,
@@ -488,6 +601,52 @@ fn write_private_temp_sibling(path: &Path, contents: &[u8]) -> StoreResult<TempF
     file.write_all(contents)?;
     flush_or_fall_back(&file, file.sync_all())?;
     Ok(guard)
+}
+
+/// Name of the temporary file for an export.
+fn temp_file_name(id: uuid::Uuid) -> String {
+    format!(".shale-export-{id}.tmp")
+}
+
+/// Age at which a temporary file cannot belong to a running export any more.
+const ABANDONED_TEMP_FILE_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Most folder entries that [`remove_abandoned_temp_files`] looks at, so that a huge folder on a
+/// network drive does not delay an export.
+const MAX_SCANNED_ENTRIES: usize = 10_000;
+
+/// Deletes temporary files in `folder` that Shale left behind when it quit during an export.
+///
+/// Only touches regular files whose name is exactly one that [`temp_file_name`] generates. Both
+/// the time in that name and the last change must be old, because another Shale process may be
+/// writing to the same folder. Failures do not matter: the next export tries again.
+fn remove_abandoned_temp_files(folder: &Path, now: SystemTime) {
+    let is_old = |time: SystemTime| {
+        now.duration_since(time)
+            .is_ok_and(|age| age >= ABANDONED_TEMP_FILE_AGE)
+    };
+    let Ok(entries) = std::fs::read_dir(folder) else {
+        return;
+    };
+    for entry in entries.take(MAX_SCANNED_ENTRIES).flatten() {
+        let name = entry.file_name();
+        let created = name
+            .to_str()
+            .and_then(|name| name.strip_prefix(".shale-export-")?.strip_suffix(".tmp"))
+            .and_then(|id| uuid::Uuid::try_parse(id).ok())
+            // A UUID can be spelled in several ways, but Shale only uses one.
+            .filter(|id| name.to_str() == Some(temp_file_name(*id).as_str()))
+            .and_then(|id| id.get_timestamp())
+            .map(|time| UNIX_EPOCH + Duration::from_secs(time.to_unix().0));
+        if created.is_some_and(is_old)
+            // Does not follow symbolic links.
+            && entry.metadata().is_ok_and(|meta| {
+                meta.is_file() && meta.modified().is_ok_and(is_old)
+            })
+        {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// Passes on the result of [`std::fs::File::sync_all`], except where the file system does not
@@ -899,6 +1058,47 @@ mod tests {
         const EIO: i32 = 5;
         assert!(flush(ENOTSUP).is_ok());
         assert_eq!(flush(EIO).unwrap_err().raw_os_error(), Some(EIO));
+    }
+
+    /// Shale can quit during an export and leave its temporary file behind. A later export into
+    /// the same folder removes it, but no file that Shale did not name or may still be writing.
+    #[test]
+    fn exports_remove_only_old_temp_files_that_shale_named_426() {
+        use std::time::SystemTime;
+
+        let dir = tempdir().unwrap();
+        let now = SystemTime::now();
+        let old = now - 2 * super::ABANDONED_TEMP_FILE_AGE;
+        let id_from = |time: SystemTime| {
+            let since_epoch = time.duration_since(SystemTime::UNIX_EPOCH).unwrap();
+            let seconds = since_epoch.as_secs();
+            uuid::Uuid::new_v7(uuid::Timestamp::from_unix(uuid::NoContext, seconds, 0))
+        };
+        let create = |name: String, modified: SystemTime| {
+            let path = dir.path().join(name);
+            let file = std::fs::File::create(&path).unwrap();
+            file.set_modified(modified).unwrap();
+            path
+        };
+
+        let abandoned = create(super::temp_file_name(id_from(old)), old);
+        let kept = [
+            create(super::temp_file_name(id_from(now)), old),
+            create(super::temp_file_name(id_from(old)), now),
+            create(super::temp_file_name(uuid::Uuid::new_v4()), old),
+            create(format!(".shale-export-{}.tmp", id_from(old).simple()), old),
+            create(format!(".shale-export-{}.tmp.md", id_from(old)), old),
+            create(".shale-export-notes.tmp".into(), old),
+            create("notes.md".into(), old),
+        ];
+        let folder = dir.path().join(super::temp_file_name(id_from(old)));
+        std::fs::create_dir(&folder).unwrap();
+
+        super::write_private_file_unique(dir.path().join("export.md"), b"export").unwrap();
+        assert!(!abandoned.exists());
+        for path in kept.iter().chain([&folder]) {
+            assert!(path.exists(), "{}", path.display());
+        }
     }
 
     #[test]

@@ -32,7 +32,11 @@ const MAX_EVENTS_PER_TICK: usize = 64;
 /// different window, avoiding unnecessary cross-window wakes and updates.
 fn should_deliver_event_to_window(event: &CoreEvent, target_window_id: WindowId) -> bool {
     match event {
-        CoreEvent::SearchResults { window_id, .. } => *window_id == target_window_id,
+        CoreEvent::SearchResults { window_id, .. }
+        | CoreEvent::SaveDestinationChecked { window_id, .. }
+        | CoreEvent::ExportNeedsReplaceConfirmation { window_id, .. } => {
+            *window_id == target_window_id
+        }
         _ => true,
     }
 }
@@ -677,6 +681,29 @@ mod tests {
         assert!(!should_deliver_event_to_window(&ev_b, win_a));
         assert!(should_deliver_event_to_window(&shared, win_a));
         assert!(should_deliver_event_to_window(&shared, win_b));
+
+        // Two windows can export the same thread to the same file, so only the window that sent
+        // the export may hear about the file that is in the way.
+        let checked = CoreEvent::SaveDestinationChecked {
+            window_id: win_a,
+            request_id: 1,
+            permission: shale_core::SavePermission::CreateOnly,
+        };
+        let question = CoreEvent::ExportNeedsReplaceConfirmation {
+            window_id: win_a,
+            conversation_id: ConversationId::new(),
+            format: shale_core::ExportFormat::Markdown,
+            destination: "notes.md".into(),
+            existing: shale_core::FileIdentity {
+                file_id: None,
+                size: 0,
+                modified: None,
+            },
+        };
+        for event in [checked, question] {
+            assert!(should_deliver_event_to_window(&event, win_a));
+            assert!(!should_deliver_event_to_window(&event, win_b));
+        }
     }
 
     #[gpui::test]
