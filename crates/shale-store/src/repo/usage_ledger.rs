@@ -134,8 +134,19 @@ fn set_message_link(conn: &Connection, message_id: &str, ledger_id: i64) -> Stor
 
 /// Marks a message whose displayed usage must not be added to the ledger, such
 /// as a promoted Quick Ask answer or an imported message.
-pub(super) fn mark_message_usage_counted_tx(conn: &Connection, id: MessageId) -> StoreResult<()> {
+pub(crate) fn mark_message_usage_counted_tx(conn: &Connection, id: MessageId) -> StoreResult<()> {
     set_message_link(conn, &id.to_string(), COUNTED_ELSEWHERE)
+}
+
+/// Like [`mark_message_usage_counted_tx`], for a message that sync changed. Usage
+/// that was spent here keeps its entry.
+pub(crate) fn mark_received_usage_counted_tx(conn: &Connection, id: &str) -> StoreResult<()> {
+    conn.prepare_cached(
+        "UPDATE messages SET usage_ledger_id = ?2
+         WHERE id = ?1 AND usage_ledger_id IS NULL AND usage_json IS NOT NULL",
+    )?
+    .execute(params![id, COUNTED_ELSEWHERE])?;
+    Ok(())
 }
 
 /// Key of one attempt of a column in `usage_ledger_ids_json`. Earlier attempts come first.

@@ -611,6 +611,15 @@ impl Drop for TempFileGuard {
     }
 }
 
+/// Writes a file that only the user can read, replacing one that is there. Readers see
+/// either the old or the complete new file.
+pub(crate) fn replace_private_file(path: &Path, contents: &[u8]) -> StoreResult<()> {
+    let mut tmp = write_private_temp_sibling(path, false, |file| Ok(file.write_all(contents)?))?;
+    // Again right before the rename, to reject symlink races.
+    reject_symlink_or_non_file(path)?;
+    Ok(tmp.persist(path)?)
+}
+
 /// Checks the export destination `path`, creates its folder if needed, and writes
 /// the contents to a new private temporary file next to it, marked as downloaded content if
 /// `is_untrusted` is set.
@@ -1181,7 +1190,7 @@ pub(crate) const LOCAL_PRIVATE_TEXT_FLAG: &str = "seed.local_private_text.v2";
 /// Name under which the built-in local preset ships.
 const LOCAL_PRIVATE_PRESET_NAME: &str = "Local Private";
 /// Setting that holds the saved `AppPreferences`, including the active system prompt.
-pub(crate) const PREFERENCES_SETTING_KEY: &str = "ui.preferences.v1";
+pub(crate) use crate::sync::PREFERENCES_SETTING_KEY;
 /// "Local Private" text seeded by earlier versions. It promised offline use, which
 /// is wrong while web search is on.
 const OLD_LOCAL_PRIVATE_DESCRIPTION: &str =
@@ -1209,6 +1218,25 @@ pub struct Store {
     path: Option<PathBuf>,
     load_tree_calls: AtomicU64,
     pub(crate) knowledge_vectors: VectorMemory,
+    /// State of the database in which sync last found nothing to send.
+    synced_state: Mutex<Option<DatabaseState>>,
+}
+
+/// Changes with every write to the database: rows written through the primary
+/// connection, and SQLite's counter of commits by any other connection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DatabaseState {
+    own_changes: u64,
+    data_version: i64,
+}
+
+impl DatabaseState {
+    fn read(conn: &Connection) -> StoreResult<Self> {
+        Ok(Self {
+            own_changes: conn.total_changes(),
+            data_version: conn.query_row("PRAGMA data_version", [], |r| r.get(0))?,
+        })
+    }
 }
 
 impl std::fmt::Debug for Store {
@@ -1357,7 +1385,7 @@ impl Store {
         let read_pool = path
             .as_ref()
             .map(|db_path| ReadPool::new(db_path.clone(), READ_POOL_SIZE));
-        Ok(Self {
+        let store = Self {
             conn: Mutex::new(conn),
             waiting_writers: Arc::new(AtomicUsize::new(0)),
             read_pool,
@@ -1366,13 +1394,82 @@ impl Store {
             path,
             load_tree_calls: AtomicU64::new(0),
             knowledge_vectors: VectorMemory::default(),
-        })
+            synced_state: Mutex::new(None),
+        };
+        // Has to happen before anything new is written. A problem with it must
+        // not keep the user from their chats: every sync run tries it again.
+        if let Err(err) = store.leave_log_of_copied_file() {
+            tracing::warn!(error = %err, "could not check whether this database was restored");
+        }
+        Ok(store)
     }
 
     /// Filesystem path of the database, or `None` for in-memory stores.
     #[must_use]
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
+    }
+
+    /// Current [`DatabaseState`], and whether sync has already found nothing to
+    /// send in it.
+    pub(crate) fn database_state(&self) -> StoreResult<(DatabaseState, bool)> {
+        let state = self.with_conn(|conn| DatabaseState::read(conn))?;
+        let synced = self
+            .synced_state
+            .lock()
+            .map_err(|_| StoreError::LockPoisoned)?;
+        Ok((state, *synced == Some(state)))
+    }
+
+    /// Remembers that sync found nothing to send in `state`.
+    pub(crate) fn set_synced_state(&self, state: DatabaseState) -> StoreResult<()> {
+        *self
+            .synced_state
+            .lock()
+            .map_err(|_| StoreError::LockPoisoned)? = Some(state);
+        Ok(())
+    }
+
+    /// Like [`Self::with_tx`], for writes that touch nothing that is synced.
+    /// They do not count as a change that sync has to look for.
+    pub(crate) fn with_bookkeeping_tx<T>(
+        &self,
+        f: impl FnOnce(&rusqlite::Transaction<'_>) -> StoreResult<T>,
+    ) -> StoreResult<T> {
+        self.with_conn(|conn| {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            // Nothing else can write between these two reads.
+            let before = DatabaseState::read(&tx)?;
+            let out = f(&tx)?;
+            let after = DatabaseState::read(&tx)?;
+            tx.commit()?;
+            let mut synced = self
+                .synced_state
+                .lock()
+                .map_err(|_| StoreError::LockPoisoned)?;
+            if *synced == Some(before) {
+                *synced = Some(after);
+            }
+            Ok(out)
+        })
+    }
+
+    /// Tells this database file from a copy of it. A backup that is restored, or
+    /// a database that is copied to another machine, is a new file and gets
+    /// another value. `None` if the platform cannot tell.
+    pub(crate) fn file_identity(&self) -> Option<String> {
+        let meta = std::fs::metadata(self.path.as_ref()?).ok()?;
+        let created = meta
+            .created()
+            .ok()
+            .and_then(|at| at.duration_since(std::time::UNIX_EPOCH).ok())
+            .map(|since| since.as_nanos().to_string());
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut parts = Vec::from_iter(created);
+        // Backup tools can restore the creation time, but not the file number.
+        #[cfg(unix)]
+        parts.push(std::os::unix::fs::MetadataExt::ino(&meta).to_string());
+        (!parts.is_empty()).then(|| parts.join(":"))
     }
 
     /// Maximum number of dedicated read-only WAL connections in the read pool

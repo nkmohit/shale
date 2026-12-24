@@ -31,7 +31,7 @@ fn composer_draft_attachments_key(id: Option<ConversationId>) -> String {
 }
 
 /// Forgets a chat's draft.
-pub(super) fn delete_composer_draft_tx(
+pub(crate) fn delete_composer_draft_tx(
     conn: &Connection,
     id: Option<ConversationId>,
 ) -> StoreResult<()> {

@@ -605,6 +605,7 @@ async fn replies_of_custom_servers_keep_the_price_they_were_made_at() {
                 compact_density: true,
                 ..shale_core::AppPreferences::default()
             },
+            base: None,
         })
         .unwrap();
     recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {

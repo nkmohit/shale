@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::images::prepare_tool_output_images;
 use super::knowledge::save_message_citations;
-use super::preferences::{ensure_preferences_loaded, read_preferences, write_preferences};
+use super::preferences::ensure_preferences_loaded;
 use super::secret_upgrade::SessionOnly;
 use super::tool_scope::ToolScope;
 use super::web_tools::WebTurn;
@@ -828,25 +828,22 @@ async fn write_always_allow_change(
         .then(|| state.chosen_voice_settings());
     let store = Arc::clone(&state.store);
     let mut preferences = tokio::task::spawn_blocking(move || {
-        let mut prefs = read_preferences(&store)?
-            .map(|decoded| decoded.preferences)
-            .unwrap_or_else(AppPreferences::for_new_profile);
-        prefs
-            .always_allow_tools
-            .retain(|key| !withdrawals.contains(key));
-        if let Some((key, fingerprint)) = granted {
-            prefs.always_allow_tools.push(key.clone());
+        // Removes duplicate keys as well, and fingerprints of keys no longer listed.
+        store.update_preferences(|prefs| {
             prefs
-                .always_allow_schema_fingerprints
-                .insert(key, fingerprint);
-        }
-        if let Some(voice) = voice {
-            prefs.voice = voice;
-        }
-        // Removes duplicate keys, and fingerprints of keys no longer listed.
-        prefs.sanitize();
-        write_preferences(&store, &prefs)?;
-        Ok::<_, shale_store::StoreError>(prefs)
+                .always_allow_tools
+                .retain(|key| !withdrawals.contains(key));
+            if let Some((key, fingerprint)) = granted {
+                prefs.always_allow_tools.push(key.clone());
+                prefs
+                    .always_allow_schema_fingerprints
+                    .insert(key, fingerprint);
+            }
+            if let Some(voice) = voice {
+                prefs.voice = voice;
+            }
+            Ok(())
+        })
     })
     .await
     .map_err(|err| err.to_string())?

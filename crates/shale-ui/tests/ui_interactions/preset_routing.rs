@@ -192,7 +192,7 @@ fn doubtful_provider_of_an_earlier_version_is_saved_as_undecided(cx: &mut TestAp
     let saved: Vec<_> = commands
         .iter()
         .filter_map(|c| match c {
-            AppCommand::SavePreferences { preferences } => Some(preferences.active_provider_id),
+            AppCommand::SavePreferences { preferences, .. } => Some(preferences.active_provider_id),
             _ => None,
         })
         .collect();
@@ -820,7 +820,7 @@ fn setting_changed_while_loading_does_not_replace_the_stored_local_model(cx: &mu
         let commands = commands.lock().unwrap();
         assert!(commands.iter().any(|c| matches!(
             c,
-            AppCommand::SavePreferences { preferences }
+            AppCommand::SavePreferences { preferences, .. }
                 if preferences.active_provider_id == Some(local.id)
         )));
     })

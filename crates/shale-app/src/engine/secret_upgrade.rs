@@ -12,6 +12,7 @@ use shale_store::secrets::{DeferredSecretStore, LateProbeReport};
 
 use super::mcp::reconcile_saved_always_allow;
 use super::scheduler::LaneKey;
+use super::sync::dispatch_sync_now;
 use super::{EngineHandle, EngineState};
 use crate::cli::secret_store_status_event;
 
@@ -111,6 +112,8 @@ fn apply_late_probe(state: &Arc<EngineState>, report: &LateProbeReport) {
         state.enqueue_lane(LaneKey::Mcp, async move {
             reload_mcp_credentials(&mcp_state).await;
         });
+        // A run that started before this could not find its key.
+        dispatch_sync_now(state, false);
     }
 }
 

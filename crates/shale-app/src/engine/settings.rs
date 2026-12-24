@@ -14,7 +14,7 @@ use crate::hotkey::{HotkeyCommand, HotkeyReply};
 
 use super::preferences::{
     edit_stored_preferences, ensure_preferences_loaded, read_preferences,
-    reject_change_based_on_defaults, write_preferences,
+    reject_change_based_on_defaults,
 };
 use super::tool_scope::remember_server_limit;
 use super::*;
@@ -183,7 +183,7 @@ pub(super) async fn handle_save_preferences_snapshot(
     if based_on_loaded {
         // Another window may have set a price that this one does not know yet.
         preferences.provider_prices = state.current_preferences().provider_prices;
-        handle_save_preferences(state, preferences).await;
+        handle_save_preferences(state, preferences, None).await;
     } else {
         reject_change_based_on_defaults(state).await;
     }
@@ -191,9 +191,13 @@ pub(super) async fn handle_save_preferences_snapshot(
 
 /// Stores `preferences` with the voice settings the user chose, whatever voice
 /// settings they hold. Returns whether the preferences were saved. The user is told when they were not.
+///
+/// `base` holds the stored preferences that they were made from. A sync can have written
+/// newer values since then, which stay where the two do not differ.
 pub(super) async fn handle_save_preferences(
     state: &Arc<EngineState>,
     mut preferences: AppPreferences,
+    base: Option<Box<AppPreferences>>,
 ) -> bool {
     preferences.voice = state.chosen_voice_settings();
     preferences.sanitize();
@@ -203,19 +207,24 @@ pub(super) async fn handle_save_preferences(
     let store = Arc::clone(&state.store);
     let to_save = preferences.clone();
     let result = tokio::task::spawn_blocking(move || {
-        let previous_embeddings = read_preferences(&store)
-            .ok()
-            .flatten()
-            .map(|decoded| decoded.preferences.knowledge_embeddings)
-            .unwrap_or_default();
-        write_preferences(&store, &to_save)?;
-        Ok::<_, shale_store::StoreError>(previous_embeddings != to_save.knowledge_embeddings)
+        let mut embeddings_changed = false;
+        let saved = store.update_preferences(|stored| {
+            let mut next = to_save;
+            if let Some(base) = &base {
+                next.keep_synced_changes(base, stored);
+            }
+            embeddings_changed = stored.knowledge_embeddings != next.knowledge_embeddings;
+            *stored = next;
+            Ok(())
+        })?;
+        Ok::<_, shale_store::StoreError>((saved, embeddings_changed))
     })
     .await
     .map_err(|err| err.to_string())
     .and_then(|written| written.map_err(|err| err.to_string()));
     match result {
-        Ok(embeddings_changed) => {
+        Ok((saved, embeddings_changed)) => {
+            preferences = saved;
             // The user may have changed it again while this was being written.
             state.cache_saved_preferences(&mut preferences);
             state.resize_ollama_catalogs();

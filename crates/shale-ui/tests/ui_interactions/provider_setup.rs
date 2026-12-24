@@ -295,7 +295,7 @@ fn local_stand_in_goes_back_to_the_default_only_with_a_click(cx: &mut TestAppCon
     let (handle, view, commands) = mount_window(cx, state);
     let saved = |is_stand_in: bool| {
         commands.lock().unwrap().iter().any(|c| {
-            matches!(c, AppCommand::SavePreferences { preferences }
+            matches!(c, AppCommand::SavePreferences { preferences, .. }
                 if preferences.active_model_is_stand_in == is_stand_in)
         })
     };

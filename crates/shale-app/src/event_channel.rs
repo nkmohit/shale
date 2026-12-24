@@ -43,6 +43,7 @@ enum EventKey {
     Providers,
     Models(Option<ProviderId>, ProviderKind),
     Presets,
+    SyncStatus,
     PromptTemplates,
     Preferences,
     WebSearchKeys,
@@ -103,6 +104,7 @@ fn delivery(event: &CoreEvent) -> Delivery {
             ..
         } => Delivery::Snapshot(EventKey::Models(*provider_id, *provider)),
         CoreEvent::PresetsUpdated { .. } => Delivery::Snapshot(EventKey::Presets),
+        CoreEvent::SyncStatusChanged { .. } => Delivery::Snapshot(EventKey::SyncStatus),
         CoreEvent::PromptTemplatesUpdated { .. } => Delivery::Snapshot(EventKey::PromptTemplates),
         CoreEvent::PreferencesLoaded { .. } => Delivery::Snapshot(EventKey::Preferences),
         CoreEvent::WebSearchKeysUpdated { .. } => Delivery::Snapshot(EventKey::WebSearchKeys),
@@ -155,6 +157,7 @@ fn delivery(event: &CoreEvent) -> Delivery {
         | CoreEvent::ConversationSelectionNotSaved { .. }
         | CoreEvent::FolderSaveFinished { .. }
         | CoreEvent::LibraryTransferUpdated { .. }
+        | CoreEvent::ConversationsSynced { .. }
         | CoreEvent::MessageAttachmentAdded { .. }
         | CoreEvent::ArenaPromptReturned { .. }
         | CoreEvent::ArenaLeavesDevice { .. }

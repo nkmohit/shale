@@ -275,6 +275,7 @@ fn preferences(web_search: WebSearchConfig) -> AppCommand {
             web_search,
             ..AppPreferences::default()
         },
+        base: None,
     }
 }
 

@@ -3,9 +3,13 @@
 use rusqlite::{Connection, OptionalExtension, params};
 use serde::Serialize;
 use serde::de::DeserializeOwned;
+use shale_core::AppPreferences;
 
 use crate::db::Store;
 use crate::error::StoreResult;
+use crate::sync::{
+    PREFERENCES_SETTING_KEY, UNREADABLE_PREFERENCES_BACKUP_KEY, accept_reset_preferences,
+};
 
 use super::parse_json;
 
@@ -32,6 +36,33 @@ pub(crate) fn delete_setting_tx(conn: &Connection, key: &str) -> StoreResult<boo
     Ok(conn.execute("DELETE FROM app_settings WHERE key = ?1", params![key])? > 0)
 }
 
+/// Like [`Store::update_preferences`], within a transaction.
+///
+/// If a part of the stored preferences cannot be read, the row is first copied to
+/// [`UNREADABLE_PREFERENCES_BACKUP_KEY`]. When that fails, nothing is replaced.
+fn update_preferences_tx(
+    conn: &Connection,
+    change: impl FnOnce(&mut AppPreferences) -> StoreResult<()>,
+) -> StoreResult<AppPreferences> {
+    let raw = get_setting_tx(conn, PREFERENCES_SETTING_KEY)?;
+    let (mut preferences, unreadable) = match raw.as_deref().map(AppPreferences::decode_stored) {
+        Some(decoded) => (decoded.preferences, decoded.unreadable_fields),
+        None => (AppPreferences::for_new_profile(), Vec::new()),
+    };
+    let before = preferences.clone();
+    change(&mut preferences)?;
+    preferences.sanitize();
+    let updated = serde_json::to_string(&preferences)?;
+    if raw.as_ref() != Some(&updated) {
+        if let Some(raw) = raw.as_ref().filter(|_| !unreadable.is_empty()) {
+            set_setting_tx(conn, UNREADABLE_PREFERENCES_BACKUP_KEY, raw)?;
+            accept_reset_preferences(conn, &unreadable, &before, &preferences)?;
+        }
+        set_setting_tx(conn, PREFERENCES_SETTING_KEY, &updated)?;
+    }
+    Ok(preferences)
+}
+
 /// Application settings (small key/value pairs; never put secrets here).
 impl Store {
     /// Reads a setting.
@@ -54,6 +85,17 @@ impl Store {
         self.get_setting(key)?
             .map(|s| parse_json("setting", &s))
             .transpose()
+    }
+
+    /// Changes the stored preferences and returns them.
+    ///
+    /// Reading and writing share one transaction, because sync writes
+    /// preferences too and its values must not be replaced by older ones.
+    pub fn update_preferences(
+        &self,
+        change: impl FnOnce(&mut AppPreferences) -> StoreResult<()>,
+    ) -> StoreResult<AppPreferences> {
+        self.with_tx(|tx| update_preferences_tx(tx, change))
     }
 
     /// Serializes and writes a JSON setting.

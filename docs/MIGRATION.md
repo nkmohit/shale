@@ -268,6 +268,7 @@ After moving your keys, history, MCP servers, and folders into Shale, run throug
 - Which branch you last viewed at places that are not on the visible path of a chat.
 - Your ratings of replies and the notes with them.
 - The MCP servers that a deleted preset was limited to.
+- The setup of [multi-device sync](SYNC.md) and the values it kept from conflicts. Set sync up again in the new profile.
 - All parts of a web address of a source but its host.
 - The system prompt and the other parameters from the model settings, the selected provider, model and preset, and the response timeout.
 - The web search service, the global shortcut, imported themes, the theme that follows the system, the prices that you entered for models, and the settings for the tray, notifications, voice, timestamps, reopening the last chat, local models, the performance display and the side panels.

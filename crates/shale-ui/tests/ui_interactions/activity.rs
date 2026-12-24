@@ -453,7 +453,7 @@ fn system_notifications_need_the_setting_and_another_app_in_front(cx: &mut TestA
     );
     workspace.click("general-system-notifications", cx);
     assert!(workspace.commands.lock().unwrap().iter().any(|command| {
-        matches!(command, AppCommand::SavePreferences { preferences }
+        matches!(command, AppCommand::SavePreferences { preferences, .. }
             if preferences.system_notifications)
     }));
 

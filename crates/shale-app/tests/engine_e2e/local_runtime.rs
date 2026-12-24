@@ -213,7 +213,10 @@ impl Chat {
             ..AppPreferences::default()
         };
         self.handle
-            .send(AppCommand::SavePreferences { preferences })
+            .send(AppCommand::SavePreferences {
+                preferences,
+                base: None,
+            })
             .unwrap();
         recv_until(&mut self.rx, Duration::from_secs(3), |ev| {
             matches!(ev, CoreEvent::PreferencesLoaded { .. }).then_some(())
@@ -361,7 +364,10 @@ async fn a_chosen_size_is_used_everywhere_and_the_model_is_unloaded_last() {
         ..AppPreferences::default()
     };
     chat.handle
-        .send(AppCommand::SavePreferences { preferences })
+        .send(AppCommand::SavePreferences {
+            preferences,
+            base: None,
+        })
         .unwrap();
     let window = chat.next_window().await;
     assert_eq!(window, 131_072, "the choice, up to the limit of the model");

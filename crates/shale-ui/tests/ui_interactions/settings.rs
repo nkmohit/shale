@@ -743,7 +743,7 @@ fn persisted_preferences_emit_save_and_hydrate_without_feedback_loop(cx: &mut Te
         window.click("general-response-wait-10", cx);
         assert!(matches!(
             commands.lock().unwrap().last(),
-            Some(AppCommand::SavePreferences { preferences })
+            Some(AppCommand::SavePreferences { preferences, .. })
                 if preferences.response_header_timeout_secs == 600
         ));
         window.click("settings-nav-Usage & Cost", cx);
@@ -1078,6 +1078,7 @@ fn knowledge_rag_universal_import_external_config_and_sanitized_export(cx: &mut 
 
         // 4. Safe title-derived sanitized exports (never bare "conversation.md" / "conversation.json")
         // A double click must export once, because a second export would leave a numbered copy.
+        scroll_settings_until_visible(window, "export-md-btn", cx);
         window.double_click("export-md-btn", cx);
         window.double_click("export-json-btn", cx);
     })
@@ -2196,6 +2197,91 @@ fn issue_150_honest_local_detection_session_only_badges_and_pluralization(cx: &m
 }
 
 #[gpui_kit::test]
+fn sync_card_is_off_by_default_and_drives_the_sync_commands(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Data;
+    let open_chat = state.active_tree.as_ref().unwrap().conversation().id;
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        // The card is the last one on the page.
+        window.scroll(
+            "settings-knowledge-card",
+            gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-2_000.))),
+            cx,
+        );
+        window.render_frame(cx);
+        assert!(window.try_find("settings-sync-card").is_some());
+        assert!(window.try_find("settings-sync-now-btn").is_none());
+
+        // Nothing is sent without a folder and a passphrase.
+        window.click("settings-sync-enable-btn", cx);
+        assert!(commands.lock().unwrap().is_empty());
+
+        let folder = view.read(cx).sync_folder_input().clone();
+        folder.update(cx, |s, cx| s.set_value("/tmp/shared", window, cx));
+        let passphrase = view.read(cx).sync_passphrase_input().clone();
+        passphrase.update(cx, |s, cx| s.set_value("correct horse", window, cx));
+        window.render_frame(cx);
+        window.click("settings-sync-enable-btn", cx);
+        assert!(passphrase.read(cx).value().is_empty());
+
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::SyncStatusChanged {
+                    status: shale_core::SyncStatus {
+                        folder_path: Some("/tmp/shared".into()),
+                        problem: Some("the sync key is missing".into()),
+                        ..Default::default()
+                    },
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        window.scroll(
+            "settings-sync-card",
+            gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-2_000.))),
+            cx,
+        );
+        window.render_frame(cx);
+        assert!(window.try_find("settings-sync-problem").is_some());
+        window.click("settings-sync-now-btn", cx);
+        window.click("settings-sync-disable-btn", cx);
+
+        // Only the chat on screen is loaded again after a merge.
+        for ids in [vec![shale_core::ConversationId::new()], vec![open_chat]] {
+            view.update(cx, |v, cx| {
+                v.apply_core_event(
+                    CoreEvent::ConversationsSynced {
+                        conversation_ids: ids,
+                    },
+                    window,
+                    cx,
+                );
+            });
+        }
+    })
+    .unwrap();
+
+    let cmds = commands.lock().unwrap();
+    assert!(matches!(
+        cmds.as_slice(),
+        [
+            AppCommand::EnableSync { folder_path, passphrase },
+            AppCommand::SyncNow,
+            AppCommand::DisableSync,
+            AppCommand::SelectConversation { conversation_id },
+        ] if folder_path == "/tmp/shared"
+            && passphrase.expose() == "correct horse"
+            && *conversation_id == open_chat
+    ));
+}
+
+#[gpui_kit::test]
 fn settings_provider_and_empty_state_hints_reflect_secret_store_backend(cx: &mut TestAppContext) {
     let state = shale_ui::ShaleUiState::default();
     let (handle, view, commands) = mount_window(cx, state);
@@ -2818,7 +2904,7 @@ fn ollama_card_sets_context_size_and_residency_and_unloads(cx: &mut TestAppConte
         assert!(
             matches!(
                 commands.lock().unwrap().last(),
-                Some(AppCommand::SavePreferences { preferences })
+                Some(AppCommand::SavePreferences { preferences, .. })
                     if preferences.ollama.get(&card) == Some(&chosen)
             ),
             "both choices must be saved for this card"

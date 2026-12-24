@@ -279,7 +279,7 @@ fn typed_data_paths_and_embedding_settings_survive_render_and_are_saved(cx: &mut
     let commands = commands.lock().unwrap();
     assert!(commands.iter().any(|c| matches!(
         c,
-        AppCommand::SavePreferences { preferences }
+        AppCommand::SavePreferences { preferences, .. }
             if preferences.knowledge_embeddings.endpoint_url == "http://127.0.0.1:9999/v1"
                 && preferences.knowledge_embeddings.model == "embed-x"
     )));

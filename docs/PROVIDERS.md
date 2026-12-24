@@ -1,6 +1,6 @@
 # Model Providers & Credentials
 
-Shale connects directly from your machine to cloud APIs and local inference runtimes, with no Shale-operated relay servers, no telemetry, and no cloud sync. All 7 `ProviderKind` backends share a unified streaming engine (`shale-providers`) with byte-safe SSE parsing, 8 ms frame coalescing, tool calling, and per-message latency/cost tracking.
+Shale connects directly from your machine to cloud APIs and local inference runtimes, with no Shale-operated relay servers, no telemetry, and no Shale-hosted sync service. All 7 `ProviderKind` backends share a unified streaming engine (`shale-providers`) with byte-safe SSE parsing, 8 ms frame coalescing, tool calling, and per-message latency/cost tracking.
 
 ---
 

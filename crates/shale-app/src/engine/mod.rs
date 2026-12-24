@@ -42,6 +42,7 @@ mod secret_upgrade;
 mod settings;
 mod stream_recovery;
 mod streaming;
+mod sync;
 mod system_codec;
 mod terminal_snapshots;
 mod themes;
@@ -195,6 +196,9 @@ pub const DEFAULT_MAX_TOOL_ROUNDS: usize = 10;
 /// Default interval for process RSS sampling while a focused window shows it.
 pub const DEFAULT_RSS_POLL_INTERVAL: Duration = Duration::from_secs(2);
 
+/// Default interval between automatic runs while multi-device sync is on.
+pub const DEFAULT_SYNC_INTERVAL: Duration = Duration::from_secs(5 * 60);
+
 /// Bounded timeout when draining a superseded or cancelled stream before mutating SQLite.
 const STREAM_DRAIN_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -317,6 +321,8 @@ pub struct EngineConfig {
     /// Proof that this process owns the database file. When `None`, the engine
     /// tries to take the lock itself. Crash recovery is skipped without it.
     pub instance_lock: Option<Arc<InstanceLock>>,
+    /// Interval between automatic sync runs. Only used while sync is on.
+    pub sync_interval: Duration,
     /// Optional base URL replacing the selected web search backend's endpoint
     /// (used in tests against local loopback mock servers).
     pub web_search_endpoint_override: Option<String>,
@@ -354,6 +360,7 @@ impl Default for EngineConfig {
             tool_output_budget: None,
             browser_opener: BrowserOpener::default(),
             instance_lock: None,
+            sync_interval: DEFAULT_SYNC_INTERVAL,
             web_search_endpoint_override: None,
             force_native_web_search_support: false,
             audio_backend: None,
@@ -928,6 +935,7 @@ struct EngineState {
     partial_knowledge_search_notices: PartialKnowledgeSearchNotices,
     /// Whether the task that frees idle knowledge vectors is running.
     knowledge_vector_release_scheduled: AtomicBool,
+    sync: sync::SyncRuntime,
 }
 
 /// Which notices about searches that did not compare all passages were shown.
@@ -1077,6 +1085,7 @@ impl ShaleEngine {
             knowledge_vector_release_scheduled: AtomicBool::new(false),
             running_work: running_work.clone(),
             workspace_tasks_started: AtomicBool::new(false),
+            sync: sync::SyncRuntime::default(),
         });
 
         // RSS sampler task: paused, with no timer armed, until a focused, visible window

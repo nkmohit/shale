@@ -39,7 +39,10 @@ async fn hotkey_commands_drive_the_single_ui_daemon_and_survive_restart() {
         shale_core::DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT
     );
     handle
-        .send(AppCommand::SavePreferences { preferences: saved })
+        .send(AppCommand::SavePreferences {
+            preferences: saved,
+            base: None,
+        })
         .unwrap();
     recv_until(&mut rx, Duration::from_secs(5), |ev| {
         matches!(ev, CoreEvent::PreferencesLoaded { .. }).then_some(())
@@ -138,6 +141,7 @@ async fn rejected_rebind_is_not_saved_and_the_working_shortcut_survives_restart(
     wait_bootstrap(&mut rx).await;
     handle
         .send(AppCommand::SavePreferences {
+            base: None,
             preferences: AppPreferences {
                 keep_in_tray: true,
                 ..AppPreferences::default()

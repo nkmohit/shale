@@ -45,14 +45,14 @@ use shale_core::{
     PromptTemplate, ProviderChoiceError, ProviderConfig, ProviderId, ProviderKind, ProviderPrice,
     RatedReply, ReadAloudStatus, ReasoningEffort, ReplyPricing, ReplyRating, RequestLimits,
     ResponseLatency, Role, SearchHit, SearchIndexStatus, ShaleThemeTokens, SpendGuardrail,
-    SpendScope, SpendStatus, StoredData, Thumb, TokenEstimator, TokenMeasurement, TokenUsage,
-    ToolApprovalState, ToolCallId, ToolCallRecord, ToolRefusal, UnsentDraft, UpdateCheckStatus,
-    VoiceConfig, VoiceSessionId, WindowId, builtin_model_catalog, builtin_presets,
-    estimate_cost_for_model, estimate_message_tokens, estimate_message_tokens_without_images,
-    estimate_tokens, estimate_tool_schema_tokens, estimate_turn_cost_usd, extract_tree_artifacts,
-    fold_for_match, inline_image_data, is_builtin_theme_name, is_image_generation_model,
-    move_text_to_reasoning, next_image_price_usd, normalize_lowercase_char, request_limits,
-    reserved_output_tokens, server_address,
+    SpendScope, SpendStatus, StoredData, SyncStatus, Thumb, TokenEstimator, TokenMeasurement,
+    TokenUsage, ToolApprovalState, ToolCallId, ToolCallRecord, ToolRefusal, UnsentDraft,
+    UpdateCheckStatus, VoiceConfig, VoiceSessionId, WindowId, builtin_model_catalog,
+    builtin_presets, estimate_cost_for_model, estimate_message_tokens,
+    estimate_message_tokens_without_images, estimate_tokens, estimate_tool_schema_tokens,
+    estimate_turn_cost_usd, extract_tree_artifacts, fold_for_match, inline_image_data,
+    is_builtin_theme_name, is_image_generation_model, move_text_to_reasoning, next_image_price_usd,
+    normalize_lowercase_char, request_limits, reserved_output_tokens, server_address,
 };
 
 use crate::actions::global_shortcut_rules;
@@ -2760,6 +2760,9 @@ pub struct ShaleUiState {
     /// Set when the app decides which window shows a toast of the engine. This window then
     /// shows only the [`CoreEvent::Notification`]s it is given, and no toast for other events.
     pub notices_shown_by_app: bool,
+    /// Preferences as last loaded from or sent to the engine. Saving sends only
+    /// what differs from them.
+    pub preferences_base: AppPreferences,
     /// Conversation this window selected and is still waiting to load.
     pub pending_conversation_id: Option<ConversationId>,
     /// Set while [`Self::pending_conversation_id`] is the chat of the last launch, which the user
@@ -2877,6 +2880,8 @@ pub struct ShaleUiState {
     pub html_export_options: HtmlExportOptions,
     /// The latest HTML export or redaction count of any conversation.
     pub last_html_export: Option<HtmlExportReport>,
+    /// Multi-device sync setup and progress; the default means sync is off.
+    pub sync_status: SyncStatus,
     pub last_external_config_import: Option<(String, usize, usize)>,
     /// A database restore waits for the next start.
     pub database_restore_prepared: bool,
@@ -3152,6 +3157,7 @@ impl Default for ShaleUiState {
             default_chat_settings: None,
             saved_chat_settings: None,
             notices_shown_by_app: false,
+            preferences_base: AppPreferences::default(),
             pending_conversation_id: None,
             initial_conversation_id: None,
             unrefreshed_conversation_id: None,
@@ -3218,6 +3224,7 @@ impl Default for ShaleUiState {
             last_import_summary: None,
             html_export_options: HtmlExportOptions::default(),
             last_html_export: None,
+            sync_status: SyncStatus::default(),
             last_external_config_import: None,
             database_restore_prepared: false,
             database_restore_candidate: None,
@@ -3338,6 +3345,7 @@ impl Default for ShaleUiState {
             model_picker_cache: RefCell::new(ModelPickerCache::default()),
         };
         state.sync_default_arena_slots();
+        state.preferences_base = state.to_preferences();
         state
     }
 }
@@ -7057,6 +7065,7 @@ impl ShaleUiState {
                 } else {
                     self.default_chat_settings = Some(stored);
                 }
+                self.preferences_base = self.to_preferences();
                 self.sync_default_arena_slots();
                 effect.apply_preferences_theme = true;
                 effect.sync_send_mode = Some(self.send_mode);
@@ -7387,6 +7396,19 @@ impl ShaleUiState {
             }
             CoreEvent::DatabaseRestoreChanged { prepared } => {
                 self.database_restore_prepared = prepared;
+            }
+            CoreEvent::SyncStatusChanged { status } => {
+                self.sync_status = status;
+            }
+            CoreEvent::ConversationsSynced { conversation_ids } => {
+                // An inline edit that the user is typing survives the reload. The engine
+                // follows only the newest selection, so a reload must not replace a chat
+                // that was just clicked or is being created.
+                let creating = self.pending_create_request_id.is_some();
+                effect.reload_conversation = self
+                    .pending_conversation_id
+                    .or_else(|| self.active_tree.as_ref().map(|t| t.conversation().id))
+                    .filter(|id| !creating && conversation_ids.contains(id));
             }
             CoreEvent::CostSummaryUpdated {
                 period,
@@ -9204,10 +9226,16 @@ impl ShaleUiState {
     }
 
     /// Builds the command that saves the preferences after the user changed one of them.
+    ///
+    /// Only what changed since they were last loaded or saved here is saved. Values that
+    /// another window or a sync wrote in the meantime stay as they are.
     pub fn save_preferences_command(&mut self) -> AppCommand {
         if !self.awaits_stored_preferences() {
+            let preferences = self.preferences_to_save();
+            let base = std::mem::replace(&mut self.preferences_base, preferences.clone());
             return AppCommand::SavePreferences {
-                preferences: self.preferences_to_save(),
+                preferences,
+                base: Some(Box::new(base)),
             };
         }
         let preferences = self.to_preferences();
@@ -16541,6 +16569,37 @@ mod tests {
     }
 
     #[test]
+    fn saving_preferences_reports_only_what_changed_since_they_were_loaded() {
+        let saved = |state: &mut ShaleUiState| match state.save_preferences_command() {
+            AppCommand::SavePreferences { preferences, base } => (preferences, *base.unwrap()),
+            other => panic!("unexpected command {other:?}"),
+        };
+        let mut state = ShaleUiState::default();
+        state.apply_core_event(CoreEvent::PreferencesLoaded {
+            preferences: AppPreferences {
+                monthly_budget_usd: 50.0,
+                ..Default::default()
+            },
+        });
+        state.sidebar_collapsed = true;
+        let (first, base) = saved(&mut state);
+        assert!(first.sidebar_collapsed && !base.sidebar_collapsed);
+        assert_eq!(
+            AppPreferences {
+                sidebar_collapsed: false,
+                ..first.clone()
+            },
+            base
+        );
+
+        // Undoing a change before the engine has answered is a change as well.
+        state.sidebar_collapsed = false;
+        let (second, base) = saved(&mut state);
+        assert!(!second.sidebar_collapsed);
+        assert_eq!(base, first);
+    }
+
+    #[test]
     fn multi_window_promote_loads_in_initiating_window_without_hijacking_other_windows() {
         let win2_conv = Conversation::new("Window 2 Existing Chat");
         let win2_conv_id = win2_conv.id;
@@ -16815,6 +16874,12 @@ mod tests {
             Some("original prompt")
         );
 
+        // A merge of synced changes reloads the chat although an edit is open.
+        let conversation_id = tree.conversation().id;
+        let synced = state.apply_core_event(CoreEvent::ConversationsSynced {
+            conversation_ids: vec![conversation_id],
+        });
+        assert_eq!(synced.reload_conversation, Some(conversation_id));
         let kept = state.apply_core_event(CoreEvent::ConversationLoaded {
             tree: Box::new(tree),
         });
@@ -16827,6 +16892,36 @@ mod tests {
         assert_eq!(ended.restore_composer_text.as_deref(), Some("draft"));
         assert_eq!(state.editing_message_id, None);
         assert_eq!(state.end_message_edit(), None);
+    }
+
+    #[test]
+    fn synced_changes_do_not_undo_a_newer_selection() {
+        let shown = Conversation::new("On screen");
+        let shown_id = shown.id;
+        let clicked_id = ConversationId::new();
+        let mut state = ShaleUiState {
+            active_tree: Some(ConversationTree::new(shown)),
+            ..ShaleUiState::default()
+        };
+        let reloaded = |state: &mut ShaleUiState, conversation_ids: &[ConversationId]| {
+            let event = CoreEvent::ConversationsSynced {
+                conversation_ids: conversation_ids.to_vec(),
+            };
+            state.apply_core_event(event).reload_conversation
+        };
+        assert_eq!(reloaded(&mut state, &[shown_id]), Some(shown_id));
+
+        // Another chat was clicked and is still loading.
+        state.pending_conversation_id = Some(clicked_id);
+        assert_eq!(reloaded(&mut state, &[shown_id]), None);
+        assert_eq!(
+            reloaded(&mut state, &[shown_id, clicked_id]),
+            Some(clicked_id)
+        );
+
+        // A new chat is being created.
+        state.begin_create_conversation();
+        assert_eq!(reloaded(&mut state, &[shown_id, clicked_id]), None);
     }
 
     #[test]

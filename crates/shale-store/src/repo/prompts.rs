@@ -87,6 +87,21 @@ pub(crate) fn decode_prompt_template_row(row: &Row<'_>) -> StoreResult<PromptTem
     })
 }
 
+/// Loads a prompt template by its stable `id`.
+pub(crate) fn prompt_template_by_id(
+    conn: &Connection,
+    id: &str,
+) -> StoreResult<Option<PromptTemplate>> {
+    let mut stmt = conn.prepare_cached(
+        "SELECT id, slug, title, description, category, body, tags_json,
+                is_global, is_builtin, use_count, updated_at
+         FROM prompt_templates
+         WHERE id = ?1",
+    )?;
+    let mut rows = stmt.query(params![id])?;
+    rows.next()?.map(decode_prompt_template_row).transpose()
+}
+
 /// Reusable `/` slash-command prompt templates.
 impl Store {
     /// Lists all persisted prompt templates ordered by `use_count DESC, slug ASC`.

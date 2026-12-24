@@ -712,6 +712,28 @@ impl AppPreferences {
         self.sanitize();
     }
 
+    /// Takes the settings that follow the user to other devices from `stored`, unless they
+    /// differ from `base`, the values this one started from. A sync that ran since can have
+    /// written newer ones.
+    pub fn keep_synced_changes(&mut self, base: &Self, stored: &Self) {
+        macro_rules! keep {
+            ($($field:ident),+) => {$(
+                if self.$field == base.$field {
+                    self.$field = stored.$field;
+                }
+            )+};
+        }
+        keep!(
+            send_mode,
+            reduced_motion,
+            always_visible_focus_rings,
+            monthly_budget_usd,
+            budget_warning_pct,
+            confirm_over_budget_send,
+            auto_title_mode
+        );
+    }
+
     /// Clamps numeric fields to safe ranges and strips any unscoped or duplicate
     /// entries from [`Self::always_allow_tools`], along with fingerprints that
     /// no longer belong to a listed tool.
@@ -1477,6 +1499,24 @@ impl ActivePreset {
     }
 }
 
+/// State of opt-in multi-device sync, as shown in Settings. The default is off.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SyncStatus {
+    /// Folder the encrypted change log is kept in, or `None` while sync is off.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_path: Option<String>,
+    pub in_progress: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_synced_at: Option<DateTime<Utc>>,
+    /// Other devices with changes that cannot be read until more files arrive.
+    /// While this is not zero, this device is not up to date.
+    #[serde(default)]
+    pub waiting_devices: usize,
+    /// Problem found by the most recent run.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub problem: Option<String>,
+}
+
 /// Commands emitted by the UI thread and handled asynchronously off-thread.
 // Commands are few and short-lived, so the size of the largest one does not matter.
 #[allow(clippy::large_enum_variant)]
@@ -2084,7 +2124,13 @@ pub enum AppCommand {
     ///
     /// `preferences.voice` is ignored: a window can hold an outdated copy, and
     /// that must not decide where audio goes. Use [`Self::SaveVoiceSettings`].
-    SavePreferences { preferences: AppPreferences },
+    ///
+    /// Only the fields that differ from `base`, the preferences the sender last
+    /// loaded or saved, are written. Without a `base` all of them are.
+    SavePreferences {
+        preferences: AppPreferences,
+        base: Option<Box<AppPreferences>>,
+    },
     /// Persists one preference without touching the others. Answered by
     /// [`CoreEvent::PreferencesLoaded`], or by [`CoreEvent::PreferenceChangeFailed`].
     ChangePreference { change: PreferenceChange },
@@ -2249,6 +2295,16 @@ pub enum AppCommand {
         endpoint_url: String,
         capability: AudioCapability,
     },
+    /// Turns on encrypted sync through a user-owned folder, or repeats the
+    /// passphrase when the key is missing from the OS keychain.
+    EnableSync {
+        folder_path: String,
+        passphrase: SecretKey,
+    },
+    /// Turns sync off and removes the key. Local data and the folder are kept.
+    DisableSync,
+    /// Runs one sync now. Ignored while sync is off.
+    SyncNow,
 }
 
 /// A model whose server refused a request because it offered tools.
@@ -2997,6 +3053,14 @@ pub enum CoreEvent {
     LibraryTransferUpdated {
         window_id: WindowId,
         update: Box<LibraryTransferUpdate>,
+    },
+    /// Multi-device sync was turned on or off, started, or finished.
+    SyncStatusChanged { status: SyncStatus },
+    /// Sync merged changes from other devices into these conversations.
+    ///
+    /// A window showing one of them should select it again to load the merge.
+    ConversationsSynced {
+        conversation_ids: Vec<ConversationId>,
     },
     /// User-facing status toast notification.
     ///

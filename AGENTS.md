@@ -8,7 +8,7 @@ Shale is a GPU-native, local-first AI desktop client written in Rust on GPUI (`g
 crates/
 ├── shale-core       # Pure domain models, conversation tree, pricing, themes, command/event protocol (NO UI, NO network, NO disk)
 ├── shale-net        # Shared SSRF/IP blocklist, DNS-pinning resolver, and proxy preflight for all HTTP clients
-├── shale-store      # SQLite + FTS5 persistence, OS keychain SecretStore, export/import
+├── shale-store      # SQLite + FTS5 persistence, OS keychain SecretStore, export/import, encrypted folder sync
 ├── shale-providers  # Streaming LLM clients (OpenAI, Anthropic, Google, OpenRouter, Ollama, LM Studio, OpenAI-compatible)
 ├── shale-mcp        # Model Context Protocol (MCP) client over stdio and HTTP transports
 ├── shale-ui         # GPUI views, virtualized chat timeline, arena, inspector, command palette (NO network, NO disk)

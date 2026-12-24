@@ -170,7 +170,7 @@ mod tests {
         let mut content = None;
         let handle = cx.open_window(size(px(1440.), px(900.)), |window, cx| {
             let on_command = Arc::new(move |command| {
-                if let AppCommand::SavePreferences { preferences } = command {
+                if let AppCommand::SavePreferences { preferences, .. } = command {
                     sink.lock().unwrap().push(preferences);
                 }
             });

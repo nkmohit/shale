@@ -38,6 +38,7 @@ pub mod secrets;
     not(any(target_os = "linux", target_os = "freebsd"))
 ))]
 mod split_secrets;
+pub mod sync;
 mod windows_path;
 
 pub use backup::{
@@ -89,6 +90,8 @@ pub use salvage::{MissingRows, SalvageReport, SalvagedDatabase, salvage_database
 pub use search::{ReindexBatch, SNIPPET_CLOSE, SNIPPET_OPEN};
 pub use secrets::{MemorySecretStore, default_secret_store};
 pub use windows_path::{simplify_windows_path, strip_verbatim_prefix};
+
+pub use sync::{MIN_PASSPHRASE_CHARS, SyncConflict, SyncError, SyncReport, SyncSetup};
 
 #[cfg(feature = "system-keyring")]
 pub use secrets::KeyringSecretStore;

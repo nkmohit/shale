@@ -58,6 +58,7 @@ async fn preferences_roundtrip_across_restart_and_full_folder_preset_crud() {
         };
         handle
             .send(AppCommand::SavePreferences {
+                base: None,
                 preferences: custom_prefs,
             })
             .unwrap();
@@ -1810,7 +1811,10 @@ async fn unknown_preference_value_survives_restart_and_first_ui_toggle() {
 
     prefs.sidebar_collapsed = true;
     handle
-        .send(AppCommand::SavePreferences { preferences: prefs })
+        .send(AppCommand::SavePreferences {
+            preferences: prefs,
+            base: None,
+        })
         .unwrap();
     recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
         CoreEvent::PreferencesLoaded { preferences } => preferences.sidebar_collapsed.then_some(()),
@@ -2093,6 +2097,7 @@ async fn one_changed_preference_keeps_newer_settings_of_another_window_573_575()
                 keep_in_tray: true,
                 ..AppPreferences::default()
             },
+            base: None,
         })
         .unwrap();
     let prompt = Some("Answer in French.".to_owned());

@@ -1,12 +1,14 @@
 //! Assistant preset CRUD.
 
+use std::collections::HashMap;
+
 use rusqlite::{Connection, OptionalExtension, params};
 use shale_core::{AssistantPreset, PresetId};
 
 use crate::db::Store;
 use crate::error::{StoreError, StoreResult};
 
-use super::{next_sort, parse_json};
+use super::{get_setting_tx, next_sort, parse_json, set_setting_tx};
 
 pub(crate) fn upsert_preset_tx(
     conn: &Connection,
@@ -58,6 +60,40 @@ fn release_hotkey_slot_tx(conn: &Connection, slot: u8, keeper: PresetId) -> Stor
         )?;
     }
     Ok(())
+}
+
+/// Setting with the servers that deleted presets were bound to, for the chats that still
+/// name these presets. Nothing else of a deleted preset is kept.
+pub const DELETED_SERVER_LIMITS_KEY: &str = "presets.deleted_server_limits.v1";
+
+/// Keeps the server limit of a preset that is about to be deleted. Chats that use the preset
+/// keep its prompt, so they must not get more servers either.
+pub(crate) fn remember_server_limit_tx(conn: &Connection, id: PresetId) -> StoreResult<()> {
+    let stored: Option<String> = conn
+        .query_row(
+            "SELECT data_json FROM presets WHERE id = ?1",
+            params![id.to_string()],
+            |r| r.get(0),
+        )
+        .optional()?;
+    let Some(stored) = stored else {
+        return Ok(());
+    };
+    let preset: AssistantPreset = parse_json("preset", &stored)?;
+    if preset.enabled_mcp_servers.is_empty() {
+        return Ok(());
+    }
+    let mut limits: HashMap<PresetId, Vec<String>> =
+        match get_setting_tx(conn, DELETED_SERVER_LIMITS_KEY)? {
+            Some(raw) => parse_json("server limits of deleted presets", &raw)?,
+            None => HashMap::new(),
+        };
+    limits.insert(id, preset.enabled_mcp_servers);
+    set_setting_tx(
+        conn,
+        DELETED_SERVER_LIMITS_KEY,
+        &serde_json::to_string(&limits)?,
+    )
 }
 
 /// Presets.

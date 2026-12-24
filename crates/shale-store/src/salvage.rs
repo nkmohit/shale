@@ -850,8 +850,11 @@ mod tests {
     #[test]
     fn every_table_is_copied_or_known_to_be_derived() {
         // Written by SQLite and the migrations, or rebuilt from copied rows.
-        const DERIVED: [&str; 5] = [
+        const DERIVED: [&str; 6] = [
             "sqlite_",
+            // With these tables, a chat that could not be rescued would look like one that the
+            // user deleted, and sync would delete it on the other devices.
+            "sync_",
             "fts_purge_queue",
             "schema_migrations",
             "messages_fts",

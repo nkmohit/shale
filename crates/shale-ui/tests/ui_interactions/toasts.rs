@@ -924,7 +924,7 @@ fn notification_duration_setting_applies_and_persists(cx: &mut TestAppContext) {
         window.click("general-notification-duration-until-dismissed", cx);
         assert!(commands.lock().unwrap().iter().any(|c| matches!(
             c,
-            AppCommand::SavePreferences { preferences }
+            AppCommand::SavePreferences { preferences, .. }
                 if preferences.notification_duration
                     == shale_core::NotificationDuration::UntilDismissed
         )));

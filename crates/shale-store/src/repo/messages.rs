@@ -259,7 +259,7 @@ fn insert_message_row(conn: &Connection, m: &Message) -> StoreResult<()> {
 }
 
 /// Overwrites the mutable fields of a message row without touching the usage ledger.
-fn write_message_tx(conn: &Connection, m: &Message) -> StoreResult<()> {
+pub(crate) fn update_message_tx(conn: &Connection, m: &Message) -> StoreResult<()> {
     let (in_tok, out_tok, reason_tok, cache_tok, cache_create_tok) =
         usage_columns(m.usage.as_ref());
     let n = conn
@@ -308,6 +308,46 @@ pub(crate) fn imported_message_exists_tx(conn: &Connection, id: MessageId) -> St
     Ok(conn
         .prepare_cached("SELECT 1 FROM messages WHERE id IN (?1, ?2)")?
         .exists(params![own.to_string(), imported.to_string()])?)
+}
+
+/// Loads one message, or `None` if it does not exist.
+pub(crate) fn message_by_id(conn: &Connection, id: &str) -> StoreResult<Option<Message>> {
+    let sql = format!("SELECT {MESSAGE_COLUMNS} FROM messages WHERE id = ?1");
+    conn.prepare_cached(&sql)?
+        .query_row(params![id], MessageRow::read)
+        .optional()?
+        .map(MessageRow::into_message)
+        .transpose()
+}
+
+/// Streams every message without holding more than one in memory.
+pub(crate) fn for_each_message(
+    conn: &Connection,
+    mut visit: impl FnMut(Message) -> StoreResult<()>,
+) -> StoreResult<()> {
+    let mut stmt = conn.prepare(&format!(
+        "SELECT {MESSAGE_COLUMNS} FROM messages ORDER BY seq"
+    ))?;
+    let mut rows = stmt.query([])?;
+    while let Some(row) = rows.next()? {
+        visit(MessageRow::read(row)?.into_message()?)?;
+    }
+    Ok(())
+}
+
+/// Like [`for_each_message`], for a single conversation.
+pub(crate) fn for_each_message_in(
+    conn: &Connection,
+    conversation_id: &str,
+    mut visit: impl FnMut(Message) -> StoreResult<()>,
+) -> StoreResult<()> {
+    let sql = format!("SELECT {MESSAGE_COLUMNS} FROM messages WHERE conversation_id = ?1");
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let mut rows = stmt.query(params![conversation_id])?;
+    while let Some(row) = rows.next()? {
+        visit(MessageRow::read(row)?.into_message()?)?;
+    }
+    Ok(())
 }
 
 /// Messages.
@@ -397,7 +437,7 @@ impl Store {
     /// Identity, parent, role, conversation, and `created_at` never change.
     pub fn update_message(&self, m: &Message) -> StoreResult<()> {
         self.with_tx(|conn| {
-            write_message_tx(conn, m)?;
+            update_message_tx(conn, m)?;
             if m.usage.is_some() {
                 sync_message_usage_tx(conn, m.id)?;
             }
@@ -414,7 +454,7 @@ impl Store {
         added: Option<&UsageRecord>,
     ) -> StoreResult<()> {
         self.with_tx(|conn| {
-            write_message_tx(conn, m)?;
+            update_message_tx(conn, m)?;
             if let Some(added) = added {
                 insert_entry(conn, added)?;
                 // Later saves must not raise the first entry to the sum.

@@ -18,6 +18,7 @@ use super::knowledge::resume_interrupted_indexing;
 use super::mcp::{emit_paused_mcp_servers, reconcile_saved_always_allow};
 use super::preferences::{load_preferences, send_preferences_to_new_window};
 use super::quick_ask::report_failed_promotion;
+use super::sync::run_sync_timer;
 use super::*;
 
 pub(super) async fn run_engine_loop(
@@ -237,6 +238,7 @@ pub(super) fn spawn_bootstrap(
 ) -> Vec<tokio::task::JoinHandle<()>> {
     let mut tasks = Vec::new();
     let (convs_ready_tx, convs_ready_rx) = watch::channel(false);
+    state.sync.wait_for_recovery(convs_ready_rx.clone());
     let (initial_models_ready_tx, initial_models_ready_rx) = watch::channel(false);
     let (themes_ready_tx, themes_ready_rx) = watch::channel(false);
     let (loaded_themes_tx, loaded_themes_rx) = oneshot::channel();
@@ -579,24 +581,34 @@ pub(super) fn spawn_bootstrap(
 }
 
 /// Starts the work that an engine in Quick Ask mode leaves out, once `ready_rx` reports
-/// `true`: the persisted MCP servers, and converting search index rows written before
-/// schema version 9. Only the first call has an effect.
+/// `true`: the persisted MCP servers, automatic sync, and converting search index rows
+/// written before schema version 9. Only the first call has an effect.
 fn start_workspace_tasks(
     state: &Arc<EngineState>,
     ready_rx: watch::Receiver<bool>,
-) -> Option<tokio::task::JoinHandle<()>> {
+) -> Vec<tokio::task::JoinHandle<()>> {
     if state.workspace_tasks_started.swap(true, Ordering::SeqCst) {
-        return None;
+        return Vec::new();
     }
     start_persisted_mcp_servers(state, ready_rx.clone());
 
+    let sync_state = Arc::clone(state);
+    let mut recovered_rx = ready_rx.clone();
+    // It does nothing while sync is off.
+    let sync_timer = tokio::spawn(async move {
+        if wait_for_bootstrap_signal(&mut recovered_rx, &sync_state.shutdown).await {
+            run_sync_timer(&sync_state).await;
+        }
+    });
+
     let reindex_state = Arc::clone(state);
     let mut ready_rx = ready_rx;
-    Some(tokio::spawn(async move {
+    let reindex = tokio::spawn(async move {
         if wait_for_bootstrap_signal(&mut ready_rx, &reindex_state.shutdown).await {
             reindex_unspaced_text(&reindex_state).await;
         }
-    }))
+    });
+    vec![sync_timer, reindex]
 }
 
 /// Loads, registers, and connects the persisted MCP servers on the MCP lane once
@@ -823,6 +835,8 @@ pub(super) fn dispatch_sync_window_state(state: &Arc<EngineState>) {
         if s.shutdown.is_cancelled() {
             return;
         }
+
+        s.emit_sync_status(false).await;
 
         // Emit current model catalogs (built-in / provider-kind and custom per-provider).
         let kind_models: Vec<(ProviderKind, Vec<ModelInfo>)> = s

@@ -128,6 +128,7 @@ impl ShaleRootView {
                 self.ensure_knowledge_embed_endpoint_input(window, cx);
                 self.ensure_knowledge_embed_model_input(window, cx);
                 self.ensure_import_path_input(window, cx);
+                self.ensure_sync_inputs(window, cx);
                 self.ensure_external_config_path_input(window, cx);
                 self.ensure_export_path_input(window, cx);
             }
@@ -706,6 +707,25 @@ impl ShaleRootView {
         input
     }
 
+    /// The folder and passphrase fields of the sync card.
+    pub(crate) fn ensure_sync_inputs(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> (Entity<InputState>, Entity<InputState>) {
+        let folder = self.sync_folder_input.get_or_insert_with(|| {
+            cx.new(|cx| InputState::new(window, cx).placeholder("/path/to/Dropbox/Shale"))
+        });
+        let passphrase = self.sync_passphrase_input.get_or_insert_with(|| {
+            cx.new(|cx| {
+                InputState::new(window, cx)
+                    .placeholder("Passphrase (12+ characters)")
+                    .masked(true)
+            })
+        });
+        (folder.clone(), passphrase.clone())
+    }
+
     pub(crate) fn ensure_import_path_input(
         &mut self,
         window: &mut Window,
@@ -893,6 +913,8 @@ impl ShaleRootView {
         count += usize::from(self.web_search_url_input.is_some());
         count += usize::from(self.web_search_key_input.is_some());
         count += usize::from(self.import_path_input.is_some());
+        count += usize::from(self.sync_folder_input.is_some());
+        count += usize::from(self.sync_passphrase_input.is_some());
         count += usize::from(self.external_config_path_input.is_some());
         count += usize::from(self.export_path_input.is_some());
         count += usize::from(self.monthly_budget_input.is_some());

@@ -363,6 +363,7 @@ fn test_engine_state_with_store_and_notices(
         running_work: RunningWork::default(),
         // Nothing was bootstrapped here, and a window sync must not start it in between.
         workspace_tasks_started: AtomicBool::new(true),
+        sync: super::sync::SyncRuntime::default(),
     });
     (state, event_rx, notice_rx)
 }
@@ -2338,13 +2339,13 @@ async fn saving_preferences_never_rebinds_a_grant_to_a_changed_schema() {
     // An unrelated save keeps the grant, although the UI sends no fingerprints.
     let mut from_ui = granted.clone();
     from_ui.always_allow_schema_fingerprints.clear();
-    handle_save_preferences(&state, from_ui.clone()).await;
+    handle_save_preferences(&state, from_ui.clone(), None).await;
     assert!(state.mcp.is_always_allowed("notes", "write_note"));
     assert_eq!(stored(), granted);
 
     std::fs::write(&widened_flag, "").expect("widen schema");
     state.mcp.refresh_tools("notes").await.expect("refresh");
-    handle_save_preferences(&state, from_ui.clone()).await;
+    handle_save_preferences(&state, from_ui.clone(), None).await;
     assert!(!state.mcp.is_always_allowed("notes", "write_note"));
     assert!(stored().always_allow_tools.is_empty());
     assert!(stored().always_allow_schema_fingerprints.is_empty());
@@ -2364,7 +2365,7 @@ async fn saving_preferences_never_rebinds_a_grant_to_a_changed_schema() {
         "notes::write_note".into(),
         saved_grant_fingerprint(&live_binding),
     );
-    handle_save_preferences(&state, forged).await;
+    handle_save_preferences(&state, forged, None).await;
     assert!(!state.mcp.is_always_allowed("notes", "write_note"));
     state.mcp.shutdown().await;
 }
@@ -2730,7 +2731,7 @@ async fn failed_preferences_save_still_withdraws_grants() {
     app.set_allowed("notes", true).await;
     app.deliver_events();
     app.fail_writes();
-    handle_save_preferences(&app.state, AppPreferences::default()).await;
+    handle_save_preferences(&app.state, AppPreferences::default(), None).await;
     assert_eq!(app.deliver_events().len(), 1);
     app.ui_allows.clear();
     app.assert_next_call_asks().await;
@@ -2747,7 +2748,7 @@ async fn failed_preferences_save_still_withdraws_grants() {
         always_allow_tools: app.ui_allows.clone(),
         ..AppPreferences::default()
     };
-    handle_save_preferences(&app.state, from_ui).await;
+    handle_save_preferences(&app.state, from_ui, None).await;
     assert_eq!(app.deliver_events().len(), 1);
     app.assert_next_call_asks().await;
     app.state.mcp.shutdown().await;
@@ -2843,6 +2844,7 @@ async fn waiting_older_save_does_not_turn_web_search_on_again() {
             &state,
             AppCommand::SavePreferences {
                 preferences: preferences_with_web_search(enabled),
+                base: None,
             },
         );
     }
@@ -2897,7 +2899,7 @@ async fn save_in_progress_does_not_turn_web_search_on_again() {
     app.database
         .execute_batch("BEGIN IMMEDIATE;")
         .expect("hold the write lock");
-    let mut save = std::pin::pin!(handle_save_preferences(&app.state, from_ui));
+    let mut save = std::pin::pin!(handle_save_preferences(&app.state, from_ui, None));
     tokio::select! {
         biased;
         _ = &mut save => unreachable!("the write lock is held"),
@@ -2941,7 +2943,7 @@ async fn preferences_save_overlapping_a_server_edit_does_not_bring_its_grant_bac
     let (resume_tx, resume_rx) = tokio::sync::oneshot::channel::<()>();
     let state = Arc::clone(&app.state);
     app.state.enqueue_lane(LaneKey::Preferences, async move {
-        let mut save = std::pin::pin!(handle_save_preferences(&state, from_ui));
+        let mut save = std::pin::pin!(handle_save_preferences(&state, from_ui, None));
         tokio::select! {
             biased;
             _ = &mut save => unreachable!("the write lock is held"),
@@ -3339,6 +3341,7 @@ async fn revocation_applies_at_once_while_older_changes_are_still_being_written(
                 always_allow_tools: app.ui_allows.clone(),
                 ..AppPreferences::default()
             },
+            base: None,
         });
     }
     set_allowed(true);
@@ -5426,7 +5429,7 @@ async fn windows_hear_of_a_grant_dropped_by_a_failed_preferences_save() {
     let mut app = UnreliableStorage::new().await;
     app.set_allowed("notes", true).await;
     app.fail_writes();
-    handle_save_preferences(&app.state, AppPreferences::default()).await;
+    handle_save_preferences(&app.state, AppPreferences::default(), None).await;
     assert_eq!(
         last_always_allow(&mut app.event_rx),
         Some((Vec::new(), vec!["notes::write_note".to_owned()]))
