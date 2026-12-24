@@ -577,9 +577,12 @@ fn strip_webp(
     Ok(Container { bytes: out, exif })
 }
 
-/// Reads the WebP chunk at `pos`: its type, its data, and where the next chunk starts. The data
-/// is `None` when it runs past the end of the file.
-fn webp_chunk_at(bytes: &[u8], pos: usize) -> Option<(&[u8; 4], Option<&[u8]>, usize)> {
+/// A WebP chunk: its type, its data, and where the next chunk starts. The data is `None` when it
+/// runs past the end of the file.
+type WebpChunk<'a> = (&'a [u8; 4], Option<&'a [u8]>, usize);
+
+/// Reads the WebP chunk at `pos`.
+fn webp_chunk_at(bytes: &[u8], pos: usize) -> Option<WebpChunk<'_>> {
     let header = bytes.get(pos..pos + 8)?;
     let (kind, length) = header.split_first_chunk::<4>()?;
     let length = u32::from_le_bytes(length.try_into().ok()?) as usize;
