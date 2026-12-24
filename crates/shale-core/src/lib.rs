@@ -29,6 +29,7 @@ pub mod provider;
 pub mod text;
 pub mod text_encoding;
 pub mod theme;
+pub mod theme_contrast;
 pub mod throughput;
 pub mod tokens;
 pub mod tree;
@@ -138,10 +139,11 @@ pub use provider::{
 pub use text::{fold_for_match, grapheme_count, normalize_lowercase_char, truncate_graphemes};
 pub use text_encoding::{BinaryContentError, DecodeDoubt, DecodedText, decode_text_bytes};
 pub use theme::{
-    LayoutTokens, RgbaColor, ShaleThemeTokens, SyntaxColors, ThemeAppearance, TypographyTokens,
-    builtin_community_themes, builtin_themes, contrasting_accent_foreground, import_zed_theme_json,
-    is_builtin_theme_name,
+    ImportedZedTheme, LayoutTokens, MAX_ZED_THEME_JSON_BYTES, RgbaColor, ShaleThemeTokens,
+    SyntaxColors, ThemeAppearance, TypographyTokens, builtin_community_themes, builtin_themes,
+    contrasting_accent_foreground, import_zed_theme_json, import_zed_themes, is_builtin_theme_name,
 };
+pub use theme_contrast::ThemeContrastReport;
 pub use throughput::{GenerationMeter, GenerationSample, MIN_GENERATION_WINDOW_MS};
 pub use tokens::{
     ContextBudget, IMAGE_ATTACHMENT_ESTIMATE_TOKENS, MAX_INLINE_TEXT_ATTACHMENT_BYTES,

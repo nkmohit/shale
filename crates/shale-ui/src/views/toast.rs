@@ -14,7 +14,7 @@ use gpui_kit::{
 use shale_core::NotificationLevel;
 
 use crate::state::AppMode;
-use crate::theme::{ShalePalette, popover_shadow, tabular_mono_features};
+use crate::theme::{ShalePalette, TEXT_TINT_MAX_OPACITY, popover_shadow, tabular_mono_features};
 use crate::views::{MIN_POINTER_TARGET, ShaleRootView};
 
 /// Maximum number of notification pills rendered simultaneously in the stack.
@@ -165,6 +165,12 @@ impl ShaleRootView {
                 .find(|handles| handles.toast_id == toast_id);
             let focus_handle = focus_handles.map(|handles| handles.dismiss.clone());
             let open_focus_handle = focus_handles.map(|handles| handles.open.clone());
+            let count_text = match toast.level {
+                NotificationLevel::Success => p.success_on_tint,
+                NotificationLevel::Warning => p.warning_on_tint,
+                NotificationLevel::Error => p.danger_on_tint,
+                NotificationLevel::Info => p.primary_on_tint,
+            };
             let title = toast.title.clone();
             let message = toast.message.clone();
             let opens = toast.opens.zip(toast.open_label());
@@ -255,14 +261,15 @@ impl ShaleRootView {
                                                             .px(px(5.))
                                                             .py(px(1.))
                                                             .rounded(px(4.))
-                                                            .bg(accent.opacity(0.16))
+                                                            .bg(accent
+                                                                .opacity(TEXT_TINT_MAX_OPACITY))
                                                             .border_1()
                                                             .border_color(accent.opacity(0.35))
                                                             .font_family(mono.clone())
                                                             .font_features(tabular_mono_features())
                                                             .text_size(px(10.5))
                                                             .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(accent)
+                                                            .text_color(count_text)
                                                             .flex_shrink_0()
                                                             .child(format!("×{count}")),
                                                     )

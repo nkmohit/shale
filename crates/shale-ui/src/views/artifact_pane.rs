@@ -980,12 +980,16 @@ impl ShaleRootView {
             .overflow_y_scrollbar()
             .py(px(6.));
 
+        let selected_line_colors = selected_range.map(|_| SelectedLineColors::derive(p));
+
         for (idx, raw_line) in lines.iter().take(shown).enumerate() {
             let line_no = idx + 1;
             let text = raw_line.strip_suffix('\r').unwrap_or(raw_line);
             let is_selected = selected_range.is_some_and(|(lo, hi)| line_no >= lo && line_no <= hi);
 
-            let styled = highlight_code_line(text, lang, p);
+            let line_colors = selected_line_colors.filter(|_| is_selected);
+
+            let styled = highlight_code_line(text, lang, p, line_colors);
 
             container = container.child(
                 h_flex()
@@ -1025,7 +1029,10 @@ impl ShaleRootView {
                             .font_features(tabular_mono_features())
                             .text_size(px(11.5))
                             .line_height(px(18.))
-                            .text_color(if is_selected { p.primary } else { p.tertiary })
+                            .text_color(
+                                line_colors
+                                    .map_or(p.tertiary, |colors| colors.on_selection(p.primary)),
+                            )
                             .cursor_pointer()
                             .child(format!("{line_no}")),
                     )
@@ -1394,7 +1401,7 @@ impl ShaleRootView {
                                 .bg(p.primary.opacity(0.16))
                                 .text_size(px(10.5))
                                 .font_family(mono.clone())
-                                .text_color(p.primary)
+                                .text_color(p.text_on_tint(p.primary, 0.16, p.elevated))
                                 .child(badge),
                         ),
                 )
@@ -1832,16 +1839,54 @@ fn cached_highlight_code_line(line: &str, lang: &str, p: ShalePalette) -> Cached
     })
 }
 
+/// Highlight colors for selected code lines, readable on the selection over the pane's surface.
+#[derive(Debug, Clone, Copy)]
+struct SelectedLineColors {
+    /// Every color [`compute_code_line_highlights`] uses, with its replacement.
+    replacements: [(Hsla, Hsla); 5],
+}
+
+impl SelectedLineColors {
+    fn derive(p: ShalePalette) -> Self {
+        let painted = p.surface.blend(p.selection);
+        Self {
+            replacements: [p.tertiary, p.primary, p.success, p.warning, p.danger]
+                .map(|color| (color, p.text_on(color, painted))),
+        }
+    }
+
+    fn on_selection(self, color: Hsla) -> Hsla {
+        self.replacements
+            .iter()
+            .find(|(original, _)| *original == color)
+            .map_or(color, |(_, replacement)| *replacement)
+    }
+}
+
 /// Pure-Rust per-line syntax highlighter mapped to Shale's active theme palette.
 ///
 /// Handles comments, quoted strings, numbers, keywords, types/macros, and diff
 /// markers without panicking on arbitrary UTF-8 or streaming partial lines.
-fn highlight_code_line(line: &str, lang: &str, p: ShalePalette) -> StyledText {
+///
+/// `selected` recolors the cached result instead of highlighting with a second palette, because
+/// the cache is cleared whenever the palette changes.
+fn highlight_code_line(
+    line: &str,
+    lang: &str,
+    p: ShalePalette,
+    selected: Option<SelectedLineColors>,
+) -> StyledText {
     if line.is_empty() {
         return StyledText::new(" ");
     }
     let cached = cached_highlight_code_line(line, lang, p);
-    StyledText::new(cached.text).with_highlights(cached.highlights.iter().cloned())
+    let highlights = cached.highlights.iter().cloned().map(|(range, mut style)| {
+        if let Some(selected) = selected {
+            style.color = style.color.map(|color| selected.on_selection(color));
+        }
+        (range, style)
+    });
+    StyledText::new(cached.text).with_highlights(highlights)
 }
 
 fn compute_code_line_highlights(
@@ -2160,6 +2205,9 @@ mod tests {
             success: gpui_kit::hsla(0.35, 0.7, 0.5, 1.0),
             warning: gpui_kit::hsla(0.12, 0.8, 0.55, 1.0),
             warning_on_tint: c,
+            primary_on_tint: c,
+            success_on_tint: c,
+            danger_on_tint: c,
             danger: gpui_kit::hsla(0.0, 0.8, 0.55, 1.0),
             info: c,
             syntax_key: c,
@@ -2228,6 +2276,37 @@ mod tests {
                     && style.color == Some(p.warning)),
             "tokens after escaped char literal should still highlight: {esc_spans:?}"
         );
+    }
+
+    #[test]
+    fn selected_code_lines_stay_readable_in_every_theme() {
+        // Same inputs as the palette: the selection is painted over the pane's surface.
+        for theme in crate::theme::builtin_all_themes() {
+            let mut p = test_palette();
+            p.is_dark = theme.appearance == shale_core::ThemeAppearance::Dark;
+            p.surface = crate::theme::core_rgba_to_hsla(theme.surface);
+            p.selection = crate::theme::core_rgba_to_hsla(theme.selection);
+            p.foreground = crate::theme::core_rgba_to_hsla(theme.text);
+            p.tertiary = crate::theme::core_rgba_to_hsla(theme.syntax.comment);
+            p.primary = crate::theme::core_rgba_to_hsla(theme.accent);
+            p.success = crate::theme::core_rgba_to_hsla(theme.success);
+            p.warning = crate::theme::core_rgba_to_hsla(theme.warning);
+            p.danger = crate::theme::core_rgba_to_hsla(theme.error);
+
+            let painted = p.surface.blend(p.selection);
+            let colors = SelectedLineColors::derive(p);
+            let code = "let n = \"text\" + 42 + 'x' + Type; // note";
+            let mut spans = compute_code_line_highlights(code, "rs", p);
+            for diff_line in ["+added", "-removed", "@@ -1 +1 @@"] {
+                spans.extend(compute_code_line_highlights(diff_line, "diff", p));
+            }
+            assert!(spans.len() >= 9, "{}: {spans:?}", theme.name);
+            for (range, style) in spans {
+                let color = colors.on_selection(style.color.expect("span color"));
+                let ratio = crate::theme::hsla_contrast_ratio_over(color, painted);
+                assert!(ratio >= 4.5, "{}: {range:?} is {ratio:.2}:1", theme.name);
+            }
+        }
     }
 
     fn test_light_palette() -> ShalePalette {

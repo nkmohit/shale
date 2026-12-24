@@ -907,7 +907,7 @@ impl ShaleRootView {
                                     .text_size(px(10.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .font_family(mono.clone())
-                                    .text_color(p.success)
+                                    .text_color(p.success_on_tint)
                                     .whitespace_nowrap()
                                     .flex_shrink_0()
                                     .child("Fastest TTFT"),
@@ -928,7 +928,7 @@ impl ShaleRootView {
                                     .text_size(px(10.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .font_family(mono.clone())
-                                    .text_color(p.success)
+                                    .text_color(p.success_on_tint)
                                     .whitespace_nowrap()
                                     .flex_shrink_0()
                                     .child("Lowest Cost"),
@@ -949,7 +949,7 @@ impl ShaleRootView {
                                     .text_size(px(10.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .font_family(mono.clone())
-                                    .text_color(p.primary)
+                                    .text_color(p.primary_on_tint)
                                     .whitespace_nowrap()
                                     .flex_shrink_0()
                                     .child("Highest tok/s"),
@@ -970,7 +970,7 @@ impl ShaleRootView {
                                     .text_size(px(10.5))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .font_family(mono.clone())
-                                    .text_color(p.primary)
+                                    .text_color(p.primary_on_tint)
                                     .whitespace_nowrap()
                                     .flex_shrink_0()
                                     .child("Selected Winner"),
@@ -1041,7 +1041,7 @@ impl ShaleRootView {
                                                         div()
                                                             .text_size(px(12.5))
                                                             .font_weight(FontWeight::SEMIBOLD)
-                                                            .text_color(p.danger)
+                                                            .text_color(p.danger_on_tint)
                                                             .child("Request failed"),
                                                     ),
                                             )
@@ -1128,7 +1128,7 @@ impl ShaleRootView {
                                                                 .text_size(px(11.))
                                                                 .font_weight(FontWeight::SEMIBOLD)
                                                                 .font_family(mono.clone())
-                                                                .text_color(p.primary)
+                                                                .text_color(p.primary_on_tint)
                                                                 .child(if is_winner {
                                                                     "Baseline · Winner"
                                                                 } else {
@@ -1448,9 +1448,9 @@ impl ShaleRootView {
                     .state
                     .provider_readiness_label(slot.provider_id, slot.provider_kind);
                 let (status_color, status_text) = if is_ready {
-                    (p.success, p.success)
+                    (p.success, p.success_on_tint)
                 } else if slot.provider_kind.is_local() {
-                    (p.tertiary, p.tertiary)
+                    (p.tertiary, p.muted_foreground)
                 } else {
                     (p.warning, p.warning_on_tint)
                 };
