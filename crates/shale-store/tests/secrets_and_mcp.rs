@@ -288,11 +288,15 @@ fn mcp_http_url_rejects_userinfo_isolates_query_tokens_and_preserves_redacted_ro
 }
 
 #[test]
-fn write_private_file_atomic_sets_private_mode_and_rejects_symlinks() {
+fn write_permitted_file_sets_private_mode_and_rejects_symlinks() {
     let dir = tempdir().unwrap();
     let target = dir.path().join("export.md");
 
-    shale_store::write_private_file_atomic(&target, b"# Private Transcript\n").unwrap();
+    let save = |path: &std::path::Path, contents: &[u8]| {
+        let permission = shale_store::permission_for_existing_file(path);
+        shale_store::write_permitted_file(path, contents, &permission)
+    };
+    save(&target, b"# Private Transcript\n").unwrap();
     assert_eq!(
         std::fs::read_to_string(&target).unwrap(),
         "# Private Transcript\n"
@@ -309,7 +313,7 @@ fn write_private_file_atomic_sets_private_mode_and_rejects_symlinks() {
         assert_eq!(mode, 0o600, "atomic export must have 0o600 permissions");
 
         // Overwrite existing regular file atomically, leaving no temp files behind.
-        shale_store::write_private_file_atomic(&target, b"# Updated Transcript\n").unwrap();
+        save(&target, b"# Updated Transcript\n").unwrap();
         assert_eq!(
             std::fs::read_to_string(&target).unwrap(),
             "# Updated Transcript\n"
@@ -326,7 +330,7 @@ fn write_private_file_atomic_sets_private_mode_and_rejects_symlinks() {
         let link = dir.path().join("symlink_export.md");
         std::os::unix::fs::symlink(&victim, &link).unwrap();
 
-        let err = shale_store::write_private_file_atomic(&link, b"overwritten").unwrap_err();
+        let err = save(&link, b"overwritten").unwrap_err();
         assert!(matches!(err, shale_store::StoreError::Io(_)));
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "untouched");
     }
@@ -339,6 +343,127 @@ fn sorted_file_names(dir: &std::path::Path) -> Vec<String> {
         .collect();
     names.sort();
     names
+}
+
+/// What happens to the target between the dialog's answer and the write.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Between {
+    Nothing,
+    /// The same file gets other contents of the same size.
+    Edited,
+    /// Another file takes the name. Size and time are those of the old one.
+    Swapped,
+    Deleted,
+}
+
+/// A permission covers the file that existed when the dialog closed, and nothing else.
+#[test]
+fn write_permitted_file_replaces_only_the_file_the_user_agreed_to_426() {
+    use shale_store::{PermittedWrite, permission_for_existing_file, write_permitted_file};
+
+    for existed in [false, true] {
+        for between in [
+            Between::Nothing,
+            Between::Edited,
+            Between::Swapped,
+            Between::Deleted,
+        ] {
+            let case = format!("existed: {existed}, then {between:?}");
+            let dir = tempdir().unwrap();
+            let target = dir.path().join("notes.md");
+            if existed {
+                std::fs::write(&target, "old").unwrap();
+            }
+            let permission = permission_for_existing_file(&target);
+            let modified =
+                |path: &std::path::Path| std::fs::metadata(path).and_then(|meta| meta.modified());
+            let set_modified = |path: &std::path::Path, time| {
+                let file = std::fs::File::options().write(true).open(path).unwrap();
+                file.set_modified(time).unwrap();
+            };
+            match between {
+                Between::Nothing => {}
+                Between::Edited => {
+                    let before = modified(&target).unwrap_or(std::time::SystemTime::UNIX_EPOCH);
+                    std::fs::write(&target, "new").unwrap();
+                    // Some file systems only store whole seconds.
+                    set_modified(&target, before + std::time::Duration::from_secs(5));
+                }
+                Between::Swapped => {
+                    let other = dir.path().join("other.md");
+                    std::fs::write(&other, "new").unwrap();
+                    if let Ok(time) = modified(&target) {
+                        set_modified(&other, time);
+                    }
+                    std::fs::rename(&other, &target).unwrap();
+                }
+                Between::Deleted => {
+                    let _ = std::fs::remove_file(&target);
+                }
+            }
+
+            let result = write_permitted_file(&target, b"export", &permission).unwrap();
+            let changed = matches!(between, Between::Edited | Between::Swapped);
+            if changed {
+                assert!(matches!(result, PermittedWrite::Taken(_)), "{case}");
+                assert_eq!(std::fs::read_to_string(&target).unwrap(), "new", "{case}");
+            } else {
+                assert_eq!(result, PermittedWrite::Written(target.clone()), "{case}");
+                assert_eq!(std::fs::read_to_string(&target).unwrap(), "export");
+            }
+            assert_eq!(sorted_file_names(dir.path()), ["notes.md"], "{case}");
+
+            // The answer to the question about the new file covers that file.
+            if let PermittedWrite::Taken(existing) = result {
+                let replace = shale_core::SavePermission::Replace(existing);
+                for (contents, written) in [("again", true), ("stale", false)] {
+                    let result =
+                        write_permitted_file(&target, contents.as_bytes(), &replace).unwrap();
+                    assert_eq!(matches!(result, PermittedWrite::Written(_)), written);
+                }
+                assert_eq!(std::fs::read_to_string(&target).unwrap(), "again");
+                let keep_both = shale_core::SavePermission::KeepBoth;
+                let result = write_permitted_file(&target, b"both", &keep_both).unwrap();
+                let numbered = dir.path().join("notes (2).md");
+                assert_eq!(result, PermittedWrite::Written(numbered));
+                assert_eq!(std::fs::read_to_string(&target).unwrap(), "again");
+            }
+        }
+    }
+}
+
+/// Two windows that write at the same moment must not both use the permission for one file.
+#[test]
+fn parallel_permitted_writes_replace_a_file_once_426() {
+    use shale_store::{PermittedWrite, permission_for_existing_file, write_permitted_file};
+
+    for existed in [false, true] {
+        for _ in 0..20 {
+            let dir = tempdir().unwrap();
+            let target = dir.path().join("notes.md");
+            if existed {
+                std::fs::write(&target, "old").unwrap();
+            }
+            let permission = permission_for_existing_file(&target);
+            let start = std::sync::Barrier::new(2);
+            let written = thread::scope(|scope| {
+                let writers = ["window 1", "window 2"].map(|contents| {
+                    let (target, permission, start) = (&target, &permission, &start);
+                    scope.spawn(move || {
+                        start.wait();
+                        let result =
+                            write_permitted_file(target, contents.as_bytes(), permission).unwrap();
+                        matches!(result, PermittedWrite::Written(_)).then_some(contents)
+                    })
+                });
+                let results = writers.map(|writer| writer.join().unwrap());
+                results.into_iter().flatten().collect::<Vec<_>>()
+            });
+            assert_eq!(written.len(), 1, "existed: {existed}, {written:?}");
+            assert_eq!(std::fs::read_to_string(&target).unwrap(), written[0]);
+            assert_eq!(sorted_file_names(dir.path()), ["notes.md"]);
+        }
+    }
 }
 
 #[test]

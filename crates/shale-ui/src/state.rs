@@ -3829,6 +3829,9 @@ impl ShaleUiState {
                 }
                 self.sync_compaction_in_progress();
             }
+            // The view that sent the export asks the question. It needs a window for that.
+            CoreEvent::SaveDestinationChecked { .. }
+            | CoreEvent::ExportNeedsReplaceConfirmation { .. } => {}
             CoreEvent::Notification {
                 level,
                 title,
