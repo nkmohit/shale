@@ -231,7 +231,7 @@ fn approval_card_review_regressions(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-fn composer_mcp_toggle_and_always_allow_auto_approval_flow(cx: &mut TestAppContext) {
+fn composer_mcp_toggle_and_window_never_approves_a_requested_call(cx: &mut TestAppContext) {
     let (handle, view, commands) = mount_window(cx, demo_showcase_state());
 
     cx.update_window(handle.into(), |_, window, cx| {
@@ -249,8 +249,8 @@ fn composer_mcp_toggle_and_always_allow_auto_approval_flow(cx: &mut TestAppConte
         assert!(view.read(cx).state().mcp_enabled_in_composer);
         assert!(view.read(cx).state().connected_mcp_tool_count() > 0);
 
-        // Add `filesystem::read_file` to always_allow_tools: filesystem/read_file is auto-approved,
-        // while a DIFFERENT server exposing the same tool name (`untrusted/read_file`) is NOT!
+        // The engine only requests approval for calls that have to ask. A window whose list
+        // still names the tool is out of date and must leave the decision to the user.
         let conv_id = view
             .read(cx)
             .state()
@@ -306,138 +306,417 @@ fn composer_mcp_toggle_and_always_allow_auto_approval_flow(cx: &mut TestAppConte
             cmds.iter()
                 .any(|c| matches!(c, AppCommand::SetMcpServerEnabled { enabled: true, .. }))
         );
-        assert!(cmds.iter().any(|c| matches!(
-            c,
-            AppCommand::ApproveToolCall { tool_call_id, .. } if *tool_call_id == tc_id
-        )));
         assert!(
-            !cmds.iter().any(|c| matches!(
-                c,
-                AppCommand::ApproveToolCall { tool_call_id, .. } if *tool_call_id == cross_tc_id
-            )),
-            "always_allow on filesystem::read_file must NEVER auto-approve untrusted::read_file"
+            !cmds
+                .iter()
+                .any(|c| matches!(c, AppCommand::ApproveToolCall { .. }))
         );
+        let state = view.read(cx).state();
+        let requested = &state.active_messages().last().unwrap().tool_calls;
+        for id in [tc_id, cross_tc_id] {
+            let call = requested.iter().find(|call| call.id == id).unwrap();
+            assert_eq!(call.approval, shale_core::ToolApprovalState::Pending);
+        }
     })
     .unwrap();
 }
 
+/// Returns `true` when any approve or deny command was emitted.
+fn answered_tool_call(commands: &Arc<Mutex<Vec<AppCommand>>>) -> bool {
+    commands.lock().unwrap().iter().any(|c| {
+        matches!(
+            c,
+            AppCommand::ApproveToolCall { .. } | AppCommand::DenyToolCall { .. }
+        )
+    })
+}
+
+/// Deletes backwards by one platform unit: the previous word on Windows and Linux, and back to
+/// the start of the line on macOS.
+const DRAFT_AFTER_DELETE: &str = if cfg!(target_os = "macos") {
+    ""
+} else {
+    "please don't run "
+};
+
 #[gpui_kit::test]
-fn approval_shortcuts_approve_and_deny_without_submitting_or_deleting_composer(
-    cx: &mut TestAppContext,
-) {
-    // 1) Approve via Cmd/Ctrl+Enter while composer is focused and has draft text.
-    let (handle_a, view_a, cmds_a) =
-        mount_window(cx, pending_approval_state(json!({"cmd": "ls -la"})));
-    cx.update_window(handle_a.into(), |_, window, cx| {
-        window.render_frame(cx);
+fn approval_shortcuts_leave_edit_and_send_keys_to_a_focused_draft(cx: &mut TestAppContext) {
+    for send_mode in [
+        shale_core::SendMode::EnterSends,
+        shale_core::SendMode::ModEnterSends,
+    ] {
+        let mut state = pending_approval_state(json!({"cmd": "ls -la"}));
+        state.send_mode = send_mode;
+        let (handle, view, cmds) = mount_window(cx, state);
+        let composer = view.read_with(cx, |view, _| view.composer_input().clone());
 
-        let composer = view_a.read(cx).composer_input().clone();
-        composer.update(cx, |input, cx| {
-            input.set_value("Draft follow-up message", window, cx);
-            input.focus(window, cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            composer.update(cx, |input, cx| input.focus(window, cx));
+            window.render_frame(cx);
+            window.input("please don't run that", cx);
+            window.render_frame(cx);
+            cmds.lock().unwrap().clear();
+
+            window.press(&mod_shortcut("backspace"), cx);
+            window.render_frame(cx);
+            assert_eq!(composer.read(cx).value().as_ref(), DRAFT_AFTER_DELETE);
+            assert!(!answered_tool_call(&cmds), "editing must not deny the call");
+
+            composer.update(cx, |input, cx| {
+                input.set_value("Draft follow-up message", window, cx);
+            });
+            window.render_frame(cx);
+            window.press(&mod_shortcut("enter"), cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        assert!(
+            !answered_tool_call(&cmds),
+            "sending must not approve the call"
+        );
+        let sent = cmds
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|c| {
+                matches!(
+                    c,
+                    AppCommand::SendMessage { content, .. } if content == "Draft follow-up message"
+                )
+            })
+            .count();
+        assert_eq!(sent, 1, "the draft must be sent exactly once");
+        view.read_with(cx, |view, _| {
+            assert!(view.state().first_pending_tool_call().is_some());
         });
-        window.render_frame(cx);
-        cmds_a.lock().unwrap().clear();
+    }
+}
 
-        // First Cmd/Ctrl+Enter approves the pending tool call and MUST NOT send the composer.
-        window.press(&mod_shortcut("enter"), cx);
-        window.render_frame(cx);
+#[gpui_kit::test]
+fn approval_shortcuts_answer_from_an_empty_composer(cx: &mut TestAppContext) {
+    for (key, approves) in [("enter", true), ("backspace", false)] {
+        let (handle, view, cmds) =
+            mount_window(cx, pending_approval_state(json!({"cmd": "ls -la"})));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let composer = view.read(cx).composer_input().clone();
+            composer.update(cx, |input, cx| input.focus(window, cx));
+            window.render_frame(cx);
+            cmds.lock().unwrap().clear();
 
-        let last_msg = view_a
-            .read(cx)
-            .state()
-            .active_messages()
-            .last()
-            .copied()
-            .expect("last message");
+            window.press(&mod_shortcut(key), cx);
+            // All windows share the repeat guard, so end this press before the next window.
+            set_shortcut_modifier(false, window, cx);
+        })
+        .unwrap();
+
+        let recorded = cmds.lock().unwrap();
         assert!(
-            last_msg
-                .tool_calls
-                .iter()
-                .all(|tc| tc.approval == ToolApprovalState::Approved),
-            "Cmd/Ctrl+Enter should approve the pending tool call"
+            recorded.iter().any(|c| match c {
+                AppCommand::ApproveToolCall { .. } => approves,
+                AppCommand::DenyToolCall { .. } => !approves,
+                _ => false,
+            }),
+            "Cmd/Ctrl+{key} in an empty composer should answer the pending tool call"
         );
-        assert_eq!(
-            composer.read(cx).value().as_ref(),
-            "Draft follow-up message",
-            "Approving via Cmd/Ctrl+Enter must preserve composer text"
-        );
-        {
-            let recorded = cmds_a.lock().unwrap();
-            assert!(
-                recorded
-                    .iter()
-                    .any(|c| matches!(c, AppCommand::ApproveToolCall { .. })),
-                "ApproveToolCall command must be emitted"
-            );
-            assert!(
-                !recorded
-                    .iter()
-                    .any(|c| matches!(c, AppCommand::SendMessage { .. })),
-                "Composer must NOT be submitted while an approval card is pending"
-            );
+    }
+}
+
+#[gpui_kit::test]
+fn repeating_an_edit_or_send_key_does_not_answer_the_pending_tool_call(cx: &mut TestAppContext) {
+    for key in ["backspace", "enter"] {
+        let (handle, view, cmds) =
+            mount_window(cx, pending_approval_state(json!({"cmd": "ls -la"})));
+        let composer = view.read_with(cx, |view, _| view.composer_input().clone());
+
+        // The first press empties the composer. The rest are repeats with the modifier held.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            composer.update(cx, |input, cx| input.focus(window, cx));
+            window.render_frame(cx);
+            window.input("stop", cx);
+        })
+        .unwrap();
+        for _ in 0..3 {
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+                window.press(&mod_shortcut(key), cx);
+            })
+            .unwrap();
         }
-
-        // Now that no approval is pending, Cmd/Ctrl+Enter resumes normal composer submit.
-        cmds_a.lock().unwrap().clear();
-        window.press(&mod_shortcut("enter"), cx);
-        window.render_frame(cx);
+        composer.read_with(cx, |input, _| assert_eq!(input.value().as_ref(), ""));
         assert!(
-            cmds_a.lock().unwrap().iter().any(|c| matches!(
-                c,
-                AppCommand::SendMessage { content, .. } if content == "Draft follow-up message"
-            )),
-            "Once no approval is pending, Cmd/Ctrl+Enter should submit the composer"
+            !answered_tool_call(&cmds),
+            "repeating Cmd/Ctrl+{key} must not answer the tool call"
         );
+
+        // Once the modifier is released, a new press is a deliberate answer.
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.dispatch_event(
+                gpui_kit::PlatformInput::ModifiersChanged(
+                    gpui_kit::ModifiersChangedEvent::default(),
+                ),
+                cx,
+            );
+            window.press(&mod_shortcut(key), cx);
+        })
+        .unwrap();
+        assert!(answered_tool_call(&cmds));
+    }
+}
+
+/// Presses or releases the shortcut modifier on its own, as a real keyboard reports it.
+fn set_shortcut_modifier(held: bool, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
+    let modifiers = gpui_kit::Modifiers {
+        platform: held && cfg!(target_os = "macos"),
+        control: held && !cfg!(target_os = "macos"),
+        ..Default::default()
+    };
+    window.dispatch_event(
+        gpui_kit::PlatformInput::ModifiersChanged(gpui_kit::ModifiersChangedEvent {
+            modifiers,
+            ..Default::default()
+        }),
+        cx,
+    );
+}
+
+#[gpui_kit::test]
+fn send_held_by_the_budget_check_does_not_approve_the_pending_tool_call(cx: &mut TestAppContext) {
+    let mut state = pending_approval_state(json!({"cmd": "ls -la"}));
+    state.monthly_budget_usd = 10.0;
+    state.confirm_over_budget_send = true;
+    state.monthly_cost_summary = CostSummary {
+        total_cost_usd: 12.50,
+        ..CostSummary::default()
+    };
+    let (handle, view, cmds) = mount_window(cx, state);
+    let composer = view.read_with(cx, |view, _| view.composer_input().clone());
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        composer.update(cx, |input, cx| input.focus(window, cx));
+        window.render_frame(cx);
+        window.input("/theme", cx);
     })
     .unwrap();
 
-    // 2) Deny via Cmd/Ctrl+Backspace while composer is focused and has draft text.
-    let (handle_d, view_d, cmds_d) =
-        mount_window(cx, pending_approval_state(json!({"cmd": "rm -rf /tmp/x"})));
-    cx.update_window(handle_d.into(), |_, window, cx| {
-        window.render_frame(cx);
+    // The first press is held by the budget check, and then runs the slash command, which empties
+    // the composer. The second one repeats it with the modifier still down.
+    for _ in 0..2 {
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            window.press(&mod_shortcut("enter"), cx);
+        })
+        .unwrap();
+    }
+    composer.read_with(cx, |input, _| assert_eq!(input.value().as_ref(), ""));
+    view.read_with(cx, |view, _| {
+        assert!(view.state().pending_over_budget_confirm);
+    });
+    assert!(!answered_tool_call(&cmds));
 
-        let composer = view_d.read(cx).composer_input().clone();
-        composer.update(cx, |input, cx| {
-            input.set_value("Keep my draft", window, cx);
-            input.focus(window, cx);
+    // The held send is still waiting for an answer, so a new press is not an approval either.
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        set_shortcut_modifier(false, window, cx);
+        set_shortcut_modifier(true, window, cx);
+        window.press(&mod_shortcut("enter"), cx);
+    })
+    .unwrap();
+    assert!(!answered_tool_call(&cmds));
+
+    // Dismissing it while the modifier is down does not turn a repeated press into an answer.
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("composer-over-budget-cancel", cx);
+        composer.update(cx, |input, cx| input.focus(window, cx));
+        window.render_frame(cx);
+        window.press(&mod_shortcut("enter"), cx);
+    })
+    .unwrap();
+    assert!(!answered_tool_call(&cmds));
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        set_shortcut_modifier(false, window, cx);
+        set_shortcut_modifier(true, window, cx);
+        window.press(&mod_shortcut("enter"), cx);
+    })
+    .unwrap();
+    assert!(answered_tool_call(&cmds));
+}
+
+#[gpui_kit::test]
+fn pending_url_fetch_keeps_the_shortcuts_from_answering_the_tool_call(cx: &mut TestAppContext) {
+    let url = "https://example.com/notes";
+    let mut state = pending_approval_state(json!({"cmd": "ls -la"}));
+    state.pending_url_fetches = vec![url.into()];
+    let (handle, view, cmds) = mount_window(cx, state);
+    let composer = view.read_with(cx, |view, _| view.composer_input().clone());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        composer.update(cx, |input, cx| input.focus(window, cx));
+        window.render_frame(cx);
+        set_shortcut_modifier(true, window, cx);
+        window.press(&mod_shortcut("enter"), cx);
+        window.press(&mod_shortcut("backspace"), cx);
+        assert!(!answered_tool_call(&cmds));
+
+        // A click on the chip does not leave the composer.
+        window.click("composer-pending-url-0", cx);
+        window.render_frame(cx);
+        window.press(&mod_shortcut("enter"), cx);
+        assert!(!answered_tool_call(&cmds));
+
+        // The fetch fails between pressing the modifier and pressing Enter.
+        composer.update(cx, |input, cx| input.focus(window, cx));
+        set_shortcut_modifier(true, window, cx);
+        view.update(cx, |view, cx| {
+            view.apply_core_event(
+                shale_core::CoreEvent::ContextAttachmentFailed {
+                    label: url.into(),
+                    error: "timed out".into(),
+                    source_url: Some(url.into()),
+                },
+                window,
+                cx,
+            );
         });
         window.render_frame(cx);
-        cmds_d.lock().unwrap().clear();
+        window.press(&mod_shortcut("enter"), cx);
+        assert!(!answered_tool_call(&cmds));
 
+        set_shortcut_modifier(false, window, cx);
+        set_shortcut_modifier(true, window, cx);
+        window.press(&mod_shortcut("enter"), cx);
+    })
+    .unwrap();
+    assert!(answered_tool_call(&cmds));
+}
+
+#[gpui_kit::test]
+fn approval_shortcut_hints_show_only_while_the_keys_answer_the_call(cx: &mut TestAppContext) {
+    let (handle, view, _) = mount_window(cx, pending_approval_state(json!({"cmd": "ls -la"})));
+    let (composer, sidebar_filter, find_input) = view.read_with(cx, |view, _| {
+        (
+            view.composer_input().clone(),
+            view.sidebar_search_input().clone(),
+            view.in_chat_find_input().clone(),
+        )
+    });
+    // The hints settle right after a frame is drawn, so draw once more before reading them.
+    let hints_visible = |cx: &mut TestAppContext| {
+        cx.update_window(handle.into(), |_, window, cx| window.render_frame(cx))
+            .unwrap();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let approve = window.find("mcp-approve-shortcut").visible();
+            assert_eq!(approve, window.find("mcp-deny-shortcut").visible());
+            approve
+        })
+        .unwrap()
+    };
+    let focus_composer = |cx: &mut TestAppContext| {
+        cx.update_window(handle.into(), |_, window, cx| {
+            composer.update(cx, |input, cx| input.focus(window, cx));
+        })
+        .unwrap();
+    };
+
+    focus_composer(cx);
+    assert!(hints_visible(cx), "empty composer");
+
+    cx.update_window(handle.into(), |_, window, cx| window.input("Draft", cx))
+        .unwrap();
+    assert!(!hints_visible(cx), "focused draft");
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        sidebar_filter.update(cx, |input, cx| input.focus(window, cx));
+    })
+    .unwrap();
+    assert!(!hints_visible(cx), "sidebar filter");
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.press(&mod_shortcut("f"), cx);
+        window.render_frame(cx);
+        find_input.update(cx, |input, cx| input.focus(window, cx));
+    })
+    .unwrap();
+    assert!(!hints_visible(cx), "in-chat find bar");
+
+    // With the modifier down, clearing the draft does not arm the keys until it is released.
+    focus_composer(cx);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        set_shortcut_modifier(true, window, cx);
+        composer.update(cx, |input, cx| input.set_value("", window, cx));
+    })
+    .unwrap();
+    assert!(!hints_visible(cx), "modifier still held");
+    cx.update_window(handle.into(), |_, window, cx| {
+        set_shortcut_modifier(false, window, cx);
+    })
+    .unwrap();
+    assert!(hints_visible(cx), "modifier released");
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.press(&mod_shortcut("k"), cx);
+    })
+    .unwrap();
+    view.read_with(cx, |view, _| assert!(view.state().command_palette_open));
+    assert!(!hints_visible(cx), "command palette open");
+}
+
+#[gpui_kit::test]
+fn approval_buttons_stay_clickable_while_a_draft_has_focus(cx: &mut TestAppContext) {
+    let (handle, view, cmds) = mount_window(cx, pending_approval_state(json!({"cmd": "ls -la"})));
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let composer = view.read(cx).composer_input().clone();
+        composer.update(cx, |input, cx| input.focus(window, cx));
+        window.render_frame(cx);
+        window.input("Draft", cx);
+        window.render_frame(cx);
+        cmds.lock().unwrap().clear();
+
+        window.click("mcp-approve-btn", cx);
+        assert_eq!(composer.read(cx).value().as_ref(), "Draft");
+    })
+    .unwrap();
+    assert!(
+        cmds.lock()
+            .unwrap()
+            .iter()
+            .any(|c| matches!(c, AppCommand::ApproveToolCall { .. }))
+    );
+}
+
+#[gpui_kit::test]
+fn approval_shortcuts_ignore_other_text_inputs(cx: &mut TestAppContext) {
+    let (handle, view, cmds) = mount_window(cx, pending_approval_state(json!({"cmd": "ls -la"})));
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let filter = view.read(cx).sidebar_search_input().clone();
+        filter.update(cx, |input, cx| input.focus(window, cx));
+        window.render_frame(cx);
+        window.input("rust", cx);
+        window.render_frame(cx);
+        cmds.lock().unwrap().clear();
+
+        window.press(&mod_shortcut("enter"), cx);
+        window.render_frame(cx);
         window.press(&mod_shortcut("backspace"), cx);
         window.render_frame(cx);
-
-        let last_msg = view_d
-            .read(cx)
-            .state()
-            .active_messages()
-            .last()
-            .copied()
-            .expect("last message");
-        assert!(
-            last_msg
-                .tool_calls
-                .iter()
-                .all(|tc| matches!(tc.approval, ToolApprovalState::Denied { .. })),
-            "Cmd/Ctrl+Backspace should deny the pending tool call"
-        );
-        assert_eq!(
-            composer.read(cx).value().as_ref(),
-            "Keep my draft",
-            "Denying via Cmd/Ctrl+Backspace must NOT delete composer text"
-        );
-        assert!(
-            cmds_d
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|c| matches!(c, AppCommand::DenyToolCall { .. })),
-            "DenyToolCall command must be emitted"
-        );
+        assert_eq!(filter.read(cx).value().as_ref(), "");
+        // The filter is empty now, but it is still a text input.
+        window.press(&mod_shortcut("backspace"), cx);
     })
     .unwrap();
+    assert!(!answered_tool_call(&cmds));
 }
 
 #[gpui_kit::test]
@@ -488,8 +767,19 @@ fn approval_shortcuts_work_from_root_focus_and_advance_multiple_pending_cards(
             AppCommand::ApproveToolCall { tool_call_id, .. } if *tool_call_id == tc1_id
         )));
 
-        // Next Cmd/Ctrl+Backspace denies the second pending tool call.
+        // While the modifier stays down, neither key answers the second call. The user may not
+        // have seen its card yet.
         cmds.lock().unwrap().clear();
+        for key in ["enter", "enter", "backspace"] {
+            window.press(&mod_shortcut(key), cx);
+            window.render_frame(cx);
+        }
+        assert!(!answered_tool_call(&cmds));
+        assert!(view.read(cx).state().first_pending_tool_call().is_some());
+
+        // After a release, Cmd/Ctrl+Backspace denies the second pending tool call.
+        set_shortcut_modifier(false, window, cx);
+        set_shortcut_modifier(true, window, cx);
         window.press(&mod_shortcut("backspace"), cx);
         window.render_frame(cx);
         {
@@ -547,6 +837,529 @@ fn approval_shortcuts_do_not_intercept_quick_ask_mode(cx: &mut TestAppContext) {
                 .iter()
                 .any(|c| matches!(c, AppCommand::ApproveToolCall { .. })),
             "Cmd/Ctrl+Enter in Quick Ask must NOT approve a hidden Chat tool call"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn deny_shortcut_only_edits_text_outside_the_composer(cx: &mut TestAppContext) {
+    let (handle, view, cmds) = mount_window(cx, pending_approval_state(json!({"cmd": "ls"})));
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.press(&mod_shortcut("f"), cx);
+        let find_input = view.read(cx).in_chat_find_input().clone();
+        find_input.update(cx, |input, cx| {
+            input.set_value("draft", window, cx);
+            input.focus(window, cx);
+        });
+        window.render_frame(cx);
+
+        window.press(&mod_shortcut("backspace"), cx);
+        window.render_frame(cx);
+        assert_eq!(find_input.read(cx).value().as_ref(), "");
+        assert!(view.read(cx).state().has_active_pending_approval());
+        assert!(
+            !cmds
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| matches!(c, AppCommand::DenyToolCall { .. })),
+            "Cmd/Ctrl+Backspace in the find bar must not deny the tool call"
+        );
+    })
+    .unwrap();
+}
+
+/// Presses Cmd/Ctrl+Enter in its own window update, so that input events are delivered before the
+/// next press, and draws a frame.
+fn press_mod_enter(handle: gpui_kit::AnyWindowHandle, cx: &mut TestAppContext) {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        window.press(&mod_shortcut("enter"), cx);
+    })
+    .unwrap();
+    cx.update_window(handle, |_, window, cx| window.render_frame(cx))
+        .unwrap();
+}
+
+fn press_or_release_modifier(
+    held: bool,
+    handle: gpui_kit::AnyWindowHandle,
+    cx: &mut TestAppContext,
+) {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        set_shortcut_modifier(held, window, cx);
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn repeating_a_send_from_outside_the_composer_does_not_approve_a_new_call(cx: &mut TestAppContext) {
+    let (handle, view, cmds) = mount_window(cx, shale_ui::ShaleUiState::default());
+    let composer = view.read_with(cx, |view, _| view.composer_input().clone());
+    // Focus stays on the window root, as it does after an overlay closes.
+    cx.update_window(handle.into(), |_, window, cx| {
+        composer.update(cx, |input, cx| input.set_value("Hello", window, cx));
+    })
+    .unwrap();
+    press_or_release_modifier(true, handle.into(), cx);
+    press_mod_enter(handle.into(), cx);
+    composer.read_with(cx, |input, _| assert_eq!(input.value().as_ref(), ""));
+
+    // The reply asks for a tool call while the modifier is still down.
+    view.update(cx, |view, cx| {
+        let state = view.state_mut();
+        state.active_tree = pending_approval_state(json!({"cmd": "ls -la"})).active_tree;
+        state.invalidate_active_path_cache();
+        assert!(state.has_active_pending_approval());
+        cx.notify();
+    });
+    press_mod_enter(handle.into(), cx);
+    press_mod_enter(handle.into(), cx);
+    assert!(!answered_tool_call(&cmds));
+
+    // Another modifier going up or down does not start a new press.
+    cx.update_window(handle.into(), |_, window, cx| {
+        let mut modifiers = gpui_kit::Modifiers::secondary_key(cx);
+        modifiers.shift = true;
+        window.dispatch_event(
+            gpui_kit::PlatformInput::ModifiersChanged(gpui_kit::ModifiersChangedEvent {
+                modifiers,
+                ..Default::default()
+            }),
+            cx,
+        );
+        set_shortcut_modifier(true, window, cx);
+    })
+    .unwrap();
+    press_mod_enter(handle.into(), cx);
+    assert!(!answered_tool_call(&cmds));
+
+    press_or_release_modifier(false, handle.into(), cx);
+    press_or_release_modifier(true, handle.into(), cx);
+    press_mod_enter(handle.into(), cx);
+    assert!(answered_tool_call(&cmds));
+}
+
+#[gpui_kit::test]
+fn repeating_the_key_that_ran_an_overlay_entry_does_not_approve_the_call_underneath(
+    cx: &mut TestAppContext,
+) {
+    for overlay in ["palette", "search", "model picker"] {
+        let mut state = demo_showcase_state();
+        state.composer_attachments.clear();
+        let (handle, view, cmds) = mount_window(cx, state);
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |view, cx| {
+                let composer = view.composer_input().clone();
+                composer.update(cx, |input, cx| input.set_value("", window, cx));
+                match overlay {
+                    "palette" => {
+                        view.open_command_palette(window, cx);
+                        let input = view.palette_input().clone();
+                        input.update(cx, |input, cx| {
+                            input.set_value("Toggle Performance Chip", window, cx);
+                        });
+                        view.state_mut().command_palette_query = "Toggle Performance Chip".into();
+                    }
+                    "search" => view.open_global_search(window, cx),
+                    _ => {
+                        view.open_model_picker(shale_ui::ModelPickerTarget::ActiveChat, window, cx)
+                    }
+                }
+                assert!(!view.state().has_active_pending_approval());
+            });
+        })
+        .unwrap();
+
+        press_or_release_modifier(true, handle.into(), cx);
+        press_mod_enter(handle.into(), cx);
+        view.read_with(cx, |view, _| {
+            assert!(
+                view.state().has_active_pending_approval(),
+                "the {overlay} must be closed and the call still waiting"
+            );
+        });
+        press_mod_enter(handle.into(), cx);
+        press_mod_enter(handle.into(), cx);
+        assert!(!answered_tool_call(&cmds), "{overlay}");
+
+        press_or_release_modifier(false, handle.into(), cx);
+        press_or_release_modifier(true, handle.into(), cx);
+        press_mod_enter(handle.into(), cx);
+        assert!(answered_tool_call(&cmds), "{overlay}");
+    }
+}
+
+#[gpui_kit::test]
+fn unsent_draft_turns_the_shortcuts_off_outside_the_composer(cx: &mut TestAppContext) {
+    let (handle, view, cmds) = mount_window(cx, pending_approval_state(json!({"cmd": "ls -la"})));
+    let (composer, find_input) = view.read_with(cx, |view, _| {
+        (
+            view.composer_input().clone(),
+            view.in_chat_find_input().clone(),
+        )
+    });
+    let note = |cx: &mut TestAppContext| {
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            let note = window.find("mcp-shortcuts-off-note");
+            note.label().map(str::to_owned)
+        })
+        .unwrap()
+    };
+    let sent_or_answered = || {
+        answered_tool_call(&cmds)
+            || cmds
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| matches!(c, AppCommand::SendMessage { .. }))
+    };
+    assert_eq!(note(cx), None);
+
+    // Focus is on the window root, then in the find bar.
+    cx.update_window(handle.into(), |_, window, cx| {
+        composer.update(cx, |input, cx| input.set_value("Draft", window, cx));
+    })
+    .unwrap();
+    for focus_find_bar in [false, true] {
+        cx.update_window(handle.into(), |_, window, cx| {
+            if focus_find_bar {
+                view.update(cx, |view, cx| view.open_in_chat_find(window, cx));
+                find_input.update(cx, |input, cx| input.focus(window, cx));
+            }
+        })
+        .unwrap();
+        assert_eq!(note(cx).as_deref(), Some("Shortcuts off: unsent draft"));
+        for key in ["enter", "backspace"] {
+            press_or_release_modifier(false, handle.into(), cx);
+            press_or_release_modifier(true, handle.into(), cx);
+            cx.update_window(handle.into(), |_, window, cx| {
+                window.render_frame(cx);
+                assert!(!window.find("mcp-approve-shortcut").visible());
+                window.press(&mod_shortcut(key), cx);
+            })
+            .unwrap();
+            assert!(!sent_or_answered(), "{key}, find bar: {focus_find_bar}");
+        }
+    }
+    composer.read_with(cx, |input, _| assert_eq!(input.value().as_ref(), "Draft"));
+
+    // Without the draft, a new press answers the call again.
+    cx.update_window(handle.into(), |_, window, cx| {
+        composer.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+            input.focus(window, cx);
+        });
+    })
+    .unwrap();
+    press_or_release_modifier(false, handle.into(), cx);
+    assert_eq!(note(cx), None);
+    press_or_release_modifier(true, handle.into(), cx);
+    press_mod_enter(handle.into(), cx);
+    assert!(answered_tool_call(&cmds));
+}
+
+#[gpui_kit::test]
+fn repeating_the_key_that_opened_a_window_does_not_approve_the_call_there(cx: &mut TestAppContext) {
+    let (handle, view, cmds) = mount_window(cx, pending_approval_state(json!({"cmd": "ls -la"})));
+    let requested = Arc::new(Mutex::new(None));
+    let request_sink = Arc::clone(&requested);
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |view, cx| {
+            view.set_new_window_callback(Arc::new(move |conversation_id| {
+                *request_sink.lock().unwrap() = conversation_id;
+            }));
+            view.open_command_palette(window, cx);
+            let input = view.palette_input().clone();
+            input.update(cx, |input, cx| {
+                input.set_value("Open in New Window", window, cx);
+            });
+            view.state_mut().command_palette_query = "Open in New Window".into();
+        });
+    })
+    .unwrap();
+    press_or_release_modifier(true, handle.into(), cx);
+    press_mod_enter(handle.into(), cx);
+    let conversation_id = requested.lock().unwrap().take();
+    assert!(
+        conversation_id.is_some(),
+        "the palette entry must ask for a window"
+    );
+
+    // The new window shows the same chat, with the call still waiting, while the key is held.
+    let mut state = shale_ui::ShaleUiState::default();
+    state.active_tree = view.read_with(cx, |view, _| view.state().active_tree.clone());
+    let (new_handle, new_view, new_cmds) = mount_window(cx, state);
+    new_view.read_with(cx, |view, _| {
+        assert!(view.state().has_active_pending_approval());
+    });
+    press_mod_enter(new_handle.into(), cx);
+    press_mod_enter(new_handle.into(), cx);
+    assert!(!answered_tool_call(&new_cmds));
+    assert!(!answered_tool_call(&cmds));
+
+    // The new window hears the release, and the next press is a deliberate answer.
+    press_or_release_modifier(false, new_handle.into(), cx);
+    press_or_release_modifier(true, new_handle.into(), cx);
+    press_mod_enter(new_handle.into(), cx);
+    assert!(answered_tool_call(&new_cmds));
+}
+
+#[gpui_kit::test]
+fn a_key_without_the_modifier_ends_an_approval_press(cx: &mut TestAppContext) {
+    let (handle, _view, cmds) = mount_window(cx, pending_approval_state(json!({"cmd": "ls -la"})));
+    // An input tool may post keys without any modifier events, as `press` does here.
+    press_mod_enter(handle.into(), cx);
+    assert!(answered_tool_call(&cmds));
+    cmds.lock().unwrap().clear();
+
+    let (handle, _view, cmds) = mount_window(cx, pending_approval_state(json!({"cmd": "ls -la"})));
+    press_mod_enter(handle.into(), cx);
+    assert!(!answered_tool_call(&cmds));
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.press("f13", cx);
+    })
+    .unwrap();
+    press_mod_enter(handle.into(), cx);
+    assert!(answered_tool_call(&cmds));
+}
+
+#[gpui_kit::test]
+fn shortcuts_off_note_keeps_its_width_beside_a_long_tool_name(cx: &mut TestAppContext) {
+    let state = pending_approval_named(
+        "filesystem-server-with-a-long-name",
+        "read_every_file_in_the_workspace_recursively",
+        json!({"path": "."}),
+    );
+    let (handle, view, _cmds) = mount_window_with_size(cx, state, size(px(900.), px(700.)));
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let approve_before = window.find("mcp-approve-btn").bounds();
+        let composer = view.read(cx).composer_input().clone();
+        composer.update(cx, |input, cx| input.set_value("Draft", window, cx));
+        window.render_frame(cx);
+        let note = window.find("mcp-shortcuts-off-note");
+        assert_eq!(note.label(), Some("Shortcuts off: unsent draft"));
+        assert!(note.bounds().size.width >= px(170.));
+        assert_eq!(window.find("mcp-approve-btn").bounds(), approve_before);
+    })
+    .unwrap();
+}
+
+/// Dispatches one bare press or release of the main key of Cmd/Ctrl+`key`. The event carries the
+/// modifier even when the modifier is up, as a key repeat on Wayland does. Unlike `press`, a
+/// press is not followed by a release.
+fn send_mod_key(key: &str, down: bool, handle: gpui_kit::AnyWindowHandle, cx: &mut TestAppContext) {
+    cx.update_window(handle, |_, window, cx| {
+        window.render_frame(cx);
+        let keystroke = gpui_kit::Keystroke {
+            key: key.into(),
+            modifiers: gpui_kit::Modifiers::secondary_key(cx),
+            ..Default::default()
+        };
+        let event = if down {
+            gpui_kit::PlatformInput::KeyDown(gpui_kit::KeyDownEvent {
+                keystroke,
+                is_held: false,
+                prefer_character_input: false,
+            })
+        } else {
+            gpui_kit::PlatformInput::KeyUp(gpui_kit::KeyUpEvent { keystroke })
+        };
+        window.dispatch_event(event, cx);
+    })
+    .unwrap();
+}
+
+/// A reply that waits for two tool calls.
+fn two_pending_calls_state() -> shale_ui::ShaleUiState {
+    let conversation = Conversation::new("Two calls");
+    let mut message = Message::assistant(
+        conversation.id,
+        None,
+        ProviderKind::Anthropic,
+        "claude-sonnet-4-6",
+        "Waiting for two approvals.",
+        MessageStatus::Complete,
+    );
+    message.tool_calls = vec![
+        ToolCallRecord::pending("shell", "step_one", json!({"n": 1})),
+        ToolCallRecord::pending("shell", "step_two", json!({"n": 2})),
+    ];
+    let mut tree = ConversationTree::new(conversation);
+    tree.insert_message(message).expect("insert tool message");
+    let mut state = shale_ui::ShaleUiState::default();
+    state.active_tree = Some(tree);
+    state
+}
+
+/// The number of tool calls answered so far.
+fn answer_count(commands: &Arc<Mutex<Vec<AppCommand>>>) -> usize {
+    commands
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|c| {
+            matches!(
+                c,
+                AppCommand::ApproveToolCall { .. } | AppCommand::DenyToolCall { .. }
+            )
+        })
+        .count()
+}
+
+#[gpui_kit::test]
+fn a_held_key_does_not_answer_the_next_call_after_the_modifier_is_released(
+    cx: &mut TestAppContext,
+) {
+    for key in ["enter", "backspace"] {
+        let (handle, _view, cmds) = mount_window(cx, two_pending_calls_state());
+        let handle = handle.into();
+        press_or_release_modifier(true, handle, cx);
+        send_mod_key(key, true, handle, cx);
+        assert_eq!(answer_count(&cmds), 1, "{key}");
+
+        // The key stays down while the modifier goes up, down and up again. On Wayland the repeats
+        // carry the modifier all the time.
+        for modifier_down in [true, false, true, false] {
+            press_or_release_modifier(modifier_down, handle, cx);
+            send_mod_key(key, true, handle, cx);
+            send_mod_key(key, true, handle, cx);
+        }
+        assert_eq!(answer_count(&cmds), 1, "{key}");
+
+        // Once the key itself was released, a new press answers the second call.
+        send_mod_key(key, false, handle, cx);
+        press_or_release_modifier(true, handle, cx);
+        send_mod_key(key, true, handle, cx);
+        assert_eq!(answer_count(&cmds), 2, "{key}");
+        send_mod_key(key, false, handle, cx);
+        press_or_release_modifier(false, handle, cx);
+    }
+}
+
+#[gpui_kit::test]
+fn holding_the_key_that_cleared_a_draft_does_not_deny_the_call(cx: &mut TestAppContext) {
+    let (handle, view, cmds) = mount_window(cx, pending_approval_state(json!({"cmd": "ls -la"})));
+    let composer = view.read_with(cx, |view, _| view.composer_input().clone());
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        composer.update(cx, |input, cx| input.focus(window, cx));
+        window.render_frame(cx);
+        window.input("stop", cx);
+    })
+    .unwrap();
+    press_or_release_modifier(true, handle.into(), cx);
+    send_mod_key("backspace", true, handle.into(), cx);
+    composer.read_with(cx, |input, _| assert_eq!(input.value().as_ref(), ""));
+    press_or_release_modifier(false, handle.into(), cx);
+    send_mod_key("backspace", true, handle.into(), cx);
+    send_mod_key("backspace", true, handle.into(), cx);
+    assert!(!answered_tool_call(&cmds));
+}
+
+#[gpui_kit::test]
+fn platform_repeat_mark_replaces_a_release_that_is_never_reported(cx: &mut TestAppContext) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    // Stands in for AppKit, which reports no release while the modifier is down.
+    static IS_REPEAT: AtomicBool = AtomicBool::new(false);
+    cx.update(|cx| {
+        shale_ui::set_key_repeat_probe(cx, || Some(IS_REPEAT.load(Ordering::Relaxed)));
+    });
+    let (handle, _view, cmds) = mount_window(cx, two_pending_calls_state());
+    let handle = handle.into();
+    press_or_release_modifier(true, handle, cx);
+    send_mod_key("enter", true, handle, cx);
+    assert_eq!(answer_count(&cmds), 1);
+
+    // Tapping the modifier while the key is held.
+    press_or_release_modifier(false, handle, cx);
+    press_or_release_modifier(true, handle, cx);
+    IS_REPEAT.store(true, Ordering::Relaxed);
+    send_mod_key("enter", true, handle, cx);
+    assert_eq!(answer_count(&cmds), 1);
+
+    // The key was released before the modifier, so the next press is a new one.
+    press_or_release_modifier(false, handle, cx);
+    press_or_release_modifier(true, handle, cx);
+    IS_REPEAT.store(false, Ordering::Relaxed);
+    send_mod_key("enter", true, handle, cx);
+    assert_eq!(answer_count(&cmds), 2);
+}
+
+/// GPUI drops the release of `⌘` in a window that did not see it go down.
+#[cfg(target_os = "macos")]
+#[gpui_kit::test]
+fn modifier_release_lost_in_a_window_switch_does_not_cost_a_press(cx: &mut TestAppContext) {
+    let (first, _view, _cmds) = mount_window(cx, pending_approval_state(json!({"cmd": "ls"})));
+    let (second, _view, cmds) = mount_window(cx, pending_approval_state(json!({"cmd": "ls"})));
+    press_or_release_modifier(true, first.into(), cx);
+    press_mod_enter(first.into(), cx);
+    // The user switches to the second window and releases ⌘ there, which nobody hears.
+    press_mod_enter(second.into(), cx);
+    assert!(!answered_tool_call(&cmds));
+    press_or_release_modifier(true, second.into(), cx);
+    press_mod_enter(second.into(), cx);
+    assert!(answered_tool_call(&cmds));
+}
+
+#[gpui_kit::test]
+fn open_template_fields_keep_the_shortcuts_from_answering_the_call(cx: &mut TestAppContext) {
+    let (handle, view, cmds) = mount_window(cx, pending_approval_state(json!({"cmd": "ls -la"})));
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let composer = view.read(cx).composer_input().clone();
+        composer.update(cx, |input, cx| input.focus(window, cx));
+        window.render_frame(cx);
+        composer.update(cx, |input, cx| input.set_value("/rev", window, cx));
+        view.update(cx, |view, cx| {
+            view.state_mut().slash_menu_open = true;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.press("enter", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("shale-prompt-var-bar").is_some());
+        assert_eq!(composer.read(cx).value().as_ref(), "");
+        // Focus leaves the fields for the composer, which itself is empty.
+        composer.update(cx, |input, cx| input.focus(window, cx));
+        window.render_frame(cx);
+        set_shortcut_modifier(true, window, cx);
+        window.press(&mod_shortcut("backspace"), cx);
+    })
+    .unwrap();
+    assert!(!answered_tool_call(&cmds));
+}
+
+#[gpui_kit::test]
+fn web_search_approval_card_names_the_search_service(cx: &mut TestAppContext) {
+    let mut state = pending_approval_named(
+        shale_core::BUILTIN_WEB_SERVER_ID,
+        shale_core::WEB_SEARCH_TOOL,
+        json!({"query": "headlines"}),
+    );
+    let tree = state.active_tree.take().expect("tree");
+    let mut messages: Vec<_> = tree.all_messages().cloned().collect();
+    messages[0].tool_calls[0].destination = Some("Brave".into());
+    state.active_tree =
+        Some(ConversationTree::from_messages(tree.conversation().clone(), messages).expect("tree"));
+    let (handle, _, _) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find(("mcp-destination", 0usize)).label(),
+            Some("Sends this query to Brave.")
+        );
+        window.click("mcp-deny-btn", cx);
+        window.render_frame(cx);
+        assert!(
+            window.try_find(("mcp-destination", 0usize)).is_none(),
+            "a denied call sends nothing"
         );
     })
     .unwrap();

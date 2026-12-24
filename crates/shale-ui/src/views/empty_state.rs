@@ -341,13 +341,32 @@ impl ShaleRootView {
                                                                     )
                                                                     .child("What are we building?"),
                                                             )
-                                                            .description(
+                                                            .description({
+                                                                let empty_desc =
+                                                                    self.state.empty_state_description();
                                                                 EmptyDescription::new()
                                                                     .text_center()
+                                                                    .when(
+                                                                        self.state
+                                                                            .secret_store_volatile,
+                                                                        |d| {
+                                                                            d.child(
+                                                                                h_flex().justify_center().child(
+                                                                                    Icon::new(IconName::TriangleAlert)
+                                                                                        .small()
+                                                                                        .text_color(p.warning),
+                                                                                ),
+                                                                            )
+                                                                        },
+                                                                    )
                                                                     .child(
-                                                                        "Local-first. Any model. Your keys stay in the OS keychain.",
-                                                                    ),
-                                                            ),
+                                                                        div()
+                                                                            .id("empty-state-description")
+                                                                            .test_support()
+                                                                            .aria_label(empty_desc)
+                                                                            .child(empty_desc),
+                                                                    )
+                                                            }),
                                                     ),
                                             )
                                             .child(cards_row)

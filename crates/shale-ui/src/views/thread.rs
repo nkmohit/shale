@@ -29,9 +29,7 @@ use crate::motion::{
     INSPECTOR_EXPANDED_WIDTH, SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_EXPANDED_WIDTH,
     render_streaming_caret,
 };
-use crate::state::{
-    AppMode, InChatFindField, KnowledgeCitation, estimate_tokens, strip_markdown_plain, word_count,
-};
+use crate::state::{AppMode, InChatFindField, KnowledgeCitation, strip_markdown_plain};
 use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, format_number, format_usd, kbd_chip, platform_shortcut,
     popover_shadow, provider_dot_color, provider_short_badge, tabular_mono_features, text_tooltip,
@@ -39,6 +37,9 @@ use crate::theme::{
 use crate::views::artifact_pane::compute_artifact_pane_effective_width;
 use crate::views::rich_blocks::uuid_element_key;
 use crate::views::{ShaleRootView, approval_args, keyed_focus_handle, tool_output_preview};
+
+/// Element id range reserved per message row for its citations.
+const CITATION_IDS_PER_ROW: usize = 1024;
 
 /// Estimates the inner width available to full-width Mermaid cards inside
 /// the active chat thread column, accounting for the sidebar, inspector, artifact pane,
@@ -1028,12 +1029,16 @@ fn render_message_row(
         }
 
         let word_tok_badge = (is_assistant && !msg.content.trim().is_empty()).then(|| {
-            let words = word_count(&msg.content);
+            let counts = root.state.message_text_counts(msg_id, &msg.content);
+            let words = counts.words;
             let toks = msg
                 .usage
-                .map(|u| u.output_tokens as usize)
-                .unwrap_or_else(|| estimate_tokens(&msg.content));
+                .map_or(counts.tokens, |u| u.output_tokens as usize);
+            let label = format!("{words} words · {toks} tok");
             div()
+                .id(SharedString::from(format!("msg-word-token-badge-{ix}")))
+                .test_support()
+                .aria_label(label.clone())
                 .px(px(6.))
                 .py(px(2.))
                 .rounded(px(4.))
@@ -1047,7 +1052,7 @@ fn render_message_row(
                 .text_color(p.tertiary)
                 .whitespace_nowrap()
                 .flex_shrink_0()
-                .child(format!("{words} words · {toks} tok"))
+                .child(label)
         });
 
         let secondary_strip = h_flex()
@@ -1312,14 +1317,17 @@ fn render_message_row(
         for cite in &citations {
             let cite_idx = cite.index;
             let view_pill = view.clone();
-            let cite_focus =
-                keyed_focus_handle(("focus-citation-pill", ix * 32 + cite_idx), window, cx);
+            let cite_focus = keyed_focus_handle(
+                ("focus-citation-pill", ix * CITATION_IDS_PER_ROW + cite_idx),
+                window,
+                cx,
+            );
             pill_row = pill_row.child(
                 div()
                     .id(if ix == 1 && cite_idx == 1 {
                         gpui_kit::ElementId::from("citation-pill-1")
                     } else {
-                        ("citation-pill", ix * 32 + cite_idx).into()
+                        ("citation-pill", ix * CITATION_IDS_PER_ROW + cite_idx).into()
                     })
                     .test_support()
                     .aria_label(format!(
@@ -1433,6 +1441,40 @@ fn render_message_row(
                                         .child(cite.folder_name.clone()),
                                 ),
                         )
+                        .when_some(cite.url.clone(), |row, url| {
+                            let link_focus = keyed_focus_handle(
+                                ("focus-citation-link", ix * CITATION_IDS_PER_ROW + c_ix),
+                                window,
+                                cx,
+                            );
+                            row.child(
+                                div()
+                                    .id(("citation-link", ix * CITATION_IDS_PER_ROW + c_ix))
+                                    .test_support()
+                                    .aria_label(format!("Open {url}"))
+                                    .track_focus(&link_focus)
+                                    .tab_index(0)
+                                    .tab_stop(true)
+                                    .cursor_pointer()
+                                    .rounded(px(4.))
+                                    .border_1()
+                                    .border_color(gpui_kit::transparent_black())
+                                    .text_size(px(11.5))
+                                    .font_family(mono.clone())
+                                    .text_color(p.primary)
+                                    .truncate()
+                                    .shale_focus_ring(p)
+                                    .child(url.clone())
+                                    .on_click(move |_, _, cx| {
+                                        // Citation URLs come from search services and
+                                        // providers, so never hand other schemes to the OS.
+                                        if url.starts_with("https://") || url.starts_with("http://")
+                                        {
+                                            cx.open_url(&url);
+                                        }
+                                    }),
+                            )
+                        })
                         .child(
                             div()
                                 .text_size(px(12.))
@@ -1529,7 +1571,14 @@ fn render_citation_location(cite: &KnowledgeCitation) -> Div {
             div()
                 .min_w_0()
                 .overflow_hidden()
-                .text_ellipsis_start()
+                .map(|path| {
+                    // A page title reads from its start, a file path from its end.
+                    if cite.url.is_some() {
+                        path.text_ellipsis()
+                    } else {
+                        path.text_ellipsis_start()
+                    }
+                })
                 .child(cite.path.clone()),
         )
         .child(
@@ -1540,6 +1589,11 @@ fn render_citation_location(cite: &KnowledgeCitation) -> Div {
                 .child(cite.line_suffix()),
         )
 }
+
+/// Shown on the approval card in place of the key hints while the composer holds a draft.
+const SHORTCUTS_OFF_NOTE: &str = "Shortcuts off: unsent draft";
+/// Room for [`SHORTCUTS_OFF_NOTE`] at its 11px text size.
+const SHORTCUTS_OFF_NOTE_MIN_WIDTH: f32 = 170.;
 
 #[allow(clippy::too_many_arguments)]
 fn render_tool_call_card(
@@ -1559,6 +1613,18 @@ fn render_tool_call_card(
     let mono = cx.theme().mono_font_family.clone();
     let tc_id = tc.id;
     let is_pending = tc.approval == ToolApprovalState::Pending;
+    // Only advertise the shortcut keys while they really answer this call. The chips keep their
+    // space: a click on a button moves focus, and the button must not shift between mouse down
+    // and mouse up.
+    let show_shortcut_chips = view.read(cx).approval_hints_visible;
+    let draft_blocks_shortcuts = is_primary_pending && view.read(cx).composer_holds_draft(cx);
+    let shortcut_chip = move |id: &'static str, label: &'static str, cx: &App| {
+        div()
+            .id(id)
+            .test_support()
+            .when(!show_shortcut_chips, |this| this.invisible())
+            .child(kbd_chip(label, cx))
+    };
 
     let state_tag = match &tc.approval {
         ToolApprovalState::Pending => Tag::custom(
@@ -1778,6 +1844,25 @@ fn render_tool_call_card(
                         .whitespace_normal()
                         .child(size_label),
                 );
+            // Only a waiting call will still be sent. After a denial this line would be wrong.
+            if let Some(destination) = tc.destination.as_ref().filter(|_| is_pending) {
+                let text = format!(
+                    "Sends this query to {}.",
+                    approval_args::visible_label(destination)
+                );
+                block = block.child(
+                    div()
+                        .id(("mcp-destination", row_ix * 16 + tc_idx))
+                        .test_support()
+                        .aria_label(text.clone())
+                        .w_full()
+                        .min_w_0()
+                        .text_size(px(11.5))
+                        .text_color(p.foreground)
+                        .whitespace_normal()
+                        .child(text),
+                );
+            }
             if let Some(note) = hidden_label.clone() {
                 block = block.child(approval_note(hidden_id, note, p, mono.clone()));
             }
@@ -1884,6 +1969,29 @@ fn render_tool_call_card(
                                 });
                             }),
                     )
+                    // Always present and equally wide with and without the text, so that the text
+                    // can come and go without moving the buttons or changing the height of the
+                    // row. If the row is too narrow for it, the row wraps in both cases.
+                    .child(
+                        div()
+                            .id("mcp-shortcuts-off-note")
+                            .test_support()
+                            .flex_1()
+                            .min_w(px(if is_primary_pending {
+                                SHORTCUTS_OFF_NOTE_MIN_WIDTH
+                            } else {
+                                0.
+                            }))
+                            .truncate()
+                            .text_right()
+                            .text_size(px(11.))
+                            .text_color(p.tertiary)
+                            .when(draft_blocks_shortcuts, |this| {
+                                this.aria_label(SHORTCUTS_OFF_NOTE)
+                                    .tooltip(text_tooltip(SHORTCUTS_OFF_NOTE))
+                                    .child(SHORTCUTS_OFF_NOTE)
+                            }),
+                    )
                     .child(
                         h_flex()
                             .gap(px(8.))
@@ -1909,7 +2017,11 @@ fn render_tool_call_card(
                                     }),
                             )
                             .when(is_primary_pending, |this| {
-                                this.child(kbd_chip(platform_shortcut("⌘⌫", "Ctrl+Bksp"), cx))
+                                this.child(shortcut_chip(
+                                    "mcp-deny-shortcut",
+                                    platform_shortcut("⌘⌫", "Ctrl+Bksp"),
+                                    cx,
+                                ))
                             })
                             .child(
                                 Button::new(approve_id)
@@ -1924,7 +2036,11 @@ fn render_tool_call_card(
                                     }),
                             )
                             .when(is_primary_pending, |this| {
-                                this.child(kbd_chip(platform_shortcut("⌘↵", "Ctrl+↵"), cx))
+                                this.child(shortcut_chip(
+                                    "mcp-approve-shortcut",
+                                    platform_shortcut("⌘↵", "Ctrl+↵"),
+                                    cx,
+                                ))
                             }),
                     ),
             )

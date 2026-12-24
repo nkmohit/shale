@@ -25,6 +25,7 @@ pub mod text;
 pub mod theme;
 pub mod tokens;
 pub mod tree;
+pub mod web_search;
 
 pub use analytics::{CostPeriod, CostSummary, ModelCostBreakdown, SearchHit};
 pub use arena::{ArenaColumn, ArenaSession, MAX_ARENA_COLUMNS};
@@ -55,10 +56,11 @@ pub use error::{CoreError, CoreResult};
 pub use events::{
     AppCommand, AppPreferences, ArenaTarget, AutoTitleMode, ConversationSummary, CoreEvent,
     DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS,
-    DiscoveredRuntimeSummary, ExportFormat, GlobalHotkeyState, GlobalHotkeyStatus, ImportSummary,
-    IndexedFileEntry, KnowledgeCitation, KnowledgeEmbeddingConfig, KnowledgeFolderSummary,
-    KnowledgePreviewHit, MAX_RESPONSE_HEADER_TIMEOUT_SECS, MIN_RESPONSE_HEADER_TIMEOUT_SECS,
-    NotificationLevel, SearchIndexStatus, SendMode, UpdateCheckStatus,
+    DiscoveredRuntimeSummary, ExportFormat, ExternalAppKind, GlobalHotkeyState, GlobalHotkeyStatus,
+    ImportSummary, IndexedFileEntry, KnowledgeCitation, KnowledgeEmbeddingConfig,
+    KnowledgeFolderSummary, KnowledgePreviewHit, MAX_RESPONSE_HEADER_TIMEOUT_SECS,
+    MIN_RESPONSE_HEADER_TIMEOUT_SECS, NotificationLevel, SearchIndexStatus, SendMode,
+    UpdateCheckStatus,
 };
 pub use filename::{ascii_fallback_file_name, export_filename_stem, portable_file_name};
 pub use ids::{
@@ -85,9 +87,9 @@ pub use mention::{
     strip_mention_trigger,
 };
 pub use mermaid::{
-    DiagramKind, EdgeStyle, FlowDirection, LayoutEdge, LayoutGraph, LayoutNode, LayoutPoint,
-    MAX_MERMAID_EDGES, MAX_MERMAID_INPUT_BYTES, MAX_MERMAID_LABEL_CHARS, MAX_MERMAID_NESTING,
-    MAX_MERMAID_NODES, MermaidError, NodeShape, parse_and_layout_mermaid,
+    DiagramKind, EdgeStyle, FlowDirection, LayoutEdge, LayoutGraph, LayoutGroup, LayoutNode,
+    LayoutPoint, MAX_MERMAID_EDGES, MAX_MERMAID_INPUT_BYTES, MAX_MERMAID_LABEL_CHARS,
+    MAX_MERMAID_NESTING, MAX_MERMAID_NODES, MermaidError, NodeShape, parse_and_layout_mermaid,
 };
 pub use preset::{AssistantPreset, builtin_presets};
 pub use prompts::{
@@ -117,6 +119,10 @@ pub use tokens::{
 pub use tree::{
     Attachment, AttachmentKind, Conversation, ConversationTree, Folder, InChatMatch, Message,
     MessageStatus, Role, SubtreeNode,
+};
+pub use web_search::{
+    BUILTIN_WEB_SERVER_ID, WEB_FETCH_TOOL, WEB_SEARCH_TOOL, WebSearchBackend, WebSearchConfig,
+    WebSearchResult,
 };
 
 #[cfg(test)]
@@ -160,6 +166,7 @@ mod tests {
     fn promote_quick_ask_preserves_optional_conversation_id() {
         let conv_id = ConversationId::new();
         let cmd = AppCommand::PromoteQuickAsk {
+            window_id: WindowId::new(),
             conversation_id: Some(conv_id),
             prompt: "What is WAL?".into(),
             response: "Write-ahead logging.".into(),
@@ -179,6 +186,7 @@ mod tests {
         ));
 
         let unallocated = AppCommand::PromoteQuickAsk {
+            window_id: WindowId::new(),
             conversation_id: None,
             prompt: "Hi".into(),
             response: "Hello".into(),

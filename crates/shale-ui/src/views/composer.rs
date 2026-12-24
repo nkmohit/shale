@@ -1211,6 +1211,7 @@ impl ShaleRootView {
         }
 
         let attach_btn_focus = keyed_focus_handle("focus-composer-attach", window, cx);
+        let web_toggle = self.render_composer_web_toggle(window, cx);
         let model_picker_focus = keyed_focus_handle("focus-composer-model-picker", window, cx);
         let preset_pill_focus = keyed_focus_handle("focus-composer-preset-pill", window, cx);
         let mcp_toggle_focus = keyed_focus_handle("focus-composer-mcp-toggle", window, cx);
@@ -1317,6 +1318,8 @@ impl ShaleRootView {
             .child(
                 div()
                     .id("composer-input-wrap")
+                    // Lets `register_keybindings` target this input and no other.
+                    .key_context("ShaleComposer")
                     .test_support()
                     .aria_label(send_hint.clone())
                     .tooltip(text_tooltip(send_hint.clone()))
@@ -1395,6 +1398,7 @@ impl ShaleRootView {
                                             .text_color(p.muted_foreground),
                                     ),
                             )
+                            .child(web_toggle)
                             .child(
                                 div()
                                     .id("composer-model-picker")
@@ -2060,6 +2064,10 @@ impl ShaleRootView {
         v_flex()
             .id("shale-composer")
             .test_support()
+            // Clicks on parts that are not focusable stay in the composer instead of moving focus to
+            // the window root, where the approve and deny shortcuts are active.
+            .key_context("ShaleComposerArea")
+            .track_focus(&self.composer_area_focus)
             .relative()
             .w_full()
             .px_4()

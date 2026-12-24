@@ -1,6 +1,7 @@
 //! Root GPUI workspace view (`ShaleRootView`) coordinating all modes, panels, overlays, and inputs.
 
 mod approval_args;
+mod approval_keys;
 mod arena;
 mod artifact_pane;
 mod composer;
@@ -11,10 +12,12 @@ mod quick_ask;
 pub mod rich_blocks;
 mod settings;
 mod sidebar;
+pub mod startup_error;
 pub mod thread;
 pub mod titlebar;
 mod toast;
 pub mod tool_output_preview;
+mod web_search;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -27,21 +30,25 @@ use gpui_kit::component::message_scroller::MessageScrollerState;
 use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::{ActiveTheme as _, v_flex};
 use gpui_kit::{
-    AppContext as _, Context, Entity, FocusHandle, Focusable, IntoElement, KeyDownEvent,
-    ListAlignment, ListOffset, ListState, ParentElement as _, Pixels, Render, ScrollHandle,
-    Styled as _, Subscription, Task, WeakFocusHandle, Window, div, point, prelude::*, px,
+    Action, App, AppContext as _, Context, Entity, FocusHandle, Focusable, IntoElement,
+    KeyDownEvent, KeyUpEvent, Keystroke, ListAlignment, ListOffset, ListState,
+    ModifiersChangedEvent, ParentElement as _, Pixels, Render, ScrollHandle, Styled as _,
+    Subscription, Task, WeakFocusHandle, Window, div, point, prelude::*, px,
 };
+use shale_core::mcp::strip_redacted_query;
 use shale_core::{
     AppCommand, ArenaTarget, AssistantPreset, Attachment, AttachmentId, AttachmentKind,
-    ConversationId, CoreEvent, DEFAULT_MCP_TOOL_TIMEOUT_SECS, Folder, FolderId, MAX_ARENA_COLUMNS,
-    MAX_MCP_TOOL_TIMEOUT_SECS, MIN_MCP_TOOL_TIMEOUT_SECS, McpServerConfig, McpTransport,
-    MentionCategory, Message, MessageId, ModelParams, NotificationLevel, PresetId,
+    ConversationId, CoreEvent, DEFAULT_MCP_TOOL_TIMEOUT_SECS, ExternalAppKind, Folder, FolderId,
+    MAX_ARENA_COLUMNS, MAX_MCP_TOOL_TIMEOUT_SECS, MIN_MCP_TOOL_TIMEOUT_SECS, McpServerConfig,
+    McpTransport, MentionCategory, Message, MessageId, ModelParams, NotificationLevel, PresetId,
     PromptBuiltinContext, PromptCategory, PromptImportMode, PromptTemplate, PromptVariable,
     ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, ShaleThemeTokens, ThemeAppearance,
     ToolApprovalState, ToolCallId, builtin_presets, decode_base64_utf8, encode_base64,
     parse_mention_trigger, strip_mention_trigger,
 };
 
+use self::approval_keys::{ApprovalKeyGuard, platform_reports_repeat};
+pub use self::approval_keys::{KeyRepeatProbe, set_key_repeat_probe};
 use crate::actions::{
     ApprovePendingTool, AttachFile, CompactActiveBranch, CopyActiveArtifact, CycleArtifactViewMode,
     CyclePaneNext, CyclePanePrev, DenyPendingTool, DismissOverlay, EditAndBranch, FocusSearch,
@@ -54,13 +61,13 @@ use crate::actions::{
     ZoomOut, ZoomReset,
 };
 use crate::state::{
-    AppMode, CommandCallback, FrameTimingTracker, InChatFindField, InChatFindMatch, MentionEntry,
-    ModelPickerOption, ModelPickerTarget, PendingSend, ProviderPreset, SendMode, SettingsTab,
-    ShaleUiState, SlashMenuItem,
+    AppMode, CommandCallback, FrameTimingTracker, InChatFindField, InChatFindMatch, McpBlankValue,
+    McpSecretsForm, MentionEntry, ModelPickerOption, ModelPickerTarget, PendingSend,
+    ProviderPreset, SendMode, SettingsTab, ShaleUiState, SlashMenuItem,
 };
 use crate::theme::{
     ShalePalette, apply_shale_dark, apply_shale_light, apply_shale_theme_with_typography,
-    apply_typography_settings, builtin_all_themes, is_high_contrast_theme_name,
+    apply_typography_settings, builtin_all_themes, is_high_contrast_theme_name, platform_shortcut,
 };
 
 /// Callback invoked when the user requests opening a new independent workspace window
@@ -117,19 +124,15 @@ pub enum McpFormTransport {
     Http,
 }
 
-/// External AI tools supported for direct one-click MCP config import.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum McpExternalImportSource {
-    ClaudeDesktop,
-    Cursor,
-    VsCode,
-    Zed,
-}
-
 /// A single key + masked-value secret row in the `Settings → MCP Servers` add/edit form.
 pub(crate) struct McpSecretRowInput {
     pub(crate) key_input: Entity<InputState>,
     pub(crate) value_input: Entity<InputState>,
+    /// Key under which the row was loaded from a saved server, or `None` for a
+    /// row added in the form.
+    pub(crate) saved_key: Option<String>,
+    /// Keeps the value placeholder in step with the name in `key_input`.
+    _key_changes: Subscription,
 }
 
 /// Tracks when the virtualized sidebar [`ListState`] needs a structural reset, count splice, or height remeasure.
@@ -170,6 +173,14 @@ pub struct ShaleRootView {
     dialog_overlay_origin: Option<(AppMode, FocusHandle)>,
     /// Artifact pane selector. Kept here so that Esc in its open list can return to it.
     pub(crate) artifact_selector_focus: FocusHandle,
+    /// Palette entry the user moved to with the arrow keys, or `None` while the default applies.
+    palette_choice: Option<overlays::PaletteAction>,
+    /// The tool call that was waiting for approval when the Command Palette opened. Its approve and
+    /// deny entries act on this call only.
+    palette_opened_for_tool_call: Option<ToolCallId>,
+    palette_scroll_handle: ScrollHandle,
+    /// Selected child and height of the palette list when it last scrolled to the selection.
+    palette_scrolled_to: Option<(Option<usize>, Pixels)>,
     pub(crate) sidebar_list_focus: FocusHandle,
     pub(crate) thread_focus: FocusHandle,
     pub(crate) inspector_focus: FocusHandle,
@@ -188,6 +199,17 @@ pub struct ShaleRootView {
     pub(crate) new_folder_input: Entity<InputState>,
     pub(crate) rename_input: Entity<InputState>,
     pub(crate) composer_input: Entity<TextareaState>,
+    /// Whether the composer held a draft at any time since the last modifier key change. See
+    /// [`Self::approval_shortcut_applies`].
+    composer_had_draft_since_modifier_change: bool,
+    /// Whether the last modifier change that this window heard had the shortcut modifier down.
+    shortcut_modifier_seen_down: bool,
+    /// Focus target for the parts of the composer that are not focusable themselves, so that
+    /// clicking one does not count as leaving the composer.
+    pub(crate) composer_area_focus: FocusHandle,
+    /// Whether the approval card shows its shortcut hints. See
+    /// [`Self::schedule_approval_hint_sync`].
+    pub(crate) approval_hints_visible: bool,
     pub(crate) active_prompt_vars: Option<ActivePromptVarFill>,
     pub(crate) arena_composer_input: Entity<TextareaState>,
     pub(crate) quick_ask_input: Entity<InputState>,
@@ -205,6 +227,8 @@ pub struct ShaleRootView {
     pub(crate) knowledge_folder_input: Entity<InputState>,
     pub(crate) knowledge_embed_endpoint_input: Entity<InputState>,
     pub(crate) knowledge_embed_model_input: Entity<InputState>,
+    pub(crate) web_search_url_input: Entity<InputState>,
+    pub(crate) web_search_key_input: Entity<InputState>,
     pub(crate) import_path_input: Entity<InputState>,
     pub(crate) external_config_path_input: Entity<InputState>,
     pub(crate) export_path_input: Entity<InputState>,
@@ -262,7 +286,10 @@ impl Drop for ShaleRootView {
         if self.state.quick_ask.is_streaming || self.state.quick_ask.active_request_id.is_some() {
             let request_id = self.state.quick_ask.active_request_id.take();
             self.state.quick_ask.is_streaming = false;
-            (self.on_command)(AppCommand::CancelQuickAsk { request_id });
+            (self.on_command)(AppCommand::CancelQuickAsk {
+                window_id: self.state.window_id,
+                request_id,
+            });
         }
     }
 }
@@ -415,10 +442,11 @@ impl ShaleRootView {
 
         let mut provider_key_inputs = HashMap::new();
         let mut provider_url_inputs = HashMap::new();
+        let key_placeholder = state.provider_api_key_placeholder();
         for cfg in &state.providers {
             let key_input = cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("Enter API key (stored in OS keychain)")
+                    .placeholder(key_placeholder)
                     .masked(true)
             });
             provider_key_inputs.insert(cfg.id, key_input);
@@ -450,6 +478,16 @@ impl ShaleRootView {
                 input.set_value(state.knowledge_embeddings.model.clone(), window, cx);
             }
             input
+        });
+        let web_search_url_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("http://127.0.0.1:8888")
+                .default_value(state.web_search.searxng_url.clone())
+        });
+        let web_search_key_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Enter API key")
+                .masked(true)
         });
         let import_path_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(
@@ -540,6 +578,7 @@ impl ShaleRootView {
             "",
             McpFormTransport::Stdio,
             false,
+            state.mcp_secret_value_placeholder(McpBlankValue::New),
             window,
             cx,
         )];
@@ -577,6 +616,8 @@ impl ShaleRootView {
                         let input = input_state.read(cx);
                         (input.value(), input.cursor())
                     };
+                    // The composer holds text now, or held some until this edit.
+                    this.composer_had_draft_since_modifier_change = true;
                     let matches = this.state.filtered_slash_menu_items(&val);
                     this.state.slash_menu_open = !matches.is_empty();
                     if this.state.slash_menu_selected >= matches.len() {
@@ -593,10 +634,6 @@ impl ShaleRootView {
                     cx.notify();
                 }
                 InputEvent::PressEnter { secondary, shift } => {
-                    if *secondary && this.state.has_active_pending_approval() {
-                        this.approve_first_pending_tool_call(cx);
-                        return;
-                    }
                     if this.state.slash_menu_open {
                         this.apply_selected_slash_command(window, cx);
                         return;
@@ -690,7 +727,7 @@ impl ShaleRootView {
             |this, state, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
                     this.state.command_palette_query = state.read(cx).value().to_string();
-                    this.state.command_palette_selected = 0;
+                    this.reset_palette_selection();
                     this.state.command_palette_no_match_feedback = false;
                     cx.notify();
                 }
@@ -876,6 +913,18 @@ impl ShaleRootView {
             ),
         );
 
+        // Interceptors see every key press before any handler, including presses that a text input
+        // or an overlay consumes. This one comes first, because the next one asks the guard.
+        let root_view = cx.weak_entity();
+        let root_window = window.window_handle();
+        subscriptions.push(cx.intercept_keystrokes(move |event, window, cx| {
+            if window.window_handle() == root_window {
+                let _ = root_view.update(cx, |this, cx| {
+                    this.track_approval_key_press(&event.keystroke, cx);
+                });
+            }
+        }));
+
         // Intercept Up/Down/Tab/Enter/Esc before Textarea keybindings whenever the Slash Command picker is open
         let weak_self = cx.weak_entity();
         subscriptions.push(cx.intercept_keystrokes(move |event, window, cx| {
@@ -988,6 +1037,19 @@ impl ShaleRootView {
             // GPUI does not redraw for focus moved by a focus-lost listener.
             window.defer(cx, |window, _| window.refresh());
         }));
+        // The modifier can be released while another application is active, which no Shale window
+        // hears about.
+        subscriptions.push(cx.observe_window_activation(window, |_, window, cx| {
+            if !window.modifiers().secondary(cx) {
+                ApprovalKeyGuard::update(cx, |guard| guard.set_modifier(false));
+            }
+        }));
+        // The hints on the approval card depend on the guard, which any window can change.
+        subscriptions.push(cx.observe_global::<ApprovalKeyGuard>(|this, cx| {
+            if this.approval_hints_visible || this.state.has_active_pending_approval() {
+                cx.notify();
+            }
+        }));
 
         focus_handle.focus(window, cx);
 
@@ -1002,6 +1064,10 @@ impl ShaleRootView {
             quick_ask_focus: cx.focus_handle(),
             dialog_overlay_origin: None,
             artifact_selector_focus: cx.focus_handle().tab_index(0).tab_stop(true),
+            palette_choice: None,
+            palette_opened_for_tool_call: None,
+            palette_scroll_handle: ScrollHandle::new(),
+            palette_scrolled_to: None,
             sidebar_list_focus,
             thread_focus,
             inspector_focus,
@@ -1019,6 +1085,10 @@ impl ShaleRootView {
             new_folder_input,
             rename_input,
             composer_input,
+            composer_had_draft_since_modifier_change: false,
+            shortcut_modifier_seen_down: false,
+            composer_area_focus: cx.focus_handle(),
+            approval_hints_visible: false,
             active_prompt_vars: None,
             arena_composer_input,
             quick_ask_input,
@@ -1036,6 +1106,8 @@ impl ShaleRootView {
             knowledge_folder_input,
             knowledge_embed_endpoint_input,
             knowledge_embed_model_input,
+            web_search_url_input,
+            web_search_key_input,
             import_path_input,
             external_config_path_input,
             export_path_input,
@@ -1222,18 +1294,21 @@ impl ShaleRootView {
                     .update(cx, |s, cx| s.set_value(model, window, cx));
             }
         }
+        if effect.sync_web_search {
+            let url = self.state.web_search.searxng_url.clone();
+            if self.web_search_url_input.read(cx).value().as_ref() != url.as_str() {
+                self.web_search_url_input
+                    .update(cx, |s, cx| s.set_value(url, window, cx));
+            }
+        }
         if effect.sync_provider_urls {
             self.sync_provider_url_widgets(window, cx);
         }
+        if effect.sync_secret_store_placeholders {
+            self.sync_secret_store_placeholders(window, cx);
+        }
         if effect.sync_model_params {
             self.sync_model_param_widgets(window, cx);
-        }
-        if let Some((conversation_id, message_id, tool_call_id)) = effect.auto_approve_tool_call {
-            self.emit_command(AppCommand::ApproveToolCall {
-                conversation_id,
-                message_id,
-                tool_call_id,
-            });
         }
         if let Some(persisted_conv_id) = effect.flush_pending_send
             && let Some(pending) = self.state.pending_send.take()
@@ -1880,14 +1955,20 @@ impl ShaleRootView {
         self.provider_url_inputs
             .retain(|id, _| active_ids.contains(id));
 
+        let key_placeholder = self.state.provider_api_key_placeholder();
         for cfg in &self.state.providers {
-            self.provider_key_inputs.entry(cfg.id).or_insert_with(|| {
-                cx.new(|cx| {
+            if let Some(key_input) = self.provider_key_inputs.get(&cfg.id) {
+                key_input.update(cx, |input, cx| {
+                    input.set_placeholder(key_placeholder, window, cx);
+                });
+            } else {
+                let key_input = cx.new(|cx| {
                     InputState::new(window, cx)
-                        .placeholder("Enter API key (stored in OS keychain)")
+                        .placeholder(key_placeholder)
                         .masked(true)
-                })
-            });
+                });
+                self.provider_key_inputs.insert(cfg.id, key_input);
+            }
 
             if let Some(url_input) = self.provider_url_inputs.get(&cfg.id) {
                 let target_url = cfg.base_url.clone();
@@ -1907,6 +1988,90 @@ impl ShaleRootView {
                 self.provider_url_inputs.insert(cfg.id, url_input);
             }
         }
+    }
+
+    /// Synchronizes credential input placeholders across Providers and MCP forms whenever the
+    /// active secret store switches between persistent OS keychain and volatile session memory.
+    pub(crate) fn sync_secret_store_placeholders(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key_placeholder = self.state.provider_api_key_placeholder();
+        for key_input in self.provider_key_inputs.values() {
+            key_input.update(cx, |input, cx| {
+                input.set_placeholder(key_placeholder, window, cx);
+            });
+        }
+        self.sync_mcp_secret_value_placeholders(window, cx);
+    }
+
+    /// Saved transport of the MCP server in the edit form, if there is one.
+    fn edited_mcp_transport(&self) -> Option<&McpTransport> {
+        let id = self.editing_mcp_server_id.as_deref()?;
+        self.state
+            .mcp_servers
+            .iter()
+            .find(|(cfg, _)| cfg.id == id)
+            .map(|(cfg, _)| &cfg.transport)
+    }
+
+    /// What the MCP form currently does with saved secrets.
+    pub(crate) fn mcp_secrets_form(&self) -> McpSecretsForm {
+        match (self.edited_mcp_transport(), self.mcp_form_transport) {
+            (None, _) => McpSecretsForm::Add,
+            (Some(McpTransport::Stdio { .. }), McpFormTransport::Stdio)
+            | (Some(McpTransport::Http { .. }), McpFormTransport::Http) => McpSecretsForm::Edit,
+            _ => McpSecretsForm::EditOtherTransport,
+        }
+    }
+
+    /// Updates what each MCP secret row says about leaving its value blank.
+    fn sync_mcp_secret_value_placeholders(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let saved_secrets = match (self.mcp_secrets_form(), self.edited_mcp_transport()) {
+            (McpSecretsForm::Edit, Some(transport)) => Some(mcp_transport_secrets(transport)),
+            _ => None,
+        };
+        for row in &self.mcp_secret_rows {
+            // The store keeps a secret by the name that is in the form when saving.
+            let key = row.key_input.read(cx).value().trim().to_owned();
+            let renamed = row.saved_key.as_ref().is_some_and(|saved| *saved != key);
+            let blank = if !renamed && saved_secrets.is_some_and(|saved| saved.contains_key(&key)) {
+                McpBlankValue::KeepsSaved
+            } else if row.saved_key.is_some() {
+                McpBlankValue::NotCarriedOver
+            } else {
+                McpBlankValue::New
+            };
+            let placeholder = self.state.mcp_secret_value_placeholder(blank);
+            row.value_input.update(cx, |input, cx| {
+                input.set_placeholder(placeholder, window, cx);
+            });
+        }
+    }
+
+    /// Names of saved MCP secrets that saving the form would delete because their
+    /// row has another name now and no value to store under it.
+    fn renamed_mcp_secrets_without_value(&self, cx: &Context<Self>) -> Vec<String> {
+        if self.mcp_secrets_form() != McpSecretsForm::Edit {
+            return Vec::new();
+        }
+        let Some(saved_secrets) = self.edited_mcp_transport().map(mcp_transport_secrets) else {
+            return Vec::new();
+        };
+        self.mcp_secret_rows
+            .iter()
+            .filter_map(|row| {
+                let saved_key = row.saved_key.as_ref()?;
+                let key = row.key_input.read(cx).value();
+                let key = key.trim();
+                // A row without a name is not saved at all, whatever its value is.
+                let has_no_value =
+                    key.is_empty() || row.value_input.read(cx).value().trim().is_empty();
+                (key != saved_key && has_no_value && saved_secrets.contains_key(saved_key))
+                    .then(|| saved_key.clone())
+            })
+            .collect()
     }
 
     /// Installs a curated provider preset by emitting [`AppCommand::InstallProviderPreset`]
@@ -2753,15 +2918,11 @@ impl ShaleRootView {
         key: &str,
         transport: McpFormTransport,
         is_existing: bool,
+        val_placeholder: &'static str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> McpSecretRowInput {
         let key_placeholder = mcp_secret_key_placeholder(transport);
-        let val_placeholder = if is_existing {
-            "Leave blank to keep existing secret"
-        } else {
-            "Secret value (masked)"
-        };
         let key_owned = key.to_owned();
         let key_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -2773,15 +2934,33 @@ impl ShaleRootView {
                 .placeholder(val_placeholder)
                 .masked(true)
         });
+        let key_changes = cx.subscribe_in(
+            &key_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.sync_mcp_secret_value_placeholders(window, cx);
+                }
+            },
+        );
         McpSecretRowInput {
             key_input,
             value_input,
+            saved_key: is_existing.then(|| key.to_owned()),
+            _key_changes: key_changes,
         }
     }
 
     /// Appends a fresh empty key + masked-value row to the MCP secrets list.
     pub(crate) fn add_mcp_secret_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let row = Self::make_mcp_secret_row("", self.mcp_form_transport, false, window, cx);
+        let row = Self::make_mcp_secret_row(
+            "",
+            self.mcp_form_transport,
+            false,
+            self.state.mcp_secret_value_placeholder(McpBlankValue::New),
+            window,
+            cx,
+        );
         self.mcp_secret_rows.push(row);
         cx.notify();
     }
@@ -2825,6 +3004,7 @@ impl ShaleRootView {
             row.key_input
                 .update(cx, |s, cx| s.set_placeholder(key_placeholder, window, cx));
         }
+        self.sync_mcp_secret_value_placeholders(window, cx);
     }
 
     /// Resets the MCP add/edit form fields, secret rows, and transport placeholders back to Stdio.
@@ -2844,6 +3024,7 @@ impl ShaleRootView {
             "",
             McpFormTransport::Stdio,
             false,
+            self.state.mcp_secret_value_placeholder(McpBlankValue::New),
             window,
             cx,
         )];
@@ -2884,6 +3065,10 @@ impl ShaleRootView {
             return;
         };
 
+        let new_placeholder = self.state.mcp_secret_value_placeholder(McpBlankValue::New);
+        let saved_placeholder = self
+            .state
+            .mcp_secret_value_placeholder(McpBlankValue::KeepsSaved);
         self.editing_mcp_server_id = Some(cfg.id.clone());
         self.new_mcp_name_input
             .update(cx, |s, cx| s.set_value(cfg.name.clone(), window, cx));
@@ -2910,13 +3095,21 @@ impl ShaleRootView {
                         "",
                         McpFormTransport::Stdio,
                         false,
+                        new_placeholder,
                         window,
                         cx,
                     )]
                 } else {
                     env.keys()
                         .map(|k| {
-                            Self::make_mcp_secret_row(k, McpFormTransport::Stdio, true, window, cx)
+                            Self::make_mcp_secret_row(
+                                k,
+                                McpFormTransport::Stdio,
+                                true,
+                                saved_placeholder,
+                                window,
+                                cx,
+                            )
                         })
                         .collect()
                 };
@@ -2934,6 +3127,7 @@ impl ShaleRootView {
                         "",
                         McpFormTransport::Http,
                         false,
+                        new_placeholder,
                         window,
                         cx,
                     )]
@@ -2941,7 +3135,14 @@ impl ShaleRootView {
                     headers
                         .keys()
                         .map(|k| {
-                            Self::make_mcp_secret_row(k, McpFormTransport::Http, true, window, cx)
+                            Self::make_mcp_secret_row(
+                                k,
+                                McpFormTransport::Http,
+                                true,
+                                saved_placeholder,
+                                window,
+                                cx,
+                            )
                         })
                         .collect()
                 };
@@ -3066,7 +3267,23 @@ impl ShaleRootView {
             }
         };
 
+        // The form never sees saved values, so it cannot move one to another name.
+        let renamed_secrets = self.renamed_mcp_secrets_without_value(cx);
+        if !renamed_secrets.is_empty() {
+            self.state.push_notification(
+                NotificationLevel::Warning,
+                "Enter the renamed secret again",
+                format!(
+                    "Nothing was saved. The secret stored for {} cannot be moved to another name. Enter the new name and the value again, restore the old name to keep the secret, or remove the row to delete it.",
+                    renamed_secrets.join(", ")
+                ),
+            );
+            cx.notify();
+            return;
+        }
+
         let mut target_changed_with_kept_secrets = false;
+        let mut keys_without_value: Vec<String> = Vec::new();
         let (id, enabled) = if let Some(edit_id) = self.editing_mcp_server_id.take() {
             let existing = self
                 .state
@@ -3075,22 +3292,32 @@ impl ShaleRootView {
                 .find(|(c, _)| c.id == edit_id)
                 .map(|(c, _)| c);
             if let Some(prev) = existing {
-                let has_kept_secret = match &transport {
-                    McpTransport::Stdio { env, .. } => env.values().any(String::is_empty),
-                    McpTransport::Http { headers, .. } => headers.values().any(String::is_empty),
-                };
-                if has_kept_secret {
-                    target_changed_with_kept_secrets = match (&prev.transport, &transport) {
-                        (
-                            McpTransport::Stdio { command: old_c, .. },
-                            McpTransport::Stdio { command: new_c, .. },
-                        ) => old_c != new_c,
-                        (
-                            McpTransport::Http { url: old_u, .. },
-                            McpTransport::Http { url: new_u, .. },
-                        ) => !mcp_http_origin(old_u).eq_ignore_ascii_case(mcp_http_origin(new_u)),
-                        _ => true,
-                    };
+                let new_secrets = mcp_transport_secrets(&transport);
+                let keeps_secret = mcp_transport_secrets(&prev.transport)
+                    .keys()
+                    .any(|key| new_secrets.get(key).is_some_and(String::is_empty));
+                match (&prev.transport, &transport) {
+                    (
+                        McpTransport::Stdio { command: old_c, .. },
+                        McpTransport::Stdio { command: new_c, .. },
+                    ) => target_changed_with_kept_secrets = keeps_secret && old_c != new_c,
+                    (
+                        McpTransport::Http { url: old_u, .. },
+                        McpTransport::Http { url: new_u, .. },
+                    ) => {
+                        let keeps_query = has_redacted_query(old_u) && has_redacted_query(new_u);
+                        target_changed_with_kept_secrets = (keeps_secret || keeps_query)
+                            && !mcp_http_origin(old_u).eq_ignore_ascii_case(mcp_http_origin(new_u));
+                    }
+                    // Environment variables and headers are stored separately, so
+                    // the store keeps no value across this change.
+                    _ => {
+                        keys_without_value = new_secrets
+                            .iter()
+                            .filter(|(_, value)| value.is_empty())
+                            .map(|(key, _)| key.clone())
+                            .collect();
+                    }
                 }
             }
             let existing_enabled = existing.is_none_or(|c| c.enabled);
@@ -3129,27 +3356,29 @@ impl ShaleRootView {
                 ),
             );
         }
-        // The engine reports success once the keychain has accepted the secrets.
+        if !keys_without_value.is_empty() {
+            self.state.push_notification(
+                NotificationLevel::Warning,
+                "MCP server transport changed",
+                format!(
+                    "Secrets saved for the previous transport of \"{name}\" are not carried over. Edit the server and enter a value for: {}.",
+                    keys_without_value.join(", ")
+                ),
+            );
+        }
+        // The engine reports success once the keychain has accepted the secrets, and
+        // whether they are kept for this session only.
         cx.notify();
     }
 
-    /// Emits [`AppCommand::ImportExternalConfig`] for a platform-standard external AI tool config
-    /// path (metadata-only path construction; zero disk I/O in `shale-ui`).
-    pub(crate) fn import_mcp_from_external_source(
+    /// Emits [`AppCommand::ImportDefaultExternalConfig`]; the engine resolves the app's
+    /// platform-standard config path, which depends on the process environment.
+    pub(crate) fn import_mcp_from_external_app(
         &mut self,
-        source: McpExternalImportSource,
+        app: ExternalAppKind,
         cx: &mut Context<Self>,
     ) {
-        let Some(source_path) = default_external_config_path_for(source) else {
-            self.state.push_notification(
-                NotificationLevel::Warning,
-                "Home directory unavailable",
-                "Could not locate your home directory. Enter the config file path manually below.",
-            );
-            cx.notify();
-            return;
-        };
-        self.emit_command(AppCommand::ImportExternalConfig { source_path });
+        self.emit_command(AppCommand::ImportDefaultExternalConfig { app });
         cx.notify();
     }
 
@@ -3992,6 +4221,7 @@ impl ShaleRootView {
         self.state.quick_ask.active_request_id = Some(request_id);
 
         self.emit_command(AppCommand::RunQuickAsk {
+            window_id: self.state.window_id,
             request_id,
             prompt,
             provider_id,
@@ -4008,7 +4238,10 @@ impl ShaleRootView {
             let request_id = self.state.quick_ask.active_request_id.take();
             self.state.quick_ask.is_streaming = false;
             self.state.quick_ask.response_status = Some(shale_core::MessageStatus::Cancelled);
-            self.emit_command(AppCommand::CancelQuickAsk { request_id });
+            self.emit_command(AppCommand::CancelQuickAsk {
+                window_id: self.state.window_id,
+                request_id,
+            });
             cx.notify();
         }
     }
@@ -4111,6 +4344,7 @@ impl ShaleRootView {
             self.active_prompt_vars = None;
         }
         self.emit_command(AppCommand::PromoteQuickAsk {
+            window_id: self.state.window_id,
             conversation_id: Some(conversation_id),
             prompt,
             response,
@@ -4170,8 +4404,9 @@ impl ShaleRootView {
         self.state.global_search_open = false;
         self.state.keyboard_cheatsheet_open = false;
         self.state.command_palette_open = true;
+        self.palette_opened_for_tool_call = self.state.first_pending_tool_call_id();
         self.state.command_palette_query.clear();
-        self.state.command_palette_selected = 0;
+        self.reset_palette_selection();
         self.state.command_palette_no_match_feedback = false;
         self.palette_input.update(cx, |input, cx| {
             if !input.value().is_empty() {
@@ -4189,7 +4424,7 @@ impl ShaleRootView {
     pub(crate) fn close_command_palette(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.state.command_palette_open = false;
         self.state.command_palette_query.clear();
-        self.state.command_palette_selected = 0;
+        self.reset_palette_selection();
         self.state.command_palette_no_match_feedback = false;
         self.palette_input.update(cx, |input, cx| {
             if !input.value().is_empty() {
@@ -4733,6 +4968,11 @@ impl ShaleRootView {
         cx: &mut Context<Self>,
     ) {
         let ks = &event.keystroke;
+        if ApprovalKeyGuard::current(cx).press_is_swallowed() {
+            // The keystroke interceptor stops this key, but GPUI still shows it to one listener.
+            cx.stop_propagation();
+            return;
+        }
         let plain = !ks.modifiers.control
             && !ks.modifiers.platform
             && !ks.modifiers.alt
@@ -5153,6 +5393,12 @@ impl ShaleRootView {
         &self.new_preset_prompt_input
     }
 
+    /// Returns the web search API key [`InputState`] entity.
+    #[must_use]
+    pub fn web_search_key_input(&self) -> &Entity<InputState> {
+        &self.web_search_key_input
+    }
+
     /// Returns the new MCP server name [`InputState`] entity.
     #[must_use]
     pub fn new_mcp_name_input(&self) -> &Entity<InputState> {
@@ -5401,6 +5647,7 @@ impl ShaleRootView {
         let attachments = std::mem::take(&mut self.state.composer_attachments);
         self.composer_input
             .update(cx, |s, cx| s.set_value("", window, cx));
+        self.composer_had_draft_since_modifier_change = true;
 
         let use_knowledge = self.state.knowledge_rag_enabled
             && self.state.knowledge_folders.iter().any(|f| f.enabled);
@@ -5603,6 +5850,21 @@ impl ShaleRootView {
         cx.notify();
     }
 
+    /// Whether [`Self::stop_generation`] has a response or a paused tool call to cancel.
+    pub(crate) fn can_stop_generation(&self) -> bool {
+        if self.state.quick_ask_open {
+            return self.state.quick_ask.is_streaming
+                || self.state.quick_ask.active_request_id.is_some();
+        }
+        match self.state.mode {
+            AppMode::Chat => {
+                self.state.is_streaming() || self.state.first_pending_tool_call().is_some()
+            }
+            AppMode::Arena => self.state.is_arena_streaming(),
+            AppMode::Settings => false,
+        }
+    }
+
     pub(crate) fn stop_generation(&mut self, cx: &mut Context<Self>) {
         if self.state.quick_ask_open {
             self.cancel_quick_ask(cx);
@@ -5733,6 +5995,167 @@ impl ShaleRootView {
         cx.notify();
     }
 
+    /// Returns `true` when the composer holds something the user is preparing to send: text,
+    /// attachments, a URL that is still being fetched, a prompt template whose fields are being
+    /// filled in, or a send held back by the budget check.
+    pub(crate) fn composer_holds_draft(&self, cx: &App) -> bool {
+        !self.composer_input.read(cx).value().is_empty()
+            || !self.state.composer_attachments.is_empty()
+            || !self.state.pending_url_fetches.is_empty()
+            || self.active_prompt_vars.is_some()
+            || self.state.pending_over_budget_confirm
+    }
+
+    /// Decides whether the approve/deny shortcuts may answer the pending tool call. They share
+    /// their keys with text editing and sending, so a focused text input keeps them. The one
+    /// exception is an empty composer, which has nothing to edit or send and holds focus by
+    /// default. The composer's buttons, chips and menus follow the composer's rule.
+    ///
+    /// A composer that was emptied while the modifier key is still down does not count yet.
+    /// Otherwise holding or repeating Ctrl+Backspace to clear a draft would go on to deny the
+    /// tool call, and repeating Cmd/Ctrl+Enter after a send would approve it.
+    ///
+    /// A draft also blocks the shortcuts while focus is outside the composer: the user may mean
+    /// to send it, and an approval cannot be taken back.
+    fn approval_shortcut_applies(&self, window: &Window, cx: &App) -> bool {
+        self.approval_shortcut_allowed_by_focus(window, cx)
+            && !(self.composer_had_draft_since_modifier_change
+                && self.is_composer_area_focused(window))
+    }
+
+    fn is_composer_area_focused(&self, window: &Window) -> bool {
+        window
+            .context_stack()
+            .iter()
+            .any(|context| context.contains("ShaleComposerArea"))
+    }
+
+    fn approval_shortcut_allowed_by_focus(&self, window: &Window, cx: &App) -> bool {
+        if self.composer_holds_draft(cx) {
+            return false;
+        }
+        let composer_focus = self.composer_input.read(cx).focus_handle(cx);
+        composer_focus.is_focused(window)
+            || !window
+                .context_stack()
+                .iter()
+                .any(|context| context.contains("Input"))
+    }
+
+    /// Records a key press for the [`ApprovalKeyGuard`], whatever that press goes on to do.
+    fn track_approval_key_press(&self, keystroke: &Keystroke, cx: &mut Context<Self>) {
+        let with_modifier = keystroke.modifiers.secondary(cx);
+        let platform_repeat = platform_reports_repeat(cx);
+        ApprovalKeyGuard::update(cx, |guard| {
+            guard.press(keystroke, with_modifier, platform_repeat);
+        });
+        if ApprovalKeyGuard::current(cx).press_is_swallowed() {
+            cx.stop_propagation();
+        }
+    }
+
+    fn handle_capture_key_up(
+        &mut self,
+        event: &KeyUpEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        ApprovalKeyGuard::update(cx, |guard| guard.release(&event.keystroke));
+    }
+
+    fn handle_modifiers_changed(
+        &mut self,
+        event: &ModifiersChangedEvent,
+        _: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // Other modifiers may change while the shortcut modifier stays down.
+        let modifier_down = event.modifiers.secondary(cx);
+        // On macOS, GPUI drops the release of a modifier that was pressed in another window. The
+        // next press then shows that there was a release: `⌘` is down alone, and this window last
+        // saw it up.
+        let missed_release = cfg!(target_os = "macos")
+            && modifier_down
+            && !self.shortcut_modifier_seen_down
+            && event.modifiers.number_of_modifiers() == 1;
+        self.shortcut_modifier_seen_down = modifier_down;
+        ApprovalKeyGuard::update(cx, |guard| {
+            if missed_release {
+                guard.set_modifier(false);
+            }
+            guard.set_modifier(modifier_down);
+        });
+        self.composer_had_draft_since_modifier_change = self.composer_holds_draft(cx);
+        if self.state.has_active_pending_approval() {
+            cx.notify();
+        }
+    }
+
+    /// Returns `true` when the approve or deny key that is being handled may answer the pending
+    /// tool call. Otherwise the key goes on to its usual command.
+    fn approval_key_answers(&mut self, window: &Window, cx: &mut Context<Self>) -> bool {
+        if !ApprovalKeyGuard::current(cx).press_is_repeat()
+            && self.approval_shortcut_applies(window, cx)
+        {
+            return true;
+        }
+        // The composer may consume this key and end up empty without a text change event, for
+        // example when it runs a slash command.
+        self.composer_had_draft_since_modifier_change |= self.composer_holds_draft(cx);
+        cx.propagate();
+        false
+    }
+
+    /// Returns `true` when pressing the approve and deny shortcuts now would answer the pending
+    /// tool call: both keys resolve to Shale's actions, and the handlers would accept them.
+    fn approval_shortcuts_answer_pending_call(&self, window: &Window, cx: &App) -> bool {
+        if !self.state.has_active_pending_approval()
+            || !self.approval_shortcut_allowed_by_focus(window, cx)
+        {
+            return false;
+        }
+        // With no modifier held, the shortcut starts with a modifier press, which resets the
+        // draft flag. Only a modifier that is already down keeps the keys blocked by it.
+        let modifier_down = window.modifiers().modified();
+        if !ApprovalKeyGuard::current(cx).next_press_can_answer(modifier_down)
+            || (modifier_down && !self.approval_shortcut_applies(window, cx))
+        {
+            return false;
+        }
+        let context_stack = window.context_stack();
+        let keymap = cx.key_bindings();
+        let keymap = keymap.borrow();
+        let resolves_to = |keystroke: &'static str, action: &dyn Action| {
+            Keystroke::parse(keystroke).is_ok_and(|keystroke| {
+                keymap
+                    .bindings_for_input(&[keystroke], &context_stack)
+                    .0
+                    .first()
+                    .is_some_and(|binding| binding.action().partial_eq(action))
+            })
+        };
+        resolves_to(
+            platform_shortcut("cmd-enter", "ctrl-enter"),
+            &ApprovePendingTool,
+        ) && resolves_to(
+            platform_shortcut("cmd-backspace", "ctrl-backspace"),
+            &DenyPendingTool,
+        )
+    }
+
+    /// Updates the approval card's shortcut hints once the current frame is drawn. The keys
+    /// depend on which element has focus, and an element that this frame adds, such as a find bar
+    /// that just opened, is not in the focus tree while the frame is still rendering.
+    fn schedule_approval_hint_sync(&self, window: &Window, cx: &mut Context<Self>) {
+        cx.defer_in(window, |this, window, cx| {
+            let visible = this.approval_shortcuts_answer_pending_call(window, cx);
+            if this.approval_hints_visible != visible {
+                this.approval_hints_visible = visible;
+                cx.notify();
+            }
+        });
+    }
+
     pub(crate) fn approve_first_pending_tool_call(&mut self, cx: &mut Context<Self>) -> bool {
         if !self.state.has_active_pending_approval() {
             return false;
@@ -5792,6 +6215,9 @@ impl Render for ShaleRootView {
                 .justify_center()
                 .p(px(16.))
                 .capture_key_down(cx.listener(Self::handle_capture_key_down))
+                // The approval keys are tracked in every window. See `ApprovalKeyGuard`.
+                .capture_key_up(cx.listener(Self::handle_capture_key_up))
+                .on_modifiers_changed(cx.listener(Self::handle_modifiers_changed))
                 .on_action(cx.listener(|this, _: &SendPrompt, window, cx| {
                     this.promote_quick_ask(window, cx);
                 }))
@@ -5810,6 +6236,13 @@ impl Render for ShaleRootView {
                 }))
                 .child(self.render_quick_ask_card(window, cx))
                 .into_any_element();
+        }
+
+        // Remember drafts that never pass through a text change event, such as attachments and URL
+        // fetches. A fetch can fail and leave the composer empty while the modifier key is down.
+        self.composer_had_draft_since_modifier_change |= self.composer_holds_draft(cx);
+        if self.approval_hints_visible || self.state.has_active_pending_approval() {
+            self.schedule_approval_hint_sync(window, cx);
         }
 
         let center = match self.state.mode {
@@ -5846,6 +6279,8 @@ impl Render for ShaleRootView {
             .text_color(p.foreground)
             .font_family(sans)
             .capture_key_down(cx.listener(Self::handle_capture_key_down))
+            .capture_key_up(cx.listener(Self::handle_capture_key_up))
+            .on_modifiers_changed(cx.listener(Self::handle_modifiers_changed))
             .on_action(cx.listener(|this, _: &OpenCommandPalette, window, cx| {
                 if this.state.command_palette_open {
                     this.close_command_palette(window, cx);
@@ -5861,22 +6296,28 @@ impl Render for ShaleRootView {
             .on_action(cx.listener(|this, _: &NewChat, window, cx| {
                 this.create_new_chat(window, cx);
             }))
-            .on_action(cx.listener(|this, _: &ApprovePendingTool, _, cx| {
-                this.approve_first_pending_tool_call(cx);
+            .on_action(cx.listener(|this, _: &ApprovePendingTool, window, cx| {
+                if this.approval_key_answers(window, cx) {
+                    this.approve_first_pending_tool_call(cx);
+                }
             }))
-            .on_action(cx.listener(|this, _: &DenyPendingTool, _, cx| {
-                this.deny_first_pending_tool_call(cx);
+            .on_action(cx.listener(|this, _: &DenyPendingTool, window, cx| {
+                if this.approval_key_answers(window, cx) {
+                    this.deny_first_pending_tool_call(cx);
+                }
             }))
             .on_action(cx.listener(|this, _: &SendPrompt, window, cx| {
                 if this.state.quick_ask_open {
                     this.promote_quick_ask(window, cx);
                 } else if this.state.mode == AppMode::Arena {
                     this.submit_arena(window, cx);
-                } else if this.state.has_active_pending_approval() {
-                    this.approve_first_pending_tool_call(cx);
-                } else {
+                } else if this.state.first_pending_tool_call().is_none()
+                    || this.is_composer_area_focused(window)
+                {
                     this.submit_composer(window, cx);
                 }
+                // While a tool call waits, a send ends its turn and denies it, so only the
+                // composer itself may send the draft.
             }))
             .on_action(cx.listener(|this, _: &ToggleArenaMode, window, cx| {
                 if this.state.quick_ask_open {
@@ -6242,73 +6683,6 @@ impl Render for ShaleRootView {
     }
 }
 
-/// Computes the platform-standard external config path for an AI tool without performing any
-/// filesystem I/O. Returns `None` if no home / roaming config directory environment variable is set.
-pub(crate) fn default_external_config_path_for(source: McpExternalImportSource) -> Option<String> {
-    let home = || {
-        std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(std::path::PathBuf::from)
-    };
-    let windows_roaming_dir = || {
-        std::env::var_os("APPDATA")
-            .map(std::path::PathBuf::from)
-            .or_else(|| home().map(|h| h.join("AppData").join("Roaming")))
-    };
-
-    let path = match source {
-        McpExternalImportSource::ClaudeDesktop => {
-            if cfg!(target_os = "macos") {
-                home()?
-                    .join("Library")
-                    .join("Application Support")
-                    .join("Claude")
-                    .join("claude_desktop_config.json")
-            } else if cfg!(target_os = "windows") {
-                windows_roaming_dir()?
-                    .join("Claude")
-                    .join("claude_desktop_config.json")
-            } else {
-                home()?
-                    .join(".config")
-                    .join("Claude")
-                    .join("claude_desktop_config.json")
-            }
-        }
-        McpExternalImportSource::Cursor => home()?.join(".cursor").join("mcp.json"),
-        McpExternalImportSource::VsCode => {
-            if cfg!(target_os = "macos") {
-                home()?
-                    .join("Library")
-                    .join("Application Support")
-                    .join("Code")
-                    .join("User")
-                    .join("mcp.json")
-            } else if cfg!(target_os = "windows") {
-                windows_roaming_dir()?
-                    .join("Code")
-                    .join("User")
-                    .join("mcp.json")
-            } else {
-                home()?
-                    .join(".config")
-                    .join("Code")
-                    .join("User")
-                    .join("mcp.json")
-            }
-        }
-        McpExternalImportSource::Zed => {
-            if cfg!(target_os = "windows") {
-                windows_roaming_dir()?.join("Zed").join("settings.json")
-            } else {
-                home()?.join(".config").join("zed").join("settings.json")
-            }
-        }
-    };
-
-    Some(path.to_string_lossy().into_owned())
-}
-
 /// Returns the transport-specific placeholder for the MCP command/endpoint input.
 pub(crate) fn mcp_target_placeholder(transport: McpFormTransport) -> &'static str {
     match transport {
@@ -6323,6 +6697,21 @@ pub(crate) fn mcp_secret_key_placeholder(transport: McpFormTransport) -> &'stati
         McpFormTransport::Stdio => "ENV_KEY (e.g. GITHUB_TOKEN)",
         McpFormTransport::Http => "Header-Name (e.g. Authorization)",
     }
+}
+
+/// Secret values of `transport` by key: environment variables or HTTP headers.
+fn mcp_transport_secrets(transport: &McpTransport) -> &BTreeMap<String, String> {
+    match transport {
+        McpTransport::Stdio { env, .. } => env,
+        McpTransport::Http { headers, .. } => headers,
+    }
+}
+
+/// Whether `url` stands for one with a saved query, which saving it again keeps.
+/// The store ignores a fragment, so this does too.
+fn has_redacted_query(url: &str) -> bool {
+    let without_fragment = url.split_once('#').map_or(url, |(before, _)| before);
+    strip_redacted_query(without_fragment).is_some()
 }
 
 /// Extracts the `scheme://authority` prefix from an HTTP(S) URL for target-change comparison.
