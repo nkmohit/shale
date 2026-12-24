@@ -12,9 +12,10 @@ use std::time::Duration;
 
 use serde_json::json;
 use shale_core::{
-    CoreError, CoreResult, McpAuthStatus, McpServerStatus, SecretKey, SecretStore, ToolCallRecord,
+    CoreError, CoreResult, McpAuthStatus, McpOAuthIndex, McpOAuthIndexStore, McpServerStatus,
+    SecretKey, SecretStore, ToolCallRecord,
 };
-use shale_mcp::{BrowserLauncher, ClientOptions, McpError, McpManager, OAuthOptions};
+use shale_mcp::{BrowserLauncher, McpError, McpManager, OAuthOptions};
 use support::http_server::{TestHttpServer, locked};
 use support::{StdioFixture, eventually, http_config};
 
@@ -48,15 +49,34 @@ impl SecretStore for TestSecrets {
     }
 }
 
+/// Stands in for the settings table of the app.
+#[derive(Default)]
+struct TestIndex(Mutex<BTreeMap<String, McpOAuthIndex>>);
+
+impl McpOAuthIndexStore for TestIndex {
+    fn load_mcp_oauth_index(&self, server_id: &str) -> CoreResult<McpOAuthIndex> {
+        Ok(locked(&self.0).get(server_id).cloned().unwrap_or_default())
+    }
+    fn save_mcp_oauth_index(&self, server_id: &str, index: &McpOAuthIndex) -> CoreResult<()> {
+        locked(&self.0).insert(server_id.to_owned(), index.clone());
+        Ok(())
+    }
+}
+
 struct Fixture {
     server: TestHttpServer,
     secrets: Arc<TestSecrets>,
+    index: Arc<TestIndex>,
     manager: McpManager,
     _sandbox: StdioFixture,
 }
 
-fn manager_with(secrets: &Arc<TestSecrets>, options: OAuthOptions) -> McpManager {
-    McpManager::with_oauth(ClientOptions::default(), secrets.clone(), options)
+fn manager_with(
+    secrets: &Arc<TestSecrets>,
+    index: &Arc<TestIndex>,
+    options: OAuthOptions,
+) -> McpManager {
+    McpManager::with_oauth(Vec::new(), secrets.clone(), index.clone(), options)
 }
 
 fn test_options() -> OAuthOptions {
@@ -76,13 +96,15 @@ impl Fixture {
         let sandbox = StdioFixture::new();
         let server = TestHttpServer::start_oauth(sandbox.root.clone()).await;
         let secrets = Arc::new(TestSecrets::default());
-        let manager = manager_with(&secrets, options);
+        let index = Arc::new(TestIndex::default());
+        let manager = manager_with(&secrets, &index, options);
         manager
             .upsert_server(http_config(SERVER, &server.url(), BTreeMap::new()))
             .await;
         Self {
             server,
             secrets,
+            index,
             manager,
             _sandbox: sandbox,
         }
@@ -198,7 +220,7 @@ async fn unauthorized_server_connects_after_discovery_registration_and_pkce() {
     assert!(!format!("{:?}", fx.manager).contains("access-token"));
 
     // A restart finds the tokens in the keychain and needs no browser.
-    let restarted = manager_with(&fx.secrets, test_options());
+    let restarted = manager_with(&fx.secrets, &fx.index, test_options());
     restarted
         .upsert_server(http_config(SERVER, &fx.server.url(), BTreeMap::new()))
         .await;
@@ -309,6 +331,11 @@ async fn untrustworthy_metadata_never_opens_the_browser() {
     for (overrides, expected) in [
         (
             json!({"resource": "https://other.example/mcp"}),
+            "different resource",
+        ),
+        // Named by the server itself, so it must describe this server only.
+        (
+            json!({"resource": format!("{}/", fx.server.issuer())}),
             "different resource",
         ),
         (
@@ -457,7 +484,12 @@ async fn sign_in_can_be_cancelled_and_sign_out_removes_tokens() {
             == 1)
         .await
     );
-    assert_eq!(fx.status(), Some(McpAuthStatus::SigningIn));
+    assert_eq!(
+        fx.status(),
+        Some(McpAuthStatus::SigningIn {
+            authorization_host: None
+        })
+    );
     assert!(!fx.manager.sign_out(SERVER).await.unwrap(), "only cancels");
     assert!(!pending.await.unwrap().unwrap(), "reported as cancelled");
     assert_eq!(fx.status(), Some(McpAuthStatus::SignInRequired));
@@ -526,12 +558,133 @@ async fn unreadable_keychain_does_not_stop_servers_that_need_no_token() {
     let sandbox = StdioFixture::new();
     let server = TestHttpServer::start(sandbox.root.clone(), None).await;
     let manager = McpManager::with_oauth(
-        ClientOptions::default(),
+        Vec::new(),
         Arc::new(BrokenSecrets),
+        Arc::new(TestIndex::default()),
         test_options(),
     );
     manager
         .upsert_server(http_config(SERVER, &server.url(), BTreeMap::new()))
         .await;
     manager.connect(SERVER).await.unwrap();
+}
+
+#[tokio::test]
+async fn an_unrelated_token_endpoint_error_keeps_the_sign_in() {
+    let fx = Fixture::new().await;
+    fx.signed_in_and_connected().await;
+    let oauth = fx.server.oauth();
+    oauth.revoke_access_tokens();
+    for status in [403, 404, 503] {
+        oauth.token_outage.store(status, Ordering::SeqCst);
+        let output = fx.call("read_file").await.output.unwrap();
+        assert!(output.is_error, "{status}");
+        assert!(output.content.contains(&status.to_string()), "{output:?}");
+        assert!(
+            matches!(fx.status(), Some(McpAuthStatus::SignedIn { .. })),
+            "{status}"
+        );
+        assert!(fx.secrets.dump().contains("refresh-token"), "{status}");
+    }
+    // The connection survived too, so the next call simply works again.
+    oauth.token_outage.store(0, Ordering::SeqCst);
+    let output = fx.call("read_file").await.output.unwrap();
+    assert!(!output.is_error, "{}", output.content);
+}
+
+#[tokio::test]
+async fn deleting_a_server_during_a_refresh_leaves_no_credentials() {
+    let fx = Fixture::new().await;
+    fx.signed_in_and_connected().await;
+    let oauth = fx.server.oauth();
+    oauth.revoke_access_tokens();
+    oauth.refresh_delay_ms.store(500, Ordering::SeqCst);
+    let id = fx
+        .manager
+        .request_approval(ToolCallRecord::pending(SERVER, "read_file", json!({})))
+        .unwrap();
+    fx.manager.approve(id).unwrap();
+    let manager = fx.manager.clone();
+    let call =
+        tokio::spawn(async move { manager.await_and_execute(id, Duration::from_secs(10)).await });
+    assert!(
+        eventually(Duration::from_secs(5), || oauth.token_grants().len() == 2).await,
+        "the refresh is waiting for its answer"
+    );
+
+    fx.manager.remove_server(SERVER).await;
+    let _ = call.await.unwrap();
+    assert_eq!(fx.secrets.accounts(), Vec::<String>::new());
+    assert_eq!(
+        fx.index.load_mcp_oauth_index(SERVER).unwrap(),
+        McpOAuthIndex::default()
+    );
+}
+
+#[tokio::test]
+async fn another_authorization_host_is_shown_before_the_browser_opens() {
+    let fx = Fixture::new().await;
+    fx.manager.connect(SERVER).await.unwrap_err();
+    let elsewhere = fx.server.issuer().replace("127.0.0.1", "localhost");
+    *locked(&fx.server.oauth().server_metadata) =
+        json!({"authorization_endpoint": format!("{elsewhere}/authorize")});
+    let seen = Arc::new(Mutex::new(None));
+    let (manager, at_launch) = (fx.manager.clone(), Arc::clone(&seen));
+    let launcher: BrowserLauncher = Arc::new(move |_| {
+        *locked(&at_launch) = manager.auth_states()[0].status.clone();
+        Err(std::io::Error::other("test ends here"))
+    });
+    fx.manager.sign_in(SERVER, launcher).await.unwrap_err();
+    assert_eq!(
+        *locked(&seen),
+        Some(McpAuthStatus::SigningIn {
+            authorization_host: Some("localhost".into()),
+        })
+    );
+}
+
+#[tokio::test]
+async fn event_streams_carry_the_token_and_renew_it() {
+    let fx = Fixture::new().await;
+    let state = &fx.server.state;
+    state.offer_server_stream.store(true, Ordering::SeqCst);
+    fx.signed_in_and_connected().await;
+    let opened = || {
+        state
+            .log_lines()
+            .iter()
+            .filter(|line| line.starts_with("GET "))
+            .count()
+    };
+    let wait = Duration::from_secs(10);
+    assert!(eventually(wait, || opened() == 1).await, "stream opened");
+
+    // The reply arrives on a resuming `GET`, which needs the token as well.
+    let output = fx.call("drop_stream").await.output.unwrap();
+    assert!(!output.is_error, "{}", output.content);
+
+    // The next `GET` for the server stream is refused once and then renewed.
+    let before = opened();
+    fx.server.oauth().revoke_access_tokens();
+    fx.server.end_server_stream();
+    assert!(
+        eventually(wait, || opened() > before).await,
+        "stream reopened"
+    );
+    assert_eq!(
+        fx.server.oauth().token_grants(),
+        ["authorization_code", "refresh_token"]
+    );
+    fx.server.add_tool("added_later");
+    fx.server.send_on_server_stream(
+        "data: {\"jsonrpc\":\"2.0\",\"method\":\"notifications/tools/list_changed\"}\n\n",
+    );
+    assert!(
+        eventually(wait, || fx
+            .manager
+            .tools()
+            .iter()
+            .any(|tool| tool.name == "added_later"))
+        .await
+    );
 }

@@ -27,7 +27,7 @@ use tokio::sync::{oneshot, watch};
 use crate::error::{McpError, McpResult};
 use crate::http_stream::ServerStreamSlot;
 use crate::jsonrpc::{self, Incoming, RequestId};
-use crate::oauth::{AuthRefusal, BearerChallenge, NetworkReach, OAuthSession, TokenSet};
+use crate::oauth::{AuthRefusal, OAuthSession, TokenSet};
 use crate::transport::{MAX_MESSAGE_BYTES, Transport, TransportEventSender};
 
 pub use shale_net::{DnsPolicy, ValidatingDnsResolver, is_blocked_ip};
@@ -546,7 +546,14 @@ impl HttpTransport {
     fn scrub_secrets(&self, text: &str, token: Option<&TokenSet>) -> String {
         let mut out = text.to_owned();
         if let Some(token) = token {
-            out = out.replace(token.access_token.expose(), "[REDACTED]");
+            let token = token.access_token.expose();
+            out = out.replace(token, "[REDACTED]");
+            // `text` may have been cut off in the middle of an echoed token.
+            // Tokens are ASCII, so every length is a character boundary.
+            if let Some(len) = (4..token.len()).rev().find(|n| out.ends_with(&token[..*n])) {
+                out.truncate(out.len() - len);
+                out.push_str("[REDACTED]");
+            }
         }
         for value in self.base_headers.values() {
             if let Ok(raw) = value.to_str() {
@@ -744,19 +751,24 @@ impl HttpTransport {
         })
     }
 
-    /// What a `401` or `403` says about signing in, and where it came from.
-    pub(crate) fn auth_refusal(&self, response: &Response) -> AuthRefusal {
-        // Behind a proxy the peer is the proxy, which says nothing about the server.
-        let peer = response
-            .remote_addr()
-            .filter(|_| !self.guard.is_proxied(&self.url))
-            .map(|addr| addr.ip());
-        AuthRefusal {
-            challenge: BearerChallenge::from_headers(response.headers()).unwrap_or_default(),
-            reach: NetworkReach::of_server(&self.url, peer),
-        }
+    pub(crate) fn is_proxied(&self) -> bool {
+        self.guard.is_proxied(&self.url)
     }
-            }
+
+    fn auth_refusal(&self, response: &Response) -> AuthRefusal {
+        AuthRefusal::new(response, &self.url, self.is_proxied())
+    }
+
+    /// Handles the refusal of a `GET` that carried `token`. Returns whether there
+    /// is another token to repeat it with.
+    pub(crate) async fn renew_token(
+        &self,
+        token: Option<Arc<TokenSet>>,
+        refusal: AuthRefusal,
+    ) -> McpResult<bool> {
+        match &self.auth {
+            Some(auth) => Ok(auth.recover(token.as_ref(), refusal).await?.is_some()),
+            None => Ok(false),
         }
     }
 
@@ -1014,9 +1026,7 @@ impl Transport for HttpTransport {
             let mut token = self.bearer().await?;
             let mut retried = false;
             let mut opened = loop {
-                let mut opened = self
-                    .post_initialize(body.clone(), token.as_deref())
-                    .await?;
+                let mut opened = self.post_initialize(body.clone(), token.as_deref()).await?;
                 let Some(refused) = opened.response.take_if(|r| !r.status().is_success()) else {
                     break opened;
                 };

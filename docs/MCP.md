@@ -95,16 +95,20 @@ Many hosted servers only accept tokens issued through the [MCP Authorization](ht
 
 | Step | Behavior |
 | --- | --- |
-| Discovery | Reads `resource_metadata` from `WWW-Authenticate`, or else probes `/.well-known/oauth-protected-resource`. Then loads RFC 8414 or OpenID Connect metadata. The `resource` must cover the server URL, the `issuer` must match exactly, and PKCE `S256` must be advertised |
+| Discovery | Reads `resource_metadata` from `WWW-Authenticate`, or else probes `/.well-known/oauth-protected-resource`. Then loads RFC 8414 or OpenID Connect metadata. The `resource` must be the server URL; only a document at the root well-known path may name the whole origin. The `issuer` must match exactly, and PKCE `S256` must be advertised |
 | Client identity | Your own **OAuth client ID** if you entered one, else a Client ID Metadata Document, else Dynamic Client Registration with `application_type: native` |
-| Authorization | Authorization code with PKCE, a random `state`, the `resource` parameter, and a one-time listener on `http://127.0.0.1:<port>/callback`. `iss` is checked before the code is used |
-| Refresh | Shortly before expiry and once after a `401` |
+| Authorization | Authorization code with PKCE, a random `state`, the `resource` parameter, and a listener on `http://127.0.0.1:<random port>/callback` that takes one answer and closes after five minutes at most. `iss` is checked before the code is used |
+| Refresh | Shortly before expiry and once after a `401`. Only `invalid_grant`, `invalid_client`, or `unauthorized_client` ends the sign-in; after any other error Shale keeps it and tries again on the next request |
 | More permission | A `403 insufficient_scope` fails that call and shows **Sign in** again. The new request keeps earlier scopes and adds the requested ones |
 | Sign out | Deletes the tokens from the keychain and disconnects. It does not revoke them at the provider |
 
 Shale never opens the browser on its own: a server can only make the button appear. A configured `Authorization` header always wins and turns this flow off.
 
-**Registering a client yourself.** If a provider needs a pre-registered client, create a public (native) client with the redirect URI `http://127.0.0.1:47391/callback` and enter its ID in the server form. Shale uses another free port if that one is taken. Client secrets are not supported here. The ID is tied to the first authorization server it works with.
+**Where a server may send Shale.** Every URL in this flow comes from the server. A server on the public internet cannot name a loopback or private address, and one on a private network cannot name loopback. Shale decides which kind a server is by the address that answered with `401`, and checks each address again when it connects. Behind a proxy that address is unknown, so the rule for public servers applies: signing in to a server on your own network then needs `NO_PROXY` or the bypass list of the OS. The proxy itself may be on any network.
+
+**Check where you sign in.** A server can name the sign-in page of another service, for example one where you already have an account. If that service ignores the `resource` parameter, the token it issues also works there, and the MCP server receives it. When the page is on another host, the server's row names both before the browser opens. Cancel the sign-in if you do not trust the server with that account.
+
+**Registering a client yourself.** If a provider needs a pre-registered client, create a public (native) client with the redirect URI `http://127.0.0.1:47391/callback` and enter its ID in the server form. This is the only sign-in that uses a fixed port, because providers want the URI in advance. Shale uses a random free port if it is taken. Client secrets are not supported here. The ID is tied to the first authorization server it works with.
 
 **Client ID Metadata Document.** This method needs a document hosted at a stable HTTPS URL, so it is off unless a build sets `SHALE_OAUTH_CLIENT_METADATA_URL` at compile time. The document must repeat its own URL as `client_id`:
 
@@ -113,7 +117,7 @@ Shale never opens the browser on its own: a server can only make the button appe
   "client_id": "https://example.com/shale/client-metadata.json",
   "client_name": "Shale",
   "client_uri": "https://github.com/nkmohit/shale",
-  "redirect_uris": ["http://127.0.0.1/callback", "http://127.0.0.1:47391/callback"],
+  "redirect_uris": ["http://127.0.0.1/callback"],
   "grant_types": ["authorization_code", "refresh_token"],
   "response_types": ["code"],
   "token_endpoint_auth_method": "none",
@@ -190,7 +194,7 @@ Withholding the desktop session variables would not prevent either. The session 
 Values in `McpTransport::Stdio.env` and `McpTransport::Http.headers` often hold sensitive tokens (such as GitHub PATs or bearer auth headers):
 
 - **OS Keychain isolation**: Before writing `McpServerConfig` to SQLite, `shale-store` strips every secret value and stores it in `SecretStore` under `mcp:<server_id>:env:<KEY>` or `mcp:<server_id>:header:<KEY>`. Only the key names remain in SQLite metadata.
-- **OAuth credentials**: Tokens and client registrations are stored only in `SecretStore`, under `mcp:<server_id>:oauth:tokens:<issuer>` and `mcp:<server_id>:oauth:client:<issuer>`, with an index at `mcp:<server_id>:oauth:index`. They are never used with another issuer or server URL, and deleting the server deletes them.
+- **OAuth credentials**: Tokens and client registrations are stored only in `SecretStore`, under `mcp:<server_id>:oauth:tokens:<issuer>` and `mcp:<server_id>:oauth:client:<issuer>`; SQLite only records which of them exist, and your OAuth client ID. So a server can be deleted completely even while the keychain has not answered yet. A sign-in stored there is used as soon as it answers. They are never used with another issuer or server URL, and deleting the server deletes them.
 - **Log redaction**: `McpTransport`'s `Debug` implementation replaces all `env` and `headers` values with `"[REDACTED]"`.
 
 ---

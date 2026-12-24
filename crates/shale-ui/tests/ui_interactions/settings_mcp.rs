@@ -1524,8 +1524,18 @@ fn settings_mcp_oauth_row_offers_sign_in_cancel_and_sign_out(cx: &mut TestAppCon
         window.click("settings-mcp-sign-in-0", cx);
 
         // While the browser is open the only action is to cancel.
-        set_auth(Some(McpAuthStatus::SigningIn), window, cx);
+        let signing_in = |host: Option<&str>| {
+            Some(McpAuthStatus::SigningIn {
+                authorization_host: host.map(str::to_owned),
+            })
+        };
+        set_auth(signing_in(None), window, cx);
         assert!(window.try_find("settings-mcp-sign-in-0").is_none());
+        let notice = ("settings-mcp-sign-in-notice", 0usize);
+        assert!(window.try_find(notice).is_none());
+        // Another host than the server's is named before the user signs in there.
+        set_auth(signing_in(Some("login.honest.example")), window, cx);
+        assert!(window.try_find(notice).is_some());
         window.click("settings-mcp-sign-out-0", cx);
 
         let signed_in = |needs_reauthorization| {

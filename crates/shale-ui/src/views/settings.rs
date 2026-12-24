@@ -848,7 +848,7 @@ impl ShaleRootView {
         let p = ShalePalette::from_app(cx);
         let (account, can_sign_in, sign_out_label) = match status {
             McpAuthStatus::SignInRequired => (None, true, None),
-            McpAuthStatus::SigningIn => (None, false, Some("Cancel sign-in")),
+            McpAuthStatus::SigningIn { .. } => (None, false, Some("Cancel sign-in")),
             McpAuthStatus::SignedIn {
                 account,
                 issuer,
@@ -1052,6 +1052,18 @@ impl ShaleRootView {
                     }
                     _ => status_label,
                 };
+                let sign_in_notice = match (&auth_status, &cfg.transport) {
+                    (
+                        Some(McpAuthStatus::SigningIn {
+                            authorization_host: Some(host),
+                        }),
+                        McpTransport::Http { url, .. },
+                    ) => Some(format!(
+                        "Your browser opens {host}. Signing in there gives the MCP server at {} access. Continue only if you trust that server with this account.",
+                        shale_core::mcp::redact_url(url)
+                    )),
+                    _ => None,
+                };
                 let auth_controls =
                     auth_status.map(|auth| self.render_mcp_auth_controls(idx, cfg, auth, cx));
                 let server_id = cfg.id.clone();
@@ -1202,6 +1214,22 @@ impl ShaleRootView {
                                 ),
                         ),
                 );
+                // Both hosts in full, so that the user notices a server that asks
+                // for a sign-in to someone else's service.
+                if let Some(notice) = sign_in_notice {
+                    list = list.child(
+                        div()
+                            .id(("settings-mcp-sign-in-notice", idx))
+                            .test_support()
+                            .w_full()
+                            .pl(px(31.))
+                            .pr(px(14.))
+                            .pb(px(10.))
+                            .text_size(px(11.5))
+                            .text_color(p.muted_foreground)
+                            .child(notice),
+                    );
+                }
                 // On its own line, because the reason and the advice are too
                 // long to share a row with the controls.
                 if let McpServerStatus::Error(reason) = status {

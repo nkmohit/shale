@@ -93,6 +93,10 @@ pub struct OAuthMock {
     pub expires_in: AtomicUsize,
     /// Refuse the `refresh_token` grant with `invalid_grant`.
     pub reject_refresh: AtomicBool,
+    /// Status of every token answer, with an HTML body like a firewall page, or 0.
+    pub token_outage: AtomicU16,
+    /// Milliseconds before a refresh is answered.
+    pub refresh_delay_ms: AtomicUsize,
     /// Tools that answer `403 insufficient_scope` until this scope is granted.
     pub tool_scope: Mutex<Option<String>>,
     /// Access token to granted scope.
@@ -823,6 +827,13 @@ async fn token(
 ) -> Response {
     let oauth = state.oauth.as_ref().unwrap();
     locked(&oauth.token_requests).push(form.clone());
+    if let Ok(status) = StatusCode::from_u16(oauth.token_outage.load(Ordering::SeqCst)) {
+        return (status, "<html>blocked</html>").into_response();
+    }
+    if form["grant_type"] == "refresh_token" {
+        let delay = oauth.refresh_delay_ms.load(Ordering::SeqCst) as u64;
+        tokio::time::sleep(Duration::from_millis(delay)).await;
+    }
     let refuse =
         |error: &str| json_response(StatusCode::BAD_REQUEST, None, &json!({"error": error}));
     let scope = match form["grant_type"].as_str() {

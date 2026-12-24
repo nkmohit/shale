@@ -97,14 +97,18 @@ impl FailureKind {
     /// different question, answered by `CallHealth::of_error`.
     pub(crate) fn of_error(err: &McpError) -> Self {
         match err {
-            // `Http` means that no connection could be made.
+            // `Http` means that no connection could be made. `Auth` reaches this
+            // point only when a token could not be refreshed for now: a sign-in
+            // that has ended is `Unauthorized`.
             McpError::Http(_)
+            | McpError::Auth(_)
             | McpError::Timeout(_)
             | McpError::ResponseLost(_)
             | McpError::SessionExpired
             | McpError::SessionUnavailable(_) => Self::Temporary,
             McpError::HttpStatus { status, .. } => Self::of_status(*status),
             McpError::Unauthorized
+            | McpError::InsufficientScope(_)
             | McpError::UnsupportedVersion(_)
             | McpError::Rpc { .. }
             | McpError::Protocol(_)
@@ -145,9 +149,13 @@ impl McpError {
             other => other.to_string(),
         };
         let advice = match self {
-            Self::Unauthorized | Self::HttpStatus { status: 403, .. } => {
+            Self::Unauthorized => {
+                "Sign in, or check the server's credentials and turn it off and on again"
+            }
+            Self::HttpStatus { status: 403, .. } => {
                 "Check the server's credentials, then turn it off and on again"
             }
+            Self::InsufficientScope(_) => "Then turn the server off and on again",
             Self::UnsupportedVersion(_) => {
                 "Update Shale or the server, then turn the server off and on again"
             }
@@ -205,7 +213,9 @@ mod tests {
             (McpError::ResponseLost(text()), Temporary),
             (McpError::SessionExpired, Temporary),
             (McpError::SessionUnavailable(text()), Temporary),
+            (McpError::Auth(text()), Temporary),
             (McpError::Unauthorized, Final),
+            (McpError::InsufficientScope(text()), Final),
             (McpError::UnsupportedVersion(text()), Final),
             (
                 McpError::Rpc {

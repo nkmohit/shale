@@ -15,8 +15,8 @@ use shale_core::mcp::{
     REDACTED_PLACEHOLDER, redact_url,
 };
 use shale_core::{
-    ConversationId, McpServerAuth, McpServerConfig, McpServerStatus, McpToolSpec, McpTransport,
-    SecretStore, ToolCallId, ToolCallOutput, ToolCallRecord,
+    ConversationId, McpOAuthIndexStore, McpServerAuth, McpServerConfig, McpServerStatus,
+    McpToolSpec, McpTransport, SecretStore, ToolCallId, ToolCallOutput, ToolCallRecord,
 };
 use tokio::sync::watch;
 
@@ -360,19 +360,12 @@ impl McpManager {
         // grants for that server_id so credentials, transport, or endpoint changes
         // cannot inherit old approvals.
         self.inner.gate.revoke_always_allow_for_server(&server_id);
-        let auth = self.oauth_session(&config);
-        if existed && auth.is_none() {
-            // The server no longer signs in with OAuth, so nothing would ever
-            // read or delete its old tokens again.
-            self.forget_credentials(&server_id).await;
-        }
+        let auth = self.replace_auth_session(&config, existed).await;
         {
             let mut servers = self.inner.servers();
             if let Some(entry) = servers.iter_mut().find(|s| s.config.id == server_id) {
                 entry.config = config;
-                if let Some(previous) = std::mem::replace(&mut entry.auth, auth) {
-                    previous.cancel_sign_in();
-                }
+                entry.auth = auth;
                 entry.last_error = None;
                 entry.consecutive_failures = 0;
             } else {
@@ -387,6 +380,40 @@ impl McpManager {
             }
         }
         self.inner.bump();
+    }
+
+    /// Session for the new definition of a server. The old one is kept if it is
+    /// for the same URL, because two sessions would use up each other's refresh
+    /// token. Otherwise it has finished writing when this returns.
+    async fn replace_auth_session(
+        &self,
+        config: &McpServerConfig,
+        existed: bool,
+    ) -> Option<Arc<OAuthSession>> {
+        let auth = self.oauth_session(config);
+        if let Ok(previous) = self.auth_session(&config.id) {
+            if auth
+                .as_ref()
+                .is_some_and(|auth| auth.has_same_server(&previous))
+            {
+                previous.restart().await;
+                return Some(previous);
+            }
+            previous.close().await;
+        }
+        if existed
+            && auth.is_none()
+            && let Some(context) = &self.inner.oauth
+        {
+            // The server no longer signs in with OAuth, so nothing would ever
+            // read its old tokens again. If this fails, the index still names
+            // them, and deleting the server tries once more.
+            let (secrets, index) = (Arc::clone(&context.secrets), Arc::clone(&context.index));
+            if let Err(err) = oauth::forget_server(secrets, index, &config.id).await {
+                tracing::warn!(server_id = %config.id, error = %err, "could not delete MCP OAuth credentials");
+            }
+        }
+        auth
     }
 
     /// Builds the OAuth session for a server that can use one: HTTP without an
@@ -408,6 +435,7 @@ impl McpManager {
             &config.id,
             url,
             Arc::clone(&context.secrets),
+            Arc::clone(&context.index),
             context.options.clone(),
             Box::new(move || {
                 if let Some(inner) = inner.upgrade() {
@@ -418,11 +446,29 @@ impl McpManager {
         .ok()
     }
 
-    async fn forget_credentials(&self, server_id: &str) {
-        if let Some(context) = &self.inner.oauth
-            && let Err(err) = oauth::forget_server(Arc::clone(&context.secrets), server_id).await
-        {
-            tracing::warn!(server_id, error = %err, "could not delete MCP OAuth credentials");
+    /// Signs a server out and deletes all its OAuth credentials, also those that
+    /// the OS keychain cannot show yet. Waits for a refresh in progress, which
+    /// would otherwise store new tokens afterwards.
+    ///
+    /// # Errors
+    /// Fails if a credential could not be deleted. It can then be tried again.
+    pub async fn forget_sign_in(&self, server_id: &str) -> McpResult<()> {
+        if let Ok(session) = self.auth_session(server_id) {
+            return session.forget().await;
+        }
+        let Some(context) = &self.inner.oauth else {
+            return Ok(());
+        };
+        let (secrets, index) = (Arc::clone(&context.secrets), Arc::clone(&context.index));
+        oauth::forget_server(secrets, index, server_id).await
+    }
+
+    /// Looks for a stored sign-in again after the OS keychain became readable.
+    /// Returns whether one was found, so that connecting again can help.
+    pub async fn reload_sign_in(&self, server_id: &str) -> bool {
+        match self.auth_session(server_id) {
+            Ok(session) => session.reload().await,
+            Err(_) => false,
         }
     }
 
@@ -482,11 +528,13 @@ impl McpManager {
     /// Disconnects and forgets a server, revoking its `Always allow` grants and
     /// deleting its OAuth credentials.
     pub async fn remove_server(&self, server_id: &str) {
-        if let Ok(session) = self.auth_session(server_id) {
-            session.cancel_sign_in();
-        }
         self.disconnect(server_id).await;
-        self.forget_credentials(server_id).await;
+        if let Err(err) = self.forget_sign_in(server_id).await {
+            tracing::warn!(server_id, error = %err, "could not delete MCP OAuth credentials");
+        }
+        if let Ok(session) = self.auth_session(server_id) {
+            session.close().await;
+        }
         self.inner.gate.revoke_always_allow_for_server(server_id);
         self.inner.servers().retain(|s| s.config.id != server_id);
         self.inner.bump();

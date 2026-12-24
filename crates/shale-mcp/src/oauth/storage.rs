@@ -1,28 +1,26 @@
-//! Keychain persistence for OAuth credentials.
+//! Persistence of OAuth credentials.
 //!
-//! Everything lives in the [`SecretStore`]; nothing here reaches SQLite:
+//! Secrets live only in the [`SecretStore`]:
 //!
-//! * `mcp:<server>:oauth:index`: which issuers have entries, which one is
-//!   active, and the optional pre-registered client id.
 //! * `mcp:<server>:oauth:tokens:<issuer>`: access and refresh token.
 //! * `mcp:<server>:oauth:client:<issuer>`: dynamic client registration.
 //!
+//! Which of them exist is recorded in the secret-free [`McpOAuthIndex`], outside
+//! the secret store. An entry that is absent and one that the OS keychain cannot
+//! show yet look the same, so nothing here depends on the difference: names come
+//! from the index, and an entry is never read to decide what to delete.
+//!
 //! Tokens and registrations are keyed by issuer so that credentials from one
 //! authorization server are never presented to another. All calls block on OS
-//! IPC and must run on a blocking thread.
+//! IPC or disk I/O and must run on a blocking thread.
 
 use std::sync::Arc;
 
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
-use shale_core::{CoreResult, SecretKey, SecretStore};
+use shale_core::{CoreResult, McpOAuthIndex, McpOAuthIndexStore, SecretKey, SecretStore};
 
-/// Windows Credential Manager caps a value at 2560 bytes of UTF-16, less than
-/// many JWT access tokens, so longer records are split across entries there.
-const MAX_ENTRY_BYTES: usize = if cfg!(windows) { 1_200 } else { usize::MAX };
-const SPLIT_PREFIX: &str = "split:";
-/// Bounds how many entries a corrupt header can make this module touch.
-const MAX_PARTS: usize = 256;
+use super::net::NetworkReach;
 
 /// How the client authenticates to the token endpoint.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,6 +56,9 @@ pub(crate) struct TokenSet {
     pub(super) issuer: String,
     pub(super) resource: String,
     pub(super) token_endpoint: String,
+    /// Where the server was when it asked for this sign-in. Refreshing sends
+    /// Shale no further than that.
+    pub(super) reach: NetworkReach,
     pub(super) client: ClientIdentity,
     pub(crate) access_token: SecretKey,
     pub(super) refresh_token: Option<SecretKey>,
@@ -66,21 +67,6 @@ pub(crate) struct TokenSet {
     /// Union of requested and granted scopes.
     pub(super) scopes: Vec<String>,
     pub(super) account: Option<String>,
-}
-
-/// Non-token bookkeeping for one MCP server.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-pub(super) struct CredentialIndex {
-    #[serde(default)]
-    pub(super) active_issuer: Option<String>,
-    #[serde(default)]
-    pub(super) issuers: Vec<String>,
-    /// Client id the user registered by hand.
-    #[serde(default)]
-    pub(super) client_id: Option<String>,
-    /// Issuer `client_id` was first used with. It is never sent to another one.
-    #[serde(default)]
-    pub(super) client_id_issuer: Option<String>,
 }
 
 // `SecretKey` is deliberately not serializable, so records cross into JSON
@@ -102,6 +88,8 @@ struct TokenWire {
     issuer: String,
     resource: String,
     token_endpoint: String,
+    #[serde(default)]
+    reach: NetworkReach,
     client: ClientWire,
     access_token: String,
     refresh_token: Option<String>,
@@ -137,37 +125,37 @@ impl ClientWire {
 #[derive(Clone)]
 pub(super) struct CredentialStore {
     secrets: Arc<dyn SecretStore>,
-    prefix: String,
-    max_entry_bytes: usize,
+    index: Arc<dyn McpOAuthIndexStore>,
+    server_id: String,
 }
 
 impl CredentialStore {
-    pub(super) fn new(secrets: Arc<dyn SecretStore>, server_id: &str) -> Self {
+    pub(super) fn new(
+        secrets: Arc<dyn SecretStore>,
+        index: Arc<dyn McpOAuthIndexStore>,
+        server_id: &str,
+    ) -> Self {
         Self {
             secrets,
-            prefix: format!("mcp:{server_id}:oauth"),
-            max_entry_bytes: MAX_ENTRY_BYTES,
+            index,
+            server_id: server_id.to_owned(),
         }
     }
 
-    fn index_account(&self) -> String {
-        format!("{}:index", self.prefix)
-    }
-
     fn token_account(&self, issuer: &str) -> String {
-        format!("{}:tokens:{issuer}", self.prefix)
+        format!("mcp:{}:oauth:tokens:{issuer}", self.server_id)
     }
 
     fn client_account(&self, issuer: &str) -> String {
-        format!("{}:client:{issuer}", self.prefix)
+        format!("mcp:{}:oauth:client:{issuer}", self.server_id)
     }
 
-    pub(super) fn index(&self) -> CoreResult<CredentialIndex> {
-        Ok(self.read(&self.index_account())?.unwrap_or_default())
+    pub(super) fn index(&self) -> CoreResult<McpOAuthIndex> {
+        self.index.load_mcp_oauth_index(&self.server_id)
     }
 
-    pub(super) fn save_index(&self, index: &CredentialIndex) -> CoreResult<()> {
-        self.write(&self.index_account(), index)
+    pub(super) fn save_index(&self, index: &McpOAuthIndex) -> CoreResult<()> {
+        self.index.save_mcp_oauth_index(&self.server_id, index)
     }
 
     /// Tokens of the active issuer. Records that do not match the issuer or
@@ -187,6 +175,7 @@ impl CredentialStore {
             issuer: wire.issuer,
             resource: wire.resource,
             token_endpoint: wire.token_endpoint,
+            reach: wire.reach,
             client: wire.client.into_identity(),
             access_token: SecretKey::new(wire.access_token),
             refresh_token: wire.refresh_token.map(SecretKey::new),
@@ -196,16 +185,13 @@ impl CredentialStore {
         }))
     }
 
-    /// Stores tokens and makes their issuer the active one. The index is
-    /// written first so an interrupted write can never orphan a token entry.
+    /// Stores tokens and makes their issuer the active one. The index names the
+    /// issuer before its entry is written, so an interrupted write can never
+    /// orphan one, and it becomes active only once the entry exists.
     pub(super) fn save_tokens(&self, tokens: &TokenSet) -> CoreResult<()> {
         let mut index = self.index()?;
-        let listed = index.issuers.contains(&tokens.issuer);
-        if !listed || index.active_issuer.as_ref() != Some(&tokens.issuer) {
-            if !listed {
-                index.issuers.push(tokens.issuer.clone());
-            }
-            index.active_issuer = Some(tokens.issuer.clone());
+        if !index.issuers.contains(&tokens.issuer) {
+            index.issuers.push(tokens.issuer.clone());
             self.save_index(&index)?;
         }
         self.write(
@@ -215,6 +201,7 @@ impl CredentialStore {
                 issuer: tokens.issuer.clone(),
                 resource: tokens.resource.clone(),
                 token_endpoint: tokens.token_endpoint.clone(),
+                reach: tokens.reach,
                 client: ClientWire::from_identity(&tokens.client),
                 access_token: tokens.access_token.expose().to_owned(),
                 refresh_token: exposed(&tokens.refresh_token),
@@ -222,7 +209,12 @@ impl CredentialStore {
                 scopes: tokens.scopes.clone(),
                 account: tokens.account.clone(),
             },
-        )
+        )?;
+        if index.active_issuer.as_ref() != Some(&tokens.issuer) {
+            index.active_issuer = Some(tokens.issuer.clone());
+            self.save_index(&index)?;
+        }
+        Ok(())
     }
 
     pub(super) fn registered_client(&self, issuer: &str) -> CoreResult<Option<RegisteredClient>> {
@@ -247,14 +239,14 @@ impl CredentialStore {
     }
 
     pub(super) fn delete_registered_client(&self, issuer: &str) -> CoreResult<()> {
-        self.delete(&self.client_account(issuer))
+        self.secrets.delete(&self.client_account(issuer))
     }
 
     /// Deletes every token but keeps client registrations for the next sign-in.
     pub(super) fn delete_tokens(&self) -> CoreResult<()> {
         let mut index = self.index()?;
         for issuer in &index.issuers {
-            self.delete(&self.token_account(issuer))?;
+            self.secrets.delete(&self.token_account(issuer))?;
         }
         if index.active_issuer.take().is_some() {
             self.save_index(&index)?;
@@ -262,45 +254,22 @@ impl CredentialStore {
         Ok(())
     }
 
-    /// Deletes everything stored for this server.
+    /// Deletes everything stored for this server. The index goes last, so that a
+    /// failed deletion can be repeated.
     pub(super) fn forget(&self) -> CoreResult<()> {
         for issuer in &self.index()?.issuers {
-            self.delete(&self.token_account(issuer))?;
-            self.delete(&self.client_account(issuer))?;
+            self.secrets.delete(&self.token_account(issuer))?;
+            self.secrets.delete(&self.client_account(issuer))?;
         }
-        self.delete(&self.index_account())
-    }
-
-    fn part_account(account: &str, part: usize) -> String {
-        format!("{account}#{part}")
-    }
-
-    /// Number of continuation entries behind a header value.
-    fn part_count(head: &str) -> usize {
-        head.strip_prefix(SPLIT_PREFIX)
-            .and_then(|n| n.parse().ok())
-            .filter(|n| *n <= MAX_PARTS)
-            .unwrap_or(0)
+        self.save_index(&McpOAuthIndex::default())
     }
 
     fn read<T: DeserializeOwned>(&self, account: &str) -> CoreResult<Option<T>> {
-        let Some(head) = self.secrets.get(account)? else {
+        let Some(json) = self.secrets.get(account)? else {
             return Ok(None);
         };
-        let parts = Self::part_count(head.expose());
-        let parsed = if parts == 0 {
-            serde_json::from_str(head.expose())
-        } else {
-            let mut joined = String::new();
-            for part in 0..parts {
-                if let Some(piece) = self.secrets.get(&Self::part_account(account, part))? {
-                    joined.push_str(piece.expose());
-                }
-            }
-            serde_json::from_str(SecretKey::new(joined).expose())
-        };
         // A damaged record means signing in again, not a broken server.
-        Ok(parsed
+        Ok(serde_json::from_str(json.expose())
             .inspect_err(|_| tracing::warn!("ignoring unreadable MCP OAuth keychain record"))
             .ok())
     }
@@ -309,46 +278,7 @@ impl CredentialStore {
         let json = SecretKey::new(serde_json::to_string(value).map_err(|_| {
             shale_core::CoreError::SecretStoreUnavailable("could not encode credentials".into())
         })?);
-        let previous_parts = self
-            .secrets
-            .get(account)?
-            .map_or(0, |head| Self::part_count(head.expose()));
-        let mut written = 0;
-        if json.len() <= self.max_entry_bytes {
-            self.secrets.set(account, &json)?;
-        } else {
-            let mut rest = json.expose();
-            while !rest.is_empty() {
-                let mut cut = rest.len().min(self.max_entry_bytes);
-                while !rest.is_char_boundary(cut) {
-                    cut -= 1;
-                }
-                let (piece, tail) = rest.split_at(cut);
-                self.secrets.set(
-                    &Self::part_account(account, written),
-                    &SecretKey::new(piece),
-                )?;
-                rest = tail;
-                written += 1;
-            }
-            self.secrets
-                .set(account, &SecretKey::new(format!("{SPLIT_PREFIX}{written}")))?;
-        }
-        for part in written..previous_parts {
-            self.secrets.delete(&Self::part_account(account, part))?;
-        }
-        Ok(())
-    }
-
-    fn delete(&self, account: &str) -> CoreResult<()> {
-        let parts = self
-            .secrets
-            .get(account)?
-            .map_or(0, |head| Self::part_count(head.expose()));
-        for part in 0..parts {
-            self.secrets.delete(&Self::part_account(account, part))?;
-        }
-        self.secrets.delete(account)
+        self.secrets.set(account, &json)
     }
 }
 
@@ -360,7 +290,29 @@ pub(super) mod tests {
     use super::*;
 
     #[derive(Default)]
-    pub(crate) struct MapStore(pub(crate) Mutex<BTreeMap<String, SecretKey>>);
+    pub(crate) struct MapStore(Mutex<BTreeMap<String, SecretKey>>);
+
+    #[derive(Default)]
+    pub(crate) struct MapIndex(Mutex<BTreeMap<String, McpOAuthIndex>>);
+
+    impl McpOAuthIndexStore for MapIndex {
+        fn load_mcp_oauth_index(&self, server_id: &str) -> CoreResult<McpOAuthIndex> {
+            Ok(self
+                .0
+                .lock()
+                .unwrap()
+                .get(server_id)
+                .cloned()
+                .unwrap_or_default())
+        }
+        fn save_mcp_oauth_index(&self, server_id: &str, index: &McpOAuthIndex) -> CoreResult<()> {
+            self.0
+                .lock()
+                .unwrap()
+                .insert(server_id.to_owned(), index.clone());
+            Ok(())
+        }
+    }
 
     impl SecretStore for MapStore {
         fn get(&self, account: &str) -> CoreResult<Option<SecretKey>> {
@@ -385,13 +337,14 @@ pub(super) mod tests {
             issuer: issuer.into(),
             resource: "https://mcp.example.com/mcp".into(),
             token_endpoint: format!("{issuer}/token"),
+            reach: NetworkReach::Private,
             client: ClientIdentity {
                 client_id: "client".into(),
                 secret: None,
                 auth_method: ClientAuthMethod::None,
             },
             access_token: SecretKey::new(access),
-            refresh_token: Some(SecretKey::new("refresh-é")),
+            refresh_token: Some(SecretKey::new("refresh")),
             expires_at: Some(10),
             scopes: vec!["a".into()],
             account: None,
@@ -401,7 +354,7 @@ pub(super) mod tests {
     #[test]
     fn tokens_are_scoped_to_their_issuer_and_server_url() {
         let secrets = Arc::new(MapStore::default());
-        let store = CredentialStore::new(secrets.clone(), "srv");
+        let store = CredentialStore::new(secrets.clone(), Arc::new(MapIndex::default()), "srv");
         store
             .save_tokens(&tokens("https://a.example", "one"))
             .unwrap();
@@ -414,6 +367,7 @@ pub(super) mod tests {
             .unwrap();
         assert_eq!(active.issuer, "https://b.example");
         assert_eq!(active.access_token.expose(), "two");
+        assert_eq!(active.reach, NetworkReach::Private);
         assert!(
             store
                 .active_tokens("https://other.example.com/mcp")
@@ -426,31 +380,46 @@ pub(super) mod tests {
     }
 
     #[test]
-    fn long_records_are_split_rejoined_and_fully_deleted() {
-        let secrets = Arc::new(MapStore::default());
-        let mut store = CredentialStore::new(secrets.clone(), "srv");
-        store.max_entry_bytes = 64;
-        let long = "x".repeat(1_000);
-        store
-            .save_tokens(&tokens("https://a.example", &long))
-            .unwrap();
-        assert!(secrets.0.lock().unwrap().values().all(|v| v.len() <= 64));
-        let load = |store: &CredentialStore| {
-            store
-                .active_tokens("https://mcp.example.com/mcp")
-                .unwrap()
-                .unwrap()
-        };
-        let loaded = load(&store);
-        assert_eq!(loaded.access_token.expose(), long);
-        assert_eq!(loaded.refresh_token.unwrap().expose(), "refresh-é");
+    fn deletion_names_every_entry_even_while_none_can_be_read() {
+        /// A keychain that cannot show its entries yet but records deletions.
+        #[derive(Default)]
+        struct Unreadable(MapStore);
+        impl SecretStore for Unreadable {
+            fn get(&self, _: &str) -> CoreResult<Option<SecretKey>> {
+                Ok(None)
+            }
+            fn set(&self, account: &str, secret: &SecretKey) -> CoreResult<()> {
+                self.0.set(account, secret)
+            }
+            fn delete(&self, account: &str) -> CoreResult<()> {
+                self.0.delete(account)
+            }
+        }
 
-        // A shorter record leaves no stale continuation behind.
-        store
-            .save_tokens(&tokens("https://a.example", "short"))
-            .unwrap();
-        assert_eq!(load(&store).access_token.expose(), "short");
+        let secrets = Arc::new(Unreadable::default());
+        let index = Arc::new(MapIndex::default());
+        let store = CredentialStore::new(secrets.clone(), index.clone(), "srv");
+        for issuer in ["https://a.example", "https://b.example"] {
+            let tokens = tokens(issuer, "one");
+            store.save_tokens(&tokens).unwrap();
+            store
+                .save_registered_client(
+                    issuer,
+                    &RegisteredClient {
+                        identity: tokens.client,
+                        redirect_port: 1,
+                        secret_expires_at: None,
+                    },
+                )
+                .unwrap();
+        }
+        let stored = |secrets: &Unreadable| secrets.0.0.lock().unwrap().len();
+        assert_eq!(stored(&secrets), 4);
         store.forget().unwrap();
-        assert!(secrets.0.lock().unwrap().is_empty());
+        assert_eq!(stored(&secrets), 0);
+        assert_eq!(
+            index.load_mcp_oauth_index("srv").unwrap(),
+            McpOAuthIndex::default()
+        );
     }
 }

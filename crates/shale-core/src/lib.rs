@@ -79,9 +79,9 @@ pub use math::{
 };
 pub use mcp::{
     CANCELLED_AFTER_START_MESSAGE, DEFAULT_MCP_TOOL_TIMEOUT_SECS, MAX_MCP_TOOL_TIMEOUT_SECS,
-    MIN_MCP_TOOL_TIMEOUT_SECS, McpAuthStatus, McpServerAuth, McpServerConfig, McpServerStatus,
-    McpToolSpec, McpTransport, ToolApprovalState, ToolCallOutput, ToolCallRecord,
-    USER_CANCELLED_REASON,
+    MIN_MCP_TOOL_TIMEOUT_SECS, McpAuthStatus, McpOAuthIndex, McpOAuthIndexStore, McpServerAuth,
+    McpServerConfig, McpServerStatus, McpToolSpec, McpTransport, ToolApprovalState, ToolCallOutput,
+    ToolCallRecord, USER_CANCELLED_REASON,
 };
 pub use mention::{
     MentionCategory, MentionTrigger, decode_base64_utf8, encode_base64, parse_mention_trigger,

@@ -7,6 +7,7 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+use crate::error::CoreResult;
 use crate::ids::ToolCallId;
 
 /// Placeholder substituted for redacted credential values in logs and URLs.
@@ -256,7 +257,11 @@ pub enum McpAuthStatus {
     /// The server rejected an anonymous request, or the user signed out.
     SignInRequired,
     /// Waiting for the user to finish in the browser.
-    SigningIn,
+    SigningIn {
+        /// Host whose page the browser opens, when it is not the host of the
+        /// MCP server. The server chose it, so the user should see it.
+        authorization_host: Option<String>,
+    },
     SignedIn {
         /// Account name, when the authorization server disclosed one.
         account: Option<String>,
@@ -275,6 +280,36 @@ pub struct McpServerAuth {
     pub status: Option<McpAuthStatus>,
     /// Client ID the user registered by hand, if any.
     pub client_id: Option<String>,
+}
+
+/// Which OAuth credentials of one MCP server exist in the secret store.
+///
+/// It holds no secret and is kept outside the secret store on purpose. While the
+/// OS keychain is slow to answer, every entry in it looks absent. An index in
+/// there would look empty, and writing it back would lose what it named.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct McpOAuthIndex {
+    /// Authorization server whose tokens are in use.
+    #[serde(default)]
+    pub active_issuer: Option<String>,
+    /// Every authorization server that may have entries.
+    #[serde(default)]
+    pub issuers: Vec<String>,
+    /// Client ID the user registered by hand.
+    #[serde(default)]
+    pub client_id: Option<String>,
+    /// Issuer `client_id` was first used with. It is never sent to another one.
+    #[serde(default)]
+    pub client_id_issuer: Option<String>,
+}
+
+/// Persistent storage for [`McpOAuthIndex`]. Calls may block on disk I/O.
+pub trait McpOAuthIndexStore: Send + Sync {
+    /// Returns the index of `server_id`, which is empty if none was saved.
+    fn load_mcp_oauth_index(&self, server_id: &str) -> CoreResult<McpOAuthIndex>;
+
+    /// Replaces the index of `server_id`. An empty one leaves nothing behind.
+    fn save_mcp_oauth_index(&self, server_id: &str, index: &McpOAuthIndex) -> CoreResult<()>;
 }
 
 /// Schema specification of a tool exposed by an MCP server.

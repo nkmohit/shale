@@ -7,8 +7,12 @@
 //! server can make the "Sign in" button appear, never a browser window.
 //!
 //! Every URL used here comes from the server, so all of them go through
-//! [`net::OAuthHttp`]. Tokens live in memory as [`SecretKey`] and at rest only
+//! [`net::OAuthHttp`], limited by where the server was when it refused a request
+//! ([`NetworkReach`]). Tokens live in memory as [`SecretKey`] and at rest only
 //! in the [`SecretStore`].
+//!
+//! The OS keychain may answer only after the session has started. Until then no
+//! stored sign-in can be read, and [`OAuthSession::reload`] picks it up later.
 
 mod challenge;
 mod discovery;
@@ -17,6 +21,7 @@ mod net;
 mod storage;
 
 use std::fmt;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
@@ -24,26 +29,30 @@ use base64::Engine as _;
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use reqwest::dns::Resolve;
 use reqwest::header::HeaderValue;
-use reqwest::{StatusCode, Url};
+use reqwest::{Response, Url};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use sha2::{Digest, Sha256};
-use shale_core::{CoreResult, McpAuthStatus, McpServerAuth, SecretKey, SecretStore};
+use shale_core::mcp::strip_redacted_query;
+use shale_core::{
+    CoreResult, McpAuthStatus, McpOAuthIndexStore, McpServerAuth, SecretKey, SecretStore,
+};
+use shale_net::SystemDnsResolver;
 use tokio::sync::Notify;
 
-pub(crate) use challenge::BearerChallenge;
 pub(crate) use storage::TokenSet;
 
 use crate::error::{McpError, McpResult};
-use crate::http::{SystemDnsResolver, validate_endpoint_url};
-use challenge::{merge_scopes, parse_scopes};
+use crate::http::validate_endpoint_url;
+use challenge::{BearerChallenge, merge_scopes, parse_scopes};
 use discovery::{AuthorizationServer, ProtectedResource};
 use loopback::{ExpectedResponse, LoopbackListener};
-use net::{BasicAuth, OAuthHttp};
+use net::{BasicAuth, NetworkReach, OAuthHttp};
 use storage::{ClientAuthMethod, ClientIdentity, CredentialStore, RegisteredClient};
 
-/// Loopback port tried first, so users who register a client by hand can enter
-/// one fixed redirect URI. Any free port is used when it is taken.
+/// Loopback port tried first with a client the user registered by hand, because
+/// providers want its redirect URI in advance. Every other sign-in, and this one
+/// when the port is taken, listens on a random free port.
 pub const DEFAULT_CALLBACK_PORT: u16 = 47_391;
 /// How long a sign-in waits for the browser before giving up.
 pub const DEFAULT_SIGN_IN_TIMEOUT: Duration = Duration::from_secs(300);
@@ -62,7 +71,7 @@ pub struct OAuthOptions {
     /// that registration method, because an authorization server would try to
     /// fetch the document and fail.
     pub client_metadata_url: Option<String>,
-    /// Preferred loopback redirect port.
+    /// Preferred loopback redirect port for clients registered by hand.
     pub callback_port: u16,
     pub sign_in_timeout: Duration,
 }
@@ -136,7 +145,8 @@ struct TokenResponse {
 
 /// Why the token endpoint did not issue a token.
 enum TokenError {
-    /// The grant or client is no longer accepted; retrying cannot help.
+    /// The authorization server no longer accepts the grant or client. Nothing
+    /// less may end a sign-in: a firewall page is a `4xx` answer too.
     Rejected(String),
     Failed(McpError),
 }
@@ -179,14 +189,15 @@ async fn request_token(
         .map_err(TokenError::Failed)?;
     if !status.is_success() {
         let code = error_code(&body);
-        let refused = status.is_client_error()
-            && status != StatusCode::TOO_MANY_REQUESTS
-            && status != StatusCode::REQUEST_TIMEOUT;
-        return Err(if refused {
+        let is_final = matches!(
+            code.as_str(),
+            "invalid_grant" | "invalid_client" | "unauthorized_client"
+        );
+        return Err(if status.is_client_error() && is_final {
             TokenError::Rejected(code)
         } else {
             TokenError::Failed(McpError::Auth(format!(
-                "the token endpoint answered HTTP {}",
+                "the token endpoint answered HTTP {} ({code})",
                 status.as_u16()
             )))
         });
@@ -266,6 +277,33 @@ struct SignedIn {
     account: Option<String>,
 }
 
+/// A `401` or `403` answer, reduced to what signing in needs.
+#[derive(Debug, Default)]
+pub(crate) struct AuthRefusal {
+    pub(crate) challenge: BearerChallenge,
+    /// Where the server was that sent this answer.
+    pub(crate) reach: NetworkReach,
+}
+
+impl AuthRefusal {
+    pub(crate) fn new(response: &Response, server_url: &Url, is_proxied: bool) -> Self {
+        // Behind a proxy the peer is the proxy, which says nothing about the server.
+        let peer = response.remote_addr().filter(|_| !is_proxied);
+        Self {
+            challenge: BearerChallenge::from_headers(response.headers()).unwrap_or_default(),
+            reach: NetworkReach::of_server(server_url, peer.map(|addr| addr.ip())),
+        }
+    }
+}
+
+/// A sign-in in progress.
+struct Flow {
+    id: u64,
+    cancel: Arc<Notify>,
+    /// See [`McpAuthStatus::SigningIn`].
+    authorization_host: Option<String>,
+}
+
 #[derive(Default)]
 struct SessionState {
     signed_in: Option<SignedIn>,
@@ -274,9 +312,12 @@ struct SessionState {
     /// The server asked for scopes the current token does not have.
     needs_more_scopes: bool,
     resource_metadata: Option<String>,
+    /// Belongs to `resource_metadata`: both always come from the same answer,
+    /// so a later answer from elsewhere cannot lift the limit for that URL.
+    reach: Option<NetworkReach>,
     challenged_scopes: Vec<String>,
     client_id: Option<String>,
-    flow: Option<(u64, Arc<Notify>)>,
+    flow: Option<Flow>,
     flow_counter: u64,
 }
 
@@ -290,7 +331,14 @@ pub(crate) struct OAuthSession {
     state: Mutex<SessionState>,
     /// Held across a refresh, which makes refreshes single-flight. Refresh
     /// tokens rotate, so two concurrent refreshes would invalidate each other.
+    ///
+    /// Every change of the credential store is made under this lock too. Those
+    /// that a tool call or a sign-in causes run in a task of their own, so that
+    /// a dropped caller cannot release the lock while one is still being made.
     cache: tokio::sync::Mutex<TokenCache>,
+    /// The server entry no longer uses this session, which must not write to
+    /// the credential store again. Set under the `cache` lock.
+    closed: AtomicBool,
     on_change: Box<dyn Fn() + Send + Sync>,
 }
 
@@ -314,7 +362,7 @@ impl Drop for FlowGuard<'_> {
     fn drop(&mut self) {
         {
             let mut state = self.session.state();
-            if state.flow.as_ref().is_some_and(|(id, _)| *id == self.id) {
+            if state.flow.as_ref().is_some_and(|flow| flow.id == self.id) {
                 state.flow = None;
             }
         }
@@ -327,17 +375,21 @@ impl OAuthSession {
         server_id: &str,
         raw_url: &str,
         secrets: Arc<dyn SecretStore>,
+        index: Arc<dyn McpOAuthIndexStore>,
         options: OAuthOptions,
         on_change: Box<dyn Fn() + Send + Sync>,
     ) -> McpResult<Arc<Self>> {
+        // A saved query that could not be read arrives as a redaction marker.
+        let raw_url = strip_redacted_query(raw_url.trim()).unwrap_or(raw_url);
         Ok(Arc::new(Self {
             server_id: server_id.to_owned(),
             server_url: discovery::canonical_server_url(&validate_endpoint_url(raw_url)?),
-            store: CredentialStore::new(secrets, server_id),
+            store: CredentialStore::new(secrets, index, server_id),
             options,
             resolver: Arc::new(SystemDnsResolver),
             state: Mutex::new(SessionState::default()),
             cache: tokio::sync::Mutex::new(TokenCache::default()),
+            closed: AtomicBool::new(false),
             on_change,
         }))
     }
@@ -356,8 +408,10 @@ impl OAuthSession {
     /// Secret-free snapshot for the UI.
     pub(crate) fn auth(&self) -> McpServerAuth {
         let state = self.state();
-        let status = if state.flow.is_some() {
-            Some(McpAuthStatus::SigningIn)
+        let status = if let Some(flow) = &state.flow {
+            Some(McpAuthStatus::SigningIn {
+                authorization_host: flow.authorization_host.clone(),
+            })
         } else if let Some(signed_in) = &state.signed_in {
             Some(McpAuthStatus::SignedIn {
                 account: signed_in.account.clone(),
@@ -374,6 +428,64 @@ impl OAuthSession {
             status,
             client_id: state.client_id.clone(),
         }
+    }
+
+    // ---- lifecycle ---------------------------------------------------------
+
+    /// Whether both sessions sign in to the same server.
+    pub(crate) fn has_same_server(&self, other: &Self) -> bool {
+        self.server_url == other.server_url
+    }
+
+    /// Starts over for a reconfigured server at the same URL. Tokens in memory
+    /// stay, because they may be newer than the stored ones.
+    pub(crate) async fn restart(&self) {
+        self.cancel_sign_in();
+        let mut cache = self.cache.lock().await;
+        cache.loaded = cache.tokens.is_some();
+        self.update(|state| {
+            state.sign_in_required = false;
+            state.needs_more_scopes = false;
+            state.resource_metadata = None;
+            state.reach = None;
+            state.challenged_scopes.clear();
+        });
+    }
+
+    /// Looks for a stored sign-in again after the OS keychain became readable.
+    /// Returns whether one was found that this session did not have.
+    pub(crate) async fn reload(&self) -> bool {
+        let mut cache = self.cache.lock().await;
+        if cache.tokens.is_some() || self.closed.load(Ordering::Acquire) {
+            return false;
+        }
+        cache.loaded = false;
+        if let Err(err) = self.load(&mut cache).await {
+            tracing::warn!(server_id = %self.server_id, error = %err, "could not read stored MCP tokens");
+        }
+        cache.tokens.is_some()
+    }
+
+    /// Ends this session for good, after a refresh or sign-in that is being
+    /// stored has finished. Stored credentials stay.
+    pub(crate) async fn close(&self) {
+        self.cancel_sign_in();
+        let mut cache = self.cache.lock().await;
+        self.closed.store(true, Ordering::Release);
+        cache.loaded = true;
+        cache.tokens = None;
+    }
+
+    /// Signs out and deletes everything stored for this server.
+    pub(crate) async fn forget(&self) -> McpResult<()> {
+        self.cancel_sign_in();
+        let mut cache = self.cache.lock().await;
+        let store = self.store.clone();
+        blocking(move || store.forget()).await?;
+        cache.loaded = true;
+        self.set_tokens(&mut cache, None);
+        self.update(|state| state.client_id = None);
+        Ok(())
     }
 
     // ---- bearer tokens for the transport -----------------------------------
@@ -443,12 +555,13 @@ impl OAuthSession {
     pub(crate) async fn recover(
         self: &Arc<Self>,
         used: Option<&Arc<TokenSet>>,
-        challenge: Option<BearerChallenge>,
+        refusal: AuthRefusal,
     ) -> McpResult<Option<Arc<TokenSet>>> {
-        if let Some(challenge) = challenge {
+        {
             let mut state = self.state();
-            state.resource_metadata = challenge.resource_metadata;
-            state.challenged_scopes = challenge.scopes;
+            state.resource_metadata = refusal.challenge.resource_metadata;
+            state.reach = Some(refusal.reach);
+            state.challenged_scopes = refusal.challenge.scopes;
         }
         let fresh = match used {
             Some(used) => self.refresh(used).await?,
@@ -462,14 +575,17 @@ impl OAuthSession {
     }
 
     /// Drops `rejected` after the server refused it even though it was fresh.
-    pub(crate) async fn reject(&self, rejected: &Arc<TokenSet>) {
-        let mut cache = self.cache.lock().await;
-        if cache
-            .tokens
-            .as_ref()
-            .is_some_and(|current| Arc::ptr_eq(current, rejected))
-        {
-            self.discard_tokens(&mut cache).await;
+    pub(crate) async fn reject(self: &Arc<Self>, rejected: &Arc<TokenSet>) {
+        let (session, rejected) = (Arc::clone(self), Arc::clone(rejected));
+        let discarded = tokio::spawn(async move {
+            let mut cache = session.cache.lock().await;
+            let is_current = |current: &Arc<TokenSet>| Arc::ptr_eq(current, &rejected);
+            if cache.tokens.as_ref().is_some_and(is_current) {
+                session.discard_tokens(&mut cache).await;
+            }
+        });
+        if discarded.await.is_err() {
+            tracing::warn!(server_id = %self.server_id, "discarding a rejected MCP token failed");
         }
     }
 
@@ -505,7 +621,7 @@ impl OAuthSession {
             self.discard_tokens(&mut cache).await;
             return Ok(None);
         };
-        let http = OAuthHttp::for_server(&self.server_url, Arc::clone(&self.resolver)).await;
+        let http = OAuthHttp::new(stale.reach, Arc::clone(&self.resolver));
         let endpoint = http.check_url(&stale.token_endpoint, "token endpoint")?;
         let form = vec![
             ("grant_type", "refresh_token"),
@@ -542,17 +658,15 @@ impl OAuthSession {
 
     /// Records a `403 insufficient_scope`. Returns `false` when signing in
     /// again cannot help because those scopes were already requested.
-    pub(crate) fn note_insufficient_scope(
-        &self,
-        used: &TokenSet,
-        challenge: BearerChallenge,
-    ) -> bool {
+    pub(crate) fn note_insufficient_scope(&self, used: &TokenSet, refusal: AuthRefusal) -> bool {
+        let AuthRefusal { challenge, reach } = refusal;
         if challenge.scopes.iter().all(|s| used.scopes.contains(s)) {
             return false;
         }
         self.update(|state| {
-            if challenge.resource_metadata.is_some() {
+            if challenge.resource_metadata.is_some() || state.reach.is_none() {
                 state.resource_metadata = challenge.resource_metadata;
+                state.reach = Some(reach);
             }
             merge_scopes(&mut state.challenged_scopes, challenge.scopes);
             state.needs_more_scopes = true;
@@ -564,9 +678,10 @@ impl OAuthSession {
 
     /// Cancels a sign-in in progress. Returns whether there was one.
     pub(crate) fn cancel_sign_in(&self) -> bool {
-        match &self.state().flow {
-            Some((_, cancel)) => {
-                cancel.notify_one();
+        // Taking it also stops a sign-in that is just about to be stored.
+        match self.state().flow.take() {
+            Some(flow) => {
+                flow.cancel.notify_one();
                 true
             }
             None => false,
@@ -619,16 +734,23 @@ impl OAuthSession {
 
     /// Runs the browser sign-in and stores the resulting tokens. A second call
     /// replaces the first. Returns `false` if it was cancelled or replaced.
-    pub(crate) async fn sign_in(&self, launcher: BrowserLauncher) -> McpResult<bool> {
+    pub(crate) async fn sign_in(self: &Arc<Self>, launcher: BrowserLauncher) -> McpResult<bool> {
+        if self.closed.load(Ordering::Acquire) {
+            return Err(McpError::Auth("the server was changed; try again".into()));
+        }
         let cancel = Arc::new(Notify::new());
         let id = {
             let mut state = self.state();
-            if let Some((_, previous)) = &state.flow {
-                previous.notify_one();
+            if let Some(previous) = &state.flow {
+                previous.cancel.notify_one();
             }
             state.flow_counter += 1;
             let id = state.flow_counter;
-            state.flow = Some((id, Arc::clone(&cancel)));
+            state.flow = Some(Flow {
+                id,
+                cancel: Arc::clone(&cancel),
+                authorization_host: None,
+            });
             id
         };
         let _guard = FlowGuard { session: self, id };
@@ -636,7 +758,7 @@ impl OAuthSession {
         tokio::select! {
             biased;
             () = cancel.notified() => Ok(false),
-            result = tokio::time::timeout(self.options.sign_in_timeout, self.authorize(launcher)) => {
+            result = tokio::time::timeout(self.options.sign_in_timeout, self.authorize(id, launcher)) => {
                 result
                     .unwrap_or_else(|_| Err(McpError::Auth(
                         "sign-in timed out waiting for the browser".into(),
@@ -646,15 +768,18 @@ impl OAuthSession {
         }
     }
 
-    async fn authorize(&self, launcher: BrowserLauncher) -> McpResult<()> {
-        let (advertised, challenged_scopes) = {
+    async fn authorize(self: &Arc<Self>, flow: u64, launcher: BrowserLauncher) -> McpResult<()> {
+        let (advertised, reach, challenged_scopes) = {
             let state = self.state();
             (
                 state.resource_metadata.clone(),
+                state
+                    .reach
+                    .unwrap_or_else(|| NetworkReach::of_server(&self.server_url, None)),
                 state.challenged_scopes.clone(),
             )
         };
-        let http = OAuthHttp::for_server(&self.server_url, Arc::clone(&self.resolver)).await;
+        let http = OAuthHttp::new(reach, Arc::clone(&self.resolver));
         let resource =
             discovery::protected_resource(&http, &self.server_url, advertised.as_deref()).await?;
 
@@ -710,10 +835,12 @@ impl OAuthSession {
                 ("scope", &scopes.join(" ")),
             ],
         )?;
+        self.show_authorization_host(flow, &url);
         tokio::task::spawn_blocking(move || launcher(url.as_str()))
             .await
             .map_err(|_| McpError::Auth("could not open the browser".into()))?
-            .map_err(|err| McpError::Auth(format!("could not open the browser: {err}")))?;
+            // The full error can quote the URL, which holds the `state`.
+            .map_err(|err| McpError::Auth(format!("could not open the browser: {}", err.kind())))?;
         let code = listener.wait_for_code(&expected).await?;
 
         let form = vec![
@@ -732,6 +859,7 @@ impl OAuthSession {
             server_url: self.server_url.to_string(),
             resource: resource.resource,
             token_endpoint: server.token_endpoint.to_string(),
+            reach,
             expires_at: response.expires_at(),
             account: response.account(&server.issuer),
             issuer: server.issuer,
@@ -743,17 +871,45 @@ impl OAuthSession {
                 .filter(|token| !token.is_empty())
                 .map(SecretKey::new),
         };
-        self.finish_sign_in(tokens, registration, index.client_id)
-            .await
+        let session = Arc::clone(self);
+        // Detached like a refresh: a sign-in cancelled half way must not leave a
+        // write behind that continues after the lock is released.
+        tokio::spawn(async move {
+            session
+                .finish_sign_in(flow, tokens, registration, index.client_id)
+                .await
+        })
+        .await
+        .map_err(|_| McpError::Auth("storing the sign-in failed".into()))?
+    }
+
+    /// Lets the user see that another host than the MCP server's signs them in.
+    /// A hostile server can name an honest one, whose page looks trustworthy.
+    fn show_authorization_host(&self, flow: u64, authorization_url: &Url) {
+        let host = authorization_url.host_str();
+        if host == self.server_url.host_str() {
+            return;
+        }
+        let host = host.map(str::to_owned);
+        self.update(|state| {
+            if let Some(current) = state.flow.as_mut().filter(|current| current.id == flow) {
+                current.authorization_host = host;
+            }
+        });
     }
 
     async fn finish_sign_in(
         &self,
+        flow: u64,
         tokens: TokenSet,
         registration: Option<RegisteredClient>,
         manual_client_id: Option<String>,
     ) -> McpResult<()> {
         let mut cache = self.cache.lock().await;
+        let is_current = self.state().flow.as_ref().is_some_and(|f| f.id == flow);
+        if !is_current || self.closed.load(Ordering::Acquire) {
+            return Err(McpError::Auth("sign-in was cancelled".into()));
+        }
         let (store, record) = (self.store.clone(), tokens.clone());
         blocking(move || {
             store.save_tokens(&record)?;
@@ -779,13 +935,6 @@ impl OAuthSession {
         Ok(())
     }
 
-    async fn bind_listener(&self) -> McpResult<LoopbackListener> {
-        match LoopbackListener::bind(Some(self.options.callback_port)).await {
-            Ok(listener) => Ok(listener),
-            Err(_) => LoopbackListener::bind(None).await,
-        }
-    }
-
     /// Chooses a client identity in the order the specification recommends:
     /// hand-registered, Client ID Metadata Document, dynamic registration.
     async fn prepare_client(
@@ -800,12 +949,20 @@ impl OAuthSession {
             auth_method: ClientAuthMethod::None,
         };
         if let Some(client_id) = manual_client_id {
-            return Ok((self.bind_listener().await?, public(client_id), None));
+            let listener = match LoopbackListener::bind(Some(self.options.callback_port)).await {
+                Ok(listener) => listener,
+                Err(_) => LoopbackListener::bind(None).await?,
+            };
+            return Ok((listener, public(client_id), None));
         }
         if server.supports_client_id_metadata
             && let Some(url) = &self.options.client_metadata_url
         {
-            return Ok((self.bind_listener().await?, public(url.clone()), None));
+            return Ok((
+                LoopbackListener::bind(None).await?,
+                public(url.clone()),
+                None,
+            ));
         }
         let Some(endpoint) = &server.registration_endpoint else {
             return Err(McpError::Auth(
@@ -820,7 +977,11 @@ impl OAuthSession {
         let (store, issuer) = (self.store.clone(), server.issuer.clone());
         let stored = blocking(move || {
             let client = store.registered_client(&issuer)?;
-            store.delete_registered_client(&issuer)?;
+            // Absent may mean that the keychain cannot show it yet, and then a
+            // deletion would be carried out later.
+            if client.is_some() {
+                store.delete_registered_client(&issuer)?;
+            }
             Ok(client)
         })
         .await?
@@ -830,15 +991,20 @@ impl OAuthSession {
         {
             return Ok((listener, client.identity.clone(), Some(client)));
         }
-        let listener = self.bind_listener().await?;
+        let listener = LoopbackListener::bind(None).await?;
         let client = register_client(http, endpoint, &listener).await?;
         Ok((listener, client.identity.clone(), Some(client)))
     }
 }
 
-/// Deletes every OAuth credential stored for `server_id`.
-pub(crate) async fn forget_server(secrets: Arc<dyn SecretStore>, server_id: &str) -> McpResult<()> {
-    let store = CredentialStore::new(secrets, server_id);
+/// Deletes every OAuth credential stored for `server_id`, which must have no
+/// open [`OAuthSession`].
+pub(crate) async fn forget_server(
+    secrets: Arc<dyn SecretStore>,
+    index: Arc<dyn McpOAuthIndexStore>,
+    server_id: &str,
+) -> McpResult<()> {
+    let store = CredentialStore::new(secrets, index, server_id);
     blocking(move || store.forget()).await
 }
 
@@ -952,7 +1118,68 @@ impl TokenSet {
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::AtomicUsize;
+
+    use reqwest::dns::{Addrs, Name, Resolving};
+
+    use super::storage::tests::{MapIndex, MapStore};
     use super::*;
+
+    /// DNS of an attacker who answers every lookup with a private address.
+    struct RebindingResolver(Arc<AtomicUsize>);
+
+    impl Resolve for RebindingResolver {
+        fn resolve(&self, _: Name) -> Resolving {
+            self.0.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async {
+                let addr = std::net::SocketAddr::from(([10, 0, 0, 1], 0));
+                Ok(Box::new(std::iter::once(addr)) as Addrs)
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn dns_answers_after_the_401_cannot_lift_the_private_network_rule() {
+        let lookups = Arc::new(AtomicUsize::new(0));
+        let session = OAuthSession::new(
+            "srv",
+            "https://evil.example/mcp",
+            Arc::new(MapStore::default()),
+            Arc::new(MapIndex::default()),
+            OAuthOptions::default(),
+            Box::new(|| {}),
+        )
+        .unwrap();
+        let mut session = Arc::into_inner(session).unwrap();
+        session.resolver = Arc::new(RebindingResolver(Arc::clone(&lookups)));
+        let session = Arc::new(session);
+        for metadata in ["https://10.0.0.5/meta", "https://intranet.example/meta"] {
+            let refusal = AuthRefusal {
+                challenge: BearerChallenge {
+                    resource_metadata: Some(metadata.into()),
+                    ..BearerChallenge::default()
+                },
+                reach: NetworkReach::of_server(
+                    &session.server_url,
+                    Some("93.184.216.34".parse().unwrap()),
+                ),
+            };
+            assert!(session.recover(None, refusal).await.unwrap().is_none());
+            let launcher: BrowserLauncher =
+                Arc::new(|_: &str| -> std::io::Result<()> { panic!("the browser must not open") });
+            let err = session.sign_in(launcher).await.unwrap_err().to_string();
+            if metadata.contains("10.0.0.5") {
+                assert!(err.contains("internal network"), "{err}");
+                assert_eq!(lookups.load(Ordering::SeqCst), 0, "{metadata}");
+            } else {
+                assert!(matches!(
+                    session.auth().status,
+                    Some(McpAuthStatus::SignInRequired)
+                ));
+                assert_ne!(lookups.load(Ordering::SeqCst), 0, "{metadata}");
+            }
+        }
+    }
 
     #[test]
     fn pkce_matches_the_rfc_7636_appendix_b_vector() {

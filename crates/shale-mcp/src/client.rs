@@ -149,11 +149,15 @@ impl CallHealth {
     pub(crate) fn of_error(err: &McpError) -> Self {
         let reason = err.to_string();
         match err {
+            // The connection is fine; only this request needs wider consent.
+            McpError::InsufficientScope(_) => Self::Healthy,
             McpError::Closed(_) | McpError::Unauthorized | McpError::UnsupportedVersion(_) => {
                 Self::FatalFailure(reason)
             }
             // `Http` means that no connection could be made.
+            // `Auth` means that the token could not be refreshed, so nothing was sent.
             McpError::Http(_)
+            | McpError::Auth(_)
             | McpError::HttpStatus {
                 status: 502..=504, ..
             }
@@ -581,6 +585,8 @@ impl McpClient {
             McpError::Rpc { code, message } => McpError::Protocol(format!(
                 "the server refused to start a new MCP session ({code}): {message}"
             )),
+            // These say themselves what the user can do.
+            err @ (McpError::Auth(_) | McpError::InsufficientScope(_)) => err,
             err if FailureKind::of_error(&err) == FailureKind::Temporary => {
                 McpError::SessionUnavailable(err.to_string())
             }

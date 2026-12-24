@@ -1072,11 +1072,11 @@ impl LlmProvider for AnthropicProvider {
             header_timeout: req.response_header_timeout,
         };
         let secret = self.api_key.clone();
-        let (record_content, saw_web_search) = (req.native_web_search, replays_web_search(&req));
+        let (native, replays) = (req.native_web_search, replays_web_search(&req));
         Ok(drive_sse(
             resp,
             request,
-            move || AnthropicSseDecoder::new(secret.clone(), record_content, saw_web_search),
+            move || AnthropicSseDecoder::new(secret.clone(), native, replays),
             cancel,
             self.idle_timeout,
         ))

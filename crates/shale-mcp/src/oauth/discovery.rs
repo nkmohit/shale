@@ -68,9 +68,22 @@ pub(super) fn canonical_server_url(url: &Url) -> Url {
     canonical
 }
 
-/// Whether metadata for `resource` covers `server_url`: the same origin, and
-/// the same path or a parent of it on a segment boundary.
-fn resource_covers_server(resource: &str, server_url: &Url) -> bool {
+/// Where a protected-resource metadata document was found, which decides what
+/// it may describe.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum MetadataLocation {
+    /// Named by the server, or at the well-known path for its full URL. It must
+    /// describe exactly this server (RFC 9728 §3.3).
+    ForServer,
+    /// At the well-known path of the origin, so it may describe the whole origin.
+    OriginRoot,
+}
+
+/// Whether metadata for `resource` may be used for `server_url`.
+///
+/// A parent path is not enough. On a host that several parties share, a hostile
+/// server could otherwise ask for a token that is good for its neighbors.
+fn describes_server(resource: &str, server_url: &Url, location: MetadataLocation) -> bool {
     let Ok(resource) = Url::parse(resource) else {
         return false;
     };
@@ -82,11 +95,9 @@ fn resource_covers_server(resource: &str, server_url: &Url) -> bool {
     {
         return false;
     }
-    let parent = resource.path().trim_end_matches('/');
-    server_url
-        .path()
-        .strip_prefix(parent)
-        .is_some_and(|rest| rest.is_empty() || rest.starts_with('/'))
+    let path = resource.path().trim_end_matches('/');
+    path == server_url.path().trim_end_matches('/')
+        || (location == MetadataLocation::OriginRoot && path.is_empty())
 }
 
 fn well_known(base: &Url, suffix: &str, path: &str) -> Url {
@@ -109,21 +120,26 @@ pub(super) async fn protected_resource(
     const SUFFIX: &str = "oauth-protected-resource";
     const WHAT: &str = "protected resource metadata";
     let candidates = match advertised {
-        Some(raw) => vec![http.check_url(raw, "protected resource metadata URL")?],
-        None => {
-            let mut urls = vec![
+        Some(raw) => vec![(
+            http.check_url(raw, "protected resource metadata URL")?,
+            MetadataLocation::ForServer,
+        )],
+        None => vec![
+            (
                 well_known(server_url, SUFFIX, server_url.path()),
+                MetadataLocation::ForServer,
+            ),
+            (
                 well_known(server_url, SUFFIX, ""),
-            ];
-            urls.dedup();
-            urls
-        }
+                MetadataLocation::OriginRoot,
+            ),
+        ],
     };
-    for url in candidates {
+    for (url, location) in candidates {
         let Some(raw) = http.get_json::<RawProtectedResource>(&url, WHAT).await? else {
             continue;
         };
-        if !resource_covers_server(&raw.resource, server_url) {
+        if !describes_server(&raw.resource, server_url, location) {
             return Err(McpError::Auth(
                 "protected resource metadata describes a different resource than this server"
                     .into(),
@@ -243,17 +259,33 @@ mod tests {
     use super::*;
 
     #[test]
-    fn resource_must_share_the_origin_and_a_path_boundary() {
+    fn resource_must_be_the_server_itself_or_its_origin_at_the_root() {
+        use MetadataLocation::{ForServer, OriginRoot};
         let server = Url::parse("https://mcp.example.com/team/mcp").unwrap();
-        for ok in [
+        let exact = [
             "https://mcp.example.com/team/mcp",
-            "https://MCP.example.com/team",
-            "https://mcp.example.com/",
-            "https://mcp.example.com",
-        ] {
-            assert!(resource_covers_server(ok, &server), "{ok}");
+            "https://MCP.example.com:443/team/mcp/",
+        ];
+        let origin = ["https://mcp.example.com/", "https://mcp.example.com"];
+        for resource in exact {
+            assert!(describes_server(resource, &server, ForServer), "{resource}");
+            assert!(
+                describes_server(resource, &server, OriginRoot),
+                "{resource}"
+            );
+        }
+        for resource in origin {
+            assert!(
+                !describes_server(resource, &server, ForServer),
+                "{resource}"
+            );
+            assert!(
+                describes_server(resource, &server, OriginRoot),
+                "{resource}"
+            );
         }
         for bad in [
+            "https://mcp.example.com/team",
             "https://mcp.example.com/tea",
             "https://mcp.example.com/team/mcp/admin",
             "https://mcp.example.com:8443/team/mcp",
@@ -262,7 +294,9 @@ mod tests {
             "https://mcp.example.com/team/mcp?x=1",
             "mcp.example.com",
         ] {
-            assert!(!resource_covers_server(bad, &server), "{bad}");
+            for location in [ForServer, OriginRoot] {
+                assert!(!describes_server(bad, &server, location), "{bad}");
+            }
         }
     }
 

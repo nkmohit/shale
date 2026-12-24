@@ -32,8 +32,9 @@ impl BrowserOpener {
 
 impl Default for BrowserOpener {
     fn default() -> Self {
-        // The URL has already been restricted to https (or loopback http), and
-        // `open` passes it to the launcher as data, never through a shell.
+        // The URL has already been restricted to https (or loopback http). `open`
+        // passes it to the launcher as data, never through a shell. On Windows
+        // that needs its `shellexecute-on-windows` feature.
         Self::new(|url| open::that_detached(url))
     }
 }
@@ -53,6 +54,17 @@ pub(super) fn upsert_tool_call_record(list: &mut Vec<ToolCallRecord>, record: To
 }
 
 pub(super) async fn handle_delete_mcp_server(state: &Arc<EngineState>, server_id: String) {
+    // First, because deleting the server must not succeed while a refresh token
+    // stays in the keychain without anything left that names it.
+    if let Err(err) = state.mcp.forget_sign_in(&server_id).await {
+        state.emit_mcp_snapshot();
+        state.notify(
+            NotificationLevel::Error,
+            "MCP Delete Failed",
+            format!("Could not delete the sign-in of `{server_id}`: {err}"),
+        );
+        return;
+    }
     let store = Arc::clone(&state.store);
     let sid = server_id.clone();
     match tokio::task::spawn_blocking(move || store.delete_mcp_server(&sid)).await {
@@ -1052,7 +1064,7 @@ async fn sign_in_and_connect(state: &Arc<EngineState>, server_id: &str) {
         }
     }
     match state.mcp.connect(server_id).await {
-        Ok(()) => state.sync_saved_always_allow_to_mcp(),
+        Ok(()) => reconcile_saved_always_allow(state).await,
         Err(err) => state.notify(
             NotificationLevel::Warning,
             "MCP Connection Failed",

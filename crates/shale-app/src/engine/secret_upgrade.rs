@@ -107,8 +107,8 @@ const KEYCHAIN_DELETE_HINT: &str = if cfg!(target_os = "macos") {
     "To delete them, open your keyring app (such as Passwords and Keys or KWalletManager), search for \"shale\", and delete the entries with these user names."
 };
 
-/// Re-registers and reconnects MCP servers whose credentials changed with the
-/// backend, leaving every other server's connection and approvals untouched.
+/// Re-registers and reconnects MCP servers whose credentials or OAuth sign-in
+/// changed with the backend, leaving every other server's connection and approvals untouched.
 async fn reload_mcp_credentials(state: &Arc<EngineState>) {
     let store = Arc::clone(&state.store);
     let servers = match tokio::task::spawn_blocking(move || store.list_mcp_servers()).await {
@@ -128,12 +128,17 @@ async fn reload_mcp_credentials(state: &Arc<EngineState>) {
     };
 
     for config in servers {
-        if state.mcp.has_exact_config(&config) {
-            continue;
-        }
         let id = config.id.clone();
         let enabled = config.enabled;
-        state.mcp.upsert_server(config).await;
+        // An OAuth sign-in is not part of the configuration, so it can be new
+        // even if that is unchanged.
+        if state.mcp.has_exact_config(&config) {
+            if !state.mcp.reload_sign_in(&id).await {
+                continue;
+            }
+        } else {
+            state.mcp.upsert_server(config).await;
+        }
         if enabled {
             let connect_state = Arc::clone(state);
             tokio::spawn(async move {

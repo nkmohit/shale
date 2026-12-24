@@ -47,10 +47,11 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use shale_core::{
-    AppCommand, AppPreferences, ArenaSessionId, ConversationId, CoreEvent, CostPeriod, ModelInfo,
-    NotificationLevel, ProviderId, ProviderKind, SecretStore, WindowId,
+    AppCommand, AppPreferences, ArenaSessionId, ConversationId, CoreEvent, CostPeriod,
+    McpOAuthIndexStore, ModelInfo, NotificationLevel, ProviderId, ProviderKind, SecretStore,
+    WindowId,
 };
-use shale_mcp::{ClientOptions, McpManager, OAuthOptions, ToolOutputBudget};
+use shale_mcp::{McpManager, OAuthOptions, ToolOutputBudget};
 use shale_providers::{DEFAULT_COALESCE_WINDOW, HttpClientPool, LocalRuntimeTarget};
 use shale_store::{MemorySecretStore, Store, default_secret_store};
 use tokio::runtime::{Builder as RuntimeBuilder, Handle as RuntimeHandle, Runtime};
@@ -509,6 +510,7 @@ impl ShaleEngine {
         let mcp = McpManager::with_oauth(
             self::web_tools::builtin_web_tool_specs(),
             Arc::clone(&secrets),
+            Arc::clone(&store) as Arc<dyn McpOAuthIndexStore>,
             OAuthOptions::default(),
         );
         let state = Arc::new(EngineState {

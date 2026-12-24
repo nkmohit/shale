@@ -5800,6 +5800,7 @@ version = "5.4.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "8d8c8b8e725ad26404d6896eb2f064294a0a7b4f1d9120210d85544684c4ca95"
 dependencies = [
+ "dunce",
  "is-wsl",
  "libc",
 ]
@@ -7463,6 +7464,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "ashpd 0.13.13",
+ "axum",
  "base64 0.23.1",
  "chrono",
  "dirs 7.0.0",
@@ -7472,8 +7474,11 @@ dependencies = [
  "gpui-kit",
  "image",
  "minisign",
+ "open",
+ "reqwest",
  "rusqlite",
  "serde_json",
+ "sha2 0.11.3",
  "shale-bench",
  "shale-core",
  "shale-mcp",
@@ -7539,12 +7544,14 @@ version = "0.1.0"
 dependencies = [
  "async-trait",
  "axum",
+ "base64 0.23.1",
  "chrono",
  "futures",
  "rcgen",
  "reqwest",
  "serde",
  "serde_json",
+ "sha2 0.11.3",
  "shale-core",
  "shale-net",
  "tempfile",
@@ -7552,6 +7559,7 @@ dependencies = [
  "tokio",
  "tokio-rustls",
  "tracing",
+ "url",
  "uuid",
 ]
 

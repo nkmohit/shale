@@ -4,51 +4,48 @@
 //! stricter policy than the endpoint the user typed in: on top of the shared
 //! blocked ranges, a server on the public internet cannot point Shale at a
 //! loopback or private address, and a server on a private network cannot point
-//! it at loopback.
+//! it at loopback. [`OAuthHttp::check_url`] applies this to IP addresses in URLs
+//! and the shared connect-time guard to the addresses that names resolve to.
 
-use std::io;
-use std::net::{IpAddr, SocketAddr};
-use std::str::FromStr;
+use std::net::IpAddr;
 use std::sync::Arc;
 use std::time::Duration;
 
 use futures::StreamExt;
-use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use reqwest::dns::Resolve;
 use reqwest::header::{ACCEPT, AUTHORIZATION, HeaderValue};
 use reqwest::{Client, RequestBuilder, StatusCode, Url};
 use serde::de::DeserializeOwned;
+use serde::{Deserialize, Serialize};
+use shale_net::{DnsPolicy, DnsProxyGuard, is_loopback_host, is_loopback_ip, is_private_ip};
 
 use crate::error::{McpError, McpResult};
-use crate::http::{build_guarded_client, is_loopback_host, is_loopback_ip, validate_endpoint_url};
-use crate::proxy_dns::DnsProxyGuard;
+use crate::http::{build_guarded_client, validate_endpoint_url};
 
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_BODY_BYTES: usize = 256 * 1024;
 
 /// Where the MCP server itself lives, which bounds where it may send Shale.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum NetworkReach {
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub(crate) enum NetworkReach {
     Loopback,
     Private,
+    /// The strictest rule, so it also applies when the place is unknown.
+    #[default]
     Public,
 }
 
-fn is_private_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => v4.is_private(),
-        IpAddr::V6(v6) => match v6.to_ipv4_mapped() {
-            Some(v4) => v4.is_private(),
-            // Unique local addresses, fc00::/7.
-            None => (v6.segments()[0] & 0xfe00) == 0xfc00,
-        },
-    }
-}
-
 impl NetworkReach {
-    fn of(ip: IpAddr) -> Self {
-        if is_loopback_ip(ip) {
+    /// Places the server at `url`. `peer` is the address that sent its answer,
+    /// or `None` if that is unknown or the address of a proxy.
+    ///
+    /// The name is never looked up again for this. Whoever controls it could
+    /// answer that lookup with a private address and lift the rule.
+    pub(crate) fn of_server(url: &Url, peer: Option<IpAddr>) -> Self {
+        if is_loopback_host(url) {
             Self::Loopback
-        } else if is_private_ip(ip) {
+        } else if ip_literal(url).or(peer).is_some_and(is_private_ip) {
             Self::Private
         } else {
             Self::Public
@@ -58,37 +55,20 @@ impl NetworkReach {
     fn permits(self, ip: IpAddr) -> bool {
         match self {
             Self::Loopback => true,
-            Self::Private => Self::of(ip) != Self::Loopback,
-            Self::Public => Self::of(ip) == Self::Public,
+            Self::Private => !is_loopback_ip(ip),
+            Self::Public => !is_loopback_ip(ip) && !is_private_ip(ip),
         }
     }
-}
 
-/// Rejects DNS answers outside `reach`. [`build_guarded_client`] wraps this in
-/// the shared validating resolver, so both policies see the dialed addresses.
-struct ReachResolver {
-    inner: Arc<dyn Resolve>,
-    reach: NetworkReach,
-}
-
-impl Resolve for ReachResolver {
-    fn resolve(&self, name: Name) -> Resolving {
-        let inner = Arc::clone(&self.inner);
-        let reach = self.reach;
-        Box::pin(async move {
-            let addrs: Vec<SocketAddr> = inner.resolve(name).await?.collect();
-            if let Some(addr) = addrs.iter().find(|addr| !reach.permits(addr.ip())) {
-                return Err(Box::new(io::Error::new(
-                    io::ErrorKind::PermissionDenied,
-                    format!(
-                        "resolved IP `{}` is on an internal network the MCP server is not part of",
-                        addr.ip()
-                    ),
-                ))
-                    as Box<dyn std::error::Error + Send + Sync>);
-            }
-            Ok(Box::new(addrs.into_iter()) as Addrs)
-        })
+    /// Rule for the addresses that the host of `url` resolves to.
+    fn dns_policy(self, url: &Url) -> DnsPolicy {
+        if is_loopback_host(url) {
+            DnsPolicy::LoopbackOnly
+        } else if self == Self::Public {
+            DnsPolicy::PublicOnly
+        } else {
+            DnsPolicy::PrivateOrPublic
+        }
     }
 }
 
@@ -109,33 +89,18 @@ pub(super) struct BasicAuth<'a> {
 pub(super) struct OAuthHttp {
     resolver: Arc<dyn Resolve>,
     reach: NetworkReach,
+    /// Proxy used instead of the configured one, for tests.
+    explicit_proxy: Option<String>,
 }
 
 impl OAuthHttp {
-    /// Determines how far `server_url` may send Shale. A name that does not
-    /// resolve gets the strictest policy.
-    pub(super) async fn for_server(server_url: &Url, resolver: Arc<dyn Resolve>) -> Self {
-        let reach = if is_loopback_host(server_url) {
-            NetworkReach::Loopback
-        } else if let Some(ip) = ip_literal(server_url) {
-            NetworkReach::of(ip)
-        } else {
-            let lookup = async {
-                let name = Name::from_str(server_url.host_str()?).ok()?;
-                let mut addrs = resolver.resolve(name).await.ok()?.peekable();
-                addrs.peek()?;
-                // One public answer is enough to treat the server as public.
-                addrs
-                    .all(|addr| is_private_ip(addr.ip()))
-                    .then_some(NetworkReach::Private)
-            };
-            tokio::time::timeout(REQUEST_TIMEOUT, lookup)
-                .await
-                .ok()
-                .flatten()
-                .unwrap_or(NetworkReach::Public)
-        };
-        Self { resolver, reach }
+    /// `reach` bounds where every request of this instance may go.
+    pub(super) fn new(reach: NetworkReach, resolver: Arc<dyn Resolve>) -> Self {
+        Self {
+            resolver,
+            reach,
+            explicit_proxy: None,
+        }
     }
 
     /// Validates a server-supplied URL before it is fetched or opened.
@@ -164,12 +129,15 @@ impl OAuthHttp {
         Ok(url)
     }
 
-    fn client(&self, url: &Url) -> McpResult<(Client, DnsProxyGuard)> {
-        let resolver = Arc::new(ReachResolver {
-            inner: Arc::clone(&self.resolver),
-            reach: self.reach,
-        });
-        build_guarded_client(url, resolver, None, false)
+    async fn client(&self, url: &Url) -> McpResult<(Client, DnsProxyGuard)> {
+        let (url, policy) = (url.clone(), self.reach.dns_policy(url));
+        let (resolver, proxy) = (Arc::clone(&self.resolver), self.explicit_proxy.clone());
+        // Reads the OS proxy settings and certificate store, which block.
+        tokio::task::spawn_blocking(move || {
+            build_guarded_client(&url, policy, resolver, proxy.as_deref(), false)
+        })
+        .await
+        .map_err(|err| McpError::Http(format!("client setup failed: {err}")))?
     }
 
     async fn send(
@@ -177,7 +145,7 @@ impl OAuthHttp {
         url: &Url,
         build: impl FnOnce(&Client) -> RequestBuilder,
     ) -> McpResult<(StatusCode, Vec<u8>)> {
-        let (client, guard) = self.client(url)?;
+        let (client, guard) = self.client(url).await?;
         guard
             .preflight(url, REQUEST_TIMEOUT)
             .await
@@ -259,28 +227,81 @@ fn basic_header(user: &str, password: &str) -> HeaderValue {
 
 #[cfg(test)]
 mod tests {
+    use std::io;
+    use std::net::SocketAddr;
+    use std::str::FromStr as _;
+
+    use reqwest::dns::{Addrs, Name, Resolving};
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+    use tokio::net::TcpListener;
+
     use super::*;
 
-    struct FixedResolver(&'static str);
+    /// Answers from a fixed table of names.
+    struct TableResolver(&'static [(&'static str, &'static str)]);
 
-    impl Resolve for FixedResolver {
-        fn resolve(&self, _name: Name) -> Resolving {
-            let addr = SocketAddr::new(self.0.parse().unwrap(), 0);
-            Box::pin(async move { Ok(Box::new(std::iter::once(addr)) as Addrs) })
+    impl Resolve for TableResolver {
+        fn resolve(&self, name: Name) -> Resolving {
+            let found = self.0.iter().find(|(host, _)| *host == name.as_str());
+            let addr = found.map(|(_, ip)| SocketAddr::new(ip.parse().unwrap(), 0));
+            Box::pin(async move {
+                let addr = addr.ok_or_else(|| io::Error::other("unknown test name"))?;
+                Ok(Box::new(std::iter::once(addr)) as Addrs)
+            })
         }
     }
 
-    async fn http_for(server: &str, server_ip: &'static str) -> OAuthHttp {
-        OAuthHttp::for_server(
-            &Url::parse(server).unwrap(),
-            Arc::new(FixedResolver(server_ip)),
-        )
-        .await
+    fn url(raw: &str) -> Url {
+        Url::parse(raw).unwrap()
     }
 
-    #[tokio::test]
-    async fn server_supplied_urls_cannot_reach_a_more_internal_network() {
-        let public = http_for("https://mcp.example.com/mcp", "93.184.216.34").await;
+    fn http(reach: NetworkReach) -> OAuthHttp {
+        OAuthHttp::new(reach, Arc::new(TableResolver(&[])))
+    }
+
+    #[test]
+    fn the_place_of_a_server_comes_from_the_address_that_answered() {
+        let ip = |raw: &str| Some(raw.parse::<IpAddr>().unwrap());
+        for (server, peer, expected) in [
+            ("http://127.0.0.1:9/mcp", None, NetworkReach::Loopback),
+            ("http://localhost:9/mcp", None, NetworkReach::Loopback),
+            ("https://10.0.0.1/mcp", None, NetworkReach::Private),
+            ("https://[fd12::1]/mcp", None, NetworkReach::Private),
+            (
+                "https://93.184.216.34/mcp",
+                ip("10.0.0.1"),
+                NetworkReach::Public,
+            ),
+            (
+                "https://mcp.corp.example/mcp",
+                ip("10.0.0.1"),
+                NetworkReach::Private,
+            ),
+            (
+                "https://mcp.example.com/mcp",
+                ip("93.184.216.34"),
+                NetworkReach::Public,
+            ),
+            // Unknown, for example behind a proxy.
+            ("https://mcp.corp.example/mcp", None, NetworkReach::Public),
+            // A name never earns loopback access from the address behind it.
+            (
+                "https://mcp.example.com/mcp",
+                ip("127.0.0.1"),
+                NetworkReach::Public,
+            ),
+        ] {
+            assert_eq!(
+                NetworkReach::of_server(&url(server), peer),
+                expected,
+                "{server}"
+            );
+        }
+    }
+
+    #[test]
+    fn server_supplied_urls_cannot_reach_a_more_internal_network() {
+        let public = http(NetworkReach::Public);
         for blocked in [
             "https://127.0.0.1/x",
             "https://localhost/x",
@@ -307,12 +328,12 @@ mod tests {
         }
         assert!(public.check_url("https://auth.example.com/x", "u").is_ok());
 
-        let private = http_for("https://mcp.corp.example/mcp", "10.1.2.3").await;
+        let private = http(NetworkReach::Private);
         assert!(private.check_url("https://10.0.0.5/x", "u").is_ok());
         assert!(private.check_url("https://127.0.0.1/x", "u").is_err());
         assert!(private.check_url("https://169.254.169.254/x", "u").is_err());
 
-        let loopback = http_for("http://127.0.0.1:9/mcp", "93.184.216.34").await;
+        let loopback = http(NetworkReach::Loopback);
         assert!(loopback.check_url("http://127.0.0.1:10/x", "u").is_ok());
         assert!(
             loopback
@@ -323,22 +344,96 @@ mod tests {
 
     #[tokio::test]
     async fn dns_answers_on_an_internal_network_are_refused_at_connect_time() {
-        let mut http = http_for("https://mcp.example.com/mcp", "93.184.216.34").await;
-        http.resolver = Arc::new(FixedResolver("192.168.1.10"));
-        let resolver = ReachResolver {
-            inner: Arc::clone(&http.resolver),
-            reach: http.reach,
-        };
-        let refused = resolver
-            .resolve(Name::from_str("auth.example.com").unwrap())
-            .await;
-        assert!(refused.is_err());
+        const NAMES: &[(&str, &str)] = &[
+            ("lan.example.com", "192.168.1.10"),
+            ("rebound.example.com", "127.0.0.1"),
+            ("metadata.example.com", "169.254.169.254"),
+        ];
+        for (reach, host) in [
+            (NetworkReach::Public, "lan.example.com"),
+            (NetworkReach::Public, "rebound.example.com"),
+            (NetworkReach::Public, "metadata.example.com"),
+            (NetworkReach::Private, "rebound.example.com"),
+            (NetworkReach::Private, "metadata.example.com"),
+            (NetworkReach::Loopback, "rebound.example.com"),
+        ] {
+            let http = OAuthHttp::new(reach, Arc::new(TableResolver(NAMES)));
+            let target = http
+                .check_url(&format!("https://{host}/meta"), "u")
+                .unwrap();
+            let guard = DnsProxyGuard::new(
+                Arc::clone(&http.resolver),
+                reach.dns_policy(&target),
+                shale_net::ProxyCheck::Never,
+            );
+            let name = Name::from_str(host).unwrap();
+            assert!(
+                guard.resolver_for(&target).resolve(name).await.is_err(),
+                "{reach:?} {host}"
+            );
+            // The same guard backs the real client, so the request fails too.
+            let fetched = http
+                .get_json::<serde_json::Value>(&target, "metadata")
+                .await;
+            assert!(matches!(fetched, Err(McpError::Http(_))), "{fetched:?}");
+        }
+        assert_eq!(
+            NetworkReach::Private.dns_policy(&url("https://auth.corp.example/x")),
+            DnsPolicy::PrivateOrPublic
+        );
+    }
 
-        // The same resolver backs the real client, so the request fails too.
-        let url = http
-            .check_url("https://auth.example.com/meta", "u")
-            .unwrap();
-        let fetched = http.get_json::<serde_json::Value>(&url, "metadata").await;
-        assert!(matches!(fetched, Err(McpError::Http(_))), "{fetched:?}");
+    /// The proxy is named, and its name resolves to an address that the policy
+    /// for a public server refuses. Only the proxy itself may use it.
+    #[tokio::test]
+    async fn sign_in_works_through_a_proxy_given_by_name() {
+        const NAMES: &[(&str, &str)] = &[
+            ("proxy.corp.example", "127.0.0.1"),
+            ("auth.example.com", "93.184.216.34"),
+            ("lan.example.com", "192.168.1.10"),
+        ];
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let (seen_tx, mut seen) = tokio::sync::mpsc::unbounded_channel();
+        let proxy = tokio::spawn(async move {
+            while let Ok((mut stream, _)) = listener.accept().await {
+                let mut head = vec![0u8; 1024];
+                let n = stream.read(&mut head).await.unwrap_or(0);
+                let _ = seen_tx.send(String::from_utf8_lossy(&head[..n]).into_owned());
+                let _ = stream
+                    .write_all(b"HTTP/1.1 502 Bad Gateway\r\ncontent-length: 0\r\n\r\n")
+                    .await;
+            }
+        });
+
+        let mut http = OAuthHttp::new(NetworkReach::Public, Arc::new(TableResolver(NAMES)));
+        http.explicit_proxy = Some(format!("http://proxy.corp.example:{port}"));
+
+        // A target on the local network is refused before the proxy hears of it.
+        for refused in ["https://lan.example.com/r", "https://proxy.corp.example/r"] {
+            let target = http.check_url(refused, "u").unwrap();
+            let sent = http.post_json(&target, &serde_json::json!({})).await;
+            assert!(
+                matches!(sent, Err(McpError::Http(_))),
+                "{refused}: {sent:?}"
+            );
+        }
+        assert!(
+            seen.try_recv().is_err(),
+            "a refused target reached the proxy"
+        );
+
+        let target = http.check_url("https://auth.example.com/t", "u").unwrap();
+        let sent = http
+            .post_form(&target, &[("refresh_token", "secret-value")], None)
+            .await;
+        assert!(sent.is_err(), "the test proxy refuses to connect");
+        let request = seen.recv().await.unwrap();
+        assert!(
+            request.starts_with("CONNECT auth.example.com:443 "),
+            "{request}"
+        );
+        assert!(!request.contains("secret-value"));
+        proxy.abort();
     }
 }
