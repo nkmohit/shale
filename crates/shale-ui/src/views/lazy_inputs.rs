@@ -10,7 +10,7 @@ use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::{AppContext as _, Context, Entity, Window};
 
 use crate::state::{AppMode, McpBlankValue, SendMode, SettingsTab};
-use crate::views::{ShaleRootView, mcp_target_placeholder};
+use crate::views::{ShaleRootView, mcp_target_placeholder, parse_max_tokens};
 
 /// Lazily initialized inputs for the `Settings → Presets` editor form.
 pub(crate) struct PresetEditorInputs {
@@ -452,30 +452,47 @@ impl ShaleRootView {
         if let Some(input) = &self.max_tokens_input {
             return input.clone();
         }
-        let max_tok_str = self
-            .state
-            .model_params
-            .max_tokens
-            .map(|v| v.to_string())
-            .unwrap_or_else(|| "8192".into());
+        let max_tok_str = self.max_tokens_text();
         let input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("8192")
+                .placeholder("Default (model max)")
                 .default_value(max_tok_str)
         });
+        // An empty field means "not set"; anything that is not a positive number is left alone
+        // while typing and rejected when the edit ends. Each valid step is queued, so "16" would
+        // stay behind when "16,000" is typed. As soon as the text is invalid, the value from
+        // before the edit is therefore queued again.
         self._subscriptions.push(cx.subscribe_in(
             &input,
             window,
-            |this, state, event: &InputEvent, _, cx| {
-                if matches!(event, InputEvent::Change | InputEvent::PressEnter { .. }) {
-                    if let Ok(parsed) = state.read(cx).value().trim().parse::<u32>()
-                        && this.state.model_params.max_tokens != Some(parsed)
-                    {
-                        this.state.model_params.max_tokens = Some(parsed);
-                        this.persist_preferences();
+            |this, input, event: &InputEvent, window, cx| {
+                let parsed = parse_max_tokens(&input.read(cx).value());
+                let current = this.state.model_params.max_tokens;
+                let limit = match parsed {
+                    Some(limit) => {
+                        if limit != current {
+                            this.max_tokens_before_edit.get_or_insert(current);
+                        }
+                        limit
                     }
-                    cx.notify();
+                    None => this.max_tokens_before_edit.take().unwrap_or(current),
+                };
+                if limit != current {
+                    this.change_preference_after_pause(
+                        shale_core::PreferenceChange::MaxTokens(limit),
+                        cx,
+                    );
                 }
+                if matches!(event, InputEvent::PressEnter { .. } | InputEvent::Blur) {
+                    this.max_tokens_before_edit = None;
+                    if parsed.is_none() {
+                        this.warn_invalid_max_tokens(cx);
+                        let stored = this.max_tokens_text();
+                        input.update(cx, |input, cx| input.set_value(stored, window, cx));
+                    }
+                    this.send_preference_changes();
+                }
+                cx.notify();
             },
         ));
         self.max_tokens_input = Some(input.clone());
@@ -510,16 +527,13 @@ impl ShaleRootView {
         self._subscriptions.push(cx.subscribe_in(
             &input,
             window,
-            |this, input_state, event: &InputEvent, _, cx| {
-                if matches!(event, InputEvent::Change) {
-                    let raw = input_state.read(cx).value().to_string();
-                    this.state.model_params.system_prompt = if raw.trim().is_empty() {
-                        None
-                    } else {
-                        Some(raw)
-                    };
+            |this, _, event: &InputEvent, _, cx| match event {
+                InputEvent::Change => {
+                    this.sync_system_prompt_from_editor(cx);
                     cx.notify();
                 }
+                InputEvent::Blur => this.send_preference_changes(),
+                _ => {}
             },
         ));
         self.inspector_system_prompt_input = Some(input.clone());

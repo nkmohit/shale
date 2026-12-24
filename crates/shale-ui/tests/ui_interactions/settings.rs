@@ -1,6 +1,17 @@
 use super::helpers::*;
 use super::*;
 
+/// The button is at the end of the page, below the edge of the test window.
+fn scroll_to_update_button(window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
+    window.render_frame(cx);
+    window.scroll(
+        "settings-content-pane",
+        gpui_kit::ScrollDelta::Pixels(gpui_kit::point(px(0.), px(-5000.))),
+        cx,
+    );
+    window.render_frame(cx);
+}
+
 #[gpui_kit::test]
 fn settings_tab_switching_and_masked_api_key_save_clears_plaintext(cx: &mut TestAppContext) {
     let (handle, view, commands) = mount_window(cx, demo_showcase_state());
@@ -346,6 +357,7 @@ fn knowledge_sources_drawer_provider_presets_update_check_and_copy_plain(cx: &mu
 
         // Settings -> General manual privacy-first Check for updates emits CheckForUpdates and renders UpdateCheckCompleted
         window.click("settings-nav-General", cx);
+        scroll_to_update_button(window, cx);
         window.click("settings-check-updates-btn", cx);
         view.update(cx, |v, cx| {
             v.apply_core_event(
@@ -1082,6 +1094,7 @@ fn settings_general_update_available_banner_and_error_status(cx: &mut TestAppCon
 
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
+        scroll_to_update_button(window, cx);
         window.click("settings-check-updates-btn", cx);
 
         // UpdateAvailable renders dedicated banner with release tag and notes

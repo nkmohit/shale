@@ -7,11 +7,14 @@ use std::thread;
 use std::time::Duration;
 
 use gpui::App;
-use shale_app::{DeferredHotkeyDaemon, EngineHandle};
+use shale_app::{DeferredHotkeyDaemon, EngineHandle, save_preference_changes_after_shutdown};
+use shale_core::PreferenceChange;
 use shale_store::Store;
 use shale_store::secrets::{IntegrityCheckCancel, checkpoint_store_wal};
 use tokio::runtime::Runtime;
 use tokio_util::sync::CancellationToken;
+
+use crate::hotkey_router::HotkeyWindowRouter;
 
 /// Maximum grace period to wait for `run_engine_loop`, active streams, and MCP
 /// transports to drain before shutting down the Tokio runtime.
@@ -160,7 +163,11 @@ impl ShutdownCoordinator {
     /// background SQLite integrity check, and launches clean engine drain +
     /// WAL checkpoint + hotkey thread join on a dedicated background thread
     /// (idempotent).
-    pub(crate) fn begin_shutdown(self: &Arc<Self>) {
+    ///
+    /// The background thread also writes `unsaved_changes` to the stored preferences. The
+    /// engine drops queued commands once it stops, so sending them to it would lose them.
+    /// Only the changes of the first call count.
+    pub(crate) fn begin_shutdown(self: &Arc<Self>, unsaved_changes: Vec<PreferenceChange>) {
         self.ui_stop.cancel();
         self.integrity_cancel.cancel();
 
@@ -184,6 +191,8 @@ impl ShutdownCoordinator {
 
         let pending = Arc::new(Mutex::new(Some(resources)));
         let worker_pending = Arc::clone(&pending);
+        let unsaved_changes = Arc::new(unsaved_changes);
+        let worker_changes = Arc::clone(&unsaved_changes);
         let coordinator = Arc::clone(self);
         let spawned = thread::Builder::new()
             .name("shale-shutdown".to_owned())
@@ -193,7 +202,7 @@ impl ShutdownCoordinator {
                     .unwrap_or_else(|e| e.into_inner())
                     .take()
                 {
-                    execute_clean_shutdown(res);
+                    execute_clean_shutdown(res, &worker_changes);
                 }
                 coordinator.mark_finished();
             });
@@ -204,7 +213,7 @@ impl ShutdownCoordinator {
                 "failed to spawn shutdown worker thread; running teardown inline"
             );
             if let Some(res) = pending.lock().unwrap_or_else(|e| e.into_inner()).take() {
-                execute_clean_shutdown(res);
+                execute_clean_shutdown(res, &unsaved_changes);
             }
             self.mark_finished();
         }
@@ -240,7 +249,7 @@ impl ShutdownCoordinator {
 
     /// Starts shutdown (if not already started) and waits for completion.
     pub(crate) fn shutdown_and_wait(self: &Arc<Self>) {
-        self.begin_shutdown();
+        self.begin_shutdown(Vec::new());
         self.wait_finished();
     }
 
@@ -253,14 +262,20 @@ impl ShutdownCoordinator {
 }
 
 /// Registers the GPUI hooks that drain the engine when the last window closes
-/// or the application quits.
-pub(crate) fn install_quit_hooks(cx: &mut App, shutdown: &Arc<ShutdownCoordinator>) {
+/// or the application quits, and save the edits still waiting in the `windows`.
+pub(crate) fn install_quit_hooks(
+    cx: &mut App,
+    shutdown: &Arc<ShutdownCoordinator>,
+    windows: &HotkeyWindowRouter,
+) {
     // Trigger clean engine shutdown and app exit immediately when the
     // last window closes (even when idle with no incoming CoreEvents).
     let close_shutdown = Arc::clone(shutdown);
+    let close_windows = windows.clone();
     cx.on_window_closed(move |cx, _window_id| {
         if cx.windows().is_empty() {
-            close_shutdown.begin_shutdown();
+            // GPUI drops the closed window, and with it the view, only after this callback.
+            close_shutdown.begin_shutdown(close_windows.unsaved_preference_changes(cx));
             cx.quit();
         }
     })
@@ -273,8 +288,9 @@ pub(crate) fn install_quit_hooks(cx: &mut App, shutdown: &Arc<ShutdownCoordinato
     // platform, and by now the application is quitting, so blocking the UI
     // thread for the bounded drain costs no interactivity.
     let quit_shutdown = Arc::clone(shutdown);
-    cx.on_app_quit(move |_cx| {
-        quit_shutdown.begin_shutdown();
+    let quit_windows = windows.clone();
+    cx.on_app_quit(move |cx| {
+        quit_shutdown.begin_shutdown(quit_windows.unsaved_preference_changes(cx));
         quit_shutdown.wait_finished_for(QUIT_CALLBACK_DRAIN_TIMEOUT);
         std::future::ready(())
     })
@@ -286,22 +302,26 @@ pub(crate) fn install_quit_hooks(cx: &mut App, shutdown: &Arc<ShutdownCoordinato
 pub(crate) fn quit_on_termination_signal(
     cx: &mut App,
     shutdown: &Arc<ShutdownCoordinator>,
+    windows: &HotkeyWindowRouter,
     watcher: crate::termination_signals::TerminationSignalReceiver,
 ) {
     let shutdown = Arc::clone(shutdown);
+    let windows = windows.clone();
     cx.spawn(async move |cx| {
         // An error means the watcher thread is gone, so no signal will arrive.
         if watcher.await.is_ok() {
             // `begin_shutdown` must run here, on the main thread, because macOS
             // hotkey teardown is main-thread-only.
-            shutdown.begin_shutdown();
-            cx.update(|cx| cx.quit());
+            cx.update(|cx| {
+                shutdown.begin_shutdown(windows.unsaved_preference_changes(cx));
+                cx.quit();
+            });
         }
     })
     .detach();
 }
 
-fn execute_clean_shutdown(resources: ShutdownResources) {
+fn execute_clean_shutdown(resources: ShutdownResources, unsaved_changes: &[PreferenceChange]) {
     let ShutdownResources {
         engine_handle,
         hotkey_daemon,
@@ -336,7 +356,12 @@ fn execute_clean_shutdown(resources: ShutdownResources) {
     // 2. Shut down the Tokio runtime cleanly once async teardown has drained.
     runtime.shutdown_timeout(RUNTIME_SHUTDOWN_TIMEOUT);
 
-    // 3. Flush and truncate SQLite WAL frames into the main DB file before exit.
+    // 3. Save the edits the engine did not get to, now that it no longer writes itself.
+    if let Err(err) = save_preference_changes_after_shutdown(&store, unsaved_changes) {
+        tracing::error!(error = %err, "failed to save the last preference changes on shutdown");
+    }
+
+    // 4. Flush and truncate SQLite WAL frames into the main DB file before exit.
     match checkpoint_store_wal(&store) {
         Ok(report) => {
             tracing::debug!(
@@ -353,7 +378,7 @@ fn execute_clean_shutdown(resources: ShutdownResources) {
 
     drop(store);
 
-    // 4. Drain and join any background global hotkey startup thread within a
+    // 5. Drain and join any background global hotkey startup thread within a
     //    bounded grace window (after engine drain and WAL checkpoint so an
     //    unresponsive Wayland portal never delays data persistence).
     if !hotkey_daemon.wait_shutdown(hotkey_shutdown_timeout) {
@@ -367,10 +392,12 @@ fn execute_clean_shutdown(resources: ShutdownResources) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use gpui_kit::{AnyWindowHandle, AppContext as _, TestAppContext, WeakEntity, WindowOptions};
     use shale_app::cli::open_store_with_recovery;
     use shale_app::{EngineConfig, HotkeyDaemon, ShaleEngine};
-    use shale_core::SecretStore;
+    use shale_core::{AppCommand, AppPreferences, SecretStore};
     use shale_store::MemorySecretStore;
+    use shale_ui::{CommandCallback, ShaleRootView, ShaleUiState};
     use tokio::runtime::Builder as RuntimeBuilder;
 
     #[test]
@@ -513,7 +540,7 @@ mod tests {
 
         // begin_shutdown() must stop the hotkey daemon synchronously on the caller thread
         // BEFORE returning (not on the background "shale-shutdown" thread).
-        coord.begin_shutdown();
+        coord.begin_shutdown(Vec::new());
         {
             let recorded = stop_threads.lock().unwrap_or_else(|e| e.into_inner());
             assert_eq!(recorded.as_slice(), &[caller_tid]);
@@ -578,7 +605,7 @@ mod tests {
 
         // begin_shutdown() must NOT block the caller/UI thread while startup is in flight.
         let begin_start = std::time::Instant::now();
-        coord.begin_shutdown();
+        coord.begin_shutdown(Vec::new());
         assert!(begin_start.elapsed() < Duration::from_millis(100));
 
         // Unblock the slow startup; the background init thread must immediately tear
@@ -681,7 +708,7 @@ mod tests {
         let cx = gpui::TestAppContext::single();
         let wal_len_after_hook = Arc::new(Mutex::new(None));
         cx.update(|cx| {
-            install_quit_hooks(cx, &coord);
+            install_quit_hooks(cx, &coord, &HotkeyWindowRouter::default());
             // GPUI calls quit callbacks in order and polls their futures only
             // afterwards, so this sees what the hook did before the time limit.
             // The test executor has no time limit of its own to run into.
@@ -730,8 +757,8 @@ mod tests {
         let cx = gpui::TestAppContext::single();
         let (signal_tx, signal_rx) = tokio::sync::oneshot::channel();
         cx.update(|cx| {
-            install_quit_hooks(cx, &coord);
-            quit_on_termination_signal(cx, &coord, signal_rx);
+            install_quit_hooks(cx, &coord, &HotkeyWindowRouter::default());
+            quit_on_termination_signal(cx, &coord, &HotkeyWindowRouter::default(), signal_rx);
         });
         cx.run_until_parked();
         assert!(!ui_stop.is_cancelled());
@@ -741,6 +768,215 @@ mod tests {
         assert!(ui_stop.is_cancelled());
 
         cx.quit();
+        Ok(())
+    }
+
+    /// Windows of an app that is about to quit, with the production quit hooks. Their commands
+    /// go nowhere, like those that an engine still has queued when it stops.
+    struct QuittingApp {
+        cx: TestAppContext,
+        windows: HotkeyWindowRouter,
+        coord: Arc<ShutdownCoordinator>,
+        commands: Arc<Mutex<Vec<AppCommand>>>,
+        dir: tempfile::TempDir,
+    }
+
+    impl QuittingApp {
+        /// Stores settings that no window hears of, so a window that saved everything it
+        /// shows would reset them.
+        fn new() -> anyhow::Result<Self> {
+            let dir = tempfile::tempdir()?;
+            let (coord, store) = coordinator_for_quit_test(&dir.path().join("last_edit.db"))?;
+            store.set_setting_json("ui.preferences.v1", &Self::stored_before())?;
+
+            let cx = TestAppContext::single();
+            let windows = HotkeyWindowRouter::default();
+            cx.update(|cx| {
+                gpui_kit::init(cx);
+                install_quit_hooks(cx, &coord, &windows);
+            });
+            Ok(Self {
+                cx,
+                windows,
+                coord,
+                commands: Arc::default(),
+                dir,
+            })
+        }
+
+        fn stored_before() -> AppPreferences {
+            AppPreferences {
+                active_theme_name: "Tokyo Night".into(),
+                monthly_budget_usd: 500.0,
+                ..AppPreferences::default()
+            }
+        }
+
+        fn open_window(&mut self) -> (AnyWindowHandle, WeakEntity<ShaleRootView>) {
+            let commands = Arc::clone(&self.commands);
+            let on_command: CommandCallback = Arc::new(move |command| {
+                commands
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(command);
+            });
+            let windows = self.windows.clone();
+            let opened = Arc::new(Mutex::new(None));
+            let result = Arc::clone(&opened);
+            self.cx.update(|cx| {
+                gpui_kit::open_window(WindowOptions::default(), cx, move |window, cx| {
+                    let view = cx.new(|cx| {
+                        // The typed-in fields exist only while they are shown.
+                        let mut state = ShaleUiState::default();
+                        state.inspector_collapsed = false;
+                        state.inspector_user_pinned_open = true;
+                        state.inspector_system_prompt_open = true;
+                        ShaleRootView::with_state(state, on_command, window, cx)
+                    });
+                    windows.register(&view, window, cx);
+                    *result.lock().unwrap_or_else(|e| e.into_inner()) =
+                        Some((window.window_handle(), view.downgrade()));
+                    view
+                })
+                .detach();
+            });
+            self.cx.run_until_parked();
+            let window = opened.lock().unwrap_or_else(|e| e.into_inner()).take();
+            window.expect("window opened")
+        }
+
+        fn type_prompt(
+            &mut self,
+            (handle, view): &(AnyWindowHandle, WeakEntity<ShaleRootView>),
+            text: &str,
+        ) {
+            let view = view.upgrade().expect("view is alive");
+            self.cx
+                .update_window(*handle, |_, window, cx| {
+                    let input = view.read(cx).inspector_system_prompt_input().clone();
+                    input.update(cx, |input, cx| input.replace_all(text, window, cx));
+                })
+                .expect("window is open");
+        }
+
+        fn type_max_tokens(
+            &mut self,
+            (handle, view): &(AnyWindowHandle, WeakEntity<ShaleRootView>),
+            text: &str,
+        ) {
+            let view = view.upgrade().expect("view is alive");
+            self.cx
+                .update_window(*handle, |_, window, cx| {
+                    let input = view.read(cx).max_tokens_input().clone();
+                    input.update(cx, |input, cx| input.replace_all(text, window, cx));
+                })
+                .expect("window is open");
+        }
+
+        fn sent_changes(&self) -> usize {
+            let commands = self.commands.lock().unwrap_or_else(|e| e.into_inner());
+            commands
+                .iter()
+                .filter(|command| matches!(command, AppCommand::ChangePreference { .. }))
+                .count()
+        }
+
+        /// Waits for the shutdown worker and reads the settings as the next start would.
+        fn stored_after(&self) -> anyhow::Result<AppPreferences> {
+            self.coord.wait_finished();
+            let store = Store::open(
+                self.dir.path().join("last_edit.db"),
+                Arc::new(MemorySecretStore::new()),
+            )?;
+            Ok(store
+                .get_setting_json("ui.preferences.v1")?
+                .expect("stored settings"))
+        }
+    }
+
+    #[test]
+    fn closing_the_only_window_saves_text_typed_just_before() -> anyhow::Result<()> {
+        let mut app = QuittingApp::new()?;
+        let window = app.open_window();
+        app.type_prompt(&window, "Answer in French.");
+        assert_eq!(app.sent_changes(), 0, "the edit must still be waiting");
+
+        app.cx
+            .update_window(window.0, |_, window, _| window.remove_window())?;
+
+        let mut expected = QuittingApp::stored_before();
+        expected.model_params.system_prompt = Some("Answer in French.".into());
+        assert_eq!(app.stored_after()?, expected);
+        app.cx.quit();
+        Ok(())
+    }
+
+    #[test]
+    fn quitting_saves_the_latest_unsaved_edits_of_all_windows() -> anyhow::Result<()> {
+        let mut app = QuittingApp::new()?;
+        let first = app.open_window();
+        let second = app.open_window();
+        // Sent after the pause, but the engine stops before it gets to it.
+        app.type_max_tokens(&second, "2048");
+        app.cx.executor().advance_clock(Duration::from_secs(1));
+        app.cx.run_until_parked();
+        assert_eq!(app.sent_changes(), 1);
+        // The window that was opened first holds the later edit of the same setting.
+        app.type_prompt(&second, "Older");
+        app.type_prompt(&first, "Newer");
+        assert_eq!(app.sent_changes(), 1);
+
+        app.cx.quit();
+
+        let mut expected = QuittingApp::stored_before();
+        expected.model_params.system_prompt = Some("Newer".into());
+        expected.model_params.max_tokens = Some(2048);
+        assert_eq!(app.stored_after()?, expected);
+        Ok(())
+    }
+
+    #[test]
+    fn quitting_does_not_save_the_beginning_of_an_invalid_token_limit() -> anyhow::Result<()> {
+        let mut app = QuittingApp::new()?;
+        let window = app.open_window();
+        let view = window.1.upgrade().expect("view is alive");
+        app.cx.update(|cx| {
+            view.update(cx, |view, _| {
+                view.state_mut().model_params.max_tokens = Some(8192);
+            });
+        });
+        drop(view);
+        for text in ["1", "16", "16,"] {
+            app.type_max_tokens(&window, text);
+        }
+        assert_eq!(app.sent_changes(), 0, "the edit must still be waiting");
+
+        app.cx.quit();
+
+        assert_eq!(app.stored_after()?.model_params.max_tokens, Some(8192));
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn termination_signal_saves_text_typed_just_before() -> anyhow::Result<()> {
+        let mut app = QuittingApp::new()?;
+        let (signal_tx, signal_rx) = tokio::sync::oneshot::channel();
+        let (coord, windows) = (Arc::clone(&app.coord), app.windows.clone());
+        app.cx
+            .update(|cx| quit_on_termination_signal(cx, &coord, &windows, signal_rx));
+        let window = app.open_window();
+        app.type_prompt(&window, "Answer in French.");
+
+        signal_tx.send(()).expect("signal receiver is alive");
+        app.cx.run_until_parked();
+
+        let stored = app.stored_after()?;
+        assert_eq!(
+            stored.model_params.system_prompt.as_deref(),
+            Some("Answer in French.")
+        );
+        app.cx.quit();
         Ok(())
     }
 

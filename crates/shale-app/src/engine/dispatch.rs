@@ -802,6 +802,12 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
                 handle_save_preference_changes(&s, &states).await;
             });
         }
+        AppCommand::ChangePreference { change } => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Preferences, async move {
+                super::settings::handle_change_preference(&s, change).await;
+            });
+        }
         AppCommand::AcknowledgeStartupNotice { id } => {
             let s = Arc::clone(state);
             state.enqueue_lane(LaneKey::Preferences, async move {

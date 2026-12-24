@@ -666,6 +666,7 @@ async fn write_always_allow_change(
     if let Ok(mut saved) = state.saved_always_allow.lock() {
         *saved = SavedAlwaysAllow::from_preferences(&preferences);
     }
+    state.set_cached_preferences(&preferences);
     Ok(preferences)
 }
 

@@ -167,6 +167,21 @@ pub(super) async fn handle_save_preferences(
     false
 }
 
+/// Applies one change to the stored preferences and tells every window.
+///
+/// Runs on [`LaneKey::Preferences`], so no other save can land between the read and the write.
+pub(super) async fn handle_change_preference(
+    state: &Arc<EngineState>,
+    change: shale_core::PreferenceChange,
+) {
+    // Saved and announced even if nothing changed: the window that sent the change waits to see
+    // its value come back.
+    let edit = |preferences: &mut AppPreferences| change.apply_to(preferences);
+    if !edit_stored_preferences(state, edit).await {
+        state.emit(CoreEvent::PreferenceChangeFailed { change });
+    }
+}
+
 pub(super) async fn handle_save_preset(state: &Arc<EngineState>, preset: AssistantPreset) {
     let store = Arc::clone(&state.store);
     match tokio::task::spawn_blocking(move || store.upsert_preset(&preset)).await {
