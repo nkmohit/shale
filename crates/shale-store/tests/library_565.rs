@@ -1403,6 +1403,125 @@ fn a_rescued_database_does_not_count_imported_arena_attempts() {
     assert_eq!(store.compute_cost_summary().unwrap().total_requests, 0);
 }
 
+fn set_params(profile: &Profile, id: ConversationId, params: &str) {
+    let conn = Connection::open(profile.dir.path().join("shale.db")).unwrap();
+    let sql = "UPDATE conversations SET params_json = ?1 WHERE id = ?2";
+    let changed = conn.execute(sql, [params, &id.to_string()]).unwrap();
+    assert_eq!(changed, 1);
+}
+
+/// Otherwise a private chat goes to the hosted default model of the new profile.
+#[test]
+fn an_imported_chat_still_stays_local() {
+    let source = Profile::new();
+    let add = |title: &str, preset_id: Option<PresetId>| {
+        let mut tree = chat(title, None);
+        tree.conversation_mut().preset_id = preset_id;
+        source.store.save_tree(&tree).unwrap();
+        tree.conversation().id
+    };
+    let mut copy = preset("My private chats");
+    copy.default_params.local_only = true;
+    source.store.upsert_preset(&copy).unwrap();
+    let local = ModelParams {
+        local_only: true,
+        temperature: Some(0.25),
+        system_prompt: Some("SECRETPROMPT".into()),
+        ..ModelParams::default()
+    };
+    let own_choice = add("Parameters", None);
+    set_params(&source, own_choice, &json!(local).to_string());
+    let through_copy = add("Copy of the preset", Some(copy.id));
+    let unreadable = add("Unreadable", None);
+    set_params(&source, unreadable, "{");
+    // Its parameters say that the user went on without the promise of the preset.
+    let hosted = add("Hosted", Some(copy.id));
+    set_params(&source, hosted, &json!(ModelParams::default()).to_string());
+
+    let path = source.export();
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(!text.contains("SECRET") && !text.contains("0.25"));
+    let target = Profile::new();
+    target.import(&path, NO).unwrap();
+    let params = |id: ConversationId| {
+        let chat = target.store.get_conversation(id.to_foreign()).unwrap();
+        chat.model_params
+    };
+    let only_local = ModelParams {
+        local_only: true,
+        ..ModelParams::default()
+    };
+    for id in [own_choice, through_copy, unreadable] {
+        assert_eq!(params(id), Some(only_local.clone()));
+    }
+    assert_eq!(params(hosted), None);
+
+    // The mark is still there after another export and import.
+    let third = Profile::new();
+    third.import(&target.export(), NO).unwrap();
+    let again = third.store.get_conversation(own_choice.to_foreign());
+    assert_eq!(again.unwrap().model_params, Some(only_local));
+}
+
+#[test]
+fn an_import_adds_the_local_mark_with_messages_and_never_removes_it() {
+    let (source, target) = (Profile::new(), Profile::new());
+    let mut tree = chat("Mine", None);
+    let id = tree.conversation().id;
+    let root = tree.conversation().active_leaf;
+    for profile in [&source, &target] {
+        profile.store.save_tree(&tree).unwrap();
+    }
+    let marked = |local_only: bool| {
+        let params = ModelParams {
+            local_only,
+            temperature: Some(0.25),
+            ..ModelParams::default()
+        };
+        json!(params).to_string()
+    };
+    let here = || {
+        let chat = target.store.get_conversation(id).unwrap();
+        chat.model_params.unwrap()
+    };
+    let import = || {
+        let path = source.export();
+        let preview = target.preview(&path).unwrap();
+        let report = target.import(&path, NO).unwrap().report;
+        let is_named = |report: &LibraryImportReport| {
+            let mut notes = report.notes.iter();
+            notes.any(|note| note.contains("may only be sent to this computer"))
+        };
+        assert_eq!(is_named(&preview), is_named(&report));
+        is_named(&report)
+    };
+
+    // Nothing new comes in, so the choice made here stays.
+    set_params(&source, id, &marked(true));
+    set_params(&target, id, &marked(false));
+    assert!(!import());
+    assert!(!here().local_only);
+
+    let added = add_message(&mut tree, root, "private");
+    source
+        .store
+        .insert_message(tree.get(added).unwrap())
+        .unwrap();
+    assert!(import());
+    assert!(here().local_only);
+    assert_eq!(here().temperature, Some(0.25));
+
+    // Now the file does not have the mark.
+    set_params(&source, id, &marked(false));
+    let more = add_message(&mut tree, Some(added), "more");
+    source
+        .store
+        .insert_message(tree.get(more).unwrap())
+        .unwrap();
+    assert!(!import());
+    assert!(here().local_only);
+}
+
 /// A file that somebody edited must not choose the system prompt of a retry.
 #[test]
 fn a_file_cannot_set_the_system_prompt_of_an_arena_run() {

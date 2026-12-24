@@ -11,8 +11,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use shale_core::{
     AppPreferences, AssistantPreset, Attachment, Conversation, ConversationId, Folder,
-    FolderContext, FolderId, Message, MessageId, MessageStatus, ModelParams, PresetId,
-    PromptTemplate, TextOrigin,
+    FolderContext, FolderId, Message, MessageId, MessageStatus, PresetId, PromptTemplate,
+    TextOrigin,
 };
 
 use super::PREFERENCES_SETTING_KEY;
@@ -429,7 +429,7 @@ pub(crate) fn read_local(conn: &Connection, key: &RecordKey) -> StoreResult<Opti
             other => other,
         },
         RecordKind::ConversationLocalOnly => match conversation_field("params_json")? {
-            Some(Value::String(raw)) => Some(json!(keeps_chat_local(&raw))),
+            Some(Value::String(raw)) => Some(json!(repo::keeps_chat_local(&raw))),
             other => other.map(|_| json!(false)),
         },
         RecordKind::Message => {
@@ -443,18 +443,6 @@ pub(crate) fn read_local(conn: &Connection, key: &RecordKey) -> StoreResult<Opti
     payload
         .map(|payload| LocalRecord::new(payload, conversation_id))
         .transpose()
-}
-
-/// Whether the stored parameters of a chat keep it on the computer or the local network.
-/// Parameters that this version cannot use can still say so. If they do not even show that,
-/// the chat stays local on the other devices, which can read it.
-fn keeps_chat_local(params: &str) -> bool {
-    match serde_json::from_str(params) {
-        Ok(Value::Object(params)) => params
-            .get("local_only")
-            .is_some_and(|mark| mark.as_bool().unwrap_or(true)),
-        _ => true,
-    }
 }
 
 /// Deletes the local row behind a deletable record.
@@ -614,30 +602,7 @@ fn write_local_only(conn: &Connection, key: &RecordKey, local_only: bool) -> Sto
         return Ok(());
     }
     let id = repo::parse_id::<ConversationId>("conversation id", &key.id)?;
-    let conversation = match repo::load_conversation(conn, id) {
-        Ok(conversation) => conversation,
-        // Parameters that cannot be read stay as they are.
-        Err(error) if repo::is_damaged_row(&error) => return Ok(()),
-        Err(error) => return Err(error),
-    };
-    let mut params = match (conversation.model_params, conversation.preset_id) {
-        (Some(params), _) => params,
-        // The same as the chat would start with here.
-        (None, Some(preset)) => match read_local(
-            conn,
-            &RecordKey::new(RecordKind::Preset, preset.to_string()),
-        )? {
-            Some(preset) => parse_payload::<AssistantPreset>(&preset.payload)?.applied_params(),
-            None => ModelParams::default(),
-        },
-        (None, None) => ModelParams::default(),
-    };
-    params.local_only = local_only;
-    conn.execute(
-        "UPDATE conversations SET params_json = ?2 WHERE id = ?1",
-        params![key.id, serde_json::to_string(&params)?],
-    )?;
-    Ok(())
+    repo::set_local_only_tx(conn, id, local_only)
 }
 
 /// Keeps the address that this device has for the provider of a preset.

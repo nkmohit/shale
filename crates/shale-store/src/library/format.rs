@@ -63,7 +63,7 @@ pub(super) enum Record {
     Provider(LibraryProvider),
     KnowledgeFolder(LibraryKnowledgeFolder),
     Settings(Box<LibrarySettings>),
-    Chat(Conversation),
+    Chat(LibraryChat),
     Message(Box<Message>),
     ArenaRun(ArenaSession),
     End(LibraryCounts),
@@ -127,6 +127,16 @@ impl Record {
         *count += 1;
         Ok(())
     }
+}
+
+/// A chat without its model and parameters, except that it must stay local. Its messages follow.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub(super) struct LibraryChat {
+    #[serde(flatten)]
+    pub(super) conversation: Conversation,
+    /// See [`shale_core::ModelParams::local_only`].
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(super) local_only: bool,
 }
 
 /// An MCP server without anything that could be a secret. See [`super::portable`].

@@ -13,11 +13,12 @@ use crate::error::{StoreError, StoreResult};
 use crate::export::redact_private_details;
 use crate::importers::quoted_title;
 use crate::repo::{
-    is_damaged_row, load_conversation, readable_start, visit_arena_sessions, visit_messages,
+    is_damaged_row, is_local_chat_tx, load_conversation_without_params, readable_start,
+    visit_arena_sessions, visit_messages,
 };
 
 use super::format::{
-    ChatSize, Header, LIBRARY_FORMAT, LIBRARY_VERSION, LibraryProvider, LibraryServer,
+    ChatSize, Header, LIBRARY_FORMAT, LIBRARY_VERSION, LibraryChat, LibraryProvider, LibraryServer,
     LibrarySettings, Record, SetupSize, check_line,
 };
 use super::portable::{
@@ -164,12 +165,14 @@ fn write_chat(conn: &Connection, writer: &mut LibraryWriter<'_>, id: &str) -> St
     let id: ConversationId = id
         .parse()
         .map_err(|err| StoreError::corrupt("conversation id", err))?;
-    let mut conversation = load_conversation(conn, id)?;
     // The binding can name a server in the user's network, and the parameters hold the system
     // prompt.
+    let mut conversation = load_conversation_without_params(conn, id)?;
     conversation.model_binding = None;
-    conversation.model_params = None;
-    writer.write(&Record::Chat(conversation))?;
+    writer.write(&Record::Chat(LibraryChat {
+        conversation,
+        local_only: is_local_chat_tx(conn, id)?,
+    }))?;
     let mut size = ChatSize::default();
     visit_messages(conn, id, |message| {
         let message = redact_private_details(&message).into_owned();
