@@ -23,6 +23,7 @@ crates/
 3. Never block the GPUI UI thread. All storage, streaming HTTP, and MCP process I/O run on background Tokio tasks.
 4. URL hygiene, IP/host blocklists, connect-time DNS validation, and proxy preflight live only in `shale-net`. Never copy them into another crate.
 5. Depend on `gpui-kit` (not `gpui` directly) so the workspace resolves a single `gpui 0.3.0` crate in `Cargo.lock`.
+6. Clippy (`clippy.toml` in the root, `shale-core`, and `shale-ui`) and `crates/shale-app/tests/workspace_boundaries.rs` enforce these boundaries; every `unsafe` needs its own `// SAFETY:` comment, and `unwrap()`/`expect()` are denied outside tests (integration test crates opt out with `#![allow(clippy::expect_used, clippy::unwrap_used)]`).
 
 ## GPUI & `gpui-kit` Conventions
 
@@ -93,7 +94,7 @@ cargo test -p shale-core
 cargo test --workspace
 
 # Lint with warnings denied
-cargo clippy --workspace --all-targets -- -D warnings
+cargo clippy --workspace --all-targets --locked -- -D warnings
 
 # Format check
 cargo fmt --all -- --check
