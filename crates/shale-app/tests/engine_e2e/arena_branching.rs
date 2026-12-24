@@ -1130,7 +1130,10 @@ async fn picking_a_hosted_answer_keeps_a_chat_without_a_recorded_model_local() {
         })
         .unwrap();
     recv_until(&mut h.rx, Duration::from_secs(5), |ev| match ev {
-        CoreEvent::ArenaLeavesDevice { columns, .. } => Some(assert_eq!(columns, [1])),
+        CoreEvent::ArenaLeavesDevice { columns, .. } => {
+            assert_eq!(columns, [1]);
+            Some(())
+        }
         CoreEvent::ArenaColumnRestarted { .. } => panic!("the chat was sent without a question"),
         _ => None,
     })
