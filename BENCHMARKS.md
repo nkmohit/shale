@@ -2,7 +2,7 @@
 
 All numbers below are real measurements captured directly by `shale-bench`.
 
-**Measurement Scope:** Section 1 reports **headless library and storage microbenchmarks** plus release binary size captured on the host disclosed below. They do **not** measure full-GUI application RAM (GPUI runtime, fonts, text layout, GPU textures/buffers), end-to-end token-to-pixel latency, GPU scroll/streaming frame pacing (FPS or dropped frames), or Electron competitor baselines. Hardware-dependent GUI and cross-application metrics are listed separately in Section 4 as **not yet measured** until captured on real desktop GPU hardware.
+**Measurement Scope:** Section 1 covers all 13 `shale-bench ci` gates in two tables. The first reports **headless library and storage microbenchmarks** plus release binary size captured on the host disclosed below. The second reports headless GPUI and Xvfb/Lavapipe **proxies** captured on a CI runner. Neither table measures full-GUI application RAM (GPUI runtime, fonts, text layout, GPU textures/buffers), end-to-end token-to-pixel latency, GPU scroll/streaming frame pacing (FPS or dropped frames), or Electron competitor baselines. Hardware-dependent GUI and cross-application metrics are listed separately in Section 4 as **not yet measured** until captured on real desktop GPU hardware.
 
 ## Host & Build Environment Disclosure
 
@@ -31,6 +31,25 @@ All numbers below are real measurements captured directly by `shale-bench`.
 | **4-Way Arena Flush CPU, Tokens Dropped (Headless)** | 4 concurrent `shale-providers` streams × 80 tok/s (800 tokens, 8 ms coalescer + Markdown string append/block split; no GPUI layout/paint) | `p95 < 2.0 ms/flush & 0 dropped tokens` | 0.008 ms | 0.014 ms | 0.037 ms | 0.044 ms | **PASS** | 800/800 tokens verified (0 dropped tokens; does not measure token-to-pixel or dropped frames), 323.3 agg tok/s, avg TTFT 41.5 ms, 322 coalesced flushes (60% reduction), 334 Markdown blocks parsed |
 | **Release Download Size (`gzip -9`)** | `target/release/shale` (`-C link-arg=-fuse-ld=mold -C force-unwind-tables=no`, stripped, CI run `50271852814` @ `74a632e`) | `< 30.0 MB` gzip-9 (`< 60.0 MB` raw) | 20.93 MB | — | — | 20.93 MB | **PASS** | 20,932,936 B compressed (20.93 MB / 19.96 MiB, headroom +9.07 MB / 30.2%); 48,991,688 B raw (48.99 MB / 46.72 MiB, headroom +11.01 MB / 18.3%) |
 | **Knowledge Base Hybrid Search** | 1000 local docs (1193 chunks), 30 hybrid BM25+vector queries (`top_k=8`) | `p50 < 200.0 ms` | 4.197 ms | 5.505 ms | 5.926 ms | 6.037 ms | **PASS** | indexed 1000 docs (1193 chunks) in 1166.4 ms (857.3 docs/s); 30/30 queries returned 240 cited passages; DB 12.3 MiB |
+
+> Release builds have since switched to `panic = "unwind"` with unwind tables so that background panics are recoverable. In an otherwise identical local cross build for Linux x86_64 at `400db5a`, this grew the stripped binary from 20.92 MB to 24.01 MB `gzip -9` and from 48.94 MB to 55.31 MB raw. CI measured the switched build at 24,118,056 B (24.12 MB) `gzip -9` and 55,561,672 B (55.56 MB) raw in [run `51372952840`](https://github.com/nkmohit/shale/actions/runs/51372952840) at `8f23a2a4`, which leaves 5.88 MB (19.6%) and 4.44 MB (7.4%) under the budgets. The size rows here predate the change.
+
+### GPUI and App Runtime Proxies (Gates 8a–9c)
+
+These six gates come from a different host than the table above, so do not compare the two tables. The figures are copied from the console log of the scheduled `Performance & Size Gates` run [`50623310235`](https://github.com/nkmohit/shale/actions/runs/50623310235) on `main` at `400db5a` (2026-12-20, GitHub-hosted `ubuntu-26.04` runner, `rustc 1.100.1`, release profile, Xvfb + Lavapipe). That log records neither the CPU model nor the minimum and maximum samples.
+
+All six are **headless or software-rendered proxies**. Gates 8a–8c time CPU layout and paint without a GPU, and gates 9a–9c launch the release binary under Xvfb/Lavapipe. None of them is a hardware-GPU result; those are still not yet measured (Section 4).
+
+| Gate | Workload | Budget | p50 | p95 | p99 | Max | Status | Notes |
+| --- | --- | --- | ---: | ---: | ---: | ---: | :---: | --- |
+| **10k Scroll Frame Pacing (Headless GPUI)** | 10000 virtualized messages, 30 scroll steps @ 1440×900 | `p50 < 12.0 ms & p95 < 25.0 ms` | 2.280 ms | 6.044 ms | 6.165 ms | not recorded | **PASS** | headless GPUI CPU layout+paint proxy (no GPU present; hardware target: 120 Hz / p50 < 8.3 ms, p95 < 12.0 ms) |
+| **Token Arrival to Pixels (Headless GPUI)** | 30 `StreamDelta` -> `render_frame` commits @ 1440×900 | `p50 < 8.3 ms & p95 < 16.6 ms` | 1.912 ms | 1.969 ms | 1.999 ms | not recorded | **PASS** | headless GPUI CPU delta-apply+paint proxy (no GPU present; hardware target: < 1 frame / 8.3 ms at 120 Hz) |
+| **Keystroke to Glyph (Headless GPUI)** | 30 composer keystrokes -> `render_frame` @ 1440×900 | `p50 < 10.0 ms & p95 < 16.6 ms` | 1.728 ms | 1.770 ms | 1.802 ms | not recorded | **PASS** | headless GPUI CPU input+layout+paint proxy (no GPU present; hardware target: p95 < 10.0 ms) |
+| **Cold Start to First Frame** | 5 isolated launches of `target/release/shale` | `p50 < 2000 ms` | 132.258 ms | 922.968 ms | 1078.060 ms | not recorded | **PASS** | 5/5 verified via SHALE_BENCH_READY_FILE (Xvfb/Lavapipe software Vulkan CI ceiling; hardware desktop target: p50 < 150 ms) |
+| **Idle Memory RSS (Empty Window)** | 5 runs, full process tree after 5000 ms settle | `p50 < 250 MiB` | 177.426 MiB | 178.437 MiB | 178.622 MiB | not recorded | **PASS** | 5/5 runs sampled; PSS p50 172.7 MiB; settled 5000 ms (Xvfb/Lavapipe software Vulkan CI ceiling includes Mesa/LLVM software-GPU pages; hardware desktop target: p50 < 50 MiB) |
+| **Idle CPU (Background)** | 5 runs, 2000 ms idle window after 5000 ms settle | `p50 < 2.0% & p95 < 5.0%` | 0.500 % | 0.500 % | 0.500 % | not recorded | **PASS** | 5/5 runs sampled over 2000 ms idle window after 5000 ms settle (hardware target: < 1.0% / ~0%) |
+
+> **Known instability:** gates 9a–9c do not pass on every run. At the same commit, the scheduled runs [`50830923637`](https://github.com/nkmohit/shale/actions/runs/50830923637) and [`51075644716`](https://github.com/nkmohit/shale/actions/runs/51075644716) failed them because 2 of 5 and 1 of 5 launches did not signal a first frame within 15 s. Those runs kept no app output. The first failure with output, [run `51348221743`](https://github.com/nkmohit/shale/actions/runs/51348221743), shows that launch 4 of 5 did not hang: it aborted after 224 ms with `failed to connect to X server ":99"`. The likely cause is the test display, not a slow start. By default Xvfb resets when its last client disconnects and drops clients that are still connecting, and the app's global hotkey probe opens and closes a connection while the window backend connects. CI now starts Xvfb with `-noreset`. This explanation comes from the Xvfb and app sources and has not been reproduced in isolation. CI keeps the output of every launch in the `benchmark-report` artifact, so a new failure can be diagnosed.
 
 ### Methodology & Scope Notes
 
@@ -77,6 +96,52 @@ Captured on `2026-12-18` on the exact same Ubuntu 24.04.5 LTS (`x86_64`, 2-vCPU 
 
 > **Note:** On native desktop hardware (Apple Silicon Metal / Linux hardware Vulkan / Windows DirectX), Shale avoids Lavapipe's software-Vulkan RSS and CPU shader initialization overhead, while Electron runs with GPU acceleration enabled. Native hardware-GPU desktop baselines remain tracked in Section 4 below.
 
+## 3.6 Release Binary Size & Dependency Audit
+
+Captured on `2026-12-19` on Ubuntu 24.04.5 LTS (`x86_64`, `rustc 1.100.1`, `RUSTFLAGS="-C link-arg=-fuse-ld=mold -C force-unwind-tables=no"`, `[profile.release]` `lto = "fat"`, `codegen-units = 1`, `strip = "symbols"`, `panic = "abort"`). Release builds use `panic = "unwind"` now; the sizes have not been measured again:
+
+- **Dependency deduplication & pruning**:
+  - Replaced Linux `keyring` (`async-secret-service` + `crypto-rust`, which pulled `secret-service v4.0.0`, `zbus v4.4.0`, `zvariant v4.2.0`, and an older RustCrypto stack `aes 0.8` / `cbc 0.1` / `cipher 0.4` / `digest 0.10` / `hkdf 0.12` / `hmac 0.12` / `sha1 0.10` / `sha2 0.10`) with the `oo7 v0.7.3` Secret Service crate already linked by `gpui_platform_linux`, while keeping `keyring` (`apple-native`, `windows-native`) on macOS and Windows.
+  - Aligned `dirs` to `6` (matching `zed-font-kit` / `shellexpand`), dropped the unused `charset` feature from `reqwest`, removed the unused direct dependency `serde` from `shale-mcp`, and moved test-only `reqwest` in `shale-bench` to `[dev-dependencies]`.
+- **Size-optimized release profile**:
+  - Switched global `[profile.release]` from `opt-level = 3` to `opt-level = "s"` while retaining `opt-level = 3` overrides for hot domain/storage/streaming crates (`shale-core`, `shale-store`, `shale-providers`, `rusqlite`, `libsqlite3-sys`). All deterministic and headless GPUI `shale-bench` budgets pass with this profile. Latency under `opt-level = "s"` and `opt-level = 3` has not been compared on one machine, so a cost within the budgets is not ruled out.
+
+| Metric | Before (`opt-level = 3`) | After (`opt-level = "s"` + dedup) | Delta |
+| --- | ---: | ---: | ---: |
+| Stripped release binary (raw) | 48,991,688 B (48.99 MB / 46.72 MiB) | **36,162,472 B (36.16 MB / 34.49 MiB)** | **-12.83 MB (-26.2%)** |
+| Compressed download (`gzip -9`) | 20,932,936 B (20.93 MB / 19.96 MiB) | **16,102,930 B (16.10 MB / 15.36 MiB)** | **-4.83 MB (-23.1%)** |
+| ELF `.text` section | 38,692,384 B (38.69 MB) | **25,952,697 B (25.95 MB)** | **-12.74 MB (-32.9%)** |
+| `cargo tree --duplicates --depth 0` lines | 288 | **208** | **-80 (-27.8%)** |
+| `shale-app` runtime duplicates (`--edges normal`) | 249 | **169** | **-80 (-32.1%)** |
+| `cargo deny check bans` duplicate crates (4-target) | 65 | **44** | **-21 (-32.3%)** |
+
+### Top 20 Post-LTO Crate-Level Contributors (`target/release/shale`)
+
+Measured via `nm --size-sort --radix=d -C` on an unstripped `-C strip=none` build of the optimized `shale` release binary (27.05 MB attributed across `.text` + `.rodata` + `.data`; 25.91 MB / 99.85% of `.text`):
+
+| Rank | Crate | Total Symbols | Share | `.text` |
+| ---: | --- | ---: | ---: | ---: |
+| 1 | `gpui` | 2.15 MB | 7.9% | 2.15 MB |
+| 2 | `core` | 2.06 MB | 7.6% | 2.04 MB |
+| 3 | `zbus` (v5 + v6 via `ashpd`/`atspi`/`oo7`) | 1.38 MB | 5.1% | 1.34 MB |
+| 4 | `shale_ui` | 1.28 MB | 4.7% | 1.27 MB |
+| 5 | `gpui_base` | 1.27 MB | 4.7% | 1.26 MB |
+| 6 | `libsqlite3_sys` (bundled SQLite C) | 1.22 MB | 4.5% | 1.20 MB |
+| 7 | `naga` | 0.94 MB | 3.5% | 0.94 MB |
+| 8 | C / runtime / auxiliary SQLite symbols | 0.76 MB | 2.8% | 0.50 MB |
+| 9 | `alloc` | 0.72 MB | 2.7% | 0.72 MB |
+| 10 | `shale_store` | 0.72 MB | 2.7% | 0.72 MB |
+| 11 | `gpui_component` | 0.70 MB | 2.6% | 0.70 MB |
+| 12 | `shale_app` | 0.62 MB | 2.3% | 0.60 MB |
+| 13 | `hashbrown` | 0.58 MB | 2.1% | 0.58 MB |
+| 14 | `harfrust` (`0.5` + `0.12` via `cosmic-text`/`usvg`) | 0.54 MB | 2.0% | 0.46 MB |
+| 15 | `gpui_platform_linux` | 0.47 MB | 1.8% | 0.47 MB |
+| 16 | `shale_providers` | 0.47 MB | 1.7% | 0.47 MB |
+| 17 | `wgpu_core` | 0.44 MB | 1.6% | 0.44 MB |
+| 18 | `tokio` | 0.39 MB | 1.4% | 0.39 MB |
+| 19 | `std` | 0.36 MB | 1.3% | 0.36 MB |
+| 20 | `read_fonts` (`0.37` + `0.41`) | 0.36 MB | 1.3% | 0.36 MB |
+
 ## 4. Unmeasured Full-GUI Desktop & Cross-Application Targets
 
 Headless CI VMs run software rasterizers (e.g., Lavapipe Vulkan over Xvfb) and do not have third-party desktop clients installed. **None of the hardware-GPU full-GUI metrics or native Metal/DirectX Electron competitor baselines below have been measured yet**, and no claims are made for them until captured on real Metal (macOS) or hardware Vulkan/DirectX (Linux/Windows) workstations:
@@ -92,8 +157,9 @@ Headless CI VMs run software rasterizers (e.g., Lavapipe Vulkan over Xvfb) and d
 ### Reproducing Benchmarks Locally
 
 ```bash
-# 1. Run all deterministic headless CI performance gates
-cargo run --release -p shale-bench -- ci --out-md BENCHMARKS.md --out-csv bench_results.csv --fail-on-budget
+# 1. Run all 13 CI performance gates (gates 9a-9c launch the release app and need a display)
+cargo build --release -p shale-app
+cargo run --release -p shale-bench -- ci --app-gates --out-md BENCHMARKS.md --out-csv bench_results.csv --fail-on-budget
 
 # 2. Generate identical 1k / 10k / 100k SQLite, JSON, and ChatGPT archives
 cargo run --release -p shale-bench -- seed --preset all --out-dir ./bench-corpus

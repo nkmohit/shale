@@ -40,6 +40,10 @@ use shale_ui::ShaleUiState;
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
+use crate::budgets::{
+    DEFAULT_SOAK_MAX_RSS_GROWTH_MIB, DEFAULT_SOAK_MAX_RSS_GROWTH_PCT, DEFAULT_SOAK_MAX_WAL_MIB,
+    SOAK_MAX_UI_CITATIONS,
+};
 use crate::hardware::{HardwareInfo, current_process_rss_bytes, read_self_pss_kb};
 use crate::knowledge::{DEFAULT_KNOWLEDGE_BENCH_QUERIES, generate_knowledge_corpus};
 use crate::mock_server::{
@@ -54,16 +58,7 @@ pub const DEFAULT_SOAK_CYCLES: usize = 500;
 /// Default warmup cycle index where baseline RSS is anchored.
 pub const DEFAULT_SOAK_WARMUP: usize = 50;
 
-/// Default maximum post-warmup RSS growth in MiB.
-pub const DEFAULT_SOAK_MAX_RSS_GROWTH_MIB: f64 = 15.0;
-
-/// Default maximum post-warmup RSS growth percentage relative to warmup RSS.
-pub const DEFAULT_SOAK_MAX_RSS_GROWTH_PCT: f64 = 15.0;
-
-/// Default maximum SQLite WAL file size in MiB across sampled checkpoints.
-pub const DEFAULT_SOAK_MAX_WAL_MIB: f64 = 16.0;
-
-const MIB: f64 = 1_024.0 * 1_024.0;
+pub(crate) const MIB: f64 = 1_024.0 * 1_024.0;
 
 /// Configuration for [`run_soak_benchmark`].
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -422,7 +417,7 @@ async fn run_soak_with_provider(
             tree: Box::new(tree.clone()),
         });
         let _ = ui_state.sidebar_display_rows();
-        let _ = ui_state.cached_branch_map(64);
+        let _ = ui_state.cached_branch_map();
         let _ = ui_state.active_path_node(0);
         let _ = ui_state.active_path_usage_and_cost();
         workload.conversation_switches += 1;
@@ -568,7 +563,7 @@ async fn run_soak_with_provider(
             ui_state.apply_core_event(CoreEvent::ConversationUpdated {
                 conversation: tree.conversation().clone(),
             });
-            let _ = ui_state.cached_branch_map(64);
+            let _ = ui_state.cached_branch_map();
             workload.branch_switches += 1;
         }
 
@@ -636,11 +631,13 @@ async fn run_soak_with_provider(
                 .map(|p| KnowledgeCitation {
                     citation_index: p.citation_index,
                     folder_id: p.folder_id,
+                    folder_name: kb_folder.name.clone(),
                     relative_path: p.relative_path,
                     start_line: p.start_line,
                     end_line: p.end_line,
                     excerpt: p.excerpt,
                     score: p.score,
+                    url: None,
                 })
                 .collect();
             ui_state.apply_core_event(CoreEvent::KnowledgeCitationsLoaded {
@@ -919,7 +916,12 @@ async fn run_single_soak_stream(
                         cancel.cancel();
                     }
                 }
-                Ok(CoalescedEvent::ToolCall { .. }) => {}
+                Ok(
+                    CoalescedEvent::OutputStarted
+                    | CoalescedEvent::ToolCall { .. }
+                    | CoalescedEvent::WebCitation(_)
+                    | CoalescedEvent::ReplayState { .. },
+                ) => {}
                 Ok(CoalescedEvent::Usage(u)) => {
                     usage = Some(u);
                 }
@@ -1087,7 +1089,12 @@ async fn run_arena_soak_session(
                             cancel_clone.cancel();
                         }
                     }
-                    Ok(CoalescedEvent::ToolCall { .. }) => {}
+                    Ok(
+                        CoalescedEvent::OutputStarted
+                        | CoalescedEvent::ToolCall { .. }
+                        | CoalescedEvent::WebCitation(_)
+                        | CoalescedEvent::ReplayState { .. },
+                    ) => {}
                     Ok(CoalescedEvent::Usage(u)) => usage = Some(u),
                     Ok(CoalescedEvent::Finished(s)) => {
                         terminal_outcome = ObservedStreamOutcome::Completed;
@@ -1334,7 +1341,7 @@ fn evaluate_soak_budgets(
         peak_wal_mib <= config.max_wal_mib && final_wal_mib <= config.max_wal_mib;
     let zero_dropped_tokens = dropped_tokens == 0;
     let cancellations_honored = missed_cancellations == 0;
-    let caches_bounded = final_ui_citations_cached <= 256;
+    let caches_bounded = final_ui_citations_cached <= SOAK_MAX_UI_CITATIONS;
 
     let mut failure_reasons = Vec::new();
     if !rss_within_budget {
@@ -1361,7 +1368,7 @@ fn evaluate_soak_budgets(
     }
     if !caches_bounded {
         failure_reasons.push(format!(
-            "ShaleUiState::message_citations grew to {final_ui_citations_cached} entries (cap <= 256)"
+            "ShaleUiState::message_citations grew to {final_ui_citations_cached} entries (cap <= {SOAK_MAX_UI_CITATIONS})"
         ));
     }
 
@@ -1522,7 +1529,7 @@ pub fn format_soak_markdown(report: &SoakReport) -> String {
     );
     let _ = writeln!(
         md,
-        "| Cached UI Message Citations | {} | <= 256 | **{}** |\n",
+        "| Cached UI Message Citations | {} | <= {SOAK_MAX_UI_CITATIONS} | **{}** |\n",
         report.final_ui_citations_cached,
         if eval.caches_bounded { "PASS" } else { "FAIL" }
     );
@@ -1660,7 +1667,7 @@ where
     }
 }
 
-fn bytes_to_mib(bytes: u64) -> f64 {
+pub(crate) fn bytes_to_mib(bytes: u64) -> f64 {
     (bytes as f64) / MIB
 }
 
@@ -1823,12 +1830,21 @@ mod tests {
     #[test]
     fn evaluate_soak_budgets_flags_rss_wal_tokens_cancellations_and_cache_violations() {
         let cfg = SoakConfig::default();
-        let ok = evaluate_soak_budgets(&cfg, 2.5, 4.0, 1.2, 0.0, 0, 0, 128);
+        let ok = evaluate_soak_budgets(&cfg, 2.5, 4.0, 1.2, 0.0, 0, 0, SOAK_MAX_UI_CITATIONS);
         assert!(ok.passed);
         assert!(ok.cancellations_honored);
         assert!(ok.failure_reasons.is_empty());
 
-        let bad = evaluate_soak_budgets(&cfg, 22.0, 40.0, 20.0, 18.0, 3, 2, 300);
+        let bad = evaluate_soak_budgets(
+            &cfg,
+            22.0,
+            40.0,
+            20.0,
+            18.0,
+            3,
+            2,
+            SOAK_MAX_UI_CITATIONS + 1,
+        );
         assert!(!bad.passed);
         assert!(!bad.rss_within_budget);
         assert!(!bad.wal_within_budget);

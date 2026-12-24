@@ -12,14 +12,16 @@ use std::fs;
 use std::net::{IpAddr, SocketAddr};
 use std::path::{Path, PathBuf};
 
-use anyhow::{Context, Result, bail};
+use anyhow::{Context, Result, anyhow, bail};
 use shale_bench::{
     AppTargetSpec, CacheDropPolicy, CiRunConfig, CompareConfig, CompareDataset, CompareRunMode,
-    DEFAULT_SEED, MockFaultInjection, MockServerConfig, SeedConfig, SeedPreset, SoakConfig,
-    compare::apply_target_overrides, export_chatgpt_json, export_portable_json, format_ci_csv,
-    format_ci_markdown, format_compare_csv, format_compare_markdown, format_soak_json,
-    format_soak_markdown, run_ci_suite, run_comparison, run_soak_benchmark,
-    run_standalone_mock_server, run_working_set_probe, seed_sqlite_database,
+    DEFAULT_SEED, EngineSoakConfig, MIN_ENGINE_SOAK_WARMUP, MockFaultInjection, MockServerConfig,
+    SeedConfig, SeedPreset, SoakConfig, compare::apply_target_overrides, export_chatgpt_json,
+    export_portable_json, format_ci_csv, format_ci_markdown, format_compare_csv,
+    format_compare_markdown, format_engine_soak_json, format_engine_soak_markdown,
+    format_soak_json, format_soak_markdown, run_chat_switch_rss_probe, run_ci_suite,
+    run_comparison, run_engine_soak, run_soak_benchmark, run_standalone_mock_server,
+    run_working_set_probe, seed_sqlite_database,
 };
 
 #[tokio::main]
@@ -47,6 +49,7 @@ async fn main() -> Result<()> {
         "mock-server" => cmd_mock_server(&args[1..]).await,
         "compare" => cmd_compare(&args[1..]),
         "working-set-probe" => cmd_working_set_probe(&args[1..]),
+        "chat-switch-rss-probe" => cmd_chat_switch_rss_probe(&args[1..]),
         other => bail!("unknown subcommand '{other}'. Run `shale-bench --help` for usage."),
     }
 }
@@ -57,6 +60,8 @@ fn init_tracing() {
     let _ = tracing_subscriber::fmt()
         .with_env_filter(filter)
         .with_target(false)
+        // Several subcommands print JSON on stdout, which log lines would corrupt.
+        .with_writer(std::io::stderr)
         .try_init();
 }
 
@@ -149,6 +154,9 @@ async fn cmd_ci(args: &[String]) -> Result<()> {
                 cfg.app_startup_timeout_ms =
                     parse_next_u64(args, &mut i, "--app-startup-timeout-ms")?.max(1_000);
             }
+            "--app-log-dir" => {
+                cfg.app_log_dir = Some(PathBuf::from(next_arg(args, &mut i, "--app-log-dir")?));
+            }
             "--seed" => {
                 cfg.seed = parse_u64_radix(next_arg(args, &mut i, "--seed")?)?;
             }
@@ -204,7 +212,7 @@ async fn cmd_ci(args: &[String]) -> Result<()> {
             "  [{:<7}] {:<34} {:<46} (budget: {})",
             g.status, g.title, summary_str, g.budget_label
         );
-        println!("            {}", g.notes);
+        println!("            {}", g.notes.replace('\n', "\n            "));
     }
     println!();
 
@@ -225,6 +233,9 @@ async fn cmd_ci(args: &[String]) -> Result<()> {
 }
 
 async fn cmd_soak(args: &[String]) -> Result<()> {
+    if args.iter().any(|arg| arg == "--engine") {
+        return cmd_engine_soak(args).await;
+    }
     let mut cfg = SoakConfig::default();
     let mut explicit_warmup: Option<usize> = None;
     let mut explicit_sample_every: Option<usize> = None;
@@ -393,6 +404,74 @@ async fn cmd_soak(args: &[String]) -> Result<()> {
         );
     }
 
+    Ok(())
+}
+
+async fn cmd_engine_soak(args: &[String]) -> Result<()> {
+    let mut cfg = EngineSoakConfig::default();
+    let mut out_json: Option<PathBuf> = None;
+    let mut out_md: Option<PathBuf> = None;
+    let mut fail_on_budget = true;
+
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                print_soak_help();
+                return Ok(());
+            }
+            "--engine" => {}
+            "--cycles" => cfg.cycles = parse_next_usize(args, &mut i, "--cycles")?,
+            "--warmup" => cfg.warmup_cycles = parse_next_usize(args, &mut i, "--warmup")?,
+            "--max-rss-growth-mib" => {
+                cfg.max_rss_growth_mib = parse_next_f64(args, &mut i, "--max-rss-growth-mib")?;
+            }
+            "--max-rss-growth-pct" => {
+                cfg.max_rss_growth_pct = parse_next_f64(args, &mut i, "--max-rss-growth-pct")?;
+            }
+            "--sample-every" => {
+                cfg.sample_interval = parse_next_usize(args, &mut i, "--sample-every")?.max(1);
+            }
+            "--tokens" => {
+                cfg.tokens_per_stream = parse_next_usize(args, &mut i, "--tokens")?.max(8);
+            }
+            "--tps" => cfg.mock_tps = parse_next_f64(args, &mut i, "--tps")?.max(100.0),
+            "--ttft-ms" => cfg.mock_ttft_ms = parse_next_u64(args, &mut i, "--ttft-ms")?,
+            "--seed" => cfg.seed = parse_u64_radix(next_arg(args, &mut i, "--seed")?)?,
+            "--out" | "--out-json" => {
+                out_json = Some(PathBuf::from(next_arg(args, &mut i, "--out")?));
+            }
+            "--out-md" => out_md = Some(PathBuf::from(next_arg(args, &mut i, "--out-md")?)),
+            "--fail-on-budget" => fail_on_budget = true,
+            "--no-fail" => fail_on_budget = false,
+            unknown => bail!("flag '{unknown}' is not supported by `shale-bench soak --engine`"),
+        }
+        i += 1;
+    }
+    cfg.validate()?;
+
+    println!(
+        "Running Shale engine soak (cycles={}, warmup={}, seed=0x{:016X})...\n",
+        cfg.cycles, cfg.warmup_cycles, cfg.seed
+    );
+    let report = run_engine_soak(&cfg).await?;
+    let markdown = format_engine_soak_markdown(&report);
+    println!("{markdown}");
+
+    if let Some(path) = out_json {
+        write_file_creating_parent(&path, format_engine_soak_json(&report)?.as_bytes())?;
+        println!("Wrote JSON engine soak report to {}", path.display());
+    }
+    if let Some(path) = out_md {
+        write_file_creating_parent(&path, markdown.as_bytes())?;
+        println!("Wrote Markdown engine soak report to {}", path.display());
+    }
+    if fail_on_budget && !report.evaluation.passed {
+        bail!(
+            "engine soak failed: {}",
+            report.evaluation.failure_reasons.join("; ")
+        );
+    }
     Ok(())
 }
 
@@ -630,6 +709,52 @@ fn cmd_working_set_probe(args: &[String]) -> Result<()> {
     Ok(())
 }
 
+/// Stack size of the thread that renders the UI for `chat-switch-rss-probe`.
+const PROBE_STACK_BYTES: usize = 8 * 1024 * 1024;
+
+fn cmd_chat_switch_rss_probe(args: &[String]) -> Result<()> {
+    let mut db_path: Option<PathBuf> = None;
+    let mut chats_per_cycle: usize = 20;
+    let mut cycles: usize = 2;
+    let mut i = 0usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "USAGE:\n    shale-bench chat-switch-rss-probe --db <PATH> [--chats <N>] [--cycles <N>]"
+                );
+                return Ok(());
+            }
+            "--db" => {
+                db_path = Some(PathBuf::from(next_arg(args, &mut i, "--db")?));
+            }
+            "--chats" => {
+                chats_per_cycle = parse_next_usize(args, &mut i, "--chats")?.max(1);
+            }
+            "--cycles" => {
+                cycles = parse_next_usize(args, &mut i, "--cycles")?.max(1);
+            }
+            unknown => bail!("unknown flag '{unknown}' for `shale-bench chat-switch-rss-probe`"),
+        }
+        i += 1;
+    }
+
+    let path = db_path.context("missing required `--db <PATH>` for `chat-switch-rss-probe`")?;
+    // Rendering the UI in a debug build needs more than the 1 MiB stack that Windows gives
+    // the main thread.
+    let probe = std::thread::Builder::new()
+        .name("chat-switch-rss-probe".into())
+        .stack_size(PROBE_STACK_BYTES)
+        .spawn(move || run_chat_switch_rss_probe(&path, chats_per_cycle, cycles))
+        .context("failed to start the chat-switch RSS probe thread")?
+        .join()
+        .map_err(|_| anyhow!("chat-switch RSS probe thread panicked"))??;
+    let encoded =
+        serde_json::to_string(&probe).context("failed to serialize chat-switch RSS probe JSON")?;
+    println!("{encoded}");
+    Ok(())
+}
+
 fn cmd_compare(args: &[String]) -> Result<()> {
     let mut cfg = CompareConfig::default();
     let mut bin_overrides: HashMap<String, PathBuf> = HashMap::new();
@@ -807,9 +932,12 @@ Run `shale-bench <SUBCOMMAND> --help` for detailed subcommand options."
 fn print_soak_help() {
     println!(
         "USAGE:
-    shale-bench soak [OPTIONS]
+    shale-bench soak [--engine] [OPTIONS]
 
 OPTIONS:
+    --engine                      Drive the real ShaleEngine through AppCommands and gate its
+                                  registry sizes, live tasks, and RSS. --warmup must be at least {MIN_ENGINE_SOAK_WARMUP}.
+                                  Not combinable with --max-wal-mib or --knowledge-docs
     --cycles <N>                  Total soak cycles to run [default: 500]
     --warmup <W>                  Warmup cycle anchor for post-warmup RSS delta [default: 50]
     --max-rss-growth-mib <MIB>    Max allowed post-warmup RSS growth in MiB [default: 15.0]
@@ -856,6 +984,7 @@ OPTIONS:
     --app-settle-ms <MS>       Gate 9 settle wait before sampling idle RSS/CPU [default: 5000]
     --app-idle-cpu-ms <MS>     Gate 9 background idle CPU sample window [default: 2000]
     --app-startup-timeout-ms <MS> Gate 9 max wait for SHALE_BENCH_READY_FILE [default: 15000]
+    --app-log-dir <DIR>        Keep the Gate 9 app output of each launch as DIR/run_<N>.log
     --seed <U64>               Deterministic 64-bit PRNG seed
     --out-md <PATH>            Write Markdown report (e.g. BENCHMARKS.md)
     --out-csv <PATH>           Write raw CSV gate metrics (e.g. bench_results.csv)

@@ -1,16 +1,17 @@
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use shale_core::{
     CoreEvent, NotificationLevel, ProviderConfig, ProviderId, ProviderKind, SecretKey,
 };
 use shale_providers::{
     build_provider_with_pool, find_provider_preset, find_provider_preset_by_url,
-    read_api_key_from_env, sha256,
+    is_endpoint_keychain_account, read_api_key_with, sha256,
 };
 use shale_store::Store;
 use tokio::sync::watch;
 
+use super::secret_upgrade::SessionOnly;
 use super::*;
 
 /// Cache lookup key for a resolved provider client.
@@ -34,6 +35,16 @@ pub(super) struct ProviderClientCache {
     pub(super) configs: Option<Vec<ProviderConfig>>,
     entries: HashMap<ProviderCacheKey, CachedProviderEntry>,
     in_flight: HashMap<ProviderCacheKey, Arc<watch::Sender<bool>>>,
+}
+
+impl ProviderClientCache {
+    pub(super) fn client_count(&self) -> usize {
+        self.entries.len()
+    }
+
+    pub(super) fn in_flight_count(&self) -> usize {
+        self.in_flight.len()
+    }
 }
 
 /// RAII cleanup guard that releases an in-flight provider resolution slot and
@@ -60,6 +71,50 @@ impl Drop for InFlightGuard {
         }
         drop(cache);
         let _ = self.tx.send(true);
+    }
+}
+
+/// Keychain accounts whose newly typed key is still being saved.
+///
+/// **Save** on a provider card sends the typed key and the settings as two
+/// commands that run at the same time. While the first one is asking the user to
+/// create a keyring, the second one must not ask again for the same key.
+#[derive(Default)]
+pub(super) struct KeySaves(Mutex<Vec<String>>);
+
+impl KeySaves {
+    /// Marks `account` until the returned guard is dropped.
+    pub(super) fn begin(self: &Arc<Self>, account: &str) -> KeySaveGuard {
+        self.accounts().push(account.to_owned());
+        KeySaveGuard {
+            saves: Arc::clone(self),
+            account: account.to_owned(),
+        }
+    }
+
+    pub(super) fn contains(&self, account: &str) -> bool {
+        self.accounts().iter().any(|saving| saving == account)
+    }
+
+    fn accounts(&self) -> std::sync::MutexGuard<'_, Vec<String>> {
+        self.0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+}
+
+/// Ends one save marked by [`KeySaves::begin`].
+pub(super) struct KeySaveGuard {
+    saves: Arc<KeySaves>,
+    account: String,
+}
+
+impl Drop for KeySaveGuard {
+    fn drop(&mut self) {
+        let mut accounts = self.saves.accounts();
+        if let Some(index) = accounts.iter().position(|saving| *saving == self.account) {
+            accounts.swap_remove(index);
+        }
     }
 }
 
@@ -119,24 +174,37 @@ pub(super) fn resolve_preset_for_config(
 }
 
 pub(super) fn resolve_env_api_key(cfg: &ProviderConfig) -> Option<SecretKey> {
-    if let Some(env_var) = cfg.kind.env_var_name()
-        && let Some(key) = read_api_key_from_env(env_var)
-    {
-        return Some(key);
-    }
-    if let Some(preset) = resolve_preset_for_config(cfg)
-        && let Some(key) = preset.read_env_api_key()
-    {
-        return Some(key);
-    }
-    None
+    resolve_env_api_key_with(cfg, |name| std::env::var(name).ok())
 }
 
+/// Variant of [`resolve_env_api_key`] with a caller-supplied lookup, so that tests do not
+/// change the process environment.
+pub(super) fn resolve_env_api_key_with(
+    cfg: &ProviderConfig,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Option<SecretKey> {
+    // An imported entry with its own base URL is not the provider the variable is meant for.
+    if is_endpoint_keychain_account(&cfg.keychain_account) {
+        return None;
+    }
+    if let Some(env_var) = cfg.kind.env_var_name()
+        && let Some(key) = read_api_key_with(env_var, &lookup)
+    {
+        return Some(key);
+    }
+    resolve_preset_for_config(cfg)?.read_env_api_key_with(&lookup)
+}
+
+/// `new_key_is_being_saved` tells that a `SaveApiKey` command for this provider is
+/// still running. It stores the key and reports the outcome itself.
 pub(super) async fn handle_save_provider_config(
     state: &Arc<EngineState>,
     mut config: ProviderConfig,
+    new_key_is_being_saved: bool,
 ) {
     let store = Arc::clone(&state.store);
+    let secrets = Arc::clone(&state.secrets);
+    let name = config.display_name.clone();
     match tokio::task::spawn_blocking(move || {
         let existing = store.list_provider_configs()?;
         // Only coalesce onto a seeded singleton default row when the caller passed
@@ -153,13 +221,46 @@ pub(super) async fn handle_save_provider_config(
         {
             config.id = matched.id;
         }
-        store.upsert_provider_config(&config)
+        store.upsert_provider_config(&config)?;
+        if new_key_is_being_saved {
+            return Ok(Ok(None));
+        }
+        // The form keeps an existing key without showing it. If the keychain
+        // rejected that key earlier, it must be written now or reported.
+        let kept_key = secrets
+            .persist_session_change(&config.keychain_account)
+            .map(|()| {
+                secrets
+                    .is_session_only(&config.keychain_account)
+                    .then(|| SessionOnly::cause(secrets.as_ref()).notice())
+            });
+        Ok::<_, shale_store::StoreError>(kept_key)
     })
     .await
     {
-        Ok(Ok(())) => {
+        Ok(Ok(kept_key)) => {
             state.invalidate_provider_cache();
             state.emit_providers_updated().await;
+            state.refresh_session_only_keys();
+            match kept_key {
+                Ok(None) => state.notify(
+                    NotificationLevel::Success,
+                    "Provider Saved",
+                    format!("Updated {name} settings."),
+                ),
+                Ok(Some(notice)) => state.notify(
+                    NotificationLevel::Warning,
+                    "Provider Saved (Session Only)",
+                    format!("Updated {name} settings. {notice}"),
+                ),
+                Err(err) => state.notify(
+                    NotificationLevel::Error,
+                    "Keychain Error",
+                    format!(
+                        "Updated {name} settings, but the last change to its API key could not be saved and will be lost on restart: {err}"
+                    ),
+                ),
+            }
         }
         Ok(Err(err)) => {
             state.notify(
@@ -178,32 +279,57 @@ pub(super) async fn handle_save_api_key(
     provider: ProviderKind,
     account: String,
     api_key: SecretKey,
+    saving: KeySaveGuard,
 ) {
     let store = Arc::clone(&state.store);
     let secrets = Arc::clone(&state.secrets);
     match tokio::task::spawn_blocking(move || {
         let (resolved_account, label) =
             resolve_api_key_target(&store, provider_id, provider, account);
-        secrets.set(&resolved_account, &api_key)?;
-        Ok::<_, shale_core::CoreError>(label)
+        let stored = secrets.set(&resolved_account, &api_key);
+        drop(saving);
+        stored?;
+        // Decided once, here: the backend can change before a window shows the notice.
+        let session_only = secrets
+            .is_session_only(&resolved_account)
+            .then(|| SessionOnly::cause(secrets.as_ref()));
+        Ok::<_, shale_core::CoreError>((label, session_only))
     })
     .await
     {
-        Ok(Ok(label)) => {
+        Ok(Ok((label, session_only))) => {
             state.invalidate_provider_cache();
             state.emit_providers_updated().await;
-            state.notify(
-                NotificationLevel::Success,
-                "API Key Saved",
-                format!("Stored credential for {label} in secret store."),
-            );
+            // A keyring created for this key also saves search keys declined earlier.
+            state.refresh_session_only_keys();
+            if let Some(cause) = session_only {
+                let hint = match cause {
+                    SessionOnly::KeychainUnavailable => {
+                        " Set the provider environment variable (e.g. OPENAI_API_KEY, ANTHROPIC_API_KEY) for persistent storage."
+                    }
+                    SessionOnly::KeyringDeclined => "",
+                };
+                state.notify(
+                    NotificationLevel::Warning,
+                    "API Key Saved (Session Only)",
+                    format!("Credential for {label}: {}{hint}", cause.notice()),
+                );
+            } else {
+                state.notify(
+                    NotificationLevel::Success,
+                    "API Key Saved",
+                    format!("Stored credential for {label} in secret store."),
+                );
+            }
         }
         Ok(Err(err)) => {
+            // Settings already shows the provider as configured.
+            state.emit_providers_updated().await;
             state.notify(
                 NotificationLevel::Error,
                 "Keychain Error",
                 format!(
-                    "Could not store credential for {}: {err}",
+                    "Could not store credential for {}: {err}. Enter the key again to retry.",
                     provider.display_name()
                 ),
             );
@@ -231,6 +357,7 @@ pub(super) async fn handle_delete_api_key(
         Ok(Ok(label)) => {
             state.invalidate_provider_cache();
             state.emit_providers_updated().await;
+            state.refresh_session_only_keys();
             state.notify(
                 NotificationLevel::Info,
                 "API Key Removed",
@@ -241,7 +368,7 @@ pub(super) async fn handle_delete_api_key(
             state.notify(
                 NotificationLevel::Error,
                 "Keychain Error",
-                format!("Could not remove credential: {err}"),
+                format!("Could not remove credential, so it is still stored: {err}"),
             );
         }
         Err(err) => tracing::error!(error = %err, "delete api key task panicked"),
@@ -278,7 +405,13 @@ pub(super) async fn handle_delete_provider_config(
     provider_id: ProviderId,
 ) {
     let store = Arc::clone(&state.store);
-    match tokio::task::spawn_blocking(move || store.delete_provider_config(provider_id)).await {
+    match tokio::task::spawn_blocking(move || {
+        let deleted = store.delete_provider_config(provider_id)?;
+        store.delete_setting(&super::models::model_vision_setting_key(provider_id))?;
+        Ok::<_, shale_store::StoreError>(deleted)
+    })
+    .await
+    {
         Ok(Ok(_)) => {
             if let Ok(mut by_id) = state.model_catalog_by_provider.lock() {
                 by_id.remove(&provider_id);
@@ -287,6 +420,8 @@ pub(super) async fn handle_delete_provider_config(
             state.emit_providers_updated().await;
         }
         Ok(Err(err)) => {
+            // Settings has already taken the provider off its list.
+            state.emit_providers_updated().await;
             state.notify(
                 NotificationLevel::Error,
                 "Provider Delete Failed",

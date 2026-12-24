@@ -13,13 +13,15 @@
 //! falls back to the built-in lexical backend if the endpoint is disabled or
 //! unavailable.
 
+use std::collections::HashMap;
 use std::fs;
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use shale_core::fold_for_match;
 use uuid::Uuid;
 
 use crate::db::Store;
@@ -29,8 +31,11 @@ use crate::repo::from_micros;
 mod chunking;
 mod citations;
 mod embeddings;
+mod evidence;
+mod external;
 mod indexing;
 mod ingestion;
+mod preview;
 mod query;
 mod retrieval;
 mod security;
@@ -39,11 +44,13 @@ mod tests;
 
 pub use crate::pdf::extract_pdf_text;
 pub use chunking::chunk_document;
-pub use citations::format_cited_context;
+pub use citations::{CitedContext, format_cited_context};
 pub use embeddings::{
     cosine_similarity_f32_le, cosine_similarity_quantized, embed_text, encode_semantic_vector,
     normalize_f32_vector, quantize_embedding,
 };
+pub use external::{ExternalText, format_external_prompt, format_external_resource};
+pub use preview::{BroadRoot, KnowledgeFolderPreview, broad_root, preview_knowledge_folder};
 pub use security::{is_sensitive_file_name, redact_secrets};
 
 /// Dimensionality of the built-in 256-dim lexical feature-hashed vector
@@ -89,15 +96,52 @@ const CHUNK_OVERLAP_LINES: usize = 8;
 const MAX_CHUNK_CHARS: usize = 8_000;
 /// Maximum character length returned in a single passage excerpt.
 const MAX_EXCERPT_CHARS: usize = 4_000;
+/// Maximum characters of one excerpt once XML-escaped for the prompt. Markup can
+/// grow several times over, and one passage must not fill the prompt alone.
+const MAX_ESCAPED_EXCERPT_CHARS: usize = 5_500;
+/// Prompt characters the passages can count on: the app's budget of 8,000 less
+/// the preamble of [`format_cited_context`]. The closest neural match is placed
+/// so that it fits in here.
+const PROMPT_PASSAGE_CHARS: usize = 7_500;
 
 /// RRF smoothing constant (`1 / (RRF_K + rank)`).
 const RRF_K: f32 = 60.0;
+/// RRF weight of the BM25 list when neural semantic retrieval is active.
+const SEMANTIC_MODE_FTS_WEIGHT: f32 = 0.45;
+/// RRF weight of the BM25 list in the built-in lexical mode.
+const LEXICAL_MODE_FTS_WEIGHT: f32 = 0.60;
+/// RRF weight of the neural semantic similarity list.
+const SEMANTIC_WEIGHT: f32 = 0.55;
+/// RRF weight of the feature-hashed similarity list. In semantic mode this list
+/// only holds chunks that have no vector for the active model yet.
+const HASHED_WEIGHT: f32 = 0.40;
+/// Cosine similarity a candidate must exceed to appear in a similarity list.
+const MIN_RANKED_SIMILARITY: f32 = 0.05;
+/// In semantic mode a query word is rare, and so counts as strong evidence, when
+/// at most one in this many searched chunks contains it.
+const RARE_MATCH_DIVISOR: i64 = 10;
+/// Chunks that may share a rare word in a small knowledge base.
+const MIN_RARE_MATCHES: i64 = 3;
+/// Chunks that may share a rare word in a large knowledge base.
+const MAX_RARE_MATCHES: i64 = 100;
 /// Minimum cosine similarity required for a pure lexical-vector (non-FTS5) hit.
 const MIN_VECTOR_SIMILARITY: f32 = 0.20;
 /// Minimum cosine similarity required for a pure neural-semantic (non-FTS5) hit.
 const MIN_SEMANTIC_SIMILARITY: f32 = 0.25;
 /// Maximum number of chunk texts sent per [`KnowledgeEmbedder::embed_batch`] call.
 const EMBED_BATCH_SIZE: usize = 32;
+/// Short input used to tell an unavailable embedding endpoint from a rejected chunk.
+const EMBED_PROBE_TEXT: &str = "ping";
+/// Failed single-chunk requests in a row before the endpoint is probed again, and
+/// [`EmbedError::Unavailable`] failures in a row before a run gives up on it.
+const MAX_CONSECUTIVE_EMBED_FAILURES: usize = 4;
+/// Failed embedding requests at least this slow count against
+/// [`EMBED_STALL_BUDGET`]. Refusals such as HTTP 400 return well before this.
+const EMBED_STALL_AFTER: Duration = Duration::from_secs(5);
+/// Total time one indexing run may lose to slow failed embedding requests. At the
+/// app's 30 s request timeout, the third timeout uses it up, so one chunk that times
+/// out in its batch and again on its own does not.
+const EMBED_STALL_BUDGET: Duration = Duration::from_secs(75);
 /// Automatically scan all enabled vectors alongside FTS5 up to this chunk count.
 const VECTOR_FULL_SCAN_THRESHOLD: i64 = 4_000;
 /// Upper bound on rows scanned during pure-vector fallback for very large indexes.
@@ -138,14 +182,33 @@ const STOP_WORDS: &[&str] = &[
 ///
 /// Errors returned by [`KnowledgeEmbedder::embed_batch`] never abort indexing or
 /// retrieval: [`Store`] logs a warning and falls back cleanly to its built-in
-/// lexical BM25 + 256-dim feature-hashed vectors.
+/// lexical BM25 + 256-dim feature-hashed vectors. While indexing, a failed batch
+/// is retried chunk by chunk unless a short probe input fails as well, and a run
+/// stops calling an endpoint whose requests keep timing out or losing connection.
 pub trait KnowledgeEmbedder: Send + Sync {
     /// Stable model identifier stored alongside semantic vectors in SQLite so
     /// queries only compare vectors produced in the same embedding space.
     fn model_id(&self) -> &str;
 
     /// Computes one dense `f32` embedding vector per input text in order.
-    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, String>;
+    ///
+    /// # Errors
+    /// Returns [`EmbedError::Rejected`] if the endpoint answered but refused the
+    /// input, and [`EmbedError::Unavailable`] if it gave no usable answer.
+    fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, EmbedError>;
+}
+
+/// Why a [`KnowledgeEmbedder`] request failed.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum EmbedError {
+    /// The endpoint answered and refused this input, for example because it is
+    /// longer than the model's context window. Other inputs may still succeed.
+    #[error("{0}")]
+    Rejected(String),
+    /// The request timed out, lost its connection, or found the service
+    /// overloaded or down. Further requests are likely to fail as well.
+    #[error("{0}")]
+    Unavailable(String),
 }
 
 /// Retrieval backend actually used to score a [`KnowledgeSearchResult`].
@@ -184,6 +247,13 @@ pub struct IndexStats {
     pub files_removed: usize,
     /// Total chunks inserted into SQLite in this run.
     pub chunks_written: usize,
+    /// Chunks stored with a new semantic vector in this run.
+    #[serde(default)]
+    pub semantic_chunks_embedded: usize,
+    /// Chunks that needed a semantic vector in this run but still have none for
+    /// the requested model. Always zero when indexing without an embedder.
+    #[serde(default)]
+    pub semantic_chunks_failed: usize,
     /// Wall-clock duration of the indexing run in milliseconds.
     pub elapsed_ms: u64,
 }
@@ -314,9 +384,31 @@ impl Store {
         })
     }
 
+    /// Counts chunks holding a semantic vector for `model_id`, keyed by knowledge
+    /// folder id. Folders without any such chunk are absent from the map.
+    pub fn semantic_chunk_counts(&self, model_id: &str) -> StoreResult<HashMap<String, u64>> {
+        self.with_read_conn(|conn| {
+            let mut stmt = conn.prepare(
+                "SELECT folder_id, COUNT(*)
+                 FROM knowledge_chunks
+                 WHERE semantic_model = ?1 AND semantic_vector_blob IS NOT NULL
+                 GROUP BY folder_id",
+            )?;
+            let rows = stmt
+                .query_map(params![model_id.trim()], |r| {
+                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?))
+                })?
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok(rows
+                .into_iter()
+                .map(|(folder_id, count)| (folder_id, u64::try_from(count).unwrap_or(0)))
+                .collect())
+        })
+    }
+
     /// Lists indexed documents across registered knowledge folders for `@file`
-    /// composer autocomplete, optionally filtered by a case-insensitive substring
-    /// match against `relative_path` or `folder.name`.
+    /// composer autocomplete, optionally filtered by a substring match against
+    /// `relative_path` or `folder.name` that ignores case and Unicode normalization form.
     pub fn list_indexed_files(
         &self,
         query: &str,
@@ -325,19 +417,19 @@ impl Store {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let capped = i64::try_from(limit.min(200)).unwrap_or(200);
-        let needle = query.trim().to_ascii_lowercase();
+        let capped = limit.min(200);
+        let needle = fold_for_match(query.trim());
         self.with_read_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT f.id, f.name, f.root_path, d.relative_path, d.byte_size
                  FROM knowledge_documents d
                  JOIN knowledge_folders f ON f.id = d.folder_id
-                 WHERE (?1 = '' OR LOWER(d.relative_path) LIKE '%' || ?1 || '%' OR LOWER(f.name) LIKE '%' || ?1 || '%')
-                 ORDER BY d.relative_path COLLATE NOCASE ASC
-                 LIMIT ?2",
+                 ORDER BY d.relative_path COLLATE NOCASE ASC",
             )?;
+            // SQLite's LOWER and LIKE only fold ASCII, so rows are matched here. They are
+            // read lazily, and `take` stops the scan as soon as the limit is reached.
             let rows = stmt
-                .query_map(params![needle, capped], |row| {
+                .query_map([], |row| {
                     let folder_id: String = row.get(0)?;
                     let folder_name: String = row.get(1)?;
                     let root_path: String = row.get(2)?;
@@ -352,6 +444,14 @@ impl Store {
                         size_bytes: u64::try_from(byte_size).unwrap_or(0),
                     })
                 })?
+                .filter(|entry| {
+                    entry.as_ref().map_or(true, |file| {
+                        needle.is_empty()
+                            || fold_for_match(&file.relative_path).contains(&needle)
+                            || fold_for_match(&file.folder_name).contains(&needle)
+                    })
+                })
+                .take(capped)
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(rows)
         })
@@ -477,6 +577,13 @@ fn truncate_with_ellipsis(s: &str, max_chars: usize) -> String {
     out.push_str(prefix);
     out.push('…');
     out
+}
+
+/// Last source line reached by `kept`, a leading part of the text of
+/// `start_line..=end_line`. A partly kept line counts; trailing blank text does not.
+fn last_covered_line(start_line: usize, end_line: usize, kept: &str) -> usize {
+    let kept_lines = kept.trim_end().lines().count().max(1);
+    start_line.saturating_add(kept_lines - 1).min(end_line)
 }
 
 fn elapsed_ms(started: Instant) -> u64 {

@@ -17,12 +17,24 @@ Shale is keyboard-first: every panel, mode, preset, search view, and streaming c
 | Open Settings | `⌘,` | `Ctrl+,` | `OpenSettings` | Opens the Settings workspace (Providers, MCP, Appearance, Presets, Keybindings, Usage & Cost, Data) |
 | Toggle Sidebar | `⌘B` | `Ctrl+B` | `ToggleSidebar` | Shows or collapses the left conversation sidebar |
 | Toggle Inspector | `⌘I` | `Ctrl+I` | `ToggleInspector` | Shows or hides the right Inspector (parameters, usage, MCP, branch map) |
-| Edit & branch last prompt | `⌘E` | `Ctrl+E` | `EditAndBranch` | Loads the latest user message into the composer to create a non-destructive sibling branch (`AppCommand::EditAndBranch`); press `Esc` to cancel |
+| Edit & branch last prompt | `⌘E` | `Ctrl+E` | `EditAndBranch` | Loads the latest user message and its attachments into the composer to create a non-destructive sibling branch (`AppCommand::EditAndBranch`); press `Esc` to cancel. Any unsent draft is set aside and comes back after you cancel or send |
 | Toggle theme | `⌘⇧T` | `Ctrl+Shift+T` | `ToggleTheme` | Toggles between Dark and Light color themes |
 | Toggle performance chip | `⌘⇧P` | `Ctrl+Shift+P` | `TogglePerfChip` | Shows or hides the live RSS & FPS indicator in the title bar |
-| Dismiss overlay / cancel edit | `Esc` | `Esc` | `DismissOverlay` | Closes Command Palette, Global Search, In-Chat Find, Quick Ask, or cancels active Edit & Branch mode |
+| Dismiss overlay / cancel edit | `Esc` | `Esc` | `DismissOverlay` | Closes Command Palette, Global Search, In-Chat Find, Quick Ask, cancels a pending delete confirmation, or cancels active Edit & Branch mode |
 
-> **Exporting conversations:** Export the active thread to Markdown or lossless branched JSON from **Settings → Data & Portability** (`⌘,` / `Ctrl+,`). Individual named themes can also be switched from the Command Palette (`⌘K` / `Ctrl+K`) or **Settings → Appearance**.
+> **Exporting conversations:** Export the active thread to Markdown or lossless branched JSON from **Settings → Data & Portability** (`⌘,` / `Ctrl+,`). An existing file is never replaced: if the name is taken, the export is saved as `name (2).md`. Individual named themes can also be switched from the Command Palette (`⌘K` / `Ctrl+K`) or **Settings → Appearance**.
+
+### macOS menu bar
+
+On macOS these commands are also in the native menu bar, next to their key equivalents. Items the focused window cannot perform are disabled.
+
+| Menu | Items |
+| --- | --- |
+| Shale | About Shale, Settings… (`⌘,`), Hide Shale (`⌘H`), Hide Others (`⌥⌘H`), Show All, Quit Shale (`⌘Q`) |
+| Edit | Undo (`⌘Z`), Redo (`⇧⌘Z`), Cut (`⌘X`), Copy (`⌘C`), Paste (`⌘V`), Select All (`⌘A`) |
+| View | Toggle Sidebar (`⌘B`), Toggle Inspector (`⌘I`), Zoom In (`⌘=`), Zoom Out (`⌘-`), Actual Size (`⌘0`) |
+| Window | New Window (`⇧⌘N`), Minimize (`⌘M`), Zoom, Bring All to Front |
+| Help | Keyboard Shortcuts (`⌘/`), Shale Documentation |
 
 ---
 
@@ -33,7 +45,7 @@ Shale is keyboard-first: every panel, mode, preset, search view, and streaming c
 | Send message | `↵` | `Enter` | Submits the composer or Arena prompt (`submit_on_enter` via `InputEvent::PressEnter`) |
 | Insert newline | `⇧↵` | `Shift+Enter` | Inserts a line break without submitting |
 | Send prompt (global) | `⌘↵` | `Ctrl+Enter` | Registered as `SendPrompt` in `"Shale"` context; submits the active chat or Arena composer |
-| Stop generation | `⌘.` | `Ctrl+.` | Cancels active chat or Arena streams (`StopGeneration` → `AppCommand::StopGeneration`) |
+| Stop generation | `⌘.` | `Ctrl+.` | Cancels active chat or Arena streams, or a running branch compaction or title regeneration (`StopGeneration` → `AppCommand::StopGeneration`) |
 
 **MCP tool approvals:** Pending MCP tool calls pause execution and display an inline approval card with the server name, tool name, and pretty-printed JSON arguments. Click **Approve** (`AppCommand::ApproveToolCall`) or **Deny** (`AppCommand::DenyToolCall`) on the card, or press `⌘.` / `Ctrl+.` (`StopGeneration`) to cancel the turn. (Global approve/deny keybindings are not currently bound in `actions.rs`.)
 
@@ -58,7 +70,7 @@ Built-in presets map to `hotkey_slot` slots `1`–`5`, and custom presets can bi
 | Rust & Systems Engineer | `⌘2` | `Ctrl+2` | Anthropic `claude-sonnet-5-5`, temperature `0.2`, reasoning `medium` |
 | Code Reviewer | `⌘3` | `Ctrl+3` | OpenAI `gpt-6.2-sol`, temperature `0.1` |
 | Concise Technical Writer | `⌘4` | `Ctrl+4` | Active model, temperature `0.4` |
-| Local Private | `⌘5` | `Ctrl+5` | Ollama `qwen4:35b-a3b`, temperature `0.5` (100% offline) |
+| Local Private | `⌘5` | `Ctrl+5` | Ollama `qwen4:35b-a3b`, temperature `0.5` (local model; web search, `@url`, and MCP servers can still go online) |
 | Custom Presets | `⌘6`–`⌘9` | `Ctrl+6`–`Ctrl+9` | User-defined presets with `hotkey_slot` `6`–`9` |
 
 ---
@@ -72,7 +84,7 @@ Built-in presets map to `hotkey_slot` slots `1`–`5`, and custom presets can bi
 | Next / previous find match | `↵` / `⇧↵` | `Enter` / `Shift+Enter` | In-chat find bar (`⌘F` / `Ctrl+F`) |
 | Close overlay / find bar | `Esc` | `Esc` | Closes Command Palette, Global Search, In-Chat Find, Quick Ask, or cancels Edit & Branch |
 
-**Branch navigation:** Click the `< 2/3 >` sibling controls on any branched message (`AppCommand::SwitchBranch`, `O(siblings + depth)`) or click any node in the Inspector's **Branch Map** (`AppCommand::SelectBranchNode`, `O(depth)`) to jump between branches in microseconds.
+**Branch navigation:** Click the `< 2/3 >` sibling controls on any branched message (`AppCommand::SwitchBranch`, `O(siblings + depth)`) or click any node in the Inspector's **Branch Map** (`AppCommand::SelectBranchNode`, `O(depth)`) to jump between branches in microseconds. A reply that is still streaming keeps running when you navigate away: the sibling counter shows `generating…` (or `approval needed`), and Stop still ends it. Opening a Global Search hit on an inactive branch also switches to that branch (`AppCommand::RevealMessage`).
 
 ---
 
@@ -83,8 +95,8 @@ Quick Ask is designed for sub-second single-turn queries without leaving your wo
 | Action | macOS | Windows / Linux | Behavior |
 | --- | --- | --- | --- |
 | Open / toggle Quick Ask | `⌘⇧Space` | `Ctrl+Shift+Space` | Opens the 680 px floating overlay (or launch directly with `shale --quick-ask`) |
-| Submit & promote to full chat | `↵` | `Enter` | Persists the Quick Ask exchange into SQLite and opens it in the main thread (`AppCommand::PromoteQuickAsk`) |
-| Switch to Arena | `⌘⇧A` | `Ctrl+Shift+A` | Toggles to the 4-model Arena workspace |
+| Submit & promote to full chat | `↵` | `Enter` | Persists the Quick Ask exchange into SQLite and opens it in the main thread (`AppCommand::PromoteQuickAsk`). The standalone `--quick-ask` window saves the exchange and closes; an answer that was stopped, failed or cut short is saved with that status. Text typed since the question was asked becomes the unsent draft of that chat |
+| Switch to Arena | `⌘⇧A` | `Ctrl+Shift+A` | Opens the prompt in the 4-model Arena workspace (overlay only; not available in the standalone `--quick-ask` window) |
 | Dismiss | `Esc` | `Esc` | Closes Quick Ask without persisting an unsubmitted scratch turn |
 
 ---
@@ -94,6 +106,7 @@ Quick Ask is designed for sub-second single-turn queries without leaving your wo
 Keybindings are registered on GPUI's action dispatch layer in `crates/shale-ui/src/actions.rs` using `gpui_kit::actions!` and `KeyBinding::new` scoped to the `"Shale"` root context, complemented by input and overlay key handlers in `crates/shale-ui/src/views/mod.rs`:
 
 - **`"Shale"`** — Root workspace context handling navigation, mode switching, Settings (`cmd-,` / `ctrl-,`), Edit & Branch (`cmd-e` / `ctrl-e`), theme toggle (`cmd-shift-t` / `ctrl-shift-t`), presets (`1`–`9`), search, `SendPrompt`, and generation cancellation (`cmd-.` / `ctrl-.`).
+- **macOS menu bar (`register_app_menus`)** — `crates/shale-ui/src/menus.rs` binds menu items to the same actions. GPUI reads the key equivalents from the keymap, so it runs after `register_keybindings`.
 - **Input subscriptions (`InputEvent::PressEnter`)** — Composer, Arena composer, Quick Ask, Command Palette, Global Search, and In-Chat Find fields handle `Enter`, `Shift+Enter`, and `Cmd/Ctrl+Enter`.
 - **Capture-phase list navigation (`handle_capture_key_down`)** — Handles plain `Up`, `Down`, `Enter`, and `Esc` inside the Command Palette, Global Search, Quick Ask, In-Chat Find, Edit & Branch mode, and Sidebar thread list.
 

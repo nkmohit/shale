@@ -26,17 +26,18 @@ sudo apt-get install -y \
   clang mold pkg-config \
   libfontconfig-dev libwayland-dev \
   libxkbcommon-dev libxkbcommon-x11-dev libx11-xcb-dev \
-  libssl-dev libzstd-dev libasound2-dev libsqlite3-dev \
+  libssl-dev libzstd-dev libasound2-dev \
   libvulkan1 mesa-vulkan-drivers
 ```
 
-For running headless UI rendering or benchmark tests on a machine without a physical GPU or display server, also install `xvfb` and run with `xvfb-run -a`.
+For running headless UI rendering or benchmark tests on a machine without a physical GPU or display server, also install `xvfb` and run with `xvfb-run -a`. For `shale-bench ci --app-gates`, use `xvfb-run -a -s "-screen 0 1280x1024x24 -noreset"`: without `-noreset`, Xvfb resets whenever its last client disconnects and can drop an app that is still connecting.
 
 ### Windows
 
 - Install the **Visual Studio Build Tools** (Desktop development with C++ workload, MSVC `x64` toolchain, Windows 10/11 SDK).
 - Install the Rust `x86_64-pc-windows-msvc` target (default via `rustup`).
-- Optional: install WiX Toolset (`dotnet tool install --global wix`) if you want to build the `.msi` installer locally using `packaging/windows/shale.wxs`.
+- Optional: install WiX Toolset (`dotnet tool install --global wix --version 5.0.2`, the version pinned in `packaging/scripts/install-pinned-wix.ps1`) if you want to build the `.msi` installer locally using `packaging/windows/shale.wxs`.
+- `crates/shale-app/build.rs` embeds `packaging/windows/shale.ico` and the version information into `shale.exe` with the Windows SDK resource compiler. After changing the mark in `packaging/scripts/generate_icons.py`, regenerate the icon with `python packaging/scripts/generate_icons.py --ico packaging/windows/shale.ico`.
 
 ## Vendored GPUI & `gpui-kit` Note
 
@@ -51,6 +52,7 @@ Shale builds its interface on `gpui-kit` (backed by official `gpui = "=0.3.0"` w
 | Crate | Responsibility | Allowed Side Effects |
 | --- | --- | --- |
 | `crates/shale-core` | Pure domain models, `ConversationTree`, pricing, themes, `AppCommand`/`CoreEvent` protocol | None (zero UI, HTTP, SQLite, or fs deps) |
+| `crates/shale-net` | Shared URL hygiene, SSRF IP/host blocklist, validating DNS resolver, proxy preflight | DNS lookups |
 | `crates/shale-store` | SQLite (WAL + FTS5) persistence, OS keychain `SecretStore`, export/import | Local SQLite & OS keychain |
 | `crates/shale-providers` | Streaming LLM clients (OpenAI, Anthropic, Google Gemini, OpenRouter, Ollama, LM Studio, OpenAI-compatible) | Outbound HTTPS / local loopback HTTP |
 | `crates/shale-mcp` | Model Context Protocol (MCP) client over `stdio` and Streamable HTTP | Managed child processes & HTTP |
@@ -87,11 +89,14 @@ cargo build --release -p shale-app
 
 # Run deterministic performance & memory gates
 cargo run --release -p shale-bench -- ci --fail-on-budget
+
+# Run the ignored 100k-message FTS5 latency test (requires --release on an idle host)
+cargo test --release --locked -p shale-store --test search_fts5 -- --ignored --nocapture
 ```
 
 ### Parser Fuzzing (`fuzz/`)
 
-Shale maintains a standalone `cargo-fuzz` harness in `fuzz/` (excluded from default workspace builds so stable Rust checks stay unaffected) covering all nine untrusted input parsers: SSE framing, Markdown, LaTeX math, Mermaid, PDF extraction, chat history importers, external config importers, Zed theme JSON, and MCP JSON-RPC framing.
+Shale maintains a standalone `cargo-fuzz` harness in `fuzz/` (excluded from default workspace builds so stable Rust checks stay unaffected) covering all ten untrusted input parsers: SSE framing, Markdown, LaTeX math, Mermaid, PDF extraction, chat history importers, external config importers, Zed theme JSON, MCP JSON-RPC framing, and `@url` page extraction.
 
 ```bash
 # Replay all committed seed corpora + deterministic mutation smoke pass on stable Rust
@@ -128,6 +133,21 @@ perf(store): optimize FTS5 snippet query pagination
 ci: add cross-platform release packaging workflow
 ```
 
+## Release Signing
+
+Tagged releases publish `SHA256SUMS.txt` with a minisign signature that the in-app update checker verifies. Release tags fail before any build starts until the maintainer has done this once:
+
+1. Install [minisign](https://jedisct1.github.io/minisign/) 2.0 or newer and create a password-protected Ed25519 key pair outside the repository: `minisign -G -E -p minisign.pub -s minisign.key`. Keep an offline backup of the secret key.
+2. Commit the public key: replace `crates/shale-providers/release-signing.pub` with `minisign.pub`.
+3. Create a GitHub environment named exactly `release` (**Settings → Environments**), turn on **Required reviewers**, and add the maintainer. Do this before pushing a tag: GitHub creates a missing environment by itself when a job names it, and that one has no reviewer.
+4. Add both secrets to that environment: `MINISIGN_SECRET_KEY` (the full contents of `minisign.key`) and `MINISIGN_PASSWORD`. If either already exists as a repository or organization secret, delete it there. Any workflow run on a pushed tag or branch can read those copies.
+
+Only the `publish` job, which signs the manifest, uses the `release` environment. On a tag push it waits until the reviewer approves it, so a pushed tag alone cannot reach the key. Before approving, check that the tag points at a reviewed commit on `main`, because the tagged commit supplies the workflow and scripts that receive the key.
+
+The first job of a release fails if the public key is missing or if the secrets can be read outside the environment. It cannot see whether the environment holds them. If they are missing there, signing fails in `publish`, before anything is published.
+
+To rotate the key, repeat these steps. Installed builds trust only the key they were compiled with, so they will reject checksums signed by the new key. They still report that a newer version exists, but they do not offer it for download and must be updated by hand once. Build provenance attestations are keyless and need no setup.
+
 ## Licensing & Apache-2.0 Clean-Room Policy
 
 Shale is licensed under the **Apache License, Version 2.0** ([LICENSE](LICENSE)).
@@ -135,4 +155,4 @@ Shale is licensed under the **Apache License, Version 2.0** ([LICENSE](LICENSE))
 - By submitting a pull request, you agree that your contribution is licensed under Apache-2.0.
 - **Clean-room rule:** Never copy, paste, or adapt code from copyleft (`GPL`, `AGPL`, `SSPL`) or proprietary / unlicensed projects into Shale. All implementations must be original or derived solely from permissive, Apache-2.0-compatible sources with proper attribution.
 - **Dependency license hygiene:** Before adding a new Cargo dependency, verify its license is compatible with Apache-2.0 (e.g. `Apache-2.0`, `MIT`, `BSD-2-Clause`, `BSD-3-Clause`, `ISC`, `Zlib`, `BSL-1.0`, or unmodified `MPL-2.0`). Dependencies that are solely `GPL`, `AGPL`, or `SSPL` are not permitted.
-- **Automated enforcement:** CI runs `cargo deny check licenses advisories bans sources` (`deny.toml`). GPL, AGPL, and SSPL are rejected because they are absent from the allow list. Release archives, the macOS bundle, the Windows MSI and zip, and the AppImage include a `THIRD_PARTY_LICENSES` notice generated by `cargo-about`. The AppImage also ships license files for the shared libraries it bundles.
+- **Automated enforcement:** CI runs `cargo deny check -D advisory-not-detected licenses advisories bans sources` (`deny.toml`). An advisory exemption that no longer matches a locked crate fails the check, so remove it from `deny.toml`. GPL, AGPL, and SSPL are rejected because they are absent from the allow list. Release archives, the macOS bundle, the Windows MSI and zip, and the AppImage include a `THIRD_PARTY_LICENSES` notice generated by `cargo-about`. The AppImage also ships license files for the shared libraries it bundles.

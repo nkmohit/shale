@@ -6,12 +6,13 @@ Shale is a GPU-native, local-first AI desktop client written in Rust on [`gpui-k
 
 ## Workspace & Crate Boundaries
 
-The Cargo workspace is partitioned into seven crates with explicit dependency boundaries:
+The Cargo workspace is partitioned into eight crates with explicit dependency boundaries:
 
 | Crate | Responsibility | Allowed I/O & Dependencies | Isolation Invariant |
 | --- | --- | --- | --- |
-| `shale-core` | Domain models (`ConversationTree`, `Message`, `ProviderConfig`, `SecretKey`, `McpServerConfig`, `ToolCallRecord`, `ArenaSession`, `AssistantPreset`, `ShaleThemeTokens` + 6 built-in palettes, `AppCommand`, `CoreEvent`, pricing, Zed theme importer) | Pure Rust (`chrono`, `serde`, `serde_json`, `thiserror`, `uuid`) | Zero UI, HTTP, SQLite, filesystem, or process dependencies |
-| `shale-store` | Single-file SQLite WAL + FTS5 database (Schema V1–V7), Local Folder Knowledge Base (`knowledge.rs`: incremental indexing, `.gitignore`/`.shaleignore`, secret redaction, built-in lexical BM25 + 256-dim `i8` feature-hashed vectors with optional neural semantic embeddings via `KnowledgeEmbedder`, RRF search, `[1]` citations), full-text conversation search, cost aggregation, Markdown/JSON export, 8-format Universal Migration Suite (`importers.rs` + streaming ChatGPT `conversations.json` importer), `SecretStore` (`KeyringSecretStore` & `MemorySecretStore`) | Local disk (SQLite, read-only knowledge folder traversal), OS keychain (`keyring` behind `system-keyring` feature) | Never stores raw API keys or MCP secret env/headers in SQLite, FTS5, or exports |
+| `shale-core` | Domain models (`ConversationTree`, `Message`, `ProviderConfig`, `SecretKey`, `McpServerConfig`, `ToolCallRecord`, `ArenaSession`, `AssistantPreset`, `ShaleThemeTokens` + 8 built-in palettes, `AppCommand`, `CoreEvent`, pricing, Zed theme importer) | Pure Rust (`chrono`, `serde`, `serde_json`, `thiserror`, `uuid`) | Zero UI, HTTP, SQLite, filesystem, or process dependencies |
+| `shale-net` | URL hygiene (control characters, embedded credentials), metadata/link-local/CGNAT/transition IP and host blocklist, `DnsPolicy`, `ValidatingDnsResolver`, `DnsProxyGuard` proxy preflight | DNS lookups (`reqwest`, `tokio`), URI types (`http`) | Only implementation of these checks; used by `shale-providers` and `shale-mcp` |
+| `shale-store` | Single-file SQLite WAL + FTS5 database (Schema V1–V10), Local Folder Knowledge Base (`crates/shale-store/src/knowledge/`: incremental indexing, `.gitignore`/`.shaleignore`, secret redaction, built-in lexical BM25 + 256-dim `i8` feature-hashed vectors with optional neural semantic embeddings via `KnowledgeEmbedder`, RRF search, `[1]` citations), full-text conversation search, cost aggregation, Markdown/JSON export, 8-format Universal Migration Suite (`crates/shale-store/src/importers/` + streaming ChatGPT `conversations.json` importer), `SecretStore` (`KeyringSecretStore` & `MemorySecretStore`) | Local disk (SQLite, read-only knowledge folder traversal), OS keychain (`keyring` behind `system-keyring` feature) | Never stores raw API keys or MCP secret env/headers in SQLite, FTS5, or exports |
 | `shale-providers` | Streaming SSE clients for OpenAI, Anthropic, Google Gemini, OpenRouter, Ollama, LM Studio, and custom OpenAI-compatible endpoints; 29 curated `ProviderPreset` entries and 8 local runtime auto-discovery; 5 external IDE/app config importers (`config_import.rs`); byte-safe SSE & `<think>` parser; 8 ms frame coalescer; opt-in `UpdateChecker` with pure-Rust FIPS 180-4 SHA-256 verification | Outbound HTTP/HTTPS (`reqwest` with `rustls-tls`, no response compression) | Reads credentials via `SecretKey::expose()` only at header build time; zero UI/SQLite deps |
 | `shale-mcp` | Model Context Protocol (JSON-RPC 2.0) client over stdio and Streamable HTTP, server lifecycle manager, explicit deny-by-default tool approval gate | Local child processes (`tokio::process`), HTTP/HTTPS (`reqwest`) | Never executes `tools/call` without an explicit `Pending` → `Approved` transition; clears child env |
 | `shale-ui` | GPUI views: title bar, virtualized sidebar, `MessageScroller` chat timeline, Markdown/code renderer, composer, 4-column Arena, Quick Ask overlay, Command Palette, Inspector & branch map, Settings | `gpui-kit` + `shale-core` only | Zero network, SQLite, or disk I/O; communicates exclusively via `AppCommand` / `CoreEvent` |
@@ -33,11 +34,49 @@ The `shale` desktop binary includes a zero-dependency command-line parser (`shal
 
 | Flag | Syntax | Behavior |
 | --- | --- | --- |
-| Custom database | `--db <PATH>` or `--db=<PATH>` | Opens a custom SQLite database file (or `:memory:` for ephemeral sessions). Defaults to `<data_local_dir>/shale/shale.db` via `default_db_path()`. |
+| Custom database | `--db <PATH>` or `--db=<PATH>` | Opens a custom SQLite database file (or `:memory:` for ephemeral sessions). Defaults to `<data_local_dir>/shale/shale.db` on most systems via `default_db_path()` (see [Database Location](#database-location)). |
 | Quick Ask window | `--quick-ask` | Launches directly into the borderless, centered 680 px Quick Ask floating window. |
 | Showcase seeding | `--demo-seed` | Seeds showcase conversations on startup when the database is empty. |
 | Usage help | `-h`, `--help` | Prints CLI usage text and exits cleanly (`CliAction::PrintHelp`). |
 | Version info | `-V`, `--version` | Prints `shale <CARGO_PKG_VERSION>` and exits (`CliAction::PrintVersion`). |
+
+### Diagnostics and Fatal Startup Errors (`shale-app/src/diagnostics/`, `shale-app/src/startup.rs`)
+
+Launches from Finder, the Start menu, or a `.desktop` file have no visible terminal output, so Shale also writes to `<data_local_dir>/shale/logs/` (`%LOCALAPPDATA%` on Windows). If that folder is not writable it uses `<cache_dir>/shale/logs/`, and `SHALE_LOG_DIR` overrides both.
+
+- `shale.log` receives `INFO` and above from Shale's own crates and rotates at 2 MiB (two older files are kept). The console log goes to stdout instead: it covers every crate, follows `RUST_LOG` (default `info`), and is not redacted. `RUST_LOG` does not affect the file.
+- `crash-<UTC time>-<pid>-<n>.log` is written for each panic (at most 5 per process and 10 in total) with the thread, source location, and backtrace.
+- Text fields are withheld unless `diagnostics/log_file.rs` lists them, errors are reduced to their leading description, and panic messages formatted at runtime are dropped, because any of these can quote conversation text or a credential.
+
+All build profiles use `panic = "unwind"`. A panic in an engine task ends only that task: the engine shows a notification naming the crash report, an interrupted response keeps its text and ends with `CoreEvent::StreamError`, and `Store` rolls back an open transaction. A panic on the UI thread still ends the app, after the crash report is written.
+
+When the database, demo data, or Tokio runtime cannot be set up, `prepare_startup` writes the error to stderr and `shale.log` and passes it to a `StartupErrorPresenter`, which opens a small window with an **Open data folder** button. The process then exits with status 1.
+
+On Windows, release builds are GUI-subsystem executables, so launching Shale opens no console window. `--help`, `--version`, argument errors and startup failures attach to the launching terminal just before they print. The shell does not wait for a GUI program, so this text can appear after the next prompt. A running app stays detached from the terminal, so that closing it cannot skip the clean shutdown. To read the logs of a release build, open `shale.log` in the folder described above. Debug builds keep the console.
+
+### Database Location
+
+| Platform | Default path |
+| --- | --- |
+| Windows | `%LOCALAPPDATA%\shale\shale.db` |
+| Windows, roaming, mandatory or temporary profile | `%APPDATA%\shale\shale.db` |
+| macOS | `~/Library/Application Support/shale/shale.db` |
+| Linux | `$XDG_DATA_HOME/shale/shale.db`, or `~/.local/share/shale/shale.db` |
+
+Windows can delete `%LOCALAPPDATA%` at sign-out when the profile is roaming, mandatory or temporary, so the only copy of the history must not be there. `shale-store/src/profile.rs` asks Windows for the profile type (`GetProfileType`) at every start. If the type changes, the database moves to the default for the new type.
+
+**Moving an existing database.** Earlier Windows builds always used `%APPDATA%\shale\shale.db`. On startup without `--db`, `shale-store/src/relocate.rs` looks at the default location and at the other one:
+
+- **Only the other one has a database:** Shale checkpoints it, closes it, and renames it to the default location. If it is on another volume or a network share, Shale copies it, compares the copy, and keeps the original as `shale.db.before-move`. That file is never updated and can be deleted by hand. If a computer later has no database at all, Shale copies this file back and says so.
+- **Both have one:** Shale uses the default location, leaves the other untouched, and shows a notice with its path at every start until the notice is dismissed. If the one at the default location has no chats, Shale renames it to `shale.db.set-aside.<id>` and moves the other one in.
+- **The other location cannot be read,** for example because a server is offline: Shale opens a default database that has chats, and shows a notice if it has never been able to check the other location. If there are no chats at the default location, Shale does not start and does not create a database. It explains the problem and offers to try again.
+- **The move fails,** for example because an older Shale has the file open: Shale uses the database where it is and tries again at the next launch.
+
+Shale never deletes a database in this process. A lock on `shale.db.move-lock` makes a second start wait until the first has opened the database.
+
+**Going back to an older version.** Versions that only know `%APPDATA%` would open a new, empty database there. Start them with the current file instead: `shale.exe --db "%LOCALAPPDATA%\shale\shale.db"`. This works only if the newer version has not upgraded the database schema, because older versions refuse a newer schema. Make a copy of the file before you update if you may want to go back. Chats that an older version wrote to `%APPDATA%` stay in that file. After the next update Shale shows its path, and `--db` with that path opens it.
+
+SQLite's WAL mode is unsafe on network filesystems, so Shale warns when the database is on a UNC path. Mapped network drives are not detected.
 
 ---
 
@@ -68,6 +107,8 @@ flowchart LR
 ### Command & Event Lifecycle
 
 - **Chat streaming**: `AppCommand::SendMessage` persists the user turn in `shale-store`, emits `CoreEvent::MessageAdded`, opens a provider stream on Tokio, coalesces token deltas into `CoreEvent::StreamDelta`, periodically checkpoints assistant content, and finishes with `CoreEvent::StreamFinished` (carrying `TokenUsage`, `ResponseLatency`, and final `MessageStatus`) or `CoreEvent::StreamError`.
+- **Safety and early stops**: When the provider's finish reason is a safety filter, a refusal, or anything else that is not a natural end, the reply keeps its partial text and is stored as `MessageStatus::EndedEarly(StopReason)` with the provider's own reason string. The timeline and Arena columns name that reason and a notification is sent. Quick Ask shows it inline.
+- **Throughput**: `shale_core::throughput::GenerationMeter` times text, reasoning, and tool-call arrivals on each provider stream. `ResponseLatency::tokens_per_sec` counts visible output from the first text delta when the provider reports reasoning tokens, and all output from the first delta otherwise. Text that is held back until a `</think>` counts from `OutputStarted`. A reply stopped before its usage arrived is measured with tokens estimated from all text and reasoning received. `TokenUsage::output_tokens` always includes reasoning: the provider clients add it when a provider reports it separately (Gemini, xAI), so cost, token counts, and throughput share one rule. Tool turns add up their rounds, without tool execution and approval waits. Replies that arrive as one chunk or within `MIN_GENERATION_WINDOW_MS` (50 ms) have no rate, so the UI hides it and Arena leaves them out of the `Highest tok/s` badge.
 - **Multi-model Arena**: `AppCommand::RunArena` fans out up to `MAX_ARENA_COLUMNS` (4) concurrent provider streams under one `ArenaSession`, streaming independent `CoreEvent::ArenaDelta` and `CoreEvent::ArenaColumnFinished` events per column until the user records a winner (`AppCommand::PickArenaWinner`).
 - **Tool execution**: When a model stream concludes with tool calls, the engine creates `ToolCallRecord` entries in `ToolApprovalState::Pending`, emits `CoreEvent::ToolApprovalRequested`, and suspends the tool turn on a oneshot channel until the UI sends `AppCommand::ApproveToolCall` or `AppCommand::DenyToolCall`.
 
@@ -105,14 +146,15 @@ Raw SSE streams from fast models—or 4 concurrent Arena columns running at `80 
 Every conversation is stored as a rooted tree (`shale_core::tree::ConversationTree`) rather than a flat list:
 
 - **Indexed structure**: Messages live in `HashMap<MessageId, Message>`, paired with chronologically ordered `children: HashMap<Option<MessageId>, Vec<MessageId>>` and `preferred_child: HashMap<MessageId, MessageId>` for remembering the last visited leaf under every fork.
+- **Order survives clock changes**: Siblings sort by `created_at`. `insert_new_message` stamps each new message later than every message already in the conversation, even if the system clock moved backwards, and imports clamp future timestamps to the import time. `Conversation::updated_at` is the wall-clock time of the last write. Only if the clock moved back can it be later: writing to a conversation never moves it below one that it was above in the sidebar. Usage dated in the future is priced at today's rates.
 - **`O(N)` load validation**: `ConversationTree::from_messages` validates every `parent_id`, rejects duplicate `MessageId`s, and checks for cycles in linear time using 3-state (`Unvisited` / `Visiting` / `Verified`) memoized traversal—loading 10,000 messages in `< 10 ms`.
-- **Sub-millisecond branch navigation**: `active_path`, `siblings`, `switch_sibling`, `switch_to_branch`, and non-destructive `edit_and_branch` walk only the active root-to-leaf path in `O(depth)` (`< 1 ms` even at depth 1,000). `subtree_map` projects the tree cleanly for the Inspector's Branch Map.
+- **Sub-millisecond branch navigation**: `active_path`, `siblings`, `switch_sibling`, and `switch_to_branch` walk only the active root-to-leaf path in `O(depth)` (`< 1 ms` even at depth 1,000). Non-destructive `edit_and_branch` is `O(N)`: it reads the timestamp of every message in the conversation to stamp the new one later. `branch_map_rows` projects the whole tree into heap-free rows for the Inspector's Branch Map, which virtualizes them and scrolls to the active leaf.
 
 ---
 
 ## Security & Local-First Storage Architecture
 
-### Single SQLite WAL + FTS5 Database (Schema V1 & V2)
+### Single SQLite WAL + FTS5 Database (Schema Migrations V1–V10)
 
 All user data—conversations, full branch histories, folders, presets, provider metadata, MCP server definitions, Arena sessions, settings, and local knowledge indexes—is persisted in a single local SQLite file (bundled `rusqlite`):
 
@@ -122,10 +164,11 @@ All user data—conversations, full branch histories, folders, presets, provider
   PRAGMA journal_mode = WAL;
   PRAGMA synchronous = NORMAL;
   PRAGMA busy_timeout = 5000;
-  PRAGMA cache_size = -64000;
+  PRAGMA cache_size = -8000; -- -4000 on each read-pool connection
   PRAGMA temp_store = MEMORY;
-  PRAGMA mmap_size = 268435456;
+  PRAGMA mmap_size = 0;
   ```
+  Page caches stay small and `mmap` stays off so that switching across many chats does not keep a copy of the database file in process memory for every connection.
 - Forward-only, transactional migrations are tracked in `schema_migrations` (`crates/shale-store/src/migrations.rs`):
   - **V1 (`initial_schema`)**: Core tables (`folders`, `presets`, `conversations`, `messages`, `provider_configs`, `mcp_servers`, `arena_sessions`, `app_settings`) plus FTS5 virtual table `messages_fts` (`tokenize = 'porter unicode61'`) kept consistent via `INSERT`, `UPDATE`, and `DELETE` triggers. Base64 attachment payloads (`Attachment.data_base64`) are excluded from `messages_fts` and sidebar `ConversationSummary` queries to keep indexes compact and startup memory low.
   - **V2 (`local_knowledge_base`)**: Local folder RAG tables:
@@ -133,13 +176,22 @@ All user data—conversations, full branch histories, folders, presets, provider
     - `knowledge_documents` — Per-file metadata with deterministic 128-bit `content_hash`, `byte_size`, `modified_unix`, and `line_count` (`UNIQUE(folder_id, relative_path)`).
     - `knowledge_chunks` — Overlapping line-accurate chunks (`start_line`, `end_line`, `content`) paired with compact 256-byte quantized `i8` lexical feature-hashed `vector_blob`s (zero-dependency lexical fallback, not neural embeddings) plus optional Schema V7 `semantic_vector_blob` (`f32` LE) and `semantic_model` columns for configured `/v1/embeddings` semantic retrieval.
     - `knowledge_chunks_fts` — External-content FTS5 virtual table (`content='knowledge_chunks'`, `content_rowid='seq'`, `tokenize='porter unicode61'`) indexing both `content` and `relative_path`, synchronized automatically by `INSERT`, `UPDATE`, and `DELETE` triggers. See [Local Knowledge Base Guide](KNOWLEDGE.md) for the full indexing, optional semantic embedding, and lexical fallback RRF retrieval design.
+  - **V3 (`mcp_tool_timeout`)**: Optional per-server `mcp_servers.tool_timeout_secs` override.
+  - **V4 (`knowledge_folders_unique_root_path`)**: Removes duplicate `knowledge_folders` rows and enforces a unique `root_path`.
+  - **V5 (`defer_streaming_fts`)**: Keeps `pending` and `streaming` messages out of `messages_fts` until they are finalized.
+  - **V6 (`perf_sidebar_and_cost_indexes`)**: Sidebar summary columns on `conversations`, `status` and token-count columns on `messages`, and partial indexes for startup recovery and cost aggregation.
+  - **V7 (`knowledge_semantic_embeddings`)**: The optional `semantic_vector_blob` and `semantic_model` columns on `knowledge_chunks` described above.
+  - **V8 (`prompt_templates`)**: The `prompt_templates` table, which stores the `/` slash-command prompt template library.
+  - **V9 (`fts_unspaced_scripts`)**: Indexes text in scripts written without spaces (Chinese, Japanese, Thai, …) and Hangul one character per token in `messages_fts`, so a word inside a sentence can be found. The triggers call the application-defined SQL function `shale_fts_text` (`crates/shale-store/src/fts_text.rs`), and `Store::search_messages` splits query phrases the same way. `migrations::run` registers the function, so any other connection (the `sqlite3` shell, or a Shale window of an older version that is still open during the update) can read the database but cannot insert messages or change their content or status. Quit every Shale window before updating.
+    - The migration itself only swaps the triggers. Messages stored earlier are re-indexed in the background after startup, newest first, in short transactions (`Store::reindex_unspaced_text_batch`). The `app_settings` key `search.unspaced_reindex_before` records the remaining range, so an interrupted run resumes at the next launch. Until it finishes, searches may miss older messages. The engine sends `CoreEvent::SearchIndexStatusChanged` to every window, so Global Search says that results may be incomplete, shows the progress, and repeats the open search at the end. Rows not converted yet are also searched for the text as written, so words that version 8 found stay findable.
+  - **V10 (`usage_ledger`)**: One row per chat reply (including its tool rounds), Arena column, Quick Ask, title or compaction request, holding only source, provider, model, time, token counts, and cost. Cost analytics and the calendar-month (UTC) budget read from it. A row with a recorded cost keeps it; any other row is priced from the built-in table at the rates in effect at its own time. Messages and Arena sessions point at their ledger rows, never the reverse, so deleting a chat keeps its spend without keeping any link to it. Usage in an imported chat stays visible on its messages but never enters the ledger, because the ledger records only what this installation spent.
 - User search input is sanitized and quoted before reaching FTS5 so punctuation or operators (`"`, `*`, `-`, `:`, `OR`, `NEAR(`) never trigger `fts5: syntax error`.
 
 ### OS Keychain Secret Isolation
 
 Credentials never touch SQLite, FTS5, JSON exports, config files, or log output:
 
-- **Storage**: `shale_core::SecretStore` is implemented by `KeyringSecretStore` (service name `"shale"`, `keyring` v3) and `MemorySecretStore`. Platform backends are **macOS Keychain** (`apple-native`), **Windows Credential Manager** (`windows-native`), and **Linux D-Bus Secret Service** (`async-secret-service`, with `async-io` and `crypto-rust`) — GNOME Keyring or KWallet. A Secret Service daemon must be running on the Linux session bus. If the startup probe cannot reach one, Shale falls back to `MemorySecretStore`, a volatile in-memory store whose entries are lost when the process exits. Tests and headless CI use `MemorySecretStore` directly.
+- **Storage**: `shale_core::SecretStore` is implemented by `KeyringSecretStore` (service name `"shale"`) and `MemorySecretStore`. Platform backends are **macOS Keychain** (`keyring` v3 `apple-native`), **Windows Credential Manager** (`keyring` v3 `windows-native`; `split_secrets.rs` splits secrets longer than its 1,280 UTF-16 unit limit across several credentials), and **Linux D-Bus Secret Service** (`oo7` v0.7, shared with GPUI) — GNOME Keyring or KWallet. A Secret Service daemon must be running on the Linux session bus. If the startup probe cannot reach one, Shale falls back to `MemorySecretStore`, a volatile in-memory store whose entries are lost when the process exits. A probe that only exceeds its 3 second timeout keeps running: `DeferredSecretStore` holds changes in memory meanwhile, and when the probe succeeds it replays them into the keychain, switches to it, and the engine emits `SecretStoreStatusChanged` and reloads provider and MCP credentials. On Linux, storing a new secret when no default keyring exists asks the service to create one. If that prompt is dismissed, `DeferredSecretStore` keeps this one secret in memory and the engine reports it as session-only (`ProvidersUpdated.session_only_provider_ids`). It is written as soon as a later change finds an unlocked default keyring, unless another process has stored an entry for the same account by then: that entry is newer and is kept. Tests and headless CI use `MemorySecretStore` directly.
 - **In-memory protection**: `SecretKey` prints `"[REDACTED]"` for both `Debug` and `Display`, intentionally omits `Serialize` and `Deserialize`, and overwrites its full backing allocation using `std::ptr::write_volatile` + `compiler_fence(Ordering::SeqCst)` in `Drop`.
 - **MCP secret stripping**: Before persisting `McpServerConfig` to SQLite, `shale-store` strips every value in `McpTransport::Stdio.env` and `McpTransport::Http.headers` and stores them in `SecretStore` under `mcp:<id>:env:<KEY>` and `mcp:<id>:header:<KEY>`.
 - **Transport hygiene**: Auth headers are marked sensitive (`HeaderValue::set_sensitive(true)`), cross-origin redirects are disabled (`reqwest::redirect::Policy::none()`), Google Gemini authenticates exclusively via `x-goog-api-key` (never `?key=`), and `reqwest::Error` URLs are stripped before entering `ProviderError` or `CoreEvent::StreamError`.
@@ -155,8 +207,9 @@ Credentials never touch SQLite, FTS5, JSON exports, config files, or log output:
 
 - **Strictly manual / opt-in**: Shale never runs automatic background update polling or phone-home telemetry. `UpdateChecker::check_latest_release(current_version)` runs only when explicitly invoked by the user.
 - **SemVer 2.0.0 ordering (`SemVer`)**: Parses tags with optional `v`/`V` prefix, pre-release identifiers, and ignored `+build` metadata (`SemVer::parse_tag`). Stable releases always sort higher than pre-releases of the same core version, and GitHub draft releases are skipped (`UpdateStatus::UpToDate`).
-- **Platform asset & checksum matching**: Queries `DEFAULT_GITHUB_RELEASE_URL` (`https://api.github.com/repos/nkmohit/shale/releases/latest`), selects the release archive matching the host target triple (`aarch64-apple-darwin`, `x86_64-unknown-linux-gnu`, or `x86_64-pc-windows-msvc` while ignoring sidecar `.sha256`/`.sig`/`.minisig`/`.asc` files), and fetches `SHA256SUMS.txt` when present.
-- **Pure-Rust FIPS 180-4 SHA-256 verification**: Implements streaming `Sha256`, `sha256`, `sha256_hex`, `verify_bytes_sha256`, and `verify_file_sha256` (64 KiB streaming buffer) with zero external crypto dependencies. Digest comparisons run in constant time (`ct_eq`), and `parse_sha256_sums` rejects path traversal (`..`, `/`, `\`), control characters, and malformed digests.
+- **Platform asset & checksum matching**: Queries `DEFAULT_GITHUB_RELEASE_URL` (`https://api.github.com/repos/nkmohit/shale/releases/latest`), selects the release archive matching the host target triple (`aarch64-apple-darwin`, `x86_64-apple-darwin`, `x86_64-unknown-linux-gnu`, `aarch64-unknown-linux-gnu`, `x86_64-pc-windows-msvc`, or `aarch64-pc-windows-msvc`, while ignoring sidecar `.sha256`/`.sig`/`.minisig`/`.asc` files), and fetches `SHA256SUMS.txt`.
+- **Signed checksum manifest**: `SHA256SUMS.txt` comes from the same release as the artifacts, so by itself it only detects corruption. The checker also requires `SHA256SUMS.txt.minisig` and verifies it with `minisign-verify` against the public key compiled in from `crates/shale-providers/release-signing.pub`. The signed trusted comment must name the release tag, which stops an old manifest from being replayed. A missing manifest or signature, a foreign key, tampering, or a build without a pinned key fails with `UpdateError::UnverifiedRelease`: the user is told which newer version exists and that it could not be verified, and no download URL or digest is reported.
+- **Pure-Rust FIPS 180-4 SHA-256 verification**: Implements streaming `Sha256`, `sha256`, `sha256_hex`, `verify_bytes_sha256`, and `verify_file_sha256` (64 KiB streaming buffer) without an external hashing crate. Digest comparisons run in constant time (`ct_eq`), and `parse_sha256_sums` rejects path traversal (`..`, `/`, `\`), control characters, and malformed digests.
 - **Hardened HTTP & SSRF policy**:
   - Remote release endpoints, HTML links, asset downloads, and checksum URLs must use `https://` (`http://` is rejected for remote hosts; loopback `127.0.0.1` / `[::1]` / `localhost` is allowed only for local mock servers and tests).
   - Embedded URL credentials (`user@host`), control characters, RFC 1918 private IPs, link-local / unspecified / multicast / broadcast ranges, `.local` / `.lan` / single-label domains, and cloud metadata endpoints (`169.254.169.254`, `metadata.google.internal`, `metadata.goog`, `metadata.aws.internal`, `instance-data`) are rejected with `UpdateError::InvalidUrl`.
@@ -182,4 +235,5 @@ Single source of truth: [`crates/shale-bench/src/budgets.rs`](../crates/shale-be
 | SQLite FTS5 search (100,000 messages) | CI Gate (`shale-bench ci`) | `p50 < 50.0 ms` & `p95 < 100.0 ms` |
 | Loaded working-set RSS (50 chats × 500 messages) | CI Gate (`shale-bench ci`) | `< 250 MiB` |
 | Knowledge base hybrid search (1,000 docs) | CI Gate (`shale-bench ci`) | `p50 < 200.0 ms` & `p95 < 250.0 ms` |
+| Engine soak registry leaks | CI Gate (`shale-bench soak --engine`) | registries drained or within their caps, `<= 4` new live tasks & `<= 15 MiB` / `15%` post-warmup RSS growth |
 | Release download size (`target/release/shale`) | CI Gate (`shale-bench ci`) | `< 30 MB` gzip-9 (`< 60 MB` raw) with headroom tracking |

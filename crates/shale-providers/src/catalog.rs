@@ -3,6 +3,7 @@
 use shale_core::provider::{
     ModelInfo, ModelPricing, ProviderKind, builtin_model_catalog, default_model_pricing,
 };
+use shale_core::vision::vision_support_by_name;
 
 use crate::convert::bare_model;
 
@@ -11,20 +12,13 @@ use crate::convert::bare_model;
 pub(crate) struct ModelMeta {
     pub context_window: u32,
     pub max_output_tokens: u32,
-    pub vision: bool,
     pub reasoning: bool,
 }
 
-const fn meta(
-    context_window: u32,
-    max_output_tokens: u32,
-    vision: bool,
-    reasoning: bool,
-) -> ModelMeta {
+const fn meta(context_window: u32, max_output_tokens: u32, reasoning: bool) -> ModelMeta {
     ModelMeta {
         context_window,
         max_output_tokens,
-        vision,
         reasoning,
     }
 }
@@ -44,18 +38,24 @@ pub fn is_openai_reasoning_model(id: &str) -> bool {
 pub(crate) fn openai_meta(id: &str) -> ModelMeta {
     let id = bare_model(id);
     let table: &[(&str, ModelMeta)] = &[
-        ("gpt-6", meta(1_050_000, 128_000, true, true)),
-        ("gpt-5", meta(400_000, 128_000, true, true)),
-        ("gpt-4.1", meta(1_047_576, 32_768, true, false)),
-        ("gpt-4o", meta(128_000, 16_384, true, false)),
-        ("chatgpt-4o", meta(128_000, 16_384, true, false)),
-        ("gpt-4-turbo", meta(128_000, 4_096, true, false)),
-        ("gpt-4", meta(8_192, 8_192, false, false)),
-        ("gpt-3.5", meta(16_385, 4_096, false, false)),
-        ("o1-mini", meta(128_000, 65_536, false, true)),
-        ("o1", meta(200_000, 100_000, true, true)),
-        ("o3", meta(200_000, 100_000, true, true)),
-        ("o4", meta(200_000, 100_000, true, true)),
+        ("gpt-6", meta(1_050_000, 128_000, true)),
+        // Limits checked 2026-12-23 on https://developers.openai.com/api/docs/models/<id>.
+        ("gpt-5.6", meta(1_050_000, 128_000, true)),
+        ("gpt-5.5", meta(1_050_000, 128_000, true)),
+        ("gpt-5.4-mini", meta(400_000, 128_000, true)),
+        ("gpt-5.4-nano", meta(400_000, 128_000, true)),
+        ("gpt-5.4", meta(1_050_000, 128_000, true)),
+        ("gpt-5", meta(400_000, 128_000, true)),
+        ("gpt-4.1", meta(1_047_576, 32_768, false)),
+        ("gpt-4o", meta(128_000, 16_384, false)),
+        ("chatgpt-4o", meta(128_000, 16_384, false)),
+        ("gpt-4-turbo", meta(128_000, 4_096, false)),
+        ("gpt-4", meta(8_192, 8_192, false)),
+        ("gpt-3.5", meta(16_385, 4_096, false)),
+        ("o1-mini", meta(128_000, 65_536, true)),
+        ("o1", meta(200_000, 100_000, true)),
+        ("o3", meta(200_000, 100_000, true)),
+        ("o4", meta(200_000, 100_000, true)),
     ];
     for (prefix, m) in table {
         if id.starts_with(prefix) {
@@ -64,7 +64,7 @@ pub(crate) fn openai_meta(id: &str) -> ModelMeta {
     }
     let reasoning = is_openai_reasoning_model(&id);
     let max_out = if reasoning { 65_536 } else { 16_384 };
-    meta(128_000, max_out, false, reasoning)
+    meta(128_000, max_out, reasoning)
 }
 
 /// Keeps OpenAI model ids supported by `/v1/chat/completions`.
@@ -149,8 +149,94 @@ pub(crate) fn emits_inline_think(id: &str) -> bool {
     INLINE_THINK_NEEDLES.iter().any(|k| bare.contains(k)) || bare.starts_with("r1-")
 }
 
+/// Returns `true` when the start of a response from `id` should be held back
+/// because it may be reasoning that ends in `</think>` with the opening tag left
+/// in the server's chat template (e.g. Qwen3 Thinking-2507, DeepSeek-R1-0528).
+///
+/// An answer without reasoning does not stream while it is held back, so the
+/// name alone decides only for models that always reason. Models whose reasoning
+/// can be switched off on the server (GLM-4.7, Kimi-K2.5, DeepSeek-V3.1,
+/// Nemotron-3-Nano, hybrid Qwen3) and unrecognized ids such as custom served
+/// aliases need `reasoning_requested`. Families that never use this format are
+/// exempt even then, because the reasoning level stays set when the user
+/// switches models.
+pub(crate) fn uses_implicit_open_think(id: &str, reasoning_requested: bool) -> bool {
+    let bare = bare_model(id);
+    if always_reasons_inline(&bare) {
+        return true;
+    }
+    reasoning_requested && !never_omits_open_think(&bare)
+}
+
+/// Think-tag models that reason in every response. `bare` is a [`bare_model`] id.
+fn always_reasons_inline(bare: &str) -> bool {
+    if reports_reasoning_separately(bare) || has_reasoning_disabled(bare) {
+        return false;
+    }
+    [
+        "think",
+        "deepcoder",
+        "deepseek-r1",
+        "deepseek-reasoner",
+        "qwq",
+        "minimax-m2",
+    ]
+    .iter()
+    .any(|k| bare.contains(k))
+        || bare
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .any(|segment| segment == "r1")
+}
+
+/// Hosted families that never put reasoning into the text, also under gateway
+/// aliases such as `gpt-5-thinking`. `bare` is a [`bare_model`] id.
+fn reports_reasoning_separately(bare: &str) -> bool {
+    ["gpt-", "chatgpt-", "claude-", "gemini-", "grok-"]
+        .iter()
+        .any(|prefix| bare.starts_with(prefix))
+        || is_openai_reasoning_model(bare)
+}
+
+/// Returns `true` for served names such as `qwen3-8b-nothink`.
+fn has_reasoning_disabled(bare: &str) -> bool {
+    ["no-think", "nothink", "no_think", "non-think", "nonthink"]
+        .iter()
+        .any(|k| bare.contains(k))
+}
+
+/// Model families that never stream a lone `</think>`: they do not reason, or
+/// they report reasoning in another format. `bare` is a [`bare_model`] id.
+fn never_omits_open_think(bare: &str) -> bool {
+    const PLAIN_PREFIXES: &[&str] = &[
+        "llama",
+        "meta-llama",
+        "codellama",
+        "mistral",
+        "mixtral",
+        "ministral",
+        "codestral",
+        "devstral",
+        "magistral",
+        "pixtral",
+        "gemma",
+        "phi",
+        "qwen2",
+        "command-",
+        "deepseek-chat",
+    ];
+    // The 2507 update split Qwen3 into Thinking and Instruct models, and some
+    // hosts drop `Instruct` from the id (`qwen3-235b-a22b-2507`).
+    let is_qwen3_instruct = bare.starts_with("qwen3") && bare.contains("2507");
+    reports_reasoning_separately(bare)
+        || is_qwen3_instruct
+        || has_reasoning_disabled(bare)
+        || bare.contains("instruct")
+        || bare.contains("coder")
+        || (PLAIN_PREFIXES.iter().any(|p| bare.starts_with(p)) && !bare.contains("nemotron"))
+}
+
 /// Infers metadata for OpenAI-compatible models (Together, Groq, DeepSeek,
-/// Mistral, vLLM, etc.), including non-OpenAI reasoning and vision families.
+/// Mistral, vLLM, etc.), including non-OpenAI reasoning families.
 pub(crate) fn compat_meta(id: &str) -> ModelMeta {
     let bare = bare_model(id);
     let known_openai = bare.starts_with("gpt-")
@@ -159,31 +245,6 @@ pub(crate) fn compat_meta(id: &str) -> ModelMeta {
     if known_openai {
         return openai_meta(&bare);
     }
-
-    let vision = [
-        "vision",
-        "pixtral",
-        "-vl",
-        "vl-",
-        "llava",
-        "gemma3",
-        "gemma-3",
-        "minicpm-v",
-        "moondream",
-        "llama-4",
-    ]
-    .iter()
-    .any(|k| bare.contains(k))
-        || bare.starts_with("claude-3")
-        || bare.starts_with("claude-4")
-        || bare.starts_with("claude-fable")
-        || bare.starts_with("claude-sonnet-4")
-        || bare.starts_with("claude-sonnet-5")
-        || bare.starts_with("claude-opus-4")
-        || bare.starts_with("claude-opus-5")
-        || bare.starts_with("claude-haiku-4")
-        || bare.starts_with("claude-haiku-5")
-        || bare.starts_with("gemini-");
 
     let reasoning = emits_inline_think(&bare)
         || ["magistral", "gpt-oss", "grok-3-mini"]
@@ -196,15 +257,14 @@ pub(crate) fn compat_meta(id: &str) -> ModelMeta {
         return meta(
             anthropic_context_window(&bare),
             anthropic_max_output(&bare),
-            vision,
             reasoning,
         );
     }
     if bare.starts_with("gemini-") {
-        return meta(1_048_576, gemini_max_output(&bare), vision, reasoning);
+        return meta(1_048_576, gemini_max_output(&bare), reasoning);
     }
 
-    meta(128_000, 16_384, vision, reasoning)
+    meta(128_000, 16_384, reasoning)
 }
 
 /// Extended thinking wire protocol supported by an Anthropic model family.
@@ -342,18 +402,29 @@ pub fn anthropic_supports_thinking(id: &str) -> bool {
 
 /// Anthropic context window by family.
 ///
-/// Claude 4.6+, 5.x, and Fable support 1M context; Claude 2.0/Instant are 100K;
+/// Claude 4.6+, 5.x, Fable, and Mythos support 1M context; Claude 2.0/Instant are 100K;
 /// other earlier families stay at 200K.
 #[must_use]
 pub fn anthropic_context_window(id: &str) -> u32 {
     let id = bare_model(id);
-    if is_claude_5_family(&id) || claude_4_minor_version(&id).is_some_and(|minor| minor >= 6) {
+    if is_claude_5_family(&id)
+        || id.starts_with("claude-mythos-5")
+        || claude_4_minor_version(&id).is_some_and(|minor| minor >= 6)
+    {
         1_000_000
     } else if id.starts_with("claude-2.0") || id.starts_with("claude-instant") {
         100_000
     } else {
         200_000
     }
+}
+
+/// Whether Anthropic's server-side `web_search` tool accepts this model
+/// (Claude 4.5 and later).
+#[must_use]
+pub(crate) fn anthropic_supports_web_search(id: &str) -> bool {
+    let id = bare_model(id);
+    is_claude_5_family(&id) || claude_4_minor_version(&id).is_some_and(|minor| minor >= 5)
 }
 
 fn is_claude_5_family(id: &str) -> bool {
@@ -369,8 +440,8 @@ const DEFAULT_UNKNOWN_ANTHROPIC_MAX_OUTPUT: u32 = 64_000;
 
 /// Anthropic maximum output tokens by family.
 ///
-/// - Claude 5.x, Fable, and Opus 4.6+ (including 4.6, 4.7, 4.8): 128,000.
-/// - Claude Opus 4.5, Sonnet 4.x, Haiku 4.x, and Claude 3.7: 64,000.
+/// - Claude 5.x, Fable, Mythos, Opus 4.6+ (including 4.6, 4.7, 4.8), and Sonnet 4.6+: 128,000.
+/// - Claude Opus 4.5, Sonnet 4.0 to 4.5, Haiku 4.x, and Claude 3.7: 64,000.
 /// - Claude Opus 4.0 and 4.1: 32,000.
 /// - Legacy Claude 3.5: 8,192.
 /// - Legacy Claude 3.0, 2.x, and Instant: 4,096.
@@ -378,7 +449,7 @@ const DEFAULT_UNKNOWN_ANTHROPIC_MAX_OUTPUT: u32 = 64_000;
 #[must_use]
 pub fn anthropic_max_output(id: &str) -> u32 {
     let id = bare_model(id);
-    if is_claude_5_family(&id) {
+    if is_claude_5_family(&id) || id.starts_with("claude-mythos-5") {
         128_000
     } else if id.starts_with("claude-opus-4") {
         match claude_4_minor_version(&id) {
@@ -387,6 +458,10 @@ pub fn anthropic_max_output(id: &str) -> u32 {
             Some(_) => 128_000,
             None => DEFAULT_UNKNOWN_ANTHROPIC_MAX_OUTPUT,
         }
+    } else if id.starts_with("claude-sonnet-4")
+        && claude_4_minor_version(&id).is_some_and(|minor| minor >= 6)
+    {
+        128_000
     } else if id.starts_with("claude-sonnet-4")
         || id.starts_with("claude-haiku-4")
         || is_claude_3_7(&id)
@@ -416,7 +491,7 @@ pub(crate) fn anthropic_model(id: &str, display_name: &str) -> ModelInfo {
         },
         context_window: anthropic_context_window(id),
         max_output_tokens: anthropic_max_output(id),
-        supports_vision: true,
+        supports_vision: Some(true),
         supports_tools: true,
         supports_reasoning: anthropic_supports_thinking(id),
         pricing: default_model_pricing(id),
@@ -435,14 +510,31 @@ pub fn anthropic_fallback_catalog() -> Vec<ModelInfo> {
         .collect()
 }
 
+/// Major version `N` of a `gemini-N…` id, such as 3 for `gemini-3.8-flash`.
+///
+/// Returns `None` for ids without a leading version, such as `gemini-flash-latest`.
+fn gemini_major_version(id: &str) -> Option<u32> {
+    let id = bare_model(id);
+    let version = id.strip_prefix("gemini-")?;
+    let digits_end = version
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(version.len());
+    version[..digits_end].parse().ok()
+}
+
+/// Whether a model follows the Gemini 3 API contract: `thinkingLevel` instead of
+/// `thinkingBudget`, and a required `thoughtSignature` on replayed function calls.
+///
+/// This compares the version so that later generations are included by default.
+pub(crate) fn is_gemini_3_or_newer(id: &str) -> bool {
+    gemini_major_version(id).is_some_and(|major| major >= 3)
+}
+
 /// Gemini models that support thinking.
 #[must_use]
 pub fn gemini_supports_thinking(id: &str) -> bool {
-    let id = bare_model(id);
-    id.starts_with("gemini-2.5")
-        || id.starts_with("gemini-3")
-        || id.starts_with("gemini-4")
-        || id.contains("thinking")
+    let bare = bare_model(id);
+    bare.starts_with("gemini-2.5") || is_gemini_3_or_newer(id) || bare.contains("thinking")
 }
 
 /// Gemini maximum output tokens by family when `/models` omits `outputTokenLimit`.
@@ -472,18 +564,6 @@ pub fn gemini_fallback_catalog() -> Vec<ModelInfo> {
 /// Heuristic capabilities for local (Ollama / LM Studio) model names.
 pub(crate) fn local_model(kind: ProviderKind, id: &str, context_window: Option<u32>) -> ModelInfo {
     let lower = id.to_ascii_lowercase();
-    let vision = [
-        "llava",
-        "vision",
-        "-vl",
-        "vl-",
-        "gemma3",
-        "minicpm-v",
-        "moondream",
-        "pixtral",
-    ]
-    .iter()
-    .any(|k| lower.contains(k));
     let reasoning = [
         "deepseek-r1",
         "qwq",
@@ -501,7 +581,7 @@ pub(crate) fn local_model(kind: ProviderKind, id: &str, context_window: Option<u
         display_name: id.to_owned(),
         context_window: context_window.unwrap_or(8_192),
         max_output_tokens: 4_096,
-        supports_vision: vision,
+        supports_vision: vision_support_by_name(kind, id),
         supports_tools: true,
         supports_reasoning: reasoning,
         pricing: Some(ModelPricing::free()),
@@ -513,9 +593,10 @@ mod tests {
     use shale_core::DEFAULT_MODEL_ID;
 
     use super::{
-        AnthropicThinkingMode, anthropic_capabilities, anthropic_fallback_catalog,
-        anthropic_max_output, anthropic_supports_thinking, compat_meta, emits_inline_think,
-        gemini_fallback_catalog, gemini_supports_thinking, is_openai_chat_model,
+        AnthropicThinkingMode, anthropic_capabilities, anthropic_context_window,
+        anthropic_fallback_catalog, anthropic_max_output, anthropic_supports_thinking, compat_meta,
+        emits_inline_think, gemini_fallback_catalog, gemini_supports_thinking,
+        is_gemini_3_or_newer, is_openai_chat_model,
     };
 
     #[test]
@@ -534,6 +615,8 @@ mod tests {
         }
         assert_eq!(anthropic_max_output("claude-opus-5-5"), 128_000);
         assert_eq!(anthropic_max_output("claude-fable-5.2"), 128_000);
+        assert_eq!(anthropic_max_output("claude-mythos-5-2"), 128_000);
+        assert_eq!(anthropic_context_window("claude-mythos-5-2"), 1_000_000);
         assert_eq!(anthropic_max_output("claude-opus-4-8"), 128_000);
         assert_eq!(anthropic_max_output("claude-opus-4-20250514"), 32_000);
         assert_eq!(anthropic_max_output("claude-opus-4-5-20251101"), 64_000);
@@ -543,6 +626,36 @@ mod tests {
                 .iter()
                 .any(|model| model.id == "gemini-4-hydrogen")
         );
+    }
+
+    #[test]
+    fn gemini_generation_is_read_from_the_major_version() {
+        for model in [
+            "gemini-3-pro",
+            "gemini-3.8-flash",
+            shale_core::provider::DEFAULT_GOOGLE_MODEL_ID,
+            "google/gemini-4-carbon",
+            "models/gemini-4-neon",
+            "gemini-5",
+            "gemini-10-future",
+        ] {
+            assert!(is_gemini_3_or_newer(model), "{model}");
+            assert!(gemini_supports_thinking(model), "{model}");
+        }
+        for model in [
+            "gemini-1.5-pro",
+            "gemini-2.0-flash",
+            "gemini-2.5-pro",
+            "gemini-flash-latest",
+            "gemini-",
+            "gemma-3-27b-it",
+        ] {
+            assert!(!is_gemini_3_or_newer(model), "{model}");
+        }
+        assert!(gemini_supports_thinking("gemini-2.5-pro"));
+        assert!(gemini_supports_thinking("gemini-2.0-flash-thinking-exp"));
+        assert!(!gemini_supports_thinking("gemini-2.0-flash"));
+        assert!(!gemini_supports_thinking("gemini-flash-latest"));
     }
 
     #[test]
@@ -776,7 +889,7 @@ mod tests {
     fn anthropic_max_output_and_context_window_cover_current_and_future_families() {
         use super::{anthropic_context_window, compat_meta, gemini_max_output, openai_meta};
 
-        // Claude 5.x, Fable, and Opus 4.6-4.8+ all get 128K output and 1M context.
+        // Claude 5.x, Fable, Opus 4.6-4.8+, and Sonnet 4.6 all get 128K output and 1M context.
         for model in [
             "claude-opus-5",
             "claude-opus-5-5",
@@ -791,26 +904,27 @@ mod tests {
             "claude-opus-4-8",
             "claude-opus-4.8",
             "claude-opus-4-10",
+            "claude-sonnet-4-6",
+            "claude-sonnet-4.6",
+            "anthropic/claude-sonnet-4.6",
         ] {
             assert_eq!(anthropic_max_output(model), 128_000, "{model}");
             assert_eq!(anthropic_context_window(model), 1_000_000, "{model}");
         }
 
-        // Opus 4.5, Sonnet 4.x, Haiku 4.x, and Claude 3.7 get 64K output.
+        // Opus 4.5, Sonnet 4.0 to 4.5, Haiku 4.x, and Claude 3.7 get 64K output.
         for model in [
             "claude-opus-4-5",
             "claude-opus-4-5-20251101",
             "claude-opus-4.5",
             "claude-sonnet-4-20250514",
             "claude-sonnet-4-5-20250929",
-            "claude-sonnet-4-6",
             "claude-haiku-4-5-20251001",
             "claude-3-7-sonnet-20250219",
             "claude-3.7-sonnet",
         ] {
             assert_eq!(anthropic_max_output(model), 64_000, "{model}");
         }
-        assert_eq!(anthropic_context_window("claude-sonnet-4-6"), 1_000_000);
         assert_eq!(
             anthropic_context_window("claude-sonnet-4-5-20250929"),
             200_000
@@ -857,6 +971,24 @@ mod tests {
         // OpenAI and compat family limits.
         assert_eq!(openai_meta("gpt-6.2-sol").max_output_tokens, 128_000);
         assert_eq!(openai_meta("gpt-5").max_output_tokens, 128_000);
+        for (model, context_window) in [
+            ("gpt-5.6-sol", 1_050_000),
+            ("gpt-5.6-terra", 1_050_000),
+            ("gpt-5.6-luna", 1_050_000),
+            ("gpt-5.5", 1_050_000),
+            ("openai/gpt-5.5-pro", 1_050_000),
+            ("gpt-5.4", 1_050_000),
+            ("gpt-5.4-2026-03-05", 1_050_000),
+            ("gpt-5.4-pro", 1_050_000),
+            ("gpt-5.4-mini", 400_000),
+            ("gpt-5.4-nano", 400_000),
+            ("gpt-5.2", 400_000),
+            ("gpt-5", 400_000),
+        ] {
+            let model_meta = openai_meta(model);
+            assert_eq!(model_meta.context_window, context_window, "{model}");
+            assert_eq!(model_meta.max_output_tokens, 128_000, "{model}");
+        }
         assert_eq!(openai_meta("o3").max_output_tokens, 100_000);
         assert_eq!(openai_meta("o5-preview").max_output_tokens, 65_536);
         assert_eq!(openai_meta("gpt-7-chat").max_output_tokens, 16_384);

@@ -42,6 +42,7 @@ use uuid::Uuid;
 
 use crate::db::Store;
 use crate::error::{StoreError, StoreResult};
+use crate::importers::common::truncate_title;
 use crate::repo::{conversation_exists_tx, insert_conversation_tx, insert_message_tx};
 
 /// Outcome counters for an import run.
@@ -1309,17 +1310,6 @@ fn micros_to_dt(micros: i64) -> DateTime<Utc> {
     DateTime::from_timestamp_micros(micros).unwrap_or(DateTime::UNIX_EPOCH)
 }
 
-fn truncate_title(text: &str) -> String {
-    let single_line: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut chars = single_line.chars();
-    let head: String = chars.by_ref().take(60).collect();
-    if chars.next().is_some() {
-        format!("{}…", head.trim_end())
-    } else {
-        head
-    }
-}
-
 /// Converts one raw conversation into a validated [`ConversationTree`].
 ///
 /// With `derived_ids` every node id is hashed (instead of reusing UUID node
@@ -1568,7 +1558,10 @@ fn convert(
         active_leaf: active_leaf.map(&message_id),
     };
 
-    ConversationTree::from_messages(conversation, messages).map_err(|e| e.to_string())
+    let mut tree =
+        ConversationTree::from_messages(conversation, messages).map_err(|e| e.to_string())?;
+    tree.clamp_future_timestamps(Utc::now());
+    Ok(tree)
 }
 
 /// Maps an optional kept-parent key to its [`MessageId`].
@@ -1606,9 +1599,15 @@ mod tests {
     fn title_truncation_is_char_safe() {
         let long = "é".repeat(100);
         let t = truncate_title(&long);
-        assert!(t.chars().count() <= 61);
+        assert!(t.chars().count() <= 52);
         assert!(t.ends_with('…'));
         assert_eq!(truncate_title("  hi\n there "), "hi there");
+
+        let family = "👨\u{200d}👩\u{200d}👧\u{200d}👦";
+        assert_eq!(
+            truncate_title(&family.repeat(60)),
+            format!("{}…", family.repeat(51))
+        );
     }
 
     #[test]

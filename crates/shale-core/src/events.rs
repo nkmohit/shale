@@ -3,6 +3,8 @@
 //! The UI sends [`AppCommand`] messages to the background engine and renders state
 //! updates driven exclusively by incoming [`CoreEvent`] notifications.
 
+use std::collections::{BTreeMap, HashMap};
+
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 
@@ -10,19 +12,24 @@ use crate::analytics::{CostPeriod, CostSummary, SearchHit};
 use crate::arena::ArenaSession;
 use crate::context_budget::SpendScope;
 use crate::ids::{
-    ArenaSessionId, ConversationId, FolderId, MessageId, PresetId, ProviderId, ToolCallId,
+    ArenaSessionId, ConversationId, FolderId, McpRequestId, MessageId, PresetId, ProviderId,
+    ToolCallId, WindowId,
 };
 use crate::mcp::{
     McpServerConfig, McpServerStatus, McpToolSpec, ToolCallRecord, parse_scoped_tool_key,
 };
+use crate::mcp_context::{McpCatalog, McpCompletionRef};
 use crate::preset::AssistantPreset;
 use crate::prompts::{PromptImportMode, PromptTemplate};
 use crate::provider::{
-    DEFAULT_MODEL_ID, ModelInfo, ModelParams, ProviderConfig, ProviderKind, ResponseLatency,
-    SecretKey, TokenUsage,
+    DEFAULT_ANTHROPIC_FAST_MODEL_ID, DEFAULT_GOOGLE_FAST_MODEL_ID, DEFAULT_MODEL_ID,
+    DEFAULT_OPENAI_FAST_MODEL_ID, ModelInfo, ModelParams, ProviderConfig, ProviderKind,
+    ResponseLatency, SecretKey, TokenUsage,
 };
 use crate::theme::ShaleThemeTokens;
 use crate::tree::{Attachment, Conversation, ConversationTree, Folder, Message, MessageStatus};
+use crate::vision::ModelVisionSupport;
+use crate::web_search::{WebSearchBackend, WebSearchConfig};
 
 /// Supported conversation export file formats.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -30,6 +37,31 @@ use crate::tree::{Attachment, Conversation, ConversationTree, Folder, Message, M
 pub enum ExportFormat {
     Markdown,
     Json,
+}
+
+/// External desktop app or IDE configuration format supported for import.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ExternalAppKind {
+    ClaudeDesktop,
+    Cursor,
+    VsCode,
+    Zed,
+    Continue,
+}
+
+impl ExternalAppKind {
+    /// Human-readable application name.
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::ClaudeDesktop => "Claude Desktop",
+            Self::Cursor => "Cursor",
+            Self::VsCode => "VS Code",
+            Self::Zed => "Zed",
+            Self::Continue => "Continue",
+        }
+    }
 }
 
 /// Severity level for transient UI toast notifications.
@@ -55,6 +87,32 @@ pub enum SendMode {
 
 /// Default portable accelerator for toggling the system-wide Quick Ask overlay.
 pub const DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT: &str = "CmdOrCtrl+Shift+Space";
+
+/// Default seconds to wait for a model server to send response headers.
+///
+/// Local servers can take minutes to load a model or process a long prompt
+/// before they answer, so this is far longer than a cloud provider needs.
+pub const DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS: u32 = 300;
+/// Smallest accepted [`AppPreferences::response_header_timeout_secs`].
+pub const MIN_RESPONSE_HEADER_TIMEOUT_SECS: u32 = 30;
+/// Largest accepted [`AppPreferences::response_header_timeout_secs`].
+pub const MAX_RESPONSE_HEADER_TIMEOUT_SECS: u32 = 3600;
+
+/// Whether conversation search covers every stored message.
+///
+/// After some updates, messages stored earlier have to be converted for the search
+/// index in the background. Until that is done, a search can miss them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchIndexStatus {
+    /// Every message can be found.
+    #[default]
+    Ready,
+    /// Older messages are being converted. `percent` estimates how much is done.
+    Updating { percent: u8 },
+    /// Some messages are not converted yet, and this session does not continue.
+    Paused,
+}
 
 /// Lifecycle state of the native global hotkey daemon surfaced to Settings UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
@@ -119,6 +177,30 @@ impl AutoTitleMode {
             Self::FastModel => "Fast utility model",
         }
     }
+
+    /// Returns the model that a title request is sent to and billed for, given the chat's
+    /// provider and active model.
+    ///
+    /// The engine sends the request with this model and the over-budget question names it, so
+    /// both must call this function. `Off` only disables automatic titles: a title that the
+    /// user asks for still uses the active model.
+    #[must_use]
+    pub const fn title_model_id(self, provider: ProviderKind, active_model_id: &str) -> &str {
+        match (self, provider) {
+            (Self::FastModel, ProviderKind::Anthropic) => DEFAULT_ANTHROPIC_FAST_MODEL_ID,
+            (Self::FastModel, ProviderKind::OpenAi) => DEFAULT_OPENAI_FAST_MODEL_ID,
+            (Self::FastModel, ProviderKind::Google) => DEFAULT_GOOGLE_FAST_MODEL_ID,
+            // These providers have no fixed fast model.
+            (
+                Self::FastModel,
+                ProviderKind::OpenRouter
+                | ProviderKind::Ollama
+                | ProviderKind::LmStudio
+                | ProviderKind::OpenAiCompatible,
+            )
+            | (Self::Off | Self::ActiveModel, _) => active_model_id,
+        }
+    }
 }
 
 /// Optional configuration for semantic neural embeddings via an Ollama or
@@ -133,7 +215,8 @@ pub struct KnowledgeEmbeddingConfig {
     /// Whether to use an external/local `/v1/embeddings` endpoint for semantic retrieval.
     pub enabled: bool,
     /// Base URL of an Ollama or OpenAI-compatible server (e.g.
-    /// `http://127.0.0.1:11434/v1` or `https://api.openai.com/v1`).
+    /// `http://127.0.0.1:11434/v1` or `https://api.openai.com/v1`). `/v1` is
+    /// added when only the server root is given.
     pub endpoint_url: String,
     /// Embedding model identifier (e.g. `nomic-embed-text`, `text-embedding-3-small`).
     pub model: String,
@@ -145,6 +228,30 @@ impl KnowledgeEmbeddingConfig {
     #[must_use]
     pub fn is_configured(&self) -> bool {
         self.enabled && !self.endpoint_url.trim().is_empty() && !self.model.trim().is_empty()
+    }
+
+    /// Host (and port) that indexed text is sent to, or `None` when embeddings are
+    /// not configured. For display only: the path, query and any credentials
+    /// embedded in the URL are left out.
+    #[must_use]
+    pub fn endpoint_host(&self) -> Option<&str> {
+        if !self.is_configured() {
+            return None;
+        }
+        let url = self.endpoint_url.trim();
+        let after_scheme = url.split_once("://").map_or(url, |(_, rest)| rest);
+        let authority = after_scheme
+            .split(['/', '\\', '?', '#'])
+            .next()
+            .unwrap_or_default();
+        let host = authority
+            .rsplit_once('@')
+            .map_or(authority, |(_, host)| host);
+        Some(if host.is_empty() {
+            "the configured endpoint"
+        } else {
+            host
+        })
     }
 
     /// Trims whitespace and strips ASCII control characters from configured fields.
@@ -195,11 +302,25 @@ pub struct AppPreferences {
     pub global_quick_ask_shortcut: String,
     /// Whether closing the main window keeps Shale resident in the system tray / menu bar.
     pub keep_in_tray: bool,
+    /// Seconds a chat request may wait for response headers before it fails.
+    /// Separate from the idle timeout, which only starts once headers arrive.
+    pub response_header_timeout_secs: u32,
     #[serde(default)]
     pub knowledge_embeddings: KnowledgeEmbeddingConfig,
+    /// Built-in web search toggle and backend selection (never contains API keys).
+    pub web_search: WebSearchConfig,
     /// Canonical server-scoped `"{server_id}::{tool_name}"` allowlist keys.
     /// Bare tool names without a server scope are rejected by [`Self::sanitize`].
     pub always_allow_tools: Vec<String>,
+    /// SHA-256 fingerprint of what the user approved, per
+    /// [`Self::always_allow_tools`] key: the tool input schema and the server
+    /// transport, as in [`crate::McpToolSpec::saved_grant_binding`].
+    ///
+    /// Owned by the engine, which ignores the value in
+    /// [`AppCommand::SavePreferences`]. A key without a fingerprint (saved by an
+    /// older version, for example) never grants auto-approval.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub always_allow_schema_fingerprints: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_provider_id: Option<ProviderId>,
     pub active_provider: ProviderKind,
@@ -230,8 +351,11 @@ impl Default for AppPreferences {
             knowledge_rag_enabled: true,
             global_quick_ask_shortcut: DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT.into(),
             keep_in_tray: false,
+            response_header_timeout_secs: DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS,
             knowledge_embeddings: KnowledgeEmbeddingConfig::default(),
+            web_search: WebSearchConfig::default(),
             always_allow_tools: Vec::new(),
+            always_allow_schema_fingerprints: BTreeMap::new(),
             active_provider_id: None,
             active_provider: ProviderKind::Anthropic,
             active_model_id: DEFAULT_MODEL_ID.into(),
@@ -242,7 +366,8 @@ impl Default for AppPreferences {
 
 impl AppPreferences {
     /// Clamps numeric fields to safe ranges and strips any unscoped or duplicate
-    /// entries from [`Self::always_allow_tools`].
+    /// entries from [`Self::always_allow_tools`], along with fingerprints that
+    /// no longer belong to a listed tool.
     pub fn sanitize(&mut self) {
         if !self.ui_font_scale.is_finite() {
             self.ui_font_scale = 1.0;
@@ -292,7 +417,12 @@ impl AppPreferences {
         } else if trimmed_shortcut.len() != self.global_quick_ask_shortcut.len() {
             self.global_quick_ask_shortcut = trimmed_shortcut.to_owned();
         }
+        self.response_header_timeout_secs = self.response_header_timeout_secs.clamp(
+            MIN_RESPONSE_HEADER_TIMEOUT_SECS,
+            MAX_RESPONSE_HEADER_TIMEOUT_SECS,
+        );
         self.knowledge_embeddings.sanitize();
+        self.web_search.sanitize();
 
         let mut deduped = Vec::with_capacity(self.always_allow_tools.len());
         for raw in std::mem::take(&mut self.always_allow_tools) {
@@ -304,6 +434,9 @@ impl AppPreferences {
             }
         }
         self.always_allow_tools = deduped;
+        let listed_tools = &self.always_allow_tools;
+        self.always_allow_schema_fingerprints
+            .retain(|key, _| listed_tools.contains(key));
     }
 }
 
@@ -316,18 +449,40 @@ pub struct KnowledgeFolderSummary {
     pub enabled: bool,
     pub doc_count: u64,
     pub chunk_count: u64,
+    /// Chunks with a semantic vector for the configured embedding model, or
+    /// `None` when semantic embeddings are not configured.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub semantic_chunk_count: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_indexed_at: Option<DateTime<Utc>>,
 }
 
-/// Single retrieved knowledge passage citation attached to an assistant turn.
+/// A folder the user dropped or pasted, waiting for them to confirm that it may
+/// be registered as a knowledge source and indexed.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnowledgeFolderProposal {
+    /// Canonical folder path to pass to [`AppCommand::AddKnowledgeFolder`].
+    pub path: String,
+    pub name: String,
+    /// Upper bound on the files that indexing would cover.
+    pub file_count: usize,
+    /// `true` when the folder reached the per-folder file limit, so any further
+    /// files would be left out.
+    pub file_limit_reached: bool,
+}
+
+/// Single knowledge passage or web page citation attached to an assistant turn.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct KnowledgeCitation {
     /// 1-indexed citation number (`[1]`, `[2]`, …).
     pub citation_index: usize,
     /// Owning knowledge folder identifier.
     pub folder_id: String,
-    /// Forward-slash-normalized path relative to the knowledge folder root.
+    /// Display name of the owning knowledge folder, or `Web` for web citations.
+    #[serde(default)]
+    pub folder_name: String,
+    /// Forward-slash-normalized path relative to the knowledge folder root, or
+    /// the page title for web citations.
     pub relative_path: String,
     /// 1-indexed inclusive starting line number.
     pub start_line: usize,
@@ -337,6 +492,9 @@ pub struct KnowledgeCitation {
     pub excerpt: String,
     /// Combined hybrid retrieval score (higher is more relevant).
     pub score: f32,
+    /// Source page for web citations; `None` for local knowledge passages.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
 }
 
 /// Outcome of a manual opt-in release update check.
@@ -466,6 +624,11 @@ pub enum AppCommand {
     /// Appends a user message and initiates streaming assistant generation.
     SendMessage {
         conversation_id: ConversationId,
+        /// Optional explicit parent message to branch or reply from.
+        ///
+        /// When `None`, the engine appends to the conversation's active leaf at execution
+        /// time so queued branch mutations (such as [`AppCommand::CompactBranch`] or
+        /// [`AppCommand::SwitchBranch`]) take effect first.
         parent_id: Option<MessageId>,
         content: String,
         attachments: Vec<Attachment>,
@@ -497,7 +660,8 @@ pub enum AppCommand {
         params: ModelParams,
         use_knowledge: bool,
     },
-    /// Cancels an active generation stream.
+    /// Cancels an active generation stream or, if the conversation has none, its in-flight
+    /// branch compaction and title regeneration.
     StopGeneration {
         conversation_id: ConversationId,
         message_id: Option<MessageId>,
@@ -516,6 +680,7 @@ pub enum AppCommand {
     },
     /// Streams an ephemeral Quick Ask response in place inside the Quick Ask overlay.
     RunQuickAsk {
+        window_id: WindowId,
         request_id: u64,
         prompt: String,
         provider_id: Option<ProviderId>,
@@ -523,19 +688,44 @@ pub enum AppCommand {
         model_id: String,
         params: ModelParams,
     },
-    /// Cancels the active in-place Quick Ask stream, if any.
-    CancelQuickAsk { request_id: Option<u64> },
+    /// Cancels `window_id`'s active in-place Quick Ask stream, if any. Other windows'
+    /// streams are never affected, even when `request_id` is `None`.
+    CancelQuickAsk {
+        window_id: WindowId,
+        request_id: Option<u64>,
+    },
     /// Promotes a Quick Ask (or Arena) exchange into a full persisted conversation.
+    ///
+    /// Also cancels `window_id`'s own in-flight Quick Ask stream, if any.
     PromoteQuickAsk {
+        window_id: WindowId,
+        /// Optional pre-allocated conversation ID so the initiating window can
+        /// correlate the resulting `ConversationLoaded` event without hijacking
+        /// other open windows.
+        conversation_id: Option<ConversationId>,
         prompt: String,
         response: String,
+        /// Final status of `response`, stored with it. `None` with an empty
+        /// `response` means the prompt was never answered, so the engine asks it.
+        response_status: Option<MessageStatus>,
+        /// Text the user typed after asking. It is stored with the conversation and comes back
+        /// as [`CoreEvent::ComposerDraftLoaded`] when that conversation is selected.
+        unsent_draft: Option<String>,
         provider: ProviderKind,
         model_id: String,
         usage: Option<TokenUsage>,
         latency: Option<ResponseLatency>,
     },
-    /// Executes an FTS5 full-text search across stored conversations.
-    SearchConversations { query: String, limit: usize },
+    /// Executes an FTS5 full-text search across stored conversations, scoped
+    /// to the originating window and monotonic per-window request sequence.
+    SearchConversations {
+        window_id: WindowId,
+        request_seq: u64,
+        query: String,
+        limit: usize,
+    },
+    /// Forgets the stored draft of a conversation, once a composer holds its text.
+    ClearComposerDraft { conversation_id: ConversationId },
     /// Loads and selects a conversation tree for display.
     SelectConversation { conversation_id: ConversationId },
     /// Creates a new empty conversation.
@@ -543,6 +733,9 @@ pub enum AppCommand {
         title: Option<String>,
         folder_id: Option<FolderId>,
         preset_id: Option<PresetId>,
+        /// Optional per-request correlation token echoed in
+        /// [`CoreEvent::ConversationCreated`] or [`CoreEvent::ConversationCreateFailed`].
+        request_id: Option<u64>,
     },
     /// Renames a conversation.
     RenameConversation {
@@ -551,6 +744,9 @@ pub enum AppCommand {
     },
     /// Permanently deletes a conversation and all of its branches.
     DeleteConversation { conversation_id: ConversationId },
+    /// Counts the branches of a conversation without loading it, so the delete confirmation can
+    /// say what would be lost. Answered by [`CoreEvent::ConversationBranchesCounted`].
+    CountConversationBranches { conversation_id: ConversationId },
     /// Pins or unpins a conversation at the top of the sidebar.
     PinConversation {
         conversation_id: ConversationId,
@@ -575,6 +771,15 @@ pub enum AppCommand {
     },
     /// Activates the branch containing `message_id` directly (e.g. from the inspector tree map).
     SelectBranchNode {
+        conversation_id: ConversationId,
+        message_id: MessageId,
+    },
+    /// Brings `message_id` onto the active path so it can be shown (e.g. an opened search hit).
+    ///
+    /// Like [`AppCommand::SelectBranchNode`], this keeps a streaming reply running. Unlike it,
+    /// this leaves the active leaf alone when `message_id` is already on the active path, and
+    /// gives way to a newer selection.
+    RevealMessage {
         conversation_id: ConversationId,
         message_id: MessageId,
     },
@@ -627,13 +832,28 @@ pub enum AppCommand {
         provider: ProviderKind,
         account: String,
     },
+    /// Stores a web search backend API key in the secret store (OS keychain, or memory for this session when it is unavailable).
+    SaveWebSearchKey {
+        backend: WebSearchBackend,
+        api_key: SecretKey,
+    },
+    /// Removes a web search backend API key from the OS keychain.
+    DeleteWebSearchKey { backend: WebSearchBackend },
     /// Exports a conversation to Markdown or JSON on disk.
     ExportConversation {
         conversation_id: ConversationId,
         format: ExportFormat,
         destination_path: String,
+        /// Replaces an existing file at `destination_path`. Set this only after the user
+        /// confirmed replacing that exact file, for example in a native save dialog.
+        ///
+        /// Otherwise, and always when the path is not absolute, an existing file is kept
+        /// and the export gets a numbered name such as `name (2).md`.
+        overwrite_existing: bool,
     },
     /// Exports an artifact revision's raw content to a file on disk off the UI thread.
+    ///
+    /// Never replaces an existing file: a taken name gets a number instead.
     ExportArtifact { filename: String, content: String },
     /// Imports a ChatGPT `conversations.json` archive into the local SQLite database.
     ImportChatGpt { source_path: String },
@@ -641,6 +861,10 @@ pub enum AppCommand {
     ImportAuto { source_path: String },
     /// Imports MCP servers and/or provider configs from an external app/IDE JSON file.
     ImportExternalConfig { source_path: String },
+    /// Imports an external app's config from its default location on this platform.
+    ///
+    /// The engine resolves the path because it depends on environment variables.
+    ImportDefaultExternalConfig { app: ExternalAppKind },
     /// Concurrently probes local loopback inference runtimes (Ollama, LM Studio, vLLM, etc.).
     DiscoverLocalRuntimes,
     /// Registers and indexes a local folder into the offline knowledge base.
@@ -651,12 +875,22 @@ pub enum AppCommand {
     ToggleKnowledgeFolder { folder_id: String, enabled: bool },
     /// Incrementally re-indexes an existing knowledge folder.
     ReindexKnowledgeFolder { folder_id: String },
-    /// Ingests local files (text, code, Markdown, PDF, images) or indexes dropped
-    /// folders off-thread, emitting [`CoreEvent::ContextAttachmentReady`].
-    AttachFiles { paths: Vec<String> },
+    /// Sends one test request to a semantic embeddings endpoint and reports the
+    /// vector dimensions or the error via [`CoreEvent::Notification`].
+    TestKnowledgeEmbeddings { config: KnowledgeEmbeddingConfig },
+    /// Ingests local files (text, code, Markdown, PDF, images) off-thread, emitting
+    /// [`CoreEvent::ContextAttachmentReady`] or [`CoreEvent::ContextAttachmentFailed`]
+    /// scoped to the originating window. A folder is only inspected and
+    /// proposed through [`CoreEvent::KnowledgeFolderProposed`]; it is registered
+    /// and indexed only by a later [`AppCommand::AddKnowledgeFolder`].
+    AttachFiles {
+        window_id: WindowId,
+        paths: Vec<String>,
+    },
     /// Fetches and extracts readable text from a public URL off-thread with SSRF
-    /// validation and a 512 KiB cap, emitting [`CoreEvent::ContextAttachmentReady`].
-    FetchUrlContext { url: String },
+    /// validation and a 512 KiB cap, emitting [`CoreEvent::ContextAttachmentReady`] or
+    /// [`CoreEvent::ContextAttachmentFailed`] scoped to the originating window.
+    FetchUrlContext { window_id: WindowId, url: String },
     /// Queries indexed local knowledge folders live for `@knowledge` composer autocomplete.
     SearchKnowledgePreview {
         query: String,
@@ -669,6 +903,9 @@ pub enum AppCommand {
     CheckForUpdates,
     /// Persists user workspace preferences under `ui.preferences.v1`.
     SavePreferences { preferences: AppPreferences },
+    /// Records that the user dismissed the startup notice `id`, so that it is not
+    /// shown again.
+    AcknowledgeStartupNotice { id: String },
     /// Activates an assistant preset for the current workspace context.
     SelectPreset { preset_id: PresetId },
     /// Creates or updates a custom assistant preset.
@@ -692,6 +929,32 @@ pub enum AppCommand {
     SetMcpServerEnabled { server_id: String, enabled: bool },
     /// Removes an MCP server definition.
     DeleteMcpServer { server_id: String },
+    /// Expands a prompt offered by an MCP server, emitting
+    /// [`CoreEvent::McpContextReady`] or [`CoreEvent::McpContextFailed`].
+    GetMcpPrompt {
+        request_id: McpRequestId,
+        server_id: String,
+        name: String,
+        arguments: BTreeMap<String, String>,
+    },
+    /// Reads a resource from an MCP server, emitting
+    /// [`CoreEvent::McpContextReady`] or [`CoreEvent::McpContextFailed`].
+    ReadMcpResource {
+        request_id: McpRequestId,
+        server_id: String,
+        uri: String,
+    },
+    /// Asks an MCP server for argument suggestions, emitting
+    /// [`CoreEvent::McpCompletionsReady`].
+    CompleteMcpArgument {
+        request_id: McpRequestId,
+        server_id: String,
+        reference: McpCompletionRef,
+        argument_name: String,
+        value: String,
+        /// Other arguments that already have a value.
+        context: BTreeMap<String, String>,
+    },
     /// Parses and imports a Zed theme JSON document.
     ImportZedTheme { json: String },
     /// Requests a refreshed workspace cost analytics summary for the given period.
@@ -704,6 +967,11 @@ pub enum AppCommand {
     SyncWindowState,
     /// Non-destructively summarizes and compacts the active conversation branch into
     /// a clean continuation branch (preserving 100% of original messages in SQLite).
+    ///
+    /// Fails with [`CoreEvent::BranchCompactionFailed`] while the conversation has a reply in
+    /// progress. Turns submitted while compaction runs start once it has finished, failed or
+    /// been stopped, and branch switches requested after such a turn wait with it. Other
+    /// commands are not delayed.
     CompactBranch {
         conversation_id: ConversationId,
         pivot_message_id: Option<MessageId>,
@@ -735,8 +1003,26 @@ pub enum CoreEvent {
         conversations: Vec<ConversationSummary>,
         folders: Vec<Folder>,
     },
-    /// Full conversation tree loaded in response to selection or creation.
+    /// Full conversation tree loaded in response to selection, fork, import, or bootstrap.
     ConversationLoaded { tree: Box<ConversationTree> },
+    /// Newly persisted conversation tree emitted in response to [`AppCommand::CreateConversation`].
+    ConversationCreated {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<u64>,
+        tree: Box<ConversationTree>,
+    },
+    /// Creation failure emitted in response to [`AppCommand::CreateConversation`].
+    ConversationCreateFailed {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        request_id: Option<u64>,
+        error: String,
+    },
+    /// The selected conversation has a stored unsent draft. It stays stored until
+    /// [`AppCommand::ClearComposerDraft`], so a window that does not show it loses nothing.
+    ComposerDraftLoaded {
+        conversation_id: ConversationId,
+        text: String,
+    },
     /// Conversation metadata (title, pin state, active leaf, timestamp) changed.
     ConversationUpdated { conversation: Conversation },
     /// Incremental sidebar upsert for a single conversation summary.
@@ -747,8 +1033,19 @@ pub enum CoreEvent {
     ConversationSummaryUpdated { summary: ConversationSummary },
     /// A conversation was removed from storage.
     ConversationDeleted { conversation_id: ConversationId },
+    /// Answer to [`AppCommand::CountConversationBranches`].
+    ConversationBranchesCounted {
+        conversation_id: ConversationId,
+        branch_count: usize,
+    },
     /// A new message node was inserted into the active or background conversation.
     MessageAdded {
+        conversation_id: ConversationId,
+        message: Box<Message>,
+    },
+    /// A new message node was saved on a branch that is not open. The open branch and its scroll
+    /// position stay as they are.
+    InactiveMessageAdded {
         conversation_id: ConversationId,
         message: Box<Message>,
     },
@@ -798,19 +1095,30 @@ pub enum CoreEvent {
     },
     /// Incremental streamed text delta for an in-place Quick Ask request.
     QuickAskDelta {
+        window_id: WindowId,
         request_id: u64,
         text_delta: String,
         reasoning_delta: Option<String>,
     },
     /// An in-place Quick Ask stream finished (completed or cancelled).
     QuickAskCompleted {
+        window_id: WindowId,
         request_id: u64,
         usage: Option<TokenUsage>,
         latency: Option<ResponseLatency>,
         status: MessageStatus,
     },
     /// An in-place Quick Ask stream failed with an actionable, secret-free error message.
-    QuickAskError { request_id: u64, error: String },
+    QuickAskError {
+        window_id: WindowId,
+        request_id: u64,
+        error: String,
+    },
+    /// The save asked for by [`AppCommand::PromoteQuickAsk`] failed, and nothing was stored.
+    QuickAskPromotionFailed {
+        conversation_id: ConversationId,
+        error: String,
+    },
     /// A global hotkey or external trigger requested opening and focusing Quick Ask.
     QuickAskTriggered,
     /// An MCP tool call requires explicit user approval before execution.
@@ -833,12 +1141,45 @@ pub enum CoreEvent {
         servers: Vec<(McpServerConfig, McpServerStatus)>,
         tools: Vec<McpToolSpec>,
     },
-    /// Full-text search hits returned along with server-side query latency.
+    /// Prompts and resources offered by connected MCP servers updated.
+    McpCatalogUpdated { catalog: McpCatalog },
+    /// An MCP prompt or resource is ready for the composer that requested it.
+    ///
+    /// Text is already size-capped and labelled as external content.
+    McpContextReady {
+        request_id: McpRequestId,
+        /// Prompt text to insert into the composer draft.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        composer_text: Option<String>,
+        attachments: Vec<Attachment>,
+        /// Parts that could not be attached, with secret-free reasons.
+        #[serde(default)]
+        warnings: Vec<String>,
+    },
+    /// An MCP prompt or resource request failed with a secret-free message.
+    McpContextFailed {
+        request_id: McpRequestId,
+        error: String,
+    },
+    /// Suggestions for an MCP argument (empty when the server has none).
+    McpCompletionsReady {
+        request_id: McpRequestId,
+        values: Vec<String>,
+    },
+    /// Full-text search hits returned along with server-side query latency,
+    /// scoped to the originating window and request sequence.
     SearchResults {
+        window_id: WindowId,
+        request_seq: u64,
         query: String,
         hits: Vec<SearchHit>,
         elapsed_ms: u64,
     },
+    /// Conversation search started or stopped covering every stored message.
+    ///
+    /// `SearchResults` that can miss messages always follow a status other than
+    /// [`SearchIndexStatus::Ready`] and are never sent after `Ready`.
+    SearchIndexStatusChanged { status: SearchIndexStatus },
     /// Available model catalog updated for a provider.
     ModelsUpdated {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -846,12 +1187,22 @@ pub enum CoreEvent {
         provider: ProviderKind,
         models: Vec<ModelInfo>,
     },
+    /// Image support that providers reported for their models before this session.
+    ///
+    /// Model lists are not kept across restarts, so this covers a provider until its list is
+    /// loaded again. Replaces everything sent earlier.
+    ModelVisionSupportLoaded {
+        support: HashMap<ProviderId, ModelVisionSupport>,
+    },
     /// Configured providers and which providers have a saved keychain or env credential.
     ProvidersUpdated {
         providers: Vec<ProviderConfig>,
         configured_keys: Vec<ProviderKind>,
         #[serde(default)]
         configured_provider_ids: Vec<ProviderId>,
+        /// Providers whose key is held in memory only. See [`crate::SecretStore::is_session_only`].
+        #[serde(default)]
+        session_only_provider_ids: Vec<ProviderId>,
     },
     /// Assistant presets updated.
     PresetsUpdated {
@@ -866,14 +1217,35 @@ pub enum CoreEvent {
     KnowledgeFoldersUpdated {
         folders: Vec<KnowledgeFolderSummary>,
     },
+    /// A dropped or pasted folder needs the user's confirmation. Nothing has been
+    /// registered or indexed yet.
+    KnowledgeFolderProposed {
+        window_id: WindowId,
+        proposal: KnowledgeFolderProposal,
+    },
     /// A knowledge folder finished incremental indexing.
     KnowledgeFolderIndexed {
         folder_id: String,
         files_indexed: usize,
         chunks_indexed: usize,
+        /// Chunks stored with a new semantic vector in this run.
+        #[serde(default)]
+        semantic_chunks_embedded: usize,
+        /// Chunks still lacking a semantic vector after this run tried to embed them.
+        #[serde(default)]
+        semantic_chunks_failed: usize,
         elapsed_ms: u64,
     },
-    /// Retrieved local knowledge citations attached to an assistant message.
+    /// Search backends that currently have a stored API key.
+    WebSearchKeysUpdated {
+        configured: Vec<WebSearchBackend>,
+        /// The configured ones whose key is held in memory only. See
+        /// [`crate::SecretStore::is_session_only`].
+        #[serde(default)]
+        session_only: Vec<WebSearchBackend>,
+    },
+    /// Complete list of knowledge and web citations for an assistant message,
+    /// replacing any list sent earlier for the same message.
     KnowledgeCitationsLoaded {
         conversation_id: ConversationId,
         message_id: MessageId,
@@ -887,13 +1259,21 @@ pub enum CoreEvent {
     /// Indexed files across local knowledge folders for `@file` composer autocomplete.
     IndexedFilesLoaded { files: Vec<IndexedFileEntry> },
     /// An off-thread file ingestion or `@url` fetch produced a ready composer attachment.
+    ///
+    /// Events are broadcast to every window. Only the window named by `window_id` may
+    /// attach the content; otherwise it could be sent from an unrelated conversation.
     ContextAttachmentReady {
+        window_id: WindowId,
         attachment: Attachment,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source_url: Option<String>,
     },
     /// An off-thread file ingestion or `@url` fetch failed cleanly without blocking the UI.
+    ///
+    /// The window named by `window_id` shows the warning toast itself, because a
+    /// [`CoreEvent::Notification`] would appear in every window.
     ContextAttachmentFailed {
+        window_id: WindowId,
         label: String,
         error: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -920,7 +1300,7 @@ pub enum CoreEvent {
         #[serde(default)]
         period: CostPeriod,
         summary: CostSummary,
-        /// Rolling 30-day ("This month") spend summary used by the sidebar
+        /// Calendar-month ("This month") spend summary used by the sidebar
         /// meter so it stays independent of the Settings period chip.
         #[serde(default, skip_serializing_if = "Option::is_none")]
         monthly_summary: Option<CostSummary>,
@@ -955,6 +1335,13 @@ pub enum CoreEvent {
     },
     /// User-facing status toast notification.
     Notification {
+        level: NotificationLevel,
+        title: String,
+        message: String,
+    },
+    /// A toast for one window. [`CoreEvent::Notification`] appears in every window.
+    WindowNotification {
+        window_id: WindowId,
         level: NotificationLevel,
         title: String,
         message: String,

@@ -19,7 +19,7 @@ use shale_bench::{
 
 use shale_core::{
     AppCommand, ArenaTarget, CoreEvent, CostPeriod, ExportFormat, MessageStatus, ModelParams,
-    NotificationLevel, ProviderConfig, ProviderKind, SecretKey, ToolApprovalState,
+    NotificationLevel, ProviderConfig, ProviderKind, SecretKey, ToolApprovalState, WindowId,
 };
 
 use shale_store::{MemorySecretStore, Store};
@@ -31,6 +31,8 @@ mod cancellation;
 mod chat_and_branching;
 mod helpers;
 mod multi_window;
+mod safety_stop;
 mod tool_cancellation;
 mod tool_guards;
 mod tool_limits_and_cost;
+mod usage_ledger;

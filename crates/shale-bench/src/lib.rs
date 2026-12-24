@@ -4,6 +4,7 @@
 
 pub mod budgets;
 pub mod compare;
+pub mod engine_soak;
 pub mod hardware;
 pub mod knowledge;
 pub mod mock_server;
@@ -13,7 +14,10 @@ pub mod soak;
 pub mod stats;
 pub mod ui_gates;
 
-pub use budgets::{CiBudgets, DesktopBudgets, GateMeasurement, GateStatus};
+pub use budgets::{
+    CiBudgets, DEFAULT_SOAK_MAX_RSS_GROWTH_MIB, DEFAULT_SOAK_MAX_RSS_GROWTH_PCT,
+    DEFAULT_SOAK_MAX_WAL_MIB, DesktopBudgets, GateMeasurement, GateStatus,
+};
 pub use compare::{
     AppComparisonSummary, AppTargetSpec, COMPARE_CSV_HEADER, CacheDropOutcome, CacheDropPolicy,
     CompareConfig, CompareDataset, CompareReport, CompareRunMode, CompareRunRow,
@@ -21,13 +25,17 @@ pub use compare::{
     attempt_drop_os_page_cache, build_isolated_launch_spec, candidate_paths_for_platform,
     format_compare_csv, format_compare_markdown, run_comparison,
 };
+pub use engine_soak::{
+    EngineRegistryCounts, EngineSoakConfig, EngineSoakEvaluation, EngineSoakReport,
+    EngineSoakSample, EngineSoakWorkload, MIN_ENGINE_SOAK_WARMUP, format_engine_soak_json,
+    format_engine_soak_markdown, run_engine_soak,
+};
 pub use hardware::{
-    HardwareInfo, ProcessTreeMemory, WindowsHardwareFields, collect_process_tree_pids,
-    current_process_rss_bytes, has_display_server, is_software_rasterizer_env,
-    parse_proc_stat_cpu_ticks, parse_ps_cputime_secs, parse_windows_hardware_kv,
-    parse_windows_process_cpu_table, parse_windows_process_table, parse_windows_working_set_kb,
-    read_self_pss_kb, read_self_rss_kb, sample_process_tree_cpu_secs, sample_process_tree_memory,
-    terminate_process_tree,
+    HardwareInfo, ProcessTreeMemory, WindowsHardwareFields, current_process_rss_bytes,
+    has_display_server, is_software_rasterizer_env, parse_proc_stat_cpu_ticks,
+    parse_ps_cputime_secs, parse_windows_hardware_kv, parse_windows_process_cpu_table,
+    parse_windows_process_table, parse_windows_working_set_kb, read_self_pss_kb, read_self_rss_kb,
+    sample_process_tree_cpu_secs, sample_process_tree_memory, terminate_process_tree,
 };
 pub use knowledge::{
     DEFAULT_KNOWLEDGE_BENCH_QUERIES, DEFAULT_KNOWLEDGE_DOC_COUNT, DEFAULT_KNOWLEDGE_TOP_K,
@@ -52,13 +60,12 @@ pub use seed::{
     seed_sqlite_database,
 };
 pub use soak::{
-    DEFAULT_SOAK_CYCLES, DEFAULT_SOAK_MAX_RSS_GROWTH_MIB, DEFAULT_SOAK_MAX_RSS_GROWTH_PCT,
-    DEFAULT_SOAK_MAX_WAL_MIB, DEFAULT_SOAK_WARMUP, SoakBudgetEvaluation, SoakConfig, SoakReport,
+    DEFAULT_SOAK_CYCLES, DEFAULT_SOAK_WARMUP, SoakBudgetEvaluation, SoakConfig, SoakReport,
     SoakSample, SoakWorkloadStats, format_soak_json, format_soak_markdown, linear_regression_slope,
     run_soak_benchmark,
 };
 pub use stats::{SummaryStats, csv_escape, percentile_sorted};
 pub use ui_gates::{
-    AppRuntimeGateOptions, bench_app_runtime_gates, bench_app_runtime_gates_with_binary,
-    bench_headless_ui_gates,
+    AppRuntimeGateOptions, ChatSwitchRssProbeResult, bench_app_runtime_gates,
+    bench_app_runtime_gates_with_binary, bench_headless_ui_gates, run_chat_switch_rss_probe,
 };

@@ -217,10 +217,11 @@ async fn cached_tree_eliminates_reloads_across_send_branch_edit_regenerate_fork_
             title: Some("New Chat".into()),
             folder_id: None,
             preset_id: None,
+            request_id: None,
         })
         .expect("create conversation");
     let created_tree = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
-        CoreEvent::ConversationLoaded { tree } => Some(*tree),
+        CoreEvent::ConversationCreated { tree, .. } => Some(*tree),
         _ => None,
     })
     .await;
@@ -497,6 +498,7 @@ async fn cached_tree_eliminates_reloads_across_send_branch_edit_regenerate_fork_
             conversation_id: conv_id,
             format: ExportFormat::Json,
             destination_path: "cached-export.json".into(),
+            overwrite_existing: false,
         })
         .expect("export");
     recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
@@ -568,10 +570,11 @@ async fn tree_cache_invalidation_on_delete_folder_delete_and_import() {
             title: Some("Folder Chat".into()),
             folder_id: Some(folder_id),
             preset_id: None,
+            request_id: None,
         })
         .expect("create conv");
     let conv_tree = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
-        CoreEvent::ConversationLoaded { tree } => Some(*tree),
+        CoreEvent::ConversationCreated { tree, .. } => Some(*tree),
         _ => None,
     })
     .await;
@@ -721,10 +724,11 @@ async fn immediate_followup_send_after_stream_finished_preserves_complete_status
             title: Some("Rapid Turns".into()),
             folder_id: None,
             preset_id: None,
+            request_id: None,
         })
         .expect("create conversation");
     let created = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
-        CoreEvent::ConversationLoaded { tree } => Some(*tree),
+        CoreEvent::ConversationCreated { tree, .. } => Some(*tree),
         _ => None,
     })
     .await;

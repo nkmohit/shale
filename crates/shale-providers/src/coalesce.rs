@@ -13,8 +13,11 @@ use std::time::{Duration, Instant};
 use futures::{Stream, StreamExt};
 use serde_json::Value;
 use shale_core::provider::{
-    ModelPricing, ProviderKind, ResponseLatency, TokenUsage, estimate_cost_for_model,
+    ModelPricing, ProviderKind, ResponseLatency, TokenUsage, default_model_pricing,
+    estimate_cost_for_model,
 };
+use shale_core::throughput::GenerationMeter;
+use shale_core::web_search::WebSearchResult;
 
 use crate::error::ProviderError;
 use crate::traits::{FinishReason, PartStream, StreamPart};
@@ -94,6 +97,9 @@ pub struct StreamSummary {
 /// Output items produced by [`coalesce_stream`].
 #[derive(Debug, Clone, PartialEq)]
 pub enum CoalescedEvent {
+    /// The first token arrived, but its text is still held back
+    /// (see [`StreamPart::OutputStarted`]).
+    OutputStarted,
     /// A coalesced batch of text and/or reasoning deltas.
     Delta(CoalescedDelta),
     /// A complete tool call (flushed immediately after any preceding text).
@@ -102,6 +108,13 @@ pub enum CoalescedEvent {
         name: String,
         arguments: Value,
         provider_state: Option<Value>,
+    },
+    /// A web page cited by the provider's own server-side search.
+    WebCitation(WebSearchResult),
+    /// Turn-scoped replay metadata, see [`StreamPart::ReplayState`].
+    ReplayState {
+        provider_call_id: String,
+        state: Value,
     },
     /// Token usage update (flushed immediately after any preceding text).
     Usage(TokenUsage),
@@ -121,6 +134,7 @@ struct CoalesceState {
     timer: Pin<Box<tokio::time::Sleep>>,
     timer_active: bool,
     ttft_ms: Option<u64>,
+    generation: GenerationMeter,
     last_usage: Option<TokenUsage>,
     ready: VecDeque<Result<CoalescedEvent, ProviderError>>,
     done: bool,
@@ -131,10 +145,21 @@ impl CoalesceState {
         !self.pending_text.is_empty() || !self.pending_reasoning.is_empty()
     }
 
-    fn record_first_token(&mut self) {
-        if self.ttft_ms.is_none() {
-            self.ttft_ms = Some(self.config.started_at.elapsed().as_millis() as u64);
-        }
+    fn elapsed_ms(&self) -> u64 {
+        self.config.started_at.elapsed().as_millis() as u64
+    }
+
+    fn record_delta(&mut self, has_text: bool, has_reasoning: bool) {
+        let now_ms = self.elapsed_ms();
+        self.ttft_ms.get_or_insert(now_ms);
+        self.generation
+            .record_delta(now_ms, has_text, has_reasoning);
+    }
+
+    fn record_tool_call(&mut self) {
+        let now_ms = self.elapsed_ms();
+        self.ttft_ms.get_or_insert(now_ms);
+        self.generation.record_tool_call(now_ms);
     }
 
     fn flush_pending(&mut self) {
@@ -180,16 +205,23 @@ impl CoalesceState {
 
     fn handle_item(&mut self, item: Option<Result<StreamPart, ProviderError>>) {
         match item {
+            Some(Ok(StreamPart::OutputStarted)) => {
+                let now_ms = self.elapsed_ms();
+                self.ttft_ms.get_or_insert(now_ms);
+                self.generation.record_output_started(now_ms);
+                self.flush_pending();
+                self.ready.push_back(Ok(CoalescedEvent::OutputStarted));
+            }
             Some(Ok(StreamPart::Text(s))) => {
                 if !s.is_empty() {
-                    self.record_first_token();
+                    self.record_delta(true, false);
                     self.pending_text.push_str(&s);
                     self.arm_timer_if_needed();
                 }
             }
             Some(Ok(StreamPart::Reasoning(s))) => {
                 if !s.is_empty() {
-                    self.record_first_token();
+                    self.record_delta(false, true);
                     self.pending_reasoning.push_str(&s);
                     self.arm_timer_if_needed();
                 }
@@ -200,13 +232,28 @@ impl CoalesceState {
                 arguments,
                 provider_state,
             })) => {
-                self.record_first_token();
+                self.record_tool_call();
                 self.flush_pending();
                 self.ready.push_back(Ok(CoalescedEvent::ToolCall {
                     provider_call_id,
                     name,
                     arguments,
                     provider_state,
+                }));
+            }
+            Some(Ok(StreamPart::WebCitation(citation))) => {
+                self.flush_pending();
+                self.ready
+                    .push_back(Ok(CoalescedEvent::WebCitation(citation)));
+            }
+            Some(Ok(StreamPart::ReplayState {
+                provider_call_id,
+                state,
+            })) => {
+                self.flush_pending();
+                self.ready.push_back(Ok(CoalescedEvent::ReplayState {
+                    provider_call_id,
+                    state,
                 }));
             }
             Some(Ok(StreamPart::Usage(usage))) => {
@@ -216,10 +263,10 @@ impl CoalesceState {
             }
             Some(Ok(StreamPart::Finish(reason))) => {
                 self.flush_pending();
-                let total_ms = self.config.started_at.elapsed().as_millis() as u64;
+                let total_ms = self.elapsed_ms();
                 let ttft_ms = self.ttft_ms.unwrap_or(total_ms).min(total_ms);
-                let output_tokens = self.last_usage.map_or(0, |u| u.output_tokens);
-                let latency = ResponseLatency::from_metrics(ttft_ms, total_ms, output_tokens);
+                let generation = self.last_usage.and_then(|u| self.generation.sample(&u));
+                let latency = ResponseLatency::from_generation(ttft_ms, total_ms, generation);
                 let cost_usd = self.estimate_cost(self.last_usage);
                 self.ready
                     .push_back(Ok(CoalescedEvent::Finished(StreamSummary {
@@ -245,7 +292,12 @@ impl CoalesceState {
 
 /// Wraps a [`PartStream`] in a frame-coalescing batcher that computes exact
 /// [`ResponseLatency`] and `cost_usd`.
-pub fn coalesce_stream(inner: PartStream, config: CoalesceConfig) -> CoalescedStream {
+pub fn coalesce_stream(inner: PartStream, mut config: CoalesceConfig) -> CoalescedStream {
+    // Fix the rates when the request starts, so a price change during a long stream does
+    // not apply to a request made before it.
+    if config.pricing.is_none() && !config.provider_kind.is_local() {
+        config.pricing = default_model_pricing(&config.model_id);
+    }
     let state = CoalesceState {
         inner,
         config,
@@ -254,6 +306,7 @@ pub fn coalesce_stream(inner: PartStream, config: CoalesceConfig) -> CoalescedSt
         timer: Box::pin(tokio::time::sleep(Duration::ZERO)),
         timer_active: false,
         ttft_ms: None,
+        generation: GenerationMeter::default(),
         last_usage: None,
         ready: VecDeque::new(),
         done: false,
@@ -339,10 +392,86 @@ mod tests {
                 // gpt-4.1: $2/1M input + $8/1M output => 0.002 + 0.004 = 0.006
                 let cost = summary.cost_usd.unwrap();
                 assert!((cost - 0.006).abs() < 1e-9, "cost={cost}");
-                assert!(summary.latency.tokens_per_sec > 0.0);
+                // Everything arrived at once, so there is no generation time to measure.
+                assert_eq!(summary.latency.measured_tokens_per_sec(), None);
                 assert!(summary.latency.ttft_ms <= summary.latency.total_ms);
             }
             other => panic!("unexpected: {other:?}"),
         }
+    }
+
+    #[tokio::test]
+    async fn hidden_reasoning_does_not_inflate_throughput() {
+        // 4,000 hidden reasoning tokens, then 20 visible ones over at least 200 ms.
+        let parts = futures::stream::iter(0..5).then(|i| async move {
+            if i > 0 {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+            Ok(StreamPart::Text(format!("part {i} ")))
+        });
+        let tail = futures::stream::iter(vec![
+            Ok(StreamPart::Usage(TokenUsage {
+                output_tokens: 4_020,
+                reasoning_tokens: 4_000,
+                ..TokenUsage::default()
+            })),
+            Ok(StreamPart::Finish(FinishReason::Stop)),
+        ]);
+        let events: Vec<_> = coalesce_stream(
+            Box::pin(parts.chain(tail)),
+            CoalesceConfig::new(ProviderKind::OpenAi, "o4-mini"),
+        )
+        .collect()
+        .await;
+        let Some(Ok(CoalescedEvent::Finished(summary))) = events.last() else {
+            panic!("expected a summary, got {events:?}");
+        };
+        // A slow machine can only lower the rate below 20 tokens / 200 ms.
+        let rate = summary
+            .latency
+            .measured_tokens_per_sec()
+            .expect("streamed text has a rate");
+        assert!(rate <= 100.0, "rate={rate}");
+    }
+
+    /// Text held back until a `</think>` must not make the response look slow to
+    /// start and then impossibly fast.
+    #[tokio::test]
+    async fn held_back_output_is_timed_from_its_first_token() {
+        let hold = Duration::from_millis(200);
+        let stream: PartStream = Box::pin(held_reply(hold));
+        let cfg = CoalesceConfig::new(ProviderKind::OpenAiCompatible, "deepseek-r1-0528");
+        let events: Vec<CoalescedEvent> = coalesce_stream(stream, cfg)
+            .map(Result::unwrap)
+            .collect()
+            .await;
+
+        assert_eq!(events[0], CoalescedEvent::OutputStarted);
+        let Some(CoalescedEvent::Finished(summary)) = events.last() else {
+            panic!("missing summary: {events:?}");
+        };
+        let latency = summary.latency;
+        let hold_ms = hold.as_millis() as u64;
+        assert!(latency.total_ms - latency.ttft_ms >= hold_ms, "{latency:?}");
+        // 100 tokens over at least 200 ms.
+        assert!(latency.tokens_per_sec > 0.0, "{latency:?}");
+        assert!(latency.tokens_per_sec <= 500.0, "{latency:?}");
+    }
+
+    fn held_reply(hold: Duration) -> impl Stream<Item = Result<StreamPart, ProviderError>> + Send {
+        let released = futures::stream::once(async move {
+            tokio::time::sleep(hold).await;
+            Ok(StreamPart::Text("Answer".into()))
+        });
+        let usage = TokenUsage {
+            output_tokens: 100,
+            ..TokenUsage::default()
+        };
+        futures::stream::iter([Ok(StreamPart::OutputStarted)])
+            .chain(released)
+            .chain(futures::stream::iter([
+                Ok(StreamPart::Usage(usage)),
+                Ok(StreamPart::Finish(FinishReason::Stop)),
+            ]))
     }
 }

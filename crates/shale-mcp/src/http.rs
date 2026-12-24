@@ -2,30 +2,41 @@
 //!
 //! Every client message is a separate `POST` to a single endpoint. Responses
 //! are either a single JSON body or a `text/event-stream` carrying zero or
-//! more server messages followed by the response to the request.
+//! more server messages followed by the response to the request. Resuming such
+//! a stream, and the standalone `GET` stream for messages that belong to no
+//! request, are implemented in `http_stream`.
 
 use std::fmt;
-use std::io;
-use std::net::{IpAddr, SocketAddr};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use async_trait::async_trait;
 use futures::StreamExt;
-use reqwest::dns::{Addrs, Name, Resolve, Resolving};
+use reqwest::dns::Resolve;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Client, RequestBuilder, Response, StatusCode, Url, redirect};
 use serde_json::Value;
+use shale_core::mcp::strip_redacted_query;
+use shale_net::{
+    DnsProxyGuard, PreflightError, ProxyCheck, SystemDnsResolver, SystemProxySnapshot,
+    authority_has_at, has_control_chars, is_blocked_host, is_loopback_host, proxy_host,
+};
+use tokio::sync::{oneshot, watch};
 
 use crate::error::{McpError, McpResult};
+use crate::http_stream::ServerStreamSlot;
 use crate::jsonrpc::{self, Incoming, RequestId};
-use crate::proxy_dns::{DnsProxyGuard, PreflightError, ProxyCheck, SystemProxySnapshot};
 use crate::transport::{MAX_MESSAGE_BYTES, Transport, TransportEventSender};
+
+pub use shale_net::{DnsPolicy, ValidatingDnsResolver, is_blocked_ip};
 
 const SESSION_HEADER: &str = "mcp-session-id";
 const PROTOCOL_HEADER: &str = "mcp-protocol-version";
-const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+pub(crate) const LAST_EVENT_ID_HEADER: &str = "last-event-id";
+pub(crate) const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DELETE_TIMEOUT: Duration = Duration::from_secs(2);
+/// How long an abandoned `initialize` is awaited to end the session it opens.
+const ABANDONED_INITIALIZE_TIMEOUT: Duration = Duration::from_secs(10);
 const NOTIFY_TIMEOUT: Duration = Duration::from_secs(5);
 const SERVER_REPLY_TIMEOUT: Duration = Duration::from_secs(3);
 const ERROR_BODY_SNIPPET: usize = 512;
@@ -34,120 +45,17 @@ const ERROR_BODY_SNIPPET: usize = 512;
 /// response stream or batch to prevent reply amplification.
 pub const MAX_SERVER_REQUESTS_PER_RESPONSE: usize = 8;
 
+/// How often the reply allowance is renewed on the long-lived server stream,
+/// where regular keep-alive `ping`s must keep being answered.
+const REPLY_BUDGET_WINDOW: Duration = Duration::from_secs(10);
+
+/// Longest SSE event id kept for `Last-Event-ID`.
+const MAX_EVENT_ID_BYTES: usize = 1024;
+
 fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
     mutex
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner())
-}
-
-fn has_control_chars(s: &str) -> bool {
-    s.bytes().any(|b| b < 0x20 || b == 0x7f)
-}
-
-fn authority_has_at(raw: &str) -> bool {
-    let Some((_, rest)) = raw.split_once("://") else {
-        return false;
-    };
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or(rest);
-    authority.contains('@')
-}
-
-fn is_loopback_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => v4.is_loopback(),
-        IpAddr::V6(v6) => {
-            v6.is_loopback() || v6.to_ipv4_mapped().is_some_and(|v4| v4.is_loopback())
-        }
-    }
-}
-
-fn is_loopback_host(url: &Url) -> bool {
-    let Some(host) = url.host_str() else {
-        return false;
-    };
-    let unbracketed = host
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host);
-    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
-        return is_loopback_ip(ip);
-    }
-    let norm = host.trim_end_matches('.').to_ascii_lowercase();
-    norm == "localhost" || norm.ends_with(".localhost")
-}
-
-/// Returns `true` if `ip` belongs to a blocked metadata, link-local,
-/// unspecified, shared/CGNAT, multicast, reserved, or IPv6 transition range.
-#[must_use]
-pub fn is_blocked_ip(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let octets = v4.octets();
-            // 0.0.0.0/8 ("this network"), 169.254.0.0/16 (link-local / IMDS),
-            // 100.64.0.0/10 (RFC 6598 CGNAT / Alibaba Cloud IMDS),
-            // 224.0.0.0/4 (multicast), 240.0.0.0/4 (reserved + broadcast).
-            octets[0] == 0
-                || v4.is_link_local()
-                || (octets[0] == 100 && (octets[1] & 0xc0) == 64)
-                || v4.is_broadcast()
-                || v4.is_multicast()
-                || octets[0] >= 240
-        }
-        IpAddr::V6(v6) => {
-            // Explicitly allow IPv6 loopback (`::1`) before inspecting
-            // `to_ipv4()`, which maps `::1` to `0.0.0.1`.
-            if v6.is_loopback() {
-                return false;
-            }
-            if let Some(v4) = v6.to_ipv4_mapped() {
-                return is_blocked_ip(IpAddr::V4(v4));
-            }
-            // Deprecated IPv4-compatible IPv6 (`::a.b.c.d`, including `::`).
-            if v6.to_ipv4().is_some() {
-                return true;
-            }
-            let segs = v6.segments();
-            // Unspecified (`::`), link-local (`fe80::/10`), multicast (`ff00::/8`),
-            // AWS EC2 IPv6 IMDS/DNS (`fd00:ec2::/32`),
-            // NAT64 (`64:ff9b::/96` and `64:ff9b:1::/48`),
-            // 6to4 (`2002::/16`), Teredo (`2001:0000::/32`).
-            v6.is_unspecified()
-                || (segs[0] & 0xffc0) == 0xfe80
-                || v6.is_multicast()
-                || (segs[0] == 0xfd00 && segs[1] == 0x0ec2)
-                || (segs[0] == 0x0064
-                    && segs[1] == 0xff9b
-                    && segs[2] == 0
-                    && segs[3] == 0
-                    && segs[4] == 0
-                    && segs[5] == 0)
-                || (segs[0] == 0x0064 && segs[1] == 0xff9b && segs[2] == 0x0001)
-                || segs[0] == 0x2002
-                || (segs[0] == 0x2001 && segs[1] == 0x0000)
-        }
-    }
-}
-
-fn is_blocked_host(url: &Url) -> bool {
-    let Some(host) = url.host_str() else {
-        return true;
-    };
-    let unbracketed = host
-        .strip_prefix('[')
-        .and_then(|s| s.strip_suffix(']'))
-        .unwrap_or(host);
-    if let Ok(ip) = unbracketed.parse::<IpAddr>() {
-        return is_blocked_ip(ip);
-    }
-    let norm = host.trim_end_matches('.').to_ascii_lowercase();
-    matches!(
-        norm.as_str(),
-        "metadata.google.internal"
-            | "metadata.goog"
-            | "metadata.aws.internal"
-            | "instance-data"
-            | "169.254.169.254"
-    )
 }
 
 fn is_reserved_header(name: &HeaderName) -> bool {
@@ -169,98 +77,25 @@ fn is_reserved_header(name: &HeaderName) -> bool {
             | "accept"
             | SESSION_HEADER
             | PROTOCOL_HEADER
+            | LAST_EVENT_ID_HEADER
     )
-}
-
-/// Default system DNS resolver backed by `tokio::net::lookup_host`.
-struct SystemDnsResolver;
-
-impl Resolve for SystemDnsResolver {
-    fn resolve(&self, name: Name) -> Resolving {
-        let host = name.as_str().to_owned();
-        Box::pin(async move {
-            let addrs: Vec<SocketAddr> = tokio::net::lookup_host((host.as_str(), 0))
-                .await
-                .map_err(|err| Box::new(err) as Box<dyn std::error::Error + Send + Sync>)?
-                .collect();
-            Ok(Box::new(addrs.into_iter()) as Addrs)
-        })
-    }
-}
-
-/// Connect-time DNS resolver that validates every resolved IP address before
-/// handing the pinned `SocketAddr`s to `reqwest`, preventing DNS-based SSRF
-/// and DNS rebinding.
-pub struct ValidatingDnsResolver {
-    inner: Arc<dyn Resolve>,
-    loopback_only: bool,
-}
-
-impl ValidatingDnsResolver {
-    /// Creates a validating resolver backed by the OS DNS resolver.
-    #[must_use]
-    pub fn new(loopback_only: bool) -> Self {
-        Self {
-            inner: Arc::new(SystemDnsResolver),
-            loopback_only,
-        }
-    }
-
-    /// Wraps a custom [`Resolve`] implementation (useful for testing).
-    #[must_use]
-    pub fn with_resolver(inner: Arc<dyn Resolve>, loopback_only: bool) -> Self {
-        Self {
-            inner,
-            loopback_only,
-        }
-    }
-}
-
-impl Resolve for ValidatingDnsResolver {
-    fn resolve(&self, name: Name) -> Resolving {
-        let inner = Arc::clone(&self.inner);
-        let loopback_only = self.loopback_only;
-        Box::pin(async move {
-            let resolved = inner.resolve(name).await?;
-            let addrs: Vec<SocketAddr> = resolved.collect();
-            if addrs.is_empty() {
-                return Err(Box::new(io::Error::new(
-                    io::ErrorKind::AddrNotAvailable,
-                    "DNS resolution returned no addresses",
-                ))
-                    as Box<dyn std::error::Error + Send + Sync>);
-            }
-            for addr in &addrs {
-                let ip = addr.ip();
-                if is_blocked_ip(ip) {
-                    return Err(Box::new(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        format!("resolved IP `{ip}` is blocked by SSRF policy"),
-                    ))
-                        as Box<dyn std::error::Error + Send + Sync>);
-                }
-                if loopback_only && !is_loopback_ip(ip) {
-                    return Err(Box::new(io::Error::new(
-                        io::ErrorKind::PermissionDenied,
-                        format!("plaintext http:// endpoint resolved to non-loopback IP `{ip}`"),
-                    ))
-                        as Box<dyn std::error::Error + Send + Sync>);
-                }
-            }
-            Ok(Box::new(addrs.into_iter()) as Addrs)
-        })
-    }
 }
 
 /// Incremental parser for `text/event-stream` bodies.
 ///
 /// Feeds raw chunks in and yields the `data` payload of each completed event.
-/// Events without data (comments, priming events) are not dispatched.
+/// Events without data (comments, priming events) are not dispatched, but
+/// their `id` and `retry` fields still update the resume state.
 #[derive(Debug)]
 pub struct SseParser {
     line: Vec<u8>,
     data: Vec<u8>,
     has_data: bool,
+    /// Latest `id` field. It becomes `last_event_id` once its event is
+    /// complete, so an event cut off mid-way is replayed on resume.
+    pending_event_id: Vec<u8>,
+    last_event_id: Vec<u8>,
+    retry: Option<Duration>,
     cap: usize,
 }
 
@@ -271,8 +106,45 @@ impl SseParser {
             line: Vec::new(),
             data: Vec::new(),
             has_data: false,
+            pending_event_id: Vec::new(),
+            last_event_id: Vec::new(),
+            retry: None,
             cap,
         }
+    }
+
+    /// Id of the last complete event, or empty when there is none.
+    #[must_use]
+    pub fn last_event_id(&self) -> &[u8] {
+        &self.last_event_id
+    }
+
+    /// Reconnect delay requested by the server through `retry`.
+    #[must_use]
+    pub fn retry(&self) -> Option<Duration> {
+        self.retry
+    }
+
+    /// `Last-Event-ID` value to resume with, if the server sent a usable id.
+    pub(crate) fn last_event_id_header(&self) -> Option<HeaderValue> {
+        if self.last_event_id.is_empty() {
+            return None;
+        }
+        HeaderValue::from_bytes(&self.last_event_id).ok()
+    }
+
+    /// Discards a partial event but keeps the resume state.
+    pub(crate) fn start_new_connection(&mut self) {
+        self.line.clear();
+        self.data.clear();
+        self.has_data = false;
+        self.pending_event_id.clone_from(&self.last_event_id);
+    }
+
+    /// Drops the resume point so the next connection starts a fresh stream.
+    pub(crate) fn forget_event_id(&mut self) {
+        self.last_event_id.clear();
+        self.pending_event_id.clear();
     }
 
     /// Consumes a chunk, returning the payloads of all events completed by it.
@@ -313,6 +185,7 @@ impl SseParser {
             line.pop();
         }
         if line.is_empty() {
+            self.last_event_id.clone_from(&self.pending_event_id);
             return Ok(self.dispatch());
         }
         if line[0] == b':' {
@@ -338,6 +211,21 @@ impl SseParser {
             }
             self.has_data = true;
             self.data.extend_from_slice(value);
+        } else if field == b"id" {
+            // The SSE specification ignores ids that contain NUL.
+            if !value.contains(&0) {
+                self.pending_event_id.clear();
+                if value.len() <= MAX_EVENT_ID_BYTES {
+                    self.pending_event_id.extend_from_slice(value);
+                }
+            }
+        } else if field == b"retry"
+            && value.iter().all(u8::is_ascii_digit)
+            && let Some(millis) = std::str::from_utf8(value)
+                .ok()
+                .and_then(|digits| digits.parse().ok())
+        {
+            self.retry = Some(Duration::from_millis(millis));
         }
         Ok(None)
     }
@@ -347,22 +235,55 @@ impl SseParser {
 struct SessionState {
     session_id: Option<String>,
     protocol_version: Option<String>,
+    /// The server answered `initialize`, but `notifications/initialized` has
+    /// not been delivered yet. It stays set if the handshake fails or is
+    /// abandoned in between, so that such a session is never used.
+    handshake_incomplete: bool,
 }
 
+/// First protocol revision without sessions, `GET` streams and `Last-Event-ID`.
+/// Revisions are dates, so they compare as strings.
+const FIRST_STATELESS_REVISION: &str = "2026-07-28";
+
+/// Limits how many server-initiated requests are answered.
 #[derive(Default)]
-struct ReplyBudget {
+pub(crate) struct ReplyBudget {
     sent: usize,
     aborted: bool,
+    /// When the current allowance started, for budgets that renew.
+    window_started: Option<Instant>,
+}
+
+impl ReplyBudget {
+    /// A budget that is granted again every [`REPLY_BUDGET_WINDOW`].
+    pub(crate) fn renewing() -> Self {
+        Self {
+            window_started: Some(Instant::now()),
+            ..Self::default()
+        }
+    }
+
+    fn renew_if_due(&mut self) {
+        if self
+            .window_started
+            .is_some_and(|started| started.elapsed() >= REPLY_BUDGET_WINDOW)
+        {
+            *self = Self::renewing();
+        }
+    }
 }
 
 /// JSON-RPC transport over MCP Streamable HTTP.
 pub struct HttpTransport {
-    client: Client,
+    pub(crate) client: Client,
     guard: DnsProxyGuard,
-    url: Url,
+    pub(crate) url: Url,
     base_headers: HeaderMap,
     state: Mutex<SessionState>,
-    events: TransportEventSender,
+    pub(crate) events: TransportEventSender,
+    server_stream: Mutex<ServerStreamSlot>,
+    /// Turns `true` once, on shutdown. Everything that reconnects stops then.
+    pub(crate) closed: watch::Sender<bool>,
 }
 
 impl fmt::Debug for HttpTransport {
@@ -444,6 +365,8 @@ impl HttpTransport {
             ));
         }
         let trimmed = raw_url.trim();
+        // A saved query that could not be read arrives as a redaction marker.
+        let trimmed = strip_redacted_query(trimmed).unwrap_or(trimmed);
         let url = Url::parse(trimmed)
             .map_err(|_| McpError::InvalidConfig("server URL is not a valid URL".into()))?;
         if !matches!(url.scheme(), "http" | "https") {
@@ -496,39 +419,53 @@ impl HttpTransport {
             value.set_sensitive(true);
             base_headers.insert(name, value);
         }
-        let loopback_only = url.scheme() == "http";
-        let validating = Arc::new(ValidatingDnsResolver::with_resolver(
-            resolver,
-            loopback_only,
-        ));
+        // Plain `http://` was limited to loopback hosts above, so it always gets
+        // the loopback-only policy. Any other host may resolve to a LAN or public
+        // address but not to loopback, which would let a remote name rebind to a
+        // service on this machine.
+        let dns_policy = if is_loopback {
+            DnsPolicy::LoopbackOnly
+        } else {
+            DnsPolicy::PrivateOrPublic
+        };
         let mut builder = Client::builder()
             .redirect(redirect::Policy::none())
             .connect_timeout(CONNECT_TIMEOUT)
-            .dns_resolver(Arc::clone(&validating))
             .user_agent(concat!("shale-mcp/", env!("CARGO_PKG_VERSION")));
         let check = if let Some(raw_proxy) = explicit_proxy {
             let proxy = reqwest::Proxy::all(raw_proxy)
                 .map_err(|_| McpError::InvalidConfig("proxy URL is not valid".to_owned()))?;
             builder = builder.proxy(proxy);
-            ProxyCheck::Always
+            ProxyCheck::Always {
+                proxy_host: proxy_host(raw_proxy),
+            }
         } else if is_loopback || hermetic_direct {
             builder = builder.no_proxy();
             ProxyCheck::Never
         } else {
             ProxyCheck::System(SystemProxySnapshot::from_env())
         };
-        let client = builder.build()?;
+        // The policy above is for the server. When a proxy is used, only its own
+        // hostname may also resolve to an address the policy refuses.
+        let guard = DnsProxyGuard::new(resolver, dns_policy, check);
+        let client = builder.dns_resolver(guard.resolver_for(&url)).build()?;
         Ok(Self {
             client,
-            guard: DnsProxyGuard::new(validating, check),
+            guard,
             url,
             base_headers,
             state: Mutex::new(SessionState::default()),
             events,
+            server_stream: Mutex::new(ServerStreamSlot::default()),
+            closed: watch::Sender::new(false),
         })
     }
 
-    async fn ensure_target_resolved(&self, timeout: Duration) -> McpResult<()> {
+    pub(crate) fn server_stream_slot(&self) -> MutexGuard<'_, ServerStreamSlot> {
+        lock(&self.server_stream)
+    }
+
+    pub(crate) async fn ensure_target_resolved(&self, timeout: Duration) -> McpResult<()> {
         match self.guard.preflight(&self.url, timeout).await {
             Ok(()) => Ok(()),
             Err(PreflightError::TimedOut { .. }) => Err(McpError::Timeout(timeout)),
@@ -540,6 +477,22 @@ impl HttpTransport {
     #[must_use]
     pub fn session_id(&self) -> Option<String> {
         lock(&self.state).session_id.clone()
+    }
+
+    /// Whether this connection follows the legacy, session-based revisions.
+    ///
+    /// The one check that decides whether event streams are resumed with `GET`
+    /// and whether the standalone server stream exists. Before a version is
+    /// negotiated only `initialize` can be in flight, which is legacy too.
+    pub(crate) fn has_legacy_session(&self) -> bool {
+        lock(&self.state)
+            .protocol_version
+            .as_deref()
+            .is_none_or(|version| version < FIRST_STATELESS_REVISION)
+    }
+
+    pub(crate) fn handshake_incomplete(&self) -> bool {
+        lock(&self.state).handshake_incomplete
     }
 
     fn scrub_secrets(&self, text: &str) -> String {
@@ -564,7 +517,7 @@ impl HttpTransport {
         out
     }
 
-    fn decorate(&self, builder: RequestBuilder, with_session: bool) -> RequestBuilder {
+    pub(crate) fn decorate(&self, builder: RequestBuilder, with_session: bool) -> RequestBuilder {
         let mut headers = self.base_headers.clone();
         if with_session {
             let state = lock(&self.state);
@@ -613,15 +566,48 @@ impl HttpTransport {
             .post_builder(body, with_session, timeout)
             .send()
             .await
-            .map_err(|err| {
-                if let Some(limit) = timeout
-                    && err.is_timeout()
-                {
-                    McpError::Timeout(limit)
-                } else {
-                    McpError::from(err)
+            .map_err(|err| post_error(err, timeout))?;
+        self.require_success(response, had_session).await
+    }
+
+    /// Sends `initialize` so that a session it opens is always either used or
+    /// ended, even if the caller gives up or the server is turned off first.
+    async fn post_initialize(&self, body: String) -> McpResult<OpenedSession> {
+        self.ensure_target_resolved(CONNECT_TIMEOUT).await?;
+        let request = self.post_builder(body, false, None);
+        let terminator = self.session_terminator();
+        let (mut result_tx, result_rx) = oneshot::channel();
+        tokio::spawn(async move {
+            let send = request.send();
+            tokio::pin!(send);
+            let sent = tokio::select! {
+                sent = &mut send => sent,
+                () = result_tx.closed() => {
+                    match tokio::time::timeout(ABANDONED_INITIALIZE_TIMEOUT, send).await {
+                        Ok(sent) => sent,
+                        Err(_) => return,
+                    }
                 }
-            })?;
+            };
+            // Without a receiver the value is dropped, which ends the session.
+            let _ = result_tx.send(sent.map(|response| OpenedSession::new(response, &terminator)));
+        });
+        result_rx
+            .await
+            .map_err(|_| McpError::ResponseLost("the request was abandoned".into()))?
+            .map_err(|err| post_error(err, None))
+    }
+
+    fn session_terminator(&self) -> SessionTerminator {
+        SessionTerminator {
+            client: self.client.clone(),
+            url: self.url.clone(),
+            headers: self.base_headers.clone(),
+        }
+    }
+
+    /// Maps non-success statuses to errors.
+    async fn require_success(&self, response: Response, had_session: bool) -> McpResult<Response> {
         let status = response.status();
         if status.is_success() {
             return Ok(response);
@@ -668,11 +654,12 @@ impl HttpTransport {
         }
     }
 
-    /// Handles one decoded message. Returns the outcome if it answers `id`.
+    /// Handles one decoded message. Returns the outcome if it answers `id`,
+    /// which is `None` on streams that carry no replies.
     async fn handle_incoming(
         &self,
         message: Incoming,
-        id: u64,
+        id: Option<u64>,
         budget: &mut ReplyBudget,
     ) -> Option<McpResult<Value>> {
         match message {
@@ -680,7 +667,7 @@ impl HttpTransport {
                 id: resp_id,
                 outcome,
             } => {
-                if resp_id.as_ref().and_then(RequestId::as_client_id) == Some(id) {
+                if id.is_some() && resp_id.as_ref().and_then(RequestId::as_client_id) == id {
                     Some(outcome.map_err(|e| McpError::Rpc {
                         code: e.code,
                         message: e.message,
@@ -695,6 +682,7 @@ impl HttpTransport {
                 method,
                 ..
             } => {
+                budget.renew_if_due();
                 if budget.aborted || budget.sent >= MAX_SERVER_REQUESTS_PER_RESPONSE {
                     if !budget.aborted {
                         tracing::warn!(
@@ -718,10 +706,10 @@ impl HttpTransport {
         }
     }
 
-    async fn handle_payload(
+    pub(crate) async fn handle_payload(
         &self,
         payload: &[u8],
-        id: u64,
+        id: Option<u64>,
         budget: &mut ReplyBudget,
     ) -> Option<McpResult<Value>> {
         let messages = match jsonrpc::parse_payload(payload) {
@@ -750,14 +738,15 @@ impl HttpTransport {
         let mut body = Vec::new();
         let mut stream = response.bytes_stream();
         while let Some(chunk) = stream.next().await {
-            let chunk = chunk?;
+            let chunk =
+                chunk.map_err(|err| McpError::ResponseLost(McpError::from(err).to_string()))?;
             if body.len() + chunk.len() > MAX_MESSAGE_BYTES {
                 return Err(McpError::ResponseTooLarge(MAX_MESSAGE_BYTES));
             }
             body.extend_from_slice(&chunk);
         }
         let mut budget = ReplyBudget::default();
-        self.handle_payload(&body, id, &mut budget)
+        self.handle_payload(&body, Some(id), &mut budget)
             .await
             .unwrap_or_else(|| {
                 Err(McpError::Protocol(
@@ -765,27 +754,97 @@ impl HttpTransport {
                 ))
             })
     }
+}
 
-    async fn read_sse_response(&self, response: Response, id: u64) -> McpResult<Value> {
-        let mut parser = SseParser::new(MAX_MESSAGE_BYTES);
-        let mut stream = response.bytes_stream();
-        let mut budget = ReplyBudget::default();
-        while let Some(chunk) = stream.next().await {
-            let chunk = chunk?;
-            for event in parser.push(&chunk)? {
-                if let Some(outcome) = self.handle_payload(&event, id, &mut budget).await {
-                    return outcome;
-                }
-            }
+/// Classifies a `POST` that got no answer.
+fn post_error(err: reqwest::Error, timeout: Option<Duration>) -> McpError {
+    if let Some(limit) = timeout
+        && err.is_timeout()
+    {
+        McpError::Timeout(limit)
+    } else if err.is_connect() {
+        McpError::from(err)
+    } else {
+        // The server may have received the message.
+        McpError::ResponseLost(McpError::from(err).to_string())
+    }
+}
+
+/// The session id that an answer to `initialize` assigns, if it is valid.
+fn assigned_session_id(response: &Response) -> Option<String> {
+    response
+        .headers()
+        .get(SESSION_HEADER)
+        .and_then(|v| v.to_str().ok())
+        .filter(|v| !v.is_empty() && v.bytes().all(|b| (0x21..=0x7e).contains(&b)))
+        .map(str::to_owned)
+}
+
+/// Builds the `DELETE` that ends a session, independently of the transport.
+struct SessionTerminator {
+    client: Client,
+    url: Url,
+    headers: HeaderMap,
+}
+
+impl SessionTerminator {
+    fn delete(&self, session: &str, protocol_version: Option<&str>) -> RequestBuilder {
+        let mut headers = self.headers.clone();
+        if let Ok(mut value) = HeaderValue::from_str(session) {
+            value.set_sensitive(true);
+            headers.insert(HeaderName::from_static(SESSION_HEADER), value);
         }
-        if let Some(event) = parser.finish()?
-            && let Some(outcome) = self.handle_payload(&event, id, &mut budget).await
+        if let Some(value) = protocol_version.and_then(|v| HeaderValue::from_str(v).ok()) {
+            headers.insert(HeaderName::from_static(PROTOCOL_HEADER), value);
+        }
+        self.client
+            .delete(self.url.clone())
+            .timeout(DELETE_TIMEOUT)
+            .headers(headers)
+    }
+}
+
+/// An answer to `initialize`. Dropping it before [`Self::claim`] ends the
+/// session on the server, because nobody else knows about it.
+struct OpenedSession {
+    response: Option<Response>,
+    session_id: Option<String>,
+    delete: Option<RequestBuilder>,
+}
+
+impl OpenedSession {
+    fn new(response: Response, terminator: &SessionTerminator) -> Self {
+        let session_id = response
+            .status()
+            .is_success()
+            .then(|| assigned_session_id(&response))
+            .flatten();
+        let delete = session_id.as_deref().map(|id| terminator.delete(id, None));
+        Self {
+            response: Some(response),
+            session_id,
+            delete,
+        }
+    }
+
+    /// Takes over the responsibility for ending the session.
+    fn claim(&mut self) -> Option<String> {
+        self.delete = None;
+        self.session_id.take()
+    }
+}
+
+impl Drop for OpenedSession {
+    fn drop(&mut self) {
+        if let Some(delete) = self.delete.take()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
         {
-            return outcome;
+            runtime.spawn(async move {
+                if let Err(err) = delete.send().await {
+                    tracing::debug!(error = %err.without_url(), "unused mcp session DELETE failed");
+                }
+            });
         }
-        Err(McpError::Protocol(
-            "event stream ended before the response arrived".into(),
-        ))
     }
 }
 
@@ -805,22 +864,47 @@ async fn read_snippet(response: Response) -> String {
 #[async_trait]
 impl Transport for HttpTransport {
     async fn request(&self, id: u64, method: &str, params: Option<Value>) -> McpResult<Value> {
+        if *self.closed.borrow() {
+            return Err(McpError::NotConnected("disconnected".into()));
+        }
         let is_initialize = method == "initialize";
-        if is_initialize {
-            // A fresh handshake always starts a fresh session.
-            *lock(&self.state) = SessionState::default();
+        if !is_initialize && self.handshake_incomplete() {
+            // Nothing was sent, so the client may re-initialize and try again.
+            return Err(McpError::SessionExpired);
         }
+        let resumable = is_initialize || self.has_legacy_session();
         let body = serde_json::to_string(&jsonrpc::request(id, method, params))?;
-        let response = self.post(body, !is_initialize, None).await?;
-        if is_initialize
-            && let Some(session) = response
-                .headers()
-                .get(SESSION_HEADER)
-                .and_then(|v| v.to_str().ok())
-                .filter(|v| !v.is_empty() && v.bytes().all(|b| (0x21..=0x7e).contains(&b)))
-        {
-            lock(&self.state).session_id = Some(session.to_owned());
-        }
+        let mut session = self.session_id();
+        let response = if is_initialize {
+            let mut opened = self.post_initialize(body).await?;
+            if let Some(response) = opened.response.take_if(|r| !r.status().is_success()) {
+                self.require_success(response, false).await?;
+            }
+            // Only an accepted `initialize` replaces the previous session. If
+            // the server is down, the old id is kept: the server answers it
+            // with `404` once it is back, which starts the next attempt.
+            {
+                let mut state = lock(&self.state);
+                // A shutdown sets `closed` before it takes the session out of
+                // `state`. So either this sees it and `opened` ends the
+                // session, or the shutdown finds the session and ends it.
+                if *self.closed.borrow() {
+                    return Err(McpError::NotConnected("disconnected".into()));
+                }
+                session = opened.claim();
+                *state = SessionState {
+                    session_id: session.clone(),
+                    protocol_version: None,
+                    handshake_incomplete: true,
+                };
+            }
+            opened
+                .response
+                .take()
+                .ok_or_else(|| McpError::Protocol("`initialize` was not accepted".into()))?
+        } else {
+            self.post(body, true, None).await?
+        };
         if response.status() == StatusCode::ACCEPTED {
             return Err(McpError::Protocol(
                 "server accepted a request without answering it".into(),
@@ -835,7 +919,8 @@ impl Transport for HttpTransport {
         if content_type.starts_with("application/json") {
             self.read_json_response(response, id).await
         } else if content_type.starts_with("text/event-stream") {
-            self.read_sse_response(response, id).await
+            self.read_sse_response(response, id, session, resumable)
+                .await
         } else {
             Err(McpError::Protocol(format!(
                 "unexpected response content type `{content_type}`"
@@ -844,43 +929,58 @@ impl Transport for HttpTransport {
     }
 
     async fn notify(&self, method: &str, params: Option<Value>) -> McpResult<()> {
+        if method == "notifications/initialized" && *self.closed.borrow() {
+            return Err(McpError::NotConnected("disconnected".into()));
+        }
         let body = serde_json::to_string(&jsonrpc::notification(method, params))?;
         tokio::time::timeout(NOTIFY_TIMEOUT, self.post(body, true, Some(NOTIFY_TIMEOUT)))
             .await
-            .map_err(|_| McpError::Timeout(NOTIFY_TIMEOUT))?
-            .map(|_| ())
+            .map_err(|_| McpError::Timeout(NOTIFY_TIMEOUT))??;
+        if method == "notifications/initialized" {
+            lock(&self.state).handshake_incomplete = false;
+        }
+        Ok(())
     }
 
     fn set_protocol_version(&self, version: &str) {
         lock(&self.state).protocol_version = Some(version.to_owned());
     }
 
+    fn open_server_stream(self: Arc<Self>) {
+        self.spawn_server_stream();
+    }
+
+    fn stop_server_stream(&self) {
+        self.abort_server_stream();
+    }
+
+    fn pause_server_stream(&self) {
+        self.suspend_server_stream();
+    }
+
+    fn resume_server_stream(self: Arc<Self>) {
+        self.reopen_paused_server_stream();
+    }
+
     async fn shutdown(&self) {
-        let session = lock(&self.state).session_id.take();
-        if session.is_none() {
+        self.close_server_stream().await;
+        let (session, protocol_version) = {
+            let mut state = lock(&self.state);
+            (state.session_id.take(), state.protocol_version.clone())
+        };
+        let Some(session) = session else {
             return;
-        }
+        };
         if let Err(err) = self.ensure_target_resolved(DELETE_TIMEOUT).await {
             tracing::debug!(error = %err, "mcp session DELETE blocked by DNS policy");
             self.events.send_closed("disconnected".into());
             return;
         }
-        // Restore the session id just for the DELETE request.
-        let builder = self.client.delete(self.url.clone()).timeout(DELETE_TIMEOUT);
-        let mut headers = self.base_headers.clone();
-        if let Some(id) = session
-            && let Ok(mut value) = HeaderValue::from_str(&id)
-        {
-            value.set_sensitive(true);
-            headers.insert(HeaderName::from_static(SESSION_HEADER), value);
-        }
-        if let Some(version) = lock(&self.state).protocol_version.clone()
-            && let Ok(value) = HeaderValue::from_str(&version)
-        {
-            headers.insert(HeaderName::from_static(PROTOCOL_HEADER), value);
-        }
+        let delete = self
+            .session_terminator()
+            .delete(&session, protocol_version.as_deref());
         // Servers may answer 405 when clients cannot terminate sessions.
-        if let Err(err) = builder.headers(headers).send().await {
+        if let Err(err) = delete.send().await {
             tracing::debug!(error = %err.without_url(), "mcp session DELETE failed");
         }
         self.events.send_closed("disconnected".into());
@@ -917,6 +1017,53 @@ mod tests {
             ],
         );
         assert_eq!(out, vec![r#"{"a":1}"#, "l1\nl2", "nospace"]);
+    }
+
+    #[test]
+    fn sse_tracks_retry_and_ids_of_complete_events_only() {
+        let mut p = SseParser::new(1024);
+        assert!(p.last_event_id_header().is_none());
+        // A priming event has no payload but sets the resume point.
+        assert!(p.push(b"id: 1\nretry: 500\ndata:\n\n").unwrap().is_empty());
+        assert_eq!(p.last_event_id(), b"1");
+        assert_eq!(p.retry(), Some(Duration::from_millis(500)));
+
+        // An event cut off by a disconnect must be replayed.
+        assert!(p.push(b"id: 2\ndata: {\"par").unwrap().is_empty());
+        assert_eq!(p.last_event_id(), b"1");
+        p.start_new_connection();
+        assert_eq!(p.push(b"data: x\n\n").unwrap(), vec![b"x".to_vec()]);
+        assert_eq!(p.last_event_id(), b"1");
+
+        // Invalid fields are ignored.
+        p.push(b"retry: 5s\nretry:\nid: a\0b\n\n").unwrap();
+        assert_eq!(p.retry(), Some(Duration::from_millis(500)));
+        assert_eq!(p.last_event_id(), b"1");
+
+        // An empty or oversized id leaves nothing to resume from.
+        p.push(b"id\n\n").unwrap();
+        assert!(p.last_event_id_header().is_none());
+        let mut oversized = b"id: ".to_vec();
+        oversized.resize(oversized.len() + MAX_EVENT_ID_BYTES + 1, b'x');
+        let mut p2 = SseParser::new(4096);
+        p2.push(b"id: 3\n\n").unwrap();
+        p2.push(&oversized).unwrap();
+        p2.push(b"\n\n").unwrap();
+        assert!(p2.last_event_id_header().is_none());
+    }
+
+    #[test]
+    fn only_session_based_revisions_are_legacy() {
+        let (tx, _rx) = transport_event_channel(TRANSPORT_EVENT_QUEUE_CAP);
+        let transport = HttpTransport::new("https://example.com/mcp", &BTreeMap::new(), tx);
+        let transport = transport.unwrap();
+        assert!(transport.has_legacy_session(), "nothing negotiated yet");
+        for version in crate::client::SUPPORTED_PROTOCOL_VERSIONS {
+            transport.set_protocol_version(version);
+            assert!(transport.has_legacy_session(), "{version}");
+        }
+        transport.set_protocol_version("2026-07-28");
+        assert!(!transport.has_legacy_session());
     }
 
     #[test]

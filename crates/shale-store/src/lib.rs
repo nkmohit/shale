@@ -13,17 +13,25 @@
 pub mod db;
 pub mod error;
 pub mod export;
+mod fts_text;
 pub mod import_chatgpt;
 pub mod importers;
 pub mod integrity;
 pub mod knowledge;
 pub mod migrations;
 pub mod pdf;
+mod profile;
+pub mod relocate;
 pub mod repo;
 pub mod search;
 pub mod secrets;
+#[cfg(all(
+    feature = "system-keyring",
+    not(any(target_os = "linux", target_os = "freebsd"))
+))]
+mod split_secrets;
 
-pub use db::{Store, write_private_file, write_private_file_atomic};
+pub use db::{Store, write_private_file, write_private_file_atomic, write_private_file_unique};
 pub use error::{StoreError, StoreResult};
 pub use export::{export_conversation_json, export_conversation_markdown};
 pub use import_chatgpt::{ImportReport, import_chatgpt_export, import_chatgpt_reader};
@@ -40,13 +48,18 @@ pub use integrity::{
     run_throttled_integrity_check, run_throttled_integrity_check_weak,
 };
 pub use knowledge::{
-    CitedPassage, EMBEDDING_DIM, IndexStats, KnowledgeEmbedder, KnowledgeFolder,
-    KnowledgeRetrievalMode, KnowledgeSearchResult, LineChunk, MAX_INDEXABLE_FILE_BYTES,
-    chunk_document, cosine_similarity_f32_le, cosine_similarity_quantized, embed_text,
-    encode_semantic_vector, extract_pdf_text, format_cited_context, normalize_f32_vector,
-    quantize_embedding,
+    BroadRoot, CitedContext, CitedPassage, EMBEDDING_DIM, EmbedError, ExternalText, IndexStats,
+    KnowledgeEmbedder, KnowledgeFolder, KnowledgeFolderPreview, KnowledgeRetrievalMode,
+    KnowledgeSearchResult, LineChunk, MAX_INDEXABLE_FILE_BYTES, broad_root, chunk_document,
+    cosine_similarity_f32_le, cosine_similarity_quantized, embed_text, encode_semantic_vector,
+    extract_pdf_text, format_cited_context, format_external_prompt, format_external_resource,
+    normalize_f32_vector, preview_knowledge_folder, quantize_embedding,
 };
-pub use search::{SNIPPET_CLOSE, SNIPPET_OPEN};
+pub use relocate::{
+    DefaultDatabase, DefaultDatabaseStatus, PreparedDatabase, is_windows_network_path,
+    prepare_default_database, record_former_location_check,
+};
+pub use search::{ReindexBatch, SNIPPET_CLOSE, SNIPPET_OPEN};
 pub use secrets::{MemorySecretStore, default_secret_store};
 
 #[cfg(feature = "system-keyring")]

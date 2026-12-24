@@ -481,6 +481,7 @@ async fn export_conversation_deduplicates_and_drains_on_shutdown() {
             conversation_id: conv_id,
             format: ExportFormat::Markdown,
             destination_path: dest.clone(),
+            overwrite_existing: false,
         })
         .expect("send export 1");
     handle
@@ -488,6 +489,7 @@ async fn export_conversation_deduplicates_and_drains_on_shutdown() {
             conversation_id: conv_id,
             format: ExportFormat::Markdown,
             destination_path: dest,
+            overwrite_existing: false,
         })
         .expect("send export 2");
 

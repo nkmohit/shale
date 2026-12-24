@@ -7,9 +7,11 @@ use crate::db::Store;
 use crate::error::StoreResult;
 use crate::search::sanitize_fts_query;
 
+use super::citations::{cited_block_chars, prefix_with_escaped_len};
 use super::embeddings::{
     cosine_similarity_f32_le, cosine_similarity_quantized, embed_text, normalize_f32_vector,
 };
+use super::evidence::distinctive_match_rowids;
 use super::retrieval::{
     CandidateChunk, FtsHitRow, count_eligible_chunks, count_eligible_semantic_chunks,
     extract_cjk_query_terms, extract_lexical_evidence_terms, fetch_chunks_by_rowids,
@@ -17,9 +19,11 @@ use super::retrieval::{
     sanitize_fts_or_query, scan_semantic_vector_candidates, scan_vector_candidates,
 };
 use super::{
-    CitedPassage, KnowledgeEmbedder, KnowledgeRetrievalMode, KnowledgeSearchResult,
-    MAX_EXCERPT_CHARS, MAX_VECTOR_FALLBACK_SCAN, MIN_SEMANTIC_SIMILARITY, MIN_VECTOR_SIMILARITY,
-    RRF_K, VECTOR_FULL_SCAN_THRESHOLD, elapsed_ms, truncate_with_ellipsis,
+    CitedPassage, HASHED_WEIGHT, KnowledgeEmbedder, KnowledgeRetrievalMode, KnowledgeSearchResult,
+    LEXICAL_MODE_FTS_WEIGHT, MAX_ESCAPED_EXCERPT_CHARS, MAX_EXCERPT_CHARS,
+    MAX_VECTOR_FALLBACK_SCAN, MIN_RANKED_SIMILARITY, MIN_SEMANTIC_SIMILARITY,
+    MIN_VECTOR_SIMILARITY, PROMPT_PASSAGE_CHARS, RRF_K, SEMANTIC_MODE_FTS_WEIGHT, SEMANTIC_WEIGHT,
+    VECTOR_FULL_SCAN_THRESHOLD, elapsed_ms, last_covered_line, truncate_chars,
 };
 
 impl Store {
@@ -373,69 +377,45 @@ impl Store {
                 }
             }
 
-            // Stage 3: Reciprocal Rank Fusion (BM25 rank + cosine similarity rank).
-            let mut vec_ranked: Vec<(i64, f32)> = candidates
-                .iter()
-                .map(|(&rowid, c)| (rowid, c.cosine_sim))
-                .collect();
-            vec_ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-
-            let mut vec_rank_map: HashMap<i64, usize> = HashMap::with_capacity(vec_ranked.len());
-            for (idx, (rowid, _)) in vec_ranked.iter().enumerate() {
-                vec_rank_map.insert(*rowid, idx + 1);
-            }
-
-            let use_semantic = active_semantic.is_some();
-            let mut scored: Vec<(f32, CandidateChunk)> = candidates
-                .into_iter()
-                .filter_map(|(rowid, cand)| {
-                    if cand.fts_rank.is_none() {
-                        let min_sim = if cand.is_semantic {
-                            MIN_SEMANTIC_SIMILARITY
-                        } else {
-                            MIN_VECTOR_SIMILARITY
-                        };
-                        if cand.cosine_sim < min_sim {
-                            return None;
-                        }
-                    }
-                    let rrf_fts = cand
-                        .fts_rank
-                        .map_or(0.0_f32, |r| 1.0_f32 / (RRF_K + r as f32));
-                    let rrf_vec = if cand.cosine_sim > 0.05 {
-                        vec_rank_map
-                            .get(&rowid)
-                            .map_or(0.0_f32, |&r| 1.0_f32 / (RRF_K + r as f32))
-                    } else {
-                        0.0
-                    };
-                    let score = if use_semantic {
-                        0.45 * rrf_fts + 0.55 * rrf_vec + 0.05 * cand.cosine_sim.max(0.0_f32)
-                    } else {
-                        0.60 * rrf_fts + 0.40 * rrf_vec + 0.02 * cand.cosine_sim.max(0.0_f32)
-                    };
-                    Some((score, cand))
-                })
-                .collect();
-
-            scored.sort_by(|(sa, ca), (sb, cb)| {
-                sb.total_cmp(sa)
-                    .then_with(|| ca.relative_path.cmp(&cb.relative_path))
-                    .then_with(|| ca.start_line.cmp(&cb.start_line))
-            });
-            scored.truncate(top_k);
+            // Stage 3: Weighted Reciprocal Rank Fusion.
+            let distinctive_rowids = if active_semantic.is_some() && !fts_order.is_empty() {
+                distinctive_match_rowids(
+                    conn,
+                    query,
+                    strict_fts.as_deref(),
+                    filtered_folders.as_deref(),
+                )?
+            } else {
+                HashSet::new()
+            };
+            let mut scored =
+                fuse_candidates(candidates, active_semantic.is_some(), &distinctive_rowids);
+            truncate_keeping_best_semantic_match(&mut scored, top_k);
 
             let passages = scored
                 .into_iter()
                 .enumerate()
-                .map(|(idx, (score, cand))| CitedPassage {
-                    citation_index: idx + 1,
-                    folder_id: cand.folder_id,
-                    relative_path: cand.relative_path,
-                    start_line: cand.start_line,
-                    end_line: cand.end_line,
-                    excerpt: truncate_with_ellipsis(&cand.content, MAX_EXCERPT_CHARS),
-                    score,
+                .map(|(idx, (score, cand))| {
+                    // Stored chunks may be longer than an excerpt, so narrow the range to
+                    // the lines that survive.
+                    let kept = excerpt_prefix(&cand.content);
+                    let (end_line, excerpt) = if kept.len() < cand.content.len() {
+                        (
+                            last_covered_line(cand.start_line, cand.end_line, kept),
+                            format!("{kept}…"),
+                        )
+                    } else {
+                        (cand.end_line, kept.to_owned())
+                    };
+                    CitedPassage {
+                        citation_index: idx + 1,
+                        folder_id: cand.folder_id,
+                        relative_path: cand.relative_path,
+                        start_line: cand.start_line,
+                        end_line,
+                        excerpt,
+                        score,
+                    }
                 })
                 .collect();
 
@@ -455,4 +435,138 @@ impl Store {
             retrieval_mode,
         })
     }
+}
+
+/// Assigns 1-based ranks by descending cosine similarity to the candidates
+/// whose similarity comes from the requested source.
+///
+/// Neural and feature-hashed cosines are on different scales, so each source
+/// needs its own list: a value of 0.4 can be a strong match in one and noise in
+/// the other.
+fn similarity_ranks(
+    candidates: &HashMap<i64, CandidateChunk>,
+    is_semantic: bool,
+) -> HashMap<i64, usize> {
+    let mut ranked: Vec<(i64, f32)> = candidates
+        .iter()
+        .filter(|(_, cand)| {
+            cand.is_semantic == is_semantic && cand.cosine_sim > MIN_RANKED_SIMILARITY
+        })
+        .map(|(&rowid, cand)| (rowid, cand.cosine_sim))
+        .collect();
+    ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    ranked
+        .into_iter()
+        .enumerate()
+        .map(|(idx, (rowid, _))| (rowid, idx + 1))
+        .collect()
+}
+
+/// Fuses the BM25, neural and feature-hashed rankings with weighted Reciprocal
+/// Rank Fusion and returns the surviving candidates, best first.
+///
+/// Raw cosine must never be added to the score: neighbouring RRF ranks differ
+/// by less than 0.0003, so even a small multiple of a cosine would decide the
+/// order on its own. It only breaks exact score ties.
+///
+/// In semantic mode only the chunks in `distinctive_rowids` add up their BM25
+/// and similarity terms. Any other chunk shares just common words with the
+/// query and gets the better of the two terms. Because the neural weight is the
+/// larger one, no number of such chunks can outrank the best neural match.
+pub(super) fn fuse_candidates(
+    candidates: HashMap<i64, CandidateChunk>,
+    semantic_active: bool,
+    distinctive_rowids: &HashSet<i64>,
+) -> Vec<(f32, CandidateChunk)> {
+    let fts_weight = if semantic_active {
+        SEMANTIC_MODE_FTS_WEIGHT
+    } else {
+        LEXICAL_MODE_FTS_WEIGHT
+    };
+    let semantic_ranks = similarity_ranks(&candidates, true);
+    let hashed_ranks = similarity_ranks(&candidates, false);
+    let reciprocal_rank =
+        |rank: Option<usize>| rank.map_or(0.0_f32, |r| 1.0_f32 / (RRF_K + r as f32));
+
+    let mut scored: Vec<(f32, CandidateChunk)> = candidates
+        .into_iter()
+        .filter_map(|(rowid, cand)| {
+            let (min_similarity, similarity_weight, ranks) = if cand.is_semantic {
+                (MIN_SEMANTIC_SIMILARITY, SEMANTIC_WEIGHT, &semantic_ranks)
+            } else {
+                (MIN_VECTOR_SIMILARITY, HASHED_WEIGHT, &hashed_ranks)
+            };
+            if cand.fts_rank.is_none() && cand.cosine_sim < min_similarity {
+                return None;
+            }
+            let fts_term = fts_weight * reciprocal_rank(cand.fts_rank);
+            let similarity_term = similarity_weight * reciprocal_rank(ranks.get(&rowid).copied());
+            let score = if !semantic_active || distinctive_rowids.contains(&rowid) {
+                fts_term + similarity_term
+            } else {
+                fts_term.max(similarity_term)
+            };
+            Some((score, cand))
+        })
+        .collect();
+
+    scored.sort_by(|(score_a, a), (score_b, b)| {
+        score_b
+            .total_cmp(score_a)
+            // Group by similarity source first: comparing a neural cosine with
+            // a feature-hashed one is meaningless.
+            .then_with(|| b.is_semantic.cmp(&a.is_semantic))
+            .then_with(|| b.cosine_sim.total_cmp(&a.cosine_sim))
+            .then_with(|| a.relative_path.cmp(&b.relative_path))
+            .then_with(|| a.start_line.cmp(&b.start_line))
+    });
+    scored
+}
+
+/// The part of a stored chunk that a passage shows: all of `content`, or a
+/// prefix that leaves one character for the ellipsis.
+fn excerpt_prefix(content: &str) -> &str {
+    let kept = if content.chars().count() > MAX_EXCERPT_CHARS {
+        truncate_chars(content, MAX_EXCERPT_CHARS - 1)
+    } else {
+        content
+    };
+    prefix_with_escaped_len(kept, MAX_ESCAPED_EXCERPT_CHARS)
+}
+
+/// Cuts `scored` to `top_k`, moving the closest neural match up if it would be
+/// cut here or by the character budget of the prompt.
+///
+/// Many chunks can contain a name or rare word from the query and rightly rank
+/// first, but together they must not hide the best answer by meaning. It keeps
+/// the lowest place, second at the highest, where it fits in the prompt whole.
+fn truncate_keeping_best_semantic_match(scored: &mut Vec<(f32, CandidateChunk)>, top_k: usize) {
+    let best_match = scored
+        .iter()
+        .enumerate()
+        .filter(|(_, (_, cand))| cand.is_semantic && cand.cosine_sim >= MIN_SEMANTIC_SIMILARITY)
+        // `max_by` returns the last of equal items, so search from the end to
+        // prefer the better-ranked chunk.
+        .rev()
+        .max_by(|(_, (_, a)), (_, (_, b))| a.cosine_sim.total_cmp(&b.cosine_sim))
+        .map(|(index, _)| index);
+    if let Some(index) = best_match
+        && top_k >= 2
+        && index >= 2
+    {
+        let prompt_chars = |(_, cand): &(f32, CandidateChunk)| {
+            cited_block_chars(&cand.relative_path, excerpt_prefix(&cand.content))
+        };
+        let mut used_chars = prompt_chars(&scored[index]) + prompt_chars(&scored[0]);
+        let mut place = 1;
+        while place < index.min(top_k - 1) {
+            used_chars += prompt_chars(&scored[place]);
+            if used_chars > PROMPT_PASSAGE_CHARS {
+                break;
+            }
+            place += 1;
+        }
+        scored[place..=index].rotate_right(1);
+    }
+    scored.truncate(top_k);
 }

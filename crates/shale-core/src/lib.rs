@@ -10,21 +10,31 @@ pub mod context_budget;
 pub mod diff;
 pub mod error;
 pub mod events;
+pub mod filename;
+pub mod hidden_text;
 pub mod ids;
+pub mod image;
+pub mod jsonc;
 pub mod markdown;
 pub mod math;
 pub mod mcp;
+pub mod mcp_context;
 pub mod mention;
 pub mod mermaid;
 pub mod preset;
 pub mod prompts;
 pub mod provider;
-pub mod proxy_env;
+pub mod text;
 pub mod theme;
+pub mod throughput;
 pub mod tokens;
 pub mod tree;
+pub mod vision;
+pub mod web_search;
 
-pub use analytics::{CostPeriod, CostSummary, ModelCostBreakdown, SearchHit};
+pub use analytics::{
+    CostPeriod, CostSummary, ModelCostBreakdown, SearchHit, UsageRecord, UsageSource,
+};
 pub use arena::{ArenaColumn, ArenaSession, MAX_ARENA_COLUMNS};
 pub use artifact::{
     ArtifactHistory, ArtifactRevision, DEFAULT_DIFF_CONTEXT_LINES, MIN_STRUCTURED_BLOCK_LINES,
@@ -41,7 +51,7 @@ pub use context_budget::{
     calculate_context_budget_from_history_tokens_with_thresholds,
     calculate_context_budget_with_thresholds, evaluate_session_and_monthly_spend,
     generate_auto_title, generate_auto_title_with_max_chars, plan_branch_compaction,
-    plan_branch_compaction_for_budget,
+    plan_branch_compaction_for_budget, truncate_conversation_title,
 };
 pub use diff::{
     ArtifactKind, DetectedArtifact, DiffHunk, DiffLine, DiffStats, LineDiff,
@@ -52,15 +62,20 @@ pub use diff::{
 pub use error::{CoreError, CoreResult};
 pub use events::{
     AppCommand, AppPreferences, ArenaTarget, AutoTitleMode, ConversationSummary, CoreEvent,
-    DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DiscoveredRuntimeSummary, ExportFormat, GlobalHotkeyState,
-    GlobalHotkeyStatus, ImportSummary, IndexedFileEntry, KnowledgeCitation,
-    KnowledgeEmbeddingConfig, KnowledgeFolderSummary, KnowledgePreviewHit, NotificationLevel,
-    SendMode, UpdateCheckStatus,
+    DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS,
+    DiscoveredRuntimeSummary, ExportFormat, ExternalAppKind, GlobalHotkeyState, GlobalHotkeyStatus,
+    ImportSummary, IndexedFileEntry, KnowledgeCitation, KnowledgeEmbeddingConfig,
+    KnowledgeFolderProposal, KnowledgeFolderSummary, KnowledgePreviewHit,
+    MAX_RESPONSE_HEADER_TIMEOUT_SECS, MIN_RESPONSE_HEADER_TIMEOUT_SECS, NotificationLevel,
+    SearchIndexStatus, SendMode, UpdateCheckStatus,
 };
+pub use filename::{ascii_fallback_file_name, export_filename_stem, portable_file_name};
+pub use hidden_text::{is_invisible_char, strip_invisible_chars};
 pub use ids::{
-    ArenaSessionId, AttachmentId, ConversationId, FolderId, MessageId, PresetId, ProviderId,
-    ToolCallId,
+    ArenaSessionId, AttachmentId, ConversationId, FolderId, McpRequestId, MessageId, PresetId,
+    ProviderId, ToolCallId, WindowId,
 };
+pub use image::{MAX_IMAGE_BYTES, sniff_image_mime};
 pub use markdown::{
     MarkdownBlock, MarkdownBlockKind, RichBlock, split_frozen_and_tail, split_markdown_blocks,
     split_rich_blocks, split_rich_frozen_and_tail,
@@ -76,14 +91,19 @@ pub use mcp::{
     MIN_MCP_TOOL_TIMEOUT_SECS, McpServerConfig, McpServerStatus, McpToolSpec, McpTransport,
     ToolApprovalState, ToolCallOutput, ToolCallRecord, USER_CANCELLED_REASON,
 };
+pub use mcp_context::{
+    McpCatalog, McpCompletionRef, McpListFailure, McpPromptArgument, McpPromptSpec,
+    McpResourceSpec, McpResourceTemplateSpec, UriTemplateVariable, expand_uri_template,
+    uri_template_variables,
+};
 pub use mention::{
-    MentionCategory, MentionTrigger, decode_base64_utf8, encode_base64, parse_mention_trigger,
-    strip_mention_trigger,
+    MentionCategory, MentionTrigger, decode_base64, decode_base64_utf8, encode_base64,
+    parse_mention_trigger, strip_mention_trigger,
 };
 pub use mermaid::{
-    DiagramKind, EdgeStyle, FlowDirection, LayoutEdge, LayoutGraph, LayoutNode, LayoutPoint,
-    MAX_MERMAID_EDGES, MAX_MERMAID_INPUT_BYTES, MAX_MERMAID_LABEL_CHARS, MAX_MERMAID_NESTING,
-    MAX_MERMAID_NODES, MermaidError, NodeShape, parse_and_layout_mermaid,
+    DiagramKind, EdgeStyle, FlowDirection, LayoutEdge, LayoutGraph, LayoutGroup, LayoutNode,
+    LayoutPoint, MAX_MERMAID_EDGES, MAX_MERMAID_INPUT_BYTES, MAX_MERMAID_LABEL_CHARS,
+    MAX_MERMAID_NESTING, MAX_MERMAID_NODES, MermaidError, NodeShape, parse_and_layout_mermaid,
 };
 pub use preset::{AssistantPreset, builtin_presets};
 pub use prompts::{
@@ -93,23 +113,34 @@ pub use prompts::{
     discover_template_variables, is_builtin_variable, parse_slash_invocation, render_template_with,
 };
 pub use provider::{
-    DEFAULT_GOOGLE_MODEL_ID, DEFAULT_LOCAL_MODEL_ID, DEFAULT_MODEL_ID, DEFAULT_OPENAI_MODEL_ID,
-    DEFAULT_QUICK_ASK_MODEL_ID, ModelInfo, ModelParams, ModelPricing, ProviderConfig, ProviderKind,
-    ReasoningEffort, ResponseLatency, SecretKey, SecretStore, TokenUsage, builtin_model_catalog,
-    default_model_pricing, estimate_cost_for_model,
+    DEFAULT_ANTHROPIC_FAST_MODEL_ID, DEFAULT_GOOGLE_FAST_MODEL_ID, DEFAULT_GOOGLE_MODEL_ID,
+    DEFAULT_LOCAL_MODEL_ID, DEFAULT_MODEL_ID, DEFAULT_OPENAI_FAST_MODEL_ID,
+    DEFAULT_OPENAI_MODEL_ID, DEFAULT_QUICK_ASK_MODEL_ID, LongContextPricing, ModelInfo,
+    ModelParams, ModelPricing, ProviderConfig, ProviderKind, ReasoningEffort, ResponseLatency,
+    SecretKey, SecretStore, SecretTransaction, TokenUsage, builtin_model_catalog,
+    default_model_pricing, default_model_pricing_at, estimate_cost_for_model,
+    estimate_cost_for_model_at, pricing_change_instants, pricing_for_model_at,
+    scheduled_model_pricing_at,
 };
+pub use text::{fold_for_match, grapheme_count, normalize_lowercase_char, truncate_graphemes};
 pub use theme::{
     LayoutTokens, RgbaColor, ShaleThemeTokens, SyntaxColors, ThemeAppearance, TypographyTokens,
-    builtin_community_themes, import_zed_theme_json,
+    builtin_community_themes, builtin_themes, contrasting_accent_foreground, import_zed_theme_json,
+    is_builtin_theme_name,
 };
+pub use throughput::{GenerationMeter, GenerationSample, MIN_GENERATION_WINDOW_MS};
 pub use tokens::{
     ContextBudget, IMAGE_ATTACHMENT_ESTIMATE_TOKENS, MAX_INLINE_TEXT_ATTACHMENT_BYTES,
-    MESSAGE_OVERHEAD_TOKENS, estimate_attachment_tokens, estimate_context_usage,
+    MESSAGE_OVERHEAD_TOKENS, TokenEstimator, estimate_attachment_tokens, estimate_context_usage,
     estimate_message_tokens, estimate_next_turn_budget, estimate_tokens, estimate_turn_cost_usd,
 };
 pub use tree::{
-    Attachment, AttachmentKind, Conversation, ConversationTree, Folder, InChatMatch, Message,
-    MessageStatus, Role, SubtreeNode,
+    Attachment, AttachmentKind, BranchMapRow, Conversation, ConversationTree, Folder, InChatMatch,
+    Message, MessageStatus, Role, StopReason, SubtreeNode, turn_request_count,
+};
+pub use web_search::{
+    BUILTIN_WEB_SERVER_ID, WEB_FETCH_TOOL, WEB_SEARCH_TOOL, WebSearchBackend, WebSearchConfig,
+    WebSearchResult,
 };
 
 #[cfg(test)]
@@ -147,6 +178,52 @@ mod tests {
         let debug_str = format!("{cmd:?}");
         assert!(!debug_str.contains("sk-live-super-secret"));
         assert!(debug_str.contains("[REDACTED]"));
+    }
+
+    #[test]
+    fn promote_quick_ask_preserves_optional_conversation_id() {
+        let conv_id = ConversationId::new();
+        let cmd = AppCommand::PromoteQuickAsk {
+            window_id: WindowId::new(),
+            conversation_id: Some(conv_id),
+            prompt: "What is WAL?".into(),
+            response: "Write-ahead logging.".into(),
+            response_status: None,
+            unsent_draft: None,
+            provider: ProviderKind::OpenAi,
+            model_id: "gpt-4.1".into(),
+            usage: None,
+            latency: None,
+        };
+        assert!(matches!(
+            cmd,
+            AppCommand::PromoteQuickAsk {
+                conversation_id: Some(id),
+                ref prompt,
+                ref response,
+                ..
+            } if id == conv_id && prompt == "What is WAL?" && response == "Write-ahead logging."
+        ));
+
+        let unallocated = AppCommand::PromoteQuickAsk {
+            window_id: WindowId::new(),
+            conversation_id: None,
+            prompt: "Hi".into(),
+            response: "Hello".into(),
+            response_status: None,
+            unsent_draft: None,
+            provider: ProviderKind::OpenAi,
+            model_id: "gpt-4.1".into(),
+            usage: None,
+            latency: None,
+        };
+        assert!(matches!(
+            unallocated,
+            AppCommand::PromoteQuickAsk {
+                conversation_id: None,
+                ..
+            }
+        ));
     }
 
     #[test]
@@ -617,6 +694,13 @@ mod tests {
         assert_eq!(lat.total_ms, 1_200);
         assert!((lat.tokens_per_sec - 100.0).abs() < 1e-6);
 
+        // Buffered replies have no generation window, so no rate either.
+        for (ttft_ms, total_ms, output_tokens) in [(900, 900, 350), (900, 904, 600)] {
+            let buffered = ResponseLatency::from_metrics(ttft_ms, total_ms, output_tokens);
+            assert_eq!(buffered.tokens_per_sec, 0.0);
+            assert_eq!(buffered.measured_tokens_per_sec(), None);
+        }
+
         let configs = ProviderConfig::default_configs();
         assert_eq!(configs.len(), ProviderKind::ALL.len());
         assert!(!builtin_model_catalog().is_empty());
@@ -878,7 +962,7 @@ mod tests {
             RgbaColor::from_hex("#E9E9E6").unwrap()
         );
         assert_eq!(light.border, RgbaColor::from_hex("#E3E3DF").unwrap());
-        assert_eq!(light.text, RgbaColor::from_hex("#17181C").unwrap());
+        assert_eq!(light.text, RgbaColor::from_hex("#1B1A17").unwrap());
         assert_eq!(light.accent, RgbaColor::from_hex("#4A55D6").unwrap());
         assert_eq!(
             light.accent_foreground,
@@ -1048,6 +1132,101 @@ mod tests {
     }
 
     #[test]
+    fn all_builtin_themes_meet_wcag_aa_contrast_across_all_surfaces() {
+        const WCAG_AA_NORMAL_TEXT: f64 = 4.5;
+
+        let themes = builtin_themes();
+        assert_eq!(themes.len(), 8, "expected all 8 built-in themes");
+
+        for theme in &themes {
+            let surfaces = [
+                ("background", theme.background),
+                ("surface", theme.surface),
+                ("elevated_surface", theme.elevated_surface),
+            ];
+            let foregrounds = [
+                ("text", theme.text),
+                ("text_muted", theme.text_muted),
+                ("text_accent", theme.text_accent),
+                ("accent", theme.accent),
+                ("success", theme.success),
+                ("warning", theme.warning),
+                ("error", theme.error),
+                ("syntax.keyword", theme.syntax.keyword),
+                ("syntax.string", theme.syntax.string),
+                ("syntax.comment", theme.syntax.comment),
+                ("syntax.function", theme.syntax.function),
+                ("syntax.type_name", theme.syntax.type_name),
+                ("syntax.number", theme.syntax.number),
+                ("syntax.operator", theme.syntax.operator),
+                ("syntax.constant", theme.syntax.constant),
+                ("syntax.variable", theme.syntax.variable),
+                ("syntax.punctuation", theme.syntax.punctuation),
+            ];
+
+            for (fg_name, fg) in foregrounds {
+                for (bg_name, bg) in surfaces {
+                    let ratio = fg.contrast_ratio_over(bg);
+                    assert!(
+                        ratio >= WCAG_AA_NORMAL_TEXT,
+                        "{}: {fg_name} ({fg}) on {bg_name} ({bg}) contrast {ratio:.2}:1 < {WCAG_AA_NORMAL_TEXT:.1}:1",
+                        theme.name
+                    );
+                }
+            }
+
+            let accent_ratio = theme.accent_foreground.contrast_ratio_over(theme.accent);
+            assert!(
+                accent_ratio >= WCAG_AA_NORMAL_TEXT,
+                "{}: accent_foreground ({}) on accent ({}) contrast {accent_ratio:.2}:1 < {WCAG_AA_NORMAL_TEXT:.1}:1",
+                theme.name,
+                theme.accent_foreground,
+                theme.accent
+            );
+        }
+    }
+
+    #[test]
+    fn rgba_composite_over_evaluates_translucent_contrast_accurately() {
+        let bg = RgbaColor::rgb(0x00, 0x00, 0x00);
+        let half_white = RgbaColor::rgba(0xFF, 0xFF, 0xFF, 0x80);
+        let composited = half_white.composite_over(bg);
+        assert_eq!(composited, RgbaColor::rgb(0x80, 0x80, 0x80));
+        let ratio = half_white.contrast_ratio_over(bg);
+        assert!(
+            (ratio - composited.contrast_ratio(bg)).abs() < 1e-9,
+            "contrast_ratio_over must match contrast of composited sRGB color"
+        );
+        assert!(
+            ratio > 5.0 && ratio < 5.5,
+            "50% white on black expected ~5.32:1, got {ratio:.2}:1"
+        );
+    }
+
+    #[test]
+    fn response_header_timeout_defaults_for_old_preferences_and_clamps() {
+        // Preferences saved before the field existed must load the default.
+        let old: AppPreferences = serde_json::from_str("{}").expect("deserialize");
+        assert_eq!(
+            old.response_header_timeout_secs,
+            DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS
+        );
+
+        for (raw, expected) in [
+            (0, MIN_RESPONSE_HEADER_TIMEOUT_SECS),
+            (600, 600),
+            (u32::MAX, MAX_RESPONSE_HEADER_TIMEOUT_SECS),
+        ] {
+            let mut prefs = AppPreferences {
+                response_header_timeout_secs: raw,
+                ..AppPreferences::default()
+            };
+            prefs.sanitize();
+            assert_eq!(prefs.response_header_timeout_secs, expected);
+        }
+    }
+
+    #[test]
     fn app_preferences_typography_bounds_clamp_safely() {
         let mut too_low = AppPreferences {
             ui_font_scale: 0.25,
@@ -1087,5 +1266,53 @@ mod tests {
         assert!((non_finite.prose_size_px - 14.0).abs() < 1e-6);
         assert!((non_finite.code_size_px - 13.0).abs() < 1e-6);
         assert!((non_finite.line_height - 1.55).abs() < 1e-6);
+    }
+
+    #[test]
+    fn create_conversation_request_id_serde_is_backwards_compatible() {
+        let tree = ConversationTree::new(Conversation::new("Created"));
+        let created_ev = CoreEvent::ConversationCreated {
+            request_id: Some(77),
+            tree: Box::new(tree.clone()),
+        };
+        let created_json = serde_json::to_string(&created_ev).unwrap();
+        let created_back: CoreEvent = serde_json::from_str(&created_json).unwrap();
+        assert_eq!(created_back, created_ev);
+
+        let legacy_created: CoreEvent = serde_json::from_value(json!({
+            "ConversationCreated": {
+                "tree": tree
+            }
+        }))
+        .expect("ConversationCreated without request_id deserializes");
+        assert!(matches!(
+            legacy_created,
+            CoreEvent::ConversationCreated {
+                request_id: None,
+                ..
+            }
+        ));
+
+        let failed_ev = CoreEvent::ConversationCreateFailed {
+            request_id: Some(77),
+            error: "disk full".into(),
+        };
+        let failed_json = serde_json::to_string(&failed_ev).unwrap();
+        let failed_back: CoreEvent = serde_json::from_str(&failed_json).unwrap();
+        assert_eq!(failed_back, failed_ev);
+
+        let legacy_failed: CoreEvent = serde_json::from_value(json!({
+            "ConversationCreateFailed": {
+                "error": "disk full"
+            }
+        }))
+        .expect("ConversationCreateFailed without request_id deserializes");
+        assert_eq!(
+            legacy_failed,
+            CoreEvent::ConversationCreateFailed {
+                request_id: None,
+                error: "disk full".into(),
+            }
+        );
     }
 }

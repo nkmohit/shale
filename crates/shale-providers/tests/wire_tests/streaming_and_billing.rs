@@ -338,7 +338,7 @@ async fn openrouter_pricing_and_local_server_auto_detect() {
     let or_models = or_provider.list_models().await.expect("or models");
     assert_eq!(or_models.len(), 2);
     let gpt4o = &or_models[0];
-    assert!(gpt4o.supports_vision);
+    assert_eq!(gpt4o.supports_vision, Some(true));
     assert!(gpt4o.supports_tools);
     assert!(gpt4o.supports_reasoning);
     let pricing = gpt4o.pricing.expect("parsed pricing");

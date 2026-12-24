@@ -1,6 +1,6 @@
 //! Message CRUD, streaming checkpoints, usage updates, and crash recovery.
 
-use std::collections::HashMap;
+use std::collections::HashSet;
 
 use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Row, params};
@@ -12,6 +12,7 @@ use shale_core::{
 use crate::db::Store;
 use crate::error::{StoreError, StoreResult};
 
+use super::usage_ledger::{mark_message_usage_counted_tx, sync_message_usage_tx};
 use super::{
     bump_updated_at, enum_from_string, enum_to_string, expect_one, from_micros, opt_to_json,
     parse_id, parse_json, parse_opt_id, parse_opt_json, to_micros, validate_parent_in_conversation,
@@ -110,11 +111,12 @@ fn message_status_kind(status: &MessageStatus) -> &'static str {
         MessageStatus::Streaming => "streaming",
         MessageStatus::Complete => "complete",
         MessageStatus::Cancelled => "cancelled",
+        MessageStatus::EndedEarly(_) => "ended_early",
         MessageStatus::Error(_) => "error",
     }
 }
 
-type UsageColumns = (
+pub(super) type UsageColumns = (
     Option<i64>,
     Option<i64>,
     Option<i64>,
@@ -122,7 +124,7 @@ type UsageColumns = (
     Option<i64>,
 );
 
-fn usage_columns(usage: Option<&TokenUsage>) -> UsageColumns {
+pub(super) fn usage_columns(usage: Option<&TokenUsage>) -> UsageColumns {
     match usage {
         Some(u) => (
             Some(i64::try_from(u.input_tokens).unwrap_or(i64::MAX)),
@@ -135,7 +137,26 @@ fn usage_columns(usage: Option<&TokenUsage>) -> UsageColumns {
     }
 }
 
+/// Inserts a message and records its usage, if any, in the usage ledger.
 pub(crate) fn insert_message_tx(conn: &Connection, m: &Message) -> StoreResult<()> {
+    insert_message_row(conn, m)?;
+    if m.usage.is_some() {
+        sync_message_usage_tx(conn, m.id)?;
+    }
+    Ok(())
+}
+
+/// Inserts a message whose usage is shown but never added to the usage ledger,
+/// now or by a later save: promoted Quick Ask answers and imported messages.
+pub(crate) fn insert_message_without_spend_tx(conn: &Connection, m: &Message) -> StoreResult<()> {
+    insert_message_row(conn, m)?;
+    if m.usage.is_some() {
+        mark_message_usage_counted_tx(conn, m.id)?;
+    }
+    Ok(())
+}
+
+fn insert_message_row(conn: &Connection, m: &Message) -> StoreResult<()> {
     let (in_tok, out_tok, reason_tok, cache_tok, cache_create_tok) =
         usage_columns(m.usage.as_ref());
     conn.prepare_cached(
@@ -172,8 +193,13 @@ pub(crate) fn insert_message_tx(conn: &Connection, m: &Message) -> StoreResult<(
 
 /// Messages.
 impl Store {
-    /// Inserts one message and bumps the conversation's `updated_at`.
-    pub fn insert_message(&self, message: &Message) -> StoreResult<()> {
+    /// Inserts one message, marks the conversation as active now, and returns its new
+    /// `updated_at`.
+    ///
+    /// That is the current time, or slightly more than the next conversation in the
+    /// sidebar if the clock moved back. A caller that keeps the conversation in memory
+    /// must take over the returned value, or the two would sort differently.
+    pub fn insert_message(&self, message: &Message) -> StoreResult<DateTime<Utc>> {
         self.with_tx(|tx| {
             if let Some(parent_id) = message.parent_id {
                 validate_parent_in_conversation(
@@ -184,28 +210,26 @@ impl Store {
                 )?;
             }
             insert_message_tx(tx, message)?;
-            bump_updated_at(tx, message.conversation_id, message.created_at)
+            bump_updated_at(tx, message.conversation_id)
         })
     }
 
-    /// Inserts many messages atomically (parents may appear after children).
+    /// Inserts many messages atomically (parents may appear after children) and marks
+    /// each affected conversation as active now.
     pub fn insert_messages(&self, messages: &[Message]) -> StoreResult<()> {
         self.with_tx(|tx| {
-            let mut latest: HashMap<ConversationId, DateTime<Utc>> = HashMap::new();
+            let mut touched: HashSet<ConversationId> = HashSet::new();
             for m in messages {
                 insert_message_tx(tx, m)?;
-                latest
-                    .entry(m.conversation_id)
-                    .and_modify(|t| *t = (*t).max(m.created_at))
-                    .or_insert(m.created_at);
+                touched.insert(m.conversation_id);
             }
             for m in messages {
                 if let Some(parent_id) = m.parent_id {
                     validate_parent_in_conversation(tx, m.conversation_id, m.id, parent_id)?;
                 }
             }
-            for (id, at) in latest {
-                bump_updated_at(tx, id, at)?;
+            for id in touched {
+                bump_updated_at(tx, id)?;
             }
             Ok(())
         })
@@ -226,7 +250,7 @@ impl Store {
     /// attachments, tool calls, usage, latency, status) of an existing message.
     /// Identity, parent, role, conversation, and `created_at` never change.
     pub fn update_message(&self, m: &Message) -> StoreResult<()> {
-        self.with_conn(|conn| {
+        self.with_tx(|conn| {
             let (in_tok, out_tok, reason_tok, cache_tok, cache_create_tok) =
                 usage_columns(m.usage.as_ref());
             let n = conn
@@ -257,7 +281,59 @@ impl Store {
                     cache_tok,
                     cache_create_tok,
                 ])?;
-            expect_one(n, "message", m.id)
+            expect_one(n, "message", m.id)?;
+            if m.usage.is_some() {
+                sync_message_usage_tx(conn, m.id)?;
+            }
+            Ok(())
+        })
+    }
+
+    /// Settles a message whose task died, but only if it is still `pending` or
+    /// `streaming`. Returns `false`, without changing anything, when the message
+    /// already has a final status.
+    ///
+    /// The status check is part of the `UPDATE`, so a finished reply can never be
+    /// overwritten. `m` may also be older than the row, because replies are saved
+    /// while they stream: its text, reasoning and tool calls are each used only
+    /// when they are longer than what is stored.
+    pub fn settle_interrupted_message(&self, m: &Message) -> StoreResult<bool> {
+        self.with_conn(|conn| {
+            let id = m.id.to_string();
+            // Lengths are compared as blobs because `length` of a text value stops
+            // at the first NUL character.
+            let updated = conn.execute(
+                "UPDATE messages
+                 SET content = CASE
+                         WHEN length(CAST(?2 AS BLOB)) > length(CAST(content AS BLOB))
+                         THEN ?2 ELSE content END,
+                     reasoning = CASE
+                         WHEN COALESCE(length(CAST(?3 AS BLOB)), 0)
+                             > COALESCE(length(CAST(reasoning AS BLOB)), 0)
+                         THEN ?3 ELSE reasoning END,
+                     tool_calls_json = CASE
+                         WHEN json_array_length(?4) > json_array_length(tool_calls_json)
+                         THEN ?4 ELSE tool_calls_json END,
+                     status_json = ?5,
+                     status = ?6
+                 WHERE id = ?1 AND status IN ('pending', 'streaming')",
+                params![
+                    id,
+                    m.content,
+                    m.reasoning,
+                    serde_json::to_string(&m.tool_calls)?,
+                    serde_json::to_string(&m.status)?,
+                    message_status_kind(&m.status),
+                ],
+            )?;
+            if updated == 0 {
+                conn.query_row("SELECT 1 FROM messages WHERE id = ?1", params![id], |_| {
+                    Ok(())
+                })
+                .optional()?
+                .ok_or_else(|| StoreError::not_found("message", m.id))?;
+            }
+            Ok(updated > 0)
         })
     }
 
@@ -284,7 +360,7 @@ impl Store {
     /// While the message's status is `pending` or `streaming`, the FTS5 update
     /// trigger is bypassed so periodic checkpoints do not churn the search
     /// index; the full text is indexed once when the message transitions to a
-    /// finalized status (`complete`, `cancelled`, or `error`).
+    /// finalized status (`complete`, `cancelled`, `ended_early`, or `error`).
     pub fn append_message_content(
         &self,
         id: MessageId,
@@ -346,7 +422,7 @@ impl Store {
         id: MessageId,
         usage: Option<&TokenUsage>,
     ) -> StoreResult<()> {
-        self.with_conn(|conn| {
+        self.with_tx(|conn| {
             let (in_tok, out_tok, reason_tok, cache_tok, cache_create_tok) = usage_columns(usage);
             let n = conn.execute(
                 "UPDATE messages
@@ -367,7 +443,8 @@ impl Store {
                     cache_create_tok,
                 ],
             )?;
-            expect_one(n, "message", id)
+            expect_one(n, "message", id)?;
+            sync_message_usage_tx(conn, id)
         })
     }
 

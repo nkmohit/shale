@@ -30,10 +30,11 @@ async fn stop_generation_cancels_mid_stream_cleanly() {
             title: Some("Cancel Test".into()),
             folder_id: None,
             preset_id: None,
+            request_id: None,
         })
         .unwrap();
     let conv_id = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
-        CoreEvent::ConversationLoaded { tree } => Some(tree.conversation().id),
+        CoreEvent::ConversationCreated { tree, .. } => Some(tree.conversation().id),
         _ => None,
     })
     .await;
@@ -192,8 +193,12 @@ async fn provider_save_deduplicates_stop_reconciles_stuck_streaming_and_empty_qu
     let model = MOCK_ARENA_MODELS[0].0.to_owned();
     handle
         .send(AppCommand::PromoteQuickAsk {
+            window_id: WindowId::new(),
+            conversation_id: None,
             prompt: "What does Pin guarantee in Rust?".into(),
             response: String::new(),
+            response_status: None,
+            unsent_draft: None,
             provider: ProviderKind::OpenAiCompatible,
             model_id: model.clone(),
             usage: None,
@@ -267,10 +272,11 @@ async fn stop_generation_persists_partial_usage_and_nonzero_tps() {
             title: Some("Cancelled Partial Usage".into()),
             folder_id: None,
             preset_id: None,
+            request_id: None,
         })
         .unwrap();
     let conv_id = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
-        CoreEvent::ConversationLoaded { tree } => Some(tree.conversation().id),
+        CoreEvent::ConversationCreated { tree, .. } => Some(tree.conversation().id),
         _ => None,
     })
     .await;
@@ -359,4 +365,120 @@ async fn stop_generation_persists_partial_usage_and_nonzero_tps() {
 
     handle.shutdown();
     mock.shutdown().await;
+}
+
+/// Text before a lone `</think>` is held back and then arrives as one delta. A stopped reply
+/// must still be timed from the moment the model began to write, in chat and in Arena.
+#[tokio::test]
+async fn stopped_replies_with_held_back_text_are_timed_from_its_start() {
+    use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+    const HOLD: Duration = Duration::from_millis(200);
+    const MODEL: &str = "deepseek-r1";
+
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                let _ = socket.read(&mut buf).await;
+                let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n";
+                let _ = socket.write_all(head.as_bytes()).await;
+                for content in ["Let me think about this.", "</think>The answer."] {
+                    let chunk = serde_json::json!({
+                        "choices": [{ "index": 0, "delta": { "content": content } }]
+                    });
+                    let _ = socket
+                        .write_all(format!("data: {chunk}\n\n").as_bytes())
+                        .await;
+                    tokio::time::sleep(HOLD).await;
+                }
+                // Keep the reply open until the client stops it.
+                while socket.read(&mut buf).await.is_ok_and(|n| n > 0) {}
+            });
+        }
+    });
+
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store,
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+    let kind = ProviderKind::OpenAiCompatible;
+    configure_openai_compat_provider(&handle, &mut rx, base_url, kind).await;
+
+    handle
+        .send(AppCommand::SendMessage {
+            conversation_id: shale_core::ConversationId::new(),
+            parent_id: None,
+            content: "Think, then answer.".into(),
+            attachments: Vec::new(),
+            provider_id: None,
+            provider: kind,
+            model_id: MODEL.into(),
+            params: ModelParams::default(),
+            use_knowledge: false,
+        })
+        .unwrap();
+    let (conversation_id, message_id) =
+        recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+            CoreEvent::StreamDelta {
+                conversation_id,
+                message_id,
+                text_delta,
+                ..
+            } if !text_delta.is_empty() => Some((conversation_id, message_id)),
+            _ => None,
+        })
+        .await;
+    handle
+        .send(AppCommand::StopGeneration {
+            conversation_id,
+            message_id: Some(message_id),
+        })
+        .unwrap();
+    let chat = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::StreamFinished { usage, latency, .. } => Some((usage, latency)),
+        _ => None,
+    })
+    .await;
+
+    handle
+        .send(AppCommand::RunArena {
+            prompt: "Think, then answer.".into(),
+            targets: vec![ArenaTarget::new(kind, MODEL, ModelParams::default())],
+        })
+        .unwrap();
+    let session_id = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::ArenaDelta {
+            session_id,
+            text_delta,
+            ..
+        } if !text_delta.is_empty() => Some(session_id),
+        _ => None,
+    })
+    .await;
+    handle.send(AppCommand::StopArena { session_id }).unwrap();
+    let arena = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::ArenaColumnFinished { usage, latency, .. } => Some((usage, latency)),
+        _ => None,
+    })
+    .await;
+
+    for (view, (usage, latency)) in [("chat", chat), ("arena", arena)] {
+        let tokens = usage.expect("estimated usage").output_tokens;
+        let latency = latency.expect("latency");
+        let rate = latency.measured_tokens_per_sec().expect(view);
+        // The text was written over at least `HOLD`, give or take network jitter.
+        let fastest = tokens as f64 / (HOLD.as_secs_f64() * 0.75);
+        assert!(rate <= fastest, "{view}: {rate} > {fastest}, {latency:?}");
+    }
+
+    handle.shutdown();
+    server.abort();
 }

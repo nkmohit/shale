@@ -1,6 +1,6 @@
 # Themes & Zed Theme Import
 
-Shale ships with **six built-in themes**—two flagship flat, hairline-bordered stone themes (**Shale Dark** and **Shale Light**) and four curated community palettes (**Catppuccin Mocha**, **Gruvbox Dark**, **Tokyo Night**, and **Rosé Pine Dawn**). You can also import any standard [Zed](https://zed.dev/docs/themes) theme JSON document directly into Shale.
+Shale ships with **eight built-in themes**: two flagship flat, hairline-bordered stone themes (**Shale Dark** and **Shale Light**), two WCAG AAA high-contrast themes (**Shale High-Contrast Dark** and **Shale High-Contrast Light**), and four curated community palettes (**Catppuccin Mocha**, **Gruvbox Dark**, **Tokyo Night**, and **Rosé Pine Dawn**). You can also import any standard [Zed](https://zed.dev/docs/themes) theme JSON document directly into Shale.
 
 ---
 
@@ -17,12 +17,14 @@ Theme definitions live in `shale_core::theme::ShaleThemeTokens` and are applied 
 
 ## Built-In Themes Overview
 
-All six built-in themes are constructed directly on `shale_core::theme::ShaleThemeTokens`; the four community palettes are also returned together by `shale_core::theme::builtin_community_themes()`:
+All eight built-in themes are constructed directly on `shale_core::theme::ShaleThemeTokens`; the four community palettes are also returned together by `shale_core::theme::builtin_community_themes()`:
 
 | Theme | Appearance | `ShaleThemeTokens` Entrypoint | Background | Surface | Text | Accent |
 | --- | --- | --- | --- | --- | --- | --- |
 | **Shale Dark** | Dark | `ShaleThemeTokens::shale_dark()` | `#0F1013` | `#131418` | `#E8E9ED` | `#7C8CFF` |
-| **Shale Light** | Light | `ShaleThemeTokens::shale_light()` | `#FFFFFF` | `#F6F6F4` | `#17181C` | `#4A55D6` |
+| **Shale Light** | Light | `ShaleThemeTokens::shale_light()` | `#FFFFFF` | `#F6F6F4` | `#1B1A17` | `#4A55D6` |
+| **Shale High-Contrast Dark** | Dark | `ShaleThemeTokens::shale_high_contrast_dark()` | `#000000` | `#0A0B0E` | `#FFFFFF` | `#8FA8FF` |
+| **Shale High-Contrast Light** | Light | `ShaleThemeTokens::shale_high_contrast_light()` | `#FFFFFF` | `#F5F6F8` | `#000000` | `#1D2CB0` |
 | **Catppuccin Mocha** | Dark | `ShaleThemeTokens::catppuccin_mocha()` | `#1E1E2E` | `#181825` | `#CDD6F4` | `#CBA6F7` |
 | **Gruvbox Dark** | Dark | `ShaleThemeTokens::gruvbox_dark()` | `#282828` | `#1D2021` | `#EBDBB2` | `#FABD2F` |
 | **Tokyo Night** | Dark | `ShaleThemeTokens::tokyo_night()` | `#1A1B26` | `#16161E` | `#C0CAF5` | `#7AA2F7` |
@@ -48,7 +50,7 @@ Cool stone canvas with subtle blue-grey cast (`ShaleThemeTokens::shale_dark()`):
 | `sidebar_border` | `border_subtle` | `#1D1F25` | Inner dividers, table rows, user turn hairlines |
 | `input` | *(derived)* | `#2C2F37` | Input and composer borders |
 | `foreground` | `text` | `#E8E9ED` | Primary prose and headings |
-| `muted_foreground` | `text_muted` | `#8B8F9A` | Secondary labels and inactive navigation |
+| `muted_foreground` | `text_muted` | `#979BA8` | Secondary labels and inactive navigation |
 | `primary` | `accent` | `#7C8CFF` | Shale Indigo: primary button, active branch, streaming caret |
 | `primary_foreground` | `accent_foreground` | `#0F1013` | Text/icons rendered on `primary` |
 | `primary_hover` / `link` | `text_accent` | `#95A2FF` | Links and primary hover state |
@@ -66,14 +68,14 @@ Cool stone canvas with subtle blue-grey cast (`ShaleThemeTokens::shale_dark()`):
 | --- | --- | --- |
 | `keyword` | `#B79CFF` | Regular |
 | `string` | `#9BD8A4` | Regular |
-| `comment` | `#5D616C` | Italic |
+| `comment` | `#848895` | Italic |
 | `function` | `#8FB4FF` | Regular |
 | `type_name` | `#6FD3C7` | Regular |
 | `number` | `#F0A46A` | Regular |
 | `operator` | `#A9ADB8` | Regular |
 | `constant` | `#F2C27B` | Regular |
 | `variable` | `#DADCE2` | Regular |
-| `punctuation` | `#7E838F` | Regular |
+| `punctuation` | `#8A8F9C` | Regular |
 
 ---
 
@@ -92,32 +94,77 @@ Warm paper-stone chrome over a crisp white reading canvas (`ShaleThemeTokens::sh
 | `border` | `border` | `#E3E3DF` | Primary 1 px hairline dividers and cards |
 | `sidebar_border` | `border_subtle` | `#EDEDEA` | Inner dividers, table rows, user turn hairlines |
 | `input` | *(derived)* | `#D9D9D4` | Input and composer borders |
-| `foreground` | `text` | `#17181C` | Primary prose and headings |
-| `muted_foreground` | `text_muted` | `#63656E` | Secondary labels and inactive navigation |
+| `foreground` | `text` | `#1B1A17` | Primary prose and headings |
+| `muted_foreground` | `text_muted` | `#575651` | Secondary labels and inactive navigation |
 | `primary` | `accent` | `#4A55D6` | Shale Indigo (Light): primary button, active branch, caret |
 | `primary_foreground` | `accent_foreground` | `#FFFFFF` | Text/icons rendered on `primary` |
 | `primary_hover` / `link` | `text_accent` | `#3B45C2` | Links and primary hover state |
 | `ring` | *(derived)* | `#4A55D680` | Keyboard focus ring (50% alpha) |
 | `selection` | `selection` | `#4A55D626` | Text and item selection highlight (15% alpha) |
-| `success` | `success` | `#1F8F55` | Connected status, approved tool calls, fastest telemetry |
-| `warning` | `warning` | `#B7791F` | Pending MCP tool approval border and badge |
-| `danger` | `error` | `#D23F3F` | Errors, denied tool calls, destructive actions |
-| `info` | *(derived)* | `#2B7FB8` | Informational status badges |
+| `success` | `success` | `#1A7645` | Connected status, approved tool calls, fastest telemetry |
+| `warning` | `warning` | `#905C15` | Pending MCP tool approval border and badge |
+| `danger` | `error` | `#BF3333` | Errors, denied tool calls, destructive actions |
+| `info` | *(derived)* | `#246B9C` | Informational status badges |
 
 #### Shale Light Syntax Palette (`SyntaxColors`)
 
 | Token | Hex | Style |
 | --- | --- | --- |
-| `keyword` | `#7046D6` | Regular |
-| `string` | `#2E7D4F` | Regular |
-| `comment` | `#9A9CA4` | Italic |
+| `keyword` | `#693FCC` | Regular |
+| `string` | `#287347` | Regular |
+| `comment` | `#666560` | Italic |
 | `function` | `#3046C9` | Regular |
-| `type_name` | `#0E7C72` | Regular |
-| `number` | `#B85A1C` | Regular |
-| `operator` | `#4A4D57` | Regular |
-| `constant` | `#A86412` | Regular |
-| `variable` | `#1E2026` | Regular |
-| `punctuation` | `#6B6E78` | Regular |
+| `type_name` | `#0E746A` | Regular |
+| `number` | `#A64F16` | Regular |
+| `operator` | `#4A4944` | Regular |
+| `constant` | `#98580F` | Regular |
+| `variable` | `#1B1A17` | Regular |
+| `punctuation` | `#65645E` | Regular |
+
+---
+
+## High-Contrast Palettes
+
+**Shale High-Contrast Dark** (`ShaleThemeTokens::shale_high_contrast_dark()`) and **Shale High-Contrast Light** (`ShaleThemeTokens::shale_high_contrast_light()`) are for readers who need stronger contrast than the flagship themes. Select either one in **Settings → Appearance** or from the Command Palette. Both target WCAG AAA for primary text:
+
+- **Primary text**: at least `7:1` against `background`, `surface`, and `elevated_surface`.
+- **Muted text and borders**: at least `4.5:1` against `background`.
+- **Focus rings**: selecting either theme also turns on high-visibility focus rings.
+
+### High-Contrast Surface & Semantic Tokens
+
+| `ShaleThemeTokens` Field | Shale High-Contrast Dark | Shale High-Contrast Light |
+| --- | --- | --- |
+| `appearance` | `Dark` | `Light` |
+| `background` | `#000000` | `#FFFFFF` |
+| `surface` | `#0A0B0E` | `#F5F6F8` |
+| `elevated_surface` | `#14161C` | `#E8EBF0` |
+| `border` | `#9EA4B8` | `#4A4F5C` |
+| `border_subtle` | `#787F96` | `#626878` |
+| `text` | `#FFFFFF` | `#000000` |
+| `text_muted` | `#C8CDD9` | `#3A3E4A` |
+| `text_accent` | `#9BB2FF` | `#1A279E` |
+| `accent` | `#8FA8FF` | `#1D2CB0` |
+| `accent_foreground` | `#000000` | `#FFFFFF` |
+| `selection` | `#8FA8FF4D` | `#1D2CB02E` |
+| `success` | `#5FF2A0` | `#0E6B3A` |
+| `warning` | `#FFD166` | `#8A5300` |
+| `error` | `#FF7A7A` | `#B01919` |
+
+### High-Contrast Syntax Palettes (`SyntaxColors`)
+
+| `SyntaxColors` Field | Shale High-Contrast Dark | Shale High-Contrast Light |
+| --- | --- | --- |
+| `keyword` | `#D2BCFF` | `#4B1DA8` |
+| `string` | `#8CF5B2` | `#0E6334` |
+| `comment` *(italic)* | `#B0B6C6` | `#4A4F5C` |
+| `function` | `#9BC4FF` | `#16299E` |
+| `type_name` | `#76ECE0` | `#065B54` |
+| `number` | `#FFBD80` | `#8C3A00` |
+| `operator` | `#E0E4EE` | `#1F232B` |
+| `constant` | `#FFD78A` | `#7D4300` |
+| `variable` | `#FFFFFF` | `#000000` |
+| `punctuation` | `#C8CDD9` | `#3A3E4A` |
 
 ---
 
@@ -136,28 +183,28 @@ Returned together by `shale_core::theme::builtin_community_themes()` and individ
 | `border` | `#45475A` | `#504945` | `#3B4261` | `#DFDAD9` |
 | `border_subtle` | `#313244` | `#3C3836` | `#24283B` | `#F4EDE8` |
 | `text` | `#CDD6F4` | `#EBDBB2` | `#C0CAF5` | `#575279` |
-| `text_muted` | `#A6ADC8` | `#A89984` | `#9AA5CE` | `#797593` |
+| `text_muted` | `#A6ADC8` | `#BDAE93` | `#9AA5CE` | `#635F7A` |
 | `text_accent` / `accent` | `#CBA6F7` | `#FABD2F` | `#7AA2F7` | `#286983` |
 | `accent_foreground` | `#1E1E2E` | `#282828` | `#1A1B26` | `#FAF4ED` |
 | `selection` | `#CBA6F733` | `#FABD2F33` | `#7AA2F733` | `#907AA926` |
 | `success` | `#A6E3A1` | `#B8BB26` | `#9ECE6A` | `#286983` |
-| `warning` | `#F9E2AF` | `#FE8019` | `#E0AF68` | `#EA9D34` |
-| `error` | `#F38BA8` | `#FB4934` | `#F7768E` | `#B4637A` |
+| `warning` | `#F9E2AF` | `#FE8019` | `#E0AF68` | `#935B0F` |
+| `error` | `#F38BA8` | `#FC8071` | `#F7768E` | `#A14D65` |
 
 ### Community Syntax Palettes (`SyntaxColors`)
 
 | `SyntaxColors` Field | Catppuccin Mocha | Gruvbox Dark | Tokyo Night | Rosé Pine Dawn |
 | --- | --- | --- | --- | --- |
-| `keyword` | `#CBA6F7` | `#FB4934` | `#BB9AF7` | `#286983` |
-| `string` | `#A6E3A1` | `#B8BB26` | `#9ECE6A` | `#B3741E` |
-| `comment` *(italic)* | `#6C7086` | `#928374` | `#565F89` | `#9893A5` |
-| `function` | `#89B4FA` | `#8EC07C` | `#7AA2F7` | `#B4637A` |
-| `type_name` | `#F9E2AF` | `#FABD2F` | `#2AC3DE` | `#56949F` |
-| `number` | `#FAB387` | `#D3869B` | `#FF9E64` | `#907AA9` |
-| `operator` | `#89DCEB` | `#FE8019` | `#89DDFF` | `#797593` |
-| `constant` | `#FAB387` | `#D3869B` | `#FF9E64` | `#907AA9` |
+| `keyword` | `#CBA6F7` | `#FC8071` | `#BB9AF7` | `#286983` |
+| `string` | `#A6E3A1` | `#B8BB26` | `#9ECE6A` | `#905D18` |
+| `comment` *(italic)* | `#999DAD` | `#AEA397` | `#8F97B9` | `#6B6579` |
+| `function` | `#89B4FA` | `#8EC07C` | `#7AA2F7` | `#A14D65` |
+| `type_name` | `#F9E2AF` | `#FABD2F` | `#2AC3DE` | `#416F77` |
+| `number` | `#FAB387` | `#D791A4` | `#FF9E64` | `#755E91` |
+| `operator` | `#89DCEB` | `#FE8019` | `#89DDFF` | `#66627D` |
+| `constant` | `#FAB387` | `#D791A4` | `#FF9E64` | `#755E91` |
 | `variable` | `#CDD6F4` | `#EBDBB2` | `#C0CAF5` | `#575279` |
-| `punctuation` | `#9399B2` | `#BDAE93` | `#737AA2` | `#797593` |
+| `punctuation` | `#979DB5` | `#BDAE93` | `#959AB8` | `#66627D` |
 
 ---
 
@@ -171,7 +218,7 @@ Wherever a model appears (title bar pill, composer picker, message headers, Aren
 | Anthropic | `#D97757` | `#D97757` |
 | Google Gemini | `#4C8DF6` | `#4C8DF6` |
 | OpenRouter | `#9B7BFF` | `#9B7BFF` |
-| Ollama | `#E8E9ED` | `#17181C` |
+| Ollama | `#E8E9ED` | `#1B1A17` |
 | LM Studio | `#5AB8E8` | `#5AB8E8` |
 | OpenAI-Compatible / Custom | `#8B8F9A` | `#8B8F9A` |
 

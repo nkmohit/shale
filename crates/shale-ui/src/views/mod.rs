@@ -4,19 +4,24 @@ mod approval_args;
 mod arena;
 mod artifact_pane;
 mod composer;
+mod composer_paste;
+mod delete_confirm;
 mod empty_state;
 mod inspector;
+mod mcp_context;
 pub mod overlays;
-mod quick_ask;
+pub(crate) mod quick_ask;
 pub mod rich_blocks;
 mod settings;
 mod sidebar;
+pub mod startup_error;
 pub mod thread;
-mod titlebar;
+pub mod titlebar;
 mod toast;
 pub mod tool_output_preview;
+mod web_search;
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
@@ -27,21 +32,28 @@ use gpui_kit::component::message_scroller::MessageScrollerState;
 use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::{ActiveTheme as _, v_flex};
 use gpui_kit::{
-    AppContext as _, Context, Entity, FocusHandle, Focusable, IntoElement, KeyDownEvent,
+    App, AppContext as _, Context, Entity, FocusHandle, Focusable, IntoElement, KeyDownEvent,
     ListAlignment, ListOffset, ListState, ParentElement as _, Pixels, Render, ScrollHandle,
-    Styled as _, Subscription, Task, Window, div, point, prelude::*, px,
+    Styled as _, Subscription, Task, UniformListScrollHandle, WeakFocusHandle, Window, div, point,
+    prelude::*, px,
 };
+use shale_core::mcp::strip_redacted_query;
 use shale_core::{
     AppCommand, ArenaTarget, AssistantPreset, Attachment, AttachmentId, AttachmentKind,
-    ConversationId, CoreEvent, DEFAULT_MCP_TOOL_TIMEOUT_SECS, Folder, FolderId, MAX_ARENA_COLUMNS,
-    MAX_MCP_TOOL_TIMEOUT_SECS, MIN_MCP_TOOL_TIMEOUT_SECS, McpServerConfig, McpTransport,
-    MentionCategory, Message, MessageId, ModelParams, NotificationLevel, PresetId,
-    PromptBuiltinContext, PromptCategory, PromptImportMode, PromptTemplate, PromptVariable,
-    ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, ShaleThemeTokens, ThemeAppearance,
+    ConversationId, CoreEvent, DEFAULT_MCP_TOOL_TIMEOUT_SECS, ExternalAppKind, Folder, FolderId,
+    MAX_ARENA_COLUMNS, MAX_MCP_TOOL_TIMEOUT_SECS, MIN_MCP_TOOL_TIMEOUT_SECS, McpServerConfig,
+    McpTransport, MentionCategory, Message, MessageId, ModelParams, NotificationLevel, PresetId,
+    PromptBuiltinContext, PromptCategory, PromptImportMode, PromptTemplate, ProviderConfig,
+    ProviderId, ProviderKind, ReasoningEffort, ShaleThemeTokens, ThemeAppearance,
     ToolApprovalState, ToolCallId, builtin_presets, decode_base64_utf8, encode_base64,
     parse_mention_trigger, strip_mention_trigger,
 };
 
+use self::composer_paste::{
+    ImagePastePlan, MAX_IMAGE_PASTE_BYTES, PasteContent, choose_paste_content, plan_image_paste,
+    transcode_to_png,
+};
+use self::mcp_context::{ActivePromptVarFill, FillField, FillSource};
 use crate::actions::{
     ApprovePendingTool, AttachFile, CompactActiveBranch, CopyActiveArtifact, CycleArtifactViewMode,
     CyclePaneNext, CyclePanePrev, DenyPendingTool, DismissOverlay, EditAndBranch, FocusSearch,
@@ -54,18 +66,22 @@ use crate::actions::{
     ZoomOut, ZoomReset,
 };
 use crate::state::{
-    AppMode, CommandCallback, FrameTimingTracker, InChatFindField, InChatFindMatch, MentionEntry,
-    ModelPickerOption, ModelPickerTarget, PendingSend, ProviderPreset, SendMode, SettingsTab,
-    ShaleUiState, SlashMenuItem,
+    AppMode, CommandCallback, FrameTimingTracker, InChatFindField, InChatFindMatch, McpBlankValue,
+    McpSecretsForm, MentionEntry, ModelPickerOption, ModelPickerTarget, ModelSelection, PaidAction,
+    PendingSend, PendingSendDispatch, ProviderPreset, QuickAskPaidAction, SendMode, SettingsTab,
+    ShaleUiState, SlashMenuItem, join_drafts,
 };
 use crate::theme::{
-    ShalePalette, apply_shale_dark, apply_shale_light, apply_shale_theme_with_typography,
-    apply_typography_settings, builtin_all_themes, is_high_contrast_theme_name,
+    ShalePalette, apply_shale_theme_with_typography, apply_typography_settings, builtin_all_themes,
+    is_high_contrast_theme_name, platform_shortcut,
 };
 
 /// Callback invoked when the user requests opening a new independent workspace window
 /// (optionally focused on a specific conversation).
 pub type NewWindowCallback = Arc<dyn Fn(Option<ConversationId>) + Send + Sync>;
+
+/// Help shown next to the Reasoning level in the Inspector and the preset editor.
+pub(crate) const REASONING_LEVEL_HINT: &str = "Set a level for models that can reason. If a local model shows its reasoning in the answer, a level can separate the two, but text may then appear later. If replies stop streaming, choose Off.";
 
 /// Returns a persistent, keyed [`FocusHandle`] for custom interactive controls so they participate
 /// in Tab focus traversal and keyboard activation (`Enter` / `Space`).
@@ -90,19 +106,15 @@ pub enum McpFormTransport {
     Http,
 }
 
-/// External AI tools supported for direct one-click MCP config import.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum McpExternalImportSource {
-    ClaudeDesktop,
-    Cursor,
-    VsCode,
-    Zed,
-}
-
 /// A single key + masked-value secret row in the `Settings → MCP Servers` add/edit form.
 pub(crate) struct McpSecretRowInput {
     pub(crate) key_input: Entity<InputState>,
     pub(crate) value_input: Entity<InputState>,
+    /// Key under which the row was loaded from a saved server, or `None` for a
+    /// row added in the form.
+    pub(crate) saved_key: Option<String>,
+    /// Keeps the value placeholder in step with the name in `key_input`.
+    _key_changes: Subscription,
 }
 
 /// Tracks when the virtualized sidebar [`ListState`] needs a structural reset, count splice, or height remeasure.
@@ -117,30 +129,44 @@ pub(crate) struct SidebarListSyncKey {
     pub(crate) renaming_folder_id: Option<FolderId>,
 }
 
-/// Root application view mounted inside the main Shale window (or standalone Quick Ask window).
-/// Active inline template variable fill session inside the Composer card.
-pub(crate) struct ActivePromptVarFill {
-    pub(crate) template: PromptTemplate,
-    pub(crate) variables: Vec<PromptVariable>,
-    pub(crate) inputs: Vec<Entity<InputState>>,
+/// A Quick Ask or Arena reply to store with its prompt in a new conversation.
+struct PromotedAnswer {
+    text: String,
+    status: shale_core::MessageStatus,
+    usage: Option<shale_core::TokenUsage>,
+    latency: Option<shale_core::ResponseLatency>,
 }
 
-/// Root GPUI workspace view.
+/// Root application view mounted inside the main Shale window (or standalone Quick Ask window).
 pub struct ShaleRootView {
     pub state: ShaleUiState,
     on_command: CommandCallback,
     on_new_window: Option<NewWindowCallback>,
     focus_handle: FocusHandle,
     quick_ask_previous_focus: Option<FocusHandle>,
+    /// Focus-trap container of the delete confirmation dialog.
+    delete_confirm_focus: FocusHandle,
+    delete_confirm_cancel_focus: FocusHandle,
+    delete_confirm_previous_focus: Option<FocusHandle>,
+    /// Conversation that the standalone Quick Ask window is saving before it closes.
+    standalone_save: Option<ConversationId>,
+    /// That save failed, so the answer on screen is the only copy and edits must not clear it.
+    standalone_save_failed: bool,
     pub(crate) sidebar_list_focus: FocusHandle,
     pub(crate) thread_focus: FocusHandle,
     pub(crate) inspector_focus: FocusHandle,
     pane_cycle_index: usize,
     pub(crate) sidebar_list_state: ListState,
     pub(crate) sidebar_list_sync_key: SidebarListSyncKey,
+    pub(crate) branch_map_scroll: UniformListScrollHandle,
+    /// Leaf (and row density) the branch map was last scrolled to; see `sync_branch_map_scroll`.
+    pub(crate) branch_map_scroll_anchor: Cell<Option<(MessageId, bool)>>,
     pub(crate) scroller: Entity<MessageScrollerState>,
     pub(crate) arena_scroll_handles: Vec<ScrollHandle>,
+    pub(crate) arena_track_scroll_handle: ScrollHandle,
     arena_last_offsets: Vec<f32>,
+    /// Focus seen by the last Arena render, used to notice when the keyboard moves it.
+    arena_last_focused: RefCell<Option<WeakFocusHandle>>,
     arena_sync_in_progress: bool,
     pub(crate) arena_entrance_generation: u64,
     pub(crate) sidebar_search_input: Entity<InputState>,
@@ -148,6 +174,9 @@ pub struct ShaleRootView {
     pub(crate) rename_input: Entity<InputState>,
     pub(crate) composer_input: Entity<TextareaState>,
     pub(crate) active_prompt_vars: Option<ActivePromptVarFill>,
+    /// MCP replies that arrived while the user was composing a character with an
+    /// input method; applied when the composition ends.
+    pub(crate) held_mcp_replies: Vec<CoreEvent>,
     pub(crate) arena_composer_input: Entity<TextareaState>,
     pub(crate) quick_ask_input: Entity<InputState>,
     pub(crate) palette_input: Entity<InputState>,
@@ -164,6 +193,8 @@ pub struct ShaleRootView {
     pub(crate) knowledge_folder_input: Entity<InputState>,
     pub(crate) knowledge_embed_endpoint_input: Entity<InputState>,
     pub(crate) knowledge_embed_model_input: Entity<InputState>,
+    pub(crate) web_search_url_input: Entity<InputState>,
+    pub(crate) web_search_key_input: Entity<InputState>,
     pub(crate) import_path_input: Entity<InputState>,
     pub(crate) external_config_path_input: Entity<InputState>,
     pub(crate) export_path_input: Entity<InputState>,
@@ -221,7 +252,10 @@ impl Drop for ShaleRootView {
         if self.state.quick_ask.is_streaming || self.state.quick_ask.active_request_id.is_some() {
             let request_id = self.state.quick_ask.active_request_id.take();
             self.state.quick_ask.is_streaming = false;
-            (self.on_command)(AppCommand::CancelQuickAsk { request_id });
+            (self.on_command)(AppCommand::CancelQuickAsk {
+                window_id: self.state.window_id,
+                request_id,
+            });
         }
     }
 }
@@ -241,35 +275,21 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        if let Some(matched) = builtin_all_themes()
-            .into_iter()
-            .find(|t| t.name == state.active_theme_name)
-        {
+        // Theme, typography and focus rings are app-wide, so a secondary window built from
+        // default state must not touch them before its preferences arrive.
+        if !state.inherit_global_theme {
             apply_shale_theme_with_typography(
-                &matched,
+                &state.effective_theme(),
                 state.ui_font_scale,
                 state.prose_size_px,
                 state.code_size_px,
                 cx,
             );
-        } else if state.is_dark {
-            apply_shale_dark(cx);
-            apply_typography_settings(
-                state.prose_size_px,
-                state.code_size_px,
-                state.ui_font_scale,
-                cx,
-            );
-        } else {
-            apply_shale_light(cx);
-            apply_typography_settings(
-                state.prose_size_px,
-                state.code_size_px,
-                state.ui_font_scale,
+            crate::theme::set_always_visible_focus_rings_global(
+                state.always_visible_focus_rings,
                 cx,
             );
         }
-        crate::theme::set_always_visible_focus_rings_global(state.always_visible_focus_rings, cx);
 
         let focus_handle = cx.focus_handle();
         let sidebar_list_focus = cx.focus_handle();
@@ -282,6 +302,7 @@ impl ShaleRootView {
         let arena_scroll_handles: Vec<ScrollHandle> = (0..MAX_ARENA_COLUMNS)
             .map(|_| ScrollHandle::new())
             .collect();
+        let arena_track_scroll_handle = ScrollHandle::new();
         let arena_last_offsets = vec![0.0; MAX_ARENA_COLUMNS];
 
         let sidebar_search_input = cx.new(|cx| {
@@ -373,10 +394,11 @@ impl ShaleRootView {
 
         let mut provider_key_inputs = HashMap::new();
         let mut provider_url_inputs = HashMap::new();
+        let key_placeholder = state.provider_api_key_placeholder();
         for cfg in &state.providers {
             let key_input = cx.new(|cx| {
                 InputState::new(window, cx)
-                    .placeholder("Enter API key (stored in OS keychain)")
+                    .placeholder(key_placeholder)
                     .masked(true)
             });
             provider_key_inputs.insert(cfg.id, key_input);
@@ -408,6 +430,16 @@ impl ShaleRootView {
                 input.set_value(state.knowledge_embeddings.model.clone(), window, cx);
             }
             input
+        });
+        let web_search_url_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("http://127.0.0.1:8888")
+                .default_value(state.web_search.searxng_url.clone())
+        });
+        let web_search_key_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder("Enter API key")
+                .masked(true)
         });
         let import_path_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(
@@ -486,8 +518,7 @@ impl ShaleRootView {
         let new_mcp_name_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("Server name (e.g. sqlite)"));
         let new_mcp_cmd_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder("Command or URL (e.g. npx -y @modelcontextprotocol/server-memory)")
+            InputState::new(window, cx).placeholder(mcp_target_placeholder(McpFormTransport::Stdio))
         });
         let new_mcp_args_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -499,6 +530,7 @@ impl ShaleRootView {
             "",
             McpFormTransport::Stdio,
             false,
+            state.mcp_secret_value_placeholder(McpBlankValue::New),
             window,
             cx,
         )];
@@ -536,11 +568,12 @@ impl ShaleRootView {
                         let input = input_state.read(cx);
                         (input.value(), input.cursor())
                     };
+                    this.drop_draft_model_if_composer_empty(cx);
                     let matches = this.state.filtered_slash_menu_items(&val);
                     this.state.slash_menu_open = !matches.is_empty();
-                    if this.state.slash_menu_selected >= matches.len() {
-                        this.state.slash_menu_selected = 0;
-                    }
+                    // Typing re-sorts the list. A selection kept by position could
+                    // point at a server prompt after a command was typed in full.
+                    this.state.slash_menu_selected = 0;
                     if this.state.slash_menu_open {
                         this.state.mention_menu_open = false;
                         this.state.mention_trigger = None;
@@ -564,17 +597,22 @@ impl ShaleRootView {
                         this.apply_selected_mention(window, cx);
                         return;
                     }
-                    let should_send = match this.state.send_mode {
-                        SendMode::EnterSends => *secondary || !*shift,
-                        SendMode::ModEnterSends => *secondary,
-                    };
-                    if should_send {
+                    // Cmd/Ctrl+Enter also dispatches `SendPrompt`, which has already submitted by
+                    // now. Submitting again would send the draft that a sent edit just put back.
+                    if this.state.send_mode == SendMode::EnterSends && !*secondary && !*shift {
                         this.submit_composer(window, cx);
                     }
                 }
                 _ => {}
             },
         ));
+
+        // A composition can end without a change event, so watch every update.
+        subscriptions.push(
+            cx.observe_in(&composer_input, window, |this, _, window, cx| {
+                this.apply_held_mcp_replies(window, cx);
+            }),
+        );
 
         // Inline Inspector System Prompt live sync to active model_params.system_prompt
         subscriptions.push(cx.subscribe_in(
@@ -617,24 +655,20 @@ impl ShaleRootView {
             |this, state, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
                     let live = state.read(cx).value().to_string();
-                    this.state.quick_ask.prompt = live;
-                    if !this.state.quick_ask.is_streaming
-                        && this
-                            .state
-                            .quick_ask
-                            .answered_prompt
-                            .as_deref()
-                            .map(str::trim)
-                            != Some(this.state.quick_ask.prompt.trim())
-                    {
-                        this.state.quick_ask.clear_answer();
-                    }
+                    this.apply_quick_ask_edit(live);
                     cx.notify();
                 }
-                InputEvent::PressEnter { secondary, .. } => {
+                InputEvent::PressEnter { secondary, shift } => {
+                    // Cmd/Ctrl+Enter also dispatches `SendPrompt`, which has already promoted and
+                    // closed Quick Ask by now. Promoting again would create a second chat.
+                    if !this.state.quick_ask_open && !this.state.standalone_quick_ask {
+                        return;
+                    }
                     if *secondary {
                         this.promote_quick_ask(window, cx);
-                    } else {
+                    } else if *shift {
+                        // `handle_capture_key_down` has already submitted for plain Enter.
+                        // Submitting again here would send the prompt twice.
                         this.submit_quick_ask(window, cx);
                     }
                 }
@@ -654,6 +688,9 @@ impl ShaleRootView {
                     cx.notify();
                 }
                 InputEvent::PressEnter { .. } => {
+                    if !this.state.command_palette_open {
+                        return;
+                    }
                     this.execute_selected_palette_entry(window, cx);
                 }
                 _ => {}
@@ -671,6 +708,9 @@ impl ShaleRootView {
                     cx.notify();
                 }
                 InputEvent::PressEnter { .. } => {
+                    if this.state.model_picker_target.is_none() {
+                        return;
+                    }
                     this.apply_selected_model_picker_option(window, cx);
                 }
                 _ => {}
@@ -684,18 +724,20 @@ impl ShaleRootView {
             |this, state, event: &InputEvent, window, cx| match event {
                 InputEvent::Change => {
                     let query = state.read(cx).value().to_string();
-                    this.state.search_query = query.clone();
-                    this.state.global_search_selected = 0;
-                    this.emit_command(AppCommand::SearchConversations { query, limit: 50 });
+                    let cmd = this.state.begin_global_search(query, 50);
+                    this.emit_command(cmd);
                     cx.notify();
                 }
                 InputEvent::PressEnter { .. } => {
+                    if !this.state.global_search_open {
+                        return;
+                    }
                     if !this.state.filtered_search_hits().is_empty() {
                         this.open_selected_global_search_hit(window, cx);
                     } else {
                         let query = state.read(cx).value().to_string();
-                        this.state.search_query = query.clone();
-                        this.emit_command(AppCommand::SearchConversations { query, limit: 50 });
+                        let cmd = this.state.begin_global_search(query, 50);
+                        this.emit_command(cmd);
                         cx.notify();
                     }
                 }
@@ -851,8 +893,16 @@ impl ShaleRootView {
                                 this.cycle_prompt_var_focus(shift, window, cx);
                                 cx.stop_propagation();
                             }
+                            "down" | "up" if !shift => {
+                                let delta = if key == "down" { 1 } else { -1 };
+                                if this.move_fill_suggestion(delta, cx) {
+                                    cx.stop_propagation();
+                                }
+                            }
                             "enter" if !shift => {
-                                this.commit_prompt_var_fill(window, cx);
+                                if !this.accept_selected_fill_suggestion(window, cx) {
+                                    this.commit_prompt_var_fill(window, cx);
+                                }
                                 cx.stop_propagation();
                             }
                             "escape" => {
@@ -934,15 +984,24 @@ impl ShaleRootView {
             on_new_window: None,
             focus_handle,
             quick_ask_previous_focus: None,
+            delete_confirm_focus: cx.focus_handle(),
+            delete_confirm_cancel_focus: cx.focus_handle(),
+            delete_confirm_previous_focus: None,
+            standalone_save: None,
+            standalone_save_failed: false,
             sidebar_list_focus,
             thread_focus,
             inspector_focus,
             pane_cycle_index: 0,
             sidebar_list_state,
             sidebar_list_sync_key: SidebarListSyncKey::default(),
+            branch_map_scroll: UniformListScrollHandle::new(),
+            branch_map_scroll_anchor: Cell::new(None),
             scroller,
             arena_scroll_handles,
+            arena_track_scroll_handle,
             arena_last_offsets,
+            arena_last_focused: RefCell::default(),
             arena_sync_in_progress: false,
             arena_entrance_generation: 0,
             sidebar_search_input,
@@ -950,6 +1009,7 @@ impl ShaleRootView {
             rename_input,
             composer_input,
             active_prompt_vars: None,
+            held_mcp_replies: Vec::new(),
             arena_composer_input,
             quick_ask_input,
             palette_input,
@@ -966,6 +1026,8 @@ impl ShaleRootView {
             knowledge_folder_input,
             knowledge_embed_endpoint_input,
             knowledge_embed_model_input,
+            web_search_url_input,
+            web_search_key_input,
             import_path_input,
             external_config_path_input,
             export_path_input,
@@ -1021,6 +1083,27 @@ impl ShaleRootView {
             .map_or(0, |cache| cache.len())
     }
 
+    /// Number of tool-argument approval previews currently cached on this view.
+    #[must_use]
+    pub fn cached_approval_preview_count(&self) -> usize {
+        self.approval_preview_cache
+            .try_borrow()
+            .map_or(0, |cache| cache.len())
+    }
+
+    /// Releases per-conversation view and thread-local render caches when switching
+    /// away from or closing a conversation.
+    fn clear_conversation_view_caches(&self) {
+        if let Ok(mut cache) = self.approval_preview_cache.try_borrow_mut() {
+            cache.clear();
+        }
+        if let Ok(mut cache) = self.tool_output_preview_cache.try_borrow_mut() {
+            cache.clear();
+        }
+        rich_blocks::clear_rich_block_caches();
+        artifact_pane::clear_highlight_cache();
+    }
+
     /// Creates a standalone borderless Quick Ask window view (for `--quick-ask`).
     #[must_use]
     pub fn quick_ask_window(
@@ -1045,10 +1128,86 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if let Some(saving) = self.standalone_save {
+            match &event {
+                // Emitted after the write, so closing the only window (which quits the app)
+                // can no longer cut the save off.
+                CoreEvent::ConversationLoaded { tree } if tree.conversation().id == saving => {
+                    window.remove_window();
+                    return;
+                }
+                // This window draws no toasts. Show the failure next to the answer instead.
+                // Other errors say nothing about this save, which may still succeed.
+                CoreEvent::QuickAskPromotionFailed {
+                    conversation_id,
+                    error,
+                } if *conversation_id == saving => {
+                    self.standalone_save = None;
+                    self.standalone_save_failed = self.state.quick_ask.answered_prompt.is_some();
+                    self.state.quick_ask.error = Some(format!("Could not save this chat: {error}"));
+                    cx.notify();
+                }
+                _ => {}
+            }
+        }
+        // The standalone window has no composer on screen, so it leaves the draft stored.
+        if let CoreEvent::ComposerDraftLoaded {
+            conversation_id,
+            text,
+        } = &event
+            && !self.state.standalone_quick_ask
+            && self.state.active_conversation_id() == Some(*conversation_id)
+        {
+            self.add_unsent_draft(text, window, cx);
+            self.emit_command(AppCommand::ClearComposerDraft {
+                conversation_id: *conversation_id,
+            });
+        }
         if matches!(event, CoreEvent::ArenaStarted { .. }) {
             self.bump_arena_entrance_generation();
         }
-        let effect = self.state.apply_core_event(event);
+        let was_confirming_delete = self.state.pending_delete.is_some();
+        let Some(event) = self.apply_mcp_context_event(event, window, cx) else {
+            return;
+        };
+        // The slash menu keeps its selection by row, and new lists move the rows.
+        let selected_slash_item = (self.state.slash_menu_open
+            && matches!(
+                event,
+                CoreEvent::McpCatalogUpdated { .. } | CoreEvent::McpServersUpdated { .. }
+            ))
+        .then(|| {
+            let draft = self.composer_input.read(cx).value();
+            let items = self.state.filtered_slash_menu_items(&draft);
+            (draft, items.get(self.state.slash_menu_selected).cloned())
+        });
+        let mut effect = self.state.apply_core_event(event);
+        if was_confirming_delete && self.state.pending_delete.is_none() {
+            // The thread is gone, and with it the focused dialog and the button that opened it.
+            // Without a rendered focus target the workspace shortcuts would stop working.
+            self.delete_confirm_previous_focus = None;
+            self.focus_handle.focus(window, cx);
+        }
+        if effect.conversation_changed {
+            self.clear_conversation_view_caches();
+        }
+        if let Some((draft, selected)) = selected_slash_item {
+            self.state.slash_menu_selected = self
+                .state
+                .filtered_slash_menu_items(&draft)
+                .iter()
+                .position(|item| Some(item) == selected.as_ref())
+                .unwrap_or(0);
+        }
+        if let Some(text) = effect.restore_composer_text.take() {
+            self.replace_composer_text(text, window, cx);
+        }
+        if let Some((conversation_id, message_id)) = effect.reveal_message {
+            self.emit_command(AppCommand::RevealMessage {
+                conversation_id,
+                message_id,
+            });
+        }
         if let Some(ref edit_id) = self.editing_mcp_server_id
             && !self.state.mcp_servers.iter().any(|(c, _)| c.id == *edit_id)
         {
@@ -1082,33 +1241,27 @@ impl ShaleRootView {
                 cx,
             );
         }
-        if let Some((theme_name, is_dark, scale)) = effect.apply_preferences_theme {
-            if let Some(matched) = builtin_all_themes()
-                .into_iter()
-                .chain(self.state.custom_themes.iter().cloned())
-                .find(|t| t.name == theme_name)
-            {
+        if effect.apply_preferences_theme {
+            let theme = match self.state.active_theme() {
+                // An imported theme can reach a secondary window after the preferences naming
+                // it. Keep the app-wide theme then; `ThemesImported` applies the real one.
+                None if self.state.inherit_global_theme => None,
+                None => Some(self.state.effective_theme()),
+                found => found,
+            };
+            if let Some(theme) = theme {
                 apply_shale_theme_with_typography(
-                    &matched,
-                    scale,
+                    &theme,
+                    self.state.ui_font_scale,
                     self.state.prose_size_px,
                     self.state.code_size_px,
-                    cx,
-                );
-            } else if is_dark {
-                apply_shale_dark(cx);
-                apply_typography_settings(
-                    self.state.prose_size_px,
-                    self.state.code_size_px,
-                    scale,
                     cx,
                 );
             } else {
-                apply_shale_light(cx);
                 apply_typography_settings(
                     self.state.prose_size_px,
                     self.state.code_size_px,
-                    scale,
+                    self.state.ui_font_scale,
                     cx,
                 );
             }
@@ -1149,30 +1302,30 @@ impl ShaleRootView {
                     .update(cx, |s, cx| s.set_value(model, window, cx));
             }
         }
+        if effect.sync_web_search {
+            let url = self.state.web_search.searxng_url.clone();
+            if self.web_search_url_input.read(cx).value().as_ref() != url.as_str() {
+                self.web_search_url_input
+                    .update(cx, |s, cx| s.set_value(url, window, cx));
+            }
+        }
         if effect.sync_provider_urls {
             self.sync_provider_url_widgets(window, cx);
+        }
+        if effect.sync_secret_store_placeholders {
+            self.sync_secret_store_placeholders(window, cx);
         }
         if effect.sync_model_params {
             self.sync_model_param_widgets(window, cx);
         }
-        if let Some((conversation_id, message_id, tool_call_id)) = effect.auto_approve_tool_call {
-            self.emit_command(AppCommand::ApproveToolCall {
-                conversation_id,
-                message_id,
-                tool_call_id,
-            });
-        }
-        if let Some(persisted_conv_id) = effect.flush_pending_send
-            && let Some(pending) = self.state.pending_send.take()
+        if let Some(PendingSendDispatch {
+            conversation_id,
+            parent_id,
+            pending,
+        }) = effect.flush_pending_send
         {
-            let parent_id = self
-                .state
-                .active_tree
-                .as_ref()
-                .filter(|t| t.conversation().id == persisted_conv_id)
-                .and_then(|t| t.conversation().active_leaf);
             self.emit_command(AppCommand::SendMessage {
-                conversation_id: persisted_conv_id,
+                conversation_id,
                 parent_id,
                 content: pending.content,
                 attachments: pending.attachments,
@@ -1182,6 +1335,15 @@ impl ShaleRootView {
                 params: pending.params,
                 use_knowledge: pending.use_knowledge,
             });
+        }
+        if effect.repeat_global_search {
+            let cmd = self.state.repeat_global_search(50);
+            self.emit_command(cmd);
+        }
+        if let Some(request_id) = effect.restore_failed_send
+            && self.composer_is_empty(cx)
+        {
+            self.move_failed_send_to_composer(request_id, window, cx);
         }
         if effect.open_quick_ask {
             cx.activate(true);
@@ -1324,17 +1486,17 @@ impl ShaleRootView {
         });
     }
 
-    /// Validates and applies a new global Quick Ask shortcut, persisting preferences
-    /// and emitting [`AppCommand::RebindGlobalShortcut`], or surfacing a conflict banner.
+    /// Validates a new global Quick Ask shortcut and requests it with
+    /// [`AppCommand::RebindGlobalShortcut`], or surfaces a conflict banner.
+    ///
+    /// The saved shortcut stays as it is until the engine reports the new one in
+    /// [`CoreEvent::PreferencesLoaded`]. The system may still reject it, and any
+    /// preference save meanwhile must not store a shortcut that does not work.
     pub(crate) fn apply_global_shortcut_rebind(&mut self, raw: &str, cx: &mut Context<Self>) {
         self.state.recording_global_shortcut = false;
         match crate::state::validate_global_shortcut_input(raw) {
             Ok(canonical) => {
                 self.state.global_shortcut_conflict = None;
-                self.state.global_quick_ask_shortcut = canonical.clone();
-                self.state.global_hotkey_status.shortcut =
-                    crate::state::format_global_shortcut_display(&canonical);
-                self.persist_preferences();
                 self.emit_command(AppCommand::RebindGlobalShortcut {
                     shortcut: canonical,
                 });
@@ -1409,6 +1571,9 @@ impl ShaleRootView {
         self.close_quick_ask_state(cx);
         self.state.mode = mode;
         self.state.recording_global_shortcut = false;
+        if self.state.pending_delete.is_some() {
+            self.cancel_pending_delete(window, cx);
+        }
         self.close_command_palette(window, cx);
         self.close_model_picker(window, cx);
         self.state.global_search_open = false;
@@ -1431,6 +1596,11 @@ impl ShaleRootView {
     /// Opens the in-window Quick Ask floating overlay over the current workspace mode,
     /// capturing the previously focused element so dismissing restores focus.
     pub fn open_quick_ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.pending_delete.is_some() {
+            // Return focus to the control that opened the dialog before it is captured below.
+            // The dialog's own buttons are not rendered once Quick Ask replaces it.
+            self.cancel_pending_delete(window, cx);
+        }
         if !self.state.quick_ask_open {
             let qa_fh = self.quick_ask_input.read(cx).focus_handle(cx);
             let palette_fh = self.palette_input.read(cx).focus_handle(cx);
@@ -1467,6 +1637,7 @@ impl ShaleRootView {
         if self.state.quick_ask_open {
             self.cancel_quick_ask(cx);
             self.state.quick_ask.model_picker_open = false;
+            self.state.quick_ask.pending_over_budget_confirm = None;
             self.state.quick_ask_open = false;
         }
         self.quick_ask_previous_focus = None;
@@ -1791,14 +1962,20 @@ impl ShaleRootView {
         self.provider_url_inputs
             .retain(|id, _| active_ids.contains(id));
 
+        let key_placeholder = self.state.provider_api_key_placeholder();
         for cfg in &self.state.providers {
-            self.provider_key_inputs.entry(cfg.id).or_insert_with(|| {
-                cx.new(|cx| {
+            if let Some(key_input) = self.provider_key_inputs.get(&cfg.id) {
+                key_input.update(cx, |input, cx| {
+                    input.set_placeholder(key_placeholder, window, cx);
+                });
+            } else {
+                let key_input = cx.new(|cx| {
                     InputState::new(window, cx)
-                        .placeholder("Enter API key (stored in OS keychain)")
+                        .placeholder(key_placeholder)
                         .masked(true)
-                })
-            });
+                });
+                self.provider_key_inputs.insert(cfg.id, key_input);
+            }
 
             if let Some(url_input) = self.provider_url_inputs.get(&cfg.id) {
                 let target_url = cfg.base_url.clone();
@@ -1818,6 +1995,90 @@ impl ShaleRootView {
                 self.provider_url_inputs.insert(cfg.id, url_input);
             }
         }
+    }
+
+    /// Synchronizes credential input placeholders across Providers and MCP forms whenever the
+    /// active secret store switches between persistent OS keychain and volatile session memory.
+    pub(crate) fn sync_secret_store_placeholders(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let key_placeholder = self.state.provider_api_key_placeholder();
+        for key_input in self.provider_key_inputs.values() {
+            key_input.update(cx, |input, cx| {
+                input.set_placeholder(key_placeholder, window, cx);
+            });
+        }
+        self.sync_mcp_secret_value_placeholders(window, cx);
+    }
+
+    /// Saved transport of the MCP server in the edit form, if there is one.
+    fn edited_mcp_transport(&self) -> Option<&McpTransport> {
+        let id = self.editing_mcp_server_id.as_deref()?;
+        self.state
+            .mcp_servers
+            .iter()
+            .find(|(cfg, _)| cfg.id == id)
+            .map(|(cfg, _)| &cfg.transport)
+    }
+
+    /// What the MCP form currently does with saved secrets.
+    pub(crate) fn mcp_secrets_form(&self) -> McpSecretsForm {
+        match (self.edited_mcp_transport(), self.mcp_form_transport) {
+            (None, _) => McpSecretsForm::Add,
+            (Some(McpTransport::Stdio { .. }), McpFormTransport::Stdio)
+            | (Some(McpTransport::Http { .. }), McpFormTransport::Http) => McpSecretsForm::Edit,
+            _ => McpSecretsForm::EditOtherTransport,
+        }
+    }
+
+    /// Updates what each MCP secret row says about leaving its value blank.
+    fn sync_mcp_secret_value_placeholders(&self, window: &mut Window, cx: &mut Context<Self>) {
+        let saved_secrets = match (self.mcp_secrets_form(), self.edited_mcp_transport()) {
+            (McpSecretsForm::Edit, Some(transport)) => Some(mcp_transport_secrets(transport)),
+            _ => None,
+        };
+        for row in &self.mcp_secret_rows {
+            // The store keeps a secret by the name that is in the form when saving.
+            let key = row.key_input.read(cx).value().trim().to_owned();
+            let renamed = row.saved_key.as_ref().is_some_and(|saved| *saved != key);
+            let blank = if !renamed && saved_secrets.is_some_and(|saved| saved.contains_key(&key)) {
+                McpBlankValue::KeepsSaved
+            } else if row.saved_key.is_some() {
+                McpBlankValue::NotCarriedOver
+            } else {
+                McpBlankValue::New
+            };
+            let placeholder = self.state.mcp_secret_value_placeholder(blank);
+            row.value_input.update(cx, |input, cx| {
+                input.set_placeholder(placeholder, window, cx);
+            });
+        }
+    }
+
+    /// Names of saved MCP secrets that saving the form would delete because their
+    /// row has another name now and no value to store under it.
+    fn renamed_mcp_secrets_without_value(&self, cx: &Context<Self>) -> Vec<String> {
+        if self.mcp_secrets_form() != McpSecretsForm::Edit {
+            return Vec::new();
+        }
+        let Some(saved_secrets) = self.edited_mcp_transport().map(mcp_transport_secrets) else {
+            return Vec::new();
+        };
+        self.mcp_secret_rows
+            .iter()
+            .filter_map(|row| {
+                let saved_key = row.saved_key.as_ref()?;
+                let key = row.key_input.read(cx).value();
+                let key = key.trim();
+                // A row without a name is not saved at all, whatever its value is.
+                let has_no_value =
+                    key.is_empty() || row.value_input.read(cx).value().trim().is_empty();
+                (key != saved_key && has_no_value && saved_secrets.contains_key(saved_key))
+                    .then(|| saved_key.clone())
+            })
+            .collect()
     }
 
     /// Installs a curated provider preset by emitting [`AppCommand::InstallProviderPreset`]
@@ -1887,6 +2148,16 @@ impl ShaleRootView {
             .push(Folder::new(name.clone(), next_order));
         self.state.bump_sidebar_generation();
         self.emit_command(AppCommand::CreateFolder { name });
+        cx.notify();
+    }
+
+    /// Clears the sidebar filter and returns focus to its input so the user can type again.
+    pub(crate) fn clear_sidebar_search(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // `sync_live_input_values` copies the cleared value into the state on the next render.
+        self.sidebar_search_input.update(cx, |input, cx| {
+            input.set_value("", window, cx);
+            input.focus(window, cx);
+        });
         cx.notify();
     }
 
@@ -1963,6 +2234,40 @@ impl ShaleRootView {
             "Indexing knowledge folder",
             format!("Queued {path} for local knowledge indexing."),
         );
+        cx.notify();
+    }
+
+    /// Requests a test of the embedding endpoint and model as currently typed,
+    /// without saving them. The engine reports the result as a notification.
+    pub(crate) fn test_knowledge_embedding_settings(&mut self, cx: &mut Context<Self>) {
+        let mut config = shale_core::KnowledgeEmbeddingConfig {
+            enabled: true,
+            endpoint_url: self
+                .knowledge_embed_endpoint_input
+                .read(cx)
+                .value()
+                .to_string(),
+            model: self
+                .knowledge_embed_model_input
+                .read(cx)
+                .value()
+                .to_string(),
+        };
+        config.sanitize();
+        if config.is_configured() {
+            self.state.push_notification(
+                NotificationLevel::Info,
+                "Testing embeddings",
+                format!("Requesting a test vector from {}.", config.model),
+            );
+            self.emit_command(AppCommand::TestKnowledgeEmbeddings { config });
+        } else {
+            self.state.push_notification(
+                NotificationLevel::Warning,
+                "Embeddings endpoint required",
+                "Enter an endpoint URL and a model name to test.",
+            );
+        }
         cx.notify();
     }
 
@@ -2620,18 +2925,11 @@ impl ShaleRootView {
         key: &str,
         transport: McpFormTransport,
         is_existing: bool,
+        val_placeholder: &'static str,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> McpSecretRowInput {
-        let key_placeholder = match transport {
-            McpFormTransport::Stdio => "ENV_KEY (e.g. GITHUB_TOKEN)",
-            McpFormTransport::Http => "Header-Name (e.g. Authorization)",
-        };
-        let val_placeholder = if is_existing {
-            "Leave blank to keep existing secret"
-        } else {
-            "Secret value (masked)"
-        };
+        let key_placeholder = mcp_secret_key_placeholder(transport);
         let key_owned = key.to_owned();
         let key_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -2643,15 +2941,33 @@ impl ShaleRootView {
                 .placeholder(val_placeholder)
                 .masked(true)
         });
+        let key_changes = cx.subscribe_in(
+            &key_input,
+            window,
+            |this, _, event: &InputEvent, window, cx| {
+                if matches!(event, InputEvent::Change) {
+                    this.sync_mcp_secret_value_placeholders(window, cx);
+                }
+            },
+        );
         McpSecretRowInput {
             key_input,
             value_input,
+            saved_key: is_existing.then(|| key.to_owned()),
+            _key_changes: key_changes,
         }
     }
 
     /// Appends a fresh empty key + masked-value row to the MCP secrets list.
     pub(crate) fn add_mcp_secret_row(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let row = Self::make_mcp_secret_row("", self.mcp_form_transport, false, window, cx);
+        let row = Self::make_mcp_secret_row(
+            "",
+            self.mcp_form_transport,
+            false,
+            self.state.mcp_secret_value_placeholder(McpBlankValue::New),
+            window,
+            cx,
+        );
         self.mcp_secret_rows.push(row);
         cx.notify();
     }
@@ -2678,13 +2994,59 @@ impl ShaleRootView {
         map
     }
 
-    /// Switches the active transport mode (`Stdio` vs `Http`) in the MCP add/edit form.
+    /// Refreshes transport-specific placeholders on the MCP endpoint and existing secret key inputs
+    /// without clearing user-typed values or modifying masked secret values.
+    fn sync_mcp_form_transport_placeholders(
+        &self,
+        transport: McpFormTransport,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let target_placeholder = mcp_target_placeholder(transport);
+        self.new_mcp_cmd_input.update(cx, |s, cx| {
+            s.set_placeholder(target_placeholder, window, cx)
+        });
+        let key_placeholder = mcp_secret_key_placeholder(transport);
+        for row in &self.mcp_secret_rows {
+            row.key_input
+                .update(cx, |s, cx| s.set_placeholder(key_placeholder, window, cx));
+        }
+        self.sync_mcp_secret_value_placeholders(window, cx);
+    }
+
+    /// Resets the MCP add/edit form fields, secret rows, and transport placeholders back to Stdio.
+    fn reset_mcp_form(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.mcp_form_transport = McpFormTransport::Stdio;
+        self.new_mcp_name_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.new_mcp_cmd_input.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+            s.set_placeholder(mcp_target_placeholder(McpFormTransport::Stdio), window, cx);
+        });
+        self.new_mcp_args_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.new_mcp_timeout_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.mcp_secret_rows = vec![Self::make_mcp_secret_row(
+            "",
+            McpFormTransport::Stdio,
+            false,
+            self.state.mcp_secret_value_placeholder(McpBlankValue::New),
+            window,
+            cx,
+        )];
+    }
+
+    /// Switches the active transport mode (`Stdio` vs `Http`) in the MCP add/edit form and
+    /// refreshes transport-specific placeholders on existing inputs.
     pub(crate) fn set_mcp_form_transport(
         &mut self,
         transport: McpFormTransport,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.mcp_form_transport = transport;
+        self.sync_mcp_form_transport_placeholders(transport, window, cx);
         cx.notify();
     }
 
@@ -2710,6 +3072,10 @@ impl ShaleRootView {
             return;
         };
 
+        let new_placeholder = self.state.mcp_secret_value_placeholder(McpBlankValue::New);
+        let saved_placeholder = self
+            .state
+            .mcp_secret_value_placeholder(McpBlankValue::KeepsSaved);
         self.editing_mcp_server_id = Some(cfg.id.clone());
         self.new_mcp_name_input
             .update(cx, |s, cx| s.set_value(cfg.name.clone(), window, cx));
@@ -2725,8 +3091,10 @@ impl ShaleRootView {
                 self.mcp_form_transport = McpFormTransport::Stdio;
                 let quoted_cmd = quote_mcp_arg(&command);
                 let quoted_args = join_mcp_args(&args);
-                self.new_mcp_cmd_input
-                    .update(cx, |s, cx| s.set_value(quoted_cmd, window, cx));
+                self.new_mcp_cmd_input.update(cx, |s, cx| {
+                    s.set_value(quoted_cmd, window, cx);
+                    s.set_placeholder(mcp_target_placeholder(McpFormTransport::Stdio), window, cx);
+                });
                 self.new_mcp_args_input
                     .update(cx, |s, cx| s.set_value(quoted_args, window, cx));
                 self.mcp_secret_rows = if env.is_empty() {
@@ -2734,21 +3102,31 @@ impl ShaleRootView {
                         "",
                         McpFormTransport::Stdio,
                         false,
+                        new_placeholder,
                         window,
                         cx,
                     )]
                 } else {
                     env.keys()
                         .map(|k| {
-                            Self::make_mcp_secret_row(k, McpFormTransport::Stdio, true, window, cx)
+                            Self::make_mcp_secret_row(
+                                k,
+                                McpFormTransport::Stdio,
+                                true,
+                                saved_placeholder,
+                                window,
+                                cx,
+                            )
                         })
                         .collect()
                 };
             }
             McpTransport::Http { url, headers } => {
                 self.mcp_form_transport = McpFormTransport::Http;
-                self.new_mcp_cmd_input
-                    .update(cx, |s, cx| s.set_value(url, window, cx));
+                self.new_mcp_cmd_input.update(cx, |s, cx| {
+                    s.set_value(url, window, cx);
+                    s.set_placeholder(mcp_target_placeholder(McpFormTransport::Http), window, cx);
+                });
                 self.new_mcp_args_input
                     .update(cx, |s, cx| s.set_value("", window, cx));
                 self.mcp_secret_rows = if headers.is_empty() {
@@ -2756,6 +3134,7 @@ impl ShaleRootView {
                         "",
                         McpFormTransport::Http,
                         false,
+                        new_placeholder,
                         window,
                         cx,
                     )]
@@ -2763,7 +3142,14 @@ impl ShaleRootView {
                     headers
                         .keys()
                         .map(|k| {
-                            Self::make_mcp_secret_row(k, McpFormTransport::Http, true, window, cx)
+                            Self::make_mcp_secret_row(
+                                k,
+                                McpFormTransport::Http,
+                                true,
+                                saved_placeholder,
+                                window,
+                                cx,
+                            )
                         })
                         .collect()
                 };
@@ -2775,22 +3161,7 @@ impl ShaleRootView {
     /// Cancels editing an MCP server and clears all form fields.
     pub(crate) fn cancel_edit_mcp_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.editing_mcp_server_id = None;
-        self.mcp_form_transport = McpFormTransport::Stdio;
-        self.new_mcp_name_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
-        self.new_mcp_cmd_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
-        self.new_mcp_args_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
-        self.new_mcp_timeout_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
-        self.mcp_secret_rows = vec![Self::make_mcp_secret_row(
-            "",
-            McpFormTransport::Stdio,
-            false,
-            window,
-            cx,
-        )];
+        self.reset_mcp_form(window, cx);
         cx.notify();
     }
 
@@ -2903,8 +3274,23 @@ impl ShaleRootView {
             }
         };
 
-        let is_edit = self.editing_mcp_server_id.is_some();
+        // The form never sees saved values, so it cannot move one to another name.
+        let renamed_secrets = self.renamed_mcp_secrets_without_value(cx);
+        if !renamed_secrets.is_empty() {
+            self.state.push_notification(
+                NotificationLevel::Warning,
+                "Enter the renamed secret again",
+                format!(
+                    "Nothing was saved. The secret stored for {} cannot be moved to another name. Enter the new name and the value again, restore the old name to keep the secret, or remove the row to delete it.",
+                    renamed_secrets.join(", ")
+                ),
+            );
+            cx.notify();
+            return;
+        }
+
         let mut target_changed_with_kept_secrets = false;
+        let mut keys_without_value: Vec<String> = Vec::new();
         let (id, enabled) = if let Some(edit_id) = self.editing_mcp_server_id.take() {
             let existing = self
                 .state
@@ -2913,22 +3299,32 @@ impl ShaleRootView {
                 .find(|(c, _)| c.id == edit_id)
                 .map(|(c, _)| c);
             if let Some(prev) = existing {
-                let has_kept_secret = match &transport {
-                    McpTransport::Stdio { env, .. } => env.values().any(String::is_empty),
-                    McpTransport::Http { headers, .. } => headers.values().any(String::is_empty),
-                };
-                if has_kept_secret {
-                    target_changed_with_kept_secrets = match (&prev.transport, &transport) {
-                        (
-                            McpTransport::Stdio { command: old_c, .. },
-                            McpTransport::Stdio { command: new_c, .. },
-                        ) => old_c != new_c,
-                        (
-                            McpTransport::Http { url: old_u, .. },
-                            McpTransport::Http { url: new_u, .. },
-                        ) => !mcp_http_origin(old_u).eq_ignore_ascii_case(mcp_http_origin(new_u)),
-                        _ => true,
-                    };
+                let new_secrets = mcp_transport_secrets(&transport);
+                let keeps_secret = mcp_transport_secrets(&prev.transport)
+                    .keys()
+                    .any(|key| new_secrets.get(key).is_some_and(String::is_empty));
+                match (&prev.transport, &transport) {
+                    (
+                        McpTransport::Stdio { command: old_c, .. },
+                        McpTransport::Stdio { command: new_c, .. },
+                    ) => target_changed_with_kept_secrets = keeps_secret && old_c != new_c,
+                    (
+                        McpTransport::Http { url: old_u, .. },
+                        McpTransport::Http { url: new_u, .. },
+                    ) => {
+                        let keeps_query = has_redacted_query(old_u) && has_redacted_query(new_u);
+                        target_changed_with_kept_secrets = (keeps_secret || keeps_query)
+                            && !mcp_http_origin(old_u).eq_ignore_ascii_case(mcp_http_origin(new_u));
+                    }
+                    // Environment variables and headers are stored separately, so
+                    // the store keeps no value across this change.
+                    _ => {
+                        keys_without_value = new_secrets
+                            .iter()
+                            .filter(|(_, value)| value.is_empty())
+                            .map(|(key, _)| key.clone())
+                            .collect();
+                    }
                 }
             }
             let existing_enabled = existing.is_none_or(|c| c.enabled);
@@ -2946,22 +3342,7 @@ impl ShaleRootView {
         };
         let redacted = config.redacted_for_ui();
 
-        self.mcp_form_transport = McpFormTransport::Stdio;
-        self.new_mcp_name_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
-        self.new_mcp_cmd_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
-        self.new_mcp_args_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
-        self.new_mcp_timeout_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
-        self.mcp_secret_rows = vec![Self::make_mcp_secret_row(
-            "",
-            McpFormTransport::Stdio,
-            false,
-            window,
-            cx,
-        )];
+        self.reset_mcp_form(window, cx);
 
         if let Some((existing_cfg, _)) = self.state.mcp_servers.iter_mut().find(|(c, _)| c.id == id)
         {
@@ -2976,42 +3357,35 @@ impl ShaleRootView {
         if target_changed_with_kept_secrets {
             self.state.push_notification(
                 NotificationLevel::Warning,
-                "MCP server updated (target changed)",
+                "MCP server target changed",
                 format!(
-                    "Saved \"{name}\". Existing secrets were kept for the new target — remove or rotate them if they should not be shared."
+                    "Existing secrets of \"{name}\" are kept for the new target. Remove or rotate them if they should not be shared."
                 ),
             );
-        } else {
+        }
+        if !keys_without_value.is_empty() {
             self.state.push_notification(
-                NotificationLevel::Success,
-                if is_edit {
-                    "MCP server updated"
-                } else {
-                    "MCP server added"
-                },
-                format!("Saved MCP server \"{name}\"."),
+                NotificationLevel::Warning,
+                "MCP server transport changed",
+                format!(
+                    "Secrets saved for the previous transport of \"{name}\" are not carried over. Edit the server and enter a value for: {}.",
+                    keys_without_value.join(", ")
+                ),
             );
         }
+        // The engine reports success once the keychain has accepted the secrets, and
+        // whether they are kept for this session only.
         cx.notify();
     }
 
-    /// Emits [`AppCommand::ImportExternalConfig`] for a platform-standard external AI tool config
-    /// path (metadata-only path construction; zero disk I/O in `shale-ui`).
-    pub(crate) fn import_mcp_from_external_source(
+    /// Emits [`AppCommand::ImportDefaultExternalConfig`]; the engine resolves the app's
+    /// platform-standard config path, which depends on the process environment.
+    pub(crate) fn import_mcp_from_external_app(
         &mut self,
-        source: McpExternalImportSource,
+        app: ExternalAppKind,
         cx: &mut Context<Self>,
     ) {
-        let Some(source_path) = default_external_config_path_for(source) else {
-            self.state.push_notification(
-                NotificationLevel::Warning,
-                "Home directory unavailable",
-                "Could not locate your home directory. Enter the config file path manually below.",
-            );
-            cx.notify();
-            return;
-        };
-        self.emit_command(AppCommand::ImportExternalConfig { source_path });
+        self.emit_command(AppCommand::ImportDefaultExternalConfig { app });
         cx.notify();
     }
 
@@ -3147,11 +3521,18 @@ impl ShaleRootView {
 
         self.composer_input
             .update(cx, |s, cx| s.set_value("", window, cx));
-        self.active_prompt_vars = Some(ActivePromptVarFill {
-            template,
-            variables,
+        let fields = variables
+            .into_iter()
+            .map(|var| FillField {
+                name: var.name,
+                required: false,
+            })
+            .collect();
+        self.active_prompt_vars = Some(ActivePromptVarFill::new(
+            FillSource::Template(template),
+            fields,
             inputs,
-        });
+        ));
         cx.notify();
     }
 
@@ -3189,15 +3570,13 @@ impl ShaleRootView {
         let Some(active) = self.active_prompt_vars.take() else {
             return;
         };
-        let mut values = BTreeMap::new();
-        for (var, input) in active.variables.iter().zip(active.inputs.iter()) {
-            let val = input.read(cx).value().to_string();
-            if !val.is_empty() {
-                values.insert(var.name.clone(), val);
-            }
-        }
+        let FillSource::Template(ref template) = active.source else {
+            self.commit_mcp_fill(active, window, cx);
+            return;
+        };
+        let values = active.values(cx);
         let builtins = self.build_prompt_builtin_context(cx);
-        let rendered = active.template.render_with_context(&values, &builtins);
+        let rendered = template.render_with_context(&values, &builtins);
         self.composer_input.update(cx, |s, cx| {
             s.set_value(rendered.text, window, cx);
             s.focus(window, cx);
@@ -3219,6 +3598,7 @@ impl ShaleRootView {
             || self.state.quick_ask_open
             || self.state.model_picker_target.is_some()
             || self.state.keyboard_cheatsheet_open
+            || self.state.pending_delete.is_some()
     }
 
     /// Returns `true` when keyboard focus is inside one of the active inline prompt-variable inputs.
@@ -3288,6 +3668,7 @@ impl ShaleRootView {
                     _ => {}
                 }
             }
+            SlashMenuItem::McpPrompt(item) => self.begin_mcp_prompt(item.prompt, window, cx),
             SlashMenuItem::Prompt(tpl) => {
                 let cmd_name = tpl.command.clone();
                 self.state.prompt_library.record_use(&cmd_name);
@@ -3409,6 +3790,7 @@ impl ShaleRootView {
             MentionEntry::AttachIndexedFile(file) => {
                 self.strip_active_mention_from_composer(&val, trigger.as_ref(), window, cx);
                 self.emit_command(AppCommand::AttachFiles {
+                    window_id: self.state.window_id,
                     paths: vec![file.absolute_path],
                 });
                 cx.notify();
@@ -3464,7 +3846,20 @@ impl ShaleRootView {
                 if !self.state.pending_url_fetches.contains(&url) {
                     self.state.pending_url_fetches.push(url.clone());
                 }
-                self.emit_command(AppCommand::FetchUrlContext { url });
+                self.emit_command(AppCommand::FetchUrlContext {
+                    window_id: self.state.window_id,
+                    url,
+                });
+                cx.notify();
+            }
+            MentionEntry::AttachMcpResource(resource) => {
+                self.strip_active_mention_from_composer(&val, trigger.as_ref(), window, cx);
+                self.request_mcp_resource(resource.server_id, resource.uri);
+                cx.notify();
+            }
+            MentionEntry::FillMcpResourceTemplate(template) => {
+                self.strip_active_mention_from_composer(&val, trigger.as_ref(), window, cx);
+                self.begin_mcp_resource_template(template, window, cx);
                 cx.notify();
             }
         }
@@ -3540,6 +3935,7 @@ impl ShaleRootView {
     /// Handles external file/folder paths dropped onto the thread/composer or chosen via picker.
     ///
     /// Emits [`AppCommand::AttachFiles`] so all disk I/O runs off-thread on `ShaleEngine`.
+    /// Folders come back as a proposal that the user must confirm in the composer.
     pub fn handle_dropped_paths(&mut self, paths: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
         let path_strings: Vec<String> = paths
             .into_iter()
@@ -3551,18 +3947,53 @@ impl ShaleRootView {
             return;
         }
         self.emit_command(AppCommand::AttachFiles {
+            window_id: self.state.window_id,
             paths: path_strings,
         });
         cx.notify();
     }
 
+    /// Answers the folder prompt for `path`. Only a confirmed folder is sent to the
+    /// engine for registration and indexing.
+    pub(crate) fn resolve_folder_proposal(
+        &mut self,
+        path: &str,
+        confirmed: bool,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(ix) = self
+            .state
+            .pending_folder_proposals
+            .iter()
+            .position(|proposal| proposal.path == path)
+        else {
+            return;
+        };
+        let proposal = self.state.pending_folder_proposals.remove(ix);
+        if confirmed {
+            self.state.push_notification(
+                NotificationLevel::Info,
+                "Indexing knowledge folder",
+                format!("Queued {} for local knowledge indexing.", proposal.path),
+            );
+            self.emit_command(AppCommand::AddKnowledgeFolder {
+                path: proposal.path,
+            });
+        }
+        cx.notify();
+    }
+
     /// Smart clipboard paste handler for the main composer textarea.
     ///
-    /// - Clipboard images -> appends an [`AttachmentKind::Image`] chip with dimensions & size.
+    /// One representation of the clipboard is used, chosen by `choose_paste_content`:
+    ///
     /// - Copied OS file paths -> emits [`AppCommand::AttachFiles`].
     /// - Large text/code pastes (`> 20` lines or `> 2,000` chars) -> collapses into a
     ///   collapsible [`AttachmentKind::TextSnippet`] chip with one-click *Expand inline*.
-    /// - Normal short text pastes return `false` so `Textarea` inserts inline as usual.
+    /// - Normal short text pastes return `false` so `Textarea` inserts inline as usual, also when
+    ///   the clipboard holds an image of the same content.
+    /// - Clipboard images -> appends an [`AttachmentKind::Image`] chip with dimensions & size.
+    ///   BMP and TIFF are converted to PNG on a background thread first.
     pub fn handle_composer_paste(
         &mut self,
         item: &gpui_kit::ClipboardItem,
@@ -3571,76 +4002,18 @@ impl ShaleRootView {
     ) -> bool {
         const LARGE_PASTE_MAX_LINES: usize = 20;
         const LARGE_PASTE_MAX_CHARS: usize = 2_000;
-        const MAX_IMAGE_PASTE_BYTES: usize = 20 * 1024 * 1024;
 
-        let mut handled_non_text = false;
-        let mut dropped_paths = Vec::new();
-
-        for entry in item.entries() {
-            match entry {
-                gpui_kit::ClipboardEntry::Image(img) => {
-                    handled_non_text = true;
-                    if img.bytes.is_empty() {
-                        continue;
-                    }
-                    if img.bytes.len() > MAX_IMAGE_PASTE_BYTES {
-                        self.state.push_notification(
-                            NotificationLevel::Warning,
-                            "Image Too Large",
-                            "Pasted image exceeds the 20 MiB vision limit.",
-                        );
-                        continue;
-                    }
-                    let Some((mime_type, ext)) = (match img.format {
-                        gpui_kit::ImageFormat::Png => Some(("image/png", "png")),
-                        gpui_kit::ImageFormat::Jpeg => Some(("image/jpeg", "jpg")),
-                        gpui_kit::ImageFormat::Webp => Some(("image/webp", "webp")),
-                        gpui_kit::ImageFormat::Gif => Some(("image/gif", "gif")),
-                        _ => None,
-                    }) else {
-                        self.state.push_notification(
-                            NotificationLevel::Warning,
-                            "Unsupported Image Format",
-                            "Only PNG, JPEG, WebP, and GIF clipboard images are supported.",
-                        );
-                        continue;
-                    };
-                    let dims = parse_image_dimensions(&img.bytes)
-                        .map(|(w, h)| format!("-{w}x{h}"))
-                        .unwrap_or_default();
-                    let name = format!("pasted-image{dims}.{ext}");
-                    let size_bytes = img.bytes.len() as u64;
-                    let data_base64 = encode_base64(&img.bytes);
-                    self.state.composer_attachments.push(Attachment {
-                        id: AttachmentId::new(),
-                        name,
-                        mime_type: mime_type.to_owned(),
-                        kind: AttachmentKind::Image,
-                        size_bytes,
-                        path: None,
-                        data_base64: Some(data_base64),
-                    });
-                }
-                gpui_kit::ClipboardEntry::ExternalPaths(ext_paths) => {
-                    handled_non_text = true;
-                    dropped_paths.extend(ext_paths.paths().iter().cloned());
-                }
-                gpui_kit::ClipboardEntry::String(_) => {}
+        match choose_paste_content(item) {
+            PasteContent::Files(paths) => {
+                self.handle_dropped_paths(paths, cx);
+                true
             }
-        }
-
-        if !dropped_paths.is_empty() {
-            self.handle_dropped_paths(dropped_paths, cx);
-        }
-        if handled_non_text {
-            cx.notify();
-            return true;
-        }
-
-        if let Some(text) = item.text() {
-            let line_count = text.lines().count();
-            let char_count = text.chars().count();
-            if line_count > LARGE_PASTE_MAX_LINES || char_count > LARGE_PASTE_MAX_CHARS {
+            PasteContent::Text(text) => {
+                let line_count = text.lines().count();
+                let char_count = text.chars().count();
+                if line_count <= LARGE_PASTE_MAX_LINES && char_count <= LARGE_PASTE_MAX_CHARS {
+                    return false;
+                }
                 let size_bytes = text.len() as u64;
                 self.state.composer_attachments.push(Attachment {
                     id: AttachmentId::new(),
@@ -3652,11 +4025,96 @@ impl ShaleRootView {
                     data_base64: Some(encode_base64(text.as_bytes())),
                 });
                 cx.notify();
-                return true;
+                true
             }
+            PasteContent::Images(images) => {
+                for image in images {
+                    self.paste_image(image, cx);
+                }
+                cx.notify();
+                true
+            }
+            PasteContent::Nothing => false,
         }
+    }
 
-        false
+    /// Attaches one clipboard image, or explains in a toast why it cannot be attached.
+    fn paste_image(&mut self, image: &gpui_kit::Image, cx: &mut Context<Self>) {
+        match plan_image_paste(image.format, image.bytes.len()) {
+            ImagePastePlan::AttachAsIs {
+                mime_type,
+                extension,
+            } => {
+                self.state
+                    .composer_attachments
+                    .push(pasted_image_attachment(
+                        AttachmentId::new(),
+                        &image.bytes,
+                        mime_type,
+                        extension,
+                    ));
+            }
+            ImagePastePlan::ConvertToPng(source_format) => {
+                let id = AttachmentId::new();
+                let source = image.bytes.clone();
+                let conversion = cx.background_executor().spawn(async move {
+                    let png = transcode_to_png(&source, source_format)?;
+                    // Base64 of an oversized image would be wasted work and memory.
+                    Ok::<_, image::ImageError>(
+                        (png.len() <= MAX_IMAGE_PASTE_BYTES)
+                            .then(|| pasted_image_attachment(id, &png, "image/png", "png")),
+                    )
+                });
+                self.state.pending_image_conversions.push(id);
+                cx.spawn(async move |this, cx| {
+                    let converted = conversion.await;
+                    let _ = this.update(cx, |this, cx| {
+                        // The composer may hold another draft by now, so ask for the one that
+                        // the image was pasted into.
+                        let Some(attachments) = this.state.finish_image_conversion(id) else {
+                            this.state.push_notification(
+                                NotificationLevel::Warning,
+                                "Pasted Image Not Attached",
+                                "The edit it was pasted into ended before the image was ready.",
+                            );
+                            cx.notify();
+                            return;
+                        };
+                        match converted {
+                            Ok(Some(attachment)) => attachments.push(attachment),
+                            Ok(None) => this.notify_pasted_image_too_large(),
+                            Err(error) => {
+                                tracing::warn!(%error, "could not convert clipboard image to PNG");
+                                this.state.push_notification(
+                                    NotificationLevel::Warning,
+                                    "Unsupported Image Format",
+                                    "The clipboard image could not be converted to PNG.",
+                                );
+                            }
+                        }
+                        cx.notify();
+                    });
+                })
+                .detach();
+            }
+            ImagePastePlan::TooLarge => self.notify_pasted_image_too_large(),
+            ImagePastePlan::Unsupported => self.state.push_notification(
+                NotificationLevel::Warning,
+                "Unsupported Image Format",
+                "Only PNG, JPEG, WebP, GIF, BMP, and TIFF clipboard images are supported.",
+            ),
+        }
+    }
+
+    fn notify_pasted_image_too_large(&mut self) {
+        self.state.push_notification(
+            NotificationLevel::Warning,
+            "Image Too Large",
+            format!(
+                "Pasted image exceeds the {} MiB limit.",
+                MAX_IMAGE_PASTE_BYTES / (1024 * 1024)
+            ),
+        );
     }
 
     /// Pastes clipboard text raw into the composer textarea at the current cursor/selection,
@@ -3766,6 +4224,44 @@ impl ShaleRootView {
 
     /// Streams an ephemeral Quick Ask answer in place inside the Quick Ask card (#114).
     pub(crate) fn submit_quick_ask(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.submit_quick_ask_inner(false, cx);
+    }
+
+    /// Runs the Quick Ask request that was waiting for the over-budget confirmation.
+    pub(crate) fn confirm_over_budget_quick_ask(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        match self.state.quick_ask.pending_over_budget_confirm.take() {
+            Some(QuickAskPaidAction::Ask) => self.submit_quick_ask_inner(true, cx),
+            Some(QuickAskPaidAction::OpenInChat) => self.promote_quick_ask_inner(true, window, cx),
+            None => {}
+        }
+    }
+
+    /// Holds a Quick Ask request behind the over-budget confirmation when one is needed.
+    /// Returns `true` when the caller must stop without sending.
+    fn hold_quick_ask_over_budget(
+        &mut self,
+        action: QuickAskPaidAction,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let is_remote = !self.state.quick_ask.provider.is_local();
+        let hold = self.state.requires_over_budget_confirm(is_remote);
+        if hold {
+            self.state.clear_over_budget_confirms();
+            self.state.quick_ask.pending_over_budget_confirm = Some(action);
+            cx.notify();
+        }
+        hold
+    }
+
+    fn submit_quick_ask_inner(&mut self, bypass_budget_confirm: bool, cx: &mut Context<Self>) {
+        // A new question would replace the answer before it is stored.
+        if self.standalone_save.is_some() {
+            return;
+        }
         let typed = self.quick_ask_input.read(cx).value().to_string();
         let prompt = if typed.trim().is_empty() {
             self.state.quick_ask.prompt.clone()
@@ -3788,6 +4284,11 @@ impl ShaleRootView {
             return;
         }
 
+        if !bypass_budget_confirm && self.hold_quick_ask_over_budget(QuickAskPaidAction::Ask, cx) {
+            return;
+        }
+        self.state.quick_ask.pending_over_budget_confirm = None;
+
         let request_id = self.state.quick_ask.next_request_id.max(1);
         self.state.quick_ask.next_request_id = request_id.saturating_add(1);
         let provider = self.state.quick_ask.provider;
@@ -3795,6 +4296,7 @@ impl ShaleRootView {
         let model_id = self.state.quick_ask.model_id.clone();
         let params = self.state.model_params.clone();
 
+        self.standalone_save_failed = false;
         self.state.quick_ask.clear_answer();
         self.state.quick_ask.prompt = prompt.clone();
         self.state.quick_ask.answered_prompt = Some(prompt.clone());
@@ -3802,6 +4304,7 @@ impl ShaleRootView {
         self.state.quick_ask.active_request_id = Some(request_id);
 
         self.emit_command(AppCommand::RunQuickAsk {
+            window_id: self.state.window_id,
             request_id,
             prompt,
             provider_id,
@@ -3818,37 +4321,99 @@ impl ShaleRootView {
             let request_id = self.state.quick_ask.active_request_id.take();
             self.state.quick_ask.is_streaming = false;
             self.state.quick_ask.response_status = Some(shale_core::MessageStatus::Cancelled);
-            self.emit_command(AppCommand::CancelQuickAsk { request_id });
+            self.emit_command(AppCommand::CancelQuickAsk {
+                window_id: self.state.window_id,
+                request_id,
+            });
             cx.notify();
         }
     }
 
     /// Promotes Quick Ask into Chat mode (and triggers generation when no clean matching answer exists) (#29).
+    ///
+    /// The question is the one whose answer is on screen, whatever the input holds by now. Text
+    /// typed since then becomes the unsent draft of the opened chat.
     pub(crate) fn promote_quick_ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.promote_quick_ask_inner(false, window, cx);
+    }
+
+    fn promote_quick_ask_inner(
+        &mut self,
+        bypass_budget_confirm: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if self.standalone_save.is_some() {
+            return;
+        }
         let typed = self.quick_ask_input.read(cx).value().to_string();
-        let prompt = if typed.trim().is_empty() {
-            self.state.quick_ask.prompt.clone()
-        } else {
-            typed
-        };
+        let on_screen = self.state.quick_ask.question_on_screen().map(str::to_owned);
+        let shows_answer = on_screen.is_some();
+        let unsent_draft = on_screen
+            .as_deref()
+            .filter(|question| !typed.trim().is_empty() && question.trim() != typed.trim())
+            .map(|_| typed.clone());
+        let prompt = on_screen.unwrap_or_else(|| {
+            if typed.trim().is_empty() {
+                self.state.quick_ask.prompt.clone()
+            } else {
+                typed
+            }
+        });
         if prompt.trim().is_empty() {
             return;
         }
         self.state.quick_ask.model_picker_open = false;
+        let standalone = self.state.standalone_quick_ask;
         // Only promote the in-place answer when it cleanly completed for this exact prompt.
-        // Mid-stream, cancelled, errored, or edited prompts stream fresh in the new conversation.
+        // Mid-stream, cancelled, or errored answers stream fresh in the new conversation.
         let can_promote_answer = self.state.quick_ask.has_promotable_answer_for(&prompt);
-        if !can_promote_answer && self.state.is_quick_ask_provider_missing_key() {
+        // Saving text that already arrived needs no key, whatever state it ended in.
+        let can_save_partial = standalone
+            && self.state.quick_ask.was_asked(&prompt)
+            && !self.state.quick_ask.response.trim().is_empty();
+        if !can_promote_answer
+            && !can_save_partial
+            && self.state.is_quick_ask_provider_missing_key()
+        {
             let provider_label = self.state.quick_ask_provider_label();
-            self.state.quick_ask.prompt = prompt;
+            if !shows_answer {
+                self.state.quick_ask.prompt = prompt;
+            }
             self.state.quick_ask.error = Some(format!(
                 "{provider_label}: API key is not configured. Switch models or add a key in Settings → Providers."
             ));
             cx.notify();
             return;
         }
+        // Promoting a finished answer only saves it, and so does a standalone window with any
+        // answer that was asked for; anything else streams (and bills) a new one.
+        let only_saves =
+            can_promote_answer || (standalone && self.state.quick_ask.was_asked(&prompt));
+        if !only_saves
+            && !bypass_budget_confirm
+            && self.hold_quick_ask_over_budget(QuickAskPaidAction::OpenInChat, cx)
+        {
+            return;
+        }
+        self.state.quick_ask.pending_over_budget_confirm = None;
         self.cancel_quick_ask(cx);
-        self.state.quick_ask.prompt = prompt.clone();
+        // `quick_ask.prompt` mirrors the input. Writing the question on screen there would look
+        // like an edit on the next render and clear the answer.
+        if !shows_answer {
+            self.state.quick_ask.prompt = prompt.clone();
+        }
+        if standalone {
+            self.save_standalone_quick_ask(prompt, unsent_draft, cx);
+            return;
+        }
+        if let Some(draft) = unsent_draft {
+            // Moved, not copied, so the text is not asked again when Quick Ask reopens.
+            self.state.quick_ask.prompt.clear();
+            self.quick_ask_input
+                .update(cx, |input, cx| input.set_value("", window, cx));
+            self.add_unsent_draft(&draft, window, cx);
+        }
         let response = if can_promote_answer {
             self.state.quick_ask.response.clone()
         } else {
@@ -3873,8 +4438,10 @@ impl ShaleRootView {
 
         if response.trim().is_empty() {
             // Queue pending send so the engine creates a persisted conversation and immediately streams a reply
+            let request_id = self.state.begin_create_conversation();
             let title: String = prompt.chars().take(48).collect();
-            self.state.pending_send = Some(PendingSend {
+            self.state.pending_sends.push(PendingSend {
+                request_id,
                 content: prompt,
                 attachments: Vec::new(),
                 provider_id,
@@ -3887,25 +4454,102 @@ impl ShaleRootView {
                 title: Some(title),
                 folder_id: None,
                 preset_id: self.state.active_preset_id,
+                request_id: Some(request_id),
             });
         } else {
-            self.emit_command(AppCommand::PromoteQuickAsk {
-                prompt,
-                response,
-                provider,
-                model_id,
-                usage,
-                latency,
-            });
+            self.emit_promote_to_chat(prompt, response, provider, model_id, usage, latency);
         }
 
-        if self.state.standalone_quick_ask {
-            window.remove_window();
-        } else {
-            self.set_mode(AppMode::Chat, window, cx);
-            self.focus_handle.focus(window, cx);
-        }
+        self.set_mode(AppMode::Chat, window, cx);
+        self.focus_handle.focus(window, cx);
         cx.notify();
+    }
+
+    /// Saves the standalone window's exchange as a conversation. The window has no thread to
+    /// stream a fresh reply into, so an unfinished answer is kept with its status. It closes
+    /// once the engine confirms the save, and until then the answer stays on screen.
+    fn save_standalone_quick_ask(
+        &mut self,
+        prompt: String,
+        unsent_draft: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        let quick_ask = &self.state.quick_ask;
+        let answer = quick_ask.was_asked(&prompt).then(|| PromotedAnswer {
+            text: quick_ask.response.clone(),
+            status: quick_ask
+                .response_status
+                .clone()
+                .unwrap_or(shale_core::MessageStatus::Cancelled),
+            usage: quick_ask.usage,
+            latency: quick_ask.latency,
+        });
+        let provider = quick_ask.provider;
+        let model_id = quick_ask.model_id.clone();
+        self.standalone_save =
+            Some(self.emit_promotion(prompt, provider, model_id, answer, unsent_draft));
+        cx.notify();
+    }
+
+    /// Allocates a `ConversationId` for a promoted Quick Ask or Arena exchange and
+    /// registers it in `pending_conversation_id` on the initiating window so the
+    /// multi-window `ConversationLoaded` filter switches this window directly to
+    /// the promoted thread while leaving other windows on their own selections.
+    pub(crate) fn emit_promote_to_chat(
+        &mut self,
+        prompt: String,
+        response: String,
+        provider: ProviderKind,
+        model_id: String,
+        usage: Option<shale_core::TokenUsage>,
+        latency: Option<shale_core::ResponseLatency>,
+    ) -> ConversationId {
+        let answer = PromotedAnswer {
+            text: response,
+            status: shale_core::MessageStatus::Complete,
+            usage,
+            latency,
+        };
+        self.emit_promotion(prompt, provider, model_id, Some(answer), None)
+    }
+
+    /// Emits the promotion itself. Without an `answer` the engine asks the prompt.
+    fn emit_promotion(
+        &mut self,
+        prompt: String,
+        provider: ProviderKind,
+        model_id: String,
+        answer: Option<PromotedAnswer>,
+        unsent_draft: Option<String>,
+    ) -> ConversationId {
+        let conversation_id = ConversationId::new();
+        if !self.state.standalone_quick_ask {
+            self.state.pending_conversation_id = Some(conversation_id);
+            self.state.highlighted_message_id = None;
+            self.active_prompt_vars = None;
+        }
+        let (response, response_status, usage, latency) = match answer {
+            Some(answer) => (
+                answer.text,
+                Some(answer.status),
+                answer.usage,
+                answer.latency,
+            ),
+            None => (String::new(), None, None, None),
+        };
+        self.emit_command(AppCommand::PromoteQuickAsk {
+            window_id: self.state.window_id,
+            conversation_id: Some(conversation_id),
+            prompt,
+            response,
+            response_status,
+            unsent_draft,
+            provider,
+            model_id,
+            usage,
+            latency,
+        });
+        conversation_id
     }
 
     /// Transfers Quick Ask's prompt into the Arena composer and opens Arena mode (#29).
@@ -3918,6 +4562,7 @@ impl ShaleRootView {
         };
         self.cancel_quick_ask(cx);
         self.state.quick_ask.model_picker_open = false;
+        self.state.quick_ask.pending_over_budget_confirm = None;
         self.state.quick_ask.clear_answer();
         if !prompt.trim().is_empty() {
             self.state.quick_ask.prompt = prompt.clone();
@@ -3931,16 +4576,41 @@ impl ShaleRootView {
         cx.notify();
     }
 
+    /// Closes the topmost transient layer inside the Quick Ask card (model picker, then the
+    /// over-budget confirmation). Returns `false` when there is none and Escape should
+    /// dismiss the card itself.
+    fn dismiss_quick_ask_transient(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        let quick_ask = &mut self.state.quick_ask;
+        if quick_ask.model_picker_open {
+            quick_ask.model_picker_open = false;
+        } else if quick_ask.pending_over_budget_confirm.is_some()
+            || self.state.active_pending_paid_command().is_some()
+        {
+            self.state.clear_over_budget_confirms();
+        } else {
+            return false;
+        }
+        self.quick_ask_input
+            .update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+        true
+    }
+
     /// Dismisses Quick Ask overlay (or closes the window in standalone `--quick-ask` mode) (#29).
     pub(crate) fn dismiss_quick_ask(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.cancel_quick_ask(cx);
         self.state.quick_ask.model_picker_open = false;
+        self.state.quick_ask.pending_over_budget_confirm = None;
         self.state.quick_ask.clear_answer();
         if self.state.standalone_quick_ask {
             window.remove_window();
             return;
         }
         self.state.quick_ask_open = false;
+        if self.state.mode != AppMode::Chat {
+            // The card was the only place that showed this question.
+            self.state.pending_paid_command = None;
+        }
         if let Some(prev) = self.quick_ask_previous_focus.take() {
             prev.focus(window, cx);
         } else {
@@ -4071,6 +4741,9 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.state.model_picker_target.is_none() {
+            return;
+        }
         let query = self.model_picker_input.read(cx).value().to_string();
         let options = self.state.filtered_model_picker_options(&query);
         if options.is_empty() {
@@ -4376,7 +5049,22 @@ impl ShaleRootView {
         }
     }
 
+    /// Takes over new Quick Ask input text. An answer to another question is cleared, unless it
+    /// is still arriving or still has to be saved.
+    fn apply_quick_ask_edit(&mut self, live: String) {
+        let needs_answer = self.state.quick_ask.is_streaming
+            || self.standalone_save.is_some()
+            || self.standalone_save_failed;
+        let quick_ask = &mut self.state.quick_ask;
+        quick_ask.prompt = live;
+        if !needs_answer && !quick_ask.was_asked(&quick_ask.prompt) {
+            quick_ask.clear_answer();
+        }
+    }
+
     fn sync_live_input_values(&mut self, cx: &mut Context<Self>) {
+        // Commands and removed attachments can empty the composer without a text change event.
+        self.drop_draft_model_if_composer_empty(cx);
         let live_sidebar = self.sidebar_search_input.read(cx).value();
         if live_sidebar.as_ref() != self.state.sidebar_search_query.as_str() {
             self.state.sidebar_search_query = live_sidebar.to_string();
@@ -4391,18 +5079,7 @@ impl ShaleRootView {
         if self.state.quick_ask_open {
             let live = self.quick_ask_input.read(cx).value().to_string();
             if live != self.state.quick_ask.prompt {
-                self.state.quick_ask.prompt = live;
-                if !self.state.quick_ask.is_streaming
-                    && self
-                        .state
-                        .quick_ask
-                        .answered_prompt
-                        .as_deref()
-                        .map(str::trim)
-                        != Some(self.state.quick_ask.prompt.trim())
-                {
-                    self.state.quick_ask.clear_answer();
-                }
+                self.apply_quick_ask_edit(live);
             }
         }
         if self.state.inspector_system_prompt_open {
@@ -4482,7 +5159,7 @@ impl ShaleRootView {
             self.state.highlighted_message_id = None;
             self.active_prompt_vars = None;
         }
-        self.emit_command(AppCommand::SelectConversation {
+        self.emit_navigation(AppCommand::SelectConversation {
             conversation_id: conv_id,
         });
         cx.notify();
@@ -4545,6 +5222,14 @@ impl ShaleRootView {
         }
         let key = ks.key.as_str();
 
+        if self.state.pending_delete.is_some() {
+            if key == "escape" {
+                self.cancel_pending_delete(window, cx);
+                cx.stop_propagation();
+            }
+            return;
+        }
+
         if self.state.keyboard_cheatsheet_open {
             if key == "escape" {
                 self.state.keyboard_cheatsheet_open = false;
@@ -4567,6 +5252,7 @@ impl ShaleRootView {
                 }
                 "enter" => {
                     self.apply_selected_model_picker_option(window, cx);
+                    window.prevent_default();
                     cx.stop_propagation();
                 }
                 "escape" => {
@@ -4594,6 +5280,7 @@ impl ShaleRootView {
                 }
                 "enter" => {
                     self.execute_selected_palette_entry(window, cx);
+                    window.prevent_default();
                     cx.stop_propagation();
                 }
                 "escape" => {
@@ -4626,6 +5313,7 @@ impl ShaleRootView {
                 "enter" => {
                     if !self.state.filtered_search_hits().is_empty() {
                         self.open_selected_global_search_hit(window, cx);
+                        window.prevent_default();
                         cx.stop_propagation();
                     }
                 }
@@ -4640,7 +5328,9 @@ impl ShaleRootView {
             return;
         }
 
-        if self.state.quick_ask_open {
+        // The standalone window always shows the card, even after "Open in Arena" clears
+        // `quick_ask_open`.
+        if self.state.quick_ask_open || self.state.standalone_quick_ask {
             match key {
                 "enter"
                     if self
@@ -4653,12 +5343,8 @@ impl ShaleRootView {
                     cx.stop_propagation();
                 }
                 "escape" => {
-                    if self.state.quick_ask.model_picker_open {
-                        self.state.quick_ask.model_picker_open = false;
-                        self.quick_ask_input
-                            .update(cx, |input, cx| input.focus(window, cx));
+                    if self.dismiss_quick_ask_transient(window, cx) {
                         window.prevent_default();
-                        cx.notify();
                     } else {
                         self.dismiss_quick_ask(window, cx);
                     }
@@ -4751,9 +5437,45 @@ impl ShaleRootView {
     }
 
     pub(crate) fn cancel_edit_and_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.state.editing_message_id = None;
-        self.composer_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
+        if let Some(draft) = self.state.end_message_edit() {
+            self.replace_composer_text(draft, window, cx);
+        }
+    }
+
+    /// Loads `message_id` into the composer for Edit & Branch, setting any unsent draft aside.
+    pub(crate) fn start_edit_and_branch(
+        &mut self,
+        message_id: MessageId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current_text = self.composer_input.read(cx).value();
+        if let Some(content) = self.state.begin_message_edit(message_id, &current_text) {
+            self.replace_composer_text(content, window, cx);
+            self.composer_input.update(cx, |s, cx| s.focus(window, cx));
+        }
+    }
+
+    /// Adds `text` to the unsent chat draft, below anything the user has already written there.
+    fn add_unsent_draft(&mut self, text: &str, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.state.add_to_stashed_draft(text) {
+            let joined = join_drafts(&self.composer_input.read(cx).value(), text);
+            self.replace_composer_text(joined, window, cx);
+        }
+    }
+
+    /// Shows `text` in the composer after its draft was swapped, with the caret at the end so that
+    /// typing continues it. Focus does not move, because background events also swap drafts.
+    fn replace_composer_text(&mut self, text: String, window: &mut Window, cx: &mut Context<Self>) {
+        if let Ok(mut cache) = self.composer_attachment_preview_cache.try_borrow_mut() {
+            cache.clear();
+        }
+        self.composer_input.update(cx, |s, cx| {
+            let end = text.len();
+            s.set_value(text, window, cx);
+            // `set_value` leaves a multi-line caret at 0; `set_cursor_position` would take focus.
+            s.set_selected_range(end..end, cx);
+        });
         cx.notify();
     }
 
@@ -4767,6 +5489,31 @@ impl ShaleRootView {
     #[must_use]
     pub fn arena_scroll_handle(&self, column_index: usize) -> Option<&ScrollHandle> {
         self.arena_scroll_handles.get(column_index)
+    }
+
+    /// Returns the tracked horizontal [`ScrollHandle`] for the Arena column track.
+    #[must_use]
+    pub fn arena_track_scroll_handle(&self) -> &ScrollHandle {
+        &self.arena_track_scroll_handle
+    }
+
+    /// Scrolls the horizontal Arena column track so `column_index` sits cleanly inside the viewport.
+    pub fn scroll_arena_column_into_view(
+        &self,
+        column_index: usize,
+        col_width: f32,
+        available_width: f32,
+        col_count: usize,
+    ) {
+        let target_x = crate::views::arena::arena_column_scroll_target_x(
+            column_index,
+            col_width,
+            available_width,
+            col_count,
+            f32::from(self.arena_track_scroll_handle.max_offset().x),
+        );
+        self.arena_track_scroll_handle
+            .set_offset(point(px(-target_x), px(0.)));
     }
 
     /// Returns the masked API-key [`InputState`] entity for the first provider matching `kind`.
@@ -4859,6 +5606,12 @@ impl ShaleRootView {
     #[must_use]
     pub fn new_preset_prompt_input(&self) -> &Entity<TextareaState> {
         &self.new_preset_prompt_input
+    }
+
+    /// Returns the web search API key [`InputState`] entity.
+    #[must_use]
+    pub fn web_search_key_input(&self) -> &Entity<InputState> {
+        &self.web_search_key_input
     }
 
     /// Returns the new MCP server name [`InputState`] entity.
@@ -5020,6 +5773,12 @@ impl ShaleRootView {
         &self.model_picker_input
     }
 
+    /// Returns the Global Search [`InputState`] entity.
+    #[must_use]
+    pub fn global_search_input(&self) -> &Entity<InputState> {
+        &self.global_search_input
+    }
+
     /// Returns the In-Chat Find [`InputState`] entity.
     #[must_use]
     pub fn in_chat_find_input(&self) -> &Entity<InputState> {
@@ -5041,24 +5800,122 @@ impl ShaleRootView {
         (self.on_command)(command);
     }
 
+    /// Emits a command by which the user moves to another conversation or branch.
+    ///
+    /// Forgets the target of an earlier search jump first. Its reload may never arrive, and a
+    /// leftover target would make the next `ConversationLoaded` switch back to the hit's branch.
+    pub(crate) fn emit_navigation(&mut self, command: AppCommand) {
+        self.state.pending_scroll_message_id = None;
+        self.emit_command(command);
+    }
+
     pub(crate) fn create_new_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.close_quick_ask_state(cx);
         self.active_prompt_vars = None;
-        self.state.mode = AppMode::Chat;
-        self.state.active_tree = None;
-        self.state.invalidate_active_path_cache();
-        self.state.editing_message_id = None;
-        self.state.highlighted_message_id = None;
-        self.state.pending_send = None;
-        self.state.awaiting_new_conversation = true;
-        self.scroller.update(cx, |s, cx| s.reset(0, cx));
-        self.emit_command(AppCommand::CreateConversation {
+        self.show_blank_chat(window, cx);
+        // First messages already queued in `pending_sends` keep waiting for their own creates.
+        let request_id = self.state.begin_create_conversation();
+        self.emit_navigation(AppCommand::CreateConversation {
             title: None,
             folder_id: None,
             preset_id: self.state.active_preset_id,
+            request_id: Some(request_id),
         });
         self.composer_input
             .update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Switches the window to an empty chat with no conversation behind it yet.
+    fn show_blank_chat(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.state.mode = AppMode::Chat;
+        self.state.active_tree = None;
+        self.state.invalidate_active_path_cache();
+        self.cancel_edit_and_branch(window, cx);
+        self.state.highlighted_message_id = None;
+        self.scroller.update(cx, |s, cx| s.reset(0, cx));
+    }
+
+    /// Whether the composer holds nothing the user could lose: no text, attachments,
+    /// half-filled prompt template, or message edit (which has the unsent draft set aside).
+    fn composer_is_empty(&self, cx: &App) -> bool {
+        self.active_prompt_vars.is_none()
+            && self.state.editing_message_id.is_none()
+            && self.state.composer_attachments.is_empty()
+            && self.state.pending_url_fetches.is_empty()
+            && self.state.pending_image_conversions.is_empty()
+            && self.state.pending_mcp_requests.is_empty()
+            && self.composer_input.read(cx).value().trim().is_empty()
+    }
+
+    /// Forgets the model of a restored draft once the user has removed that draft, so that it
+    /// cannot apply to whatever is written next.
+    fn drop_draft_model_if_composer_empty(&mut self, cx: &App) {
+        if self.state.composer_draft_model.is_some()
+            && self.state.composer_attachments.is_empty()
+            && self.composer_input.read(cx).value().trim().is_empty()
+        {
+            self.state.composer_draft_model = None;
+        }
+    }
+
+    /// Moves a failed first message into the composer, which the caller has checked is empty,
+    /// together with the model it was written for. A Quick Ask prompt may use another model than
+    /// the chat, and must not go to that chat's provider when it is sent again. The window's own
+    /// model stays as it is, because later messages must not follow this one.
+    fn move_failed_send_to_composer(
+        &mut self,
+        request_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(failed) = self.state.take_failed_send(request_id) else {
+            return;
+        };
+        self.state.composer_draft_model = Some(ModelSelection {
+            provider_id: failed.provider_id,
+            provider: failed.provider,
+            model_id: failed.model_id,
+        });
+        self.state.composer_attachments = failed.attachments;
+        self.replace_composer_text(failed.content, window, cx);
+    }
+
+    /// Reopens a failed first message as an unsent draft in a blank chat, so sending it again
+    /// creates a new conversation instead of posting into the one on screen.
+    pub(crate) fn restore_failed_send(
+        &mut self,
+        request_id: u64,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.composer_is_empty(cx) {
+            self.state.push_notification(
+                NotificationLevel::Info,
+                "Composer Not Empty",
+                if self.state.editing_message_id.is_some() {
+                    "Send or cancel the message edit before restoring this message."
+                } else {
+                    "Send or clear the current draft before restoring this message."
+                },
+            );
+            self.ensure_toast_timer(cx);
+            cx.notify();
+            return;
+        }
+        self.show_blank_chat(window, cx);
+        self.state.artifact_pane.reset_for_conversation_change();
+        self.state.pending_conversation_id = None;
+        self.state.pending_create_request_id = None;
+        self.move_failed_send_to_composer(request_id, window, cx);
+        self.composer_input
+            .update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
+    }
+
+    /// Drops a failed first message the user no longer wants.
+    pub(crate) fn discard_failed_send(&mut self, request_id: u64, cx: &mut Context<Self>) {
+        let _ = self.state.take_failed_send(request_id);
         cx.notify();
     }
 
@@ -5066,9 +5923,83 @@ impl ShaleRootView {
         self.submit_composer_inner(false, window, cx);
     }
 
+    /// Confirms the composer banner: replays the held command, or sends the draft.
     pub(crate) fn confirm_over_budget_send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.state.pending_over_budget_confirm = false;
-        self.submit_composer_inner(true, window, cx);
+        if self.state.pending_paid_command.is_some() {
+            self.confirm_paid_command(window, cx);
+        } else if std::mem::take(&mut self.state.pending_over_budget_confirm) {
+            self.submit_composer_inner(true, window, cx);
+        }
+    }
+
+    /// Replays the held command, unless what it was built from changed since it was held.
+    pub(crate) fn confirm_paid_command(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.state.drop_stale_over_budget_confirms();
+        if let Some(pending) = self.state.pending_paid_command.take() {
+            self.dispatch_paid_command(pending.command, cx);
+        }
+        cx.notify();
+    }
+
+    /// Emits a command that calls the active model on the open conversation, or holds it
+    /// behind the over-budget banner until the user confirms.
+    pub(crate) fn request_paid_command(
+        &mut self,
+        action: PaidAction,
+        conversation_id: ConversationId,
+        command: AppCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let is_remote = !self.state.active_provider.is_local();
+        if !self.state.requires_over_budget_confirm(is_remote) {
+            self.state.pending_paid_command = None;
+            self.dispatch_paid_command(command, cx);
+            return;
+        }
+        // Shortcuts and the command palette also work outside Chat, where the composer
+        // (and so its banner) is not visible. An open Quick Ask card shows the banner itself:
+        // changing the mode would close the card and stop an answer that is still streaming.
+        if self.state.mode != AppMode::Chat && !self.state.quick_ask_open {
+            self.set_mode(AppMode::Chat, window, cx);
+        }
+        self.state.context_budget_popover_open = false;
+        self.state
+            .hold_paid_command(action, conversation_id, command);
+        cx.notify();
+    }
+
+    fn dispatch_paid_command(&mut self, command: AppCommand, cx: &mut Context<Self>) {
+        // Compaction progress starts only when the command is really sent, never while held.
+        if let AppCommand::CompactBranch {
+            conversation_id, ..
+        } = &command
+        {
+            self.state.begin_compaction(*conversation_id);
+            self.state.context_budget_popover_open = false;
+        }
+        if matches!(command, AppCommand::Regenerate { .. }) {
+            self.emit_navigation(command);
+        } else {
+            self.emit_command(command);
+        }
+        cx.notify();
+    }
+
+    /// Drops the staged images the active text-only model cannot read, then sends the rest.
+    /// With nothing else to send, only the images are removed.
+    pub(crate) fn send_without_unsupported_images(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.pending_text_only_images_confirm = false;
+        self.state
+            .composer_attachments
+            .retain(|a| !a.has_image_data());
+        self.state.preview_attachment_id = None;
+        self.submit_composer_inner(false, window, cx);
+        cx.notify();
     }
 
     fn submit_composer_inner(
@@ -5077,15 +6008,31 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if !self.state.pending_image_conversions.is_empty() {
+            self.state.push_notification(
+                NotificationLevel::Info,
+                "Image Still Processing",
+                "The pasted image is being converted. Send again once it is attached.",
+            );
+            cx.notify();
+            return;
+        }
         let content = self.composer_input.read(cx).value().trim().to_owned();
         if content.is_empty() && self.state.composer_attachments.is_empty() {
             return;
         }
-        if !bypass_budget_confirm
-            && self.state.confirm_over_budget_send
-            && !self.state.active_provider.is_local()
-            && self.state.monthly_spend_status() == shale_core::SpendStatus::HardLimitReached
-        {
+        // The draft supersedes any held Regenerate / Continue / compaction / retitle command.
+        self.state.pending_paid_command = None;
+        // Checked before the budget so that confirming the budget cannot skip it.
+        if self.state.staged_images_unsupported() {
+            self.state.pending_text_only_images_confirm = true;
+            cx.notify();
+            return;
+        }
+        self.state.pending_text_only_images_confirm = false;
+        let model = self.state.composer_model();
+        let is_remote = !model.provider.is_local();
+        if !bypass_budget_confirm && self.state.requires_over_budget_confirm(is_remote) {
             self.state.pending_over_budget_confirm = true;
             cx.notify();
             return;
@@ -5101,13 +6048,18 @@ impl ShaleRootView {
             cache.clear();
         }
         let attachments = std::mem::take(&mut self.state.composer_attachments);
+        self.state.composer_draft_model = None;
         self.composer_input
             .update(cx, |s, cx| s.set_value("", window, cx));
 
         let use_knowledge = self.state.knowledge_rag_enabled
             && self.state.knowledge_folders.iter().any(|f| f.enabled);
 
-        if let Some(target_id) = self.state.editing_message_id.take()
+        // The edit is consumed by this send, so hand the composer back to the draft it replaced.
+        let editing_target = self.state.editing_message_id;
+        self.cancel_edit_and_branch(window, cx);
+
+        if let Some(target_id) = editing_target
             && let Some(conv_id) = self.state.active_tree.as_mut().map(|tree| {
                 let conv_id = tree.conversation().id;
                 let _ = tree.edit_and_branch(target_id, content.clone(), attachments.clone());
@@ -5120,14 +6072,14 @@ impl ShaleRootView {
                 s.reset(count, cx);
                 s.scroll_to_end(cx);
             });
-            self.emit_command(AppCommand::EditAndBranch {
+            self.emit_navigation(AppCommand::EditAndBranch {
                 conversation_id: conv_id,
                 target_message_id: target_id,
                 new_content: content,
                 attachments,
-                provider_id: self.state.active_provider_id,
-                provider: self.state.active_provider,
-                model_id: self.state.active_model_id.clone(),
+                provider_id: model.provider_id,
+                provider: model.provider,
+                model_id: model.model_id,
                 params: self.state.model_params.clone(),
                 use_knowledge,
             });
@@ -5136,33 +6088,37 @@ impl ShaleRootView {
         }
 
         // #26: Never invent an unpersisted phantom ConversationId when active_tree is None.
-        // Emit CreateConversation first and flush the queued SendMessage once ConversationLoaded arrives.
+        // Emit CreateConversation with a correlation token first and flush the queued SendMessage
+        // only when the matching ConversationCreated arrives.
         if let Some(tree) = &self.state.active_tree {
             let conv_id = tree.conversation().id;
-            let parent_id = tree.conversation().active_leaf;
             self.emit_command(AppCommand::SendMessage {
                 conversation_id: conv_id,
-                parent_id,
+                // Resolve ordinary follow-ups against the engine's current active leaf at
+                // execution time so queued CompactBranch / SwitchBranch commands take effect first.
+                parent_id: None,
                 content,
                 attachments,
-                provider_id: self.state.active_provider_id,
-                provider: self.state.active_provider,
-                model_id: self.state.active_model_id.clone(),
+                provider_id: model.provider_id,
+                provider: model.provider,
+                model_id: model.model_id,
                 params: self.state.model_params.clone(),
                 use_knowledge,
             });
         } else {
+            let request_id = self.state.begin_create_conversation();
             let title = if self.state.auto_title_mode != shale_core::AutoTitleMode::Off {
                 Some(shale_core::generate_auto_title(&content))
             } else {
                 None
             };
-            self.state.pending_send = Some(PendingSend {
+            self.state.pending_sends.push(PendingSend {
+                request_id,
                 content,
                 attachments,
-                provider_id: self.state.active_provider_id,
-                provider: self.state.active_provider,
-                model_id: self.state.active_model_id.clone(),
+                provider_id: model.provider_id,
+                provider: model.provider,
+                model_id: model.model_id,
                 params: self.state.model_params.clone(),
                 use_knowledge,
             });
@@ -5170,6 +6126,7 @@ impl ShaleRootView {
                 title,
                 folder_id: None,
                 preset_id: self.state.active_preset_id,
+                request_id: Some(request_id),
             });
         }
         cx.notify();
@@ -5183,7 +6140,7 @@ impl ShaleRootView {
         cx.notify();
     }
 
-    pub(crate) fn compact_active_branch(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn compact_active_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tree) = &self.state.active_tree else {
             self.state.push_notification(
                 NotificationLevel::Info,
@@ -5203,20 +6160,46 @@ impl ShaleRootView {
             return;
         };
         let conversation_id = tree.conversation().id;
-        self.state.begin_compaction(conversation_id);
-        self.state.context_budget_popover_open = false;
-        self.emit_command(AppCommand::CompactBranch {
+        // The palette and the shortcut reach this even while the compact buttons are disabled.
+        if self.state.compaction_in_progress {
+            self.state.push_notification(
+                NotificationLevel::Info,
+                "Compaction In Progress",
+                format!(
+                    "This conversation is already being compacted. Press {} to stop.",
+                    platform_shortcut("⌘.", "Ctrl+.")
+                ),
+            );
+            cx.notify();
+            return;
+        }
+        if self.state.is_streaming() {
+            self.state.push_notification(
+                NotificationLevel::Info,
+                "Reply In Progress",
+                "Wait for the reply to finish or stop it, then compact.",
+            );
+            cx.notify();
+            return;
+        }
+        let command = AppCommand::CompactBranch {
             conversation_id,
             pivot_message_id: Some(pivot_message_id),
             provider_id: self.state.active_provider_id,
             provider: self.state.active_provider,
             model_id: self.state.active_model_id.clone(),
             params: self.state.model_params.clone(),
-        });
-        cx.notify();
+        };
+        self.request_paid_command(
+            PaidAction::CompactBranch,
+            conversation_id,
+            command,
+            window,
+            cx,
+        );
     }
 
-    pub(crate) fn regenerate_active_title(&mut self, cx: &mut Context<Self>) {
+    pub(crate) fn regenerate_active_title(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Some(tree) = &self.state.active_tree else {
             self.state.push_notification(
                 NotificationLevel::Info,
@@ -5227,13 +6210,19 @@ impl ShaleRootView {
             return;
         };
         let conversation_id = tree.conversation().id;
-        self.emit_command(AppCommand::RegenerateTitle {
+        let command = AppCommand::RegenerateTitle {
             conversation_id,
             provider_id: self.state.active_provider_id,
             provider: self.state.active_provider,
             model_id: self.state.active_model_id.clone(),
-        });
-        cx.notify();
+        };
+        self.request_paid_command(
+            PaidAction::RegenerateTitle,
+            conversation_id,
+            command,
+            window,
+            cx,
+        );
     }
 
     pub(crate) fn submit_arena(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -5264,11 +6253,7 @@ impl ShaleRootView {
             return;
         }
         let has_remote_target = targets.iter().any(|t| !t.provider_kind.is_local());
-        if !bypass_budget_confirm
-            && self.state.confirm_over_budget_send
-            && has_remote_target
-            && self.state.monthly_spend_status() == shale_core::SpendStatus::HardLimitReached
-        {
+        if !bypass_budget_confirm && self.state.requires_over_budget_confirm(has_remote_target) {
             self.state.pending_arena_over_budget_confirm = true;
             cx.notify();
             return;
@@ -5343,7 +6328,7 @@ impl ShaleRootView {
             let count = self.state.active_message_count();
             self.scroller.update(cx, |s, cx| s.reset(count, cx));
         }
-        self.emit_command(AppCommand::SwitchBranch {
+        self.emit_navigation(AppCommand::SwitchBranch {
             conversation_id,
             message_id,
             delta,
@@ -5365,7 +6350,7 @@ impl ShaleRootView {
             let count = self.state.active_message_count();
             self.scroller.update(cx, |s, cx| s.reset(count, cx));
         }
-        self.emit_command(AppCommand::SelectBranchNode {
+        self.emit_navigation(AppCommand::SelectBranchNode {
             conversation_id,
             message_id,
         });
@@ -5472,6 +6457,10 @@ impl Render for ShaleRootView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         self.sync_arena_scroll_from_drift();
         self.sync_live_input_values(cx);
+        // The model, chat, branch and budget can change in many places (pickers, presets,
+        // shortcuts, settings, engine events), so over-budget questions are checked here,
+        // before their banner is drawn.
+        self.state.drop_stale_over_budget_confirms();
 
         let p = ShalePalette::from_app(cx);
         let sans = cx.theme().font_family.clone();
@@ -5483,6 +6472,7 @@ impl Render for ShaleRootView {
                 .test_support()
                 .track_focus(&self.focus_handle)
                 .size_full()
+                .overflow_hidden()
                 .font_family(sans)
                 .flex()
                 .items_start()
@@ -5496,12 +6486,7 @@ impl Render for ShaleRootView {
                     this.cancel_quick_ask(cx);
                 }))
                 .on_action(cx.listener(|this, _: &DismissOverlay, window, cx| {
-                    if this.state.quick_ask.model_picker_open {
-                        this.state.quick_ask.model_picker_open = false;
-                        this.quick_ask_input
-                            .update(cx, |input, cx| input.focus(window, cx));
-                        cx.notify();
-                    } else {
+                    if !this.dismiss_quick_ask_transient(window, cx) {
                         this.dismiss_quick_ask(window, cx);
                     }
                 }))
@@ -5526,6 +6511,10 @@ impl Render for ShaleRootView {
             && self.state.settings_tab == SettingsTab::Keybindings;
         let key_ctx = if recording_global_shortcut {
             "ShaleRecordingShortcut"
+        } else if self.state.pending_delete.is_some() {
+            // No workspace shortcut may act behind the dialog; Escape is handled in
+            // `handle_capture_key_down`.
+            "ShaleConfirmingDelete"
         } else if self.state.has_active_pending_approval() {
             "Shale PendingApproval"
         } else {
@@ -5587,9 +6576,6 @@ impl Render for ShaleRootView {
                     this.set_mode(next, window, cx);
                 }
             }))
-            .on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
-                this.set_mode(AppMode::Settings, window, cx);
-            }))
             .on_action(cx.listener(|this, _: &SelectPreset1, window, cx| {
                 this.select_preset_hotkey(1, window, cx);
             }))
@@ -5639,11 +6625,6 @@ impl Render for ShaleRootView {
             .on_action(cx.listener(|this, _: &OpenGlobalSearch, window, cx| {
                 this.open_global_search(window, cx);
             }))
-            .on_action(
-                cx.listener(|this, _: &ToggleKeyboardCheatSheet, window, cx| {
-                    this.toggle_keyboard_cheatsheet(window, cx);
-                }),
-            )
             .on_action(cx.listener(|this, _: &ZoomIn, _, cx| {
                 this.step_ui_font_scale(0.05, cx);
                 let pct = (this.state.ui_font_scale * 100.0).round() as u32;
@@ -5688,25 +6669,11 @@ impl Render for ShaleRootView {
                     .find(|m| m.role == shale_core::Role::User)
                 {
                     let id = last_user.id;
-                    let text = last_user.content.clone();
-                    this.state.editing_message_id = Some(id);
-                    this.composer_input.update(cx, |s, cx| {
-                        s.set_value(text, window, cx);
-                        s.focus(window, cx);
-                    });
-                    cx.notify();
+                    this.start_edit_and_branch(id, window, cx);
                 }
             }))
             .on_action(cx.listener(|this, _: &StopGeneration, _, cx| {
                 this.stop_generation(cx);
-            }))
-            .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
-                this.state.sidebar_collapsed = !this.state.sidebar_collapsed;
-                this.persist_preferences();
-                cx.notify();
-            }))
-            .on_action(cx.listener(|this, _: &ToggleInspector, window, cx| {
-                this.toggle_inspector(window, cx);
             }))
             .on_action(cx.listener(|this, _: &ToggleArtifactPane, window, cx| {
                 this.toggle_artifact_pane(window, cx);
@@ -5767,12 +6734,14 @@ impl Render for ShaleRootView {
             .on_action(cx.listener(|this, _: &ToggleContextBudget, _, cx| {
                 this.toggle_context_budget_popover(cx);
             }))
-            .on_action(cx.listener(|this, _: &CompactActiveBranch, _, cx| {
-                this.compact_active_branch(cx);
+            .on_action(cx.listener(|this, _: &CompactActiveBranch, window, cx| {
+                this.compact_active_branch(window, cx);
             }))
-            .on_action(cx.listener(|this, _: &RegenerateConversationTitle, _, cx| {
-                this.regenerate_active_title(cx);
-            }))
+            .on_action(
+                cx.listener(|this, _: &RegenerateConversationTitle, window, cx| {
+                    this.regenerate_active_title(window, cx);
+                }),
+            )
             .on_action(cx.listener(|this, _: &DismissOverlay, window, cx| {
                 if this.state.quick_ask_open
                     && !this.state.command_palette_open
@@ -5780,14 +6749,9 @@ impl Render for ShaleRootView {
                     && !this.state.global_search_open
                     && !this.state.keyboard_cheatsheet_open
                 {
-                    if this.state.quick_ask.model_picker_open {
-                        this.state.quick_ask.model_picker_open = false;
-                        this.quick_ask_input
-                            .update(cx, |input, cx| input.focus(window, cx));
-                        cx.notify();
-                        return;
+                    if !this.dismiss_quick_ask_transient(window, cx) {
+                        this.dismiss_quick_ask(window, cx);
                     }
-                    this.dismiss_quick_ask(window, cx);
                     return;
                 }
                 let had_modal_overlay = this.has_modal_overlay_open();
@@ -5801,13 +6765,22 @@ impl Render for ShaleRootView {
                     || this.state.preview_attachment_id.is_some()
                     || this.state.context_budget_popover_open
                     || this.state.pending_over_budget_confirm
+                    || this.state.pending_text_only_images_confirm
                     || this.state.pending_arena_over_budget_confirm
+                    || this.state.active_pending_paid_command().is_some()
                     || this.state.creating_folder
                     || this.state.renaming_folder_id.is_some()
                     || this.state.renaming_conversation_id.is_some()
                     || this.state.active_thread_menu_id.is_some()
                     || this.state.in_chat_find_open
                     || (!had_modal_overlay && this.active_prompt_vars.is_some());
+                // Escape declines only the folder prompt on screen: not the folders waiting
+                // behind it, and none at all while it closes something else or while
+                // another mode hides the composer.
+                let declines_folder_prompt = !dismissed_transient
+                    && this.state.mode == AppMode::Chat
+                    && !this.state.pending_folder_proposals.is_empty();
+                let dismissed_transient = dismissed_transient || declines_folder_prompt;
                 this.close_command_palette(window, cx);
                 this.close_model_picker(window, cx);
                 this.state.global_search_open = false;
@@ -5818,8 +6791,11 @@ impl Render for ShaleRootView {
                 this.state.mention_selected = 0;
                 this.state.preview_attachment_id = None;
                 this.state.context_budget_popover_open = false;
-                this.state.pending_over_budget_confirm = false;
-                this.state.pending_arena_over_budget_confirm = false;
+                this.state.clear_over_budget_confirms();
+                this.state.pending_text_only_images_confirm = false;
+                if declines_folder_prompt {
+                    this.state.pending_folder_proposals.remove(0);
+                }
                 if !had_modal_overlay && this.active_prompt_vars.is_some() {
                     this.active_prompt_vars = None;
                 }
@@ -5849,6 +6825,28 @@ impl Render for ShaleRootView {
                 this.focus_handle.focus(window, cx);
                 cx.notify();
             }))
+            // The menu bar dispatches these without going through the key context, so they are left
+            // out while the delete dialog is open. macOS then disables their menu items.
+            .when(self.state.pending_delete.is_none(), |root| {
+                root.on_action(cx.listener(|this, _: &OpenSettings, window, cx| {
+                    this.set_mode(AppMode::Settings, window, cx);
+                }))
+                .on_action(
+                    cx.listener(|this, _: &ToggleKeyboardCheatSheet, window, cx| {
+                        this.toggle_keyboard_cheatsheet(window, cx);
+                    }),
+                )
+                .on_action(cx.listener(|this, _: &ToggleSidebar, _, cx| {
+                    this.state.sidebar_collapsed = !this.state.sidebar_collapsed;
+                    this.persist_preferences();
+                    cx.notify();
+                }))
+                .on_action(cx.listener(
+                    |this, _: &ToggleInspector, window, cx| {
+                        this.toggle_inspector(window, cx);
+                    },
+                ))
+            })
             .on_mouse_move(
                 cx.listener(|this, event: &gpui_kit::MouseMoveEvent, _, cx| {
                     if let Some((start_x, start_w)) = this.state.artifact_pane.resizing_anchor {
@@ -5927,6 +6925,10 @@ impl Render for ShaleRootView {
             root = root.child(self.render_keyboard_cheatsheet(window, cx));
         }
 
+        if let Some(pending) = &self.state.pending_delete {
+            root = root.child(self.render_delete_confirm(pending, cx));
+        }
+
         if !self.state.notifications.is_empty() {
             self.ensure_toast_timer(cx);
             root = root.child(self.render_toast_stack(window, cx));
@@ -5936,71 +6938,35 @@ impl Render for ShaleRootView {
     }
 }
 
-/// Computes the platform-standard external config path for an AI tool without performing any
-/// filesystem I/O. Returns `None` if no home / roaming config directory environment variable is set.
-pub(crate) fn default_external_config_path_for(source: McpExternalImportSource) -> Option<String> {
-    let home = || {
-        std::env::var_os("HOME")
-            .or_else(|| std::env::var_os("USERPROFILE"))
-            .map(std::path::PathBuf::from)
-    };
-    let windows_roaming_dir = || {
-        std::env::var_os("APPDATA")
-            .map(std::path::PathBuf::from)
-            .or_else(|| home().map(|h| h.join("AppData").join("Roaming")))
-    };
+/// Returns the transport-specific placeholder for the MCP command/endpoint input.
+pub(crate) fn mcp_target_placeholder(transport: McpFormTransport) -> &'static str {
+    match transport {
+        McpFormTransport::Stdio => "Command (e.g. npx -y @modelcontextprotocol/server-memory)",
+        McpFormTransport::Http => "Endpoint URL (e.g. https://mcp.example.com/mcp)",
+    }
+}
 
-    let path = match source {
-        McpExternalImportSource::ClaudeDesktop => {
-            if cfg!(target_os = "macos") {
-                home()?
-                    .join("Library")
-                    .join("Application Support")
-                    .join("Claude")
-                    .join("claude_desktop_config.json")
-            } else if cfg!(target_os = "windows") {
-                windows_roaming_dir()?
-                    .join("Claude")
-                    .join("claude_desktop_config.json")
-            } else {
-                home()?
-                    .join(".config")
-                    .join("Claude")
-                    .join("claude_desktop_config.json")
-            }
-        }
-        McpExternalImportSource::Cursor => home()?.join(".cursor").join("mcp.json"),
-        McpExternalImportSource::VsCode => {
-            if cfg!(target_os = "macos") {
-                home()?
-                    .join("Library")
-                    .join("Application Support")
-                    .join("Code")
-                    .join("User")
-                    .join("mcp.json")
-            } else if cfg!(target_os = "windows") {
-                windows_roaming_dir()?
-                    .join("Code")
-                    .join("User")
-                    .join("mcp.json")
-            } else {
-                home()?
-                    .join(".config")
-                    .join("Code")
-                    .join("User")
-                    .join("mcp.json")
-            }
-        }
-        McpExternalImportSource::Zed => {
-            if cfg!(target_os = "windows") {
-                windows_roaming_dir()?.join("Zed").join("settings.json")
-            } else {
-                home()?.join(".config").join("zed").join("settings.json")
-            }
-        }
-    };
+/// Returns the transport-specific placeholder for an MCP secret row key input.
+pub(crate) fn mcp_secret_key_placeholder(transport: McpFormTransport) -> &'static str {
+    match transport {
+        McpFormTransport::Stdio => "ENV_KEY (e.g. GITHUB_TOKEN)",
+        McpFormTransport::Http => "Header-Name (e.g. Authorization)",
+    }
+}
 
-    Some(path.to_string_lossy().into_owned())
+/// Secret values of `transport` by key: environment variables or HTTP headers.
+fn mcp_transport_secrets(transport: &McpTransport) -> &BTreeMap<String, String> {
+    match transport {
+        McpTransport::Stdio { env, .. } => env,
+        McpTransport::Http { headers, .. } => headers,
+    }
+}
+
+/// Whether `url` stands for one with a saved query, which saving it again keeps.
+/// The store ignores a fragment, so this does too.
+fn has_redacted_query(url: &str) -> bool {
+    let without_fragment = url.split_once('#').map_or(url, |(before, _)| before);
+    strip_redacted_query(without_fragment).is_some()
 }
 
 /// Extracts the `scheme://authority` prefix from an HTTP(S) URL for target-change comparison.
@@ -6156,6 +7122,27 @@ pub(crate) fn estimate_in_chat_match_offset_px(msg: &Message, m: InChatFindMatch
     }
 }
 
+/// Builds the composer chip for a pasted image whose format providers accept.
+fn pasted_image_attachment(
+    id: AttachmentId,
+    bytes: &[u8],
+    mime_type: &str,
+    extension: &str,
+) -> Attachment {
+    let dims = parse_image_dimensions(bytes)
+        .map(|(w, h)| format!("-{w}x{h}"))
+        .unwrap_or_default();
+    Attachment {
+        id,
+        name: format!("pasted-image{dims}.{extension}"),
+        mime_type: mime_type.to_owned(),
+        kind: AttachmentKind::Image,
+        size_bytes: bytes.len() as u64,
+        path: None,
+        data_base64: Some(encode_base64(bytes)),
+    }
+}
+
 /// Extracts pixel `(width, height)` from PNG IHDR or GIF headers without any I/O or image decoder crate.
 fn parse_image_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
     // PNG: 8-byte signature + 4-byte length + "IHDR" + 4-byte width + 4-byte height
@@ -6273,5 +7260,22 @@ mod mcp_form_tests {
         )];
         assert_eq!(slugify_mcp_server_id("Memory", &existing), "memory-2");
         assert_eq!(slugify_mcp_server_id("!!!", &existing), "mcp-server");
+    }
+
+    #[test]
+    fn mcp_placeholders_match_transport_mode() {
+        let stdio_target = mcp_target_placeholder(McpFormTransport::Stdio);
+        let http_target = mcp_target_placeholder(McpFormTransport::Http);
+        assert!(stdio_target.contains("npx"));
+        assert!(!stdio_target.contains("https://"));
+        assert!(http_target.contains("https://"));
+        assert!(!http_target.contains("npx"));
+
+        let stdio_key = mcp_secret_key_placeholder(McpFormTransport::Stdio);
+        let http_key = mcp_secret_key_placeholder(McpFormTransport::Http);
+        assert!(stdio_key.contains("ENV_KEY"));
+        assert!(!stdio_key.contains("Header"));
+        assert!(http_key.contains("Header-Name"));
+        assert!(!http_key.contains("ENV_KEY"));
     }
 }

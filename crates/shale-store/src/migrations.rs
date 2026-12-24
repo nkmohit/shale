@@ -3,10 +3,13 @@
 //! Each migration runs inside its own transaction together with its bookkeeping
 //! row, so a crash never leaves a half-applied schema. Migrations are
 //! append-only: never edit a released migration, add a new one.
+//! `tests/issue_535_frozen_migrations.rs` pins every released migration; add an
+//! entry and a schema fixture there when a new one ships.
 
 use rusqlite::{Connection, TransactionBehavior, params};
 
 use crate::error::{StoreError, StoreResult};
+use crate::fts_text;
 
 /// One forward-only schema migration.
 pub struct Migration {
@@ -392,6 +395,129 @@ CREATE TABLE prompt_templates (
 CREATE INDEX idx_prompt_templates_usage ON prompt_templates(use_count DESC, slug ASC);
 "#;
 
+/// Schema version 9: index Chinese, Japanese, Korean, Thai and similar text one
+/// character per token, so words inside an unspaced sentence can be found.
+///
+/// `shale_fts_text` is the application-defined function from [`crate::fts_text`].
+/// The triggers are otherwise identical to version 5.
+///
+/// Rows indexed before this version are not converted here, because that can take
+/// seconds and migrations run before the first window opens. The setting written
+/// at the end (`fts_text::REINDEX_BEFORE_SETTING_KEY`) marks them as pending for
+/// `Store::reindex_unspaced_text_batch`, which the app runs in the background.
+const V9_FTS_UNSPACED_SCRIPTS: &str = r#"
+DROP TRIGGER IF EXISTS messages_fts_insert;
+DROP TRIGGER IF EXISTS messages_fts_update;
+
+CREATE TRIGGER messages_fts_insert AFTER INSERT ON messages
+WHEN COALESCE(json_extract(new.status_json, '$.status'), '') NOT IN ('pending', 'streaming')
+BEGIN
+    INSERT INTO messages_fts(rowid, content, conversation_id, message_id)
+    VALUES (new.seq, shale_fts_text(new.content), new.conversation_id, new.id);
+END;
+
+CREATE TRIGGER messages_fts_update AFTER UPDATE OF content, conversation_id, status_json ON messages
+WHEN COALESCE(json_extract(new.status_json, '$.status'), '') NOT IN ('pending', 'streaming')
+ AND (
+    COALESCE(json_extract(old.status_json, '$.status'), '') IN ('pending', 'streaming')
+    OR new.content != old.content
+    OR new.conversation_id != old.conversation_id
+ )
+BEGIN
+    DELETE FROM messages_fts WHERE rowid = old.seq;
+    INSERT INTO messages_fts(rowid, content, conversation_id, message_id)
+    VALUES (new.seq, shale_fts_text(new.content), new.conversation_id, new.id);
+END;
+
+INSERT OR REPLACE INTO app_settings (key, value)
+SELECT 'search.unspaced_reindex_before', CAST(MAX(seq) + 1 AS TEXT)
+FROM messages
+HAVING MAX(seq) IS NOT NULL;
+"#;
+
+/// Schema version 10: usage ledger that keeps spend after its chat or Arena
+/// session is deleted.
+///
+/// `usage_ledger` deliberately stores no conversation, message, or session
+/// identifier. The link runs the other way (`messages.usage_ledger_id`,
+/// `arena_sessions.usage_ledger_ids_json`), so it disappears with the deleted
+/// row and leaves only amounts, model, source, and time behind.
+const V10_USAGE_LEDGER: &str = r#"
+CREATE TABLE usage_ledger (
+    id                    INTEGER PRIMARY KEY AUTOINCREMENT,
+    source                TEXT NOT NULL,
+    provider_id           TEXT NOT NULL,
+    model_id              TEXT NOT NULL,
+    occurred_at           INTEGER NOT NULL,
+    input_tokens          INTEGER NOT NULL DEFAULT 0,
+    output_tokens         INTEGER NOT NULL DEFAULT 0,
+    reasoning_tokens      INTEGER NOT NULL DEFAULT 0,
+    cached_tokens         INTEGER NOT NULL DEFAULT 0,
+    cache_creation_tokens INTEGER NOT NULL DEFAULT 0,
+    cost_usd              REAL,
+    request_count         INTEGER NOT NULL DEFAULT 1
+);
+CREATE INDEX idx_usage_ledger_occurred ON usage_ledger(occurred_at);
+
+ALTER TABLE messages ADD COLUMN usage_ledger_id INTEGER;
+ALTER TABLE arena_sessions ADD COLUMN usage_ledger_ids_json TEXT NOT NULL DEFAULT '{}';
+
+-- Reusing messages.seq as the ledger id links each seeded pair directly.
+INSERT INTO usage_ledger (id, source, provider_id, model_id, occurred_at, input_tokens,
+    output_tokens, reasoning_tokens, cached_tokens, cache_creation_tokens, request_count)
+SELECT seq, 'chat', provider_id, model_id, created_at, usage_input_tokens,
+    COALESCE(usage_output_tokens, 0), COALESCE(usage_reasoning_tokens, 0),
+    COALESCE(usage_cached_tokens, 0), COALESCE(usage_cache_creation_tokens, 0),
+    CASE WHEN json_valid(tool_calls_json) AND json_array_length(tool_calls_json) > 0
+         THEN (SELECT MAX(COALESCE(json_extract(call.value, '$.round_index'), 0))
+               FROM json_each(tool_calls_json) call) + 1 + (status = 'complete')
+         ELSE 1 END
+FROM messages
+WHERE usage_input_tokens IS NOT NULL AND provider_id IS NOT NULL AND model_id IS NOT NULL;
+
+UPDATE messages SET usage_ledger_id = seq
+WHERE usage_input_tokens IS NOT NULL AND provider_id IS NOT NULL AND model_id IS NOT NULL;
+
+CREATE TEMP TABLE usage_ledger_arena_seed AS
+SELECT (SELECT COALESCE(MAX(id), 0) FROM usage_ledger)
+           + ROW_NUMBER() OVER (ORDER BY a.created_at, a.id, col.key) AS ledger_id,
+       a.id AS session_id,
+       a.created_at AS occurred_at,
+       col.key AS column_index,
+       col.value AS column_json
+FROM arena_sessions a,
+     json_each(CASE WHEN json_valid(a.columns_json) THEN a.columns_json ELSE '[]' END) col
+WHERE col.type = 'object'
+  AND json_type(col.value, '$.usage') = 'object'
+  AND json_type(col.value, '$.provider_kind') = 'text'
+  AND COALESCE(json_extract(col.value, '$.model_id'), '') != '';
+
+INSERT INTO usage_ledger (id, source, provider_id, model_id, occurred_at, input_tokens,
+    output_tokens, reasoning_tokens, cached_tokens, cache_creation_tokens, cost_usd)
+SELECT ledger_id, 'arena',
+    json_extract(column_json, '$.provider_kind'),
+    json_extract(column_json, '$.model_id'),
+    occurred_at,
+    CAST(COALESCE(json_extract(column_json, '$.usage.input_tokens'), 0) AS INTEGER),
+    CAST(COALESCE(json_extract(column_json, '$.usage.output_tokens'), 0) AS INTEGER),
+    CAST(COALESCE(json_extract(column_json, '$.usage.reasoning_tokens'), 0) AS INTEGER),
+    CAST(COALESCE(json_extract(column_json, '$.usage.cached_tokens'), 0) AS INTEGER),
+    CAST(COALESCE(json_extract(column_json, '$.usage.cache_creation_tokens'), 0) AS INTEGER),
+    CASE WHEN json_type(column_json, '$.cost_usd') IN ('integer', 'real')
+              AND json_extract(column_json, '$.cost_usd') >= 0
+         THEN json_extract(column_json, '$.cost_usd') END
+FROM usage_ledger_arena_seed;
+
+UPDATE arena_sessions
+SET usage_ledger_ids_json = (
+    SELECT json_group_object(CAST(column_index AS TEXT), ledger_id)
+    FROM usage_ledger_arena_seed WHERE session_id = arena_sessions.id
+)
+WHERE id IN (SELECT session_id FROM usage_ledger_arena_seed);
+
+DROP TABLE usage_ledger_arena_seed;
+"#;
+
 /// All migrations in ascending version order.
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -433,6 +559,16 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 8,
         name: "prompt_templates",
         sql: V8_PROMPT_TEMPLATES,
+    },
+    Migration {
+        version: 9,
+        name: "fts_unspaced_scripts",
+        sql: V9_FTS_UNSPACED_SCRIPTS,
+    },
+    Migration {
+        version: 10,
+        name: "usage_ledger",
+        sql: V10_USAGE_LEDGER,
     },
 ];
 
@@ -493,9 +629,15 @@ fn is_transient_busy(err: &rusqlite::Error) -> bool {
 /// opening the same database serialize cleanly via `busy_timeout` (plus bounded
 /// retry on transient `SQLITE_BUSY` / `SQLITE_LOCKED`) instead of racing on
 /// `CREATE TABLE` or failing on a `DEFERRED` lock upgrade.
+///
+/// Also registers the SQL function used by the `messages_fts` triggers on
+/// `conn`. A connection that has not been passed here cannot insert messages or
+/// update their content or status.
 pub fn run(conn: &mut Connection) -> StoreResult<()> {
     const MAX_BUSY_RETRIES: usize = 100;
     const BUSY_BACKOFF: std::time::Duration = std::time::Duration::from_millis(15);
+
+    fts_text::register_sql_function(conn)?;
 
     let latest = latest_version();
     let mut applied = {

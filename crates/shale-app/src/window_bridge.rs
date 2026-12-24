@@ -8,24 +8,36 @@ use std::time::Duration;
 use gpui_kit::component::TitleBar;
 use gpui_kit::{AppContext as _, WindowBounds, WindowOptions, px, size};
 use shale_app::cli::{
-    DbRecoveryNotice, adjust_event_for_secret_status, integrity_check_notification,
-    secret_store_status_event,
+    DatabaseLocationNotice, DbRecoveryNotice, adjust_event_for_secret_status,
+    integrity_check_notification, secret_store_status_event,
 };
-use shale_app::{DeferredHotkeyDaemon, HotkeyEvent, hotkey_event_to_core_event};
-use shale_core::{AppCommand, ConversationId, CoreEvent, NotificationLevel};
+use shale_app::{APP_ID, DeferredHotkeyDaemon, HotkeyEvent, HotkeyRequest};
+use shale_core::{AppCommand, ConversationId, CoreEvent, NotificationLevel, WindowId};
 use shale_store::Store;
 use shale_store::secrets::{
     DEFAULT_INTEGRITY_CHECK_INTERVAL_SECS, DeferredSecretStore, IntegrityCheckOutcome,
     run_throttled_integrity_check_weak,
 };
-use shale_ui::{CommandCallback, NewWindowCallback, ShaleRootView, ShaleUiState};
+use shale_ui::{
+    CommandCallback, NewWindowCallback, STANDALONE_QUICK_ASK_MIN_SIZE, ShaleRootView, ShaleUiState,
+};
 use tokio::sync::{broadcast, mpsc};
 use tokio_util::sync::CancellationToken;
 
 use crate::app_lifecycle::{ShutdownCoordinator, write_bench_ready_file};
+use crate::hotkey_router::{HotkeyWindowRouter, run_hotkey_event_loop};
 
 /// Maximum number of queued [`CoreEvent`]s applied per UI event-loop wakeup.
 const MAX_EVENTS_PER_TICK: usize = 64;
+
+/// Returns `false` for window-scoped [`CoreEvent`] variants that belong to a
+/// different window, avoiding unnecessary cross-window wakes and updates.
+fn should_deliver_event_to_window(event: &CoreEvent, target_window_id: WindowId) -> bool {
+    match event {
+        CoreEvent::SearchResults { window_id, .. } => *window_id == target_window_id,
+        _ => true,
+    }
+}
 
 pub(crate) struct SecondaryWindowBridgeConfig {
     pub(crate) event_broadcaster: broadcast::Sender<CoreEvent>,
@@ -34,17 +46,22 @@ pub(crate) struct SecondaryWindowBridgeConfig {
     pub(crate) on_new_window: NewWindowCallback,
     pub(crate) rss_atomic: Arc<AtomicU64>,
     pub(crate) deferred_secrets: Arc<DeferredSecretStore>,
+    pub(crate) hotkey_router: HotkeyWindowRouter,
     pub(crate) ui_stop: CancellationToken,
 }
 
 pub(crate) struct PrimaryWindowBridgeConfig {
     pub(crate) quick_ask: bool,
     pub(crate) recovery_notice: Option<DbRecoveryNotice>,
+    pub(crate) location_notices: Vec<DatabaseLocationNotice>,
+    /// Shown once when other users can write to the database folder.
+    pub(crate) folder_warning: Option<String>,
     pub(crate) bench_ready_file: Option<PathBuf>,
     pub(crate) on_command: CommandCallback,
     pub(crate) on_new_window: NewWindowCallback,
     pub(crate) event_rx: mpsc::UnboundedReceiver<CoreEvent>,
     pub(crate) hotkey_rx: mpsc::UnboundedReceiver<HotkeyEvent>,
+    pub(crate) hotkey_router: HotkeyWindowRouter,
     /// Optional main-thread hotkey starter scheduled after the first frame
     /// (populated on macOS where Carbon HIToolbox APIs are main-thread-only).
     pub(crate) deferred_hotkey_inline: Option<Arc<DeferredHotkeyDaemon>>,
@@ -63,11 +80,24 @@ fn rss_bytes_to_mb(bytes: u64) -> f32 {
     }
 }
 
+/// Applies Shale's application id to `options`.
+///
+/// Without an id, GPUI leaves the Wayland app id and X11 `WM_CLASS` unset, so shells
+/// cannot match the window to its desktop entry, and `Window::activate_window` does
+/// nothing on Wayland. Every window Shale opens must therefore go through this.
+pub(crate) fn with_app_id(options: WindowOptions) -> WindowOptions {
+    WindowOptions {
+        app_id: Some(APP_ID.to_owned()),
+        ..options
+    }
+}
+
 fn primary_window_options(quick_ask: bool, cx: &gpui::App) -> WindowOptions {
-    if quick_ask {
+    let options = if quick_ask {
+        let (min_width, min_height) = STANDALONE_QUICK_ASK_MIN_SIZE;
         WindowOptions {
             window_bounds: Some(WindowBounds::centered(None, size(px(680.), px(420.)), cx)),
-            window_min_size: Some(size(px(520.), px(140.))),
+            window_min_size: Some(size(px(min_width), px(min_height))),
             titlebar: None,
             ..Default::default()
         }
@@ -77,15 +107,16 @@ fn primary_window_options(quick_ask: bool, cx: &gpui::App) -> WindowOptions {
             window_min_size: Some(size(px(900.), px(600.))),
             ..TitleBar::window_options()
         }
-    }
+    };
+    with_app_id(options)
 }
 
 fn secondary_window_options(cx: &gpui::App) -> WindowOptions {
-    WindowOptions {
+    with_app_id(WindowOptions {
         window_bounds: Some(WindowBounds::centered(None, size(px(1360.), px(860.)), cx)),
         window_min_size: Some(size(px(900.), px(600.))),
         ..TitleBar::window_options()
-    }
+    })
 }
 
 /// Spawns the secondary workspace window listener sharing the single `ShaleEngine` & `Store`.
@@ -97,6 +128,7 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
         on_new_window,
         rss_atomic,
         deferred_secrets,
+        hotkey_router,
         ui_stop,
     } = cfg;
 
@@ -116,20 +148,25 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
             let win_new_win = Arc::clone(&on_new_window);
             let win_rss = Arc::clone(&rss_atomic);
             let win_secrets = Arc::clone(&deferred_secrets);
+            let win_hotkeys = hotkey_router.clone();
             let win_stop = ui_stop.clone();
 
             let mut win_state = ShaleUiState::default();
+            let win_id = win_state.window_id;
             win_state.multi_window_scoped = true;
+            win_state.inherit_global_theme = true;
             win_state.pending_conversation_id = target_conv;
             win_state.perf.rss_mb = rss_bytes_to_mb(win_rss.load(Ordering::Relaxed));
 
             let open_secondary = cx.update(|cx| {
                 let opts = secondary_window_options(cx);
                 gpui_kit::open_window(opts, cx, move |window, cx| {
-                    cx.new(|cx| {
+                    let view = cx.new(|cx| {
                         ShaleRootView::with_state(win_state, win_cmd, window, cx)
                             .with_new_window_callback(win_new_win)
-                    })
+                    });
+                    win_hotkeys.register(&view, window, cx);
+                    view
                 })
             });
 
@@ -142,14 +179,18 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
             // the startup warning notification toast.
             let probe_view = win_view.clone();
             let probe_secrets = Arc::clone(&win_secrets);
+            let win_status_secrets = Arc::clone(&win_secrets);
             let probe_win = win_handle;
             cx.spawn(async move |cx| {
                 let status = cx
                     .background_executor()
                     .spawn(async move { probe_secrets.wait_status() })
                     .await;
-                let status_event = secret_store_status_event(&status);
                 let _ = probe_win.update(cx, |_, window, cx| {
+                    // A late probe may have upgraded the store since the wait ended;
+                    // never overwrite its event with the older status.
+                    let status = win_status_secrets.try_status().unwrap_or(status);
+                    let status_event = secret_store_status_event(&status);
                     probe_view.update(cx, |v, cx| {
                         v.apply_core_event(status_event, window, cx);
                     });
@@ -219,10 +260,18 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
 
                     let mut batch = Vec::with_capacity(8);
                     if let Some(ev) = first_event {
-                        batch.push(ev);
-                        while batch.len() < MAX_EVENTS_PER_TICK {
+                        if should_deliver_event_to_window(&ev, win_id) {
+                            batch.push(ev);
+                        }
+                        let mut drained = 1usize;
+                        while drained < MAX_EVENTS_PER_TICK {
                             match win_rx.try_recv() {
-                                Ok(ev) => batch.push(ev),
+                                Ok(ev) => {
+                                    drained += 1;
+                                    if should_deliver_event_to_window(&ev, win_id) {
+                                        batch.push(ev);
+                                    }
+                                }
                                 Err(broadcast::error::TryRecvError::Lagged(skipped)) => {
                                     lagged_skipped = lagged_skipped.saturating_add(skipped);
                                     break;
@@ -275,17 +324,56 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
     .detach();
 }
 
+/// Serves engine rebind and refresh requests on the app's single hotkey daemon,
+/// one at a time, independently of which windows are open.
+///
+/// macOS Carbon calls must stay on the main thread, where this foreground task
+/// runs. Other backends run on the background executor because a Wayland portal
+/// can block on a user prompt.
+pub(crate) fn spawn_hotkey_request_loop(
+    cx: &mut gpui::App,
+    mut requests: mpsc::UnboundedReceiver<HotkeyRequest>,
+    daemon: Arc<DeferredHotkeyDaemon>,
+    ui_stop: CancellationToken,
+) {
+    cx.spawn(async move |cx| {
+        loop {
+            let request = tokio::select! {
+                biased;
+                () = ui_stop.cancelled() => break,
+                request = requests.recv() => match request {
+                    Some(request) => request,
+                    None => break,
+                },
+            };
+            if cfg!(target_os = "macos") {
+                daemon.handle_request(request);
+            } else {
+                let daemon = Arc::clone(&daemon);
+                cx.background_executor()
+                    .spawn(async move { daemon.handle_request(request) })
+                    .await;
+            }
+        }
+    })
+    .detach();
+}
+
 /// Opens the primary GPUI window and bridges CoreEvents, keychain probe status,
-/// throttled SQLite integrity checks, live RSS telemetry, and global hotkeys into it.
+/// throttled SQLite integrity checks, and live RSS telemetry into it. Also starts the
+/// global hotkey loop, which serves every window and outlives the primary one.
 pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindowBridgeConfig) {
     let PrimaryWindowBridgeConfig {
         quick_ask,
         recovery_notice,
+        location_notices,
+        folder_warning,
         bench_ready_file,
         on_command,
         on_new_window,
         mut event_rx,
-        mut hotkey_rx,
+        hotkey_rx,
+        hotkey_router,
         deferred_hotkey_inline,
         deferred_secrets,
         rss_atomic,
@@ -295,6 +383,7 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
     } = cfg;
 
     let mut initial_state = ShaleUiState::default();
+    let primary_window_id = initial_state.window_id;
     initial_state.multi_window_scoped = true;
     initial_state.accept_initial_conversation = !quick_ask;
     initial_state.perf.rss_mb = rss_bytes_to_mb(rss_atomic.load(Ordering::Relaxed));
@@ -306,8 +395,24 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
             notice.notification_message(),
         );
     }
+    for notice in location_notices {
+        initial_state.push_startup_notice(
+            notice.acknowledge_id.as_deref(),
+            notice.level,
+            notice.title,
+            notice.message,
+        );
+    }
+    if let Some(message) = folder_warning {
+        initial_state.push_notification(
+            NotificationLevel::Warning,
+            "Database Folder Is Shared",
+            message,
+        );
+    }
 
     let options = primary_window_options(quick_ask, cx);
+    let primary_hotkeys = hotkey_router.clone();
     let open_task = gpui_kit::open_window(options, cx, move |window, cx| {
         let view = cx.new(|cx| {
             if quick_ask {
@@ -317,6 +422,7 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
                     .with_new_window_callback(on_new_window)
             }
         });
+        primary_hotkeys.register(&view, window, cx);
         if let Some(ready_path) = bench_ready_file {
             window.on_next_frame(move |_window, _cx| {
                 if let Err(err) = write_bench_ready_file(&ready_path) {
@@ -358,20 +464,24 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
         // volatile memory.
         let probe_view = view.clone();
         let probe_secrets = Arc::clone(&deferred_secrets);
+        let status_secrets = Arc::clone(&deferred_secrets);
         cx.spawn(async move |cx| {
             let status = cx
                 .background_executor()
                 .spawn(async move { probe_secrets.wait_status() })
                 .await;
-            let status_event = secret_store_status_event(&status);
-            let warning = status.warning_message();
-            if warning.is_some() {
-                tracing::warn!(
-                    backend = status.label(),
-                    "running with volatile in-memory secret store"
-                );
-            }
             let _ = window_handle.update(cx, |_, window, cx| {
+                // A late probe may have upgraded the store since the wait ended;
+                // never overwrite its event with the older status.
+                let status = status_secrets.try_status().unwrap_or(status);
+                let status_event = secret_store_status_event(&status);
+                let warning = status.warning_message();
+                if warning.is_some() {
+                    tracing::warn!(
+                        backend = status.label(),
+                        "running with volatile in-memory secret store"
+                    );
+                }
                 probe_view.update(cx, |v, cx| {
                     v.apply_core_event(status_event, window, cx);
                     if let Some(warning) = warning {
@@ -494,31 +604,12 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
         })
         .detach();
 
-        // Stream global hotkey events into ShaleRootView so external
-        // Quick Ask triggers activate the window and focus Quick Ask.
-        let hotkey_view = view.clone();
+        // Route global hotkey events to the focused or most recently active
+        // window. This starts once the primary window exists, so events emitted
+        // during startup stay queued, but it outlives that window.
         let hotkey_stop = shutdown.ui_stop_token();
         cx.spawn(async move |cx| {
-            loop {
-                let event = tokio::select! {
-                    biased;
-                    () = hotkey_stop.cancelled() => break,
-                    maybe_ev = hotkey_rx.recv() => match maybe_ev {
-                        Some(ev) => ev,
-                        None => break,
-                    },
-                };
-                if let Some(core_event) = hotkey_event_to_core_event(event) {
-                    let updated = window_handle.update(cx, |_, window, cx| {
-                        hotkey_view.update(cx, |v, cx| {
-                            v.apply_core_event(core_event, window, cx);
-                        });
-                    });
-                    if updated.is_err() {
-                        break;
-                    }
-                }
-            }
+            run_hotkey_event_loop(hotkey_router, hotkey_rx, hotkey_stop, cx).await;
         })
         .detach();
 
@@ -537,12 +628,23 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
             };
 
             let mut batch = Vec::with_capacity(8);
-            batch.push(first_event);
-            while batch.len() < MAX_EVENTS_PER_TICK {
+            if should_deliver_event_to_window(&first_event, primary_window_id) {
+                batch.push(first_event);
+            }
+            let mut drained = 1usize;
+            while drained < MAX_EVENTS_PER_TICK {
                 match event_rx.try_recv() {
-                    Ok(ev) => batch.push(ev),
+                    Ok(ev) => {
+                        drained += 1;
+                        if should_deliver_event_to_window(&ev, primary_window_id) {
+                            batch.push(ev);
+                        }
+                    }
                     Err(_) => break,
                 }
+            }
+            if batch.is_empty() {
+                continue;
             }
 
             let secret_status = deferred_secrets.try_status();
@@ -560,4 +662,63 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
         }
     })
     .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use gpui::TestAppContext;
+
+    use super::*;
+
+    #[test]
+    fn window_bridge_filters_cross_window_search_results_only() {
+        let win_a = WindowId::new();
+        let win_b = WindowId::new();
+
+        let ev_a = CoreEvent::SearchResults {
+            window_id: win_a,
+            request_seq: 1,
+            query: "alpha".into(),
+            hits: Vec::new(),
+            elapsed_ms: 2,
+        };
+        let ev_b = CoreEvent::SearchResults {
+            window_id: win_b,
+            request_seq: 1,
+            query: "beta".into(),
+            hits: Vec::new(),
+            elapsed_ms: 3,
+        };
+        let shared = CoreEvent::Notification {
+            level: NotificationLevel::Info,
+            title: "Info".into(),
+            message: "Shared event".into(),
+        };
+
+        assert!(should_deliver_event_to_window(&ev_a, win_a));
+        assert!(!should_deliver_event_to_window(&ev_a, win_b));
+        assert!(should_deliver_event_to_window(&ev_b, win_b));
+        assert!(!should_deliver_event_to_window(&ev_b, win_a));
+        assert!(should_deliver_event_to_window(&shared, win_a));
+        assert!(should_deliver_event_to_window(&shared, win_b));
+    }
+
+    #[gpui::test]
+    fn every_window_carries_the_desktop_entry_app_id(cx: &mut TestAppContext) {
+        // The release guard `linux_desktop_entry_matches_window_app_id` ties `APP_ID`
+        // to the packaged desktop file.
+        cx.update(|cx| {
+            for (window, options) in [
+                ("primary", primary_window_options(false, cx)),
+                ("Quick Ask", primary_window_options(true, cx)),
+                ("secondary", secondary_window_options(cx)),
+            ] {
+                assert_eq!(
+                    options.app_id.as_deref(),
+                    Some(APP_ID),
+                    "{window} window must carry the application id"
+                );
+            }
+        });
+    }
 }
