@@ -41,6 +41,26 @@ async fn background_panic_is_reported_without_its_message_and_engine_survives() 
     let (engine, mut events) =
         ShaleEngine::spawn_on(&tokio::runtime::Handle::current(), store, secrets, config);
 
+    // A panic that its caller handles is neither reported nor announced. The search below for
+    // a crash report, and the wait for the first notification, would otherwise find this one.
+    let handled = tokio::task::spawn_blocking(|| {
+        shale_core::catch_expected_panic(|| panic!("parser gave up")).is_none()
+    });
+    assert!(handled.await.expect("the panic is caught"));
+    let has_crash_report = std::fs::read_dir(dir.path())
+        .expect("read log dir")
+        .any(|entry| {
+            let name = entry.expect("dir entry").file_name();
+            name.to_string_lossy().starts_with("crash-")
+        });
+    assert!(!has_crash_report, "a handled panic is not a crash");
+    while let Ok(event) = events.try_recv() {
+        assert!(
+            !matches!(&event, CoreEvent::Notification { title, .. } if title == "Background Task Failed"),
+            "{event:?}"
+        );
+    }
+
     let conversation_text = "the user's private words".to_owned();
     let task = tokio::task::spawn_blocking(move || panic!("cannot parse {conversation_text}"));
     assert!(task.await.is_err_and(|err| err.is_panic()));

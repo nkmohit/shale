@@ -4073,6 +4073,20 @@ impl ShaleUiState {
         format!("refresh-models:{provider_id}")
     }
 
+    /// Records how "Copy plain" ended. Only a reply that was really converted is marked as
+    /// copied. Otherwise its Markdown is on the clipboard, and a notification says so.
+    pub fn set_plain_copy_result(&mut self, message_id: MessageId, converted: bool) {
+        self.copied_message_id = None;
+        self.copied_plain_message_id = converted.then_some(message_id);
+        if !converted {
+            self.push_notification(
+                NotificationLevel::Warning,
+                "Copied as Markdown",
+                "This reply could not be converted to plain text, so it was copied with its Markdown formatting.",
+            );
+        }
+    }
+
     /// Appends a transient notification toast, coalescing identical active toasts with a count
     /// badge and capping the visible stack to 3 items.
     pub fn push_notification(
@@ -7523,6 +7537,25 @@ fn sort_conversation_summaries(conversations: &mut [ConversationSummary]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_plain_copy_shows_one_message_and_no_success() {
+        let mut state = ShaleUiState::default();
+        let message_id = MessageId::new();
+        state.set_plain_copy_result(message_id, true);
+        assert_eq!(state.copied_plain_message_id, Some(message_id));
+        assert!(state.notifications.is_empty());
+
+        state.set_plain_copy_result(message_id, false);
+        assert_eq!(state.copied_plain_message_id, None);
+        assert_eq!(state.copied_message_id, None);
+        let titles: Vec<_> = state
+            .notifications
+            .iter()
+            .map(|t| t.title.as_str())
+            .collect();
+        assert_eq!(titles, ["Copied as Markdown"]);
+    }
 
     fn sample_model(id: &str, provider_kind: ProviderKind) -> ModelInfo {
         ModelInfo {

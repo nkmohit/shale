@@ -27,7 +27,7 @@ use gpui_kit::{
     StyledText, Window, div, prelude::*, px,
 };
 use shale_core::{
-    AppCommand, ArtifactHistory, ArtifactKind, ArtifactRevision, ConversationId,
+    AppCommand, ArtifactHistory, ArtifactKind, ArtifactRevision, ConversationId, ConversationTree,
     DEFAULT_DIFF_CONTEXT_LINES, DiffLine, MessageId, NotificationLevel, SideCell, SideCellKind,
     build_side_by_side_hunks, format_line_quote, has_versions_on_other_branches,
 };
@@ -52,7 +52,32 @@ pub(crate) struct OtherBranchKey {
     is_generating_elsewhere: bool,
     artifact_id: String,
     version_count: usize,
-    latest_len: usize,
+    /// Length of the latest version. Its text decides only for an artifact without a file name,
+    /// and it changes with every update of a stream. `None` stands for both cases that need no
+    /// new search: a file name, and a reply that is not complete yet.
+    latest_len: Option<usize>,
+}
+
+impl OtherBranchKey {
+    fn new(
+        tree: &ConversationTree,
+        history: &ArtifactHistory,
+        is_generating_elsewhere: bool,
+    ) -> Self {
+        let is_complete = |id| tree.get(id).is_some_and(|msg| !msg.status.is_in_progress());
+        Self {
+            conversation_id: tree.conversation().id,
+            active_leaf: tree.conversation().active_leaf,
+            message_count: tree.len(),
+            is_generating_elsewhere,
+            artifact_id: history.id.clone(),
+            version_count: history.version_count(),
+            latest_len: history
+                .latest()
+                .filter(|rev| history.filename.is_none() && is_complete(rev.message_id))
+                .map(|rev| rev.byte_len),
+        }
+    }
 }
 
 /// Maximum lines rendered eagerly in a single frame in Code/Diff views to keep
@@ -512,15 +537,7 @@ impl ShaleRootView {
         let Some(tree) = self.state.active_tree.as_ref() else {
             return false;
         };
-        let key = OtherBranchKey {
-            conversation_id: tree.conversation().id,
-            active_leaf: tree.conversation().active_leaf,
-            message_count: tree.len(),
-            is_generating_elsewhere: self.state.generating_branch().is_some(),
-            artifact_id: history.id.clone(),
-            version_count: history.version_count(),
-            latest_len: history.latest().map_or(0, |rev| rev.byte_len),
-        };
+        let key = OtherBranchKey::new(tree, history, self.state.generating_branch().is_some());
         if let Some((known, answer)) = &self.other_branch_versions
             && *known == key
         {
@@ -2118,7 +2135,38 @@ fn extract_tag_inner(source: &str, tag: &str) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use shale_core::{Conversation, Message, MessageStatus, ProviderKind, extract_tree_artifacts};
+
     use super::*;
+
+    #[test]
+    fn other_branches_are_not_searched_again_with_every_update_of_a_stream() {
+        for (info, searches_at_the_end) in [("rust:main.rs", false), ("rust", true)] {
+            let key = |lines: usize, status: MessageStatus| {
+                let mut conversation = Conversation::new("Stream");
+                conversation.id = ConversationId::from_uuid(uuid::Uuid::nil());
+                let conv_id = conversation.id;
+                let mut tree = ConversationTree::new(conversation);
+                let body = "let value = compute();\n".repeat(lines);
+                let mut reply = Message::assistant(
+                    conv_id,
+                    None,
+                    ProviderKind::Anthropic,
+                    "claude-sonnet-4-6",
+                    format!("```{info}\n{body}"),
+                    status,
+                );
+                reply.id = MessageId::from_uuid(uuid::Uuid::nil());
+                tree.insert_message(reply).expect("reply");
+                let histories = extract_tree_artifacts(&tree);
+                OtherBranchKey::new(&tree, histories.first().expect("artifact"), false)
+            };
+            let streaming = key(20, MessageStatus::Streaming);
+            assert_eq!(streaming, key(40, MessageStatus::Streaming), "{info}");
+            let ended = key(40, MessageStatus::Complete);
+            assert_eq!(streaming != ended, searches_at_the_end, "{info}");
+        }
+    }
 
     #[test]
     fn artifact_pane_width_reserves_chat_space_at_1280px_with_inspector() {

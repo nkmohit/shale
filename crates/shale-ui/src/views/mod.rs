@@ -225,6 +225,8 @@ pub struct ShaleRootView {
     frame_sampler_generation: u64,
     /// Active GPUI timer driving toast auto-dismiss countdowns (idle when no toasts expire).
     toast_timer_task: Option<Task<()>>,
+    /// "Copy plain" of a long reply that is still being converted. A newer copy replaces it.
+    plain_copy_task: Option<Task<()>>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -1047,6 +1049,7 @@ impl ShaleRootView {
             frame_sampler_scheduled: false,
             frame_sampler_generation: 0,
             toast_timer_task: None,
+            plain_copy_task: None,
             _subscriptions: subscriptions,
         };
         view.sync_frame_sampler(window, cx);

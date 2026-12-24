@@ -1689,3 +1689,57 @@ fn sibling_counter_marks_reply_generating_on_another_branch(cx: &mut TestAppCont
             if *conversation_id == conv_id && *message_id == Some(live_id)
     )));
 }
+
+#[gpui_kit::test]
+fn copy_plain_converts_a_long_reply_in_the_background(cx: &mut TestAppContext) {
+    let long = "**word** ".repeat(1_000);
+    for (content, expected, waits) in [
+        (
+            "[^1]: - **Smith**".to_owned(),
+            "[^1]: Smith".to_owned(),
+            false,
+        ),
+        (long, "word ".repeat(1_000).trim().to_owned(), true),
+    ] {
+        let mut tree = ConversationTree::new(Conversation::new("Copy"));
+        let conv_id = tree.conversation().id;
+        let user = tree
+            .insert_message(Message::user(conv_id, None, "write"))
+            .expect("user message");
+        let reply = tree
+            .insert_message(Message::assistant(
+                conv_id,
+                Some(user),
+                ProviderKind::Anthropic,
+                "claude-sonnet-4-6",
+                content,
+                MessageStatus::Complete,
+            ))
+            .expect("reply");
+        let mut state = shale_ui::ShaleUiState::default();
+        state.active_tree = Some(tree);
+        let (handle, view, _captured) = mount_window(cx, state);
+        cx.update_window(handle.into(), |_, window, cx| {
+            let scroller = view.read(cx).scroller().clone();
+            scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+            window.render_frame(cx);
+            window.click(("msg-copy-plain", 1usize), cx);
+            let copied = view.read(cx).state().copied_plain_message_id;
+            assert_eq!(copied, (!waits).then_some(reply));
+        })
+        .unwrap();
+        cx.run_until_parked();
+        cx.update_window(handle.into(), |_, _, cx| {
+            assert_eq!(
+                view.read(cx).state().copied_plain_message_id,
+                Some(reply),
+                "the button says so once the text is on the clipboard"
+            );
+        })
+        .unwrap();
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some(expected)
+        );
+    }
+}

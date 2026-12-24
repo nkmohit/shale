@@ -15,7 +15,7 @@ pub mod views;
 
 pub use actions::register_keybindings;
 pub use menus::register_app_menus;
-pub use plain_text::strip_markdown_plain;
+pub use plain_text::{strip_markdown_plain, try_strip_markdown_plain};
 pub use state::{
     ActivePathNode, AppMode, ArenaColumnBadges, ArtifactPaneState, ArtifactViewMode,
     BUILTIN_PROVIDER_PRESETS, BUILTIN_SLASH_COMMANDS, CommandCallback, CoreEventEffect,

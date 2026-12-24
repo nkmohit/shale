@@ -29,7 +29,7 @@ use crate::motion::{
     INSPECTOR_EXPANDED_WIDTH, SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_EXPANDED_WIDTH,
     render_streaming_caret,
 };
-use crate::plain_text::strip_markdown_plain;
+use crate::plain_text::try_strip_markdown_plain;
 use crate::state::{AppMode, InChatFindField, KnowledgeCitation};
 use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, format_number, format_usd, kbd_chip, platform_shortcut,
@@ -43,6 +43,10 @@ use crate::views::{
 
 /// Element id range reserved per message row for its citations.
 const CITATION_IDS_PER_ROW: usize = 1024;
+
+/// Longest reply that "Copy plain" converts on the UI thread. `gpui-kit` uses the same limit
+/// for the Markdown that it parses there.
+const MAX_IMMEDIATE_PLAIN_COPY_BYTES: usize = 4 * 1024;
 
 /// Estimates the inner width available to full-width Mermaid cards inside
 /// the active chat thread column, accounting for the sidebar, inspector, artifact pane,
@@ -70,6 +74,46 @@ pub(crate) fn estimate_thread_card_inner_width(
 }
 
 impl ShaleRootView {
+    /// Copies a reply without its Markdown syntax. A long reply is converted in the background,
+    /// and reaches the clipboard when that is done.
+    fn copy_message_plain(&mut self, msg_id: MessageId, cx: &mut Context<Self>) {
+        let Some(message) = self.state.active_tree.as_ref().and_then(|t| t.get(msg_id)) else {
+            return;
+        };
+        let content = message.content.clone();
+        if content.len() <= MAX_IMMEDIATE_PLAIN_COPY_BYTES {
+            let plain = try_strip_markdown_plain(&content);
+            self.finish_plain_copy(msg_id, &content, plain, cx);
+            return;
+        }
+        let converted = cx.background_spawn(async move {
+            let plain = try_strip_markdown_plain(&content);
+            (content, plain)
+        });
+        self.plain_copy_task = Some(cx.spawn(async move |this, cx| {
+            let (content, plain) = converted.await;
+            // The window may have closed in the meantime.
+            let _ = this.update(cx, |this, cx| {
+                this.finish_plain_copy(msg_id, &content, plain, cx);
+            });
+        }));
+    }
+
+    /// Puts the converted reply on the clipboard, or its Markdown if `plain` is `None`.
+    fn finish_plain_copy(
+        &mut self,
+        msg_id: MessageId,
+        content: &str,
+        plain: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.plain_copy_task = None;
+        self.state.set_plain_copy_result(msg_id, plain.is_some());
+        let text = plain.unwrap_or_else(|| content.trim().to_owned());
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        cx.notify();
+    }
+
     pub(crate) fn render_thread(
         &self,
         window: &mut Window,
@@ -524,6 +568,7 @@ fn render_message_row(
                                         ));
                                         this.state.copied_message_id = Some(msg_id);
                                         this.state.copied_plain_message_id = None;
+                                        this.plain_copy_task = None;
                                         cx.notify();
                                     }
                                 });
@@ -923,6 +968,7 @@ fn render_message_row(
                                 cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
                                 this.state.copied_message_id = Some(msg_id);
                                 this.state.copied_plain_message_id = None;
+                                this.plain_copy_task = None;
                                 cx.notify();
                             }
                         });
@@ -944,20 +990,7 @@ fn render_message_row(
                     .tooltip("Copy plain text without Markdown formatting")
                     .on_click(move |_, _, cx| {
                         view_copy_plain.update(cx, |this, cx| {
-                            if let Some(plain_text) = this
-                                .state
-                                .active_tree
-                                .as_ref()
-                                .and_then(|t| t.get(msg_id))
-                                .map(|m| strip_markdown_plain(&m.content))
-                            {
-                                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
-                                    plain_text,
-                                ));
-                                this.state.copied_plain_message_id = Some(msg_id);
-                                this.state.copied_message_id = None;
-                                cx.notify();
-                            }
+                            this.copy_message_plain(msg_id, cx);
                         });
                     }),
             );
