@@ -687,3 +687,13 @@ fn many_small_edits_do_not_repeat_a_long_document_name_without_limit() {
     );
     assert!(stored_bytes(&claude) < 3 * claude.len());
 }
+
+/// The model of a chat is stored with every reply, so a crafted long one would be
+/// multiplied by the number of messages.
+#[test]
+fn overlong_model_name_is_not_repeated_for_every_reply() {
+    let message =
+        json!({ "uuid": "m1", "sender": "assistant", "text": "Hi", "model": "m".repeat(257) });
+    let (path, _) = import_single(&mem_store(), &claude_chat("Model", json!([message])));
+    assert_eq!(path[0].model_id, None);
+}

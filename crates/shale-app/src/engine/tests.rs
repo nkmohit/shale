@@ -1164,8 +1164,6 @@ async fn interrupted_chatgpt_import_reports_what_was_kept_and_left_out() {
     let (state, mut event_rx) = test_engine_state();
     let conversation = serde_json::json!({
         "conversation_id": "kept",
-        // Puts the damage behind the part of the file that is read to detect the format.
-        "padding": "x".repeat(shale_store::FORMAT_SNIFF_PREFIX_BYTES),
         "mapping": { "node": { "parent": null, "children": [], "message": {
             "author": { "role": "user" },
             "content": { "content_type": "text", "parts": ["Hello"] }
@@ -1173,7 +1171,9 @@ async fn interrupted_chatgpt_import_reports_what_was_kept_and_left_out() {
     });
     let dir = tempfile::tempdir().expect("temp import dir");
     let path = dir.path().join("conversations.json");
-    std::fs::write(&path, format!("[{conversation}, 7, {{\"cut")).expect("write export");
+    // Puts the damage behind the part of the file that is read to detect the format.
+    let padding = " ".repeat(shale_store::FORMAT_SNIFF_PREFIX_BYTES);
+    std::fs::write(&path, format!("[{conversation}, 7,{padding}{{\"cut")).expect("write export");
     let cancel = BackgroundTaskCancel::new(&state.shutdown);
     handle_import_auto(&state, path.to_string_lossy().into_owned(), cancel).await;
 
