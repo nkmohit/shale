@@ -21,6 +21,39 @@ pub(super) fn mount_window(
 
 pub(super) fn mount_window_with_size(
     cx: &mut TestAppContext,
+    mut state: shale_ui::ShaleUiState,
+    window_size: gpui_kit::Size<gpui_kit::Pixels>,
+) -> (
+    WindowHandle<Root>,
+    Entity<ShaleRootView>,
+    Arc<Mutex<Vec<AppCommand>>>,
+) {
+    // Nothing can be chosen or sent before. Tests of the start use `mount_loading_window`.
+    mark_everything_loaded(&mut state);
+    mount_state(cx, state, window_size)
+}
+
+/// Acts as if the stored providers, presets and preferences had arrived.
+pub(super) fn mark_everything_loaded(state: &mut shale_ui::ShaleUiState) {
+    state.providers_loaded = true;
+    state.presets_loaded = true;
+    state.preferences_hydrated = true;
+}
+
+/// Opens a window that has received nothing from the engine yet.
+pub(super) fn mount_loading_window(
+    cx: &mut TestAppContext,
+) -> (
+    WindowHandle<Root>,
+    Entity<ShaleRootView>,
+    Arc<Mutex<Vec<AppCommand>>>,
+) {
+    let state = shale_ui::ShaleUiState::default();
+    mount_state(cx, state, size(px(1440.), px(900.)))
+}
+
+fn mount_state(
+    cx: &mut TestAppContext,
     state: shale_ui::ShaleUiState,
     window_size: gpui_kit::Size<gpui_kit::Pixels>,
 ) -> (

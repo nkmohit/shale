@@ -197,6 +197,7 @@ fn concurrent_immediate_write_transactions_across_connections_never_busy() {
                     icon: "sparkles".into(),
                     system_prompt: "Be concise.".into(),
                     default_provider: Some(ProviderKind::OpenAi),
+                    default_instance: None,
                     default_model: Some("gpt-4.1".into()),
                     default_params: ModelParams::default(),
                     enabled_mcp_servers: Vec::new(),

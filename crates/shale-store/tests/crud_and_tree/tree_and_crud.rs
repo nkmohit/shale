@@ -489,6 +489,7 @@ fn presets_providers_arena_and_settings_crud() {
         icon: "database".into(),
         system_prompt: "Optimize SQL queries.".into(),
         default_provider: Some(ProviderKind::OpenAi),
+        default_instance: None,
         default_model: Some("gpt-4.1".into()),
         default_params: ModelParams {
             temperature: Some(0.1),

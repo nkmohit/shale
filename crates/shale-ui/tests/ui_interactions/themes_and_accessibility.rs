@@ -94,6 +94,7 @@ fn keyboard_presets_6_through_9_and_theme_toggle_shortcuts(cx: &mut TestAppConte
             icon: "bot".into(),
             system_prompt: format!("Respond concisely for slot {slot}"),
             default_provider: Some(ProviderKind::OpenAi),
+            default_instance: None,
             default_model: Some(format!("gpt-custom-{slot}")),
             default_params: ModelParams::default(),
             enabled_mcp_servers: Vec::new(),

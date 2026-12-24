@@ -40,6 +40,7 @@ mod knowledge_sources;
 mod mcp_grant_outside_text;
 mod mcp_grant_schema_binding;
 mod mcp_security;
+mod preference_and_provider_safety;
 mod preferences_and_import_export;
 mod providers_and_rag;
 

@@ -15,6 +15,7 @@ pub mod menus;
 pub mod motion;
 mod plain_text;
 mod provider_choice;
+mod provider_routing;
 pub mod state;
 pub mod status;
 pub mod theme;

@@ -1,7 +1,5 @@
 //! Modal overlays: Command Palette (`Cmd/Ctrl-K`), Global Search (`Cmd/Ctrl-Shift-F`), and Keyboard Cheat-Sheet (`Cmd/Ctrl-/`).
 
-use std::collections::HashMap;
-
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::base::FocusTrapElement as _;
 use gpui_kit::component::input::Input;
@@ -84,7 +82,11 @@ pub(crate) enum PaletteAction {
     ApplyTheme(ShaleThemeTokens),
     MatchSystemTheme,
     SelectConversation(shale_core::ConversationId),
-    SelectModel(shale_core::ProviderKind, String),
+    SelectModel(
+        Option<shale_core::ProviderId>,
+        shale_core::ProviderKind,
+        String,
+    ),
     SelectPreset(shale_core::PresetId),
 }
 
@@ -601,6 +603,7 @@ fn is_fuzzy_subsequence(needle: &str, haystack: &str) -> bool {
 
 /// Label, subtitle, and search text of one model in the Command Palette.
 pub(crate) struct PaletteModelRow {
+    provider_id: Option<ProviderId>,
     provider_kind: ProviderKind,
     model_id: String,
     label: String,
@@ -613,50 +616,30 @@ pub(crate) struct PaletteModelRow {
 
 /// Prepares the model rows, so that a frame or a keystroke only has to search them.
 fn build_palette_model_rows(state: &ShaleUiState) -> Vec<PaletteModelRow> {
-    let mut provider_names_by_model: HashMap<(ProviderKind, &str), Vec<&str>> = HashMap::new();
-    for cfg in &state.providers {
-        if let Some(list) = state.models_by_provider_id.get(&cfg.id) {
-            for m in list {
-                let names = provider_names_by_model
-                    .entry((m.provider_kind, m.id.as_str()))
-                    .or_default();
-                if !names.contains(&cfg.display_name.as_str()) {
-                    names.push(cfg.display_name.as_str());
-                }
-            }
-        }
-    }
-
+    // The same entries as in the model picker, one for each card that offers the model.
     state
-        .models
-        .iter()
-        .map(|model| {
-            let kind_name = model.provider_kind.display_name();
-            let mapped_names = provider_names_by_model
-                .get(&(model.provider_kind, model.id.as_str()))
-                .map(Vec::as_slice)
-                .unwrap_or(&[]);
-            let primary_provider = mapped_names.first().copied().unwrap_or(kind_name);
-            let mut search_terms = Vec::with_capacity(mapped_names.len() + 3);
-            search_terms.push(model.id.as_str());
-            search_terms.push(model.display_name.as_str());
-            search_terms.extend_from_slice(mapped_names);
-            if !mapped_names.contains(&kind_name) {
-                search_terms.push(kind_name);
-            }
-
-            let label = format!("Model: {}", model.display_name);
-            let subtitle = if model.id.eq_ignore_ascii_case(&model.display_name) {
-                primary_provider.to_owned()
+        .model_picker_options()
+        .into_iter()
+        .map(|option| {
+            let label = format!("Model: {}", option.display_name);
+            let subtitle = if option.model_id.eq_ignore_ascii_case(&option.display_name) {
+                option.provider_label.clone()
             } else {
-                format!("{primary_provider} · {}", model.id)
+                format!("{} · {}", option.provider_label, option.model_id)
             };
+            let terms = [
+                option.model_id.as_str(),
+                option.display_name.as_str(),
+                option.provider_label.as_str(),
+                option.provider.display_name(),
+            ];
             PaletteModelRow {
-                provider_kind: model.provider_kind,
-                model_id: model.id.clone(),
                 label_lower: label.to_lowercase(),
                 subtitle_lower: subtitle.to_lowercase(),
-                terms_lower: search_terms.iter().map(|s| s.to_lowercase()).collect(),
+                terms_lower: terms.iter().map(|s| s.to_lowercase()).collect(),
+                provider_id: option.provider_id,
+                provider_kind: option.provider,
+                model_id: option.model_id,
                 label,
                 subtitle,
             }
@@ -1009,6 +992,7 @@ impl ShaleRootView {
                             shortcut: None,
                             needs_explicit_choice: false,
                             action: PaletteAction::SelectModel(
+                                row.provider_id,
                                 row.provider_kind,
                                 row.model_id.clone(),
                             ),
@@ -2862,12 +2846,15 @@ impl ShaleRootView {
                 self.state.pending_create_request_id = None;
                 self.emit_navigation(AppCommand::SelectConversation { conversation_id });
             }
-            PaletteAction::SelectModel(provider, model_id) => {
-                if self.state.quick_ask_open {
-                    self.state.quick_ask.custom_model_selected = false;
+            PaletteAction::SelectModel(provider_id, provider, model_id) => {
+                if !self.refuse_choice_while_loading(cx) {
+                    if self.state.quick_ask_open {
+                        self.state.quick_ask.custom_model_selected = false;
+                    }
+                    self.state
+                        .select_model_with_provider(provider_id, provider, model_id);
+                    self.persist_preferences();
                 }
-                self.state.select_model(provider, model_id);
-                self.persist_preferences();
             }
             PaletteAction::SelectPreset(preset_id) => {
                 if let Some(preset) = self
@@ -2878,7 +2865,6 @@ impl ShaleRootView {
                     .cloned()
                 {
                     self.apply_preset_and_sync(&preset, window, cx);
-                    self.emit_command(AppCommand::SelectPreset { preset_id });
                 }
             }
         }

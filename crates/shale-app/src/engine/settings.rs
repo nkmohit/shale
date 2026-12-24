@@ -3,9 +3,9 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use shale_core::{
-    AppPreferences, AssistantPreset, CoreEvent, ImportedZedTheme, NotificationLevel, PresetId,
-    PromptImportMode, PromptLibrary, PromptTemplate, SpendGuardrail, SpendScope, UpdateCheckStatus,
-    import_zed_themes,
+    AppPreferences, AssistantPreset, CoreEvent, NotificationLevel, PresetId, PromptImportMode,
+    PromptLibrary, PromptTemplate, SpendGuardrail, SpendScope, StoredData, UpdateCheckStatus,
+    import_zed_theme_json,
 };
 use shale_providers::{LinuxPackageFormat, UpdateChecker, UpdateError, UpdateStatus};
 
@@ -275,17 +275,29 @@ pub(super) async fn handle_save_voice_settings(
 
 pub(super) async fn handle_save_preset(state: &Arc<EngineState>, preset: AssistantPreset) {
     let store = Arc::clone(&state.store);
-    match tokio::task::spawn_blocking(move || store.upsert_preset(&preset)).await {
-        Ok(Ok(())) => state.emit_presets_updated().await,
-        Ok(Err(err)) => {
-            state.notify(
-                NotificationLevel::Error,
-                "Preset Save Failed",
-                format!("{err}"),
-            );
+    let to_save = preset.clone();
+    let error = match tokio::task::spawn_blocking(move || store.upsert_preset(&to_save)).await {
+        Ok(Ok(())) => None,
+        Ok(Err(err)) => Some(err.to_string()),
+        Err(err) => {
+            tracing::error!(error = %err, "save preset panicked");
+            Some("Shale ran into an internal error.".to_owned())
         }
-        Err(err) => tracing::error!(error = %err, "save preset panicked"),
+    };
+    if let Some(error) = error {
+        state.notify(
+            NotificationLevel::Error,
+            "Preset Save Failed",
+            format!(
+                "Your changes to \"{}\" were not saved. {error}",
+                preset.name
+            ),
+        );
+        // The editor of the window that sent it shows the text again.
+        state.emit(CoreEvent::PresetNotSaved { preset });
     }
+    // Also after a failure: the windows then use the stored preset again.
+    state.emit_presets_updated().await;
 }
 
 pub(super) async fn handle_delete_preset(state: &Arc<EngineState>, preset_id: PresetId) {
@@ -558,14 +570,11 @@ impl EngineState {
                 });
             }
             Ok(Err(err)) => {
-                self.notify(
-                    NotificationLevel::Error,
-                    "Preset Error",
-                    format!("Failed to load presets: {err}"),
-                );
+                self.report_unreadable(StoredData::Presets, err.to_string());
             }
             Err(err) => {
                 tracing::error!(error = %err, "blocking task panicked while loading presets");
+                self.report_unreadable(StoredData::Presets, INTERNAL_ERROR.into());
             }
         }
     }

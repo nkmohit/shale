@@ -99,7 +99,7 @@ pub use events::{
     KnowledgeIndexReport, KnowledgeIndexRun, KnowledgeIndexState, KnowledgePreviewHit,
     KnowledgeSkipReason, KnowledgeSkippedFile, MAX_RESPONSE_HEADER_TIMEOUT_SECS,
     MIN_RESPONSE_HEADER_TIMEOUT_SECS, NotificationLevel, ReturnedPromptSource, SearchIndexStatus,
-    SendMode, TokenMeasurement, ToolRefusal, UpdateCheckStatus,
+    SendMode, StoredData, TokenMeasurement, ToolRefusal, UpdateCheckStatus,
 };
 pub use filename::{ascii_fallback_file_name, export_filename_stem, portable_file_name};
 pub use hidden_text::{
@@ -158,7 +158,7 @@ pub use outside_text::{
     clean_imported_messages, clean_outside_text, origins_in_messages, origins_that_suspend_grants,
 };
 pub use panic::{catch_expected_panic, is_panic_expected};
-pub use preset::{AssistantPreset, LOCAL_PRIVATE_PRESET_ID, builtin_presets};
+pub use preset::{AssistantPreset, LOCAL_PRIVATE_PRESET_ID, PresetInstance, builtin_presets};
 pub use prompts::{
     BUILTIN_PROMPT_VARIABLES, PROMPT_LIBRARY_SCHEMA_VERSION, PromptBuiltinContext, PromptCategory,
     PromptError, PromptImportMode, PromptImportReport, PromptLibrary, PromptLibraryExport,

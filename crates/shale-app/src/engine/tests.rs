@@ -13,12 +13,8 @@ use super::import_export::{
 };
 use super::local_runtime::LocalRuntime;
 use super::mcp::{
-    handle_revoke_server_always_allow, handle_save_mcp_server, handle_set_tool_always_allow,
+    handle_delete_mcp_server, handle_save_mcp_server, handle_set_tool_always_allow,
     reconcile_saved_always_allow, saved_grant_fingerprint, settle_saved_always_allow_for_tool,
-};
-use super::preferences::{
-    PREFERENCES_SETTING_KEY, UNREADABLE_PREFERENCES_BACKUP_KEY, load_preferences, read_preferences,
-    write_preferences,
 };
 use super::providers::{
     ProviderCacheKey, handle_install_provider_preset, resolve_env_api_key_with,
@@ -593,6 +589,7 @@ async fn create_and_fork_conversation_respect_tree_cache_epoch_guards() {
         icon: "sparkles".into(),
         system_prompt: "You are helpful.".into(),
         default_provider: None,
+        default_instance: None,
         default_model: None,
         default_params: ModelParams::default(),
         enabled_mcp_servers: Vec::new(),
@@ -4262,6 +4259,111 @@ async fn background_title_of_a_deleted_chat_does_not_rename_its_imported_copy() 
     .expect("title of the imported chat in time");
 }
 
+/// Engine state after a start with one saved `srv::danger_tool` grant.
+fn engine_state_with_saved_grant() -> (Arc<EngineState>, mpsc::UnboundedReceiver<CoreEvent>) {
+    let (state, rx) = test_engine_state();
+    let schema = serde_json::json!({"type": "object"});
+    let preferences = AppPreferences {
+        always_allow_tools: vec!["srv::danger_tool".into()],
+        always_allow_schema_fingerprints: [(
+            "srv::danger_tool".to_owned(),
+            saved_grant_fingerprint(&schema),
+        )]
+        .into(),
+        ..AppPreferences::default()
+    };
+    state
+        .store
+        .set_setting_json(PREFERENCES_SETTING_KEY, &preferences)
+        .expect("save preferences");
+    state.set_cached_preferences(&preferences);
+    *state.saved_always_allow.lock().unwrap() = SavedAlwaysAllow::from_preferences(&preferences);
+    state
+        .mcp
+        .gate()
+        .allow_tool_always("srv", "danger_tool", Some(schema));
+    assert_eq!(
+        state.mcp.always_allowed_canonical_keys(),
+        ["srv::danger_tool"]
+    );
+    (state, rx)
+}
+
+/// Asserts that nothing grants a tool: not the stored row, not the approval gate and
+/// not the last preferences sent to the UI, which are returned.
+fn assert_no_always_allow_grant(
+    state: &EngineState,
+    rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
+) -> AppPreferences {
+    let stored: AppPreferences = state
+        .store
+        .get_setting_json(PREFERENCES_SETTING_KEY)
+        .expect("read preferences")
+        .expect("preferences exist");
+    assert!(stored.always_allow_tools.is_empty());
+    assert!(state.mcp.always_allowed_canonical_keys().is_empty());
+
+    let mut shown = None;
+    while let Ok(event) = rx.try_recv() {
+        if let CoreEvent::PreferencesLoaded { preferences } = event {
+            shown = Some(preferences);
+        }
+    }
+    let shown = shown.expect("PreferencesLoaded event");
+    assert!(shown.always_allow_tools.is_empty());
+    shown
+}
+
+#[tokio::test]
+async fn budget_change_does_not_restore_a_revoked_always_allow_grant() {
+    let (state, mut rx) = engine_state_with_saved_grant();
+    handle_set_tool_always_allow(&state, "srv".into(), "danger_tool".into(), false).await;
+    assert_no_always_allow_grant(&state, &mut rx);
+
+    handle_update_monthly_budget(&state, 42.0, Some(70.0), Some(true)).await;
+    let shown = assert_no_always_allow_grant(&state, &mut rx);
+    assert_eq!(shown.monthly_budget_usd, 42.0);
+    assert_eq!(shown.budget_warning_pct, 70.0);
+    assert!(shown.confirm_over_budget_send);
+}
+
+#[tokio::test]
+async fn budget_change_does_not_restore_grants_of_a_removed_server() {
+    let (state, mut rx) = engine_state_with_saved_grant();
+    handle_delete_mcp_server(&state, "srv".into()).await;
+    assert_no_always_allow_grant(&state, &mut rx);
+
+    handle_update_monthly_budget(&state, 42.0, None, None).await;
+    assert_no_always_allow_grant(&state, &mut rx);
+}
+
+#[test]
+fn select_provider_config_rejects_an_instance_of_another_kind() {
+    let hosted = ProviderConfig::for_kind(ProviderKind::Anthropic);
+    let local = ProviderConfig::for_kind(ProviderKind::Ollama);
+    let remote = ProviderConfig {
+        base_url: "https://ollama.example.com".into(),
+        ..ProviderConfig::for_kind(ProviderKind::Ollama)
+    };
+
+    let configs = [hosted.clone(), remote];
+    let err = select_provider_config(&configs, Some(hosted.id), ProviderKind::Ollama)
+        .expect_err("a hosted instance must not serve a request for a local model");
+    assert!(err.to_string().contains("nothing was sent"), "{err}");
+
+    let configs = [hosted.clone(), local.clone()];
+    let (_, chosen) = select_provider_config(&configs, Some(hosted.id), ProviderKind::Ollama)
+        .expect("the only local instance");
+    assert_eq!(chosen.id, local.id);
+    let err = select_provider_config(&configs, Some(ProviderId::UNRESOLVED), ProviderKind::Ollama)
+        .expect_err("an undecided instance must not be routed by kind");
+    assert!(err.to_string().contains("nothing was sent"), "{err}");
+
+    let (_, chosen) = select_provider_config(&configs, Some(local.id), ProviderKind::Ollama)
+        .expect("matching instance");
+    assert_eq!(chosen.id, local.id);
+}
+
 /// Every user-facing stream must take its response-header deadline from
 /// preferences, so a server that accepts and never answers ends each one.
 #[tokio::test]
@@ -4489,6 +4591,7 @@ async fn reinstalling_a_preset_keeps_the_users_saved_model_choice() {
         icon: String::new(),
         system_prompt: "Be brief.".into(),
         default_provider: Some(ProviderKind::OpenAiCompatible),
+        default_instance: None,
         default_model: Some(chosen.into()),
         default_params: ModelParams::default(),
         enabled_mcp_servers: Vec::new(),
@@ -4875,4 +4978,94 @@ async fn a_deleted_model_is_gone_from_the_scan_that_later_windows_get() {
     };
     assert_eq!(runtimes[0].models, [model("kept")]);
     assert_eq!(runtimes[1].models.len(), 2, "another server keeps its list");
+}
+
+/// A window shows an edited preset at once. If it cannot be saved, the window has to show the
+/// stored one again, and gets the edit back for its editor.
+#[tokio::test]
+async fn failed_save_of_a_preset_is_reported_and_undone_in_the_windows() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let db_path = dir.path().join("presets.db");
+    let secrets: Arc<dyn SecretStore> = Arc::new(shale_store::MemorySecretStore::new());
+    let store = Store::open(&db_path, Arc::clone(&secrets)).expect("store");
+    let stored = store.list_presets().expect("presets").remove(0);
+    let (state, mut event_rx) = test_engine_state_with_store(store, secrets);
+    rusqlite::Connection::open(&db_path)
+        .expect("second connection")
+        .execute_batch(
+            "CREATE TRIGGER fail_inserts BEFORE INSERT ON presets
+             BEGIN SELECT RAISE(FAIL, 'disk full'); END;
+             CREATE TRIGGER fail_updates BEFORE UPDATE ON presets
+             BEGIN SELECT RAISE(FAIL, 'disk full'); END;",
+        )
+        .expect("install failing triggers");
+
+    let edited = shale_core::AssistantPreset {
+        name: "Edited".into(),
+        ..stored.clone()
+    };
+    settings::handle_save_preset(&state, edited.clone()).await;
+
+    let mut is_reported = false;
+    let mut returned = None;
+    let mut shown = None;
+    while let Ok(event) = event_rx.try_recv() {
+        match event {
+            CoreEvent::Notification { title, message, .. } => {
+                is_reported |= title == "Preset Save Failed" && message.contains("Edited");
+            }
+            CoreEvent::PresetNotSaved { preset } => returned = Some(preset),
+            CoreEvent::PresetsUpdated { presets, .. } => shown = Some(presets),
+            _ => {}
+        }
+    }
+    assert!(is_reported);
+    assert_eq!(returned, Some(edited));
+    assert!(shown.is_some_and(|presets| presets.contains(&stored)));
+}
+
+/// Without the event, a window would ask the user to try again in a moment for ever.
+#[tokio::test]
+async fn unreadable_providers_and_presets_are_reported_to_the_windows() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let db_path = dir.path().join("unreadable.db");
+    let secrets: Arc<dyn SecretStore> = Arc::new(shale_store::MemorySecretStore::new());
+    let store = Store::open(&db_path, Arc::clone(&secrets)).expect("store");
+    let (state, mut event_rx) = test_engine_state_with_store(store, secrets);
+    rusqlite::Connection::open(&db_path)
+        .expect("second connection")
+        .execute_batch(
+            "ALTER TABLE provider_configs RENAME TO lost_providers;
+             ALTER TABLE presets RENAME TO lost_presets;",
+        )
+        .expect("rename the tables");
+
+    state.emit_providers_updated().await;
+    state.emit_presets_updated().await;
+
+    let mut notices = 0;
+    let mut unreadable = Vec::new();
+    while let Ok(event) = event_rx.try_recv() {
+        match event {
+            CoreEvent::Notification { title, .. } if title == "Could Not Read Your Data" => {
+                notices += 1;
+            }
+            CoreEvent::StoredDataUnreadable { data, reason } => {
+                assert!(!reason.is_empty());
+                unreadable.push(data);
+            }
+            CoreEvent::ProvidersUpdated { .. } | CoreEvent::PresetsUpdated { .. } => {
+                panic!("nothing could be read")
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(notices, 2);
+    assert_eq!(
+        unreadable,
+        [
+            shale_core::StoredData::Providers,
+            shale_core::StoredData::Presets
+        ]
+    );
 }

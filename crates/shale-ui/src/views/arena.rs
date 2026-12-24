@@ -442,7 +442,9 @@ impl ShaleRootView {
                             .label(if compact_topbar { "Add" } else { "Add model" })
                             .disabled(is_arena_streaming || col_count >= MAX_ARENA_COLUMNS)
                             .on_click(cx.listener(|this, _, _, cx| {
-                                if this.state.add_arena_slot() {
+                                if !this.refuse_choice_while_loading(cx)
+                                    && this.state.add_arena_slot()
+                                {
                                     cx.notify();
                                 }
                             })),
@@ -864,7 +866,9 @@ impl ShaleRootView {
                                         })
                                         .on_click(
                                             cx.listener(move |this, _, _, cx| {
-                                                if this.state.remove_arena_slot(idx) {
+                                                if !this.refuse_choice_while_loading(cx)
+                                                    && this.state.remove_arena_slot(idx)
+                                                {
                                                     cx.notify();
                                                 }
                                             }),
@@ -1627,7 +1631,9 @@ impl ShaleRootView {
                                         "Minimum 2 models required"
                                     })
                                     .on_click(cx.listener(move |this, _, _, cx| {
-                                        if this.state.remove_arena_slot(idx) {
+                                        if !this.refuse_choice_while_loading(cx)
+                                            && this.state.remove_arena_slot(idx)
+                                        {
                                             cx.notify();
                                         }
                                     })),

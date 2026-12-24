@@ -404,6 +404,15 @@ pub struct AppPreferences {
     pub always_allow_schema_fingerprints: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub active_provider_id: Option<ProviderId>,
+    /// Whether [`Self::active_provider_id`] was chosen for exactly this selection.
+    /// `false` in rows written by versions that kept the previous provider after a preset
+    /// switch, so an ID from them can point at the wrong OpenAI-compatible endpoint.
+    #[serde(default)]
+    pub active_provider_id_is_exact: bool,
+    /// Whether the user picked the model by hand. The active preset then no longer decides which
+    /// provider the selection means, even if it names the same model.
+    #[serde(default)]
+    pub active_model_was_picked: bool,
     /// Address of the scanned local server that the model was picked from, if the server had no
     /// provider card. The selection stays undecided until a card with this address exists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -453,6 +462,8 @@ impl Default for AppPreferences {
             always_allow_tools: Vec::new(),
             always_allow_schema_fingerprints: BTreeMap::new(),
             active_provider_id: None,
+            active_provider_id_is_exact: false,
+            active_model_was_picked: false,
             active_scanned_url: None,
             active_provider: ProviderKind::Anthropic,
             active_model_id: DEFAULT_MODEL_ID.into(),
@@ -2152,6 +2163,27 @@ pub enum ReturnedPromptSource {
     Arena,
 }
 
+/// Stored data that a window needs before the user can choose a model or send anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StoredData {
+    Providers,
+    Presets,
+    Preferences,
+}
+
+impl StoredData {
+    /// The name in messages for the user, as in "Shale could not read your providers".
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Providers => "providers",
+            Self::Presets => "presets",
+            Self::Preferences => "settings",
+        }
+    }
+}
+
 /// Events emitted by the background engine and consumed by the UI thread.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum CoreEvent {
@@ -2534,6 +2566,10 @@ pub enum CoreEvent {
         presets: Vec<AssistantPreset>,
         active_preset_id: Option<PresetId>,
     },
+    /// A preset could not be saved. [`CoreEvent::PresetsUpdated`] with the stored presets follows.
+    PresetNotSaved { preset: AssistantPreset },
+    /// Stored data could not be read, so the event that brings it will not come.
+    StoredDataUnreadable { data: StoredData, reason: String },
     /// Reusable `/` slash-command prompt templates updated.
     PromptTemplatesUpdated { templates: Vec<PromptTemplate> },
     /// Persisted user preferences loaded or updated.

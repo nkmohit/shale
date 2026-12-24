@@ -2154,7 +2154,7 @@ fn mount_window_with_two_providers(
     state.configured_keys = vec![ProviderKind::OpenAi];
     state.configured_provider_ids = vec![hosted_id];
     state.providers = vec![hosted, local];
-    state.providers_loaded = true;
+    mark_everything_loaded(&mut state);
     if window_kind.is_local() {
         state.select_model_with_provider(Some(local_id), ProviderKind::Ollama, "local-model");
     } else {
