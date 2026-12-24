@@ -157,6 +157,33 @@ fn imported_future_timestamps_are_clamped_to_the_import_time() {
 }
 
 #[test]
+fn future_timestamps_merged_into_an_existing_chat_are_clamped() {
+    let store = mem_store();
+    let import = |tree: &ConversationTree| {
+        let json = export_conversation_json(tree).unwrap();
+        store
+            .import_auto(json.as_bytes(), ImportOptions::default())
+            .unwrap()
+    };
+    let mut source = chat_from_fast_clock();
+    import(&source);
+
+    let chat = source.conversation().clone();
+    let mut added = Message::user(chat.id, chat.active_leaf, "Added later");
+    added.created_at = Utc::now() + Duration::hours(4);
+    let added_id = source.insert_message(added).unwrap();
+    source.conversation_mut().updated_at = Utc::now() + Duration::hours(4);
+    let report = import(&source);
+    assert_eq!(report.messages_merged, 1);
+
+    let merged = store.load_tree(chat.id).unwrap();
+    let now = Utc::now();
+    assert!(merged.conversation().updated_at <= now);
+    assert!(merged.get(added_id).unwrap().created_at <= now);
+    assert!(merged.all_messages().all(|m| m.created_at <= now));
+}
+
+#[test]
 fn imported_chatgpt_future_timestamps_are_clamped_to_the_import_time() {
     let store = mem_store();
     let future = (Utc::now() + Duration::days(30)).timestamp();
