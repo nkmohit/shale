@@ -59,7 +59,10 @@ Shale connects directly from your machine to cloud APIs and local inference runt
 
 - **Configuration**: Open **Settings → Providers → OpenRouter** and add your key, or set `OPENROUTER_API_KEY`.
 - **Model & Pricing Sync**: Fetches the full catalog from `GET https://openrouter.ai/api/v1/models` off the UI thread, converting OpenRouter's per-token USD strings into Shale's per-million `ModelPricing`.
-- **Cost tracking**: Costs are estimated from the token counts the API reports. For chat replies, the cost shown on a message, the session cost in the inspector, **Usage & Cost**, and the monthly budget use Shale's built-in price table (`default_model_pricing`), not the synced OpenRouter prices. A model missing from that table shows no cost on its messages and adds $0 to the totals and the budget, and a listed model can differ from OpenRouter's current price ([#517](https://github.com/nkmohit/shale/issues/517)). Arena columns are the exception: they use the synced price when there is one, and that amount also counts in **Usage & Cost** and the budget. Shale does not request or read OpenRouter's `usage.cost`, so the amount OpenRouter bills can differ from the estimate.
+- **Cost tracking**: Costs are estimated from the token counts the API reports. Each reply (chat, Quick Ask, Arena) is priced at the rate that the synced list has for its model when the request is made. That rate is stored with the reply and never changes later. The message, the inspector, **Usage & Cost** and the monthly budget all use it.
+  - A model without a price in the synced list, such as `openrouter/auto` or an ID with a routing suffix like `:nitro`, is shown as "cost unknown". `:free` models cost `$0`.
+  - The list is not kept over a restart. Until you press **Models** on the provider card again, replies are priced from the built-in table (`default_model_pricing`), and the cost of a model missing there is unknown. The same applies to replies from older versions.
+  - Only token prices count. Fees per request, per image or per web search are not included. Shale does not request or read OpenRouter's `usage.cost`, so the amount OpenRouter bills can differ from the estimate.
 - **Keep-Alives & Attribution**: Gracefully ignores `: OPENROUTER PROCESSING` SSE comments and sends `HTTP-Referer: https://github.com/nkmohit/shale` and `X-Title: Shale`.
 
 ---

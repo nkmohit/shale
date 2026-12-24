@@ -335,7 +335,8 @@ pub struct Message {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub latency: Option<ResponseLatency>,
     /// Price decided when the request was sent. `None` means that the usual price of the
-    /// model applies, as for hosted providers and for replies of older versions.
+    /// model applies, as for hosted providers other than OpenRouter and for replies of
+    /// older versions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pricing: Option<ReplyPricing>,
     pub created_at: DateTime<Utc>,

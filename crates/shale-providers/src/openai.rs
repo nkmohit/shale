@@ -1142,8 +1142,11 @@ fn parse_openrouter_models(json: &Value) -> Vec<ModelInfo> {
                         .is_some_and(|s| s == "reasoning" || s == "include_reasoning")
                 })
             });
-            let pricing =
-                parse_openrouter_pricing(item.get("pricing")).or_else(|| default_model_pricing(id));
+            // Replies store this price, so a paid model that is listed without one must not
+            // get a guess from the built-in table.
+            let pricing = parse_openrouter_pricing(item.get("pricing")).or_else(|| {
+                default_model_pricing(id).filter(|rates| *rates == ModelPricing::free())
+            });
             Some(ModelInfo {
                 id: id.to_owned(),
                 provider_kind: ProviderKind::OpenRouter,
@@ -1413,27 +1416,29 @@ mod tests {
 
     #[test]
     fn model_listings_price_free_variants_at_zero() {
-        // No `pricing` object, so both parsers fall back to the built-in table.
+        // No `pricing` object. The compatible parser falls back to the built-in table. The
+        // OpenRouter parser does so only for free variants, because replies store its price.
         let listing = serde_json::json!({
             "data": [
                 { "id": "deepseek/deepseek-r1:free" },
                 { "id": "deepseek/deepseek-r1" },
             ]
         });
-        for models in [
-            parse_compat_models(
-                &ProviderConfig::for_kind(ProviderKind::OpenAiCompatible),
-                &listing,
+        let table_price = default_model_pricing("deepseek/deepseek-r1");
+        assert!(table_price.is_some_and(|rates| rates != ModelPricing::free()));
+        for (models, paid) in [
+            (
+                parse_compat_models(
+                    &ProviderConfig::for_kind(ProviderKind::OpenAiCompatible),
+                    &listing,
+                ),
+                table_price,
             ),
-            parse_openrouter_models(&listing),
+            (parse_openrouter_models(&listing), None),
         ] {
             assert_eq!(models.len(), 2);
             assert_eq!(models[0].pricing, Some(ModelPricing::free()));
-            assert_eq!(
-                models[1].pricing,
-                default_model_pricing("deepseek/deepseek-r1")
-            );
-            assert_ne!(models[1].pricing, Some(ModelPricing::free()));
+            assert_eq!(models[1].pricing, paid);
         }
     }
 

@@ -313,6 +313,69 @@ fn cached_pricing_forgets_the_free_price_when_the_card_moves_to_another_server()
 }
 
 #[test]
+fn openrouter_replies_take_the_listed_price_and_other_cards_do_not() {
+    use shale_core::{ModelPricing, ProviderConfig, ProviderPrice, ReplyPricing};
+
+    let (state, _event_rx) = test_engine_state();
+    let openrouter = ProviderConfig::for_kind(ProviderKind::OpenRouter);
+    let live = ModelPricing::with_cached(5.0, 30.0, 0.5);
+
+    // Until the listing is loaded, the built-in table applies.
+    assert_eq!(state.reply_pricing(&openrouter, "openai/gpt-5.5"), None);
+
+    let model = |id: &str, pricing| {
+        let mut model = shale_core::builtin_model_catalog().remove(0);
+        model.id = id.into();
+        model.provider_kind = ProviderKind::OpenRouter;
+        model.pricing = pricing;
+        model
+    };
+    let mut compat = ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+    compat.base_url = "https://openrouter.ai/api/v1".into();
+    let listing = vec![
+        model("openai/gpt-5.5", Some(live)),
+        model("openrouter/auto", None),
+    ];
+    {
+        let mut by_id = state.model_catalog_by_provider.lock().expect("catalog");
+        by_id.insert(openrouter.id, listing.clone());
+        by_id.insert(compat.id, listing);
+    }
+
+    let free = Some(ReplyPricing::Rates(ModelPricing::free()));
+    for (model_id, expected) in [
+        ("openai/gpt-5.5", Some(ReplyPricing::Rates(live))),
+        ("openrouter/auto", Some(ReplyPricing::Unknown)),
+        // In the built-in table, but not in the listing.
+        ("openai/gpt-4o", Some(ReplyPricing::Unknown)),
+        ("deepseek/deepseek-r1:free", free),
+    ] {
+        assert_eq!(
+            state.reply_pricing(&openrouter, model_id),
+            expected,
+            "{model_id}"
+        );
+    }
+
+    // Only OpenRouter cards follow the listing, and a price set by the user comes first.
+    assert_eq!(state.reply_pricing(&compat, "openai/gpt-5.5"), None);
+    let own = ModelPricing::new(1.0, 2.0);
+    state
+        .preferences
+        .lock()
+        .expect("preferences")
+        .provider_prices = vec![ProviderPrice {
+        provider_id: compat.id,
+        base_url: compat.base_url.clone(),
+        rates: own,
+    }];
+    assert_eq!(
+        state.reply_pricing(&compat, "openai/gpt-5.5"),
+        Some(ReplyPricing::Rates(own))
+    );
+}
+
+#[test]
 fn finalize_stream_and_emit_updates_cache_before_clearing_active_and_emitting() {
     let (state, mut event_rx) = test_engine_state();
     let conv = Conversation::new("Stream Race Test");

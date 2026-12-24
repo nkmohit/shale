@@ -31,6 +31,7 @@ mod cancellation;
 mod chat_and_branching;
 mod helpers;
 mod multi_window;
+mod openrouter_live_prices;
 mod provider_choice;
 mod tool_cancellation;
 mod tool_guards;
