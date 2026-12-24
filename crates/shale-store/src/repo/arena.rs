@@ -104,13 +104,15 @@ impl Store {
     }
 }
 
-type ArenaRow = (String, String, String, Option<i64>, i64);
+pub(super) type ArenaRow = (String, String, String, Option<i64>, i64);
 
-fn arena_row(r: &Row<'_>) -> rusqlite::Result<ArenaRow> {
+pub(super) fn arena_row(r: &Row<'_>) -> rusqlite::Result<ArenaRow> {
     Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?))
 }
 
-fn arena_from_row((id, prompt, columns, winner, created): ArenaRow) -> StoreResult<ArenaSession> {
+pub(super) fn arena_from_row(
+    (id, prompt, columns, winner, created): ArenaRow,
+) -> StoreResult<ArenaSession> {
     Ok(ArenaSession {
         id: parse_id("arena id", &id)?,
         prompt,

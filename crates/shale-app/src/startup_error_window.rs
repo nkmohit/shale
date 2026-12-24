@@ -77,7 +77,7 @@ fn exit_with_failure() -> ! {
 
 /// Without a display server GPUI runs headless on Linux, where the window would
 /// be invisible and the process would wait forever.
-fn display_available() -> bool {
+pub(crate) fn display_available() -> bool {
     if cfg!(target_os = "linux") {
         ["WAYLAND_DISPLAY", "DISPLAY"]
             .iter()

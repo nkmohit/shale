@@ -5,6 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError, TryLockError};
 
+use rusqlite::config::DbConfig;
 use rusqlite::{Connection, OpenFlags, TransactionBehavior};
 use shale_core::SecretStore;
 
@@ -565,6 +566,27 @@ fn apply_connection_pragmas(conn: &Connection) -> StoreResult<()> {
     Ok(())
 }
 
+/// Controls whether SQLite may write WAL frames back into the main database file.
+///
+/// While `false`, neither the automatic checkpoint nor closing the last
+/// connection touches the main file or deletes the `-wal`. A failed
+/// [`Store::open`] therefore leaves a damaged database and its WAL as evidence
+/// that recovery can still read.
+fn set_checkpointing(conn: &Connection, enabled: bool) -> StoreResult<()> {
+    // SQLite's compiled-in default for `wal_autocheckpoint`.
+    const DEFAULT_AUTOCHECKPOINT_PAGES: i64 = 1000;
+    conn.set_db_config(DbConfig::SQLITE_DBCONFIG_NO_CKPT_ON_CLOSE, !enabled)?;
+    let pages = if enabled {
+        DEFAULT_AUTOCHECKPOINT_PAGES
+    } else {
+        0
+    };
+    conn.query_row(&format!("PRAGMA wal_autocheckpoint = {pages}"), [], |_| {
+        Ok(())
+    })?;
+    Ok(())
+}
+
 /// Fixed-size pool of read-only SQLite connections for concurrent WAL reads.
 ///
 /// Checkout scans slots `0..len` in order via `try_lock` so uncontended
@@ -656,13 +678,13 @@ fn recover_connection<'a>(
 }
 
 /// Setting flag recording that built-in presets were seeded once.
-const SEED_PRESETS_FLAG: &str = "seed.builtin_presets.v1";
+pub(crate) const SEED_PRESETS_FLAG: &str = "seed.builtin_presets.v1";
 /// Setting flag recording that default provider configs were seeded once.
-const SEED_PROVIDERS_FLAG: &str = "seed.default_providers.v1";
+pub(crate) const SEED_PROVIDERS_FLAG: &str = "seed.default_providers.v1";
 /// Setting flag recording that built-in `/` prompt templates were seeded once.
-const SEED_PROMPT_TEMPLATES_FLAG: &str = "seed.prompt_templates.v1";
+pub(crate) const SEED_PROMPT_TEMPLATES_FLAG: &str = "seed.prompt_templates.v1";
 /// Setting flag recording that the seeded "Local Private" text was corrected once.
-const LOCAL_PRIVATE_TEXT_FLAG: &str = "seed.local_private_text.v2";
+pub(crate) const LOCAL_PRIVATE_TEXT_FLAG: &str = "seed.local_private_text.v2";
 /// Name under which the built-in local preset ships.
 const LOCAL_PRIVATE_PRESET_NAME: &str = "Local Private";
 /// Setting that holds the saved `AppPreferences`, including the active system prompt.
@@ -827,21 +849,24 @@ impl Store {
         secrets: Arc<dyn SecretStore>,
         path: Option<PathBuf>,
     ) -> StoreResult<Self> {
+        set_checkpointing(&conn, false)?;
         apply_connection_pragmas(&conn)?;
         migrations::run(&mut conn)?;
-        let read_pool = match &path {
-            Some(db_path) => Some(ReadPool::open(db_path, READ_POOL_SIZE)?),
-            None => None,
-        };
-        let store = Self {
+        let mut store = Self {
             conn: Mutex::new(conn),
-            read_pool,
+            read_pool: None,
             secrets,
             mcp_change_lock: Mutex::new(()),
             path,
             load_tree_calls: AtomicU64::new(0),
         };
         store.seed_defaults()?;
+        // Opened last so that on every earlier failure `conn`, which must not
+        // checkpoint, is the only connection being closed.
+        if let Some(db_path) = &store.path {
+            store.read_pool = Some(ReadPool::open(db_path, READ_POOL_SIZE)?);
+        }
+        store.with_conn(|conn| set_checkpointing(conn, true))?;
         Ok(store)
     }
 

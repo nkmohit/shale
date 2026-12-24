@@ -37,6 +37,7 @@ mod branch_map;
 mod chat;
 mod composer;
 mod cost_and_inspector;
+mod damaged_database;
 mod delete_confirm;
 mod helpers;
 mod layout_and_chrome;

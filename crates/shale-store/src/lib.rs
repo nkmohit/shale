@@ -23,6 +23,7 @@ pub mod pdf;
 mod profile;
 pub mod relocate;
 pub mod repo;
+pub mod salvage;
 pub mod search;
 pub mod secrets;
 #[cfg(all(
@@ -59,6 +60,7 @@ pub use relocate::{
     DefaultDatabase, DefaultDatabaseStatus, PreparedDatabase, is_windows_network_path,
     prepare_default_database, record_former_location_check,
 };
+pub use salvage::{MissingRows, SalvageReport, SalvagedDatabase, salvage_database};
 pub use search::{ReindexBatch, SNIPPET_CLOSE, SNIPPET_OPEN};
 pub use secrets::{MemorySecretStore, default_secret_store};
 

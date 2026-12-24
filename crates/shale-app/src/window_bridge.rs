@@ -8,7 +8,7 @@ use std::time::Duration;
 use gpui_kit::component::TitleBar;
 use gpui_kit::{AppContext as _, WindowBounds, WindowOptions, px, size};
 use shale_app::cli::{
-    DatabaseLocationNotice, DbRecoveryNotice, adjust_event_for_secret_status,
+    DatabaseLocationNotice, StartupNotice, adjust_event_for_secret_status,
     integrity_check_notification, secret_store_status_event,
 };
 use shale_app::{APP_ID, DeferredHotkeyDaemon, HotkeyEvent, HotkeyRequest};
@@ -52,7 +52,7 @@ pub(crate) struct SecondaryWindowBridgeConfig {
 
 pub(crate) struct PrimaryWindowBridgeConfig {
     pub(crate) quick_ask: bool,
-    pub(crate) recovery_notice: Option<DbRecoveryNotice>,
+    pub(crate) startup_notices: Vec<StartupNotice>,
     pub(crate) location_notices: Vec<DatabaseLocationNotice>,
     /// Shown once when other users can write to the database folder.
     pub(crate) folder_warning: Option<String>,
@@ -365,7 +365,7 @@ pub(crate) fn spawn_hotkey_request_loop(
 pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindowBridgeConfig) {
     let PrimaryWindowBridgeConfig {
         quick_ask,
-        recovery_notice,
+        startup_notices,
         location_notices,
         folder_warning,
         bench_ready_file,
@@ -388,11 +388,12 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
     initial_state.accept_initial_conversation = !quick_ask;
     initial_state.perf.rss_mb = rss_bytes_to_mb(rss_atomic.load(Ordering::Relaxed));
 
-    if let Some(notice) = recovery_notice {
-        initial_state.push_notification(
+    for notice in startup_notices {
+        initial_state.push_startup_notice(
+            Some(&notice.acknowledge_id),
             NotificationLevel::Warning,
             "Database Recovered",
-            notice.notification_message(),
+            notice.message,
         );
     }
     for notice in location_notices {
@@ -712,6 +713,10 @@ mod tests {
                 ("primary", primary_window_options(false, cx)),
                 ("Quick Ask", primary_window_options(true, cx)),
                 ("secondary", secondary_window_options(cx)),
+                (
+                    "damaged database",
+                    crate::damaged_database_window::window_options(cx),
+                ),
             ] {
                 assert_eq!(
                     options.app_id.as_deref(),

@@ -5,6 +5,7 @@ mod arena;
 mod artifact_pane;
 mod composer;
 mod composer_paste;
+pub mod damaged_database;
 mod delete_confirm;
 mod empty_state;
 mod inspector;

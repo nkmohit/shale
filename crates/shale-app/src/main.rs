@@ -9,6 +9,7 @@
 extern crate gpui_kit as gpui;
 
 mod app_lifecycle;
+mod damaged_database_window;
 mod hotkey_router;
 mod startup_error_window;
 #[cfg(unix)]
@@ -16,25 +17,28 @@ mod termination_signals;
 mod window_bridge;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::path::PathBuf;
 use std::process::ExitCode;
-use std::sync::Arc;
+use std::sync::atomic::AtomicU64;
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
-use shale_app::cli::{database_location_notices, shared_folder_warning};
+use shale_app::cli::{
+    DatabaseLocationNotice, StartupNotice, database_location_notices, shared_folder_warning,
+};
 use shale_app::diagnostics::{self, Diagnostics};
-#[cfg(unix)]
-use shale_app::startup::report_startup_error;
-use shale_app::startup::{StartupResources, prepare_startup};
+use shale_app::startup::{StartupFailed, StartupResources, prepare_startup, report_startup_error};
 use shale_app::windows_console::attach_parent_console;
 use shale_app::{
-    APP_ID, APP_NAME, CliAction, CliConfig, DeferredHotkeyDaemon, EngineConfig,
-    HotkeyRequestSender, ShaleEngine, help_text, parse_args, persisted_quick_ask_shortcut,
-    version_text,
+    APP_ID, APP_NAME, CliAction, CliConfig, DeferredHotkeyDaemon, EngineConfig, HotkeyEvent,
+    HotkeyRequest, HotkeyRequestSender, ShaleEngine, help_text, parse_args,
+    persisted_quick_ask_shortcut, version_text,
 };
-use shale_core::{AppCommand, ConversationId, SecretStore};
+use shale_core::{AppCommand, ConversationId, CoreEvent, SecretStore};
+use shale_store::Store;
 use shale_store::secrets::DeferredSecretStore;
 use shale_ui::{CommandCallback, NewWindowCallback, apply_shale_dark, register_keybindings};
-use tokio::sync::mpsc;
+use tokio::sync::{broadcast, mpsc};
 
 #[cfg(unix)]
 use crate::app_lifecycle::quit_on_termination_signal;
@@ -82,38 +86,26 @@ fn run_app(config: CliConfig, diagnostics: &Diagnostics) -> ExitCode {
     let deferred_secrets = DeferredSecretStore::spawn_probe();
     let secrets: Arc<dyn SecretStore> = Arc::clone(&deferred_secrets) as Arc<dyn SecretStore>;
 
-    let Ok(StartupResources {
-        database,
-        opened,
-        runtime,
-    }) = prepare_startup(
-        &config,
-        Arc::clone(&secrets),
-        diagnostics,
-        &WindowStartupErrorPresenter,
-    )
-    else {
-        return ExitCode::FAILURE;
-    };
-    let db_path = database.path.clone();
-    let store = opened.store;
-    let recovery_notice = opened.recovery_notice;
-    let location_notices = database_location_notices(&store, &database);
-    let folder_warning = shared_folder_warning(&db_path);
-
-    // From here on SIGTERM, SIGINT and SIGHUP drain the engine instead of
-    // killing the process. A signal that arrives before the event loop starts
-    // is kept and handled on its first turn. Failing to set this up is fatal,
-    // since a half-installed handler would swallow the signal.
-    #[cfg(unix)]
-    let termination_signal = match termination_signals::watch() {
-        Ok(termination_signal) => termination_signal,
+    let resources =
+        match prepare_startup(&config, secrets, diagnostics, &WindowStartupErrorPresenter) {
+            Ok(resources) => resources,
+            Err(StartupFailed::Presented) => return ExitCode::FAILURE,
+            // Starting without the user's history needs their consent first.
+            Err(StartupFailed::HistoryUnreadable(history)) => {
+                return damaged_database_window::run(
+                    *history,
+                    config,
+                    deferred_secrets,
+                    diagnostics,
+                );
+            }
+        };
+    let db_path = resources.database.path.clone();
+    let app = match PreparedApp::new(&config, resources, deferred_secrets) {
+        Ok(app) => app,
         Err(err) => {
-            // The error window ends the process without running destructors.
-            drop(store);
-            drop(runtime);
             report_startup_error(
-                &format!("could not prepare for a clean shutdown: {err}. Try starting Shale again"),
+                &format!("{err:#}"),
                 &db_path,
                 diagnostics,
                 &WindowStartupErrorPresenter,
@@ -121,136 +113,8 @@ fn run_app(config: CliConfig, diagnostics: &Diagnostics) -> ExitCode {
             return ExitCode::FAILURE;
         }
     };
-
-    // The UI owns the only global hotkey daemon; the engine reaches it through
-    // this channel, drained by `spawn_hotkey_request_loop`.
-    let quick_ask_shortcut = persisted_quick_ask_shortcut(&store);
-    let (hotkey_requests, hotkey_request_rx) = HotkeyRequestSender::channel();
-
-    let engine_cfg = EngineConfig {
-        rss_poll_interval: Duration::from_secs(1),
-        quick_ask_mode: config.quick_ask,
-        hotkey_requests: Some(hotkey_requests),
-        ..EngineConfig::default()
-    };
-    let (engine_handle, primary_event_rx) =
-        ShaleEngine::spawn_on(runtime.handle(), Arc::clone(&store), secrets, engine_cfg);
-    // Reload credentials if the keychain probe answers after its timeout.
-    engine_handle.follow_secret_store(&deferred_secrets);
-
-    let event_broadcaster = engine_handle.event_broadcaster();
-    let cmd_tx = engine_handle.command_sender();
-    let on_command: CommandCallback = Arc::new(move |cmd: AppCommand| {
-        if let Err(err) = cmd_tx.send(cmd) {
-            tracing::warn!(error = %err, "engine command channel closed");
-        }
-    });
-
-    let (new_window_tx, new_window_rx) = mpsc::unbounded_channel::<Option<ConversationId>>();
-    let on_new_window: NewWindowCallback = Arc::new(move |conv_id: Option<ConversationId>| {
-        if let Err(err) = new_window_tx.send(conv_id) {
-            tracing::warn!(error = %err, "new-window channel closed");
-        }
-    });
-
-    let rss_atomic = engine_handle.rss_bytes_atomic();
-    let quick_ask = config.quick_ask;
-    let bench_ready_file = bench_ready_file_path(std::env::var_os(SHALE_BENCH_READY_FILE_ENV));
-    let integrity_store = Arc::downgrade(&store);
-    let integrity_db_path = db_path;
-
-    // Defer OS global hotkey initialization and Quick Ask registration off the
-    // synchronous cold-start path (following `DeferredSecretStore::spawn_probe()`):
-    // - Linux/Windows: run immediately on a dedicated background thread so slow
-    //   Wayland xdg-desktop-portal IPC (up to 35s), X11, or Win32 setup never
-    //   delays window creation or first-frame rendering.
-    // - macOS: Carbon HIToolbox APIs are main-thread-only, so `spawn_default*()`
-    //   is compile-time gated out and we wire the event channel now, triggering
-    //   inline startup on the main thread right after the first GPUI frame.
-    #[cfg(target_os = "macos")]
-    let (deferred_hotkey, hotkey_rx) =
-        DeferredHotkeyDaemon::pending_with_shortcut(&quick_ask_shortcut);
-    #[cfg(not(target_os = "macos"))]
-    let (deferred_hotkey, hotkey_rx) =
-        DeferredHotkeyDaemon::spawn_default_with_shortcut(&quick_ask_shortcut);
-
-    #[cfg(target_os = "macos")]
-    let deferred_hotkey_inline = Some(Arc::clone(&deferred_hotkey));
-    #[cfg(not(target_os = "macos"))]
-    let deferred_hotkey_inline = None;
-
-    let request_hotkey = Arc::clone(&deferred_hotkey);
-    let shutdown = ShutdownCoordinator::new(engine_handle, deferred_hotkey, runtime, store);
-    let app_shutdown = Arc::clone(&shutdown);
-
-    // A panic on the UI thread cannot be recovered, but where it unwinds this far
-    // (Linux) the engine still gets to flush active streams and checkpoint SQLite.
-    // Platform callbacks on macOS and Windows abort instead, after the panic hook
-    // has written the crash report.
-    let run_ui = AssertUnwindSafe(move || {
-        gpui_kit::application()
-            .with_assets(gpui_kit::assets::Assets)
-            .run(move |cx| {
-                // GPUI requires the process identity to be set before any window opens.
-                cx.set_app_identity(APP_ID, APP_NAME);
-                gpui_kit::init(cx);
-                register_keybindings(cx);
-                // Only macOS has a system menu bar; it reads the keymap set above.
-                #[cfg(target_os = "macos")]
-                shale_ui::register_app_menus(cx);
-                apply_shale_dark(cx);
-
-                install_quit_hooks(cx, &app_shutdown);
-                #[cfg(unix)]
-                quit_on_termination_signal(cx, &app_shutdown, termination_signal);
-
-                spawn_hotkey_request_loop(
-                    cx,
-                    hotkey_request_rx,
-                    request_hotkey,
-                    app_shutdown.ui_stop_token(),
-                );
-
-                let hotkey_router = HotkeyWindowRouter::default();
-
-                spawn_secondary_window_loop(
-                    cx,
-                    SecondaryWindowBridgeConfig {
-                        event_broadcaster,
-                        new_window_rx,
-                        on_command: Arc::clone(&on_command),
-                        on_new_window: Arc::clone(&on_new_window),
-                        rss_atomic: Arc::clone(&rss_atomic),
-                        deferred_secrets: Arc::clone(&deferred_secrets),
-                        hotkey_router: hotkey_router.clone(),
-                        ui_stop: app_shutdown.ui_stop_token(),
-                    },
-                );
-
-                spawn_primary_window_bridge(
-                    cx,
-                    PrimaryWindowBridgeConfig {
-                        quick_ask,
-                        recovery_notice,
-                        location_notices,
-                        folder_warning,
-                        bench_ready_file,
-                        on_command,
-                        on_new_window,
-                        event_rx: primary_event_rx,
-                        hotkey_rx,
-                        hotkey_router,
-                        deferred_hotkey_inline,
-                        deferred_secrets,
-                        rss_atomic,
-                        integrity_store,
-                        integrity_db_path,
-                        shutdown: app_shutdown,
-                    },
-                );
-            });
-    });
-    let ui_result = catch_unwind(run_ui);
+    let shutdown = Arc::clone(&app.shutdown);
+    let ui_result = run_event_loop(move |cx| app.open_windows(cx));
 
     // `run` returns only on Linux and after a normal Windows quit; macOS and a
     // Windows session end call `exit()` first, so the quit hook above does the
@@ -262,4 +126,229 @@ fn run_app(config: CliConfig, diagnostics: &Diagnostics) -> ExitCode {
         return ExitCode::FAILURE;
     }
     ExitCode::SUCCESS
+}
+
+/// Runs the GPUI event loop, starting with `open_windows`.
+///
+/// A panic on the UI thread cannot be recovered, but where it unwinds this far
+/// (Linux) the engine still gets to flush active streams and checkpoint SQLite.
+/// Platform callbacks on macOS and Windows abort instead, after the panic hook
+/// has written the crash report.
+fn run_event_loop(open_windows: impl FnOnce(&mut gpui::App) + 'static) -> std::thread::Result<()> {
+    catch_unwind(AssertUnwindSafe(move || {
+        gpui_kit::application()
+            .with_assets(gpui_kit::assets::Assets)
+            .run(move |cx| {
+                init_ui(cx);
+                open_windows(cx);
+            });
+    }))
+}
+
+/// Sets up what every window needs, including the damaged database question.
+///
+/// The menu bar is left to [`PreparedApp::open_windows`]: "Quit Shale" would end
+/// the process while the question window is moving files.
+fn init_ui(cx: &mut gpui::App) {
+    // GPUI requires the process identity to be set before any window opens.
+    cx.set_app_identity(APP_ID, APP_NAME);
+    gpui_kit::init(cx);
+    register_keybindings(cx);
+    apply_shale_dark(cx);
+}
+
+/// The running engine and everything the first window needs.
+struct PreparedApp {
+    quick_ask: bool,
+    startup_notices: Vec<StartupNotice>,
+    location_notices: Vec<DatabaseLocationNotice>,
+    folder_warning: Option<String>,
+    bench_ready_file: Option<PathBuf>,
+    event_broadcaster: broadcast::Sender<CoreEvent>,
+    primary_event_rx: mpsc::UnboundedReceiver<CoreEvent>,
+    new_window_rx: mpsc::UnboundedReceiver<Option<ConversationId>>,
+    on_command: CommandCallback,
+    on_new_window: NewWindowCallback,
+    rss_atomic: Arc<AtomicU64>,
+    hotkey_rx: mpsc::UnboundedReceiver<HotkeyEvent>,
+    hotkey_request_rx: mpsc::UnboundedReceiver<HotkeyRequest>,
+    request_hotkey: Arc<DeferredHotkeyDaemon>,
+    #[cfg(unix)]
+    termination_signal: termination_signals::TerminationSignalReceiver,
+    deferred_hotkey_inline: Option<Arc<DeferredHotkeyDaemon>>,
+    deferred_secrets: Arc<DeferredSecretStore>,
+    integrity_store: Weak<Store>,
+    integrity_db_path: PathBuf,
+    shutdown: Arc<ShutdownCoordinator>,
+}
+
+impl PreparedApp {
+    /// Starts the engine on the opened store. Must run on the main thread.
+    fn new(
+        config: &CliConfig,
+        resources: StartupResources,
+        deferred_secrets: Arc<DeferredSecretStore>,
+    ) -> anyhow::Result<Self> {
+        let secrets: Arc<dyn SecretStore> = Arc::clone(&deferred_secrets) as Arc<dyn SecretStore>;
+        let StartupResources {
+            database,
+            opened,
+            runtime,
+        } = resources;
+        let store = opened.store;
+        let startup_notices = opened.notices;
+        let location_notices = database_location_notices(&store, &database);
+        let folder_warning = shared_folder_warning(&database.path);
+
+        // From here on SIGTERM, SIGINT and SIGHUP drain the engine instead of
+        // killing the process. A signal that arrives before the event loop starts
+        // is kept and handled on its first turn. Failing to set this up is fatal,
+        // since a half-installed handler would swallow the signal.
+        #[cfg(unix)]
+        let termination_signal = termination_signals::watch().map_err(|err| {
+            anyhow::anyhow!(
+                "could not prepare for a clean shutdown: {err}. Try starting Shale again"
+            )
+        })?;
+
+        // The UI owns the only global hotkey daemon; the engine reaches it through
+        // this channel, drained by `spawn_hotkey_request_loop`.
+        let quick_ask_shortcut = persisted_quick_ask_shortcut(&store);
+        let (hotkey_requests, hotkey_request_rx) = HotkeyRequestSender::channel();
+
+        let engine_cfg = EngineConfig {
+            rss_poll_interval: Duration::from_secs(1),
+            quick_ask_mode: config.quick_ask,
+            hotkey_requests: Some(hotkey_requests),
+            ..EngineConfig::default()
+        };
+        let (engine_handle, primary_event_rx) =
+            ShaleEngine::spawn_on(runtime.handle(), Arc::clone(&store), secrets, engine_cfg);
+        // Reload credentials if the keychain probe answers after its timeout.
+        engine_handle.follow_secret_store(&deferred_secrets);
+
+        let event_broadcaster = engine_handle.event_broadcaster();
+        let cmd_tx = engine_handle.command_sender();
+        let on_command: CommandCallback = Arc::new(move |cmd: AppCommand| {
+            if let Err(err) = cmd_tx.send(cmd) {
+                tracing::warn!(error = %err, "engine command channel closed");
+            }
+        });
+
+        let (new_window_tx, new_window_rx) = mpsc::unbounded_channel::<Option<ConversationId>>();
+        let on_new_window: NewWindowCallback = Arc::new(move |conv_id: Option<ConversationId>| {
+            if let Err(err) = new_window_tx.send(conv_id) {
+                tracing::warn!(error = %err, "new-window channel closed");
+            }
+        });
+
+        let rss_atomic = engine_handle.rss_bytes_atomic();
+        let quick_ask = config.quick_ask;
+        let bench_ready_file = bench_ready_file_path(std::env::var_os(SHALE_BENCH_READY_FILE_ENV));
+        let integrity_store = Arc::downgrade(&store);
+        let integrity_db_path = database.path;
+
+        // Defer OS global hotkey initialization and Quick Ask registration off the
+        // synchronous cold-start path (following `DeferredSecretStore::spawn_probe()`):
+        // - Linux/Windows: run immediately on a dedicated background thread so slow
+        //   Wayland xdg-desktop-portal IPC (up to 35s), X11, or Win32 setup never
+        //   delays window creation or first-frame rendering.
+        // - macOS: Carbon HIToolbox APIs are main-thread-only, so `spawn_default*()`
+        //   is compile-time gated out and we wire the event channel now, triggering
+        //   inline startup on the main thread right after the first GPUI frame.
+        #[cfg(target_os = "macos")]
+        let (deferred_hotkey, hotkey_rx) =
+            DeferredHotkeyDaemon::pending_with_shortcut(&quick_ask_shortcut);
+        #[cfg(not(target_os = "macos"))]
+        let (deferred_hotkey, hotkey_rx) =
+            DeferredHotkeyDaemon::spawn_default_with_shortcut(&quick_ask_shortcut);
+
+        #[cfg(target_os = "macos")]
+        let deferred_hotkey_inline = Some(Arc::clone(&deferred_hotkey));
+        #[cfg(not(target_os = "macos"))]
+        let deferred_hotkey_inline = None;
+
+        let request_hotkey = Arc::clone(&deferred_hotkey);
+        let shutdown = ShutdownCoordinator::new(engine_handle, deferred_hotkey, runtime, store);
+
+        Ok(Self {
+            quick_ask,
+            startup_notices,
+            location_notices,
+            folder_warning,
+            bench_ready_file,
+            event_broadcaster,
+            primary_event_rx,
+            new_window_rx,
+            on_command,
+            on_new_window,
+            rss_atomic,
+            hotkey_rx,
+            hotkey_request_rx,
+            request_hotkey,
+            #[cfg(unix)]
+            termination_signal,
+            deferred_hotkey_inline,
+            deferred_secrets,
+            integrity_store,
+            integrity_db_path,
+            shutdown,
+        })
+    }
+
+    /// Opens the first window and keeps the process alive until all are closed.
+    fn open_windows(self, cx: &mut gpui::App) {
+        // Only macOS has a system menu bar; it reads the keymap set by `init_ui`.
+        #[cfg(target_os = "macos")]
+        shale_ui::register_app_menus(cx);
+
+        install_quit_hooks(cx, &self.shutdown);
+        #[cfg(unix)]
+        quit_on_termination_signal(cx, &self.shutdown, self.termination_signal);
+
+        spawn_hotkey_request_loop(
+            cx,
+            self.hotkey_request_rx,
+            self.request_hotkey,
+            self.shutdown.ui_stop_token(),
+        );
+
+        let hotkey_router = HotkeyWindowRouter::default();
+
+        spawn_secondary_window_loop(
+            cx,
+            SecondaryWindowBridgeConfig {
+                event_broadcaster: self.event_broadcaster,
+                new_window_rx: self.new_window_rx,
+                on_command: Arc::clone(&self.on_command),
+                on_new_window: Arc::clone(&self.on_new_window),
+                rss_atomic: Arc::clone(&self.rss_atomic),
+                deferred_secrets: Arc::clone(&self.deferred_secrets),
+                hotkey_router: hotkey_router.clone(),
+                ui_stop: self.shutdown.ui_stop_token(),
+            },
+        );
+
+        spawn_primary_window_bridge(
+            cx,
+            PrimaryWindowBridgeConfig {
+                quick_ask: self.quick_ask,
+                startup_notices: self.startup_notices,
+                location_notices: self.location_notices,
+                folder_warning: self.folder_warning,
+                bench_ready_file: self.bench_ready_file,
+                on_command: self.on_command,
+                on_new_window: self.on_new_window,
+                event_rx: self.primary_event_rx,
+                hotkey_rx: self.hotkey_rx,
+                hotkey_router,
+                deferred_hotkey_inline: self.deferred_hotkey_inline,
+                deferred_secrets: self.deferred_secrets,
+                rss_atomic: self.rss_atomic,
+                integrity_store: self.integrity_store,
+                integrity_db_path: self.integrity_db_path,
+                shutdown: self.shutdown,
+            },
+        );
+    }
 }
