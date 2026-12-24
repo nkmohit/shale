@@ -23,6 +23,8 @@ use std::ops::Range;
 
 use serde::{Deserialize, Serialize};
 
+use crate::markdown::inline_math_limit;
+
 /// Maximum input byte length accepted by the LaTeX math parser before truncating safely.
 pub const MAX_MATH_INPUT_BYTES: usize = 64 * 1024;
 /// Maximum number of lexer tokens processed in a single math expression.
@@ -187,6 +189,9 @@ pub struct MathSpan {
 
 impl MathSpan {
     /// Returns the inner LaTeX source slice, or `""` if out of bounds.
+    ///
+    /// This is the verbatim slice: for a span that covers several blockquote lines it still
+    /// contains their `>` markers. [`split_inline_math`] returns the LaTeX without them.
     #[must_use]
     pub fn content<'a>(&self, source: &'a str) -> &'a str {
         source
@@ -213,7 +218,8 @@ pub enum MathSegment {
 ///
 /// `\[` and `\(` are also CommonMark escapes for literal brackets. A `\[...\]` pair counts as
 /// math only when it stands alone on its line(s) or its content looks like LaTeX, and a
-/// `\(...\)` pair counts unless its content reads as ordinary words.
+/// `\(...\)` pair counts unless its content reads as ordinary words. A display delimiter whose
+/// partner is in another list item or behind a code fence is text.
 #[must_use]
 pub fn find_math_spans(text: &str) -> Vec<MathSpan> {
     scan_math_and_code(text).math
@@ -260,7 +266,9 @@ fn scan_math_and_code(text: &str) -> ProseScan {
         // Handle backslash escapes, `\[...\]` display math, and `\(...\)` inline math.
         // Escapes are consumed in pairs, so a backslash seen here is never itself escaped.
         if bytes[i] == b'\\' {
-            if let Some(span) = match_backslash_math(text, i) {
+            if let Some(span) = match_backslash_math(text, i)
+                && inline_math_limit(text, i, span.content_end).is_none()
+            {
                 i = span.end;
                 spans.push(span);
                 continue;
@@ -276,7 +284,9 @@ fn scan_math_and_code(text: &str) -> ProseScan {
         // Handle `$$...$$` display math or `$...$` inline math.
         if bytes[i] == b'$' {
             if i + 1 < n && bytes[i + 1] == b'$' {
-                if let Some(content_end) = find_closing_double_dollar(bytes, i + 2) {
+                if let Some(content_end) = find_closing_double_dollar(bytes, i + 2)
+                    && inline_math_limit(text, i, content_end).is_none()
+                {
                     let close_end = content_end + 2;
                     spans.push(MathSpan {
                         display: true,
@@ -329,6 +339,9 @@ fn scan_math_and_code(text: &str) -> ProseScan {
 
 /// Splits `text` into alternating [`MathSegment::Text`], [`MathSegment::InlineMath`], and
 /// [`MathSegment::DisplayMath`] segments.
+///
+/// Blockquote markers (`>`) that prefix the continuation lines of a quoted expression belong to
+/// the Markdown container, so they are removed from the math before it is parsed.
 #[must_use]
 pub fn split_inline_math(text: &str) -> Vec<MathSegment> {
     let spans = find_math_spans(text);
@@ -350,7 +363,7 @@ pub fn split_inline_math(text: &str) -> Vec<MathSegment> {
         {
             out.push(MathSegment::Text(prefix.to_owned()));
         }
-        let raw = span.content(text).to_owned();
+        let raw = math_source_without_quote_markers(text, &span);
         let parsed = parse_latex(&raw);
         if span.display {
             out.push(MathSegment::DisplayMath { raw, parsed });
@@ -388,7 +401,8 @@ pub fn render_inline_math_unicode(text: &str) -> String {
         .math
         .iter()
         .map(|span| {
-            let plain = parse_latex(span.content(text)).render_unicode();
+            let plain =
+                parse_latex(&math_source_without_quote_markers(text, span)).render_unicode();
             let escaped = escape_markdown(&plain);
             any_escaped |= escaped.len() != plain.len();
             escaped
@@ -1382,6 +1396,52 @@ fn scan_closing_inline_dollar(text: &str, start: usize) -> InlineScanOutcome {
     }
 
     InlineScanOutcome::Unclosed
+}
+
+/// Returns the LaTeX source of `span` without the blockquote markers that prefix its
+/// continuation lines.
+///
+/// At most as many markers are removed per line as precede the opening delimiter on its own
+/// line, so a relation such as `> > b` inside a single-level quote keeps its second `>`.
+fn math_source_without_quote_markers(text: &str, span: &MathSpan) -> String {
+    let content = span.content(text);
+    // Checked first so that many single-line spans on one long line stay `O(N)` overall.
+    let Some((first_line, continuation)) = content.split_once('\n') else {
+        return content.to_owned();
+    };
+
+    let before_span = text.get(..span.start).unwrap_or("");
+    let opener_line_prefix = before_span
+        .rsplit_once('\n')
+        .map_or(before_span, |(_, line)| line);
+    let (quote_depth, _) = strip_quote_markers(opener_line_prefix, usize::MAX);
+    if quote_depth == 0 {
+        return content.to_owned();
+    }
+
+    let mut out = String::with_capacity(content.len());
+    out.push_str(first_line);
+    for line in continuation.split('\n') {
+        out.push('\n');
+        out.push_str(strip_quote_markers(line, quote_depth).1);
+    }
+    out
+}
+
+/// Strips up to `max_depth` leading blockquote markers (each with its optional following space)
+/// and returns how many were removed together with the rest of the line.
+///
+/// Any indentation is accepted before a marker because quotes nested in list items are indented.
+fn strip_quote_markers(line: &str, max_depth: usize) -> (usize, &str) {
+    let mut rest = line;
+    let mut depth = 0usize;
+    while depth < max_depth
+        && let Some(after) = rest.trim_start_matches([' ', '\t']).strip_prefix('>')
+    {
+        rest = after.strip_prefix(' ').unwrap_or(after);
+        depth += 1;
+    }
+    (depth, rest)
 }
 
 /// Appends non-math, non-code Markdown, writing every literal dollar as `$`, or as `\$` when
