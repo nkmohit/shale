@@ -676,9 +676,9 @@ async fn arena_run_updates_cost_summary_and_continue_winner_does_not_double_coun
 
     handle
         .send(AppCommand::PromoteQuickAsk {
+            conversation_id: None,
             prompt,
             response: col0_text,
-            provider_id: None,
             provider: ProviderKind::OpenAi,
             model_id: "gpt-4o".into(),
             usage: None,

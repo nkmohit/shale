@@ -2,7 +2,8 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use shale_core::{
-    CoreEvent, NotificationLevel, ProviderConfig, ProviderId, ProviderKind, SecretKey,
+    CoreEvent, NotificationLevel, ProviderChoiceError, ProviderConfig, ProviderId, ProviderKind,
+    SecretKey, resolve_provider_card,
 };
 use shale_providers::{
     build_provider_with_pool, find_provider_preset, find_provider_preset_by_url,
@@ -63,67 +64,31 @@ impl Drop for InFlightGuard {
     }
 }
 
+/// Picks the card for a request with [`resolve_provider_card`], and the cache slot of its client.
+///
+/// Without any card of the kind, a request that names no other card uses the built-in defaults.
+/// OpenAI-compatible endpoints have no default address, so they always need a card.
 pub(super) fn select_provider_config(
     configs: &[ProviderConfig],
     provider_id: Option<ProviderId>,
     provider_kind: ProviderKind,
-) -> Result<(ProviderCacheKey, ProviderConfig), shale_store::StoreError> {
-    if let Some(pid) = provider_id {
-        let cfg = configs
-            .iter()
-            .find(|c| c.id == pid)
-            .cloned()
-            .ok_or_else(|| shale_store::StoreError::NotFound {
-                entity: "provider",
-                id: pid.to_string(),
-            })?;
-        Ok((ProviderCacheKey::ById(cfg.id), cfg))
-    } else {
-        let matching: Vec<&ProviderConfig> =
-            configs.iter().filter(|c| c.kind == provider_kind).collect();
-        let chosen = matching
-            .iter()
-            .rev()
-            .find(|c| c.enabled && !c.base_url.trim().is_empty())
-            .or_else(|| {
-                matching
-                    .iter()
-                    .rev()
-                    .find(|c| !c.base_url.trim().is_empty())
-            })
-            .or_else(|| matching.last())
-            .copied()
-            .cloned();
-        match chosen {
-            Some(cfg) => Ok((ProviderCacheKey::ById(cfg.id), cfg)),
-            None => {
-                let fallback = ProviderConfig::default_configs()
-                    .into_iter()
-                    .find(|c| c.kind == provider_kind)
-                    .unwrap_or_else(|| ProviderConfig::for_kind(provider_kind));
-                Ok((ProviderCacheKey::DefaultKind(provider_kind), fallback))
+) -> Result<(ProviderCacheKey, ProviderConfig), ProviderChoiceError> {
+    match resolve_provider_card(configs, provider_id, provider_kind) {
+        Ok(cfg) => Ok((ProviderCacheKey::ById(cfg.id), cfg.clone())),
+        Err(err @ ProviderChoiceError::NoCard(_))
+            if provider_kind != ProviderKind::OpenAiCompatible =>
+        {
+            let fallback = ProviderConfig::default_configs()
+                .into_iter()
+                .find(|c| c.kind == provider_kind)
+                .unwrap_or_else(|| ProviderConfig::for_kind(provider_kind));
+            // A chat that ran on the defaults names them by their fixed ID in its title request.
+            if provider_id.is_some_and(|id| id != fallback.id) {
+                return Err(err);
             }
+            Ok((ProviderCacheKey::DefaultKind(provider_kind), fallback))
         }
-    }
-}
-
-/// Returns the provider instance a conversation should be bound to.
-///
-/// An unpinned request (`provider_id: None`) is resolved to the instance that would
-/// serve it now, so adding or removing providers later cannot reroute the chat.
-/// Returns `None` when no provider of that kind is stored.
-pub(super) fn resolve_bound_provider_id(
-    store: &Store,
-    provider_id: Option<ProviderId>,
-    provider_kind: ProviderKind,
-) -> Result<Option<ProviderId>, shale_store::StoreError> {
-    if provider_id.is_some() {
-        return Ok(provider_id);
-    }
-    let configs = store.list_provider_configs()?;
-    match select_provider_config(&configs, None, provider_kind)? {
-        (ProviderCacheKey::ById(id), _) => Ok(Some(id)),
-        (ProviderCacheKey::DefaultKind(_), _) => Ok(None),
+        Err(err) => Err(err),
     }
 }
 
@@ -157,6 +122,8 @@ pub(super) async fn handle_save_provider_config(
     mut config: ProviderConfig,
 ) {
     let store = Arc::clone(&state.store);
+    let secrets = Arc::clone(&state.secrets);
+    let name = config.display_name.clone();
     match tokio::task::spawn_blocking(move || {
         let existing = store.list_provider_configs()?;
         // Only coalesce onto a seeded singleton default row when the caller passed
@@ -173,13 +140,30 @@ pub(super) async fn handle_save_provider_config(
         {
             config.id = matched.id;
         }
-        store.upsert_provider_config(&config)
+        store.upsert_provider_config(&config)?;
+        // The form keeps an existing key without showing it. If the keychain
+        // rejected that key earlier, it must be written now or reported.
+        Ok::<_, shale_store::StoreError>(secrets.persist_session_change(&config.keychain_account))
     })
     .await
     {
-        Ok(Ok(())) => {
+        Ok(Ok(kept_key)) => {
             state.invalidate_provider_cache();
             state.emit_providers_updated().await;
+            match kept_key {
+                Ok(()) => state.notify(
+                    NotificationLevel::Success,
+                    "Provider Saved",
+                    format!("Updated {name} settings."),
+                ),
+                Err(err) => state.notify(
+                    NotificationLevel::Error,
+                    "Keychain Error",
+                    format!(
+                        "Updated {name} settings, but the last change to its API key could not be saved and will be lost on restart: {err}"
+                    ),
+                ),
+            }
         }
         Ok(Err(err)) => {
             state.notify(
@@ -397,8 +381,58 @@ impl EngineState {
         }
     }
 
-    /// Loads or reuses the matching [`ProviderConfig`] (by explicit `provider_id`
-    /// when given, falling back to `provider_kind`) and its [`LlmProvider`] client.
+    /// Reads the provider cards into the cache, unless they changed since `generation`.
+    async fn load_provider_configs(&self, generation: u64) -> Result<(), String> {
+        let store = Arc::clone(&self.store);
+        let configs = tokio::task::spawn_blocking(move || store.list_provider_configs())
+            .await
+            .map_err(|e| format!("failed to load provider config: {e}"))?
+            .map_err(|e| format!("failed to load provider config: {e}"))?;
+        let mut cache = self
+            .provider_cache
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if cache.generation == generation && cache.configs.is_none() {
+            cache.configs = Some(configs);
+        }
+        Ok(())
+    }
+
+    /// Decides which card a request goes to, before anything is stored or sent.
+    ///
+    /// Returns the exact card ID, or `None` if no card of the kind exists and the built-in
+    /// defaults apply. The error text asks the user to choose.
+    pub(super) async fn choose_provider(
+        &self,
+        provider_id: Option<ProviderId>,
+        provider_kind: ProviderKind,
+    ) -> Result<Option<ProviderId>, String> {
+        loop {
+            let generation = {
+                let cache = self
+                    .provider_cache
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                if let Some(configs) = cache.configs.as_ref() {
+                    return match select_provider_config(configs, provider_id, provider_kind) {
+                        Ok((ProviderCacheKey::ById(id), _)) => Ok(Some(id)),
+                        Ok((ProviderCacheKey::DefaultKind(_), _)) => Ok(None),
+                        Err(err) => Err(err.to_string()),
+                    };
+                }
+                cache.generation
+            };
+            self.load_provider_configs(generation).await?;
+        }
+    }
+
+    /// Asks the user to choose a provider for a request that was not sent.
+    pub(super) fn ask_for_provider(&self, reason: String) {
+        self.notify(NotificationLevel::Warning, "Choose a Provider", reason);
+    }
+
+    /// Loads or reuses the card that [`select_provider_config`] picks and its
+    /// [`LlmProvider`] client.
     pub(super) async fn resolve_provider_client(
         self: &Arc<Self>,
         provider_id: Option<ProviderId>,
@@ -426,7 +460,7 @@ impl EngineState {
                 if let Some(configs) = cache.configs.as_ref() {
                     let (cache_key, cfg) =
                         select_provider_config(configs, provider_id, provider_kind)
-                            .map_err(|e| format!("failed to load provider config: {e}"))?;
+                            .map_err(|e| e.to_string())?;
                     if let Some(entry) = cache.entries.get(&cache_key)
                         && entry.config == cfg
                     {
@@ -464,19 +498,7 @@ impl EngineState {
                     let _ = rx.wait_for(|done| *done).await;
                 }
                 LookupStep::LoadConfigs(generation) => {
-                    let store = Arc::clone(&self.store);
-                    let configs =
-                        tokio::task::spawn_blocking(move || store.list_provider_configs())
-                            .await
-                            .map_err(|e| format!("failed to load provider config: {e}"))?
-                            .map_err(|e| format!("failed to load provider config: {e}"))?;
-                    let mut cache = self
-                        .provider_cache
-                        .lock()
-                        .unwrap_or_else(std::sync::PoisonError::into_inner);
-                    if cache.generation == generation && cache.configs.is_none() {
-                        cache.configs = Some(configs);
-                    }
+                    self.load_provider_configs(generation).await?;
                 }
                 LookupStep::Build {
                     generation,

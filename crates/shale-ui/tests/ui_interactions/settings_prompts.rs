@@ -606,127 +606,202 @@ fn issue_47_preset_editor_respects_auto_blank_fields_and_all_providers(cx: &mut 
     );
 }
 
-/// Issue #464: choices made in an open chat are saved on that chat, `/system` edits do
-/// not leak into other chats, and a chat whose endpoint is gone is not rerouted.
 #[gpui_kit::test]
-fn chat_selection_is_saved_per_conversation_and_never_rerouted(cx: &mut TestAppContext) {
-    let mut other = shale_core::ConversationTree::new(shale_core::Conversation::new("Other"));
-    let other_id = other.conversation().id;
-    other.conversation_mut().model_binding = Some(shale_core::ModelBinding {
-        provider_id: Some(shale_core::ProviderId::new()),
-        provider: ProviderKind::OpenAiCompatible,
-        model_id: "removed-local-model".into(),
-    });
-    other.conversation_mut().model_params = Some(ModelParams::default());
-
+fn issue_353_settings_prompts_actions_stay_in_bounds_at_900x600(cx: &mut TestAppContext) {
     let mut state = demo_showcase_state();
-    state.inspector_collapsed = false;
-    state.inspector_user_pinned_open = true;
-    let first_id = state.active_tree.as_ref().unwrap().conversation().id;
-    let default_model = state.active_model_id.clone();
-    let default_prompt = state.model_params.system_prompt.clone();
-    let (handle, view, commands) = mount_window(cx, state);
+    state.sidebar_collapsed = false;
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Prompts;
+    let (handle, view, _commands) = mount_window_with_size(cx, state, size(px(900.), px(600.)));
+
+    let check_prompts_bounds = |window: &gpui_kit::Window,
+                                template_count: usize,
+                                editing: bool,
+                                ctx_label: &str| {
+        let settings_view = window.find("shale-settings-view").bounds();
+        let content_pane = window.find("settings-content-pane").bounds();
+        let pane_left: f32 = content_pane.left().into();
+        let pane_right: f32 = content_pane.right().into();
+        let view_right: f32 = settings_view.right().into();
+        assert!(
+            pane_right <= view_right + 0.5,
+            "{ctx_label}: content pane right ({pane_right:.1}) must stay within settings view ({view_right:.1})"
+        );
+
+        // Editor header actions
+        assert_in_horizontal_bounds(
+            window,
+            "settings-save-prompt-btn",
+            pane_left,
+            pane_right,
+            ctx_label,
+        );
+        if editing {
+            assert_in_horizontal_bounds(
+                window,
+                "settings-prompt-cancel-edit-btn",
+                pane_left,
+                pane_right,
+                ctx_label,
+            );
+        }
+
+        // Persistent field labels & inputs stay in bounds and retain usable widths
+        for label_id in [
+            "settings-prompt-cmd-label",
+            "settings-prompt-title-label",
+            "settings-prompt-desc-label",
+            "settings-prompt-body-label",
+            "settings-prompt-json-label",
+        ] {
+            assert_in_horizontal_bounds(window, label_id, pane_left, pane_right, ctx_label);
+        }
+        for input_id in [
+            "settings-prompt-cmd-input",
+            "settings-prompt-title-input",
+            "settings-prompt-desc-input",
+        ] {
+            let b = assert_in_horizontal_bounds(window, input_id, pane_left, pane_right, ctx_label);
+            assert!(
+                f32::from(b.size.width) >= 140.0,
+                "{ctx_label}: input {input_id} must not be crushed to a fragment (got {:.1}px)",
+                f32::from(b.size.width)
+            );
+        }
+
+        // Category pills
+        for &cat in shale_core::PromptCategory::ALL {
+            assert_in_horizontal_bounds(
+                window,
+                gpui_kit::SharedString::from(format!("settings-prompt-cat-{}", cat.label())),
+                pane_left,
+                pane_right,
+                ctx_label,
+            );
+        }
+
+        // JSON Import / Export controls (Export JSON, Import (Merge), Import (Replace))
+        let export_btn = assert_in_horizontal_bounds(
+            window,
+            "settings-prompt-export-json-btn",
+            pane_left,
+            pane_right,
+            ctx_label,
+        );
+        let merge_btn = assert_in_horizontal_bounds(
+            window,
+            "settings-prompt-import-merge-btn",
+            pane_left,
+            pane_right,
+            ctx_label,
+        );
+        let replace_btn = assert_in_horizontal_bounds(
+            window,
+            "settings-prompt-import-replace-btn",
+            pane_left,
+            pane_right,
+            ctx_label,
+        );
+        assert!(
+            f32::from(export_btn.right()) <= f32::from(merge_btn.left()) + 0.5
+                || f32::from(export_btn.bottom()) <= f32::from(merge_btn.top()) + 0.5,
+            "{ctx_label}: Export JSON and Import (Merge) must not overlap"
+        );
+        assert!(
+            f32::from(merge_btn.right()) <= f32::from(replace_btn.left()) + 0.5
+                || f32::from(merge_btn.bottom()) <= f32::from(replace_btn.top()) + 0.5,
+            "{ctx_label}: Import (Merge) and Import (Replace) must not overlap"
+        );
+        assert_eq!(
+            window.find("settings-prompt-import-merge-btn").label(),
+            Some("Import (Merge)")
+        );
+        assert_eq!(
+            window.find("settings-prompt-import-replace-btn").label(),
+            Some("Import (Replace)")
+        );
+
+        // Every prompt list row action button
+        for idx in 0..template_count {
+            assert_in_horizontal_bounds(
+                window,
+                gpui_kit::SharedString::from(format!("settings-edit-prompt-{idx}")),
+                pane_left,
+                pane_right,
+                ctx_label,
+            );
+            assert_in_horizontal_bounds(
+                window,
+                gpui_kit::SharedString::from(format!("settings-delete-prompt-{idx}")),
+                pane_left,
+                pane_right,
+                ctx_label,
+            );
+        }
+    };
 
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
+        let template_count = view.read(cx).state().prompt_library.all().len();
+        assert!(template_count > 0);
 
-        // An unsent system prompt edit is saved on its own chat when another chat opens.
-        window.click("inspector-system-prompt-toggle", cx);
+        // 1. 900x600 at 100% scale with sidebar open
+        check_prompts_bounds(window, template_count, false, "900x600 @ 100%");
+
+        // 2. 900x600 at 140% scale with sidebar open (default + editing states)
+        view.update(cx, |v, cx| v.set_ui_font_scale(1.40, cx));
         window.render_frame(cx);
-        let sys_input = view.read(cx).inspector_system_prompt_input().clone();
-        sys_input.update(cx, |s, cx| s.replace_all("Only in this chat.", window, cx));
-        window.render_frame(cx);
-        view.update(cx, |v, cx| {
-            v.apply_core_event(
-                CoreEvent::ConversationLoaded {
-                    tree: Box::new(other),
-                },
-                window,
-                cx,
-            );
-        });
+        check_prompts_bounds(window, template_count, false, "900x600 @ 140%");
+
+        // Scroll to JSON Import / Export controls and verify Export, Merge, and Replace are visible and clickable
+        scroll_settings_until_visible(window, "settings-prompt-import-replace-btn", cx);
+        assert!(window.find("settings-prompt-export-json-btn").visible());
+        assert!(window.find("settings-prompt-import-merge-btn").visible());
+        assert!(window.find("settings-prompt-import-replace-btn").visible());
+        window.click("settings-prompt-export-json-btn", cx);
         window.render_frame(cx);
         assert!(
-            commands.lock().unwrap().iter().any(|c| matches!(
-                c,
-                AppCommand::SetConversationSelection { conversation_id, params, .. }
-                    if *conversation_id == first_id
-                        && params.system_prompt.as_deref() == Some("Only in this chat.")
-            )),
-            "the edit must be saved on the chat it was made in"
-        );
-        assert_eq!(view.read(cx).state().active_model_id, "removed-local-model");
-        assert_ne!(
-            view.read(cx).state().model_params.system_prompt.as_deref(),
-            Some("Only in this chat.")
+            !view
+                .read(cx)
+                .prompt_json_io_input()
+                .read(cx)
+                .value()
+                .is_empty(),
+            "Export JSON button must remain clickable at 900x600 @ 140%"
         );
 
-        // The chat's endpoint is gone: refuse to send and keep the draft.
-        commands.lock().unwrap().clear();
-        let composer = view.read(cx).composer_input().clone();
-        composer.update(cx, |s, cx| {
-            s.focus(window, cx);
-            s.set_value("Private question", window, cx);
-        });
+        // Scroll to prompt list and enter Edit mode to verify Edit header actions stay in bounds
+        scroll_settings_until_visible(window, "settings-edit-prompt-0", cx);
+        window.click("settings-edit-prompt-0", cx);
         window.render_frame(cx);
-        window.click("composer-send-btn", cx);
-        window.render_frame(cx);
-        assert!(
-            !commands
-                .lock()
-                .unwrap()
-                .iter()
-                .any(|c| matches!(c, AppCommand::SendMessage { .. })),
-            "a message must not be rerouted to another provider"
-        );
-        assert_eq!(composer.read(cx).value().as_ref(), "Private question");
-
-        // Picking a preset with its own model binds this chat and unblocks it.
-        window.press(&mod_shortcut("2"), cx);
-        window.render_frame(cx);
-        let preset = view.read(cx).state().active_preset_id;
-        assert!(commands.lock().unwrap().iter().any(|c| matches!(
-            c,
-            AppCommand::SetConversationSelection { conversation_id, preset_id, .. }
-                if *conversation_id == other_id && *preset_id == preset
-        )));
+        check_prompts_bounds(window, template_count, true, "900x600 @ 140% (editing)");
     })
     .unwrap();
-    assert_ne!(default_model, "removed-local-model");
-    assert_ne!(default_prompt.as_deref(), Some("Only in this chat."));
-}
 
-/// Issue #464: "New Chat" starts from the workspace default, not from the chat being left.
-#[gpui_kit::test]
-fn new_chat_starts_from_the_default_model_not_the_open_chat(cx: &mut TestAppContext) {
-    let mut tree = ConversationTree::new(Conversation::new("Cloud chat"));
-    tree.conversation_mut().model_binding = Some(shale_core::ModelBinding {
-        provider_id: None,
-        provider: ProviderKind::OpenAi,
-        model_id: "old-cloud-model".into(),
-    });
-    let mut state = demo_showcase_state();
-    state.select_model(ProviderKind::Ollama, "local-default");
-    let (handle, view, _commands) = mount_window(cx, state);
-
+    // 3. Wide viewport (1440x900 @ 100%) stays crisp on a single row for inputs and JSON actions
+    cx.simulate_window_resize(handle.into(), size(px(1440.), px(900.)));
     cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |v, cx| v.set_ui_font_scale(1.0, cx));
         window.render_frame(cx);
-        view.update(cx, |v, cx| {
-            v.apply_core_event(
-                CoreEvent::ConversationLoaded {
-                    tree: Box::new(tree),
-                },
-                window,
-                cx,
-            );
-        });
-        window.render_frame(cx);
-        assert_eq!(view.read(cx).state().active_model_id, "old-cloud-model");
+        let template_count = view.read(cx).state().prompt_library.all().len();
+        check_prompts_bounds(window, template_count, true, "1440x900 @ 100%");
 
-        window.press(&mod_shortcut("n"), cx);
-        window.render_frame(cx);
-        assert_eq!(view.read(cx).state().active_model_id, "local-default");
-        assert_eq!(view.read(cx).state().active_provider, ProviderKind::Ollama);
+        let cmd_b = window.find("settings-prompt-cmd-input").bounds();
+        let title_b = window.find("settings-prompt-title-input").bounds();
+        let desc_b = window.find("settings-prompt-desc-input").bounds();
+        assert!(
+            (f32::from(cmd_b.top()) - f32::from(title_b.top())).abs() < 2.0
+                && (f32::from(title_b.top()) - f32::from(desc_b.top())).abs() < 2.0,
+            "at 1440x900 prompt metadata fields should stay on one crisp horizontal row"
+        );
+        let export_b = window.find("settings-prompt-export-json-btn").bounds();
+        let merge_b = window.find("settings-prompt-import-merge-btn").bounds();
+        let replace_b = window.find("settings-prompt-import-replace-btn").bounds();
+        assert!(
+            (f32::from(export_b.top()) - f32::from(merge_b.top())).abs() < 2.0
+                && (f32::from(merge_b.top()) - f32::from(replace_b.top())).abs() < 2.0,
+            "at 1440x900 JSON import/export actions should stay on one crisp horizontal row"
+        );
     })
     .unwrap();
 }

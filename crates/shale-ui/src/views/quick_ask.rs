@@ -11,6 +11,8 @@ use gpui_kit::{
     ParentElement as _, SharedString, Styled as _, Window, div, prelude::*, px,
 };
 
+use shale_core::ProviderId;
+
 use crate::motion::render_streaming_caret;
 use crate::state::{AppMode, SettingsTab};
 use crate::theme::{
@@ -158,7 +160,7 @@ impl ShaleRootView {
                         .px(px(18.))
                         .py(px(8.))
                         .gap(px(8.))
-                        .bg(p.warning.opacity(0.10))
+                        .bg(p.warning_tint(0.10))
                         .border_t_1()
                         .border_color(p.warning.opacity(0.35))
                         .items_center()
@@ -179,7 +181,7 @@ impl ShaleRootView {
                                         .flex_1()
                                         .min_w_0()
                                         .text_size(px(12.))
-                                        .text_color(p.warning)
+                                        .text_color(p.warning_on_tint)
                                         .child(format!(
                                             "{provider_label} has no API key configured. Switch models or add a key in Settings."
                                         )),
@@ -209,7 +211,10 @@ impl ShaleRootView {
                 for (idx, opt) in model_options.into_iter().enumerate() {
                     let is_selected = opt.provider == provider
                         && opt.model_id == model_id
-                        && (opt.provider_id == provider_id || provider_id.is_none());
+                        && (opt.provider_id == provider_id
+                            || provider_id.is_none()
+                            || (opt.provider_id.is_none()
+                                && provider_id == Some(ProviderId::UNRESOLVED)));
                     let opt_provider_id = opt.provider_id;
                     let opt_provider = opt.provider;
                     let opt_model_id = opt.model_id.clone();

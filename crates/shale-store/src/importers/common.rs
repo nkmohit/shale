@@ -4,6 +4,7 @@ use chrono::{DateTime, NaiveDateTime, Utc};
 use serde_json::Value;
 use shale_core::{
     Attachment, ConversationId, ConversationTree, Message, MessageId, ProviderKind, Role,
+    truncate_conversation_title,
 };
 use uuid::Uuid;
 
@@ -76,11 +77,14 @@ pub(super) struct ParsedConversation {
 
 pub(super) enum ParsedBody {
     Linear(Vec<ParsedMessage>),
+    /// Turns read from explicit Shale export delimiters. Blank ones are real
+    /// messages (for example only reasoning or a tool call), so they are kept.
+    DelimitedLinear(Vec<ParsedMessage>),
     Graph {
         nodes: Vec<ParsedGraphNode>,
         active_leaf_source_id: Option<String>,
     },
-    NativeTree(Box<ConversationTree>),
+    NativeTree(ConversationTree),
 }
 
 pub(super) struct ParsedMessage {
@@ -172,15 +176,10 @@ pub(super) fn resolve_message_id(
     MessageId::from_uuid(derive_uuid(&ns, &conv_key, &format!("idx:{index}")))
 }
 
-pub(super) fn truncate_title(text: &str) -> String {
+/// Builds a one-line conversation title from message text.
+pub(crate) fn truncate_title(text: &str) -> String {
     let single_line: String = text.split_whitespace().collect::<Vec<_>>().join(" ");
-    let mut chars = single_line.chars();
-    let head: String = chars.by_ref().take(60).collect();
-    if chars.next().is_some() {
-        format!("{}…", head.trim_end())
-    } else {
-        head
-    }
+    truncate_conversation_title(&single_line)
 }
 
 pub(super) fn derive_title(explicit: Option<&str>, messages: &[Message]) -> String {

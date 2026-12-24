@@ -4,13 +4,13 @@ use std::time::Instant;
 
 use shale_core::{
     Attachment, AutoTitleMode, Conversation, ConversationId, ConversationTree, CoreEvent,
-    FALLBACK_CONVERSATION_TITLE, Message, MessageId, MessageStatus, ModelBinding, ModelParams,
-    NotificationLevel, ProviderId, ProviderKind, ResponseLatency, TokenUsage,
+    FALLBACK_CONVERSATION_TITLE, Message, MessageId, MessageStatus, ModelParams, NotificationLevel,
+    ProviderId, ProviderKind, ResponseLatency, ReturnedPromptSource, TokenUsage,
 };
 use tokio::sync::Mutex as AsyncMutex;
 
 use super::assistant_stream::{AssistantStreamParams, spawn_assistant_stream};
-use super::providers::resolve_bound_provider_id;
+use super::conversations::handle_select_conversation;
 use super::titles::derive_conversation_title;
 use super::tree_cache::reconcile_tree_in_progress_messages;
 use super::*;
@@ -49,33 +49,6 @@ pub(super) struct RegenerateParams {
     pub(super) use_knowledge: bool,
 }
 
-/// Records the model and parameters of a turn on its conversation, so reopening the chat
-/// continues with them. Writes only when they changed.
-fn bind_turn_selection(
-    store: &Store,
-    tree: &mut ConversationTree,
-    provider_id: Option<ProviderId>,
-    provider: ProviderKind,
-    model_id: &str,
-    params: ModelParams,
-) -> shale_store::StoreResult<()> {
-    let model = ModelBinding {
-        provider_id: resolve_bound_provider_id(store, provider_id, provider)?,
-        provider,
-        model_id: model_id.to_owned(),
-    };
-    let conversation = tree.conversation_mut();
-    if conversation.model_binding.as_ref() == Some(&model)
-        && conversation.model_params.as_ref() == Some(&params)
-    {
-        return Ok(());
-    }
-    store.set_conversation_selection(conversation.id, conversation.preset_id, &model, &params)?;
-    conversation.model_binding = Some(model);
-    conversation.model_params = Some(params);
-    Ok(())
-}
-
 pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessageParams) {
     let SendMessageParams {
         conversation_id,
@@ -88,6 +61,21 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
         params,
         use_knowledge,
     } = req;
+    let provider_id = match state.choose_provider(provider_id, provider).await {
+        Ok(id) => id,
+        Err(reason) => {
+            state.emit(CoreEvent::PromptReturned {
+                source: ReturnedPromptSource::Chat {
+                    conversation_id,
+                    editing_message_id: None,
+                },
+                content,
+                attachments,
+            });
+            state.ask_for_provider(format!("{model_id}: {reason}"));
+            return;
+        }
+    };
     state
         .cancel_and_drain_conversation_stream(
             conversation_id,
@@ -97,12 +85,11 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
         )
         .await;
 
-    let (cached, epoch) = state.take_cached_tree(conversation_id);
+    let (cached, stamp) = state.take_cached_tree(conversation_id);
     let store = Arc::clone(&state.store);
+    let task_state = Arc::clone(state);
     let content_clone = content.clone();
     let model_clone = model_id.clone();
-    let bound_model_id = model_id.clone();
-    let params_clone = params.clone();
     let auto_title_enabled = state.current_preferences().auto_title_mode != AutoTitleMode::Off
         && !state.is_manually_renamed(conversation_id);
 
@@ -127,7 +114,7 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
             },
         };
         if !created_conversation {
-            reconcile_tree_in_progress_messages(&store, &mut tree)?;
+            reconcile_tree_in_progress_messages(&task_state, &mut tree)?;
         }
         let effective_parent = if created_conversation {
             None
@@ -168,14 +155,6 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
         let assistant_id = tree.insert_message(assistant_msg.clone())?;
         store.insert_message(&assistant_msg)?;
         store.set_active_leaf(conversation_id, Some(assistant_id))?;
-        bind_turn_selection(
-            &store,
-            &mut tree,
-            provider_id,
-            provider,
-            &bound_model_id,
-            params_clone,
-        )?;
 
         Ok::<_, shale_store::StoreError>((
             tree,
@@ -205,7 +184,7 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
 
     state.clear_conversation_deleted(conversation_id);
     let conv = tree.conversation().clone();
-    state.cache_tree_if_fresh(tree, epoch);
+    state.cache_loaded_tree_if_fresh(tree, stamp);
     state.emit(CoreEvent::MessageAdded {
         conversation_id,
         message: Box::new(user_msg),
@@ -249,6 +228,24 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
         params,
         use_knowledge,
     } = req;
+    let provider_id = match state.choose_provider(provider_id, provider).await {
+        Ok(id) => id,
+        Err(reason) => {
+            // The window already shows the edited branch. Show the stored chat again before
+            // the returned prompt resumes the edit in it.
+            handle_select_conversation(state, conversation_id, state.current_selection_seq()).await;
+            state.emit(CoreEvent::PromptReturned {
+                source: ReturnedPromptSource::Chat {
+                    conversation_id,
+                    editing_message_id: Some(target_message_id),
+                },
+                content: new_content,
+                attachments,
+            });
+            state.ask_for_provider(format!("{model_id}: {reason}"));
+            return;
+        }
+    };
     state
         .cancel_and_drain_conversation_stream(
             conversation_id,
@@ -258,18 +255,17 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
         )
         .await;
 
-    let (cached, epoch) = state.take_cached_tree(conversation_id);
+    let (cached, stamp) = state.take_cached_tree(conversation_id);
     let store = Arc::clone(&state.store);
+    let task_state = Arc::clone(state);
     let model_clone = model_id.clone();
-    let bound_model_id = model_id.clone();
-    let params_clone = params.clone();
 
     let prep = tokio::task::spawn_blocking(move || {
         let mut tree = match cached {
             Some(tree) => tree,
             None => store.load_tree(conversation_id)?,
         };
-        reconcile_tree_in_progress_messages(&store, &mut tree)?;
+        reconcile_tree_in_progress_messages(&task_state, &mut tree)?;
         let branched_id = tree.edit_and_branch(target_message_id, new_content, attachments)?;
         let branched_msg = tree.get(branched_id).cloned().ok_or_else(|| {
             shale_store::StoreError::from(shale_core::CoreError::MessageNotFound(branched_id))
@@ -289,14 +285,6 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
         let assistant_id = tree.insert_message(assistant_msg.clone())?;
         store.insert_message(&assistant_msg)?;
         store.set_active_leaf(conversation_id, Some(assistant_id))?;
-        bind_turn_selection(
-            &store,
-            &mut tree,
-            provider_id,
-            provider,
-            &bound_model_id,
-            params_clone,
-        )?;
 
         Ok::<_, shale_store::StoreError>((tree, assistant_msg, history))
     })
@@ -318,7 +306,7 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
         }
     };
 
-    state.cache_tree_if_fresh(tree.clone(), epoch);
+    state.cache_loaded_tree_if_fresh(tree.clone(), stamp);
     state.emit(CoreEvent::ConversationUpdated {
         conversation: tree.conversation().clone(),
     });
@@ -351,6 +339,13 @@ pub(super) async fn handle_regenerate(state: &Arc<EngineState>, req: RegenerateP
         params,
         use_knowledge,
     } = req;
+    let provider_id = match state.choose_provider(provider_id, provider).await {
+        Ok(id) => id,
+        Err(reason) => {
+            state.ask_for_provider(format!("{model_id}: {reason}"));
+            return;
+        }
+    };
     state
         .cancel_and_drain_conversation_stream(
             conversation_id,
@@ -360,18 +355,17 @@ pub(super) async fn handle_regenerate(state: &Arc<EngineState>, req: RegenerateP
         )
         .await;
 
-    let (cached, epoch) = state.take_cached_tree(conversation_id);
+    let (cached, stamp) = state.take_cached_tree(conversation_id);
     let store = Arc::clone(&state.store);
+    let task_state = Arc::clone(state);
     let model_clone = model_id.clone();
-    let bound_model_id = model_id.clone();
-    let params_clone = params.clone();
 
     let prep = tokio::task::spawn_blocking(move || {
         let mut tree = match cached {
             Some(tree) => tree,
             None => store.load_tree(conversation_id)?,
         };
-        reconcile_tree_in_progress_messages(&store, &mut tree)?;
+        reconcile_tree_in_progress_messages(&task_state, &mut tree)?;
         let target = tree.get(assistant_message_id).ok_or_else(|| {
             shale_store::StoreError::from(shale_core::CoreError::MessageNotFound(
                 assistant_message_id,
@@ -395,14 +389,6 @@ pub(super) async fn handle_regenerate(state: &Arc<EngineState>, req: RegenerateP
         let assistant_id = tree.insert_message(assistant_msg.clone())?;
         store.insert_message(&assistant_msg)?;
         store.set_active_leaf(conversation_id, Some(assistant_id))?;
-        bind_turn_selection(
-            &store,
-            &mut tree,
-            provider_id,
-            provider,
-            &bound_model_id,
-            params_clone,
-        )?;
 
         Ok::<_, shale_store::StoreError>((tree, assistant_msg, history))
     })
@@ -424,7 +410,7 @@ pub(super) async fn handle_regenerate(state: &Arc<EngineState>, req: RegenerateP
         }
     };
 
-    state.cache_tree_if_fresh(tree.clone(), epoch);
+    state.cache_loaded_tree_if_fresh(tree.clone(), stamp);
     state.emit(CoreEvent::ConversationUpdated {
         conversation: tree.conversation().clone(),
     });
@@ -457,11 +443,22 @@ pub(super) fn resolve_cancelled_usage(
     provider_usage: Option<TokenUsage>,
     assistant_msg: &Message,
 ) -> Option<TokenUsage> {
-    let est_content = shale_core::estimate_tokens(&assistant_msg.content) as u64;
-    let est_reasoning = assistant_msg
-        .reasoning
-        .as_deref()
-        .map_or(0, |r| shale_core::estimate_tokens(r) as u64);
+    resolve_partial_usage(
+        provider_usage,
+        &assistant_msg.content,
+        assistant_msg.reasoning.as_deref(),
+    )
+}
+
+/// Text-based core of [`resolve_cancelled_usage`], shared with Arena columns,
+/// which are not [`Message`]s.
+pub(super) fn resolve_partial_usage(
+    provider_usage: Option<TokenUsage>,
+    content: &str,
+    reasoning: Option<&str>,
+) -> Option<TokenUsage> {
+    let est_content = shale_core::estimate_tokens(content) as u64;
+    let est_reasoning = reasoning.map_or(0, |r| shale_core::estimate_tokens(r) as u64);
     let est_output = est_content.saturating_add(est_reasoning);
 
     match provider_usage {

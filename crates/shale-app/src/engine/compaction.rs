@@ -46,7 +46,7 @@ pub(super) fn build_offline_compaction_summary(path: &[Message]) -> String {
         }
         for att in &msg.attachments {
             if references.len() < 6 {
-                references.push(format!("- `{}`", att.name));
+                references.push(format!("- `{}`", att.redacted_name()));
             }
         }
     }
@@ -103,6 +103,19 @@ pub(super) async fn handle_compact_branch(
         }
         return;
     }
+
+    // An offline summary would hide that the chosen model was never asked.
+    let provider_id = match state.choose_provider(provider_id, provider).await {
+        Ok(id) => id,
+        Err(reason) => {
+            state.emit(CoreEvent::BranchCompactionFailed {
+                conversation_id,
+                reason: reason.clone(),
+            });
+            state.ask_for_provider(format!("{model_id}: {reason}"));
+            return;
+        }
+    };
 
     state.flush_dirty_active_streams().await;
     let cached = state.cached_tree_clone(conversation_id);
@@ -193,7 +206,7 @@ pub(super) async fn handle_compact_branch(
     // so 100% of original messages remain untouched and recoverable in the Branch Map, while
     // every provider (Anthropic, Gemini, OpenAI, etc.) preserves the summary via `system_text`
     // rather than dropping leading assistant turns before the first user turn.
-    let epoch = state.tree_cache_epoch();
+    let stamp = state.tree_cache_stamp(conversation_id);
     let cached = state.cached_tree_clone(conversation_id);
     let store = Arc::clone(&state.store);
 
@@ -217,7 +230,7 @@ pub(super) async fn handle_compact_branch(
                 return;
             }
             let updated_conv = tree.conversation().clone();
-            state.cache_tree_if_fresh(tree, epoch);
+            state.cache_loaded_tree_if_fresh(tree, stamp);
             // Use conversation-scoped incremental events instead of `ConversationLoaded` so
             // navigating to another conversation while compaction was in flight is not hijacked.
             state.emit(CoreEvent::MessageAdded {

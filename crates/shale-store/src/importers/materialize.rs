@@ -25,18 +25,19 @@ pub(super) fn materialize_conversation(
     parsed: ParsedConversation,
     report: &mut ImportReport,
 ) -> Option<ConversationTree> {
+    let keep_blank = matches!(parsed.body, ParsedBody::DelimitedLinear(_));
     match parsed.body {
         ParsedBody::NativeTree(tree) => {
             if tree.is_empty() {
                 report.push_warning("skipped empty Shale JSON conversation");
                 return None;
             }
-            Some(*tree)
+            Some(tree)
         }
-        ParsedBody::Linear(raw_msgs) => {
+        ParsedBody::Linear(raw_msgs) | ParsedBody::DelimitedLinear(raw_msgs) => {
             let visible: Vec<ParsedMessage> = raw_msgs
                 .into_iter()
-                .filter(|m| !m.content.trim().is_empty())
+                .filter(|m| keep_blank || !m.content.trim().is_empty())
                 .collect();
             if visible.is_empty() {
                 report.push_warning("skipped conversation with no visible messages");
@@ -117,8 +118,6 @@ pub(super) fn materialize_conversation(
                 folder_id: None,
                 pinned: false,
                 preset_id: None,
-                model_binding: None,
-                model_params: None,
                 created_at: parsed.created_at.unwrap_or(min_time),
                 updated_at: parsed.updated_at.unwrap_or(max_time),
                 active_leaf: prev_id,
@@ -404,8 +403,6 @@ fn materialize_graph_conversation(
         folder_id: None,
         pinned: false,
         preset_id: None,
-        model_binding: None,
-        model_params: None,
         created_at: created_at.unwrap_or_else(|| micros_to_dt(min_time)),
         updated_at: updated_at.unwrap_or_else(|| micros_to_dt(max_time)),
         active_leaf: resolved_active_leaf,

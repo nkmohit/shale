@@ -216,9 +216,85 @@ fn fts5_search_performance_smoke_10k_messages() {
     assert!(common_ms < 100, "common query took {common_ms}ms");
 }
 
+const FTS5_100K_RELEASE_P50_BUDGET_MS: u64 = 50;
+const FTS5_100K_RELEASE_CMD: &str =
+    "cargo test --release --locked -p shale-store --test search_fts5 -- --ignored --nocapture";
+
+fn active_build_profile() -> &'static str {
+    if cfg!(debug_assertions) {
+        "debug"
+    } else {
+        "release"
+    }
+}
+
+fn format_100k_latency_budget_failure(
+    profile: &str,
+    is_debug: bool,
+    p50: u64,
+    p95: u64,
+    max: u64,
+) -> String {
+    if is_debug {
+        format!(
+            "100k FTS5 search p50={p50}ms exceeded release budget of <{FTS5_100K_RELEASE_P50_BUDGET_MS}ms \
+             (p95={p95}ms, max={max}ms, profile={profile}). \
+             This latency budget targets optimized `--release` builds on an idle host \
+             (unoptimized debug builds and concurrent host load are not representative). \
+             Re-run with: `{FTS5_100K_RELEASE_CMD}`"
+        )
+    } else {
+        format!(
+            "100k FTS5 search p50={p50}ms exceeded release budget of <{FTS5_100K_RELEASE_P50_BUDGET_MS}ms \
+             (p95={p95}ms, max={max}ms, profile={profile}). \
+             Verify on an idle host with: `{FTS5_100K_RELEASE_CMD}`"
+        )
+    }
+}
+
 #[test]
-#[ignore = "100k-message latency benchmark (run with --ignored --nocapture)"]
+fn fts5_100k_latency_failure_message_documents_release_profile_and_command() {
+    let debug_msg = format_100k_latency_budget_failure("debug", true, 68, 148, 175);
+    assert!(debug_msg.contains("profile=debug"));
+    assert!(debug_msg.contains("p50=68ms"));
+    assert!(debug_msg.contains("p95=148ms"));
+    assert!(debug_msg.contains("max=175ms"));
+    assert!(debug_msg.contains("<50ms"));
+    assert!(debug_msg.contains("--release"));
+    assert!(debug_msg.contains("idle host"));
+    assert!(debug_msg.contains(FTS5_100K_RELEASE_CMD));
+
+    let release_msg = format_100k_latency_budget_failure("release", false, 55, 92, 110);
+    assert!(release_msg.contains("profile=release"));
+    assert!(release_msg.contains("p50=55ms"));
+    assert!(release_msg.contains("p95=92ms"));
+    assert!(release_msg.contains("max=110ms"));
+    assert!(release_msg.contains("<50ms"));
+    assert!(release_msg.contains("idle host"));
+    assert!(release_msg.contains(FTS5_100K_RELEASE_CMD));
+    assert!(!release_msg.contains("unoptimized debug builds"));
+}
+
+/// 100k-message SQLite FTS5 latency benchmark (`p50 < 50ms` release budget).
+///
+/// Seeds 100,000 messages over a 32-word synthetic vocabulary (plus a rare needle)
+/// into an on-disk WAL SQLite database and runs 50 ranked `Store::search_messages`
+/// queries.
+///
+/// Intended performance profile: `--release` on an idle host:
+/// ```sh
+/// cargo test --release --locked -p shale-store --test search_fts5 -- --ignored --nocapture
+/// ```
+///
+/// Unoptimized debug builds or concurrent compilation/host load can exceed the 50ms
+/// release budget without indicating a production regression. Correctness assertions
+/// (row count and non-empty search hits) run in every profile, and the 50ms `p50`
+/// release threshold is retained. For full CI benchmarks on the realistic corpus, run
+/// `cargo run --release -p shale-bench -- ci --fail-on-budget`.
+#[test]
+#[ignore = "100k-message release latency benchmark; run on an idle host with: cargo test --release --locked -p shale-store --test search_fts5 -- --ignored --nocapture"]
 fn fts5_search_latency_100k_messages_under_50ms() {
+    let profile = active_build_profile();
     let dir = tempfile::tempdir().unwrap();
     let store = Store::open(
         dir.path().join("bench100k.db"),
@@ -285,6 +361,12 @@ fn fts5_search_latency_100k_messages_under_50ms() {
     let p50 = times[times.len() / 2];
     let p95 = times[(times.len() * 95) / 100];
     let max = *times.last().unwrap();
-    eprintln!("100k FTS5 search: p50={p50}ms p95={p95}ms max={max}ms");
-    assert!(p50 < 50, "p50={p50}ms exceeded 50ms budget");
+    eprintln!(
+        "100k FTS5 search (profile={profile}, release budget: p50<{FTS5_100K_RELEASE_P50_BUDGET_MS}ms): p50={p50}ms p95={p95}ms max={max}ms"
+    );
+    assert!(
+        p50 < FTS5_100K_RELEASE_P50_BUDGET_MS,
+        "{}",
+        format_100k_latency_budget_failure(profile, cfg!(debug_assertions), p50, p95, max)
+    );
 }
