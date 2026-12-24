@@ -207,6 +207,7 @@ impl ShaleRootView {
             preset_row = preset_row.child(
                 div()
                     .id(("empty-preset", preset_id.as_uuid().as_u128() as usize))
+                    .test_support()
                     .cursor_pointer()
                     .tab_stop(true)
                     .px_2()

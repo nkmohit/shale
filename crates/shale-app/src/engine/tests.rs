@@ -2151,7 +2151,7 @@ async fn url_context_with_little_text_is_attached_and_warned_about() {
 }
 
 /// A window shows an edited preset at once. If it cannot be saved, the window has to show the
-/// stored one again, so that the user can repeat the edit.
+/// stored one again, and gets the edit back for its editor.
 #[tokio::test]
 async fn failed_save_of_a_preset_is_reported_and_undone_in_the_windows() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -2174,19 +2174,68 @@ async fn failed_save_of_a_preset_is_reported_and_undone_in_the_windows() {
         name: "Edited".into(),
         ..stored.clone()
     };
-    settings::handle_save_preset(&state, edited).await;
+    settings::handle_save_preset(&state, edited.clone()).await;
 
     let mut is_reported = false;
+    let mut returned = None;
     let mut shown = None;
     while let Ok(event) = event_rx.try_recv() {
         match event {
             CoreEvent::Notification { title, message, .. } => {
                 is_reported |= title == "Preset Save Failed" && message.contains("Edited");
             }
+            CoreEvent::PresetNotSaved { preset } => returned = Some(preset),
             CoreEvent::PresetsUpdated { presets, .. } => shown = Some(presets),
             _ => {}
         }
     }
     assert!(is_reported);
+    assert_eq!(returned, Some(edited));
     assert!(shown.is_some_and(|presets| presets.contains(&stored)));
+}
+
+/// Without the event, a window would ask the user to try again in a moment for ever.
+#[tokio::test]
+async fn unreadable_providers_and_presets_are_reported_to_the_windows() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let db_path = dir.path().join("unreadable.db");
+    let secrets: Arc<dyn SecretStore> = Arc::new(shale_store::MemorySecretStore::new());
+    let store = Store::open(&db_path, Arc::clone(&secrets)).expect("store");
+    let (state, mut event_rx) = test_engine_state_with_store(store, secrets);
+    rusqlite::Connection::open(&db_path)
+        .expect("second connection")
+        .execute_batch(
+            "ALTER TABLE provider_configs RENAME TO lost_providers;
+             ALTER TABLE presets RENAME TO lost_presets;",
+        )
+        .expect("rename the tables");
+
+    state.emit_providers_updated().await;
+    state.emit_presets_updated().await;
+
+    let mut notices = 0;
+    let mut unreadable = Vec::new();
+    while let Ok(event) = event_rx.try_recv() {
+        match event {
+            CoreEvent::Notification { title, .. } if title == "Could Not Read Your Data" => {
+                notices += 1;
+            }
+            CoreEvent::StoredDataUnreadable { data, reason } => {
+                assert!(!reason.is_empty());
+                unreadable.push(data);
+            }
+            CoreEvent::ProvidersUpdated { .. } | CoreEvent::PresetsUpdated { .. } => {
+                panic!("nothing could be read")
+            }
+            _ => {}
+        }
+    }
+    assert_eq!(notices, 2);
+    assert_eq!(
+        unreadable,
+        [
+            shale_core::StoredData::Providers,
+            shale_core::StoredData::Presets
+        ]
+    );
 }

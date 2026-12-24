@@ -891,6 +891,27 @@ pub enum ReturnedPromptSource {
     Arena,
 }
 
+/// Stored data that a window needs before the user can choose a model or send anything.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StoredData {
+    Providers,
+    Presets,
+    Preferences,
+}
+
+impl StoredData {
+    /// The name in messages for the user, as in "Shale could not read your providers".
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::Providers => "providers",
+            Self::Presets => "presets",
+            Self::Preferences => "settings",
+        }
+    }
+}
+
 /// Events emitted by the background engine and consumed by the UI thread.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum CoreEvent {
@@ -1044,6 +1065,10 @@ pub enum CoreEvent {
         presets: Vec<AssistantPreset>,
         active_preset_id: Option<PresetId>,
     },
+    /// A preset could not be saved. [`CoreEvent::PresetsUpdated`] with the stored presets follows.
+    PresetNotSaved { preset: AssistantPreset },
+    /// Stored data could not be read, so the event that brings it will not come.
+    StoredDataUnreadable { data: StoredData, reason: String },
     /// Reusable `/` slash-command prompt templates updated.
     PromptTemplatesUpdated { templates: Vec<PromptTemplate> },
     /// Persisted user preferences loaded or updated.

@@ -148,11 +148,6 @@ impl ShaleUiState {
         kind: ProviderKind,
         model_id: &str,
     ) -> Option<ProviderId> {
-        // The picker showed the built-in cards. The rule for requests decides once the stored
-        // ones are known, and nothing is sent before.
-        if !self.providers_loaded {
-            return None;
-        }
         let uses_default_address = kind != ProviderKind::OpenAiCompatible
             && !self.providers.iter().any(|c| c.kind == kind);
         if provider_id.is_some() || uses_default_address {
@@ -251,19 +246,13 @@ impl ShaleUiState {
         kind: ProviderKind,
         model_id: &str,
     ) -> Result<Option<ProviderId>, ProviderChoiceError> {
+        if !self.is_everything_loaded() {
+            return Err(ProviderChoiceError::StillLoading);
+        }
         if provider_id == Some(ProviderId::UNRESOLVED) {
             return Err(ProviderChoiceError::NotSetUp(kind));
         }
         let must_stay_local = self.must_stay_local(kind);
-        // Until the engine has reported the stored cards, only the engine can decide. It applies
-        // the same rule and returns the prompt if the card is unclear, but knows no presets.
-        if !self.providers_loaded {
-            return if must_stay_local {
-                Err(ProviderChoiceError::StillLoading)
-            } else {
-                Ok(provider_id)
-            };
-        }
         if !self.providers.iter().any(|c| c.kind == kind) {
             // Built-in kinds have a default address, custom endpoints have none.
             return if kind == ProviderKind::OpenAiCompatible {
@@ -361,7 +350,7 @@ mod tests {
     }
 
     fn state_with(cards: &[&ProviderConfig]) -> ShaleUiState {
-        let mut state = ShaleUiState::default();
+        let mut state = ShaleUiState::loaded();
         let mut providers = ProviderConfig::default_configs();
         providers.extend(cards.iter().map(|c| (*c).clone()));
         let _ = state.apply_core_event(CoreEvent::ProvidersUpdated {
@@ -566,7 +555,7 @@ mod tests {
 
     fn restart(state: &ShaleUiState, providers: Vec<ProviderConfig>) -> ShaleUiState {
         let json = serde_json::to_string(&state.to_preferences()).expect("save");
-        let mut restarted = ShaleUiState::default();
+        let mut restarted = ShaleUiState::loaded();
         set_providers(&mut restarted, providers);
         let _ = restarted.apply_core_event(CoreEvent::PreferencesLoaded {
             preferences: serde_json::from_str(&json).expect("load"),
@@ -590,7 +579,7 @@ mod tests {
             .into_iter()
             .filter(|c| c.kind != COMPATIBLE)
             .collect();
-        let mut state = ShaleUiState::default();
+        let mut state = ShaleUiState::loaded();
         set_providers(&mut state, built_in.clone());
         scan(
             &mut state,
@@ -651,7 +640,7 @@ mod tests {
             })
             .expect("save");
             assert!(saved.get("active_scanned_url").is_none());
-            let mut state = ShaleUiState::default();
+            let mut state = ShaleUiState::loaded();
             set_providers(&mut state, vec![hosted.clone()]);
             let _ = state.apply_core_event(CoreEvent::PreferencesLoaded {
                 preferences: serde_json::from_value(saved).expect("load"),
@@ -725,7 +714,7 @@ mod tests {
 
     #[test]
     fn local_ollama_models_are_not_offered_on_a_hosted_ollama_card() {
-        let mut state = ShaleUiState::default();
+        let mut state = ShaleUiState::loaded();
         let hosted = set_ollama_url(&mut state, "https://ollama.example.com");
         scan(
             &mut state,

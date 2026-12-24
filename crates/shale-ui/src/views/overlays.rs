@@ -1,7 +1,5 @@
 //! Modal overlays: Command Palette (`Cmd/Ctrl-K`), Global Search (`Cmd/Ctrl-Shift-F`), and Keyboard Cheat-Sheet (`Cmd/Ctrl-/`).
 
-use std::collections::HashMap;
-
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::input::Input;
 use gpui_kit::component::scroll::ScrollableElement as _;
@@ -53,7 +51,11 @@ pub(crate) enum PaletteAction {
     ToggleContextBudget,
     ApplyTheme(ShaleThemeTokens),
     SelectConversation(shale_core::ConversationId),
-    SelectModel(shale_core::ProviderKind, String),
+    SelectModel(
+        Option<shale_core::ProviderId>,
+        shale_core::ProviderKind,
+        String,
+    ),
     SelectPreset(shale_core::PresetId),
 }
 
@@ -376,45 +378,23 @@ impl ShaleRootView {
         }
 
         if !is_empty_query || matched.len() < limit {
-            let mut provider_names_by_model: HashMap<(shale_core::ProviderKind, &str), Vec<&str>> =
-                HashMap::new();
-            for cfg in &self.state.providers {
-                if let Some(list) = self.state.models_by_provider_id.get(&cfg.id) {
-                    for m in list {
-                        let names = provider_names_by_model
-                            .entry((m.provider_kind, m.id.as_str()))
-                            .or_default();
-                        if !names.contains(&cfg.display_name.as_str()) {
-                            names.push(cfg.display_name.as_str());
-                        }
-                    }
-                }
-            }
-
-            for model in &self.state.models {
+            // The same entries as in the model picker, one for each card that offers the model.
+            for option in self.state.model_picker_options() {
                 if is_empty_query && matched.len() >= limit {
                     break;
                 }
-                let kind_name = model.provider_kind.display_name();
-                let mapped_names = provider_names_by_model
-                    .get(&(model.provider_kind, model.id.as_str()))
-                    .map(Vec::as_slice)
-                    .unwrap_or(&[]);
-                let primary_provider = mapped_names.first().copied().unwrap_or(kind_name);
-                let mut search_terms = Vec::with_capacity(mapped_names.len() + 3);
-                search_terms.push(model.id.as_str());
-                search_terms.push(model.display_name.as_str());
-                search_terms.extend_from_slice(mapped_names);
-                if !mapped_names.contains(&kind_name) {
-                    search_terms.push(kind_name);
-                }
-
-                let label = format!("Model: {}", model.display_name);
-                let subtitle = if model.id.eq_ignore_ascii_case(&model.display_name) {
-                    primary_provider.to_owned()
+                let label = format!("Model: {}", option.display_name);
+                let subtitle = if option.model_id.eq_ignore_ascii_case(&option.display_name) {
+                    option.provider_label.clone()
                 } else {
-                    format!("{primary_provider} · {}", model.id)
+                    format!("{} · {}", option.provider_label, option.model_id)
                 };
+                let search_terms = [
+                    option.model_id.as_str(),
+                    option.display_name.as_str(),
+                    option.provider_label.as_str(),
+                    option.provider.display_name(),
+                ];
 
                 if let Some(score) =
                     palette_match_score("MODELS", &label, Some(&subtitle), &search_terms, &query)
@@ -428,8 +408,9 @@ impl ShaleRootView {
                             subtitle: Some(subtitle),
                             shortcut: None,
                             action: PaletteAction::SelectModel(
-                                model.provider_kind,
-                                model.id.clone(),
+                                option.provider_id,
+                                option.provider,
+                                option.model_id,
                             ),
                         },
                     ));
@@ -1982,12 +1963,13 @@ impl ShaleRootView {
                 self.state.pending_conversation_id = Some(conversation_id);
                 self.emit_command(AppCommand::SelectConversation { conversation_id });
             }
-            PaletteAction::SelectModel(provider, model_id) => {
-                if self.state.quick_ask_open {
-                    self.state.quick_ask.custom_model_selected = false;
-                }
-                self.state.select_model(provider, model_id);
-                if !self.notify_if_choice_waits(cx) {
+            PaletteAction::SelectModel(provider_id, provider, model_id) => {
+                if !self.refuse_choice_while_loading(cx) {
+                    if self.state.quick_ask_open {
+                        self.state.quick_ask.custom_model_selected = false;
+                    }
+                    self.state
+                        .select_model_with_provider(provider_id, provider, model_id);
                     self.persist_preferences();
                 }
             }

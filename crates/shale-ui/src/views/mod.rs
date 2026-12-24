@@ -57,7 +57,7 @@ use crate::actions::{
     TogglePerfChip, ToggleQuickAsk, ToggleSidebar, ToggleSystemPromptEditor, ToggleTheme, ZoomIn,
     ZoomOut, ZoomReset,
 };
-use crate::provider_routing::STILL_LOADING;
+use crate::provider_routing::{NOTHING_CHANGED, NOTHING_SAVED, NOTHING_SENT};
 use crate::state::{
     AppMode, CommandCallback, FrameTimingTracker, InChatFindField, InChatFindMatch, McpBlankValue,
     McpSecretsForm, MentionEntry, ModelPickerOption, ModelPickerTarget, PendingSend,
@@ -1194,9 +1194,10 @@ impl ShaleRootView {
         if effect.persist_preferences {
             self.persist_preferences();
         }
-        if let Some(preset_id) = effect.selected_preset {
-            self.emit_command(AppCommand::SelectPreset { preset_id });
-            self.refuse_undecided_provider(cx);
+        if let Some(preset) = effect.unsaved_preset
+            && self.is_preset_editor_empty(cx)
+        {
+            self.fill_preset_editor(&preset, window, cx);
         }
         if effect.sync_web_search {
             let url = self.state.web_search.searxng_url.clone();
@@ -1793,59 +1794,55 @@ impl ShaleRootView {
     }
 
     /// Applies an [`AssistantPreset`], synchronizes Inspector sliders & max-tokens input (#29)
-    /// and saves the choice.
+    /// and saves the choice. Changes nothing until everything is loaded, and says so.
     pub fn apply_preset_and_sync(
         &mut self,
         preset: &AssistantPreset,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.refuse_choice_while_loading(cx) {
+            return;
+        }
         self.state.apply_preset(preset);
         self.save_applied_preset(preset.id, window, cx);
     }
 
-    /// Saves a preset that was just applied, unless it still waits for the providers.
+    /// Saves a preset that was just applied.
     fn save_applied_preset(
         &mut self,
         preset_id: PresetId,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.notify_if_choice_waits(cx) {
-            return;
-        }
         self.sync_model_param_widgets(window, cx);
         self.persist_preferences();
         self.emit_command(AppCommand::SelectPreset { preset_id });
         self.refuse_undecided_provider(cx);
     }
 
-    /// Tells the user that a preset or model is applied later, because the providers are still
-    /// loading. Returns `true` in that case, and there is nothing to save yet.
-    pub(crate) fn notify_if_choice_waits(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.state.waiting_choices.is_empty() {
-            return false;
-        }
-        self.state.push_notification(
-            NotificationLevel::Info,
-            "Still Loading",
-            "Shale is still loading your providers. Your choice is applied as soon as they are \
-             here.",
-        );
-        cx.notify();
-        true
+    /// Tells the user that a preset or model cannot be chosen yet. Returns `true` in that case,
+    /// and the caller must not change anything.
+    pub(crate) fn refuse_choice_while_loading(&mut self, cx: &mut Context<Self>) -> bool {
+        self.refuse_while_loading("Choice Not Applied", NOTHING_CHANGED, cx)
     }
 
     /// Refuses to save a preset that names a provider while only the built-in ones are known.
     fn refuse_preset_while_loading(&mut self, cx: &mut Context<Self>) -> bool {
-        if self.state.providers_loaded {
+        self.refuse_while_loading("Preset Not Saved", NOTHING_SAVED, cx)
+    }
+
+    fn refuse_while_loading(
+        &mut self,
+        title: &str,
+        consequence: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(message) = self.state.loading_message(consequence) else {
             return false;
-        }
-        self.state.push_notification(
-            NotificationLevel::Warning,
-            "Preset Not Saved",
-            "Shale is still loading your providers. Save the preset again in a moment.",
-        );
+        };
+        self.state
+            .push_notification(NotificationLevel::Warning, title, message);
         cx.notify();
         true
     }
@@ -2318,8 +2315,37 @@ impl ShaleRootView {
         cx.notify();
     }
 
+    /// Returns whether the user has nothing in the preset editor that could get lost.
+    fn is_preset_editor_empty(&self, cx: &Context<Self>) -> bool {
+        self.editing_preset_id.is_none()
+            && [
+                &self.new_preset_name_input,
+                &self.new_preset_desc_input,
+                &self.new_preset_icon_input,
+                &self.new_preset_model_input,
+                &self.new_preset_temp_input,
+                &self.new_preset_top_p_input,
+                &self.new_preset_max_tokens_input,
+            ]
+            .into_iter()
+            .all(|input| input.read(cx).value().is_empty())
+            && self.new_preset_prompt_input.read(cx).value().is_empty()
+    }
+
     /// Populates the Settings -> Presets editor form for editing an existing preset.
     pub(crate) fn start_edit_preset(
+        &mut self,
+        preset: &AssistantPreset,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.fill_preset_editor(preset, window, cx);
+        self.new_preset_name_input
+            .update(cx, |s, cx| s.focus(window, cx));
+    }
+
+    /// Shows `preset` in the preset editor without moving the keyboard focus there.
+    fn fill_preset_editor(
         &mut self,
         preset: &AssistantPreset,
         window: &mut Window,
@@ -2377,8 +2403,6 @@ impl ShaleRootView {
         self.new_preset_prompt_input.update(cx, |s, cx| {
             s.set_value(preset.system_prompt.clone(), window, cx)
         });
-        self.new_preset_name_input
-            .update(cx, |s, cx| s.focus(window, cx));
         cx.notify();
     }
 
@@ -2578,6 +2602,7 @@ impl ShaleRootView {
         };
 
         self.state.note_edited_preset(&preset);
+        self.state.submitted_presets.push(preset.clone());
         if let Some(existing) = self.state.presets.iter_mut().find(|p| p.id == preset_id) {
             *existing = preset.clone();
         } else {
@@ -4069,10 +4094,11 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let refusal = self.state.loading_message(NOTHING_CHANGED);
         self.state
             .select_quick_ask_model(provider_id, provider, model_id);
-        if !self.state.quick_ask.is_streaming {
-            self.state.quick_ask.error = None;
+        if refusal.is_some() || !self.state.quick_ask.is_streaming {
+            self.state.quick_ask.error = refusal;
         }
         self.quick_ask_input
             .update(cx, |input, cx| input.focus(window, cx));
@@ -4505,15 +4531,14 @@ impl ShaleRootView {
             return;
         };
         match target {
+            _ if self.refuse_choice_while_loading(cx) => {}
             ModelPickerTarget::ActiveChat => {
                 self.state.select_model_with_provider(
                     option.provider_id,
                     option.provider,
                     option.model_id.clone(),
                 );
-                if !self.notify_if_choice_waits(cx) {
-                    self.persist_preferences();
-                }
+                self.persist_preferences();
             }
             ModelPickerTarget::ArenaSlot(slot_idx) => {
                 self.state.set_arena_slot_model(
@@ -5815,8 +5840,8 @@ impl ShaleRootView {
             return;
         }
         // The columns may still name built-in cards.
-        if !self.state.providers_loaded {
-            self.ask_for_provider(STILL_LOADING.into(), cx);
+        if let Some(message) = self.state.loading_message(NOTHING_SENT) {
+            self.ask_for_provider(message, cx);
             return;
         }
         let mut targets: Vec<ArenaTarget> = self.state.resolved_arena_targets();
@@ -6040,6 +6065,9 @@ impl ShaleRootView {
     }
 
     fn select_preset_hotkey(&mut self, slot: u8, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refuse_choice_while_loading(cx) {
+            return;
+        }
         if let Some(preset_id) = self.state.select_preset_slot(slot) {
             self.save_applied_preset(preset_id, window, cx);
             cx.notify();

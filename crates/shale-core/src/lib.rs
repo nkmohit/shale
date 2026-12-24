@@ -61,7 +61,7 @@ pub use events::{
     ImportSummary, IndexedFileEntry, KnowledgeCitation, KnowledgeEmbeddingConfig,
     KnowledgeFolderSummary, KnowledgePreviewHit, MAX_RESPONSE_HEADER_TIMEOUT_SECS,
     MIN_RESPONSE_HEADER_TIMEOUT_SECS, NotificationLevel, ReturnedPromptSource, SearchIndexStatus,
-    SendMode, UpdateCheckStatus,
+    SendMode, StoredData, UpdateCheckStatus,
 };
 pub use filename::{ascii_fallback_file_name, export_filename_stem, portable_file_name};
 pub use ids::{

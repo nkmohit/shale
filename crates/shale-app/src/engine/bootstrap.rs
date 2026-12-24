@@ -3,7 +3,7 @@ use std::time::Duration;
 
 use shale_core::{
     AppCommand, AppPreferences, CoreEvent, DiscoveredRuntimeSummary, ModelInfo, NotificationLevel,
-    PresetId, ProviderId, ProviderKind, SearchIndexStatus,
+    PresetId, ProviderId, ProviderKind, SearchIndexStatus, StoredData,
 };
 use shale_providers::detect_local_servers;
 use tokio::sync::{mpsc, watch};
@@ -222,6 +222,7 @@ pub(super) fn spawn_bootstrap(
                         error = %err,
                         "blocking task panicked while loading AppPreferences"
                     );
+                    pref_state.report_unreadable(StoredData::Preferences, INTERNAL_ERROR.into());
                 }
             }
         });

@@ -4,8 +4,8 @@ use std::sync::Arc;
 use chrono::Utc;
 use shale_core::{
     AppPreferences, AssistantPreset, CoreEvent, CostPeriod, NotificationLevel, PresetId,
-    PromptImportMode, PromptLibrary, PromptTemplate, SpendGuardrail, SpendScope, UpdateCheckStatus,
-    import_zed_theme_json,
+    PromptImportMode, PromptLibrary, PromptTemplate, SpendGuardrail, SpendScope, StoredData,
+    UpdateCheckStatus, import_zed_theme_json,
 };
 use shale_providers::{UpdateChecker, UpdateStatus};
 
@@ -133,8 +133,8 @@ pub(super) async fn handle_save_preferences(
 
 pub(super) async fn handle_save_preset(state: &Arc<EngineState>, preset: AssistantPreset) {
     let store = Arc::clone(&state.store);
-    let name = preset.name.clone();
-    let error = match tokio::task::spawn_blocking(move || store.upsert_preset(&preset)).await {
+    let to_save = preset.clone();
+    let error = match tokio::task::spawn_blocking(move || store.upsert_preset(&to_save)).await {
         Ok(Ok(())) => None,
         Ok(Err(err)) => Some(err.to_string()),
         Err(err) => {
@@ -146,11 +146,15 @@ pub(super) async fn handle_save_preset(state: &Arc<EngineState>, preset: Assista
         state.notify(
             NotificationLevel::Error,
             "Preset Save Failed",
-            format!("Your changes to \"{name}\" were not saved. {error}"),
+            format!(
+                "Your changes to \"{}\" were not saved. {error}",
+                preset.name
+            ),
         );
+        // The editor of the window that sent it shows the text again.
+        state.emit(CoreEvent::PresetNotSaved { preset });
     }
-    // Also after a failure: the windows then show the stored preset again, and the user can
-    // repeat the edit.
+    // Also after a failure: the windows then use the stored preset again.
     state.emit_presets_updated().await;
 }
 
@@ -357,14 +361,11 @@ impl EngineState {
                 });
             }
             Ok(Err(err)) => {
-                self.notify(
-                    NotificationLevel::Error,
-                    "Preset Error",
-                    format!("Failed to load presets: {err}"),
-                );
+                self.report_unreadable(StoredData::Presets, err.to_string());
             }
             Err(err) => {
                 tracing::error!(error = %err, "blocking task panicked while loading presets");
+                self.report_unreadable(StoredData::Presets, INTERNAL_ERROR.into());
             }
         }
     }

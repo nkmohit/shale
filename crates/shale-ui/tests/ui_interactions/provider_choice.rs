@@ -8,6 +8,7 @@ use super::*;
 /// Two OpenAI-compatible cards and a selected model that neither of them lists.
 fn state_with_unclear_model() -> shale_ui::ShaleUiState {
     let mut state = shale_ui::ShaleUiState::default();
+    mark_everything_loaded(&mut state);
     let mut providers = ProviderConfig::default_configs();
     for base_url in ["http://127.0.0.1:8000/v1", "https://api.example.com/v1"] {
         let mut card = ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);

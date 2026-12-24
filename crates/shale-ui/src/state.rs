@@ -23,16 +23,14 @@ use shale_core::{
     KnowledgePreviewHit, MAX_ARENA_COLUMNS, McpServerConfig, McpServerStatus, McpToolSpec,
     McpTransport, MentionCategory, MentionTrigger, Message, MessageId, MessageStatus,
     ModelCostBreakdown, ModelInfo, ModelParams, NotificationLevel, PresetId, PresetInstance,
-    PromptLibrary, PromptTemplate, ProviderConfig, ProviderId, ProviderKind, ReasoningEffort,
-    ResponseLatency, ReturnedPromptSource, Role, SearchHit, SearchIndexStatus, ShaleThemeTokens,
-    SpendGuardrail, SpendScope, SpendStatus, TokenEstimator, TokenUsage, ToolCallId,
-    ToolCallRecord, UpdateCheckStatus, WindowId, builtin_model_catalog, builtin_presets,
-    calculate_context_budget_from_history_tokens, estimate_attachment_tokens,
+    PromptLibrary, PromptTemplate, ProviderChoiceError, ProviderConfig, ProviderId, ProviderKind,
+    ReasoningEffort, ResponseLatency, ReturnedPromptSource, Role, SearchHit, SearchIndexStatus,
+    ShaleThemeTokens, SpendGuardrail, SpendScope, SpendStatus, StoredData, TokenEstimator,
+    TokenUsage, ToolCallId, ToolCallRecord, UpdateCheckStatus, WindowId, builtin_model_catalog,
+    builtin_presets, calculate_context_budget_from_history_tokens, estimate_attachment_tokens,
     estimate_cost_for_model, estimate_message_tokens, estimate_tokens, estimate_turn_cost_usd,
     extract_tree_artifacts, fold_for_match, normalize_lowercase_char,
 };
-
-use crate::provider_routing::WaitingChoice;
 
 pub use shale_core::SendMode;
 
@@ -790,11 +788,10 @@ pub struct CoreEventEffect {
     pub sync_secret_store_placeholders: bool,
     pub sync_model_params: bool,
     /// Save the preferences, because a provider that an earlier version stored turned out
-    /// to be unreliable, or because a choice that waited for the providers was applied.
-    /// Without this a restart would trust the stored ID again.
+    /// to be unreliable. Without this a restart would trust the stored ID again.
     pub persist_preferences: bool,
-    /// Store this as the active preset. It was chosen while the providers were loading.
-    pub selected_preset: Option<PresetId>,
+    /// A preset that this window could not save. Its text belongs back in the preset editor.
+    pub unsaved_preset: Option<AssistantPreset>,
     pub flush_pending_send: Option<ConversationId>,
     pub open_quick_ask: bool,
     /// Send [`ShaleUiState::repeat_global_search`], whose results can now be complete.
@@ -1930,8 +1927,10 @@ pub struct ShaleUiState {
     pub(crate) preset_with_open_answer: Option<PresetId>,
     /// The provider named in an edit of the active preset that the engine has not saved yet.
     pub(crate) unsaved_answer: Option<(PresetId, PresetInstance)>,
-    /// What the user chose before the stored providers had arrived.
-    pub(crate) waiting_choices: Vec<WaitingChoice>,
+    /// Presets sent from the preset editor of this window that the engine has not saved yet.
+    pub(crate) submitted_presets: Vec<AssistantPreset>,
+    /// Stored data that the engine could not read, with the reason.
+    pub(crate) unreadable_data: Vec<(StoredData, String)>,
     /// Address of the scanned server behind a selection without a card, see
     /// [`AppPreferences::active_scanned_url`].
     pub active_scanned_url: Option<String>,
@@ -2124,7 +2123,8 @@ impl Default for ShaleUiState {
             provider_id_before_repair: None,
             preset_with_open_answer: None,
             unsaved_answer: None,
-            waiting_choices: Vec::new(),
+            submitted_presets: Vec::new(),
+            unreadable_data: Vec::new(),
             active_scanned_url: None,
             active_provider: ProviderKind::Anthropic,
             active_model_id: DEFAULT_MODEL_ID.into(),
@@ -2855,6 +2855,17 @@ impl ShaleUiState {
         )
     }
 
+    /// A window in which the stored providers, presets and preferences have arrived.
+    #[cfg(test)]
+    pub(crate) fn loaded() -> Self {
+        Self {
+            providers_loaded: true,
+            presets_loaded: true,
+            preferences_hydrated: true,
+            ..Self::default()
+        }
+    }
+
     /// Returns the currently selected assistant preset, if any.
     #[must_use]
     pub fn active_preset(&self) -> Option<&AssistantPreset> {
@@ -2927,17 +2938,18 @@ impl ShaleUiState {
         self.select_model_with_provider(None, provider, model_id);
     }
 
-    /// Selects a specific model by provider instance ID, provider kind, and model ID.
+    /// Selects a specific model by provider instance ID, provider kind, and model ID. Changes
+    /// nothing until everything is loaded, like every other choice of a model or preset.
     pub fn select_model_with_provider(
         &mut self,
         provider_id: Option<ProviderId>,
         provider: ProviderKind,
         model_id: impl Into<String>,
     ) {
-        let model_id: String = model_id.into();
-        if self.wait_for_providers(WaitingChoice::Model(provider, model_id.clone())) {
+        if !self.is_everything_loaded() {
             return;
         }
+        let model_id: String = model_id.into();
         let id = self.picked_provider_id(provider_id, provider, &model_id);
         self.set_picked_provider_id(id);
         self.active_scanned_url = self.scanned_url_of_pick(id, provider, &model_id);
@@ -2948,6 +2960,9 @@ impl ShaleUiState {
 
     /// Activates a preset by 1-based hotkey slot (`1..=9`), returning its [`PresetId`].
     pub fn select_preset_slot(&mut self, slot: u8) -> Option<PresetId> {
+        if !self.is_everything_loaded() {
+            return None;
+        }
         let preset = self
             .presets
             .iter()
@@ -2957,10 +2972,10 @@ impl ShaleUiState {
         Some(preset.id)
     }
 
-    /// Applies an [`AssistantPreset`]'s model and parameters to active UI state, or as soon as
-    /// the stored providers have arrived.
+    /// Applies an [`AssistantPreset`]'s model and parameters to active UI state. Changes nothing
+    /// until everything is loaded.
     pub fn apply_preset(&mut self, preset: &AssistantPreset) {
-        if self.wait_for_providers(WaitingChoice::Preset(preset.id)) {
+        if !self.is_everything_loaded() {
             return;
         }
         self.active_preset_id = Some(preset.id);
@@ -3650,7 +3665,6 @@ impl ShaleUiState {
                 self.configured_provider_ids = configured_provider_ids;
                 self.link_scanned_selection();
                 effect.persist_preferences = self.repair_active_provider_id();
-                self.apply_waiting_choices(&mut effect);
                 self.sync_quick_ask_model();
                 self.sync_default_arena_slots();
                 effect.sync_provider_urls = true;
@@ -3665,21 +3679,24 @@ impl ShaleUiState {
                 if !is_first_list {
                     self.note_stored_presets(&presets);
                 }
+                self.submitted_presets.retain(|p| !presets.contains(p));
                 self.presets = presets;
                 if self.active_preset_id != active_preset_id {
-                    // The first list brings the saved preset, which is no choice of another
-                    // window made after one that waits here.
-                    let waiting = std::mem::take(&mut self.waiting_choices);
                     self.forget_choices_of_previous_preset(active_preset_id);
-                    if is_first_list {
-                        self.waiting_choices = waiting;
-                    }
                 }
                 self.active_preset_id = active_preset_id;
                 effect.persist_preferences = self.repair_active_provider_id();
-                self.apply_waiting_choices(&mut effect);
                 self.sync_quick_ask_model();
                 effect.sync_model_params = true;
+            }
+            CoreEvent::PresetNotSaved { preset } => {
+                // Every window gets this event, but only one has sent the preset.
+                if let Some(index) = self.submitted_presets.iter().position(|p| *p == preset) {
+                    effect.unsaved_preset = Some(self.submitted_presets.remove(index));
+                }
+            }
+            CoreEvent::StoredDataUnreadable { data, reason } => {
+                self.note_unreadable_data(data, reason);
             }
             CoreEvent::PromptTemplatesUpdated { templates } => {
                 self.prompt_library = PromptLibrary::from_templates(templates);
@@ -3728,7 +3745,6 @@ impl ShaleUiState {
                 self.model_params = preferences.model_params;
                 effect.sync_model_params = true;
                 effect.persist_preferences = self.repair_active_provider_id();
-                self.apply_waiting_choices(&mut effect);
                 self.sync_quick_ask_model();
                 self.sync_default_arena_slots();
                 effect.apply_preferences_theme = Some((
@@ -5199,19 +5215,23 @@ impl ShaleUiState {
         self.clear_stale_quick_ask_missing_key_error();
     }
 
-    /// Explicitly selects a model inside Quick Ask and closes its inline picker.
+    /// Explicitly selects a model inside Quick Ask and closes its inline picker. Changes no
+    /// model until everything is loaded.
     pub fn select_quick_ask_model(
         &mut self,
         provider_id: Option<ProviderId>,
         provider: ProviderKind,
         model_id: impl Into<String>,
     ) {
+        self.quick_ask.model_picker_open = false;
+        if !self.is_everything_loaded() {
+            return;
+        }
         let model_id: String = model_id.into();
         self.quick_ask.provider_id = self.picked_provider_id(provider_id, provider, &model_id);
         self.quick_ask.provider = provider;
         self.quick_ask.model_id = model_id;
         self.quick_ask.custom_model_selected = true;
-        self.quick_ask.model_picker_open = false;
     }
 
     /// Returns the ordered list of selectable models for Quick Ask's inline model picker,
@@ -5527,8 +5547,11 @@ impl ShaleUiState {
     fn arena_default_options(&self) -> Vec<ModelPickerOption> {
         let mut options = self.model_picker_options();
         options.retain(|opt| {
-            self.request_provider_id(opt.provider_id, opt.provider, &opt.model_id)
-                .is_ok()
+            // While everything is loading, no card can be ruled out. Nothing is sent then.
+            matches!(
+                self.request_provider_id(opt.provider_id, opt.provider, &opt.model_id),
+                Ok(_) | Err(ProviderChoiceError::StillLoading)
+            )
         });
         options
     }
@@ -5590,13 +5613,10 @@ impl ShaleUiState {
         // Pass 3: no configured/online providers yet -> pick MIN_ARENA_COLUMNS catalog models
         // starting with the active Chat model so the user has 2 selectable slots.
         if targets.is_empty() {
-            let active_is_usable = self
-                .request_provider_id(
-                    self.active_provider_id,
-                    self.active_provider,
-                    &self.active_model_id,
-                )
-                .is_ok();
+            let active_is_usable = matches!(
+                self.active_request_provider_id(),
+                Ok(_) | Err(ProviderChoiceError::StillLoading)
+            );
             if !self.active_model_id.trim().is_empty() && active_is_usable {
                 let active_pid = self.matching_active_provider_id().or_else(|| {
                     self.card_for_model(self.active_provider, &self.active_model_id)
@@ -5751,11 +5771,12 @@ impl ShaleUiState {
 
     /// Appends a new comparison slot/column in Arena mode (up to [`MAX_ARENA_COLUMNS`]).
     ///
-    /// Returns `false` while an Arena session is actively streaming. On a completed session,
-    /// clears `arena_session` and keeps the updated `arena_slots` ready for the next Run so
-    /// backend column indices are never mutated out from under a persisted session.
+    /// Returns `false` while an Arena session is actively streaming or not everything is loaded.
+    /// On a completed session, clears `arena_session` and keeps the updated `arena_slots` ready
+    /// for the next Run so backend column indices are never mutated out from under a
+    /// persisted session.
     pub fn add_arena_slot(&mut self) -> bool {
-        if self.is_arena_streaming() {
+        if self.is_arena_streaming() || !self.is_everything_loaded() {
             return false;
         }
         let mut slots = self.resolved_arena_targets();
@@ -5773,11 +5794,12 @@ impl ShaleUiState {
 
     /// Removes the Arena slot/column at `idx`, enforcing at least [`MIN_ARENA_COLUMNS`] columns.
     ///
-    /// Returns `false` while an Arena session is actively streaming. On a completed session,
-    /// clears `arena_session` and keeps the updated `arena_slots` ready for the next Run so
-    /// backend `PickArenaWinner` / stream column indices can never desynchronize.
+    /// Returns `false` while an Arena session is actively streaming or not everything is loaded.
+    /// On a completed session, clears `arena_session` and keeps the updated `arena_slots` ready
+    /// for the next Run so backend `PickArenaWinner` / stream column indices can never
+    /// desynchronize.
     pub fn remove_arena_slot(&mut self, idx: usize) -> bool {
-        if self.is_arena_streaming() {
+        if self.is_arena_streaming() || !self.is_everything_loaded() {
             return false;
         }
         let mut slots = self.resolved_arena_targets();
@@ -5793,7 +5815,7 @@ impl ShaleUiState {
     }
 
     /// Sets the model for Arena slot/column `idx` (works both before and after running a session,
-    /// but is blocked while an Arena session is actively streaming).
+    /// but is blocked while an Arena session is actively streaming or not everything is loaded).
     pub fn set_arena_slot_model(
         &mut self,
         idx: usize,
@@ -5801,7 +5823,7 @@ impl ShaleUiState {
         provider: ProviderKind,
         model_id: impl Into<String>,
     ) -> bool {
-        if self.is_arena_streaming() {
+        if self.is_arena_streaming() || !self.is_everything_loaded() {
             return false;
         }
         let model_id: String = model_id.into();
@@ -7563,6 +7585,8 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
             ProviderKind::Google,
         ],
         providers_loaded: true,
+        presets_loaded: true,
+        preferences_hydrated: true,
         presets,
         active_preset_id: rust_preset_id,
         mcp_servers,
@@ -8268,7 +8292,7 @@ mod tests {
 
     #[test]
     fn quick_ask_defaults_to_active_model_or_first_configured_provider() {
-        let mut state = ShaleUiState::default();
+        let mut state = ShaleUiState::loaded();
         assert_ne!(state.quick_ask.model_id, "gpt-4.1-mini");
         assert_eq!(state.quick_ask.provider, state.active_provider);
         assert_eq!(state.quick_ask.model_id, state.active_model_id);
@@ -8311,7 +8335,7 @@ mod tests {
 
     #[test]
     fn quick_ask_allows_keyless_openai_compatible_endpoint_with_base_url() {
-        let mut state = ShaleUiState::default();
+        let mut state = ShaleUiState::loaded();
         // Default blank OpenAiCompatible (empty base_url, no key) is not ready.
         let blank_compat_id = state
             .providers
@@ -8358,7 +8382,7 @@ mod tests {
 
     #[test]
     fn quick_ask_syncs_after_models_updated_then_local_runtimes_discovered() {
-        let mut state = ShaleUiState::default();
+        let mut state = ShaleUiState::loaded();
         let ollama_id = state
             .providers
             .iter()
@@ -8418,7 +8442,7 @@ mod tests {
 
     #[test]
     fn quick_ask_clears_stale_missing_key_error_on_providers_updated_but_preserves_other_errors() {
-        let mut state = ShaleUiState::default();
+        let mut state = ShaleUiState::loaded();
         // User explicitly picked OpenAI in Quick Ask while it has no key.
         state.select_quick_ask_model(None, ProviderKind::OpenAi, "gpt-4.1");
         assert!(state.is_quick_ask_provider_missing_key());
@@ -8742,10 +8766,7 @@ mod tests {
 
     #[test]
     fn select_preset_slot_supports_slots_6_through_9() {
-        let mut state = ShaleUiState {
-            providers_loaded: true,
-            ..ShaleUiState::default()
-        };
+        let mut state = ShaleUiState::loaded();
         let mut ids = Vec::new();
         for slot in 6..=9u8 {
             let id = PresetId::new();
@@ -8992,7 +9013,7 @@ mod tests {
 
     #[test]
     fn arena_slot_add_remove_and_model_selection_enforce_bounds() {
-        let mut state = ShaleUiState::default();
+        let mut state = ShaleUiState::loaded();
         let anthropic_id = state
             .providers
             .iter()
@@ -9053,7 +9074,7 @@ mod tests {
 
     #[test]
     fn model_picker_and_arena_defaults_treat_online_openai_compatible_runtime_as_ready() {
-        let mut state = ShaleUiState::default();
+        let mut state = ShaleUiState::loaded();
         // Default blank OpenAI-Compatible config exists (empty base_url, no key).
         let blank_compat_id = state
             .providers
@@ -9160,7 +9181,7 @@ mod tests {
 
     #[test]
     fn arena_slot_mutations_are_blocked_while_streaming_and_reset_completed_session_cleanly() {
-        let mut state = ShaleUiState::default();
+        let mut state = ShaleUiState::loaded();
         let columns = vec![
             ArenaColumn::new(
                 ProviderKind::Anthropic,
@@ -9670,7 +9691,7 @@ mod tests {
 
     #[test]
     fn arena_text_cache_reuses_arc_buffers_across_reads_and_single_column_deltas() {
-        let mut state = ShaleUiState::default();
+        let mut state = ShaleUiState::loaded();
         let cols = vec![
             ArenaColumn::new(ProviderKind::OpenAi, "gpt-4.1", ModelParams::default()),
             ArenaColumn::new(
