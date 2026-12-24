@@ -17,6 +17,10 @@ const SYNTHETIC_CALL_PREFIX: &str = "shale_call_";
 /// writes short exponents in full (`1e15` becomes `1000000000000000.0`).
 const MAX_REENCODING_GROWTH: usize = 5;
 
+/// Start of what the driver adds to the error of a stream that ended early,
+/// before any output.
+const NO_REPLY_EXPLANATION: &str = ". No reply had arrived yet.";
+
 /// Decodes `events` for `kind`, checks all invariants, and returns the parts
 /// or the error text.
 pub fn check_stream(kind: ProviderKind, events: &[SseEvent]) -> Result<Vec<StreamPart>, String> {
@@ -62,10 +66,11 @@ pub fn check_stream(kind: ProviderKind, events: &[SseEvent]) -> Result<Vec<Strea
             );
         }
         Err(error) => {
-            assert_eq!(
-                Some(error),
-                single_error.as_ref(),
-                "{kind:?}: driver and decoder report different errors"
+            // The driver adds an explanation if the stream broke off early.
+            let explanation = single_error.as_ref().and_then(|e| e.strip_prefix(error));
+            assert!(
+                explanation.is_some_and(|e| e.is_empty() || e.starts_with(NO_REPLY_EXPLANATION)),
+                "{kind:?}: driver and decoder report different errors: {single_error:?}, {error:?}"
             );
             assert!(
                 !single_parts
@@ -105,6 +110,15 @@ fn check_parts(kind: ProviderKind, parts: &[StreamPart]) {
             StreamPart::Text(text) | StreamPart::Reasoning(text) => {
                 assert!(!text.is_empty(), "{kind:?}: empty text part");
             }
+            StreamPart::TextWasReasoning => assert!(
+                !parts[..position].iter().any(|p| matches!(
+                    p,
+                    StreamPart::TextWasReasoning
+                        | StreamPart::Reasoning(_)
+                        | StreamPart::ToolCall { .. }
+                )),
+                "{kind:?}: TextWasReasoning is repeated or late"
+            ),
             StreamPart::ToolCall {
                 provider_call_id,
                 arguments,

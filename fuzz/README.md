@@ -63,7 +63,7 @@ cargo test --manifest-path fuzz/Cargo.toml --locked --no-default-features
 
 ## Dependencies
 
-`fuzz/Cargo.lock` is committed and starts from the versions in the root `Cargo.lock`, so a fuzz run exercises the dependency versions that Shale ships. After changing dependencies in the root workspace, refresh it and commit the result:
+`fuzz/Cargo.lock` is committed and starts from the versions in the root `Cargo.lock`, so a fuzz run exercises the dependency versions that Shale ships. Dependabot updates the two lockfiles separately, so they can drift apart in between. The weekly fuzz workflow fails when they do. After changing dependencies in the root workspace, or when that check fails, refresh the lockfile and commit the result:
 
 ```bash
 cp Cargo.lock fuzz/Cargo.lock

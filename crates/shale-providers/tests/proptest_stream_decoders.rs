@@ -40,6 +40,16 @@ fn tool_calls(parts: &[StreamPart]) -> Vec<(String, String, Value)> {
         .collect()
 }
 
+fn visible_text(parts: &[StreamPart]) -> String {
+    parts
+        .iter()
+        .filter_map(|part| match part {
+            StreamPart::Text(text) => Some(text.as_str()),
+            _ => None,
+        })
+        .collect()
+}
+
 fn openai_tool_delta(call: Value) -> Value {
     json!({ "choices": [{ "delta": { "tool_calls": [call] } }] })
 }
@@ -152,6 +162,7 @@ fn openai_event() -> impl Strategy<Value = String> {
         2 => prop_oneof![
             Just("<think>".to_owned()),
             Just("</think>".to_owned()),
+            Just("Done.</think>\n".to_owned()),
             ".{0,8}",
         ]
         .prop_map(|t| json!({ "choices": [{ "delta": { "content": t } }] }).to_string()),
@@ -418,6 +429,44 @@ proptest! {
             .map(|(c, planned)| (format!("toolu_{c}"), "tool".to_owned(), planned.arguments.clone()))
             .collect();
         prop_assert_eq!(tool_calls(&parts), expected);
+    }
+
+    /// Reasoning that ends with a lone `</think>` is reported as reasoning,
+    /// wherever the server splits the text, before an answer and before a call.
+    #[test]
+    fn text_before_a_lone_close_tag_becomes_reasoning(
+        reasoning in "[a-z]{1,12}( [a-z]{1,12}){0,4}",
+        answer in "[a-z]{1,12}",
+        ends_in_call in any::<bool>(),
+        size in 1usize..12,
+    ) {
+        let reasoning = format!("{reasoning}.");
+        let mut content = format!("{reasoning}</think>");
+        if !ends_in_call {
+            content.push('\n');
+            content.push_str(&answer);
+        }
+        let mut events: Vec<Value> = content
+            .as_bytes()
+            .chunks(size)
+            .map(|piece| {
+                let piece = std::str::from_utf8(piece).expect("ASCII");
+                json!({ "choices": [{ "delta": { "content": piece } }] })
+            })
+            .collect();
+        if ends_in_call {
+            events.push(openai_tool_delta(json!({ "index": 0, "function": { "name": "tool" } })));
+        }
+        events.push(openai_finish("stop"));
+
+        let parts =
+            check_stream(ProviderKind::OpenAiCompatible, &json_events(&events)).expect("decodes");
+        let moved = parts.iter().position(|p| *p == StreamPart::TextWasReasoning);
+        prop_assert!(moved.is_some(), "{:?}", parts);
+        let (before, after) = parts.split_at(moved.unwrap_or_default());
+        prop_assert_eq!(visible_text(before), reasoning);
+        prop_assert_eq!(visible_text(after), if ends_in_call { String::new() } else { answer });
+        prop_assert_eq!(tool_calls(&parts).len(), usize::from(ends_in_call));
     }
 
     /// Arguments cut off by the output limit are never repaired into an object.

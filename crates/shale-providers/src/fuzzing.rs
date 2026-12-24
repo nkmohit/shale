@@ -6,15 +6,22 @@
 //! connection or credentials.
 
 use std::collections::VecDeque;
+use std::sync::{Arc, OnceLock};
 use std::time::Duration;
 
 use bytes::Bytes;
 use futures::StreamExt;
+use reqwest::dns::{Name, Resolve, Resolving};
+use reqwest::header::HeaderMap;
+use serde_json::Value;
 use shale_core::provider::ProviderKind;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::ProviderError;
-use crate::http::{Flow, SseDecoder, drive_sse};
+use crate::http::{
+    DnsPolicy, Flow, HardenedClient, MAX_TRANSIENT_RETRIES, ResponseBody, SseDecoder,
+    StreamRequest, build_provider_clients, drive_body,
+};
 use crate::sse::SseEvent;
 use crate::traits::{PartStream, StreamPart};
 use crate::{anthropic, gemini, openai};
@@ -69,16 +76,19 @@ pub fn fuzz_drive_stream(
     chunks: Vec<Vec<u8>>,
 ) -> (Vec<StreamPart>, Option<ProviderError>) {
     let mut stream = match kind {
-        ProviderKind::Anthropic => drive(anthropic::sse_decoder_for_fuzzing(), chunks, kind),
-        ProviderKind::Google => drive(gemini::sse_decoder_for_fuzzing(), chunks, kind),
+        ProviderKind::Anthropic => drive(anthropic::sse_decoder_for_fuzzing, chunks, kind),
+        ProviderKind::Google => drive(gemini::sse_decoder_for_fuzzing, chunks, kind),
         ProviderKind::OpenAi
         | ProviderKind::OpenRouter
         | ProviderKind::OpenAiCompatible
         | ProviderKind::Ollama
-        | ProviderKind::LmStudio => drive(openai::sse_decoder_for_fuzzing(kind), chunks, kind),
+        | ProviderKind::LmStudio => {
+            drive(move || openai::sse_decoder_for_fuzzing(kind), chunks, kind)
+        }
     };
 
-    // The driver arms an idle timeout for every read, so it needs a timer.
+    // The driver arms an idle timeout for every read, so it needs a timer. The
+    // runtime has no I/O driver, so nothing on it can use a socket.
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_time()
         .build()
@@ -102,13 +112,129 @@ pub fn fuzz_drive_stream(
     })
 }
 
-fn drive<D: SseDecoder>(decoder: D, chunks: Vec<Vec<u8>>, kind: ProviderKind) -> PartStream {
+fn drive<D: SseDecoder>(
+    new_decoder: impl Fn() -> D + Send + 'static,
+    chunks: Vec<Vec<u8>>,
+    kind: ProviderKind,
+) -> PartStream {
     let bytes = futures::stream::iter(chunks.into_iter().map(|c| Ok(Bytes::from(c))));
-    drive_sse(
-        Box::pin(bytes),
-        decoder,
+    let body = ResponseBody {
+        bytes: Box::pin(bytes),
+        media_type: Some("text/event-stream".to_owned()),
+    };
+    // With retries left, the driver would wait and then report the failed
+    // resend instead of the error in the stream. `offline_request` keeps this
+    // safe even if that changes.
+    let request = offline_request(kind, MAX_TRANSIENT_RETRIES);
+    drive_body(
+        body,
+        request,
+        new_decoder,
         CancellationToken::new(),
         Duration::from_secs(60),
-        kind.display_name(),
     )
+}
+
+/// The request that the driver would send again after a transient error.
+///
+/// It cannot open a connection, however many retries are left: its client has no
+/// proxy, follows no redirects and refuses to resolve any host name. It carries
+/// no key.
+fn offline_request(kind: ProviderKind, attempts: u32) -> StreamRequest {
+    StreamRequest {
+        client: offline_client(),
+        // RFC 2606 reserves `.invalid`, so this name exists nowhere either.
+        url: "https://fuzzing.invalid/".to_owned(),
+        headers: HeaderMap::new(),
+        body: Value::Null,
+        label: kind.display_name(),
+        secret: None,
+        attempts,
+        header_timeout: Duration::from_secs(1),
+    }
+}
+
+/// Resolver that refuses every host name without asking the system.
+struct RefusingResolver;
+
+impl Resolve for RefusingResolver {
+    fn resolve(&self, _name: Name) -> Resolving {
+        Box::pin(async { Err(OFFLINE_ERROR.into()) })
+    }
+}
+
+const OFFLINE_ERROR: &str = "stream fuzzing never opens a connection";
+
+fn offline_client() -> HardenedClient {
+    // Building a client is slow compared to decoding one fuzz input.
+    static CLIENT: OnceLock<HardenedClient> = OnceLock::new();
+    CLIENT
+        .get_or_init(|| {
+            let (client, _) = build_provider_clients(
+                true,
+                None,
+                DnsPolicy::PublicOnly,
+                Some(Arc::new(RefusingResolver)),
+            )
+            .expect("HTTP client without a network for stream fuzzing");
+            client
+        })
+        .clone()
+}
+
+#[cfg(test)]
+mod tests {
+    use std::error::Error;
+
+    use super::*;
+    use crate::http::HttpSendError;
+
+    /// The counter in [`drive`] is only there for speed and stable errors. With
+    /// all retries left, sending the request must still fail in the resolver.
+    #[tokio::test]
+    async fn offline_request_cannot_open_a_connection() {
+        let request = offline_request(ProviderKind::OpenAiCompatible, 0);
+        let result = request.client.post(&request.url).send().await;
+        let Err(HttpSendError::Transport(error)) = result else {
+            panic!("the offline client must refuse to connect");
+        };
+        let mut messages = vec![error.to_string()];
+        let mut source = error.source();
+        while let Some(cause) = source {
+            messages.push(cause.to_string());
+            source = cause.source();
+        }
+        assert!(
+            messages.iter().any(|m| m.contains(OFFLINE_ERROR)),
+            "{messages:?}"
+        );
+    }
+
+    /// A transient error before any output is what makes the driver send a
+    /// request again. The stream must end with that error at once.
+    #[test]
+    fn transient_error_ends_the_stream_without_a_retry() {
+        let events: [(ProviderKind, &str); 3] = [
+            (
+                ProviderKind::OpenAi,
+                r#"{"error":{"code":429,"message":"slow down"}}"#,
+            ),
+            (
+                ProviderKind::Anthropic,
+                r#"{"type":"error","error":{"type":"overloaded_error","message":"slow down"}}"#,
+            ),
+            (
+                ProviderKind::Google,
+                r#"{"error":{"code":429,"message":"slow down"}}"#,
+            ),
+        ];
+        for (kind, data) in events {
+            let (parts, error) =
+                fuzz_drive_stream(kind, vec![format!("data: {data}\n\n").into_bytes()]);
+            let error = error.expect("the server error ends the stream");
+            assert_eq!(parts, [], "{kind:?}");
+            assert!(error.is_transient(), "{kind:?}: {error}");
+            assert!(error.to_string().contains("slow down"), "{kind:?}: {error}");
+        }
+    }
 }

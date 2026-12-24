@@ -76,6 +76,20 @@ jobs:
       - name: Replay seed corpora and deterministic mutation smoke tests
         run: cargo test --manifest-path fuzz/Cargo.toml --locked --no-default-features
 
+      # Dependabot updates the root and the fuzz lockfile separately. Fuzzing is only
+      # meaningful for the versions that Shale ships, so report when they differ.
+      # Not for pull requests: a root update would then need a second one to pass.
+      - name: Compare the fuzz lockfile with the root lockfile
+        if: ${{ github.event_name != 'pull_request' }}
+        run: |
+          set -euo pipefail
+          cp Cargo.lock fuzz/Cargo.lock
+          cargo update --workspace --manifest-path fuzz/Cargo.toml
+          if ! git diff --exit-code -- fuzz/Cargo.lock; then
+            echo "::error::fuzz/Cargo.lock differs from the versions in Cargo.lock. Refresh it as fuzz/README.md describes."
+            exit 1
+          fi
+
   libfuzzer-smoke:
     name: Coverage-Guided Fuzz Smoke (nightly)
     # Too slow for pull requests, which run only the stable corpus replay above.

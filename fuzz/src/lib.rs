@@ -617,6 +617,16 @@ mod tests {
         }
     }
 
+    /// Seeds the generator of one target from its name (FNV-1a), so that adding a
+    /// target or a corpus file never changes the mutated inputs of the others.
+    fn rng_for_target(name: &str) -> XorShift64 {
+        let hash = name.bytes().fold(0xCBF2_9CE4_8422_2325_u64, |hash, byte| {
+            (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01B3)
+        });
+        // xorshift never leaves the state 0.
+        XorShift64(hash.max(1))
+    }
+
     fn mutate(seed: &[u8], rng: &mut XorShift64) -> Vec<u8> {
         let mut buf = seed.to_vec();
         let ops = 1 + rng.next_usize(4);
@@ -667,9 +677,8 @@ mod tests {
 
     #[test]
     fn replay_all_seed_corpora_and_mutated_smoke_inputs() {
-        let mut rng = XorShift64(0x5EED_CAFE_BEEF_1337);
-
         for &(name, driver) in TARGETS {
+            let mut rng = rng_for_target(name);
             let dir = corpus_dir(name);
             assert!(
                 dir.is_dir(),
@@ -768,6 +777,18 @@ mod tests {
 
         let parts = decode(ProviderKind::OpenAiCompatible, "openai_think_tags.txt").unwrap();
         assert!(parts.iter().any(|p| matches!(p, StreamPart::Reasoning(_))));
+
+        for (file, call_count) in [
+            ("openai_lone_close_think_tag.txt", 0),
+            ("openai_lone_close_think_tag_then_call.txt", 1),
+        ] {
+            let parts = decode(ProviderKind::OpenAiCompatible, file).unwrap();
+            assert!(parts.contains(&StreamPart::TextWasReasoning), "{file}");
+            assert_eq!(tool_calls(&parts).len(), call_count, "{file}");
+            // OpenAI's own models never write the tag, so it stays visible there.
+            let parts = decode(ProviderKind::OpenAi, file).unwrap();
+            assert!(!parts.contains(&StreamPart::TextWasReasoning), "{file}");
+        }
 
         let parts = decode(ProviderKind::Anthropic, "anthropic_thinking_tool_use.txt").unwrap();
         assert_eq!(tool_calls(&parts), [call("fs__read", r#"{"path":"a.rs"}"#)]);
