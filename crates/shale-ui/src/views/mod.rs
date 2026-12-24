@@ -9,6 +9,7 @@ pub mod damaged_database;
 mod delete_confirm;
 mod empty_state;
 mod inspector;
+mod knowledge;
 mod mcp_context;
 pub mod overlays;
 pub(crate) mod quick_ask;

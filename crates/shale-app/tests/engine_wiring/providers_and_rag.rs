@@ -842,3 +842,202 @@ async fn manual_update_checker_never_pings_on_startup_and_verifies_loopback_rele
     handle.shutdown();
     srv_task.abort();
 }
+
+#[tokio::test]
+async fn interrupted_first_index_continues_at_the_next_launch() {
+    let kb_dir = tempfile::tempdir().unwrap();
+    std::fs::write(kb_dir.path().join("a.md"), "resumed content\n").unwrap();
+    let off_dir = tempfile::tempdir().unwrap();
+    std::fs::write(off_dir.path().join("b.md"), "not wanted now\n").unwrap();
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    // Registered, but the app was closed before the first index was complete.
+    let folder = store.add_knowledge_folder("Notes", kb_dir.path()).unwrap();
+    let off = store.add_knowledge_folder("Off", off_dir.path()).unwrap();
+    store.toggle_knowledge_folder(&off.id, false).unwrap();
+
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets,
+        base_test_config(),
+    );
+    let mut states = Vec::new();
+    let mut runs = Vec::new();
+    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::KnowledgeFolderIndexed {
+            folder_id,
+            doc_count,
+            ..
+        } => {
+            runs.push((folder_id, doc_count));
+            None
+        }
+        CoreEvent::KnowledgeFoldersUpdated { folders } => {
+            let state_of = |id: &str| {
+                let folder = folders.iter().find(|f| f.id == id).unwrap();
+                folder.index_state.clone()
+            };
+            assert_eq!(state_of(&off.id), KnowledgeIndexState::Never);
+            states.push(state_of(&folder.id));
+            states.dedup();
+            // Shown as waiting only if the run does not start at once.
+            states.retain(|state| *state != KnowledgeIndexState::Queued);
+            (states.last() == Some(&KnowledgeIndexState::Ready)).then_some(())
+        }
+        _ => None,
+    })
+    .await;
+    assert_eq!(runs, [(folder.id.clone(), 1)]);
+    assert_eq!(
+        states,
+        [
+            KnowledgeIndexState::Never,
+            KnowledgeIndexState::Indexing,
+            KnowledgeIndexState::Ready
+        ]
+    );
+
+    // A folder that disappeared keeps its index, and the list says why it is old.
+    drop(kb_dir);
+    handle
+        .send(AppCommand::ReindexKnowledgeFolder {
+            folder_id: folder.id.clone(),
+        })
+        .unwrap();
+    let doc_count = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::KnowledgeFoldersUpdated { folders } => folders
+            .iter()
+            .find(|f| f.index_state == KnowledgeIndexState::Unreachable)
+            .map(|f| f.doc_count),
+        _ => None,
+    })
+    .await;
+    assert_eq!(doc_count, 1);
+    handle.shutdown();
+}
+
+/// Embedding requests that never get an answer keep the first index busy.
+#[tokio::test]
+async fn remove_and_turn_off_stop_an_index_and_a_stopped_one_waits_for_the_user() {
+    use shale_core::KnowledgeFolderSummary;
+
+    let server = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint_url = format!("http://{}/v1", server.local_addr().unwrap());
+    let (request_tx, mut request_rx) = mpsc::unbounded_channel();
+    let server_task = tokio::spawn(async move {
+        let mut open = Vec::new();
+        while let Ok((mut socket, _)) = server.accept().await {
+            read_http_request(&mut socket).await;
+            open.push(socket);
+            let _ = request_tx.send(());
+        }
+    });
+
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let prefs = AppPreferences {
+        knowledge_embeddings: shale_core::KnowledgeEmbeddingConfig {
+            enabled: true,
+            endpoint_url,
+            model: "test-model".into(),
+        },
+        ..Default::default()
+    };
+    store.set_setting_json("ui.preferences.v1", &prefs).unwrap();
+    let dirs = [tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap()];
+    let [first, second] = [("A", &dirs[0]), ("B", &dirs[1])].map(|(name, dir)| {
+        std::fs::write(dir.path().join("a.md"), "some text\n").unwrap();
+        store.add_knowledge_folder(name, dir.path()).unwrap().id
+    });
+
+    async fn wait_for_folders(
+        rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
+        is_expected: impl Fn(&[KnowledgeFolderSummary]) -> bool,
+    ) {
+        recv_until(rx, Duration::from_secs(10), |ev| match ev {
+            CoreEvent::KnowledgeFoldersUpdated { folders } => is_expected(&folders).then_some(()),
+            CoreEvent::KnowledgeFolderIndexed { .. } => panic!("no run can complete"),
+            _ => None,
+        })
+        .await;
+    }
+    let spawn_engine = || {
+        ShaleEngine::spawn_on(
+            &tokio::runtime::Handle::current(),
+            store.clone(),
+            secrets.clone(),
+            base_test_config(),
+        )
+    };
+
+    let (handle, mut rx) = spawn_engine();
+    wait_for_folders(&mut rx, |folders| {
+        folders[0].index_state == KnowledgeIndexState::Indexing
+            && folders[1].index_state == KnowledgeIndexState::Queued
+    })
+    .await;
+    request_rx.recv().await.unwrap();
+    // If the run ended the app now, the first folder would not be tried a third time.
+    let resume_tried = |id: &str| {
+        let folder = store.get_knowledge_folder(id).unwrap();
+        folder.index_report.is_some_and(|r| r.resume_tried)
+    };
+    assert!(resume_tried(&first) && !resume_tried(&second));
+
+    // Neither command waits for the run of the first folder.
+    let turn_off = AppCommand::ToggleKnowledgeFolder {
+        folder_id: second.clone(),
+        enabled: false,
+    };
+    handle.send(turn_off).unwrap();
+    wait_for_folders(&mut rx, |folders| {
+        folders[0].index_state == KnowledgeIndexState::Indexing
+            && folders[1].index_state == KnowledgeIndexState::Stopped
+            && !folders[1].enabled
+    })
+    .await;
+    let remove = |folder_id: &String| AppCommand::RemoveKnowledgeFolder {
+        folder_id: folder_id.clone(),
+    };
+    handle.send(remove(&first)).unwrap();
+    wait_for_folders(&mut rx, |folders| {
+        folders.len() == 1 && folders[0].id == second
+    })
+    .await;
+
+    // The stopped run has made room for the next one, which is then cut off by quitting.
+    let reindex = AppCommand::ReindexKnowledgeFolder {
+        folder_id: second.clone(),
+    };
+    handle.send(reindex).unwrap();
+    request_rx.recv().await.unwrap();
+    store.toggle_knowledge_folder(&second, true).unwrap();
+    handle.shutdown();
+
+    // It does not start by itself again, and can be removed.
+    let (handle, mut rx) = spawn_engine();
+    let mut states = Vec::new();
+    let mut removal_sent = false;
+    recv_until(&mut rx, Duration::from_secs(10), |ev| match ev {
+        CoreEvent::KnowledgeFoldersUpdated { folders } => {
+            let Some(folder) = folders.first() else {
+                return Some(());
+            };
+            states.push(folder.index_state.clone());
+            if !removal_sent {
+                handle.send(remove(&second)).unwrap();
+                removal_sent = true;
+            }
+            None
+        }
+        _ => None,
+    })
+    .await;
+    assert!(
+        states.iter().all(|s| *s == KnowledgeIndexState::Stopped),
+        "{states:?}"
+    );
+    handle.shutdown();
+    server_task.abort();
+}

@@ -14,9 +14,9 @@ use super::ingestion::{
 };
 use super::query::fuse_candidates;
 use super::retrieval::CandidateChunk;
-use super::{EmbedError, KnowledgeEmbedder, LineChunk, MAX_WALK_DEPTH};
+use super::{EmbedError, IndexControl, KnowledgeEmbedder, LineChunk, MAX_WALK_DEPTH};
 use crate::{MemorySecretStore, Store};
-use shale_core::{KnowledgeSkipReason, KnowledgeSkippedFile};
+use shale_core::{KnowledgeIndexState, KnowledgeSkipReason, KnowledgeSkippedFile};
 use std::path::Path;
 use std::sync::Arc;
 
@@ -94,7 +94,7 @@ fn walk_enforces_file_count_and_depth_limits() -> Result<(), Box<dyn std::error:
     for i in 0..25usize {
         fs::write(root.join(format!("file_{i:02}.txt")), "hello\n")?;
     }
-    let capped = walk_indexable_files_with_limits(&root, MAX_WALK_DEPTH, 10)?;
+    let capped = walk_indexable_files_with_limits(&root, MAX_WALK_DEPTH, 10, &|| false)?;
     assert_eq!(capped.files.len(), 10);
     // Deterministic ordering: first 10 sorted filenames.
     assert!(capped.files[0].path.ends_with("file_00.txt"));
@@ -107,7 +107,7 @@ fn walk_enforces_file_count_and_depth_limits() -> Result<(), Box<dyn std::error:
     fs::write(root.join("a/b/ok.txt"), "depth 2\n")?;
     fs::write(deep.join("too_deep.txt"), "depth 4\n")?;
 
-    let depth_capped = walk_indexable_files_with_limits(&root, 2, 100)?;
+    let depth_capped = walk_indexable_files_with_limits(&root, 2, 100, &|| false)?;
     assert!(
         depth_capped
             .files
@@ -195,14 +195,14 @@ fn walk_past_its_limit_marks_only_unvisited_directories() -> Result<(), Box<dyn 
         fs::write(root.join(sub).join("2.md"), "two\n")?;
     }
 
-    let walk = walk_indexable_files_with_limits(&root, MAX_WALK_DEPTH, 3)?;
+    let walk = walk_indexable_files_with_limits(&root, MAX_WALK_DEPTH, 3, &|| false)?;
     assert_eq!(walk.files.len(), 3);
     assert!(walk.truncated);
     assert!(!walk.is_below_unlisted_dir("a/gone.md"));
     assert!(walk.is_below_unlisted_dir("m/2.md"));
     assert!(walk.is_below_unlisted_dir("z/deep/1.md"));
 
-    let complete = walk_indexable_files_with_limits(&root, MAX_WALK_DEPTH, 6)?;
+    let complete = walk_indexable_files_with_limits(&root, MAX_WALK_DEPTH, 6, &|| false)?;
     assert_eq!(complete.files.len(), 6);
     assert!(!complete.truncated);
     assert!(!complete.is_below_unlisted_dir("z/deep/1.md"));
@@ -224,13 +224,23 @@ fn document_limit_is_reported_and_never_evicts_indexed_files()
     let store = Store::open_in_memory(Arc::new(MemorySecretStore::new()))?;
     let folder = store.add_knowledge_folder("docs", &docs)?;
 
-    let first = store.index_knowledge_folder_with_max_documents(&folder.id, None, 3)?;
+    let first = store.index_knowledge_folder_with_max_documents(
+        &folder.id,
+        None,
+        &IndexControl::default(),
+        3,
+    )?;
     assert_eq!(first.files_indexed, 3);
     assert!(!first.truncated);
     assert_eq!(first.eligible_files, 3);
 
     fs::write(docs.join("a/1.md"), "an early newcomer\n")?;
-    let second = store.index_knowledge_folder_with_max_documents(&folder.id, None, 3)?;
+    let second = store.index_knowledge_folder_with_max_documents(
+        &folder.id,
+        None,
+        &IndexControl::default(),
+        3,
+    )?;
     assert_eq!(second.files_removed, 0);
     assert_eq!(second.files_indexed, 0);
     assert!(second.truncated);
@@ -247,7 +257,12 @@ fn document_limit_is_reported_and_never_evicts_indexed_files()
 
     // A deleted file frees its slot for the newcomer.
     fs::remove_file(docs.join("z/1.md"))?;
-    let third = store.index_knowledge_folder_with_max_documents(&folder.id, None, 3)?;
+    let third = store.index_knowledge_folder_with_max_documents(
+        &folder.id,
+        None,
+        &IndexControl::default(),
+        3,
+    )?;
     assert_eq!((third.files_removed, third.files_indexed), (1, 1));
     assert!(!third.truncated);
     assert_eq!(indexed_paths(&store), ["a/1.md", "a/2.md", "a/3.md"]);
@@ -557,7 +572,7 @@ fn names_that_are_not_unicode_are_reported() -> Result<(), Box<dyn std::error::E
     )?;
     fs::create_dir(root.join(OsStr::from_bytes(b"dir\xe9")))?;
 
-    let walk = walk_indexable_files_with_limits(&root, MAX_WALK_DEPTH, 10)?;
+    let walk = walk_indexable_files_with_limits(&root, MAX_WALK_DEPTH, 10, &|| false)?;
     assert!(walk.files.is_empty());
     let mut reported = skipped(&walk.skipped);
     reported.sort_by_key(|(path, ..)| *path);
@@ -647,4 +662,320 @@ fn full_batches_stop_after_one_of_them_timed_out() {
     run.record_failure(&timed_out(), 32, Duration::from_secs(30));
     assert_eq!(embedded(&mut run), 3);
     assert_eq!(*embedder.0.lock().expect("requests"), [3, 1, 1, 1]);
+}
+
+#[test]
+fn ignore_file_with_other_capitals_does_not_stop_the_scan() -> Result<(), Box<dyn std::error::Error>>
+{
+    let dir = tempdir()?;
+    let docs = dir.path().join("docs");
+    let (store, folder_id) = store_with_indexed_folder(&docs)?;
+    fs::write(docs.join("share/.GitIgnore"), "1.md\n")?;
+    fs::write(docs.join("share/3.md"), "new\n")?;
+    let file_system_ignores_case = docs.join("share/.gitignore").exists();
+
+    let stats = store.index_knowledge_folder(&folder_id)?;
+    assert!(stats.skipped_files.is_empty(), "{:?}", stats.skipped_files);
+    assert_eq!(stats.files_indexed, 1);
+    // Like Git, the rules apply where the name opens the file.
+    let expected: &[&str] = if file_system_ignores_case {
+        &["a.md", "b.md", "share/2.md", "share/3.md"]
+    } else {
+        &["a.md", "b.md", "share/1.md", "share/2.md", "share/3.md"]
+    };
+    assert_eq!(indexed_paths(&store), expected);
+    Ok(())
+}
+
+#[test]
+fn folder_that_was_gone_before_the_run_keeps_its_index() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let (docs, away) = (dir.path().join("docs"), dir.path().join("away"));
+    let (store, folder_id) = store_with_indexed_folder(&docs)?;
+    let before = store.get_knowledge_folder(&folder_id)?;
+    fs::rename(&docs, &away)?;
+
+    let assert_kept = || -> Result<(), Box<dyn std::error::Error>> {
+        let message = store
+            .index_knowledge_folder(&folder_id)
+            .expect_err("nothing to index")
+            .to_string();
+        assert!(message.contains("not reachable"), "{message}");
+        assert_eq!(indexed_paths(&store), ALL_INDEXED);
+        let folder = store.get_knowledge_folder(&folder_id)?;
+        assert_eq!(folder.index_state(), KnowledgeIndexState::Unreachable);
+        assert_eq!(folder.doc_count, 4);
+        assert_eq!(folder.last_indexed_at, before.last_indexed_at);
+        Ok(())
+    };
+    assert_kept()?;
+    // An unmounted drive can leave its empty mount point behind.
+    fs::create_dir(&docs)?;
+    assert_kept()?;
+
+    // Another volume at the same path, recognized by its id and by the missing files.
+    let set_volume = |volume_id: u64| -> crate::StoreResult<()> {
+        let mut report = store
+            .get_knowledge_folder(&folder_id)?
+            .index_report
+            .unwrap_or_default();
+        report.volume_id = Some(volume_id);
+        report.folder_created = Some(1);
+        let json = serde_json::to_string(&report)?;
+        store.with_conn(|conn| {
+            conn.execute(
+                "UPDATE knowledge_folders SET index_report_json = ?1",
+                [json],
+            )?;
+            Ok(())
+        })
+    };
+    fs::write(docs.join("other.md"), "from another drive\n")?;
+    set_volume(u64::MAX)?;
+    assert_kept()?;
+
+    // Volume ids can change at a restart, so the files decide once they are back.
+    fs::remove_dir_all(&docs)?;
+    fs::rename(&away, &docs)?;
+    set_volume(u64::MAX)?;
+    assert_eq!(store.index_knowledge_folder(&folder_id)?.files_unchanged, 4);
+    let folder = store.get_knowledge_folder(&folder_id)?;
+    assert_eq!(folder.index_state(), KnowledgeIndexState::Ready);
+
+    // The user can always remove a folder that does not come back.
+    fs::remove_dir_all(&docs)?;
+    assert!(store.index_knowledge_folder(&folder_id).is_err());
+    assert!(store.remove_knowledge_folder(&folder_id)?);
+    assert!(indexed_paths(&store).is_empty());
+    Ok(())
+}
+
+/// A volume id can change at a restart. If all files were renamed as well, only the
+/// creation time shows that it is still the same folder.
+#[test]
+fn renamed_files_on_a_volume_with_a_new_id_are_indexed() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let docs = dir.path().join("docs");
+    let (store, folder_id) = store_with_indexed_folder(&docs)?;
+    fs::remove_dir_all(docs.join("share"))?;
+    fs::remove_file(docs.join("b.md"))?;
+    fs::rename(docs.join("a.md"), docs.join("renamed.md"))?;
+    let mut created = None;
+    store.update_index_report(&folder_id, |_, report| {
+        report.volume_id = Some(u64::MAX);
+        created = report.folder_created;
+    })?;
+    if created.is_none() {
+        return Ok(()); // This file system does not record creation times.
+    }
+    let stats = store.index_knowledge_folder(&folder_id)?;
+    assert_eq!((stats.files_indexed, stats.files_removed), (1, 4));
+    assert_eq!(indexed_paths(&store), ["renamed.md"]);
+    Ok(())
+}
+
+#[test]
+fn emptied_folder_loses_its_index_only_after_the_user_confirms()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let docs = dir.path().join("docs");
+    let (store, folder_id) = store_with_indexed_folder(&docs)?;
+    fs::remove_dir_all(docs.join("share"))?;
+    fs::remove_file(docs.join("a.md"))?;
+    fs::remove_file(docs.join("b.md"))?;
+    let state =
+        || -> crate::StoreResult<_> { Ok(store.get_knowledge_folder(&folder_id)?.index_state()) };
+
+    assert!(store.index_knowledge_folder(&folder_id).is_err());
+    assert_eq!(indexed_paths(&store), ALL_INDEXED);
+    assert_eq!(state()?, KnowledgeIndexState::Unreachable);
+
+    let confirmed = IndexControl {
+        accept_missing_files: true,
+        ..Default::default()
+    };
+    let stats = store.index_knowledge_folder_with_control(&folder_id, None, &confirmed)?;
+    assert_eq!(stats.files_removed, 4);
+    assert!(indexed_paths(&store).is_empty());
+    assert_eq!(state()?, KnowledgeIndexState::Ready);
+
+    // Confirming does not help if there is no folder at all.
+    fs::write(docs.join("a.md"), "back\n")?;
+    store.index_knowledge_folder(&folder_id)?;
+    fs::remove_dir_all(&docs)?;
+    let missing = store.index_knowledge_folder_with_control(&folder_id, None, &confirmed);
+    assert!(missing.is_err());
+    assert_eq!(indexed_paths(&store), ["a.md"]);
+    Ok(())
+}
+
+/// The first `is_cancelled` call comes right after the check for an empty folder.
+#[test]
+fn drive_that_goes_away_right_after_the_check_keeps_the_index()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let (docs, away) = (dir.path().join("docs"), dir.path().join("away"));
+    let (store, folder_id) = store_with_indexed_folder(&docs)?;
+    let unmounted = std::cell::Cell::new(false);
+    let unmount = || {
+        if !unmounted.replace(true) {
+            fs::rename(&docs, &away).unwrap();
+            fs::create_dir(&docs).unwrap();
+        }
+        false
+    };
+    let control = IndexControl {
+        is_cancelled: &unmount,
+        ..Default::default()
+    };
+    let result = store.index_knowledge_folder_with_control(&folder_id, None, &control);
+    assert!(unmounted.get());
+    assert!(result.is_err());
+    assert_eq!(indexed_paths(&store), ALL_INDEXED);
+    Ok(())
+}
+
+#[test]
+fn stopped_run_removes_nothing_and_keeps_the_counts_right() -> Result<(), Box<dyn std::error::Error>>
+{
+    let dir = tempdir()?;
+    let docs = dir.path().join("docs");
+    let (store, folder_id) = store_with_indexed_folder(&docs)?;
+    fs::remove_file(docs.join("a.md"))?;
+    for i in 0..100 {
+        fs::write(docs.join(format!("new{i:03}.md")), format!("text {i}\n"))?;
+    }
+    let calls = std::cell::Cell::new(0_usize);
+    let run_until = |stop_after: usize| {
+        calls.set(0);
+        let is_cancelled = || calls.replace(calls.get() + 1) >= stop_after;
+        let control = IndexControl {
+            is_cancelled: &is_cancelled,
+            ..Default::default()
+        };
+        store.index_knowledge_folder_with_control(&folder_id, None, &control)
+    };
+    // At the start, during the scan, and while files are read.
+    for stop_after in [0, 1, 2, 50] {
+        assert!(run_until(stop_after)?.cancelled, "{stop_after}");
+        assert_eq!(indexed_paths(&store), ALL_INDEXED);
+    }
+    // One check before the scan of 2 directories, one for each of 103 files and one after
+    // them. The next two let one batch of removals and one of new files through.
+    assert!(run_until(1 + 2 + 103 + 1 + 2)?.cancelled);
+    let folder = store.get_knowledge_folder(&folder_id)?;
+    assert_eq!(folder.doc_count, indexed_paths(&store).len() as u64);
+    assert!(folder.doc_count > 4 && folder.doc_count < 103);
+
+    assert!(!run_until(usize::MAX)?.cancelled);
+    assert_eq!(store.get_knowledge_folder(&folder_id)?.doc_count, 103);
+    Ok(())
+}
+
+#[test]
+fn first_index_that_was_cut_off_again_counts_as_stopped() -> Result<(), Box<dyn std::error::Error>>
+{
+    let dir = tempdir()?;
+    fs::write(dir.path().join("a.md"), "text\n")?;
+    let store = Store::open_in_memory(Arc::new(MemorySecretStore::new()))?;
+    let id = store.add_knowledge_folder("docs", dir.path())?.id;
+    let state = || -> crate::StoreResult<_> { Ok(store.get_knowledge_folder(&id)?.index_state()) };
+
+    store.set_first_index_resume_tried(&id, true)?;
+    assert_eq!(state()?, KnowledgeIndexState::Stopped);
+    store.set_first_index_resume_tried(&id, false)?;
+    assert_eq!(state()?, KnowledgeIndexState::Never);
+    store.set_first_index_resume_tried(&id, true)?;
+    store.index_knowledge_folder(&id)?;
+    assert_eq!(state()?, KnowledgeIndexState::Ready);
+    // Only the first index can be interrupted in this sense.
+    store.set_first_index_resume_tried(&id, true)?;
+    assert_eq!(state()?, KnowledgeIndexState::Ready);
+    // A folder that was removed in the meantime is not an error.
+    store.remove_knowledge_folder(&id)?;
+    store.set_first_index_resume_tried(&id, true)?;
+    Ok(())
+}
+
+#[test]
+fn folder_reports_its_index_state_and_size() -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    fs::write(dir.path().join("a.md"), "some text\n".repeat(500))?;
+    let store = Store::open_in_memory(Arc::new(MemorySecretStore::new()))?;
+    // Registered, but the app stopped before the first index was complete.
+    let folder = store.add_knowledge_folder("docs", dir.path())?;
+    assert_eq!(folder.index_state(), KnowledgeIndexState::Never);
+    assert_eq!(
+        store.list_knowledge_folders()?[0].index_state(),
+        KnowledgeIndexState::Never
+    );
+
+    let stats = store.index_knowledge_folder(&folder.id)?;
+    assert_eq!(stats.total_documents, 1);
+    assert_eq!(stats.total_chunks, stats.chunks_written as u64);
+    let folder = store.get_knowledge_folder(&folder.id)?;
+    assert_eq!(folder.index_state(), KnowledgeIndexState::Ready);
+    let size = folder.index_report.and_then(|r| r.storage_bytes);
+    assert!(size.is_some_and(|bytes| bytes >= 5_000), "{size:?}");
+
+    // A run without changes still knows the totals.
+    let stats = store.index_knowledge_folder(&folder.id)?;
+    assert_eq!((stats.files_indexed, stats.total_documents), (0, 1));
+    Ok(())
+}
+
+/// Older versions stored `\\?\C:\...`. Such a row must be shown and found by its normal
+/// path. The row is written by hand, so this runs on every platform.
+#[test]
+fn folders_stored_with_a_verbatim_path_are_shown_without_it()
+-> Result<(), Box<dyn std::error::Error>> {
+    let store = Store::open_in_memory(Arc::new(MemorySecretStore::new()))?;
+    store.with_conn(|conn| {
+        conn.execute_batch(
+            r"INSERT INTO knowledge_folders (id, name, root_path, enabled, doc_count, chunk_count)
+              VALUES ('old', 'Notes', '\\?\C:\Notes', 1, 1, 0);
+              INSERT INTO knowledge_documents
+                  (id, folder_id, relative_path, content_hash, byte_size, modified_unix, line_count)
+              VALUES ('doc', 'old', 'sub/a.md', 'h', 1, 1, 1);",
+        )?;
+        Ok(())
+    })?;
+    assert_eq!(store.get_knowledge_folder("old")?.root_path, r"C:\Notes");
+    assert_eq!(store.list_knowledge_folders()?[0].root_path, r"C:\Notes");
+    assert_eq!(
+        store.list_indexed_files("", 10)?[0].absolute_path,
+        r"C:\Notes\sub\a.md"
+    );
+    Ok(())
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_folders_are_stored_without_the_verbatim_prefix() -> Result<(), Box<dyn std::error::Error>>
+{
+    let dir = tempdir()?;
+    let docs = dir.path().join("docs");
+    let (store, folder_id) = store_with_indexed_folder(&docs)?;
+    let folder = store.get_knowledge_folder(&folder_id)?;
+    assert!(
+        !folder.root_path.starts_with(r"\\?\"),
+        "{}",
+        folder.root_path
+    );
+
+    // A row of an older version is found again, and its index still works.
+    let verbatim = fs::canonicalize(&docs)?.to_string_lossy().into_owned();
+    assert!(verbatim.starts_with(r"\\?\"));
+    store.with_conn(|conn| {
+        conn.execute("UPDATE knowledge_folders SET root_path = ?1", [verbatim])?;
+        Ok(())
+    })?;
+    assert_eq!(store.add_knowledge_folder("docs", &docs)?.id, folder_id);
+    assert_eq!(store.list_knowledge_folders()?.len(), 1);
+    assert_eq!(store.index_knowledge_folder(&folder_id)?.files_unchanged, 4);
+    for file in store.list_indexed_files("", 10)? {
+        assert!(!file.absolute_path.starts_with(r"\\?\"));
+        assert!(Path::new(&file.absolute_path).is_file());
+    }
+    Ok(())
 }

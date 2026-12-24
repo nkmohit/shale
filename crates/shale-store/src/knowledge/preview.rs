@@ -34,7 +34,7 @@ pub fn preview_knowledge_folder(root_path: &Path) -> StoreResult<KnowledgeFolder
             "knowledge folder root path is not a directory",
         )));
     }
-    let walk = walk_indexable_files(&canonical)?;
+    let walk = walk_indexable_files(&canonical, &|| false)?;
     if walk.files.is_empty()
         && let Some(file) = walk.skipped.first()
     {
@@ -49,7 +49,7 @@ pub fn preview_knowledge_folder(root_path: &Path) -> StoreResult<KnowledgeFolder
             .file_name()
             .map(|name| name.to_string_lossy().into_owned())
             .unwrap_or_else(|| "Knowledge Folder".into()),
-        root_path: canonical.to_string_lossy().into_owned(),
+        root_path: super::simplify_windows_path(&canonical.to_string_lossy()).into_owned(),
         file_count: walk.files.len().min(MAX_INDEXABLE_FILES),
         file_limit_reached: walk.truncated || walk.files.len() > MAX_INDEXABLE_FILES,
     })

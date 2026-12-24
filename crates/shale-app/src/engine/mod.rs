@@ -485,6 +485,12 @@ struct EngineState {
     /// Set once a failing cost summary was reported, until one succeeds again.
     cost_failure_notified: AtomicBool,
     rss_bytes: Arc<AtomicU64>,
+    /// Knowledge folders whose index waits, runs or failed in this session. The database
+    /// only knows about completed runs.
+    knowledge_index_activity: Mutex<HashMap<String, knowledge::KnowledgeIndexActivity>>,
+    /// Held from reading the folder list until it is sent, so that a list read earlier
+    /// never arrives after a newer one.
+    knowledge_folders_emit_lock: tokio::sync::Mutex<()>,
 }
 
 /// Background application engine wiring `shale-store`, `shale-providers`, and `shale-mcp`.
@@ -578,6 +584,8 @@ impl ShaleEngine {
             cost_cache: Mutex::new(None),
             cost_failure_notified: AtomicBool::new(false),
             rss_bytes: Arc::clone(&rss_bytes),
+            knowledge_index_activity: Mutex::new(HashMap::new()),
+            knowledge_folders_emit_lock: tokio::sync::Mutex::new(()),
         });
 
         // Background RSS sampler task (runs off UI thread).

@@ -458,6 +458,33 @@ pub struct KnowledgeFolderSummary {
     /// What the last completed index run left out (`None` before the first run).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub index_report: Option<KnowledgeIndexReport>,
+    #[serde(default)]
+    pub index_state: KnowledgeIndexState,
+    /// Approximate database space used by the index, once a run has measured it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_bytes: Option<u64>,
+}
+
+/// Whether a knowledge folder has a usable, current index.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "state", content = "message", rename_all = "snake_case")]
+pub enum KnowledgeIndexState {
+    /// No index run has ever completed, for example because the first was interrupted.
+    #[default]
+    Never,
+    /// The first index was stopped or cut off, and does not continue by itself.
+    Stopped,
+    /// An index run waits for another one to end.
+    Queued,
+    /// An index run is in progress.
+    Indexing,
+    /// The last index run completed.
+    Ready,
+    /// The last run did not find the folder's files at its path, for example because
+    /// its drive is disconnected. The earlier index was kept.
+    Unreachable,
+    /// The last index run since the app started failed, with the reason.
+    Failed(String),
 }
 
 /// Why an eligible file in a knowledge folder was not indexed.
@@ -557,6 +584,25 @@ pub struct KnowledgeIndexReport {
     pub eligible_files: usize,
     /// Whether the scan stopped before it had visited the whole folder.
     pub scan_incomplete: bool,
+    /// Approximate database space the folder's index used after the run (`None` in
+    /// reports of versions that did not measure it).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub storage_bytes: Option<u64>,
+    /// Volume that held the folder. Can change when the computer restarts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub volume_id: Option<u64>,
+    /// Whether a later run did not find the folder's files and changed nothing. The
+    /// other fields then still describe the last completed run.
+    #[serde(default)]
+    pub unreachable: bool,
+    /// When the folder itself was created, in nanoseconds since 1970. It tells whether
+    /// the same folder is still at the path, where the file system records it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_created: Option<u64>,
+    /// Set before an interrupted first index continues by itself, and when the user
+    /// stops one, so that it does not start by itself again. A completed run resets it.
+    #[serde(default)]
+    pub resume_tried: bool,
 }
 
 impl KnowledgeIndexReport {
@@ -1041,6 +1087,9 @@ pub enum AppCommand {
     ToggleKnowledgeFolder { folder_id: String, enabled: bool },
     /// Incrementally re-indexes an existing knowledge folder.
     ReindexKnowledgeFolder { folder_id: String },
+    /// Indexes a folder that is marked as not reachable exactly as it is now: files that
+    /// are not there lose their index, even if the folder is empty.
+    IndexKnowledgeFolderAsIs { folder_id: String },
     /// Sends one test request to a semantic embeddings endpoint and reports the
     /// vector dimensions or the error via [`CoreEvent::Notification`].
     TestKnowledgeEmbeddings { config: KnowledgeEmbeddingConfig },
@@ -1422,7 +1471,9 @@ pub enum CoreEvent {
     /// A knowledge folder finished incremental indexing.
     KnowledgeFolderIndexed {
         folder_id: String,
+        /// New or changed files written in this run.
         files_indexed: usize,
+        /// Chunks written in this run.
         chunks_indexed: usize,
         /// Chunks stored with a new semantic vector in this run.
         #[serde(default)]
@@ -1430,6 +1481,14 @@ pub enum CoreEvent {
         /// Chunks still lacking a semantic vector after this run tried to embed them.
         #[serde(default)]
         semantic_chunks_failed: usize,
+        /// Files that could not be indexed, including online-only ones.
+        files_skipped: usize,
+        /// Files taken out of the index in this run.
+        files_removed: usize,
+        /// Files in the index after this run.
+        doc_count: u64,
+        /// Chunks in the index after this run.
+        chunk_count: u64,
         elapsed_ms: u64,
     },
     /// Search backends that currently have a stored API key.

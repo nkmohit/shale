@@ -165,6 +165,33 @@ impl DirIdentity {
     }
 }
 
+/// Identifies the volume that holds `path`, to notice that another one is mounted
+/// there. `None` if it cannot be determined.
+#[cfg(not(windows))]
+pub(super) fn volume_id(path: &Path) -> Option<u64> {
+    DirIdentity::of(path).ok().map(|id| id.device)
+}
+
+/// The standard library has no stable access to the volume serial number, so the
+/// creation time of the drive or share root stands in for it. FAT volumes have none.
+#[cfg(windows)]
+pub(super) fn volume_id(path: &Path) -> Option<u64> {
+    let volume_root = path.ancestors().last()?;
+    DirIdentity::of(volume_root).ok().map(|id| id.file)
+}
+
+/// Creation time of a folder in nanoseconds since 1970, or `None` if the file system
+/// does not record it. FAT volumes report a fixed date around 1980 for their root,
+/// which would make all of them look like the same folder.
+pub(super) fn folder_created(path: &Path) -> Option<u64> {
+    const START_OF_1981: std::time::Duration = std::time::Duration::from_secs(347_155_200);
+    let created = fs::symlink_metadata(path).ok()?.created().ok()?;
+    let since_epoch = created.duration_since(std::time::UNIX_EPOCH).ok()?;
+    (since_epoch >= START_OF_1981)
+        .then(|| u64::try_from(since_epoch.as_nanos()).ok())
+        .flatten()
+}
+
 pub(super) struct ExistingDoc {
     pub(super) id: String,
     pub(super) content_hash: String,
@@ -197,14 +224,19 @@ pub(super) struct PreparedChunk {
     pub(super) semantic_model: Option<String>,
 }
 
-pub(super) fn walk_indexable_files(root: &Path) -> StoreResult<FolderWalk> {
-    walk_indexable_files_with_limits(root, MAX_WALK_DEPTH, MAX_WALK_FILES)
+/// Lists the files to index. The result is incomplete if `is_cancelled` returned `true`.
+pub(super) fn walk_indexable_files(
+    root: &Path,
+    is_cancelled: &dyn Fn() -> bool,
+) -> StoreResult<FolderWalk> {
+    walk_indexable_files_with_limits(root, MAX_WALK_DEPTH, MAX_WALK_FILES, is_cancelled)
 }
 
 pub(super) fn walk_indexable_files_with_limits(
     root: &Path,
     max_depth: usize,
     max_files: usize,
+    is_cancelled: &dyn Fn() -> bool,
 ) -> StoreResult<FolderWalk> {
     let mut stack: Vec<(PathBuf, usize, Rc<Vec<IgnoreRule>>)> =
         vec![(root.to_path_buf(), 0, Rc::new(Vec::new()))];
@@ -212,6 +244,9 @@ pub(super) fn walk_indexable_files_with_limits(
     let mut dirs_visited: usize = 0;
 
     while let Some((dir, depth, inherited_rules)) = stack.pop() {
+        if is_cancelled() {
+            break;
+        }
         if walk.files.len() >= max_files || dirs_visited >= MAX_WALK_DIRS {
             walk.truncated = true;
             for (unvisited, _, _) in stack.iter().chain([&(dir, depth, inherited_rules)]) {
@@ -670,7 +705,7 @@ pub(super) fn load_scoped_ignore_rules(
 ) -> Result<Rc<Vec<IgnoreRule>>, &'static str> {
     let mut loaded: Option<Vec<IgnoreRule>> = None;
     for ignore_name in [".gitignore", ".shaleignore"] {
-        let ignore_path = dir.join(ignore_name);
+        let ignore_path = on_disk_path(dir, ignore_name);
         let bytes =
             match read_file_safely_within_root(canonical_root, &ignore_path, MAX_IGNORE_FILE_BYTES)
             {
@@ -696,6 +731,28 @@ pub(super) fn load_scoped_ignore_rules(
         Some(rules) => Rc::new(rules),
         None => Rc::clone(inherited),
     })
+}
+
+/// Path of the file that `name` opens in the canonical directory `dir`, spelled as on
+/// disk. A file system that ignores case also opens `.GitIgnore` as `.gitignore`, and
+/// the safe reader rejects any path that is not in its canonical spelling.
+fn on_disk_path(dir: &Path, name: &str) -> PathBuf {
+    let path = dir.join(name);
+    let is_symlink = fs::symlink_metadata(&path).is_ok_and(|meta| meta.file_type().is_symlink());
+    if is_symlink {
+        return path;
+    }
+    match fs::canonicalize(&path) {
+        Ok(canonical)
+            if canonical.parent() == Some(dir)
+                && canonical
+                    .file_name()
+                    .is_some_and(|on_disk| on_disk.eq_ignore_ascii_case(name)) =>
+        {
+            canonical
+        }
+        _ => path,
+    }
 }
 
 pub(super) fn parse_ignore_rules(base_dir: &str, content: &str, out: &mut Vec<IgnoreRule>) {
