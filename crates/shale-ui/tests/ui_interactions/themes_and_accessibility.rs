@@ -1659,6 +1659,11 @@ fn issue_365_settings_switches_expose_accessible_names_and_keyboard_state(cx: &m
                 view.read(cx).state().show_timestamps,
             ),
             (
+                "general-restore-last-chat",
+                "Reopen last chat at launch",
+                view.read(cx).state().restore_last_conversation,
+            ),
+            (
                 "general-system-notifications",
                 "System notifications",
                 view.read(cx).state().system_notifications,
