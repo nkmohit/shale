@@ -50,7 +50,7 @@ use crate::embedded_document::{
     render_document, render_partial_edit,
 };
 use crate::error::{StoreError, StoreResult};
-use crate::importers::common::{MAX_MODEL_NAME_BYTES, truncate_title};
+use crate::importers::common::{MAX_MODEL_NAME_BYTES, is_raw_value_key, truncate_title};
 use crate::importers::quoted_title;
 use crate::repo::{
     conversation_exists_tx, insert_branch_choices_tx, insert_conversation_tx, insert_message_tx,
@@ -575,6 +575,13 @@ impl<'de> Visitor<'de> for BoundedValueVisitor<'_> {
         let mut out = serde_json::Map::new();
         while let Some(key) = map.next_key::<String>()? {
             self.budget.take_bytes(key.len())?;
+            if is_raw_value_key(&key) {
+                // Kept as an ordinary key here, but expanded without limits when a part of
+                // the conversation is read as a value again.
+                return Err(self
+                    .budget
+                    .exceed("conversation uses a reserved JSON key".to_owned()));
+            }
             let val = map.next_value_seed(BoundedValueSeed {
                 depth: self.depth + 1,
                 budget: self.budget,

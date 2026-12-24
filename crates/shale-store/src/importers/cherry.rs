@@ -13,12 +13,13 @@ use super::attachments::{
     is_media_part, listed_media, media_attachments, placeholder_if_empty, split_media_parts,
 };
 use super::common::{
-    ParsedBody, ParsedConversation, ParsedMessage, extract_content_and_reasoning,
-    extract_model_name, extract_str, infer_provider, parse_role, parse_timestamp,
+    JsonLimits, ParsedBody, ParsedConversation, ParsedMessage, check_json_limits,
+    extract_content_and_reasoning, extract_model_name, extract_str, infer_provider, parse_role,
+    parse_timestamp,
 };
 use super::raw_json::{RawFields, list_items, object_fields, parse_part, parse_root};
 use super::reasoning::separate_inline_reasoning;
-use super::types::{ImportReport, ImportSourceFormat};
+use super::types::{ImportReport, ImportSourceFormat, MAX_IMPORT_JSON_DEPTH};
 
 /// Rows of the `message_blocks` table. They stay text until a message refers to them.
 #[derive(Default)]
@@ -374,13 +375,19 @@ fn extract_cherry_localstorage_topic_names(
 
 fn topic_names_from_snapshot(snapshot: &str) -> HashMap<String, String> {
     let mut names = HashMap::new();
-    let Ok(Value::Object(persist)) = serde_json::from_str::<Value>(snapshot) else {
+    // The check of the whole file does not look into strings.
+    let parse = |text: &str| {
+        let limits = JsonLimits::other_apps(MAX_IMPORT_JSON_DEPTH);
+        check_json_limits(text.as_bytes(), &limits).ok()?;
+        serde_json::from_str::<Value>(text).ok()
+    };
+    let Some(Value::Object(persist)) = parse(snapshot) else {
         return names;
     };
     let Some(assistants_raw) = persist.get("assistants").and_then(Value::as_str) else {
         return names;
     };
-    let Ok(Value::Object(assistants_obj)) = serde_json::from_str::<Value>(assistants_raw) else {
+    let Some(Value::Object(assistants_obj)) = parse(assistants_raw) else {
         return names;
     };
     if let Some(assistants) = assistants_obj.get("assistants").and_then(Value::as_array) {

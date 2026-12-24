@@ -128,3 +128,79 @@ fn damage_in_a_late_entry_saves_nothing() {
         assert_eq!(store.count_messages().unwrap(), 1);
     }
 }
+
+/// The key by which `serde_json` marks JSON that it keeps as text, plain and escaped.
+const RAW_VALUE_KEYS: [&str; 2] = [
+    "$serde_json::private::RawValue",
+    r"\u0024serde_json::private::Raw\u0056alue",
+];
+
+#[test]
+fn the_reserved_key_of_the_parser_is_refused() {
+    for key in RAW_VALUE_KEYS {
+        let hidden = format!(r#"{{"{key}" : "[[0],[0]]"}}"#);
+        let claude = format!(
+            r#"[{{"uuid": "c", "name": "A", "extra": {hidden},
+                "chat_messages": [{{"sender": "human", "text": "Hi"}}]}}]"#
+        );
+        let store = mem_store();
+        let result = store.import_auto(claude.as_str(), ImportOptions::default());
+        assert!(matches!(result, Err(StoreError::Import(_))), "{key}");
+        assert_eq!(store.count_messages().unwrap(), 0);
+
+        // Only the chat that has it is left out of a ChatGPT export.
+        let chat = |id: &str, metadata: &str| {
+            format!(
+                r#"{{"id": "{id}", "conversation_id": "{id}", "title": "{id}", "create_time": 1.0,
+                    "current_node": "n", "mapping": {{"n": {{"id": "n", "parent": null,
+                    "children": [], "message": {{"id": "n", "author": {{"role": "user"}},
+                    "create_time": 1.0, "metadata": {metadata},
+                    "content": {{"content_type": "text", "parts": ["Hi"]}}}}}}}}}}"#
+            )
+        };
+        let chatgpt = format!("[{},{}]", chat("bad", &hidden), chat("good", "{}"));
+        assert_eq!(titles(&chatgpt), ["good"], "{key}");
+    }
+}
+
+#[test]
+fn json_inside_strings_of_a_cherry_studio_backup_is_checked_too() {
+    let import = |snapshot: String| {
+        let export = json!({
+            "localStorage": { "persist:cherry-studio": snapshot },
+            "indexedDB": {
+                "topics": [{ "id": "t1", "messages": [
+                    { "id": "m1", "role": "user", "blocks": ["b1"] }
+                ] }],
+                "message_blocks": [{ "id": "b1", "type": "main_text", "content": "Hi" }]
+            }
+        });
+        titles(&export.to_string())
+    };
+    let assistants = r#"{"assistants": [{"topics": [{"id": "t1", "name": "Stored"}]}]}"#;
+    let snapshot = |extra: &str, assistants: &str| {
+        format!(
+            r#"{{{extra} "assistants": {}}}"#,
+            serde_json::to_string(assistants).unwrap()
+        )
+    };
+    assert_eq!(import(snapshot("", assistants)), ["Stored"]);
+    for key in RAW_VALUE_KEYS {
+        let hidden = format!(r#""x": {{"{key}": "[0]"}},"#);
+        // The chat is imported without the name that this part holds.
+        assert_ne!(import(snapshot(&hidden, assistants)), ["Stored"], "{key}");
+        let inner = assistants.replacen('{', &format!("{{{hidden}"), 1);
+        assert_ne!(import(snapshot("", &inner)), ["Stored"], "{key}");
+    }
+}
+
+#[test]
+fn a_message_whose_text_is_the_reserved_key_is_imported() {
+    for key in RAW_VALUE_KEYS {
+        let claude = format!(
+            r#"[{{"uuid": "c", "name": "Kept",
+                "chat_messages": [{{"sender": "human", "text": "{key}"}}]}}]"#
+        );
+        assert_eq!(titles(&claude), ["Kept"]);
+    }
+}

@@ -1060,6 +1060,7 @@ mod tests {
             max_depth: 2,
             max_structure: 9,
             max_string_bytes: 6,
+            refuse_raw_value_key: true,
         };
         let check = |json: &str| check_json_limits(json.as_bytes(), &limits);
         assert!(check(r#"[["[,[,\""],0]"#).is_ok());
