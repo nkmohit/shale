@@ -1633,8 +1633,8 @@ fn issue_365_settings_switches_expose_accessible_names_and_keyboard_state(cx: &m
         let general_switches = window.find_all_by_role(gpui_kit::Role::Switch);
         assert_eq!(
             general_switches.len(),
-            4,
-            "expected all 4 Settings -> General switches to be observed"
+            5,
+            "expected all 5 Settings -> General switches to be observed"
         );
         assert_all_controls_have_distinct_names(
             &general_switches,
