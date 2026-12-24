@@ -270,11 +270,13 @@ impl ShaleUiState {
         if self.activity.conversations.is_empty() {
             return None;
         }
-        self.conversations
-            .iter()
-            // Pinned conversations are listed outside their folder.
-            .filter(|c| c.folder_id == Some(folder_id) && !c.pinned)
-            .filter_map(|c| self.conversation_mark(c.id))
+        self.activity
+            .conversations
+            .keys()
+            .copied()
+            .chain(self.active_conversation_id())
+            .filter(|id| self.is_listed_in_folder(*id, folder_id))
+            .filter_map(|id| self.conversation_mark(id))
             .max()
     }
 

@@ -2118,6 +2118,8 @@ struct SidebarCache {
     matched_conversation_count: usize,
     /// Rows that the arrow keys visit, in display order, with their index in `rows`.
     focus_targets: Vec<(SidebarFocusTarget, usize)>,
+    /// Folder of each conversation that is listed in one. Pinned ones are listed outside.
+    folder_by_conversation: HashMap<ConversationId, FolderId>,
     rebuild_count: u64,
 }
 
@@ -2269,6 +2271,12 @@ impl SidebarCache {
         self.visible_conversation_ids = visible_ids;
         self.matched_conversation_count = matched_conversation_count;
         self.focus_targets = focus_targets;
+        self.folder_by_conversation = state
+            .conversations
+            .iter()
+            .filter(|conv| !conv.pinned)
+            .filter_map(|conv| Some((conv.id, conv.folder_id?)))
+            .collect();
         self.rebuild_count = self.rebuild_count.saturating_add(1);
     }
 }
@@ -2803,7 +2811,8 @@ pub struct ShaleUiState {
     pub standalone_quick_ask: bool,
     pub local_ollama_detected: bool,
     pub secret_store_volatile: bool,
-    /// First messages waiting for their conversation to be created, matched by `request_id`.
+    /// First messages whose conversation is being created, matched by `request_id`. The engine
+    /// has them already. They are kept to give the text back if the create fails.
     pub pending_sends: Vec<PendingSend>,
     /// First messages whose create failed, kept until the user restores or discards them.
     pub failed_sends: Vec<PendingSend>,
@@ -3430,6 +3439,12 @@ impl ShaleUiState {
     pub fn sidebar_display_rows(&self) -> Arc<Vec<SidebarDisplayRow>> {
         self.ensure_sidebar_cache();
         Arc::clone(&self.sidebar_cache.borrow().rows)
+    }
+
+    /// Whether the sidebar lists the conversation in this folder.
+    pub(crate) fn is_listed_in_folder(&self, id: ConversationId, folder_id: FolderId) -> bool {
+        self.ensure_sidebar_cache();
+        self.sidebar_cache.borrow().folder_by_conversation.get(&id) == Some(&folder_id)
     }
 
     /// Returns why the sidebar lists no conversations, or `None` when it has some to show.
@@ -4642,8 +4657,8 @@ impl ShaleUiState {
                         return effect;
                     }
                 }
-                // Never flush `pending_sends` on generic `ConversationLoaded`; only the
-                // correlated `ConversationCreated` for this window's create request may dispatch it.
+                // Keep `pending_sends` on a generic `ConversationLoaded`. Only the matching
+                // `ConversationCreated` or `ConversationCreateFailed` answers one.
                 self.apply_loaded_conversation_tree(*tree, &mut effect);
             }
             CoreEvent::ConversationCreated { request_id, tree } => {

@@ -732,10 +732,6 @@ impl ShaleRootView {
                 return;
             }
             let shift = ks.modifiers.shift;
-            // GPUI calls every interceptor, even after another one stopped the key.
-            if ApprovalKeyGuard::current(cx).press_is_swallowed() {
-                return;
-            }
             let _ = weak_self.update(cx, |this, cx| {
                 if this.is_prompt_var_input_focused(window, cx) {
                     if this.state.mode == AppMode::Chat && !this.has_modal_overlay_open() {
