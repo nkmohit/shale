@@ -15,8 +15,9 @@ use shale_core::{
 };
 use tokio::sync::{Notify, watch};
 
-use crate::error::{McpError, McpResult};
+use crate::error::{FailureKind, McpError, McpResult};
 use crate::http::HttpTransport;
+use crate::http_stream::BackgroundRetries;
 use crate::jsonrpc::{MAX_JSON_DEPTH, exceeds_json_depth};
 use crate::oauth::OAuthSession;
 use crate::output::{error_output, format_tool_result, truncate_utf8};
@@ -53,6 +54,18 @@ fn is_valid_tool_name(name: &str) -> bool {
         && name.len() <= MAX_TOOL_NAME_BYTES
         && !name.trim().is_empty()
         && !name.chars().any(char::is_control)
+}
+
+/// Whether an `initialize` result declares `listChanged` for any capability.
+fn advertises_list_changed(initialize_result: &Value) -> bool {
+    initialize_result
+        .get("capabilities")
+        .and_then(Value::as_object)
+        .is_some_and(|capabilities| {
+            capabilities
+                .values()
+                .any(|capability| capability.get("listChanged") == Some(&Value::Bool(true)))
+        })
 }
 
 /// Sends `notifications/cancelled` if dropped while still armed.
@@ -124,14 +137,44 @@ impl Default for ClientOptions {
 #[derive(Debug, Clone)]
 pub(crate) enum CallHealth {
     Healthy,
+    /// The server could not be reached or could not start a session. It says
+    /// nothing about how a running server behaves, so it never disconnects it.
+    Unavailable(String),
     TransientFailure(String),
     FatalFailure(String),
+}
+
+impl CallHealth {
+    /// Classifies a failed request.
+    pub(crate) fn of_error(err: &McpError) -> Self {
+        let reason = err.to_string();
+        match err {
+            McpError::Closed(_) | McpError::Unauthorized | McpError::UnsupportedVersion(_) => {
+                Self::FatalFailure(reason)
+            }
+            // `Http` means that no connection could be made.
+            McpError::Http(_)
+            | McpError::HttpStatus {
+                status: 502..=504, ..
+            }
+            | McpError::NotConnected(_)
+            | McpError::SessionExpired
+            | McpError::SessionUnavailable(_) => Self::Unavailable(reason),
+            _ => Self::TransientFailure(reason),
+        }
+    }
 }
 
 #[derive(Default)]
 struct ClientState {
     tools: Vec<McpToolSpec>,
     closed: Option<String>,
+    /// Why background attempts to reach the server ended. Only a new
+    /// session or a successful request clears it, and only the user or a tool
+    /// call can cause one.
+    stopped: Option<String>,
+    /// Background refreshes in a row that failed.
+    background_retries: BackgroundRetries,
     protocol_version: Option<String>,
     server_name: Option<String>,
     supports_tools: bool,
@@ -160,7 +203,15 @@ pub struct McpClient {
     options: ClientOptions,
     state: Mutex<ClientState>,
     progress_notifiers: Mutex<HashMap<u64, Arc<Notify>>>,
+    /// Number of times the session was replaced.
     session_generation: AtomicU64,
+    /// Session generation that the cached tool list came from.
+    tools_generation: AtomicU64,
+    /// Wakes the event loop after the session was replaced, or after the
+    /// server answered again.
+    session_replaced: Arc<Notify>,
+    /// Asks the event loop to check the server after a call did not reach it.
+    unreachable_call: Arc<Notify>,
     reinit: tokio::sync::Mutex<()>,
     changes: watch::Sender<u64>,
 }
@@ -218,6 +269,9 @@ impl McpClient {
             state: Mutex::new(ClientState::default()),
             progress_notifiers: Mutex::new(HashMap::new()),
             session_generation: AtomicU64::new(0),
+            tools_generation: AtomicU64::new(0),
+            session_replaced: Arc::new(Notify::new()),
+            unreachable_call: Arc::new(Notify::new()),
             reinit: tokio::sync::Mutex::new(()),
             changes,
         });
@@ -288,6 +342,13 @@ impl McpClient {
         lock(&self.state).closed.clone()
     }
 
+    /// Why Shale stopped trying to reach the server, if it did. Unlike after
+    /// [`Self::closed_reason`], a tool call still tries again.
+    #[must_use]
+    pub fn stopped_reason(&self) -> Option<String> {
+        lock(&self.state).stopped.clone()
+    }
+
     /// Recent transport diagnostics (stderr tail for stdio servers).
     #[must_use]
     pub fn diagnostics(&self) -> Vec<String> {
@@ -338,6 +399,11 @@ impl McpClient {
         self.transport
             .notify("notifications/initialized", None)
             .await?;
+        if advertises_list_changed(&result) {
+            Arc::clone(&self.transport).open_server_stream();
+        } else {
+            self.transport.stop_server_stream();
+        }
         let mut state = lock(&self.state);
         state.protocol_version = Some(version);
         state.server_name = result
@@ -355,7 +421,8 @@ impl McpClient {
     /// Dropping this future while a cancellable request is in flight sends
     /// `notifications/cancelled` with reason [`USER_CANCELLED_REASON`]. A
     /// timeout still sends reason `"timeout"` and does not also emit the
-    /// user-cancel notification.
+    /// user-cancel notification. A lost response sends reason
+    /// `"response lost"`.
     ///
     /// When `track_progress` is `true`, a `_meta.progressToken` matching the
     /// JSON-RPC request id is attached and each matching `notifications/progress`
@@ -418,6 +485,17 @@ impl McpClient {
         };
 
         match outcome {
+            Ok(Err(err @ McpError::ResponseLost(_))) => {
+                // The server may still be working on the request. The guard
+                // stays armed so that a Stop during this wait also cancels.
+                if cancellable {
+                    self.notify_cancelled(id, "response lost").await;
+                }
+                if let Some(guard) = cancel_on_drop.as_mut() {
+                    guard.disarm();
+                }
+                Err(err)
+            }
             Ok(result) => {
                 if let Some(guard) = cancel_on_drop.as_mut() {
                     guard.disarm();
@@ -429,17 +507,21 @@ impl McpClient {
                     guard.disarm();
                 }
                 if cancellable {
-                    let params = json!({"requestId": id, "reason": "timeout"});
-                    let _ = tokio::time::timeout(
-                        CANCEL_NOTIFY_TIMEOUT,
-                        self.transport
-                            .notify("notifications/cancelled", Some(params)),
-                    )
-                    .await;
+                    self.notify_cancelled(id, "timeout").await;
                 }
                 Err(McpError::Timeout(timeout))
             }
         }
+    }
+
+    async fn notify_cancelled(&self, id: u64, reason: &str) {
+        let params = json!({"requestId": id, "reason": reason});
+        let _ = tokio::time::timeout(
+            CANCEL_NOTIFY_TIMEOUT,
+            self.transport
+                .notify("notifications/cancelled", Some(params)),
+        )
+        .await;
     }
 
     /// Sends a request, transparently re-initializing once if an HTTP
@@ -451,6 +533,20 @@ impl McpClient {
         timeout: Duration,
         track_progress: bool,
     ) -> McpResult<Value> {
+        self.request_with_generation(method, params, timeout, track_progress)
+            .await
+            .map(|(result, _)| result)
+    }
+
+    /// Like [`Self::request`], and also returns the session generation that
+    /// answered. If the session was replaced meanwhile, it may be an older one.
+    async fn request_with_generation(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        timeout: Duration,
+        track_progress: bool,
+    ) -> McpResult<(Value, u64)> {
         let generation = self.session_generation.load(Ordering::Acquire);
         match self
             .request_once(method, params.clone(), timeout, true, track_progress)
@@ -458,10 +554,12 @@ impl McpClient {
         {
             Err(McpError::SessionExpired) => {
                 self.reinitialize(generation).await?;
+                let generation = self.session_generation.load(Ordering::Acquire);
                 self.request_once(method, params, timeout, true, track_progress)
                     .await
+                    .map(|result| (result, generation))
             }
-            other => other,
+            other => other.map(|result| (result, generation)),
         }
     }
 
@@ -471,9 +569,90 @@ impl McpClient {
             return Ok(()); // another task already re-established the session
         }
         tracing::debug!(server = %self.server_id, "mcp session expired; re-initializing");
-        self.handshake().await?;
+        self.handshake().await.map_err(|err| match err {
+            // `Rpc` would look like the server's answer to the caller's request.
+            McpError::Rpc { code, message } => McpError::Protocol(format!(
+                "the server refused to start a new MCP session ({code}): {message}"
+            )),
+            err if FailureKind::of_error(&err) == FailureKind::Temporary => {
+                McpError::SessionUnavailable(err.to_string())
+            }
+            err => err,
+        })?;
         self.session_generation.fetch_add(1, Ordering::AcqRel);
+        // The server is back. Its failed refreshes still count, so a server that
+        // only answers `initialize` is not refreshed without end.
+        if lock(&self.state).stopped.take().is_some() {
+            self.bump();
+        }
+        // The server may have been redeployed with other tools.
+        self.session_replaced.notify_one();
         Ok(())
+    }
+
+    /// Records that the server answered a request in the current session.
+    fn note_reachable(&self) {
+        let (was_stopped, had_failures) = {
+            let mut state = lock(&self.state);
+            (
+                state.stopped.take().is_some(),
+                state.background_retries.reset(),
+            )
+        };
+        Arc::clone(&self.transport).resume_server_stream();
+        if was_stopped || had_failures {
+            // Repeats a refresh that failed meanwhile.
+            self.session_replaced.notify_one();
+        }
+        if was_stopped {
+            self.bump();
+        }
+    }
+
+    /// Records a failed background refresh. Returns the pause before the next
+    /// one, or `None` when Shale stops trying and shows the user why.
+    fn note_background_failure(&self, err: &McpError) -> Option<Duration> {
+        // The refresh finds out when the server is back, so the stream does not
+        // have to ask as well.
+        self.transport.pause_server_stream();
+        let pause = {
+            let mut state = lock(&self.state);
+            let pause = match FailureKind::of_error(err) {
+                FailureKind::Temporary => state.background_retries.next_pause(None),
+                FailureKind::Final => None,
+            };
+            if pause.is_none() {
+                state.stopped = Some(err.stopped_message());
+            }
+            pause
+        };
+        if pause.is_none() {
+            self.bump();
+        }
+        pause
+    }
+
+    /// Refreshes the tools in the background. Servers without tools are only
+    /// asked whether they still answer.
+    async fn refresh_in_background(&self) -> McpResult<()> {
+        if lock(&self.state).supports_tools {
+            return self.refresh_tools().await.map(drop);
+        }
+        self.request("ping", None, self.options.list_timeout, false)
+            .await?;
+        // There is no list that could be out of date.
+        self.tools_generation.store(
+            self.session_generation.load(Ordering::Acquire),
+            Ordering::Release,
+        );
+        self.note_reachable();
+        Ok(())
+    }
+
+    /// Whether the cached tool list predates the current session.
+    fn tools_are_stale(&self) -> bool {
+        self.tools_generation.load(Ordering::Acquire)
+            != self.session_generation.load(Ordering::Acquire)
     }
 
     /// Lists every tool, following pagination, and replaces the cached list.
@@ -483,16 +662,20 @@ impl McpClient {
         let mut seen_names: HashSet<String> = HashSet::new();
         let mut total_metadata_bytes: usize = 0;
         let mut cursor: Option<String> = None;
+        // Oldest session any page came from. A list that spans two sessions
+        // counts as stale and is fetched again.
+        let mut listed_generation = u64::MAX;
         for _ in 0..MAX_LIST_PAGES {
             let params = cursor.as_ref().map(|c| json!({"cursor": c}));
-            let result = self
-                .request(
+            let (result, generation) = self
+                .request_with_generation(
                     "tools/list",
                     Some(params.unwrap_or_else(|| json!({}))),
                     self.options.list_timeout,
                     false,
                 )
                 .await?;
+            listed_generation = listed_generation.min(generation);
             let page = result
                 .get("tools")
                 .and_then(Value::as_array)
@@ -593,6 +776,8 @@ impl McpClient {
                 }
             }
         }
+        self.tools_generation
+            .fetch_max(listed_generation, Ordering::AcqRel);
         let changed = {
             let mut state = lock(&self.state);
             if state.tools == tools {
@@ -604,6 +789,9 @@ impl McpClient {
         };
         if changed {
             self.bump();
+        }
+        if !self.tools_are_stale() {
+            self.note_reachable();
         }
         Ok(tools)
     }
@@ -629,35 +817,31 @@ impl McpClient {
             .request("tools/call", Some(params), timeout, true)
             .await
         {
-            Ok(result) => (format_tool_result(&result), CallHealth::Healthy),
-            Err(McpError::Rpc { message, .. }) => (error_output(message), CallHealth::Healthy),
-            // The connection is fine; only this call needs wider consent.
-            Err(err @ McpError::InsufficientScope(_)) => (
-                error_output(format!("tool call failed: {err}")),
-                CallHealth::Healthy,
-            ),
+            Ok(result) => {
+                self.note_reachable();
+                (format_tool_result(&result), CallHealth::Healthy)
+            }
+            Err(McpError::Rpc { message, .. }) => {
+                self.note_reachable();
+                (error_output(message), CallHealth::Healthy)
+            }
             Err(McpError::Timeout(after)) => {
                 let msg = format!("tool call failed: timed out after {}s", after.as_secs_f32());
                 (error_output(&msg), CallHealth::TransientFailure(msg))
             }
-            Err(
-                err @ (McpError::Closed(_)
-                | McpError::Unauthorized
-                | McpError::UnsupportedVersion(_)
-                | McpError::SessionExpired),
-            ) => {
-                let reason = err.to_string();
-                (
-                    error_output(format!("tool call failed: {reason}")),
-                    CallHealth::FatalFailure(reason),
-                )
-            }
-            Err(other) => {
-                let reason = other.to_string();
-                (
-                    error_output(format!("tool call failed: {reason}")),
-                    CallHealth::TransientFailure(reason),
-                )
+            Err(err @ McpError::ResponseLost(_)) => (
+                error_output(format!(
+                    "tool call failed: {err}; the request may still have taken effect on the \
+                     server, so check before calling the tool again"
+                )),
+                CallHealth::of_error(&err),
+            ),
+            Err(err) => {
+                let health = CallHealth::of_error(&err);
+                if matches!(health, CallHealth::Unavailable(_)) && self.stopped_reason().is_none() {
+                    self.unreachable_call.notify_one();
+                }
+                (error_output(format!("tool call failed: {err}")), health)
             }
         }
     }
@@ -679,7 +863,7 @@ impl McpClient {
     }
 }
 
-type RefreshFuture = Pin<Box<dyn Future<Output = McpResult<Vec<McpToolSpec>>> + Send>>;
+type RefreshFuture = Pin<Box<dyn Future<Output = McpResult<()>> + Send>>;
 
 async fn event_loop(
     weak_client: std::sync::Weak<McpClient>,
@@ -689,6 +873,14 @@ async fn event_loop(
     let mut tools_dirty = false;
     let mut debounce_sleep: Option<Pin<Box<tokio::time::Sleep>>> = None;
     let mut refresh_fut: Option<RefreshFuture> = None;
+    let Some((session_replaced, unreachable_call)) = weak_client.upgrade().map(|client| {
+        (
+            Arc::clone(&client.session_replaced),
+            Arc::clone(&client.unreachable_call),
+        )
+    }) else {
+        return;
+    };
 
     loop {
         if let Some(reason) = events.try_take_closed() {
@@ -741,20 +933,41 @@ async fn event_loop(
                 }
             }
 
+            () = session_replaced.notified() => {
+                // A running refresh is checked for staleness when it ends. A
+                // pause after a failure is cut short: the server is back.
+                if refresh_fut.is_none() {
+                    debounce_sleep = Some(Box::pin(tokio::time::sleep(debounce)));
+                }
+            }
+
+            () = unreachable_call.notified() => {
+                // Does not cut a pause short, so that calls during an outage do
+                // not use up the background attempts.
+                tools_dirty = true;
+                if refresh_fut.is_none() && debounce_sleep.is_none() {
+                    debounce_sleep = Some(Box::pin(tokio::time::sleep(debounce)));
+                }
+            }
+
             () = async {
                 if let Some(sleep) = debounce_sleep.as_mut() {
                     sleep.as_mut().await;
                 }
             }, if debounce_sleep.is_some() && refresh_fut.is_none() => {
                 debounce_sleep = None;
-                if !tools_dirty {
-                    continue;
-                }
-                tools_dirty = false;
                 let Some(client) = weak_client.upgrade() else {
                     return;
                 };
-                refresh_fut = Some(Box::pin(async move { client.refresh_tools().await }));
+                if client.stopped_reason().is_some() {
+                    // Kept for when a call or the user reaches the server.
+                    tools_dirty = true;
+                    continue;
+                }
+                if !std::mem::take(&mut tools_dirty) && !client.tools_are_stale() {
+                    continue;
+                }
+                refresh_fut = Some(Box::pin(async move { client.refresh_in_background().await }));
             }
 
             res = async {
@@ -765,12 +978,28 @@ async fn event_loop(
                 }
             }, if refresh_fut.is_some() => {
                 refresh_fut = None;
-                if let Err(err) = res {
-                    if let Some(client) = weak_client.upgrade() {
+                let Some(client) = weak_client.upgrade() else {
+                    return;
+                };
+                let failure = match res {
+                    Ok(()) if client.tools_are_stale() => Some(McpError::SessionExpired),
+                    Ok(()) => None,
+                    Err(err) => {
                         tracing::warn!(server = %client.server_id, error = %err, "tool refresh failed");
-                    } else {
-                        return;
+                        Some(err)
                     }
+                };
+                match failure {
+                    // The server works, it only refused this request.
+                    Some(McpError::Rpc { .. }) => client.note_reachable(),
+                    Some(err) => {
+                        tools_dirty = true;
+                        debounce_sleep = client
+                            .note_background_failure(&err)
+                            .map(|pause| Box::pin(tokio::time::sleep(pause)));
+                        continue;
+                    }
+                    None => {}
                 }
                 if tools_dirty && debounce_sleep.is_none() {
                     debounce_sleep = Some(Box::pin(tokio::time::sleep(debounce)));
@@ -903,6 +1132,187 @@ mod tests {
         assert!(matches!(health, CallHealth::TransientFailure(_)));
         assert!(lock(&client.progress_notifiers).is_empty());
 
+        client.close().await;
+    }
+
+    /// Works until `failure` is set, which then answers every request.
+    #[derive(Default)]
+    struct FailingMockTransport {
+        failure: Mutex<Option<fn() -> McpError>>,
+        lists: AtomicU64,
+        calls: AtomicU64,
+        stream_paused: std::sync::atomic::AtomicBool,
+    }
+
+    #[async_trait]
+    impl Transport for FailingMockTransport {
+        async fn request(
+            &self,
+            _id: u64,
+            method: &str,
+            _params: Option<Value>,
+        ) -> McpResult<Value> {
+            match method {
+                "tools/list" => self.lists.fetch_add(1, Ordering::SeqCst),
+                "tools/call" => self.calls.fetch_add(1, Ordering::SeqCst),
+                _ => 0,
+            };
+            if let Some(failure) = *lock(&self.failure) {
+                return Err(failure());
+            }
+            Ok(match method {
+                "initialize" => json!({
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "capabilities": {"tools": {}},
+                }),
+                "tools/list" => json!({"tools": [{"name": "job"}]}),
+                _ => json!({"content": [{"type": "text", "text": "done"}]}),
+            })
+        }
+
+        async fn notify(&self, _method: &str, _params: Option<Value>) -> McpResult<()> {
+            Ok(())
+        }
+
+        fn pause_server_stream(&self) {
+            self.stream_paused.store(true, Ordering::SeqCst);
+        }
+
+        fn resume_server_stream(self: Arc<Self>) {
+            self.stream_paused.store(false, Ordering::SeqCst);
+        }
+
+        async fn shutdown(&self) {}
+    }
+
+    async fn failing_client() -> (
+        Arc<FailingMockTransport>,
+        TransportEventSender,
+        Arc<McpClient>,
+    ) {
+        let (events, receiver) = transport_event_channel(TRANSPORT_EVENT_QUEUE_CAP);
+        let transport = Arc::new(FailingMockTransport::default());
+        let client = McpClient::from_transport(
+            "srv".to_owned(),
+            Arc::clone(&transport) as Arc<dyn Transport>,
+            receiver,
+            ClientOptions::default(),
+        )
+        .await
+        .expect("connect");
+        (transport, events, client)
+    }
+
+    async fn call_job(client: &McpClient) -> ToolCallOutput {
+        client
+            .call_tool_checked("job", json!({}), Duration::from_secs(5))
+            .await
+            .0
+    }
+
+    const LONG_AFTER: Duration = Duration::from_secs(3_600);
+
+    #[tokio::test(start_paused = true)]
+    async fn temporary_failures_end_after_a_limit_and_a_call_recovers() {
+        let failures: [fn() -> McpError; 3] = [
+            || McpError::Http("connection refused".into()),
+            || McpError::SessionUnavailable("server returned HTTP 404: ".into()),
+            || McpError::SessionExpired,
+        ];
+        for failure in failures {
+            let (transport, events, client) = failing_client().await;
+            *lock(&transport.failure) = Some(failure);
+            events.send_notification(TOOLS_LIST_CHANGED_METHOD.to_owned(), None);
+            tokio::time::sleep(Duration::from_secs(60)).await;
+            assert_eq!(client.stopped_reason(), None, "a short outage is hidden");
+
+            tokio::time::sleep(LONG_AFTER).await;
+            let lists = transport.lists.load(Ordering::SeqCst);
+            let reason = client.stopped_reason().expect("gave up");
+            assert!(reason.contains("next tool call tries again"), "{reason}");
+            assert!(transport.stream_paused.load(Ordering::SeqCst));
+            let first_connect = 1;
+            let attempts = u64::from(crate::http_stream::MAX_BACKGROUND_ATTEMPTS);
+            if matches!(failure(), McpError::SessionExpired) {
+                assert!(lists <= first_connect + 2 * attempts, "{lists}");
+            } else {
+                assert_eq!(lists, first_connect + attempts);
+            }
+
+            // Neither time, a notification nor a failed call starts them again.
+            events.send_notification(TOOLS_LIST_CHANGED_METHOD.to_owned(), None);
+            assert!(call_job(&client).await.is_error);
+            tokio::time::sleep(LONG_AFTER).await;
+            assert_eq!(transport.lists.load(Ordering::SeqCst), lists);
+            assert!(client.stopped_reason().is_some());
+
+            *lock(&transport.failure) = None;
+            assert!(!call_job(&client).await.is_error);
+            assert_eq!(client.stopped_reason(), None);
+            assert!(!transport.stream_paused.load(Ordering::SeqCst));
+            tokio::time::sleep(LONG_AFTER).await;
+            assert_eq!(transport.lists.load(Ordering::SeqCst), lists + 1);
+            client.close().await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn final_failures_are_never_repeated() {
+        type FailureAndAdvice = (fn() -> McpError, &'static str);
+        let failures: [FailureAndAdvice; 4] = [
+            (|| McpError::Unauthorized, "credentials"),
+            (
+                || McpError::HttpStatus {
+                    status: 403,
+                    body: String::new(),
+                },
+                "credentials",
+            ),
+            (
+                || McpError::HttpStatus {
+                    status: 410,
+                    body: String::new(),
+                },
+                "address",
+            ),
+            (|| McpError::UnsupportedVersion("1".into()), "Update"),
+        ];
+        for (failure, advice) in failures {
+            let (transport, events, client) = failing_client().await;
+            *lock(&transport.failure) = Some(failure);
+            events.send_notification(TOOLS_LIST_CHANGED_METHOD.to_owned(), None);
+            tokio::time::sleep(LONG_AFTER).await;
+            assert_eq!(transport.lists.load(Ordering::SeqCst), 2);
+            let reason = client.stopped_reason().expect("stopped");
+            assert!(reason.contains(advice), "{reason}");
+            client.close().await;
+        }
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn refused_tool_list_keeps_a_working_server_connected() {
+        let (transport, events, client) = failing_client().await;
+        *lock(&transport.failure) = Some(|| McpError::Rpc {
+            code: -32603,
+            message: "busy".into(),
+        });
+        events.send_notification(TOOLS_LIST_CHANGED_METHOD.to_owned(), None);
+        tokio::time::sleep(LONG_AFTER).await;
+        assert_eq!(transport.lists.load(Ordering::SeqCst), 2);
+        assert_eq!(client.stopped_reason(), None);
+        client.close().await;
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn call_that_does_not_reach_the_server_leads_to_a_visible_stop() {
+        let (transport, _events, client) = failing_client().await;
+        *lock(&transport.failure) =
+            Some(|| McpError::SessionUnavailable("server returned HTTP 404: ".into()));
+        assert!(call_job(&client).await.is_error);
+        tokio::time::sleep(LONG_AFTER).await;
+        assert!(client.stopped_reason().is_some());
+        // The call itself was sent once.
+        assert_eq!(transport.calls.load(Ordering::SeqCst), 1);
         client.close().await;
     }
 }

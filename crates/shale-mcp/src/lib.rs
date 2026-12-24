@@ -12,6 +12,7 @@ pub mod approval;
 pub mod client;
 pub mod error;
 pub mod http;
+mod http_stream;
 pub mod jsonrpc;
 pub mod manager;
 mod oauth;

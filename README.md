@@ -5,7 +5,7 @@
   </p>
   <p align="center">
     <a href="LICENSE"><img src="https://img.shields.io/badge/license-Apache--2.0-4A55D6.svg" alt="Apache-2.0 License"></a>
-    <a href="BENCHMARKS.md"><img src="https://img.shields.io/badge/release_download-20.93_MB_gzip-1F8F55.svg" alt="Release Download 20.93 MB gzip-9"></a>
+    <a href="BENCHMARKS.md"><img src="https://img.shields.io/badge/release_download-24.12_MB_gzip-1F8F55.svg" alt="Release Download 24.12 MB gzip-9"></a>
     <a href="BENCHMARKS.md"><img src="https://img.shields.io/badge/100k_FTS5_search-21.21_ms_p50-1F8F55.svg" alt="100k FTS5 Search 21.21 ms p50"></a>
     <a href="BENCHMARKS.md"><img src="https://img.shields.io/badge/1k_local_RAG-4.20_ms_p50-1F8F55.svg" alt="1k Local RAG 4.20 ms p50"></a>
     <a href="BENCHMARKS.md"><img src="https://img.shields.io/badge/branch_switch-56.3_%C2%B5s_p50-1F8F55.svg" alt="Branch Switch 56.3 µs p50"></a>
@@ -37,17 +37,17 @@ All three apps were measured side-by-side on the **same machine** (`Ubuntu 24.04
 | **Idle Full Process-Tree PSS (`p50`)** | **153.9 MiB** | 722.7 MiB | 750.2 MiB | **4.7× less** vs Chatbox · **4.9× less** vs Cherry Studio |
 | **OS Processes (`p50`)** | **1** | 6 | 7 | **6×–7× fewer** |
 
-> **Methodology & environment disclosure:** Measured in a headless 2-vCPU Linux VM under `Xvfb` + Lavapipe software Vulkan (`shale` built at `74a632e` with `RUSTFLAGS="-C link-arg=-fuse-ld=mold -C force-unwind-tables=no"`, readiness via `SHALE_BENCH_READY_FILE`; Electron apps launched with `--no-sandbox --disable-gpu-sandbox --disable-gpu` under headless Xvfb, readiness via `xdotool` X11 window mapping; download row compares Shale's compressed standalone binary against full competitor packages). Native hardware-GPU desktop benchmarks on macOS, Windows, and Linux are tracked separately in [`BENCHMARKS.md`](BENCHMARKS.md#4-unmeasured-full-gui-desktop--cross-application-targets).
+> **Methodology & environment disclosure:** Measured in a headless 2-vCPU Linux VM under `Xvfb` + Lavapipe software Vulkan (`shale` built at `74a632e` with `RUSTFLAGS="-C link-arg=-fuse-ld=mold -C force-unwind-tables=no"`, readiness via `SHALE_BENCH_READY_FILE`; Electron apps launched with `--no-sandbox --disable-gpu-sandbox --disable-gpu` under headless Xvfb, readiness via `xdotool` X11 window mapping; download row compares Shale's compressed standalone binary against full competitor packages; current builds keep unwind tables for crash recovery and are larger, 24.12 MB compressed and 53.0 MiB unpacked). Native hardware-GPU desktop benchmarks on macOS, Windows, and Linux are tracked separately in [`BENCHMARKS.md`](BENCHMARKS.md#4-unmeasured-full-gui-desktop--cross-application-targets).
 
 ---
 
 ## Measured Performance (Deterministic Headless CI Gates)
 
-All numbers below are reproducible **headless library and storage microbenchmarks** captured by [`shale-bench`](crates/shale-bench) on a **2-vCPU Lavapipe software-Vulkan VM** (Ubuntu 24.04.5 LTS, `x86_64`, Intel Xeon @ 2.30 GHz, deterministic seed `0x5348414C455F4231`), paired with the current CI-verified release binary size from [`Performance & Size Gates`](https://github.com/nkmohit/shale/actions/runs/50271852814) (`74a632e`, `rustc 1.100.1`). See [`BENCHMARKS.md`](BENCHMARKS.md) and [`benchmarks/ci_results.csv`](benchmarks/ci_results.csv) for full host disclosure, percentiles, and methodology.
+All numbers below are reproducible **headless library and storage microbenchmarks** captured by [`shale-bench`](crates/shale-bench) on a **2-vCPU Lavapipe software-Vulkan VM** (Ubuntu 24.04.5 LTS, `x86_64`, Intel Xeon @ 2.30 GHz, deterministic seed `0x5348414C455F4231`), paired with the current CI-verified release binary size from [`Performance & Size Gates`](https://github.com/nkmohit/shale/actions/runs/51372952840) (`8f23a2a4`, `rustc 1.100.1`). See [`BENCHMARKS.md`](BENCHMARKS.md) and [`benchmarks/ci_results.csv`](benchmarks/ci_results.csv) for full host disclosure, percentiles, and methodology.
 
 | Benchmark Gate | Workload | Budget | Measured (Release) |
 | --- | --- | --- | ---: |
-| **Release Download Size (`gzip -9`)** | `target/release/shale` (`-C link-arg=-fuse-ld=mold -C force-unwind-tables=no`, stripped) | `< 30.0 MB` gzip-9 (`< 60.0 MB` raw) | **20.93 MB** (`20,932,936 B` gzip-9; **48.99 MB** / `48,991,688 B` raw) |
+| **Release Download Size (`gzip -9`)** | `target/release/shale` (`-C link-arg=-fuse-ld=mold`, stripped) | `< 30.0 MB` gzip-9 (`< 60.0 MB` raw) | **24.12 MB** (`24,118,056 B` gzip-9; **55.56 MB** / `55,561,672 B` raw) |
 | **ConversationTree Load** | 10,000 branching messages (`from_messages`) | `p50 < 25.0 ms` | **6.03 ms** (`p95 10.00 ms`) |
 | **Branch Switch** | `switch_sibling` at depth 1,000 (100 switches) | `p50 < 1.0 ms` | **0.056 ms** (`56.3 µs`) |
 | **SQLite FTS5 Search** | 100,000 messages (2,000 chats × 50), 50 `Store::search_messages` queries | `p50 < 50.0 ms` | **21.21 ms** (`358.1 MiB` DB) |
@@ -57,12 +57,15 @@ All numbers below are reproducible **headless library and storage microbenchmark
 
 > **Measurement scope:** The CI gate table above covers headless crate operations and binary size on a 2-vCPU Lavapipe VM. **Hardware-GPU full-GUI working-set RAM** (50 chats × 500 messages including GPUI, fonts, text layout, and GPU buffers), **end-to-end token-to-pixel latency**, **GPU frame pacing / FPS** (and dropped frames), and **native Metal/DirectX Electron competitor baselines** are **not yet measured** and are tracked separately in [`BENCHMARKS.md`](BENCHMARKS.md#4-unmeasured-full-gui-desktop--cross-application-targets).
 
-Reproduce all 7 deterministic headless CI gates locally or measure cold startup and full process-tree RSS/PSS against Electron-based clients on your own desktop hardware:
+`shale-bench ci` runs 13 gates in total. The other six are CPU or software-rendering proxies: headless GPUI scroll, token-to-pixel and keystroke-to-glyph timings (8a–8c), and cold start, idle RSS and idle CPU of the real binary under Xvfb/Lavapipe (9a–9c). Their CI results are in [`BENCHMARKS.md`](BENCHMARKS.md#gpui-and-app-runtime-proxies-gates-8a9c).
+
+Reproduce all 13 CI gates locally or measure cold startup and full process-tree RSS/PSS against Electron-based clients on your own desktop hardware:
 
 ```bash
-# Run all 7 deterministic release gates
+# Run all 13 CI gates (on a headless Linux host, prefix the second command with
+# `xvfb-run -a -s "-screen 0 1280x1024x24 -noreset"`)
 cargo build --release -p shale-app -p shale-bench --locked
-./target/release/shale-bench ci --messages 100000 --binary target/release/shale --fail-on-budget
+./target/release/shale-bench ci --messages 100000 --binary target/release/shale --app-gates --fail-on-budget
 
 # Compare cold launch and full process-tree RSS/PSS on your machine (20 runs)
 ./target/release/shale-bench compare --apps shale,cherry-studio,chatbox --runs 20 --out compare.csv
@@ -72,7 +75,7 @@ cargo build --release -p shale-app -p shale-bench --locked
 
 ## Interface Gallery
 
-> **Screenshot provenance:** The hero preview and gallery images in [`docs/screenshots/`](docs/screenshots) are deterministic offscreen Vulkan/Metal renders generated by [`crates/shale-ui/tests/render_screenshots.rs`](crates/shale-ui/tests/render_screenshots.rs) from synthetic fixture states (`demo_showcase_state()` and `demo_math_mermaid_state()`) for reproducible visual regression testing, rather than live end-to-end provider captures. Reproduce them locally with `SHALE_SCREENSHOT_DIR=/tmp/shale-screenshots cargo test -p shale-ui --test render_screenshots`.
+> **Screenshot provenance:** The hero preview and gallery images in [`docs/screenshots/`](docs/screenshots) are deterministic offscreen Vulkan/Metal renders generated by [`crates/shale-ui/tests/render_screenshots.rs`](crates/shale-ui/tests/render_screenshots.rs) from synthetic fixture states (`demo_showcase_state()` and `demo_math_mermaid_state()`) rather than live end-to-end provider captures. The harness is a smoke render: it checks image dimensions and that each frame is not blank, and it does not compare against a baseline image. Reproduce them locally with `SHALE_SCREENSHOT_DIR=/tmp/shale-screenshots cargo test -p shale-ui --test render_screenshots`.
 
 <table>
   <tr>
@@ -88,11 +91,11 @@ cargo build --release -p shale-app -p shale-bench --locked
   <tr>
     <td width="50%">
       <img src="docs/screenshots/providers-dark.png" alt="Shale Local Runtime Auto-Discovery and 29 Provider Presets">
-      <p align="center"><strong>Local Runtime Auto-Discovery &amp; 29 Provider Presets</strong><br>Probe localhost for 8 local runtimes (Ollama, LM Studio, llama.cpp, vLLM, Jan, LocalAI, MLX, KoboldCpp) with one-click install alongside 29 cloud presets backed by the OS keychain.</p>
+      <p align="center"><strong>Local Runtime Auto-Discovery &amp; 29 Provider Presets</strong><br>Probe localhost for 8 local runtimes (Ollama, LM Studio, llama.cpp, vLLM, Jan, LocalAI, MLX, KoboldCpp) with one-click install. Shale ships 29 presets (21 cloud + 8 local), with API keys kept in the OS keychain.</p>
     </td>
     <td width="50%">
       <img src="docs/screenshots/empty-state-dark.png" alt="Shale Raycast-Style Empty State and Quick Onboarding">
-      <p align="center"><strong>Raycast-Style Empty State &amp; Instant Onboarding</strong><br>Jump straight into 8-format chat migration, auto-detected local models, 4-Model Arena, or <code>⌘1</code>–<code>⌘5</code> assistant presets from a distraction-free start view.</p>
+      <p align="center"><strong>Raycast-Style Empty State &amp; Instant Onboarding</strong><br>Jump straight into 8-format chat migration, auto-detected local models, 4-Model Arena, or one of your first five assistant presets from a distraction-free start view.</p>
     </td>
   </tr>
 </table>
@@ -118,8 +121,8 @@ cargo build --release -p shale-app -p shale-bench --locked
       <p align="center"><strong><code>/</code> Slash Commands &amp; Cited RAG</strong><br>Inline prompt-template picker with live filtering alongside expandable <code>[1]</code> file:line Local Knowledge citations.</p>
     </td>
     <td width="33%">
-      <img src="docs/screenshots/themes-dark.png" alt="Shale 6 Built-in Themes and Live Zed Theme JSON Importer">
-      <p align="center"><strong>6 Built-in Themes &amp; Zed JSON</strong><br>Switch palettes live across 6 curated themes or paste any standard Zed theme family JSON document.</p>
+      <img src="docs/screenshots/themes-dark.png" alt="Shale 8 Built-in Themes and Live Zed Theme JSON Importer">
+      <p align="center"><strong>8 Built-in Themes &amp; Zed JSON</strong><br>Switch palettes live across 8 curated themes or paste any standard Zed theme family JSON document.</p>
     </td>
     <td width="33%">
       <img src="docs/screenshots/compact-1024x700.png" alt="Shale Responsive Compact Layout at 1024x700">
@@ -133,16 +136,17 @@ cargo build --release -p shale-app -p shale-bench --locked
 ## Core Capabilities
 
 - **GPU-Native Rendering & Native Math/Mermaid**: Virtualized variable-height chat timeline (`MessageScroller`), 8 ms coalesced streaming, live tokens/sec sparklines, `syntect` syntax highlighting across ~200 languages, and zero-WebView GPUI rendering for **LaTeX math equations** and **Mermaid flowcharts, sequence, and state diagrams** (with clean source fallback and one-click copy).
-- **Raycast-Style Empty State & Keyboard-First UX**: Focused start screen with instant action cards for chat migration, live-detected local runtimes, 4-Model Arena, and `⌘1`–`⌘5` preset pills; inline `/` slash command & prompt library picker, fuzzy Command Palette (`⌘K` / `Ctrl+K`), Global FTS5 Search from the sidebar search button or the Command Palette (no shortcut), and instant **Keyboard Cheat-Sheet** (`⌘/` / `Ctrl+/`).
+- **Raycast-Style Empty State & Keyboard-First UX**: Focused start screen with instant action cards for chat migration, live-detected local runtimes, 4-Model Arena, and pills for your first five assistant presets; `⌘1`–`⌘9` / `Ctrl+1`–`Ctrl+9` preset shortcuts; inline `/` slash command & prompt library picker, fuzzy Command Palette (`⌘K` / `Ctrl+K`), Global FTS5 Search from the sidebar search button or the Command Palette (no shortcut), and instant **Keyboard Cheat-Sheet** (`⌘/` / `Ctrl+/`).
 - **Non-Destructive Branching & Visual Branch Map**: Edit any user prompt or regenerate any assistant response to create a sibling branch (`< 2/3 >`), inspect every fork in the right-hand Branch Tree Map, and switch branches in microseconds (`O(siblings + depth)`).
 - **4-Model Side-by-Side Arena with Live Winner Badges & Myers Diff**: Send a single prompt to up to 4 models simultaneously, compare TTFT, throughput, and estimated USD cost with live `Fastest TTFT`, `Highest tok/s`, and `Lowest Cost` badges, toggle line-level **Myers `Diff vs Winner`** across columns, sync scroll, and promote the winning response into a full chat thread.
 - **29 Provider Presets & 8 Local Runtime Auto-Discovery**: Native OpenAI, Anthropic, Google Gemini, OpenRouter, and OpenAI-compatible wire adapters plus **29 curated provider presets** (Groq, DeepSeek, Together AI, Mistral, Perplexity, xAI, Fireworks, Cerebras, SambaNova, Cohere, GitHub Models, Hugging Face, NVIDIA NIM, Hyperbolic, Nebius, SiliconFlow, Novita, LiteLLM, Azure OpenAI, Vercel AI Gateway, Cloudflare AI Gateway, and 8 local runtimes) with strict loopback auto-discovery for **Ollama, LM Studio, llama.cpp server, vLLM, Jan, LocalAI, MLX LM Server, and KoboldCpp** — supporting multi-instance installs, streaming reasoning replay, vision attachments, and connect-time DNS SSRF/redirect hardening.
 - **Local Folder Knowledge Base RAG (`docs/KNOWLEDGE.md`)**: Built directly into SQLite WAL + FTS5. Manage folders and optional semantic embeddings in **Settings → Data → Local Knowledge Base (RAG)** and toggle or reindex per session from the right **Inspector** (`⌘I` / `Ctrl+I`) or composer pills. Incrementally hashes local code/docs/PDF folders (with `.gitignore`/`.shaleignore`, sensitive-file denylisting, symlink blocking, and pre-indexing secret redaction). Ships with a 100% offline zero-download **lexical** default (FTS5 BM25 + 256-dim quantized `i8` feature-hashed n-gram vectors fused via RRF — **4.20 ms p50** across 1,000 docs, not neural embeddings) and supports **optional neural semantic embeddings** via any configured Ollama, LM Studio, or OpenAI-compatible `/v1/embeddings` endpoint with automatic lexical fallback, injecting grounded **`[1]` file:line citations**.
 - **8-Format Universal Migration Suite (`docs/MIGRATION.md`)**: Auto-detecting, bounded-memory chat history importer reachable from **Settings → Data → Universal Chat Import (8 Formats)** (or the **Import chats** start card), supporting **ChatGPT (streaming + branches), Claude, Cherry Studio, Chatbox, Open WebUI (branching trees), Shale JSON, Markdown, and JSONL**, plus idempotent deduplication and instant FTS5 indexing.
 - **5 IDE & Desktop MCP/Config Importers**: Clean-room, read-only JSON importers reachable from **Settings → Data → Import External IDE / App Config** (plus one-click platform-path buttons for Claude Desktop, Cursor, VS Code, and Zed in **Settings → MCP Servers**) for **Claude Desktop (`claude_desktop_config.json`), Cursor (`.cursor/mcp.json`), VS Code (`.vscode/mcp.json`), Zed (`settings.json`), and Continue (`~/.continue/config.json`)** that automatically isolate every API key and secret env/header into the OS keychain.
+- **Built-In Web Search (`docs/WEB_SEARCH.md`)**: Optional `web_search` and `web_fetch` tools (SearXNG, Brave, Tavily, or Kagi) with per-call approval and `[1]` citations. Off by default; no MCP server required. The separate **Provider search** option, also off by default, uses Anthropic's own search for Claude 4.5 and later: Anthropic bills each search and runs it without asking you.
 - **Deny-by-Default MCP Client**: Connect Model Context Protocol servers over stdio (with `.env_clear()` subprocess isolation and bounded stderr draining) or Streamable HTTP. Every tool call starts `Pending` and executes only after explicit user approval.
-- **6 Built-in Themes & Live Zed JSON Import**: Ships with **Shale Dark**, **Shale Light**, **Catppuccin Mocha**, **Gruvbox Dark**, **Tokyo Night**, and **Rosé Pine Dawn**, and imports standard Zed theme family JSON files live.
-- **Pure-Rust Core & Desktop Engines**: Built-in zero-JS engines for **LaTeX Math** (`math.rs`), **Mermaid Diagrams** (`mermaid.rs`), **Structured Myers Diffs** (`diff.rs`), **Prompt Template Library** (`prompts.rs` with `{{clipboard}}`, `{{selection}}`, `{{date}}`, `{{model}}`), **Context-Window & Spend Budgeting / Branch Compaction** (`context_budget.rs`), and **Cross-Platform Global Hotkeys + Wayland XDG GlobalShortcuts Portal** (`hotkey.rs`).
+- **8 Built-in Themes & Live Zed JSON Import**: Ships with **Shale Dark**, **Shale Light**, **Shale High-Contrast Dark**, **Shale High-Contrast Light**, **Catppuccin Mocha**, **Gruvbox Dark**, **Tokyo Night**, and **Rosé Pine Dawn**, and imports standard Zed theme family JSON files live.
+- **Pure-Rust Core & Desktop Engines**: Built-in zero-JS engines for **LaTeX Math** (`math.rs`), **Mermaid Diagrams** (`mermaid.rs`), **Structured Myers Diffs** (`diff.rs`), **Prompt Template Library** (`prompts.rs` with `{{clipboard}}`, `{{selection}}`, `{{date}}`, `{{model}}`), **Context-Window & Spend Budgeting / Branch Compaction** (`context_budget.rs`), and **Cross-Platform Global Hotkeys + Wayland XDG GlobalShortcuts Portal** (`crates/shale-app/src/hotkey/`).
 - **OS Keychain Secret Isolation**: API keys and MCP environment/header secrets are stored via the OS keychain (`SecretKey` zeroes its full backing buffer with `write_volatile` on drop and redacts to `[REDACTED]` in logs) and never enter SQLite or atomic `0600` exports. On Linux the keychain is the D-Bus Secret Service; without that daemon, keys stay in a volatile in-memory store and are discarded on exit.
 
 ---
@@ -158,7 +162,7 @@ cargo build --release -p shale-app -p shale-bench --locked
 | Quick Ask Mode | `⌘⇧Space` | `Ctrl+Shift+Space` |
 | 4-Model Arena Mode | `⌘⇧A` | `Ctrl+Shift+A` |
 | New Conversation | `⌘N` | `Ctrl+N` |
-| Switch Assistant Preset (1–5) | `⌘1` – `⌘5` | `Ctrl+1` – `Ctrl+5` |
+| Switch Assistant Preset (1–9) | `⌘1` – `⌘9` | `Ctrl+1` – `Ctrl+9` |
 | Toggle Sidebar / Inspector | `⌘B` / `⌘I` | `Ctrl+B` / `Ctrl+I` |
 | Inline Slash Commands | `/` in composer | `/` in composer |
 | Stop Generation | `⌘.` | `Ctrl+.` |
@@ -186,12 +190,26 @@ Deep dive: [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md).
 
 ---
 
+## Installing the Linux Release Archive
+
+Extract the archive and run its installer as your normal user, not with `sudo`. It installs for that user only:
+
+```bash
+tar -xzf shale-<version>-x86_64-unknown-linux-gnu.tar.gz
+cd shale-<version>-x86_64-unknown-linux-gnu
+./install.sh
+```
+
+It copies the binary to `~/.local/bin/shale`, and the desktop entry, icon, and AppStream metadata to `${XDG_DATA_HOME:-~/.local/share}`. The desktop entry uses the absolute path of the binary, so the app launcher works even when `~/.local/bin` is not on `PATH`. Run a newer archive's `install.sh` to update. If one of these files was not put there by the installer, or was changed since, the installer names it and stops without replacing anything; `./install.sh --replace` replaces it. To uninstall, delete `~/.local/bin/shale` and, under the data directory, `applications/dev.shale.app.desktop`, `icons/hicolor/scalable/apps/shale.svg`, `metainfo/dev.shale.app.metainfo.xml`, and `dev.shale.app.installed-files`.
+
+---
+
 ## Building & Running from Source
 
 ### Prerequisites
 
 - Rust 1.100.0+ (`edition = "2024"`). `rust-toolchain.toml` pins 1.100.1 for development and CI.
-- **Linux**: `clang`, `mold`, `libsqlite3-dev`, `libwayland-dev`, `libxkbcommon-dev`, `libxkbcommon-x11-dev`, `libx11-xcb-dev`, Vulkan drivers (`mesa-vulkan-drivers`), and `Inter` / `JetBrains Mono` fonts. Persistent API keys require a D-Bus **Secret Service** daemon (GNOME Keyring or KWallet) on the session bus. Headless, minimal, and window-manager-only setups without that daemon fall back to a volatile in-memory store: keys are discarded when Shale exits and are never written to disk.
+- **Linux**: `clang`, `mold`, `pkg-config`, `libfontconfig-dev`, `libwayland-dev`, `libxkbcommon-dev`, `libxkbcommon-x11-dev`, `libx11-xcb-dev`, `libzstd-dev`, the Vulkan loader and drivers (`libvulkan1`, `mesa-vulkan-drivers`), and `Inter` / `JetBrains Mono` fonts. Persistent API keys require a D-Bus **Secret Service** daemon (GNOME Keyring or KWallet) on the session bus. Headless, minimal, and window-manager-only setups without that daemon fall back to a volatile in-memory store: keys are discarded when Shale exits and are never written to disk.
 - **macOS**: Xcode Command Line Tools (Metal rendering built in).
 - **Windows**: Visual Studio C++ Build Tools (DirectX/WGPU rendering).
 
@@ -216,6 +234,8 @@ cargo build --release -p shale-app --locked
 ./target/release/shale --db ./my-workspace.db
 ```
 
+Quit every open Shale window before you update. An update can change the database format, and an older version that is still running may then fail to save messages.
+
 ### Run Tests & Checks
 
 ```bash
@@ -235,9 +255,10 @@ SHALE_SCREENSHOT_DIR=/tmp/shale-screenshots cargo test -p shale-ui --test render
 - [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) — Crate boundaries, threading model, and coalesced GPU streaming pipeline
 - [`docs/KNOWLEDGE.md`](docs/KNOWLEDGE.md) — Local Folder Knowledge Base RAG, built-in lexical BM25 + feature-hashed fallback, optional `/v1/embeddings` semantic retrieval, and `[1]` citations
 - [`docs/MIGRATION.md`](docs/MIGRATION.md) — Switching from ChatGPT, Claude, Cherry Studio, Chatbox, Open WebUI, Claude Desktop, Cursor, VS Code, Zed, and Continue
-- [`docs/PROVIDERS.md`](docs/PROVIDERS.md) — Configuring 29 provider presets and 8 auto-discovered local inference runtimes
+- [`docs/PROVIDERS.md`](docs/PROVIDERS.md) — Configuring 29 presets (21 cloud + 8 local), startup detection of Ollama and LM Studio, and on-demand discovery of 8 local runtimes
 - [`docs/MCP.md`](docs/MCP.md) — Configuring stdio and Streamable HTTP MCP servers and tool approval security
-- [`docs/THEMES.md`](docs/THEMES.md) — 6 built-in themes, design tokens, and live Zed theme JSON import
+- [`docs/WEB_SEARCH.md`](docs/WEB_SEARCH.md) — Built-in web search and page fetch tools, search backends, and provider-native search
+- [`docs/THEMES.md`](docs/THEMES.md) — 8 built-in themes, design tokens, and live Zed theme JSON import
 - [`docs/KEYBINDINGS.md`](docs/KEYBINDINGS.md) — Complete keyboard shortcuts reference
 - [`BENCHMARKS.md`](BENCHMARKS.md) — Full reproducible 13-gate benchmark disclosure, headline budgets, scope notes, and methodology
 - [`CONTRIBUTING.md`](CONTRIBUTING.md) & [`SECURITY.md`](SECURITY.md) — Contribution guidelines and security policy

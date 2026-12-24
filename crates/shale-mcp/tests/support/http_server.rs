@@ -5,7 +5,13 @@
 //! * `tools/call` → `text/event-stream` with an embedded notification, a
 //!   server `ping` request, and finally the response
 //! * notifications / client responses → `202 Accepted`
-//! * unknown or expired sessions → `404`
+//! * unknown or expired sessions → `404`; no session id, or a session whose
+//!   handshake was not completed → `400`
+//! * everything during [`TestHttpServer::begin_outage`] → the chosen status
+//! * `GET` with `Last-Event-ID` → the rest of a `tools/call` stream that one of
+//!   the `drop_*` tools closed early
+//! * `GET` without it → the standalone server stream when
+//!   [`ServerState::offer_server_stream`] is set, otherwise `405`
 //!
 //! [`TestHttpServer::start_oauth`] adds a mock OAuth 2.1 authorization server
 //! on the same port and requires its tokens on `/mcp`.
@@ -13,24 +19,34 @@
 #![allow(dead_code)]
 
 use std::collections::{HashMap, HashSet};
+use std::convert::Infallible;
+use std::io;
 use std::net::SocketAddr;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU16, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::Router;
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::{Form, Query, State};
 use axum::http::{HeaderMap, HeaderValue, StatusCode, header};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{any, get, post};
+use futures::{StreamExt, stream};
 use serde_json::{Value, json};
+use tokio::sync::mpsc;
 
 use super::tools;
 
 pub struct ServerState {
     sessions: Mutex<HashSet<String>>,
+    /// Sessions for which `notifications/initialized` has not arrived.
+    uninitialized: Mutex<HashSet<String>>,
+    /// Answers the next `notifications/initialized` with `503`.
+    pub refuse_next_initialized: AtomicBool,
+    /// Status given to every request while the server is "down", or 0.
+    outage_status: AtomicU16,
     session_counter: AtomicUsize,
     pub init_count: AtomicUsize,
     pub tool_calls: AtomicUsize,
@@ -41,6 +57,21 @@ pub struct ServerState {
     /// When set, `DELETE` logs `DELETE hang` and does not answer. Used to hold
     /// `client.close()` open after a fatal `tools/call`.
     pub hang_delete: AtomicBool,
+    /// Replies of `drop_*` tool calls, delivered to a resuming `GET`.
+    undelivered_replies: Mutex<HashMap<String, Value>>,
+    /// Advertises `tools.listChanged` and serves the standalone `GET` stream.
+    pub offer_server_stream: AtomicBool,
+    /// Advertises `tools.listChanged` but answers `GET` with `405`.
+    pub advertise_list_changed: AtomicBool,
+    /// Status given to every `GET`, like a server without a `GET` route, or 0.
+    pub get_status: AtomicU16,
+    /// Works without session ids.
+    pub sessionless: AtomicBool,
+    /// Milliseconds between opening a session and answering `initialize`.
+    pub initialize_delay_ms: AtomicUsize,
+    server_stream: Mutex<Option<mpsc::UnboundedSender<String>>>,
+    /// Name of a tool listed in addition to the fixed ones.
+    pub added_tool: Mutex<Option<String>>,
     pub oauth: Option<OAuthMock>,
 }
 
@@ -148,6 +179,9 @@ impl TestHttpServer {
     ) -> Self {
         let state = Arc::new(ServerState {
             sessions: Mutex::new(HashSet::new()),
+            uninitialized: Mutex::new(HashSet::new()),
+            refuse_next_initialized: AtomicBool::new(false),
+            outage_status: AtomicU16::new(0),
             session_counter: AtomicUsize::new(0),
             init_count: AtomicUsize::new(0),
             tool_calls: AtomicUsize::new(0),
@@ -156,6 +190,14 @@ impl TestHttpServer {
             required_auth: required_auth.map(str::to_owned),
             root,
             hang_delete: AtomicBool::new(false),
+            undelivered_replies: Mutex::new(HashMap::new()),
+            offer_server_stream: AtomicBool::new(false),
+            advertise_list_changed: AtomicBool::new(false),
+            get_status: AtomicU16::new(0),
+            sessionless: AtomicBool::new(false),
+            initialize_delay_ms: AtomicUsize::new(0),
+            server_stream: Mutex::new(None),
+            added_tool: Mutex::new(None),
             oauth,
         });
         let app = Router::new()
@@ -188,6 +230,44 @@ impl TestHttpServer {
 
     pub fn redirect_url(&self) -> String {
         format!("http://{}/redirect", self.addr)
+    }
+
+    /// Writes raw SSE text to the open standalone server stream.
+    pub fn send_on_server_stream(&self, text: &str) {
+        self.state
+            .server_stream
+            .lock()
+            .unwrap()
+            .as_ref()
+            .expect("server stream is open")
+            .send(text.to_owned())
+            .expect("client is reading the server stream");
+    }
+
+    /// Ends the open standalone server stream from the server side.
+    pub fn end_server_stream(&self) {
+        self.state.server_stream.lock().unwrap().take();
+    }
+
+    pub fn add_tool(&self, name: &str) {
+        *self.state.added_tool.lock().unwrap() = Some(name.to_owned());
+    }
+
+    /// Closes the server stream and answers everything with `status`, like a
+    /// proxy whose backend is gone.
+    pub fn begin_outage(&self, status: StatusCode) {
+        self.state
+            .outage_status
+            .store(status.as_u16(), Ordering::SeqCst);
+        self.end_server_stream();
+    }
+
+    pub fn end_outage(&self) {
+        self.state.outage_status.store(0, Ordering::SeqCst);
+    }
+
+    pub fn open_sessions(&self) -> usize {
+        self.state.sessions.lock().unwrap().len()
     }
 
     /// Forgets every session so the next request gets `404`.
@@ -247,6 +327,112 @@ fn sse_response(events: &[Value]) -> Response {
     (StatusCode::OK, headers, body).into_response()
 }
 
+fn event_stream(body: Body) -> Response {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "text/event-stream")],
+        body,
+    )
+        .into_response()
+}
+
+/// Logs when the client's side of the standalone stream goes away.
+struct LogOnDrop(Arc<ServerState>);
+
+impl Drop for LogOnDrop {
+    fn drop(&mut self) {
+        self.0.record("server stream closed".into());
+    }
+}
+
+fn handle_get(state: &Arc<ServerState>, headers: &HeaderMap, session: Option<String>) -> Response {
+    let last_event_id = header_str(headers, "last-event-id").unwrap_or("");
+    state.record(format!(
+        "GET session={} proto={} accept={} last-event-id={last_event_id}",
+        session.clone().unwrap_or_default(),
+        header_str(headers, "mcp-protocol-version").unwrap_or("-"),
+        header_str(headers, "accept").unwrap_or("-"),
+    ));
+    if let Ok(status) = StatusCode::from_u16(state.get_status.load(Ordering::SeqCst)) {
+        return status.into_response();
+    }
+    let known = session.is_some_and(|s| state.sessions.lock().unwrap().contains(&s));
+    if !known {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    if let Some(call) = last_event_id.strip_prefix("start-") {
+        // Still running: answer with a new resume point and close again.
+        return event_stream(Body::from(format!("id: poll-{call}\ndata:\n\n")));
+    }
+    if let Some(call) = last_event_id.strip_prefix("poll-") {
+        return match state.undelivered_replies.lock().unwrap().remove(call) {
+            Some(reply) => sse_response(&[reply]),
+            None => StatusCode::BAD_REQUEST.into_response(),
+        };
+    }
+    if last_event_id.starts_with("no-get-") || !state.offer_server_stream.load(Ordering::SeqCst) {
+        return StatusCode::METHOD_NOT_ALLOWED.into_response();
+    }
+    let (tx, rx) = mpsc::unbounded_channel::<String>();
+    *state.server_stream.lock().unwrap() = Some(tx);
+    let guard = LogOnDrop(Arc::clone(state));
+    let messages = stream::unfold((rx, guard), |(mut rx, guard)| async move {
+        let text = rx.recv().await?;
+        Some((Ok::<_, Infallible>(text), (rx, guard)))
+    });
+    event_stream(Body::from_stream(messages))
+}
+
+/// Starts a `tools/call` stream that ends before the reply. The reply is kept
+/// for a resuming `GET`.
+fn dropped_call_response(state: &ServerState, name: &str, id: &Value, reply: Value) -> Response {
+    state
+        .undelivered_replies
+        .lock()
+        .unwrap()
+        .insert(id.to_string(), reply);
+    match name {
+        // The connection breaks without a proper end of the body.
+        "drop_connection" => {
+            let priming = format!("id: start-{id}\nretry: 150\ndata:\n\n");
+            let chunks = stream::iter([Ok(priming)]).chain(stream::once(async {
+                // Lets the first chunk reach the client before the abort.
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                Err(io::Error::other("connection dropped"))
+            }));
+            event_stream(Body::from_stream(chunks))
+        }
+        // The connection closes without any answer to the `POST`.
+        "drop_before_answer" => std::panic::resume_unwind(Box::new("connection dropped")),
+        "drop_json_body" => {
+            let chunks = stream::iter([Ok("{\"jsonrpc\":")]).chain(stream::once(async {
+                tokio::time::sleep(Duration::from_millis(50)).await;
+                Err(io::Error::other("connection dropped"))
+            }));
+            (
+                [(header::CONTENT_TYPE, "application/json")],
+                Body::from_stream(chunks),
+            )
+                .into_response()
+        }
+        "drop_into_outage" => {
+            state
+                .outage_status
+                .store(StatusCode::SERVICE_UNAVAILABLE.as_u16(), Ordering::SeqCst);
+            event_stream(Body::from(format!("id: start-{id}\nretry: 10\ndata:\n\n")))
+        }
+        "drop_without_event_id" => event_stream(Body::from("retry: 10\ndata:\n\n")),
+        "drop_without_get" => {
+            event_stream(Body::from(format!("id: no-get-{id}\nretry: 10\ndata:\n\n")))
+        }
+        "drop_and_expire_session" => {
+            state.sessions.lock().unwrap().clear();
+            event_stream(Body::from(format!("id: start-{id}\nretry: 10\ndata:\n\n")))
+        }
+        _ => event_stream(Body::from(format!("id: start-{id}\nretry: 150\ndata:\n\n"))),
+    }
+}
+
 fn header_str<'a>(headers: &'a HeaderMap, name: &str) -> Option<&'a str> {
     headers.get(name).and_then(|v| v.to_str().ok())
 }
@@ -257,6 +443,12 @@ async fn mcp_endpoint(
     headers: HeaderMap,
     body: Bytes,
 ) -> Response {
+    if let Ok(status) = StatusCode::from_u16(state.outage_status.load(Ordering::SeqCst)) {
+        let message = serde_json::from_slice::<Value>(&body).unwrap_or_default();
+        let rpc_method = message.get("method").and_then(Value::as_str);
+        state.record(format!("outage {method} {}", rpc_method.unwrap_or("-")));
+        return status.into_response();
+    }
     if let Some(expected) = &state.required_auth
         && header_str(&headers, "authorization") != Some(expected.as_str())
     {
@@ -287,6 +479,7 @@ async fn mcp_endpoint(
             }
             StatusCode::OK.into_response()
         }
+        axum::http::Method::GET => handle_get(&state, &headers, session),
         axum::http::Method::POST => handle_post(&state, &headers, session, &body).await,
         _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
     }
@@ -317,7 +510,15 @@ async fn handle_post(
         .unwrap_or("-")
         .to_owned();
 
-    if method.as_deref() != Some("initialize") {
+    let sessionless = state.sessionless.load(Ordering::SeqCst);
+    if !sessionless && method.as_deref() != Some("initialize") {
+        if session.is_none() {
+            state.record(format!(
+                "{} rejected: no session id",
+                method.clone().unwrap_or_default()
+            ));
+            return StatusCode::BAD_REQUEST.into_response();
+        }
         let known = session.as_ref().is_some_and(|s| {
             state
                 .sessions
@@ -331,6 +532,17 @@ async fn handle_post(
                 method.clone().unwrap_or_default()
             ));
             return StatusCode::NOT_FOUND.into_response();
+        }
+        let mut uninitialized = state.uninitialized.lock().unwrap();
+        let session = session.as_deref().unwrap_or_default();
+        if method.as_deref() == Some("notifications/initialized") {
+            if state.refuse_next_initialized.swap(false, Ordering::SeqCst) {
+                return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            }
+            uninitialized.remove(session);
+        } else if id.is_some() && uninitialized.contains(session) {
+            state.record("rejected: session not initialized".into());
+            return StatusCode::BAD_REQUEST.into_response();
         }
     }
 
@@ -373,12 +585,22 @@ async fn handle_request(
                 .lock()
                 .unwrap_or_else(|p| p.into_inner())
                 .insert(session.clone());
+            state.uninitialized.lock().unwrap().insert(session.clone());
+            let delay = state.initialize_delay_ms.load(Ordering::SeqCst) as u64;
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            let list_changed = state.offer_server_stream.load(Ordering::SeqCst)
+                || state.advertise_list_changed.load(Ordering::SeqCst);
+            let tools = if list_changed {
+                json!({"listChanged": true})
+            } else {
+                json!({})
+            };
             json_response(
                 StatusCode::OK,
-                Some(("mcp-session-id", session)),
+                (!state.sessionless.load(Ordering::SeqCst)).then_some(("mcp-session-id", session)),
                 &reply(json!({
                     "protocolVersion": "2025-03-26",
-                    "capabilities": {"tools": {}},
+                    "capabilities": {"tools": tools},
                     "serverInfo": {"name": "shale-http-reference", "version": "0.1.0"}
                 })),
             )
@@ -395,6 +617,24 @@ async fn handle_request(
                 "description": "Returns 401 so the client treats the call as fatal and closes.",
                 "inputSchema": {"type": "object", "properties": {}}
             }));
+            let dropping = [
+                "drop_stream",
+                "drop_connection",
+                "drop_without_event_id",
+                "drop_without_get",
+                "drop_and_expire_session",
+                "drop_into_outage",
+                "drop_before_answer",
+                "drop_json_body",
+            ];
+            let added = state.added_tool.lock().unwrap().clone();
+            for name in dropping.into_iter().map(str::to_owned).chain(added) {
+                specs.push(json!({
+                    "name": name,
+                    "description": "Test-only tool.",
+                    "inputSchema": {"type": "object", "properties": {}}
+                }));
+            }
             json_response(StatusCode::OK, None, &reply(json!({"tools": specs})))
         }
         "ping" => json_response(StatusCode::OK, None, &reply(json!({}))),
@@ -415,6 +655,10 @@ async fn handle_request(
                     let ms = args.get("ms").and_then(Value::as_u64).unwrap_or(0);
                     tokio::time::sleep(Duration::from_millis(ms)).await;
                     tools::text_result("slept")
+                }
+                dropped if dropped.starts_with("drop_") => {
+                    let result = reply(tools::text_result("finished after the drop"));
+                    return dropped_call_response(state, dropped, id, result);
                 }
                 "unauthorized" => {
                     state.hang_delete.store(true, Ordering::SeqCst);
