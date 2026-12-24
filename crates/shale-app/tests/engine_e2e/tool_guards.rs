@@ -27,7 +27,11 @@ async fn mcp_subprocess_crash_emits_mcp_servers_updated_with_error_status() {
             if servers.iter().any(|(cfg, st)| {
                 cfg.id == "crash-test-mcp"
                     && matches!(st, shale_core::McpServerStatus::Connected { tool_count: 2 })
-            }) && tools.len() == 2 =>
+            }) && tools
+                .iter()
+                .filter(|tool| tool.server_id == "crash-test-mcp")
+                .count()
+                == 2 =>
         {
             Some(())
         }
