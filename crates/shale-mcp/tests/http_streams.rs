@@ -552,8 +552,20 @@ async fn turning_the_server_off_stops_resuming() {
 async fn only_legacy_sessions_use_get_streams() {
     let fx = StdioFixture::new();
     let server = TestHttpServer::start(fx.root.clone(), None).await;
+    // Turning modern drops the session id, which this server would insist on.
+    server.state.sessionless.store(true, Ordering::SeqCst);
     let (events, _receiver) = transport_event_channel(8);
     let transport = Arc::new(HttpTransport::new(&server.url(), &BTreeMap::new(), events).unwrap());
+    // The version probe is sent before any version is stored, so what counts is
+    // the version that the request itself declares.
+    let probe = json!({
+        "name": "drop_stream",
+        "_meta": {"io.modelcontextprotocol/protocolVersion": "2026-07-28"}
+    });
+    let lost = transport.request(0, "tools/call", Some(probe)).await;
+    assert!(matches!(lost, Err(McpError::ResponseLost(_))), "{lost:?}");
+    assert_eq!(count_lines(&server, "GET "), 0);
+
     transport
         .request(1, "initialize", Some(json!({})))
         .await

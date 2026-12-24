@@ -57,6 +57,11 @@ pub struct ServerState {
     /// When set, `DELETE` logs `DELETE hang` and does not answer. Used to hold
     /// `client.close()` open after a fatal `tools/call`.
     pub hang_delete: AtomicBool,
+    /// The only protocol version the server speaks.
+    pub protocol_version: Mutex<&'static str>,
+    /// Answers `initialize` for any other version than `protocol_version` with
+    /// this status and body instead of offering its own version.
+    pub initialize_refusal: Mutex<Option<(StatusCode, Value)>>,
     /// Replies of `drop_*` tool calls, delivered to a resuming `GET`.
     undelivered_replies: Mutex<HashMap<String, Value>>,
     /// Advertises `tools.listChanged` and serves the standalone `GET` stream.
@@ -196,6 +201,8 @@ impl TestHttpServer {
             required_auth: required_auth.map(str::to_owned),
             root,
             hang_delete: AtomicBool::new(false),
+            protocol_version: Mutex::new("2025-03-26"),
+            initialize_refusal: Mutex::new(None),
             undelivered_replies: Mutex::new(HashMap::new()),
             offer_server_stream: AtomicBool::new(false),
             advertise_list_changed: AtomicBool::new(false),
@@ -584,6 +591,16 @@ async fn handle_request(
     match method {
         "initialize" => {
             state.init_count.fetch_add(1, Ordering::SeqCst);
+            state.record(format!(
+                "requested version {}",
+                params["protocolVersion"].as_str().unwrap_or("-")
+            ));
+            let refusal = state.initialize_refusal.lock().unwrap().clone();
+            if let Some((status, body)) = refusal
+                && params["protocolVersion"] != *state.protocol_version.lock().unwrap()
+            {
+                return json_response(status, None, &body);
+            }
             let n = state.session_counter.fetch_add(1, Ordering::SeqCst) + 1;
             let session = format!("sess-{n}");
             state
@@ -605,7 +622,7 @@ async fn handle_request(
                 StatusCode::OK,
                 (!state.sessionless.load(Ordering::SeqCst)).then_some(("mcp-session-id", session)),
                 &reply(json!({
-                    "protocolVersion": "2025-03-26",
+                    "protocolVersion": *state.protocol_version.lock().unwrap(),
                     "capabilities": {"tools": tools},
                     "serverInfo": {"name": "shale-http-reference", "version": "0.1.0"}
                 })),

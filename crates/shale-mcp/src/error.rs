@@ -2,6 +2,11 @@
 
 use thiserror::Error;
 
+use crate::jsonrpc::RpcErrorObject;
+use crate::protocol::{
+    UNSUPPORTED_PROTOCOL_VERSION, listed_versions, names_known_version, refuses_version,
+};
+
 /// MCP client and transport errors.
 #[derive(Debug, Error)]
 pub enum McpError {
@@ -42,8 +47,38 @@ pub enum McpError {
     #[error("request timed out after {0:?}")]
     Timeout(std::time::Duration),
 
-    #[error("unsupported MCP version: server answered with `{0}`")]
+    /// The server and Shale have no protocol revision in common. Holds the
+    /// revisions the server named.
+    #[error(
+        "unsupported MCP version: server only supports protocol {0}, which this version of Shale \
+         cannot speak; update Shale or use a server release that supports {newest}",
+        newest = crate::protocol::newest_modern_version()
+    )]
     UnsupportedVersion(String),
+
+    /// A modern server refused the requested revision and listed the ones it
+    /// accepts. The client renegotiates before giving up.
+    #[error("server rejected the protocol version; it supports: {}", supported.join(", "))]
+    VersionRejected { supported: Vec<String> },
+
+    /// Another error whose text says that the protocol version is not
+    /// supported, as legacy servers answer `initialize`. `supported` is empty
+    /// if the server listed no versions. The client turns it back into
+    /// [`Self::Rpc`] for every other request.
+    #[error("json-rpc error ({code}): {message}")]
+    InitializeVersionRefused {
+        code: i64,
+        message: String,
+        supported: Vec<String>,
+    },
+
+    /// The server refused a tool call because it now speaks the other protocol
+    /// era. The client has already reconnected, but the call was not repeated.
+    #[error(
+        "{0} (the server changed its protocol version; Shale has reconnected and did not repeat \
+         the call, which was probably not carried out; check before calling the tool again)"
+    )]
+    EraChanged(String),
 
     /// The server no longer knows the session, or its handshake was never
     /// completed. The request was not carried out, so it may be sent again.
@@ -80,6 +115,36 @@ impl From<reqwest::Error> for McpError {
     }
 }
 
+impl From<RpcErrorObject> for McpError {
+    fn from(error: RpcErrorObject) -> Self {
+        // The list is what makes the error actionable, so an error that merely
+        // reuses the code stays an ordinary RPC error.
+        let listed = listed_versions(error.data.as_ref());
+        if error.code == UNSUPPORTED_PROTOCOL_VERSION
+            && let Some(supported) = listed
+        {
+            return Self::VersionRejected { supported };
+        }
+        if listed.as_deref().is_some_and(names_known_version)
+            || refuses_version(&error.message)
+            || error
+                .data
+                .as_ref()
+                .is_some_and(|data| refuses_version(&data.to_string()))
+        {
+            return Self::InitializeVersionRefused {
+                code: error.code,
+                message: error.message,
+                supported: listed.unwrap_or_default(),
+            };
+        }
+        Self::Rpc {
+            code: error.code,
+            message: error.message,
+        }
+    }
+}
+
 /// Whether repeating a failed attempt to reach a server can help.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum FailureKind {
@@ -105,11 +170,14 @@ impl FailureKind {
             | McpError::Timeout(_)
             | McpError::ResponseLost(_)
             | McpError::SessionExpired
-            | McpError::SessionUnavailable(_) => Self::Temporary,
+            | McpError::SessionUnavailable(_)
+            | McpError::EraChanged(_) => Self::Temporary,
             McpError::HttpStatus { status, .. } => Self::of_status(*status),
             McpError::Unauthorized
             | McpError::InsufficientScope(_)
             | McpError::UnsupportedVersion(_)
+            | McpError::VersionRejected { .. }
+            | McpError::InitializeVersionRefused { .. }
             | McpError::Rpc { .. }
             | McpError::Protocol(_)
             | McpError::Json(_)
@@ -156,6 +224,19 @@ impl McpError {
             Self::Closed(text) => Self::Closed(scrub(&text)),
             Self::ResponseLost(text) => Self::ResponseLost(scrub(&text)),
             Self::UnsupportedVersion(text) => Self::UnsupportedVersion(scrub(&text)),
+            Self::VersionRejected { supported } => Self::VersionRejected {
+                supported: supported.iter().map(|text| scrub(text)).collect(),
+            },
+            Self::InitializeVersionRefused {
+                code,
+                message,
+                supported,
+            } => Self::InitializeVersionRefused {
+                code,
+                message: scrub(&message),
+                supported: supported.iter().map(|text| scrub(text)).collect(),
+            },
+            Self::EraChanged(text) => Self::EraChanged(scrub(&text)),
             Self::SessionUnavailable(text) => Self::SessionUnavailable(scrub(&text)),
             Self::InsufficientScope(text) => Self::InsufficientScope(scrub(&text)),
             Self::Auth(text) => Self::Auth(scrub(&text)),
@@ -177,6 +258,14 @@ impl McpError {
             | Self::SessionExpired
             | Self::Unauthorized
             | Self::ResponseTooLarge(_) => self,
+        }
+    }
+
+    /// Undoes the classification as [`Self::InitializeVersionRefused`].
+    pub(crate) fn into_plain_rpc(self) -> Self {
+        match self {
+            Self::InitializeVersionRefused { code, message, .. } => Self::Rpc { code, message },
+            other => other,
         }
     }
 
@@ -259,6 +348,16 @@ mod tests {
             (McpError::Unauthorized, Final),
             (McpError::InsufficientScope(text()), Final),
             (McpError::UnsupportedVersion(text()), Final),
+            (McpError::VersionRejected { supported: vec![] }, Final),
+            (
+                McpError::InitializeVersionRefused {
+                    code: -32602,
+                    message: text(),
+                    supported: vec![],
+                },
+                Final,
+            ),
+            (McpError::EraChanged(text()), Temporary),
             (
                 McpError::Rpc {
                     code: -32603,

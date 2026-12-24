@@ -2,7 +2,12 @@
 
 Shale includes a native Rust MCP client (`shale-mcp`) supporting both **stdio** subprocess servers and **Streamable HTTP** endpoints. Every tool call is protected by a **deny-by-default approval gate** and strict **subprocess environment isolation**.
 
-**Supported protocol revisions:** Targets `2025-03-26` during `initialize` and accepts `2024-11-05`, `2025-03-26`, `2025-06-18`, and `2025-11-25`.
+**Supported protocol revisions:** Shale speaks both protocol eras and detects which one a server implements.
+
+| Era | Versions |
+| --- | --- |
+| Modern (stateless, no handshake) | `2026-07-28` |
+| Legacy (`initialize` handshake) | requests `2025-11-25`; accepts `2024-11-05`, `2025-03-26`, `2025-06-18`, `2025-11-25` |
 
 ---
 
@@ -85,9 +90,10 @@ Connects to a remote or local MCP server over a single HTTP/HTTPS endpoint.
 | --- | --- |
 | Request format | One JSON-RPC 2.0 message per `POST` with `Content-Type: application/json` and `Accept: application/json, text/event-stream` |
 | Response handling | Parses both `application/json` bodies and `text/event-stream` SSE streams (including interleaved notifications or `ping` requests); response size capped at `4 MiB` |
-| Sessions | Tracks `Mcp-Session-Id` and `MCP-Protocol-Version` headers after `initialize`; handles `202 Accepted` for notifications; re-initializes once on `404` expired session and then lists tools again. If that fails, for example during a server outage, the call reports that it was not carried out and the next call tries again. Sends `DELETE` on disconnect, also for a session that is still being opened |
-| Dropped response streams | Tracks SSE `id` and `retry`. If a response stream ends before the reply, waits `retry` (default `1 s`) and resumes with `GET` + `Last-Event-ID` until the reply arrives, the tool timeout fires, or the server is turned off. Failed attempts are repeated with growing, slightly random pauses of up to `5 s`. The request itself is never sent again. If the stream cannot be resumed, sends `notifications/cancelled` (`reason: "response lost"`) and reports that the call may still have taken effect. A `POST` or JSON body that breaks after the request was sent is reported the same way |
-| Server stream | After the handshake, if the server advertises `listChanged`, keeps a standalone `GET` event stream open for messages outside any request (`405`, or `404` from a server that still works, means not offered). Reconnects with backoff (up to `60 s`), `retry`, and `Last-Event-ID`, and starts a new session once a server that lost it is back; lists tools again when missed events cannot be replayed; closes before the session `DELETE` |
+| Sessions (legacy) | Tracks `Mcp-Session-Id` and `MCP-Protocol-Version` headers after `initialize`; handles `202 Accepted` for notifications; re-initializes once on `404` expired session and then lists tools again. If that fails, for example during a server outage, the call reports that it was not carried out and the next call tries again. Sends `DELETE` on disconnect, also for a session that is still being opened |
+| Dropped response streams (legacy) | Tracks SSE `id` and `retry`. If a response stream ends before the reply, waits `retry` (default `1 s`) and resumes with `GET` + `Last-Event-ID` until the reply arrives, the tool timeout fires, or the server is turned off. Failed attempts are repeated with growing, slightly random pauses of up to `5 s`. The request itself is never sent again. If the stream cannot be resumed, sends `notifications/cancelled` (`reason: "response lost"`) and reports that the call may still have taken effect. A `POST` or JSON body that breaks after the request was sent is reported the same way |
+| Server stream (legacy) | After the handshake, if the server advertises `listChanged`, keeps a standalone `GET` event stream open for messages outside any request (`405`, or `404` from a server that still works, means not offered). Reconnects with backoff (up to `60 s`), `retry`, and `Last-Event-ID`, and starts a new session once a server that lost it is back; lists tools again when missed events cannot be replayed; closes before the session `DELETE` |
+| Modern requests | Stateless: no session, `DELETE` or `notifications/cancelled` (closing the response cancels the request). Sends `MCP-Protocol-Version`, `Mcp-Method`, `Mcp-Name` and, for tool parameters annotated with `x-mcp-header`, `Mcp-Param-*`; tools with an invalid annotation are hidden. These header names cannot be configured by hand. A broken response stream cannot be resumed. The specification then asks clients to send the request again with a new id. Shale does so for requests without side effects such as `tools/list`, but not for `tools/call`: you approved one call, and the lost one may have run. That call is reported as "may still have taken effect" |
 | Unreachable server | Temporary failures in the background (no connection, timeout, `404`, `408`, `409`, `425`, `429`, `5xx` except `501` and `505`) are repeated with growing pauses, up to 12 attempts in about five minutes. Final ones (any other status such as `401` or `403`, or an unsupported version) are not repeated. After either, the server is shown as disconnected with the reason and what to do. Nothing is sent until the next tool call, which tries again, or until you turn the server off and on |
 | Transport hygiene | Enforces `http://` or `https://` schemes, disables redirects (`redirect::Policy::none()`), and marks configured headers sensitive |
 | Address policy | Blocks metadata, link-local, CGNAT, reserved, and IPv6 transition addresses in the URL and after DNS resolution. `localhost` and `*.localhost` must resolve to loopback; any other hostname must not. Use `localhost` or a loopback IP for a server on this machine. If `HTTPS_PROXY`, `ALL_PROXY`, or the OS settings name a proxy by hostname, only that hostname may also be on loopback; the server's address is still checked before the request is sent to the proxy. Importing a config skips servers whose URL is refused and imports the rest |
@@ -131,14 +137,26 @@ Shale never opens the browser on its own: a server can only make the button appe
 
 ### Handshake & Tool Discovery
 
-Shale enforces the strict MCP initialization sequence:
+Shale first sends `server/discover` with its preferred modern version in `_meta`:
 
-1. Client sends `initialize` (`protocolVersion: "2025-03-26"`, empty client capabilities—no unsolicited roots/sampling/elicitation).
-2. Server responds with negotiated version and capabilities.
+- **Modern server** (it returns its supported versions, or a recognized modern error): Shale picks the newest shared version and adds the version, client info and empty client capabilities to `_meta` on every request. There is no handshake.
+- **Legacy server** (any other error, or no answer within 3 seconds): Shale falls back to the `initialize` handshake below. A stdio server that exits on the unknown request is restarted once and sent `initialize` first. A modern server that was only slow to start is recognized when it refuses `initialize`.
+- **No shared version**: the connection fails with `server only supports protocol X`.
+
+The result is remembered while the app runs, so a legacy server is probed only on its first connection. It is checked again if the server starts refusing `initialize` or the negotiated version. Over HTTP it is also checked when a request is refused in a way that a server of the other era could answer (`400`, or a JSON-RPC error from a modern server). If the server did change, Shale reconnects. A tool call that met the change is then reported as failed and not repeated, unless the server said that it refused the version (`-32022`).
+
+The legacy handshake is:
+
+1. Client sends `initialize` (`protocolVersion: "2025-11-25"`) and empty client capabilities (no unsolicited roots/sampling/elicitation).
+2. Server responds with negotiated version and capabilities. If it instead refuses the version with an error, Shale tries once more with the newest shared version that the error lists in `data.supported`, or with `2025-03-26` if it lists none. Other errors are not retried.
 3. Client sends `notifications/initialized`.
-4. If the server advertises `capabilities.tools`, Shale paginates `tools/list` (`cursor` / `nextCursor`) and automatically refreshes whenever the server emits `notifications/tools/list_changed`.
-5. If the server advertises `capabilities.prompts` or `capabilities.resources`, Shale lists `prompts/list`, `resources/list`, and `resources/templates/list` in the background with the same pagination and byte caps, and refreshes each one on its `list_changed` notification. A slow or failing list never blocks the connection. A failed list shows as `list error` next to the server, with the reason in **Settings → MCP Servers**.
-6. Server-to-client `ping` requests receive an immediate empty result; unsupported server requests receive JSON-RPC error `-32601` (`Method not found`) so servers never hang waiting for a reply.
+4. Server-to-client `ping` requests receive an immediate empty result; unsupported server requests receive JSON-RPC error `-32601` (`Method not found`) so servers never hang waiting for a reply.
+
+In both eras, if the server advertises `capabilities.tools`, Shale paginates `tools/list` (`cursor` / `nextCursor`) and refreshes whenever the server emits `notifications/tools/list_changed`. Legacy servers send that notification unprompted. Modern servers send it only to subscribers, so if one advertises `listChanged` for tools, prompts or resources, Shale keeps a `subscriptions/listen` request open. When the subscription ends, Shale opens a new one after 1 second (up to 60 seconds after repeated failures) and reads the lists again, because changes may have been missed. If it cannot be opened, the limits under "Unreachable server" apply, and the next successful request opens it again. Disconnecting closes it.
+
+If the server advertises `capabilities.prompts` or `capabilities.resources`, Shale lists `prompts/list`, `resources/list`, and `resources/templates/list` in the background with the same pagination and byte caps, and refreshes each one on its `list_changed` notification. A slow or failing list never blocks the connection. A failed list shows as `list error` next to the server, with the reason in **Settings → MCP Servers**.
+
+A modern server may answer `tools/call` with `input_required`. Shale resends the approved call, up to 3 times, if the server only wants its own `requestState` back. Requests for user input are not supported and are reported as a tool error.
 
 ---
 
