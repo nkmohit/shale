@@ -9,9 +9,34 @@ use super::*;
 const REFUSAL: &str = "I can't assist with that request.";
 const PROMPT: &str = "How should the parser handle nested quotes in shell input";
 
-/// Spawns an OpenAI-compatible server that answers chat turns but refuses title and
-/// compaction requests. The receiver gets one item per refused request.
-async fn spawn_refusing_server() -> (
+/// The text of a reply that a safety filter stops before it is finished.
+const FRAGMENT: &str = "Here is the start of";
+
+/// The ways a provider refuses a background request: the reply, and the text in it that must
+/// not be stored.
+fn refused_replies() -> [(serde_json::Value, &'static str); 2] {
+    [
+        (
+            serde_json::json!({
+                "index": 0, "delta": { "refusal": REFUSAL }, "finish_reason": "stop"
+            }),
+            REFUSAL,
+        ),
+        // An Anthropic `refusal` stop reason after some text reaches the engine in this form too.
+        (
+            serde_json::json!({
+                "index": 0, "delta": { "content": FRAGMENT }, "finish_reason": "content_filter"
+            }),
+            FRAGMENT,
+        ),
+    ]
+}
+
+/// Spawns an OpenAI-compatible server that answers chat turns but sends `refused_reply` to
+/// title and compaction requests. The receiver gets one item per refused request.
+async fn spawn_refusing_server(
+    refused_reply: serde_json::Value,
+) -> (
     String,
     mpsc::UnboundedReceiver<()>,
     tokio::task::JoinHandle<()>,
@@ -27,6 +52,7 @@ async fn spawn_refusing_server() -> (
     let task = tokio::spawn(async move {
         while let Ok((socket, _)) = listener.accept().await {
             let refused_tx = refused_tx.clone();
+            let refused_reply = refused_reply.clone();
             tokio::spawn(async move {
                 let mut socket = BufReader::new(socket);
                 let mut content_length = 0;
@@ -52,14 +78,16 @@ async fn spawn_refusing_server() -> (
                 let is_background = body.contains("Generate a concise 3 to 6 word title")
                     || body.contains("Summarize the following earlier conversation turns");
 
-                let delta = if is_background {
-                    serde_json::json!({ "refusal": REFUSAL })
+                let choice = if is_background {
+                    refused_reply
                 } else {
-                    serde_json::json!({ "content": "Track the quote depth." })
+                    serde_json::json!({
+                        "index": 0,
+                        "delta": { "content": "Track the quote depth." },
+                        "finish_reason": "stop"
+                    })
                 };
-                let chunk = serde_json::json!({
-                    "choices": [{ "index": 0, "delta": delta, "finish_reason": "stop" }]
-                });
+                let chunk = serde_json::json!({ "choices": [choice] });
                 let sse = format!("data: {chunk}\n\ndata: [DONE]\n\n");
                 let response = format!(
                     "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{sse}",
@@ -132,7 +160,13 @@ async fn engine_with_one_turn(
 
 #[tokio::test]
 async fn refused_title_requests_keep_the_title_from_the_prompt() {
-    let (base_url, mut refused, server) = spawn_refusing_server().await;
+    for (reply, _) in refused_replies() {
+        check_refused_title(reply).await;
+    }
+}
+
+async fn check_refused_title(reply: serde_json::Value) {
+    let (base_url, mut refused, server) = spawn_refusing_server(reply).await;
     let (handle, mut rx, store, conversation_id) = engine_with_one_turn(base_url).await;
 
     // The automatic title request runs in the background after the first turn.
@@ -169,7 +203,13 @@ async fn refused_title_requests_keep_the_title_from_the_prompt() {
 
 #[tokio::test]
 async fn refused_compaction_uses_the_offline_summary_and_keeps_every_message() {
-    let (base_url, mut refused, server) = spawn_refusing_server().await;
+    for (reply, refused_text) in refused_replies() {
+        check_refused_compaction(reply, refused_text).await;
+    }
+}
+
+async fn check_refused_compaction(reply: serde_json::Value, refused_text: &str) {
+    let (base_url, mut refused, server) = spawn_refusing_server(reply).await;
     let (handle, mut rx, store, conversation_id) = engine_with_one_turn(base_url).await;
     // Let the automatic title request finish, so the next refusal is the compaction's.
     wait_for_refusal(&mut refused).await;
@@ -200,8 +240,8 @@ async fn refused_compaction_uses_the_offline_summary_and_keeps_every_message() {
     let summary = after.get(summary_id).expect("summary message");
     assert_eq!(summary.role, Role::System);
     assert!(
-        !summary.content.contains(REFUSAL),
-        "the refusal was saved as the summary: {}",
+        !summary.content.contains(refused_text),
+        "the refused reply was saved as the summary: {}",
         summary.content
     );
     assert!(
