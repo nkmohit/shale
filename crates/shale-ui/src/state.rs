@@ -5354,67 +5354,7 @@ impl ShaleUiState {
                     matched_active = true;
                 }
                 if matched_active {
-                    self.announce_reply_finished(message_id);
-                    if let Some(tree) = self.active_tree.as_ref() {
-                        let (active_usage, active_cost_usd) = tree.active_path_usage_and_cost();
-                        let cache = self.active_path_cache.get_mut();
-                        cache.active_usage = active_usage;
-                        cache.active_cost_usd = active_cost_usd;
-                    }
-                    self.invalidate_branch_map_cache();
-                    if let Some(ix) = self.active_row_index(message_id) {
-                        if let Some((before, after)) = token_delta {
-                            let cache = self.active_path_cache.get_mut();
-                            cache.history_tokens = cache
-                                .history_tokens
-                                .saturating_sub(before)
-                                .saturating_add(after);
-                        }
-                        effect.remeasure_row = Some(ix);
-                    }
-                }
-            }
-            CoreEvent::ReplySaveStateChanged {
-                conversation_id: _,
-                message_id,
-                saved,
-            } => {
-                let changed = if saved {
-                    self.unsaved_reply_ids.remove(&message_id)
-                } else {
-                    self.unsaved_reply_ids.insert(message_id)
-                };
-                if changed {
-                    effect.remeasure_row = self.active_row_index(message_id);
-                }
-            }
-            CoreEvent::StreamError {
-                conversation_id,
-                message_id,
-                error,
-                usage,
-            } => {
-                self.announced_reply_ids.remove(&message_id);
-                effect.activity = self.track_reply_ended(
-                    conversation_id,
-                    message_id,
-                    &MessageStatus::Error(error.clone()),
-                );
-                let mut matched_active = false;
-                let mut token_delta: Option<(usize, usize)> = None;
-                if let Some(tree) = &mut self.active_tree
-                    && tree.conversation().id == conversation_id
-                {
-                    if let Some(msg) = tree.get_mut(message_id) {
-                        let before = estimate_message_tokens(msg);
-                        msg.status = MessageStatus::Error(error.clone());
-                        msg.usage = usage;
-                        let after = estimate_message_tokens(msg);
-                        token_delta = Some((before, after));
-                    }
-                    matched_active = true;
-                }
-                if matched_active {
+                    self.mark_message_text_dirty(message_id);
                     if let Some(tree) = self.active_tree.as_ref() {
                         let (active_usage, active_cost_usd) = tree.active_path_usage_and_cost();
                         let cache = self.active_path_cache.get_mut();
@@ -5445,8 +5385,19 @@ impl ShaleUiState {
                 {
                     rows.insert(0, ArenaSessionSummary::new(&session, true));
                 }
-                if window_id != self.window_id {
-                    return effect;
+                if matched_active {
+                    self.mark_message_text_dirty(message_id);
+                    self.invalidate_branch_map_cache();
+                    if let Some(ix) = self.active_row_index(message_id) {
+                        if let Some((before, after)) = token_delta {
+                            let cache = self.active_path_cache.get_mut();
+                            cache.history_tokens = cache
+                                .history_tokens
+                                .saturating_sub(before)
+                                .saturating_add(after);
+                        }
+                        effect.remeasure_row = Some(ix);
+                    }
                 }
                 if self.arena_slots.len() != session.columns.len()
                     || self
