@@ -286,6 +286,20 @@ fn math_common_commands_render_without_raw_latex() {
         (r"x \not= y", "x ≠ y"),
         (r"x \not{\subset} A", "x ⊄ A"),
         (r"x \not\ll y", "x ≪\u{338} y"),
+        (r"X \not\!\perp\!\!\!\perp Y", "X⊥\u{338}⊥Y"),
+        (r"X_n \not\xrightarrow{p} X", "Xₙ ↛ᵖ X"),
+        (r"a \not\overset{d}{=} b", "a ≠ᵈ b"),
+        (r"a \not\stackrel{?}{=} b", "a ≠^? b"),
+        (r"a \not\mathcal{R} b", "aR\u{338}b"),
+        (r"a \not{\;=\;} b", "a ≠ b"),
+        (r"a \not\text{ in } b", "a i\u{338}n b"),
+        (r"a \cancel{=} b", "a ≠ b"),
+        // Punctuation and signs next to a box
+        (r"\boxed{42}.", "42."),
+        (r"\boxed{50}\%", "50%"),
+        (r"x = -\boxed{3}", "x = −3"),
+        (r"a - \boxed{3}", "a − 3"),
+        (r"\boxed{x} = ?", "x = ?"),
         // Numbering
         (r"E = m \tag{1}", "E = m (1)"),
         (r"E = m \tag{Eq. A-1}", "E = m (Eq. A-1)"),
@@ -314,12 +328,41 @@ fn math_common_commands_render_without_raw_latex() {
 }
 
 #[test]
+fn math_negation_stays_visible_where_no_symbol_can_be_struck() {
+    for (latex, expected) in [
+        (r"a \not\preccurlyeq b", r"a \not \preccurlyeq b"),
+        (r"a \not\frac{b}{c}", r"a \not b/c"),
+        (r"a \not\left(b\right)", r"a \not (b)"),
+        (r"a \not{} = b", r"a \not = b"),
+        (r"a \not", r"a \not"),
+    ] {
+        assert_eq!(render_latex_unicode(latex), expected, "source: {latex}");
+    }
+}
+
+#[test]
+fn math_bars_do_not_split_table_cells() {
+    use markdown::mdast::Node;
+
+    let table = "| $\\lvert a \\rvert$ | name |\n| --- | --- |\n| $\\lvert x \\rvert$ | abs |\n";
+    let rendered = render_inline_math_unicode(table);
+    let cells: Vec<String> = markdown_nodes(&rendered)
+        .iter()
+        .filter(|node| matches!(node, Node::TableCell(_)))
+        .map(ToString::to_string)
+        .collect();
+    assert_eq!(cells, ["|a|", "name", "|x|", "abs"], "{rendered}");
+}
+
+#[test]
 fn math_unknown_commands_keep_surrounding_spaces() {
     for (latex, expected) in [
         (r"a \customcmd b", r"a \customcmd b"),
         (r"a \customcmd_1 b", r"a \customcmd₁ b"),
         (r"a \foo \bar b", "a \\foo b\u{304}"),
         (r"(\customcmd)", r"(\customcmd)"),
+        (r"\customcmd.", r"\customcmd."),
+        (r"-\customcmd", r"−\customcmd"),
         (r"\customcmd(x)", r"\customcmd(x)"),
         (r"\text{if } \customcmd", r"if \customcmd"),
     ] {

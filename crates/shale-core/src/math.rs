@@ -1266,6 +1266,7 @@ fn is_isolated_atom(node: &MathNode) -> bool {
         MathNode::Subscript { base, .. }
         | MathNode::Superscript { base, .. }
         | MathNode::SubSuperscript { base, .. } => is_isolated_atom(base),
+        MathNode::Row(items) => items.first().is_some_and(is_isolated_atom),
         _ => false,
     }
 }
@@ -1276,6 +1277,16 @@ fn is_open_punct(node: &MathNode) -> bool {
 
 fn is_close_or_punct(node: &MathNode) -> bool {
     matches!(node, MathNode::Operator(op) if matches!(op.as_str(), ")" | "]" | "}" | "⟩" | "⌋" | "⌉" | "," | ";" | ":" | "!" | "."))
+}
+
+/// Returns `true` for punctuation that the lexer does not see as an operator, because elsewhere it
+/// can be a term of its own (`x = ?`, `= .5`).
+fn is_trailing_punct(node: &MathNode) -> bool {
+    match node {
+        MathNode::Identifier(s) => matches!(s.as_str(), "." | "?"),
+        MathNode::Text(s) => s.starts_with(['.', ',', ';', ':', '?', '!', '%']),
+        _ => false,
+    }
 }
 
 fn is_unary_sign(op: &str) -> bool {
@@ -1289,11 +1300,8 @@ fn needs_space_between(prev_prev: Option<&MathNode>, prev: &MathNode, next: &Mat
     if is_open_punct(prev) || is_close_or_punct(next) {
         return false;
     }
-    if (is_isolated_atom(prev) && !is_open_punct(next)) || is_isolated_atom(next) {
-        // `\text{Answer: }` carries its own space verbatim.
-        let already_spaced = matches!(prev, MathNode::Text(t) if t.ends_with(char::is_whitespace))
-            || matches!(next, MathNode::Text(t) if t.starts_with(char::is_whitespace));
-        return !already_spaced;
+    if is_isolated_atom(prev) && is_trailing_punct(next) {
+        return false;
     }
     if let Some(op) = spacing_operator(prev) {
         if op == "," || op == ";" {
@@ -1314,6 +1322,12 @@ fn needs_space_between(prev_prev: Option<&MathNode>, prev: &MathNode, next: &Mat
         if is_spaced_binary_operator(op) {
             return true;
         }
+    }
+    if (is_isolated_atom(prev) && !is_open_punct(next)) || is_isolated_atom(next) {
+        // `\text{Answer: }` carries its own space verbatim.
+        let already_spaced = matches!(prev, MathNode::Text(t) if t.ends_with(char::is_whitespace))
+            || matches!(next, MathNode::Text(t) if t.starts_with(char::is_whitespace));
+        return !already_spaced;
     }
     if next.is_spaced_operator() {
         return true;
@@ -2475,11 +2489,24 @@ impl<'a> Parser<'a> {
             "overbrace" => Some(self.parse_brace(AccentKind::Overbrace)),
             "underbrace" => Some(self.parse_brace(AccentKind::Underbrace)),
 
-            // Negation, applied to the next symbol
-            "not" => Some(negate(self.parse_required_arg())),
+            // Negation, applied to the next symbol. A space in between only moves the slash.
+            "not" => {
+                while matches!(self.peek(), Some(Token::Command(c)) if is_space_command(c)) {
+                    self.next();
+                }
+                Some(negate(self.parse_required_arg()))
+            }
 
-            // Strikes and colors have no Unicode equivalent, so the body passes through.
-            "cancel" | "bcancel" | "xcancel" => Some(self.parse_required_arg()),
+            // Strikes and colors have no Unicode equivalent, so the body passes through. A struck
+            // relation is a negated one, though: `a \cancel{=} b` must not read `a = b`.
+            "cancel" | "bcancel" | "xcancel" => {
+                let body = self.parse_required_arg();
+                Some(if body.is_spaced_operator() {
+                    negate(body)
+                } else {
+                    body
+                })
+            }
             "textcolor" => {
                 self.skip_color_spec(cmd);
                 Some(self.parse_required_arg())
@@ -2708,21 +2735,50 @@ fn combine_scripts(base: MathNode, sub: Option<MathNode>, sup: Option<MathNode>)
 /// Combining long solidus overlay, which strikes through the preceding character.
 const COMBINING_SLASH: char = '\u{0338}';
 
-/// Applies `\not` to `node`. As in TeX, only the first symbol of a group is struck.
-fn negate(node: MathNode) -> MathNode {
+fn is_space_command(cmd: &str) -> bool {
+    matches!(cmd, "!" | "," | ":" | ";" | " " | "quad" | "qquad")
+}
+
+/// Applies `\not` to `node`. As in TeX, only the first symbol of a group is struck. In front of
+/// anything that has no such symbol the command stays visible: without it, the formula would state
+/// the opposite.
+fn negate(mut node: MathNode) -> MathNode {
+    if strike_first_symbol(&mut node) {
+        return node;
+    }
+    let command = MathNode::RawFallback(r"\not".to_owned());
     match node {
-        MathNode::Operator(op) => MathNode::Operator(negate_symbol(&op)),
-        MathNode::Identifier(ident) => MathNode::Identifier(negate_symbol(&ident)),
-        MathNode::Number(number) => MathNode::Number(negate_symbol(&number)),
-        MathNode::Text(text) => MathNode::Text(negate_symbol(&text)),
+        node if node.is_empty() => command,
         MathNode::Row(mut items) => {
-            if let Some(first) = items.first_mut() {
-                let symbol = std::mem::replace(first, MathNode::Row(Vec::new()));
-                *first = negate(symbol);
-            }
+            items.insert(0, command);
             MathNode::Row(items)
         }
-        other => other,
+        node => MathNode::Row(vec![command, node]),
+    }
+}
+
+/// Strikes the first symbol of `node` in place. Returns `false` if it does not start with one.
+fn strike_first_symbol(node: &mut MathNode) -> bool {
+    match node {
+        MathNode::Operator(symbol)
+        | MathNode::Identifier(symbol)
+        | MathNode::Number(symbol)
+        | MathNode::Text(symbol) => {
+            let symbol_start = symbol.len() - symbol.trim_start().len();
+            let struck = negate_symbol(&symbol[symbol_start..]);
+            symbol.replace_range(symbol_start.., &struck);
+            !struck.is_empty()
+        }
+        MathNode::Row(items) => items
+            .iter_mut()
+            .find(|item| !matches!(item, MathNode::Space(_)))
+            .is_some_and(strike_first_symbol),
+        MathNode::Styled { body: inner, .. }
+        | MathNode::Stacked { base: inner, .. }
+        | MathNode::Subscript { base: inner, .. }
+        | MathNode::Superscript { base: inner, .. }
+        | MathNode::SubSuperscript { base: inner, .. } => strike_first_symbol(inner),
+        _ => false,
     }
 }
 
