@@ -507,7 +507,7 @@ impl HotkeyDaemon {
         }
 
         if normalized_new == previous.effective {
-            return Ok(previous);
+            return self.restore_lost_binding(id);
         }
 
         // Release old shortcut before acquiring the new one.
@@ -539,6 +539,77 @@ impl HotkeyDaemon {
                 Err(err)
             }
         }
+    }
+
+    /// Registers a bound shortcut again if it has stopped working. The binding
+    /// stays if that fails, so that it can be tried once more later.
+    pub(super) fn restore_lost_binding(
+        &mut self,
+        id: &str,
+    ) -> Result<RegisteredShortcut, HotkeyError> {
+        let Some(previous) = self.bindings.get(id).cloned() else {
+            return Err(HotkeyError::NotRegistered { id: id.to_owned() });
+        };
+        if self.backend.binding_problem(id).is_none() {
+            return Ok(previous);
+        }
+        let restored = self.backend.restore_binding(id)?;
+        self.shortcut_index.remove(&previous.effective);
+        let registered = RegisteredShortcut {
+            requested: previous.requested,
+            effective: restored
+                .effective
+                .normalize_for_platform(self.backend.platform()),
+            ..restored
+        };
+        self.shortcut_index
+            .insert(registered.effective, id.to_owned());
+        self.bindings.insert(id.to_owned(), registered.clone());
+        Ok(registered)
+    }
+
+    /// Tries once to get a Quick Ask shortcut back after the backend lost its
+    /// connection. Returns whether to try again later.
+    ///
+    /// Binding may show a dialog of the desktop. `may_bind` therefore allows it
+    /// only once, and a user who declines or misses it is not asked again.
+    pub(super) fn recover_quick_ask(&mut self, may_bind: &mut bool) -> bool {
+        let id = super::QUICK_ASK_SHORTCUT_ID;
+        let Some(binding) = self.bindings.get(id) else {
+            return false;
+        };
+        let shortcut = binding.effective;
+        if self.backend.binding_problem(id).is_none() {
+            return false;
+        }
+        if let Err(err) = self.backend.reconnect() {
+            tracing::debug!(error = %err, "global hotkey backend cannot reconnect yet");
+            return true;
+        }
+        if std::mem::take(may_bind)
+            && let Err(err) = self.restore_lost_binding(id)
+        {
+            tracing::warn!(error = %err, "failed to bind the global Quick Ask shortcut again");
+        }
+        let status = self.status_snapshot(id, &shortcut.to_string());
+        if let (Some(problem), Some(fallback_instructions)) = (
+            self.backend.binding_problem(id),
+            status.fallback_instructions.clone(),
+        ) {
+            self.sink.emit(HotkeyEvent::RegistrationFailed {
+                id: id.to_owned(),
+                shortcut,
+                reason: RegistrationFailureReason::BackendUnavailable { detail: problem },
+                fallback_instructions,
+            });
+        }
+        self.sink.emit(HotkeyEvent::StatusChanged(status));
+        false
+    }
+
+    /// Lets the backend report on `lost` when the system drops its connection.
+    pub(super) fn watch_connection(&mut self, lost: std::sync::mpsc::Sender<()>) -> bool {
+        self.backend.watch_connection(lost)
     }
 
     /// Unregisters a previously registered shortcut by ID.

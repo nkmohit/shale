@@ -110,11 +110,20 @@ Shale refuses a shortcut that would interfere with something else:
 - keys without a modifier or with only `Shift`, except function keys
 - on Windows, `Ctrl+Alt` with a key that types a character. Many keyboard layouts use it as `AltGr`, so it would block characters such as `@` or `€` in every app. On Linux, Shale allows it and shows a warning.
 
+The shortcut you press, the one Settings shows, and the one Shale registers are meant to be the same key with the same modifiers. Shale looks up which key types a letter, digit, or punctuation character on your keyboard layout, and refuses the shortcut with a reason when it cannot be sure:
+
+- a character that your layout types only with `Shift`, `⌥`, or `AltGr`, such as `/` on a German keyboard
+- `Shift` with a digit or punctuation key, because the system reports the shifted character and not the key
+- a character that more than one key types
+
+A key on the numeric keypad counts as the key with the same character in the main block, because Shale cannot tell them apart when you record a shortcut.
+
 If a saved shortcut is no longer allowed, Shale tells you, keeps showing it in Settings, and uses the default until you choose another one.
 
-- **macOS:** Shale needs no Accessibility or Input Monitoring permission for this. Some macOS 15 versions refuse shortcuts whose only modifiers are `⌥` or `⌥⇧`. Add `⌘` or `⌃` if that happens.
+- **macOS:** Shale needs no Accessibility or Input Monitoring permission for this. Some macOS 15 versions refuse shortcuts whose only modifiers are `⌥` or `⌥⇧`. Add `⌘` or `⌃` if that happens. Letters, digits, and punctuation are looked up on the keyboard layout that is active when the shortcut is registered. After you switch to another layout, the shortcut stays on the same key until Shale starts again.
 - **Windows:** punctuation keys follow the keyboard layout that is active when the shortcut is registered. After you switch to another layout, restart Shale to follow it. A character that needs `Shift` or `AltGr` on your layout cannot be used.
-- **Linux (X11):** the shortcut follows a change of the keyboard layout.
+- **Linux (X11):** the shortcut follows a change of the keyboard layout, such as one from `setxkbmap`. If the new layout has no such key, or another app holds it, Settings says so, and **Re-probe portal** tries again. If several layouts are loaded and you switch between them, the shortcut stays on the same key.
+- **Linux (Wayland):** the desktop portal registers the shortcut. If the portal closes the session or restarts, Shale connects again and binds the shortcut once more by itself. It does that only once after each start, because some desktops ask you each time. After that, use **Re-probe portal** in Settings.
 
 ---
 

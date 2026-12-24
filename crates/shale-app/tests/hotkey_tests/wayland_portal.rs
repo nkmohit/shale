@@ -646,3 +646,154 @@ fn wayland_refresh_recovers_after_session_creation_failed_at_startup() {
     assert_eq!(status.state, shale_core::GlobalHotkeyState::Active);
     assert_eq!(status.shortcut, "Ctrl+Alt+K");
 }
+
+/// A portal whose sessions the test can end.
+#[derive(Clone, Default)]
+struct RestartingPortal {
+    state: Arc<Mutex<RestartingPortalState>>,
+}
+
+#[derive(Default)]
+struct RestartingPortalState {
+    sessions: usize,
+    binds: usize,
+    /// Number of `CreateSession` calls that fail from now on.
+    unreachable: usize,
+    callback: Option<PortalSignalCallback>,
+}
+
+impl RestartingPortal {
+    fn handle(session: usize) -> String {
+        format!("/org/freedesktop/portal/desktop/session/1_9/s{session}")
+    }
+
+    fn signal(&self, signal: PortalSignal) {
+        let callback = self.state.lock().expect("lock").callback.clone();
+        callback.expect("signal callback")(signal);
+    }
+
+    fn end_session(&self, session: usize) {
+        self.signal(PortalSignal::SessionLost {
+            session_handle: Self::handle(session),
+            reason: "The desktop portal stopped or restarted".to_owned(),
+        });
+    }
+
+    fn binds(&self) -> usize {
+        self.state.lock().expect("lock").binds
+    }
+}
+
+impl PortalTransport for RestartingPortal {
+    fn probe(&self, _env: &SessionEnv) -> BackendAvailability {
+        BackendAvailability::Available
+    }
+
+    fn attach_signal_callback(&mut self, callback: PortalSignalCallback) {
+        self.state.lock().expect("lock").callback = Some(callback);
+    }
+
+    fn create_session(
+        &mut self,
+        _request: &PortalRequest,
+    ) -> Result<(u32, Option<String>), String> {
+        let mut state = self.state.lock().expect("lock");
+        if state.unreachable > 0 {
+            state.unreachable -= 1;
+            return Err("the portal is not running".to_owned());
+        }
+        state.sessions += 1;
+        Ok((0, Some(Self::handle(state.sessions))))
+    }
+
+    fn bind_shortcuts(
+        &mut self,
+        request: &PortalRequest,
+    ) -> Result<(u32, Vec<BoundPortalShortcut>), String> {
+        let PortalRequest::BindShortcuts { shortcuts, .. } = request else {
+            return Err("unexpected request".to_owned());
+        };
+        self.state.lock().expect("lock").binds += 1;
+        let bound = shortcuts.iter().map(|spec| BoundPortalShortcut {
+            id: spec.id.clone(),
+            description: spec.description.clone(),
+            trigger_description: spec.preferred_trigger.clone(),
+            effective_shortcut: parse_xdg_trigger(&spec.preferred_trigger).ok(),
+        });
+        Ok((0, bound.collect()))
+    }
+
+    fn close_session(&mut self, _request: &PortalRequest) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+#[test]
+fn lost_portal_session_is_reported_and_bound_again_only_once() {
+    use shale_core::GlobalHotkeyState::{Active, Degraded};
+
+    let portal = RestartingPortal::default();
+    let transport = portal.clone();
+    let (daemon, mut events) = DeferredHotkeyDaemon::spawn_with_factory(move || {
+        Box::new(WaylandPortalBackend::with_transport(
+            SessionEnv::default(),
+            Box::new(transport),
+        ))
+    });
+    assert!(matches!(
+        daemon.wait_ready_timeout(Duration::from_secs(5)),
+        Some(DaemonStartOutcome::Active { .. })
+    ));
+    let mut next_event = || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        loop {
+            if let Ok(event) = events.try_recv() {
+                return event;
+            }
+            assert!(Instant::now() < deadline, "no hotkey event");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+    };
+    let status = |event: HotkeyEvent| match event {
+        HotkeyEvent::StatusChanged(status) => status,
+        other => panic!("expected a status, got {other:?}"),
+    };
+
+    // The portal restarts and is not back at the first attempt.
+    portal.state.lock().expect("lock").unreachable = 1;
+    portal.end_session(1);
+    let lost = status(next_event());
+    assert_eq!(lost.state, Degraded);
+    let diagnostic = lost.diagnostic.expect("reason");
+    assert!(diagnostic.contains("stopped or restarted"), "{diagnostic}");
+    let back = status(next_event());
+    assert_eq!(back.state, Active, "{back:?}");
+    assert_eq!(portal.binds(), 2);
+    portal.signal(PortalSignal::Activated {
+        session_handle: RestartingPortal::handle(2),
+        shortcut_id: QUICK_ASK_SHORTCUT_ID.to_owned(),
+        timestamp_ms: 7,
+    });
+    assert!(matches!(next_event(), HotkeyEvent::Triggered { .. }));
+
+    // A late report about the first session changes nothing.
+    portal.end_session(1);
+
+    // The next time, Shale connects but leaves the question to the user.
+    portal.end_session(2);
+    assert_eq!(status(next_event()).state, Degraded);
+    assert!(matches!(
+        next_event(),
+        HotkeyEvent::RegistrationFailed { .. }
+    ));
+    let unbound = status(next_event());
+    assert_eq!(unbound.state, Degraded);
+    let diagnostic = unbound.diagnostic.expect("reason");
+    assert!(diagnostic.contains("only once"), "{diagnostic}");
+    assert_eq!(portal.binds(), 2);
+
+    let reply = super::deferred_lifecycle::serve_command(&daemon, HotkeyCommand::RefreshStatus);
+    assert_eq!(reply.state, Active, "{reply:?}");
+    assert_eq!(portal.binds(), 3);
+    assert_eq!(daemon.shutdown_and_wait(Duration::from_secs(5)), Ok(true));
+}

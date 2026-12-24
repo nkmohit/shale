@@ -2,8 +2,8 @@
 
 use super::{
     BackendAvailability, BackendKind, DaemonState, GlobalShortcut, HotkeyAction, HotkeyDaemon,
-    HotkeyError, Platform, QUICK_ASK_SHORTCUT_ID, RegistrationFailureReason, ShortcutBinding,
-    ShortcutRules, parse_shortcut, select_default_backend,
+    HotkeyError, Platform, QUICK_ASK_SHORTCUT_ID, RegisteredShortcut, RegistrationFailureReason,
+    ShortcutBinding, ShortcutRules, parse_shortcut, select_default_backend,
 };
 
 impl HotkeyDaemon {
@@ -37,13 +37,10 @@ impl HotkeyDaemon {
             },
             DaemonState::Running { backend } => {
                 if let Some(binding) = binding {
-                    shale_core::GlobalHotkeyStatus {
-                        state: shale_core::GlobalHotkeyState::Active,
-                        backend: backend.to_string(),
-                        shortcut,
-                        portal_trigger_description,
-                        diagnostic: self.rules.warning(binding.effective).map(ToOwned::to_owned),
-                        fallback_instructions: None,
+                    let platform = self.backend.platform();
+                    match self.backend.binding_problem(shortcut_id) {
+                        Some(problem) => lost_binding_status(binding, platform, problem),
+                        None => active_binding_status(binding, platform),
                     }
                 } else {
                     shale_core::GlobalHotkeyStatus {
@@ -85,7 +82,8 @@ impl HotkeyDaemon {
     /// Reports the Quick Ask shortcut status, first retrying registration when a
     /// running daemon does not hold `configured_shortcut` (for example because
     /// another application owned it earlier). A degraded daemon probes its
-    /// backend again first, because the desktop portal may have started since.
+    /// backend again first, because the desktop portal may have started since. A
+    /// shortcut that was bound and has stopped working is bound again.
     ///
     /// Compares against the *requested* shortcut because a desktop portal may
     /// legitimately grant a different effective one, which must not be rebound
@@ -110,6 +108,9 @@ impl HotkeyDaemon {
         if can_register && !holds_configured {
             self.apply_quick_ask_shortcut(configured_shortcut)
         } else {
+            if let Err(err) = self.restore_lost_binding(QUICK_ASK_SHORTCUT_ID) {
+                tracing::info!(error = %err, "global Quick Ask shortcut still does not work");
+            }
             self.status_snapshot(QUICK_ASK_SHORTCUT_ID, configured_shortcut)
         }
     }
@@ -212,6 +213,42 @@ impl HotkeyDaemon {
                 }
             }
         }
+    }
+}
+
+/// Status of a shortcut that works.
+pub(super) fn active_binding_status(
+    registered: &RegisteredShortcut,
+    platform: Platform,
+) -> shale_core::GlobalHotkeyStatus {
+    shale_core::GlobalHotkeyStatus {
+        state: shale_core::GlobalHotkeyState::Active,
+        backend: registered.backend.to_string(),
+        shortcut: registered.effective.format_for_platform(platform),
+        portal_trigger_description: registered.portal_trigger_description.clone(),
+        diagnostic: ShortcutRules::for_platform(platform)
+            .warning(registered.effective)
+            .map(ToOwned::to_owned),
+        fallback_instructions: None,
+    }
+}
+
+/// Status of a shortcut that worked and does not now, because of `problem`.
+pub(super) fn lost_binding_status(
+    registered: &RegisteredShortcut,
+    platform: Platform,
+    problem: String,
+) -> shale_core::GlobalHotkeyStatus {
+    let in_app = GlobalShortcut::default_quick_ask().format_for_platform(platform);
+    shale_core::GlobalHotkeyStatus {
+        state: shale_core::GlobalHotkeyState::Degraded,
+        backend: registered.backend.to_string(),
+        shortcut: registered.effective.format_for_platform(platform),
+        portal_trigger_description: None,
+        diagnostic: Some(problem),
+        fallback_instructions: Some(format!(
+            "Press \"Re-probe portal\" to try again, or choose another shortcut. {in_app} opens Quick Ask while Shale is focused."
+        )),
     }
 }
 

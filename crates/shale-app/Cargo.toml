@@ -44,7 +44,7 @@ tracing-subscriber.workspace = true
 # Stay on the ashpd line (and runtime feature) that gpui-kit uses, so that no
 # second zbus 5 stack is linked.
 ashpd = { version = "0.13", default-features = false, features = ["async-io", "global_shortcuts"] }
-x11rb = "0.13.2"
+x11rb = { version = "0.13.2", features = ["xkb"] }
 
 [build-dependencies]
 embed-resource = "3.0"
@@ -59,3 +59,5 @@ tempfile.workspace = true
 [target.'cfg(target_os = "linux")'.dev-dependencies]
 # The `bus-impl` feature lets the portal tests play the session bus.
 zbus = { version = "5.19", default-features = false, features = ["async-io", "bus-impl"] }
+# The keyboard layout test presses keys through the XTEST extension.
+x11rb = { version = "0.13.2", features = ["xtest"] }

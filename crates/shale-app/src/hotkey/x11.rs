@@ -68,14 +68,18 @@ impl X11KeySpec {
     }
 }
 
+/// The keysyms of one key: an entry for each keyboard group (a layout that is
+/// loaded now), with the keysyms for no modifier, Shift, AltGr, and AltGr+Shift.
+#[cfg(any(target_os = "linux", test))]
+pub(super) type X11KeyGroups = Vec<Vec<u32>>;
+
 /// Snapshot of the X server's keyboard and modifier mapping.
 #[cfg(any(target_os = "linux", test))]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(super) struct X11Keymap {
     pub(super) min_keycode: u8,
-    pub(super) keysyms_per_keycode: u8,
-    /// `keysyms_per_keycode` entries for each keycode, from `min_keycode` on.
-    pub(super) keysyms: Vec<u32>,
+    /// The keys from `min_keycode` on.
+    pub(super) keys: Vec<X11KeyGroups>,
     /// Keycodes of the eight modifiers (Shift, Lock, Control, Mod1 to Mod5),
     /// with the same number of entries for each. Unused entries are `0`.
     pub(super) modifier_keycodes: Vec<u8>,
@@ -85,21 +89,70 @@ pub(super) struct X11Keymap {
 impl X11Keymap {
     const NUM_LOCK_KEYSYM: u32 = 0xff7f;
 
-    /// Returns every keycode that can produce `keysym`.
-    pub(super) fn keycodes_for_keysym(&self, keysym: u32) -> Vec<u8> {
-        if self.keysyms_per_keycode == 0 {
-            return Vec::new();
-        }
+    fn keycodes(&self, matches: impl Fn(&X11KeyGroups) -> bool) -> Vec<u8> {
         (self.min_keycode..=u8::MAX)
-            .zip(self.keysyms.chunks(usize::from(self.keysyms_per_keycode)))
-            .filter(|(_, keysyms)| keysyms.contains(&keysym))
+            .zip(&self.keys)
+            .filter(|(_, key)| matches(key))
             .map(|(keycode, _)| keycode)
             .collect()
     }
 
+    /// Finds the keys to grab for `keysym`: those that give it without Shift or
+    /// AltGr in `active_group`.
+    ///
+    /// The error says why the key that the user means is not known. GPUI does not
+    /// report AltGr, so a character that one key types directly and another key
+    /// types with AltGr does not tell which of the two was pressed.
+    pub(super) fn resolve_keycodes(
+        &self,
+        keysym: u32,
+        name: &str,
+        active_group: u8,
+    ) -> Result<Vec<u8>, String> {
+        // A key with fewer groups than there are layouts repeats them.
+        let levels = |key: &X11KeyGroups| -> Vec<u32> {
+            key.get(usize::from(active_group) % key.len().max(1))
+                .cloned()
+                .unwrap_or_default()
+        };
+        let direct = self.keycodes(|key| levels(key).first() == Some(&keysym));
+        let with_shift = self.keycodes(|key| levels(key).get(1) == Some(&keysym));
+        let mut with_alt_gr = self.keycodes(|key| levels(key).iter().skip(2).any(|k| *k == keysym));
+        with_alt_gr.retain(|keycode| !direct.contains(keycode));
+
+        if !direct.is_empty() {
+            return if with_alt_gr.is_empty() {
+                Ok(direct)
+            } else {
+                Err(format!(
+                    "the keyboard layout has more than one key for '{name}', one of them with \
+                     AltGr, and Shale cannot tell which one you mean. Choose another key"
+                ))
+            };
+        }
+        if !with_shift.is_empty() || !with_alt_gr.is_empty() {
+            return Err(format!(
+                "'{name}' is typed with Shift or AltGr on the keyboard layout. Choose a key that \
+                 types its character without them"
+            ));
+        }
+        // The active layout may use another script. Its keys are then named after
+        // the first other layout that has the character.
+        let groups = self.keys.iter().map(Vec::len).max().unwrap_or(0);
+        (0..groups)
+            .map(|group| {
+                self.keycodes(|key| {
+                    key.get(group).and_then(|levels| levels.first()) == Some(&keysym)
+                })
+            })
+            .find(|keycodes| !keycodes.is_empty())
+            .ok_or_else(|| format!("the keyboard layout has no '{name}' key. Choose another key"))
+    }
+
     /// Returns the mask of the modifier that holds NumLock, or `0` without one.
     pub(super) fn num_lock_mask(&self) -> u16 {
-        let num_lock_keycodes = self.keycodes_for_keysym(Self::NUM_LOCK_KEYSYM);
+        let num_lock_keycodes =
+            self.keycodes(|key| key.iter().flatten().any(|k| *k == Self::NUM_LOCK_KEYSYM));
         let keycodes_per_modifier = (self.modifier_keycodes.len() / 8).max(1);
         self.modifier_keycodes
             .chunks(keycodes_per_modifier)
@@ -353,6 +406,26 @@ impl HotkeyBackend for X11Backend {
             }
         }
         Vec::new()
+    }
+
+    fn binding_problem(&self, id: &str) -> Option<String> {
+        #[cfg(target_os = "linux")]
+        {
+            self.native.as_ref()?.binding_problem(id)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = id;
+            None
+        }
+    }
+
+    fn restore_binding(&mut self, id: &str) -> Result<RegisteredShortcut, HotkeyError> {
+        #[cfg(target_os = "linux")]
+        if let Some(native) = &self.native {
+            return native.restore_binding(id);
+        }
+        Err(HotkeyError::NotRegistered { id: id.to_owned() })
     }
 
     fn stop(&mut self) -> Result<(), HotkeyError> {

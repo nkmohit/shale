@@ -62,6 +62,27 @@ impl HotkeyWindowRouter {
         }
     }
 
+    /// Applies `event` to every open window.
+    fn deliver_to_all(&self, event: &CoreEvent, cx: &mut App) {
+        // End the borrow before updating a window: its callbacks may re-enter
+        // the router.
+        let targets: Vec<_> = self
+            .windows
+            .borrow()
+            .iter()
+            .map(|entry| (entry.handle, entry.view.clone()))
+            .collect();
+        for (handle, view) in targets {
+            if let Some(view) = view.upgrade() {
+                let _ = handle.update(cx, |_, window, cx| {
+                    view.update(cx, |view, cx| {
+                        view.apply_core_event(event.clone(), window, cx);
+                    });
+                });
+            }
+        }
+    }
+
     /// Applies `event` to the focused window, else the most recently active live one.
     ///
     /// Closed windows are forgotten along the way. Returns `false` when no window
@@ -121,10 +142,17 @@ pub(crate) async fn run_hotkey_event_loop(
                 None => break,
             },
         };
-        if let Some(core_event) = hotkey_event_to_core_event(event)
-            && !cx.update(|cx| router.deliver(core_event, cx))
-        {
-            tracing::warn!("no open window to receive a global hotkey event");
+        match hotkey_event_to_core_event(event) {
+            // Each window has its own Settings and shortcut hints.
+            Some(event @ CoreEvent::GlobalHotkeyStatusUpdated { .. }) => {
+                cx.update(|cx| router.deliver_to_all(&event, cx));
+            }
+            Some(event) => {
+                if !cx.update(|cx| router.deliver(event, cx)) {
+                    tracing::warn!("no open window to receive a global hotkey event");
+                }
+            }
+            None => {}
         }
     }
 }
@@ -325,6 +353,24 @@ mod tests {
         harness.press_quick_ask(cx);
         assert!(quick_ask_open(&second, cx));
         assert!(!quick_ask_open(&third, cx));
+    }
+
+    #[gpui::test]
+    fn status_reaches_every_window(cx: &mut TestAppContext) {
+        let harness = Harness::new(cx);
+        let second = harness.open_secondary(cx);
+        let event = CoreEvent::GlobalHotkeyStatusUpdated {
+            status: shale_core::GlobalHotkeyStatus {
+                state: shale_core::GlobalHotkeyState::Degraded,
+                ..Default::default()
+            },
+        };
+        cx.update(|cx| harness.router.deliver_to_all(&event, cx));
+        for window in [&harness.primary, &second] {
+            let view = window.1.upgrade().expect("view is alive");
+            let state = cx.update(|cx| view.read(cx).state().global_hotkey_status.state);
+            assert_eq!(state, shale_core::GlobalHotkeyState::Degraded);
+        }
     }
 
     #[gpui::test]

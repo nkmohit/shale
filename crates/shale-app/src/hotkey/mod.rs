@@ -25,6 +25,8 @@ mod deferred;
 mod macos;
 #[cfg(target_os = "macos")]
 mod macos_carbon;
+#[cfg(target_os = "macos")]
+mod macos_layout;
 mod mock;
 #[cfg(target_os = "linux")]
 mod portal_ashpd;

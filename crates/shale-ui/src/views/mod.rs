@@ -29,11 +29,13 @@ use gpui_kit::component::message_scroller::MessageScrollerState;
 use gpui_kit::component::slider::{SliderEvent, SliderState};
 use gpui_kit::component::{ActiveTheme as _, v_flex};
 use gpui_kit::{
-    AppContext as _, Context, Entity, FocusHandle, Focusable, IntoElement, KeyDownEvent,
-    ListAlignment, ListOffset, ListState, ParentElement as _, Pixels, Render, ScrollHandle,
-    Styled as _, Subscription, Task, WeakFocusHandle, Window, div, point, prelude::*, px,
+    AppContext as _, Context, Entity, FocusHandle, Focusable, IntoElement, KeyDownEvent, Keystroke,
+    ListAlignment, ListOffset, ListState, Modifiers, ParentElement as _, Pixels, Render,
+    ScrollHandle, Styled as _, Subscription, Task, WeakFocusHandle, Window, div, point, prelude::*,
+    px,
 };
 use shale_core::mcp::strip_redacted_query;
+use shale_core::shortcut::KeyCode;
 use shale_core::{
     AppCommand, ArenaTarget, AssistantPreset, Attachment, AttachmentId, AttachmentKind,
     ConversationId, CoreEvent, DEFAULT_MCP_TOOL_TIMEOUT_SECS, ExternalAppKind, Folder, FolderId,
@@ -4793,6 +4795,13 @@ impl ShaleRootView {
                     cx.stop_propagation();
                     return;
                 }
+                if let Some(problem) = unrecordable_key(ks, window.modifiers()) {
+                    self.state.recording_global_shortcut = false;
+                    self.state.global_shortcut_conflict = Some(problem);
+                    cx.stop_propagation();
+                    cx.notify();
+                    return;
+                }
                 let mut parts: Vec<String> = Vec::with_capacity(5);
                 if ks.modifiers.control {
                     parts.push("Ctrl".to_owned());
@@ -6495,6 +6504,26 @@ pub(crate) fn byte_offset_to_position(
     let line_start = prefix.rfind('\n').map_or(0, |i| i + 1);
     let character = prefix[line_start..].chars().count() as u32;
     gpui_kit::component::input::Position::new(line, character)
+}
+
+/// Why the pressed key cannot be a global shortcut, if it cannot.
+///
+/// GPUI reports the character that a key types, not the key. When Shift changes
+/// that character, GPUI also leaves Shift out, so `Alt+Shift+7` arrives as
+/// `Alt+/` on a German keyboard. Only `held`, the modifiers that the window saw
+/// go down, still shows that Shift was part of the shortcut.
+fn unrecordable_key(keystroke: &Keystroke, held: Modifiers) -> Option<String> {
+    let key = &keystroke.key;
+    if held.shift && !keystroke.modifiers.shift {
+        return Some(format!(
+            "On this keyboard layout, Shift turns the key into '{key}', and Shale cannot tell which key that is. Leave out Shift, or use Shift with a letter or a function key."
+        ));
+    }
+    KeyCode::parse_token(key).is_none().then(|| {
+        format!(
+            "Shale cannot use '{key}' for a global shortcut. Choose a letter, a digit, a function key, or a key such as Space or Home."
+        )
+    })
 }
 
 #[cfg(test)]

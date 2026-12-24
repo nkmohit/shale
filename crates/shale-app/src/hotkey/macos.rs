@@ -127,6 +127,66 @@ pub const fn keycode_to_macos_vk(key: KeyCode) -> u16 {
     }
 }
 
+/// Modifiers that change the character of a key, besides Command.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MacOsKeyLevel {
+    Plain,
+    Shift,
+    Option,
+    OptionShift,
+}
+
+/// Finds the virtual keycode of the key that types `key` on a keyboard layout.
+///
+/// `kVK_ANSI_*` codes are positions on a US keyboard, so [`keycode_to_macos_vk`]
+/// is right only for the keys that have a name and no character. `typed` returns
+/// what a virtual keycode types on the layout. `Ok(None)` means that the layout
+/// cannot type the character at all, as with a layout for another script.
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn resolve_vk_on_layout(
+    key: KeyCode,
+    typed: impl Fn(u16, MacOsKeyLevel) -> Option<char>,
+) -> Result<Option<u16>, String> {
+    let name = key.canonical_name();
+    let mut characters = name.chars();
+    let (Some(character), None) = (characters.next(), characters.next()) else {
+        return Ok(Some(keycode_to_macos_vk(key)));
+    };
+    let character = character.to_ascii_lowercase();
+    // The main block (0x00 to 0x32) and the two extra keys of Japanese keyboards.
+    // The numeric keypad is left out, because it repeats characters of the block.
+    let keys = || (0x00..=0x32).chain([0x5d, 0x5e]);
+
+    let direct: Vec<u16> = keys()
+        .filter(|vk| typed(*vk, MacOsKeyLevel::Plain) == Some(character))
+        .collect();
+    match direct[..] {
+        [vk] => return Ok(Some(vk)),
+        [] => {}
+        _ => {
+            return Err(format!(
+                "the current keyboard layout has more than one '{name}' key, and Shale cannot \
+                 tell which one you mean. Choose another key"
+            ));
+        }
+    }
+    let needs_modifier = [
+        MacOsKeyLevel::Shift,
+        MacOsKeyLevel::Option,
+        MacOsKeyLevel::OptionShift,
+    ]
+    .into_iter()
+    .any(|level| keys().any(|vk| typed(vk, level) == Some(character)));
+    if needs_modifier {
+        return Err(format!(
+            "'{name}' is typed with ⇧ or ⌥ on the current keyboard layout. Choose a key that \
+             types its character without them"
+        ));
+    }
+    Ok(None)
+}
+
 /// Returns what to do when the global shortcut does not work on macOS.
 ///
 /// Carbon `RegisterEventHotKey` needs no privacy permission, so this must never

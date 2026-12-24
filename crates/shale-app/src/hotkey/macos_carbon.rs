@@ -8,6 +8,7 @@ use super::macos::{
     CARBON_EVENT_NOT_HANDLED_ERR, CARBON_HOT_KEY_SIGNATURE, MacOsKeySpec,
     carbon_registration_error, dispatch_macos_carbon_hotkey,
 };
+use super::macos_layout::virtual_keycode_on_current_layout;
 use super::{
     BackendKind, HotkeyError, HotkeyEventSink, Platform, RegisteredShortcut, ShortcutBinding,
 };
@@ -181,7 +182,15 @@ impl MacOsNativeState {
         binding: &ShortcutBinding,
     ) -> Result<RegisteredShortcut, HotkeyError> {
         let effective = binding.shortcut.normalize_for_platform(Platform::MacOs);
-        let spec = MacOsKeySpec::from_shortcut(effective);
+        let mut spec = MacOsKeySpec::from_shortcut(effective);
+        // The hotkey is a physical key. It stays the same key when the user
+        // switches to another layout later.
+        spec.virtual_keycode = virtual_keycode_on_current_layout(effective).map_err(|reason| {
+            HotkeyError::UnsafeGlobalShortcut {
+                shortcut: effective,
+                reason,
+            }
+        })?;
         if let Some((existing_id, _)) = self.registered.iter().find(|(_, (_, _, s, _))| *s == spec)
         {
             return Err(HotkeyError::Conflict {

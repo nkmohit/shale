@@ -315,7 +315,7 @@ fn serve_request(daemon: &DeferredHotkeyDaemon, command: HotkeyCommand) -> Hotke
     reply.expect("daemon must reply")
 }
 
-fn serve_command(
+pub(super) fn serve_command(
     daemon: &DeferredHotkeyDaemon,
     command: HotkeyCommand,
 ) -> shale_core::GlobalHotkeyStatus {
