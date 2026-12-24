@@ -21,6 +21,19 @@ use super::{
 const FIRST_RECOVERY_PAUSE: Duration = Duration::from_millis(500);
 const MAX_RECOVERY_PAUSE: Duration = Duration::from_secs(60);
 
+/// Pause after another loss. `previous` is the last pause, and `lasted` is how long
+/// the connection held since then.
+///
+/// A desktop portal that accepts every connection and closes it at once must not
+/// cause attempts and notices twice a second.
+fn pause_after_loss(previous: Duration, lasted: Duration) -> Duration {
+    if lasted >= MAX_RECOVERY_PAUSE {
+        FIRST_RECOVERY_PAUSE
+    } else {
+        (previous * 2).min(MAX_RECOVERY_PAUSE)
+    }
+}
+
 enum DeferredHotkeyState {
     /// Created via [`DeferredHotkeyDaemon::pending`]; startup has not begun yet.
     Pending { sink: Option<HotkeyEventSink> },
@@ -282,9 +295,13 @@ impl Drop for SettleStoppedGuard<'_> {
 /// connection. Returns when the daemon stops.
 fn run_recovery(inner: &DeferredHotkeyInner, lost: &std_mpsc::Receiver<()>) {
     let mut may_bind = true;
+    let mut pause = FIRST_RECOVERY_PAUSE;
+    let mut connected_at = None::<Instant>;
     // The sender belongs to the backend and goes away with it.
     while lost.recv().is_ok() {
-        let mut pause = FIRST_RECOVERY_PAUSE;
+        if let Some(connected_at) = connected_at {
+            pause = pause_after_loss(pause, connected_at.elapsed());
+        }
         loop {
             if !inner.pause_while_live(pause) {
                 return;
@@ -299,6 +316,7 @@ fn run_recovery(inner: &DeferredHotkeyInner, lost: &std_mpsc::Receiver<()>) {
             }
             pause = (pause * 2).min(MAX_RECOVERY_PAUSE);
         }
+        connected_at = Some(Instant::now());
     }
 }
 
@@ -861,5 +879,24 @@ impl Drop for DeferredHotkeyDaemon {
                 "error while requesting deferred hotkey daemon shutdown on drop"
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pause_grows_until_a_connection_holds() {
+        let short = Duration::from_millis(20);
+        let mut pause = FIRST_RECOVERY_PAUSE;
+        for expected in [1, 2, 4, 8, 16, 32, 60, 60] {
+            pause = pause_after_loss(pause, short);
+            assert_eq!(pause, Duration::from_secs(expected));
+        }
+        assert_eq!(
+            pause_after_loss(pause, MAX_RECOVERY_PAUSE),
+            FIRST_RECOVERY_PAUSE
+        );
     }
 }

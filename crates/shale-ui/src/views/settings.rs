@@ -4153,7 +4153,7 @@ impl ShaleRootView {
                                             .aria_label(format!(
                                                 "Current global shortcut: {current_shortcut_label}"
                                             ))
-                                            .child(kbd_chip(current_shortcut_label.clone(), cx)),
+                                            .child(kbd_chip(current_shortcut_label, cx)),
                                     )
                                     .child(
                                         Button::new("global-hotkey-record-btn")

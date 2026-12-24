@@ -63,12 +63,17 @@ impl Keyboard {
         }
     }
 
-    fn set_layout(&self, layout: &str) {
+    /// `variant` is empty for the usual form of a layout.
+    fn set_layout(&self, layout: &str, variant: &str) {
         let output = Command::new("setxkbmap")
-            .args(["-rules", "evdev", "-model", "pc105", "-layout", layout])
+            .args(["-rules", "evdev", "-model", "pc105"])
+            .args(["-layout", layout, "-variant", variant])
             .output()
             .expect("run setxkbmap");
-        assert!(output.status.success(), "setxkbmap {layout}: {output:?}");
+        assert!(
+            output.status.success(),
+            "setxkbmap {layout} {variant}: {output:?}"
+        );
     }
 
     /// Takes or releases Ctrl+Alt with a key, as another application would.
@@ -154,7 +159,7 @@ fn shortcut_follows_the_layout_on_a_real_x_server() {
     let (conn, screen) = RustConnection::connect(None).expect("connect to the X server");
     let root = conn.setup().roots[screen].root;
     let keyboard = Keyboard { conn, root };
-    keyboard.set_layout("us");
+    keyboard.set_layout("us", "");
 
     let (daemon, events) = HotkeyDaemon::new(Box::new(X11Backend::new(SessionEnv {
         x11_display: std::env::var("DISPLAY").ok(),
@@ -171,7 +176,7 @@ fn shortcut_follows_the_layout_on_a_real_x_server() {
     shortcut.assert_silent(&keyboard, &[CONTROL, ALT, US_V]);
 
     // The letter moves to another key.
-    keyboard.set_layout("dvorak");
+    keyboard.set_layout("us", "dvorak");
     shortcut.assert_fires(&keyboard, &[CONTROL, ALT, US_V]);
     shortcut.assert_silent(&keyboard, &[CONTROL, ALT, US_K]);
     keyboard.press(&[NUM_LOCK]);
@@ -179,21 +184,21 @@ fn shortcut_follows_the_layout_on_a_real_x_server() {
     keyboard.press(&[NUM_LOCK]);
 
     // The layout has no such letter, and looking again does not change that.
-    keyboard.set_layout("ru");
+    keyboard.set_layout("ru", "");
     shortcut.wait_for_state(GlobalHotkeyState::Degraded);
     let status = shortcut.daemon.refresh_quick_ask_status("Ctrl+Alt+K");
     assert_eq!(status.state, GlobalHotkeyState::Degraded, "{status:?}");
     let diagnostic = status.diagnostic.expect("reason");
     assert!(diagnostic.contains("no 'K' key"), "{diagnostic}");
     shortcut.assert_silent(&keyboard, &[CONTROL, ALT, US_K]);
-    keyboard.set_layout("us");
+    keyboard.set_layout("us", "");
     shortcut.wait_for_state(GlobalHotkeyState::Active);
     shortcut.assert_fires(&keyboard, &[CONTROL, ALT, US_K]);
 
     // Another application holds the new key. Looking again after it has let go
     // of the key gets the shortcut back.
     keyboard.hold_ctrl_alt(US_V, true);
-    keyboard.set_layout("dvorak");
+    keyboard.set_layout("us", "dvorak");
     shortcut.wait_for_state(GlobalHotkeyState::Degraded);
     keyboard.hold_ctrl_alt(US_V, false);
     let status = shortcut.daemon.refresh_quick_ask_status("Ctrl+Alt+K");
@@ -201,7 +206,7 @@ fn shortcut_follows_the_layout_on_a_real_x_server() {
     shortcut.assert_fires(&keyboard, &[CONTROL, ALT, US_V]);
 
     // Punctuation is taken from the layout too, and only without Shift.
-    keyboard.set_layout("de");
+    keyboard.set_layout("de", "");
     shortcut.assert_fires(&keyboard, &[CONTROL, ALT, US_K]);
     let status = shortcut.daemon.apply_quick_ask_shortcut("Alt+-");
     assert_eq!(status.state, GlobalHotkeyState::Active, "{status:?}");
@@ -215,5 +220,5 @@ fn shortcut_follows_the_layout_on_a_real_x_server() {
 
     shortcut.daemon.shutdown().expect("clean shutdown");
     shortcut.assert_silent(&keyboard, &[ALT, US_SLASH]);
-    keyboard.set_layout("us");
+    keyboard.set_layout("us", "");
 }

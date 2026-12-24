@@ -114,15 +114,15 @@ The shortcut you press, the one Settings shows, and the one Shale registers are 
 
 - a character that your layout types only with `Shift`, `⌥`, or `AltGr`, such as `/` on a German keyboard
 - `Shift` with a digit or punctuation key, because the system reports the shifted character and not the key
-- a character that more than one key types
+- a character that more than one key types. On Linux (X11), this counts only if one of those keys needs `AltGr`. Otherwise each of them opens Quick Ask.
 
 A key on the numeric keypad counts as the key with the same character in the main block, because Shale cannot tell them apart when you record a shortcut.
 
-If a saved shortcut is no longer allowed, Shale tells you, keeps showing it in Settings, and uses the default until you choose another one.
+If a saved shortcut is no longer allowed, Shale tells you, keeps showing it in Settings, and uses the default until you choose another one. If it is allowed but your keyboard layout has no such key when Shale starts, Shale tells you and registers no global shortcut.
 
 - **macOS:** Shale needs no Accessibility or Input Monitoring permission for this. Some macOS 15 versions refuse shortcuts whose only modifiers are `⌥` or `⌥⇧`. Add `⌘` or `⌃` if that happens. Letters, digits, and punctuation are looked up on the keyboard layout that is active when the shortcut is registered. After you switch to another layout, the shortcut stays on the same key until Shale starts again.
 - **Windows:** punctuation keys follow the keyboard layout that is active when the shortcut is registered. After you switch to another layout, restart Shale to follow it. A character that needs `Shift` or `AltGr` on your layout cannot be used.
-- **Linux (X11):** the shortcut follows a change of the keyboard layout, such as one from `setxkbmap`. If the new layout has no such key, or another app holds it, Settings says so, and **Re-probe portal** tries again. If several layouts are loaded and you switch between them, the shortcut stays on the same key.
+- **Linux (X11):** the shortcut follows a change of the keyboard layout, such as one from `setxkbmap`. If the new layout has no such key, or another app holds it, Settings says so, and **Re-probe portal** tries again. If several layouts are loaded and you switch between them, the shortcut stays on the same key. Record a shortcut while a layout with Latin letters is active. With another one, such as Russian, Shale takes the letter from the US position of the key, so next to a German, French, or Dvorak layout a different key than the one you pressed can open Quick Ask.
 - **Linux (Wayland):** the desktop portal registers the shortcut. If the portal closes the session or restarts, Shale connects again and binds the shortcut once more by itself. It does that only once after each start, because some desktops ask you each time. After that, use **Re-probe portal** in Settings.
 
 ---
