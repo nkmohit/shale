@@ -8044,6 +8044,7 @@ impl ShaleRootView {
 
     /// Returns the sync folder path [`InputState`] entity.
     #[must_use]
+    #[expect(clippy::expect_used, reason = "the message says what creates it")]
     pub fn sync_folder_input(&self) -> &Entity<InputState> {
         self.sync_folder_input
             .as_ref()
@@ -8052,6 +8053,7 @@ impl ShaleRootView {
 
     /// Returns the masked sync passphrase [`InputState`] entity.
     #[must_use]
+    #[expect(clippy::expect_used, reason = "the message says what creates it")]
     pub fn sync_passphrase_input(&self) -> &Entity<InputState> {
         self.sync_passphrase_input
             .as_ref()

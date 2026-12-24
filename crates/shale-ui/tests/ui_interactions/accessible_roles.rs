@@ -83,6 +83,7 @@ fn unexposed_custom_elements(source: &str) -> Vec<String> {
 }
 
 #[test]
+#[expect(clippy::disallowed_methods, reason = "a test may read the sources")]
 fn custom_interactive_elements_declare_a_role_and_a_name() {
     let mut problems = Vec::new();
     let mut scanned = 0usize;

@@ -1,5 +1,7 @@
 //! Tests for issue #656: ratings of replies and their totals per model.
 
+#![allow(clippy::expect_used, clippy::unwrap_used)]
+
 use std::sync::Arc;
 use std::time::Instant;
 

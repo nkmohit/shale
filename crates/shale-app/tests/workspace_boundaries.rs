@@ -30,6 +30,8 @@ const SHALE_CORE_ALLOWED: &[&str] = &[
 /// Everything `shale-ui` may link. No HTTP, SQLite, or disk: side effects cross via `shale-core`.
 const SHALE_UI_ALLOWED: &[&str] = &[
     "chrono",
+    // Formats the messages of the interface. It gets their text and reads no files.
+    "fluent-bundle",
     "gpui-kit",
     "image",
     "markdown",
