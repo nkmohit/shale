@@ -36,6 +36,8 @@ pub(super) struct JsonLimits {
     pub(super) max_structure: usize,
     /// Upper bound on the bytes of one string, as written in the file.
     pub(super) max_string_bytes: usize,
+    /// Whether to refuse [`RAW_VALUE_KEY`].
+    pub(super) refuse_raw_value_key: bool,
 }
 
 impl JsonLimits {
@@ -46,6 +48,7 @@ impl JsonLimits {
             max_depth,
             max_structure: MAX_SHALE_JSON_STRUCTURE,
             max_string_bytes: MAX_SHALE_JSON_STRING_BYTES,
+            refuse_raw_value_key: true,
         }
     }
 
@@ -56,6 +59,7 @@ impl JsonLimits {
             max_depth,
             max_structure: MAX_SHALE_JSON_STRUCTURE,
             max_string_bytes: usize::MAX,
+            refuse_raw_value_key: true,
         }
     }
 }
@@ -64,12 +68,31 @@ impl JsonLimits {
 /// as much as a plain value inside a longer list.
 const CONTAINER_WEIGHT: usize = 4;
 
+/// An object with this key is read by `serde_json` as the JSON inside the string that
+/// belongs to it. No other program writes it, and what it holds would not be counted.
+const RAW_VALUE_KEY: &str = "$serde_json::private::RawValue";
+
+/// Whether `quoted`, a JSON string with its quotes, is [`RAW_VALUE_KEY`] in any spelling.
+fn is_raw_value_text(quoted: &[u8]) -> bool {
+    // Every character can be written as six, such as `\u0024`.
+    quoted.len() <= RAW_VALUE_KEY.len() * 6 + 2
+        && matches!(quoted.get(1), Some(b'$' | b'\\'))
+        && serde_json::from_slice::<String>(quoted).is_ok_and(|text| is_raw_value_key(&text))
+}
+
+/// Whether `serde_json` replaces an object with this first key by the JSON in its value.
+pub(crate) fn is_raw_value_key(key: &str) -> bool {
+    key == RAW_VALUE_KEY
+}
+
 /// Verifies that raw JSON/JSONL bytes never exceed `max_depth` nested containers.
 pub(super) fn check_json_depth(bytes: &[u8], max_depth: usize) -> StoreResult<()> {
     let limits = JsonLimits {
         max_depth,
         max_structure: usize::MAX,
         max_string_bytes: usize::MAX,
+        // The ChatGPT importer leaves out only the conversation that has it.
+        refuse_raw_value_key: false,
     };
     check_json_limits(bytes, &limits)
         .map(|_| ())
@@ -99,6 +122,15 @@ pub(super) fn check_json_limits(bytes: &[u8], limits: &JsonLimits) -> Result<usi
                         "a single text is longer than the maximum of {} bytes",
                         limits.max_string_bytes
                     ));
+                }
+                if limits.refuse_raw_value_key
+                    && is_raw_value_text(&bytes[string_start - 1..=position])
+                    && bytes[position + 1..]
+                        .iter()
+                        .find(|b| !b.is_ascii_whitespace())
+                        == Some(&b':')
+                {
+                    return Err(format!("the JSON uses the reserved key {RAW_VALUE_KEY}"));
                 }
             }
             continue;
