@@ -25,6 +25,8 @@ uuid.workspace = true
 
 [dev-dependencies]
 gpui-kit = { workspace = true, features = ["test-support"] }
+# The parser behind `TextView`, to check what a message shows.
+markdown = "1.0.0"
 
 [[test]]
 name = "render_screenshots"

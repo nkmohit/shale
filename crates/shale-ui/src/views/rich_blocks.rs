@@ -5,7 +5,7 @@
 //! math (`$$...$$`, `\[...\]`) and Mermaid diagrams (`flowchart`, `sequenceDiagram`,
 //! `stateDiagram-v2`) using pure-Rust GPUI primitives and `PathBuilder` vectors.
 
-use std::borrow::Borrow;
+use std::borrow::{Borrow, Cow};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -22,7 +22,10 @@ use gpui_kit::{
     prelude::*, px,
 };
 use shale_core::MessageId;
-use shale_core::markdown::{MarkdownBlockKind, RichBlock, split_rich_blocks};
+use shale_core::markdown::{
+    ListTextDedenter, MarkdownBlockKind, RichBlock, escape_math_fences, split_finished_rich_blocks,
+    split_rich_blocks,
+};
 use shale_core::math::{
     AccentKind, MathNode, MathSpace, MathStyle, MatrixStyle, ParsedMath, find_math_spans,
     parse_latex_detailed, render_inline_math_unicode,
@@ -545,6 +548,70 @@ fn analyze_rich_blocks(
     (has_rich_card, has_inline_math, inline_math_rendered)
 }
 
+/// Splits a message into blocks. Only a streaming message can still close a formula in a list.
+pub(super) fn split_message_blocks(content: &str, is_streaming: bool) -> Vec<RichBlock> {
+    if is_streaming {
+        split_rich_blocks(content)
+    } else {
+        split_finished_rich_blocks(content)
+    }
+}
+
+/// One piece of a rich message body, in display order.
+#[derive(Debug)]
+enum RichPart {
+    /// Markdown between two cards, parsed as one document.
+    Markdown(String),
+    /// A math or diagram card with its index among the message's blocks.
+    Card(usize, RichBlock),
+}
+
+/// Joins the Markdown between cards. `inline_math_rendered` replaces the source of the blocks
+/// that contain inline math, as resolved by [`analyze_rich_blocks`]. Delimiters that are left over
+/// after that are text, and are escaped once the Markdown around them is complete.
+fn rich_message_parts(
+    content: &str,
+    blocks: Vec<RichBlock>,
+    mut inline_math_rendered: Vec<Option<SharedString>>,
+) -> Vec<RichPart> {
+    let mut parts = Vec::with_capacity(blocks.len());
+    let mut md_buf = String::new();
+    let mut dedenter = ListTextDedenter::between_cards();
+
+    for (block_idx, block) in blocks.into_iter().enumerate() {
+        let rendered = inline_math_rendered
+            .get_mut(block_idx)
+            .and_then(Option::take);
+        let markdown = rendered
+            .as_ref()
+            .map_or_else(|| block.as_str(content), SharedString::as_str);
+        let markdown = dedenter.dedent(content, &block, markdown);
+        if matches!(block, RichBlock::Markdown(_)) {
+            if !md_buf.is_empty() && !md_buf.ends_with("\n\n") {
+                if md_buf.ends_with('\n') {
+                    md_buf.push('\n');
+                } else {
+                    md_buf.push_str("\n\n");
+                }
+            }
+            md_buf.push_str(&markdown);
+        } else {
+            parts.push(RichPart::Markdown(std::mem::take(&mut md_buf)));
+            parts.push(RichPart::Card(block_idx, block));
+        }
+    }
+    parts.push(RichPart::Markdown(md_buf));
+    for part in &mut parts {
+        if let RichPart::Markdown(text) = part
+            && let Cow::Owned(escaped) = escape_math_fences(text)
+        {
+            *text = escaped;
+        }
+    }
+    parts.retain(|part| !matches!(part, RichPart::Markdown(text) if text.trim().is_empty()));
+    parts
+}
+
 /// Renders a message body, seamlessly mixing Markdown, native LaTeX math display cards,
 /// inline Unicode math, and native GPUI Mermaid vector diagrams.
 #[must_use]
@@ -581,17 +648,21 @@ pub(crate) fn render_rich_message_body(
     }
 
     let raw_content = content.as_str();
-    let blocks = split_rich_blocks(raw_content);
+    let blocks = split_message_blocks(raw_content, is_streaming);
 
-    let (has_rich_card, has_inline_math, mut inline_math_rendered) =
+    let (has_rich_card, has_inline_math, inline_math_rendered) =
         analyze_rich_blocks(raw_content, &blocks, cached_inline_math_block);
 
     // Fallback fast path when delimiters appeared (e.g. `$100` currency or `mermaid` in a code
     // block body) but no actual math spans or Mermaid cards were produced.
     if !has_rich_card && !has_inline_math {
+        let escaped = match escape_math_fences(raw_content) {
+            Cow::Owned(escaped) => Some(SharedString::from(escaped)),
+            Cow::Borrowed(_) => None,
+        };
         return render_plain_markdown(
             msg_id,
-            content,
+            escaped.unwrap_or(content),
             md_style,
             bq_style,
             enable_stream_fade,
@@ -599,71 +670,41 @@ pub(crate) fn render_rich_message_body(
         );
     }
 
-    let mut children: Vec<AnyElement> = Vec::with_capacity(blocks.len());
-    let mut md_buf = String::new();
+    let parts = rich_message_parts(raw_content, blocks, inline_math_rendered);
+    let mut children: Vec<AnyElement> = Vec::with_capacity(parts.len());
     let mut md_chunk_idx = 0usize;
 
-    let flush_markdown = |buf: &mut String, chunk_idx: &mut usize, out: &mut Vec<AnyElement>| {
-        if buf.trim().is_empty() {
-            buf.clear();
-            return;
-        }
-        let chunk = std::mem::take(buf);
-        let id: ElementId = (
-            "msg-md-chunk",
-            uuid_element_key(msg_id.as_uuid(), *chunk_idx as u64),
-        )
-            .into();
-        *chunk_idx += 1;
-        let tv = TextView::markdown(id, chunk)
-            .style(md_style.clone())
-            .blockquote_style(bq_style.clone())
-            .selectable(true)
-            .stream_fade(enable_stream_fade);
-        if let Some(ws) = workspace.clone() {
-            out.push(
-                tv.code_block_actions(move |block, window, cx| {
-                    code_block_actions_with_pane(block, ws.clone(), msg_id, window, cx)
-                })
-                .into_any_element(),
-            );
-        } else {
-            out.push(
-                tv.code_block_actions(code_block_copy_actions)
-                    .into_any_element(),
-            );
-        }
-    };
-
-    for (block_idx, block) in blocks.into_iter().enumerate() {
-        match block {
-            RichBlock::Markdown(mb) => {
-                let raw = mb.as_str(raw_content);
-                if !md_buf.is_empty() && !md_buf.ends_with("\n\n") {
-                    if md_buf.ends_with('\n') {
-                        md_buf.push('\n');
-                    } else {
-                        md_buf.push_str("\n\n");
-                    }
-                }
-                if let Some(rendered) = inline_math_rendered
-                    .get_mut(block_idx)
-                    .and_then(Option::take)
-                {
-                    md_buf.push_str(rendered.as_ref());
+    for part in parts {
+        match part {
+            RichPart::Markdown(chunk) => {
+                let id: ElementId = (
+                    "msg-md-chunk",
+                    uuid_element_key(msg_id.as_uuid(), md_chunk_idx as u64),
+                )
+                    .into();
+                md_chunk_idx += 1;
+                let tv = TextView::markdown(id, chunk)
+                    .style(md_style.clone())
+                    .blockquote_style(bq_style.clone())
+                    .selectable(true)
+                    .stream_fade(enable_stream_fade);
+                children.push(if let Some(ws) = workspace.clone() {
+                    tv.code_block_actions(move |block, window, cx| {
+                        code_block_actions_with_pane(block, ws.clone(), msg_id, window, cx)
+                    })
+                    .into_any_element()
                 } else {
-                    md_buf.push_str(raw);
-                }
+                    tv.code_block_actions(code_block_copy_actions)
+                        .into_any_element()
+                });
             }
-            RichBlock::MathDisplay { source, closed, .. } => {
-                flush_markdown(&mut md_buf, &mut md_chunk_idx, &mut children);
+            RichPart::Card(block_idx, RichBlock::MathDisplay { source, closed, .. }) => {
                 children.push(
                     render_math_display_card(row_ix, block_idx, &source, closed, p, cx)
                         .into_any_element(),
                 );
             }
-            RichBlock::Mermaid { source, closed, .. } => {
-                flush_markdown(&mut md_buf, &mut md_chunk_idx, &mut children);
+            RichPart::Card(block_idx, RichBlock::Mermaid { source, closed, .. }) => {
                 children.push(
                     render_mermaid_diagram_card(
                         row_ix,
@@ -677,10 +718,9 @@ pub(crate) fn render_rich_message_body(
                     .into_any_element(),
                 );
             }
+            RichPart::Card(_, RichBlock::Markdown(_)) => {}
         }
     }
-
-    flush_markdown(&mut md_buf, &mut md_chunk_idx, &mut children);
 
     v_flex()
         .w_full()
@@ -1984,7 +2024,11 @@ fn paint_arrowhead(
 }
 
 #[cfg(test)]
+mod nested_content_tests;
+
+#[cfg(test)]
 mod tests {
+    use super::nested_content_tests::message_parts;
     use super::*;
 
     #[test]
@@ -2104,6 +2148,71 @@ mod tests {
                     "FALSE NEGATIVE: parser found rich content but guard returned false for: {input:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn quoted_display_math_stays_in_one_blockquote_without_stray_markers() {
+        let content = "> **Theorem.**\n> $$\n> a^2 + b^2 = c^2\n> $$";
+        let blocks = split_rich_blocks(content);
+        assert!(
+            matches!(
+                blocks.as_slice(),
+                [RichBlock::Markdown(mb)] if mb.kind == MarkdownBlockKind::Blockquote
+            ),
+            "expected a single blockquote, got {blocks:?}"
+        );
+
+        let (_, has_inline_math, rendered) =
+            analyze_rich_blocks(content, &blocks, render_inline_math_block);
+        assert!(has_inline_math);
+        assert_eq!(
+            rendered[0].as_ref().map(SharedString::as_ref),
+            Some("> **Theorem.**\n> a² + b² = c²")
+        );
+    }
+
+    fn markdown_after_first_card(content: &str) -> String {
+        let mut parts = message_parts(content, false).into_iter();
+        parts
+            .by_ref()
+            .find(|part| matches!(part, RichPart::Card(..)))
+            .expect("no card");
+        match parts.next() {
+            Some(RichPart::Markdown(text)) => text,
+            other => panic!("expected Markdown after the card, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn markdown_after_nested_card_is_dedented_out_of_its_list() {
+        let cases = [
+            (
+                "- a\n    - b\n      $$x$$\n      more\n    - c\n        - e\n- d\n",
+                "more\n- c\n    - e\n\n- d\n",
+            ),
+            // Text directly below a formula continues it, however far it is indented.
+            ("- a\n    $$x$$\n          more\n", "more\n"),
+            // Code inside the item stays code, and so does code after the list.
+            ("- a\n    $$x$$\n\n      code\n", "    code\n"),
+            (
+                "- a\n    $$x$$\n\nDone.\n\n    code\n",
+                "Done.\n\n    code\n",
+            ),
+            // Not nested at all: unchanged.
+            ("$$x$$\n    code\n", "    code\n"),
+            // The item stays open after a paragraph line with too little indentation.
+            ("- a\n    $$x$$\nlazy\n\n    more\n", "lazy\n\nmore\n"),
+            ("- a\n\t$$x$$\n\n\tmore\n", "more\n"),
+            // Math and diagrams indented up to three spaces are in the list, too.
+            ("- a\n  $$x$$\n    - b\n", "  - b\n"),
+            (
+                "- a\n  ```mermaid\n  flowchart TD\n  ```\n    - b\n",
+                "  - b\n",
+            ),
+        ];
+        for (content, expected) in cases {
+            assert_eq!(markdown_after_first_card(content), expected, "{content:?}");
         }
     }
 

@@ -21,7 +21,9 @@ use gpui_kit::{
     PathBuilder, ScrollHandle, SharedString, StyleRefinement, Styled as _, StyledText, Window,
     canvas, div, point, prelude::*, px,
 };
-use shale_core::markdown::{MarkdownBlockKind, RichBlock, split_rich_blocks};
+use shale_core::markdown::{
+    ListTextDedenter, MarkdownBlock, MarkdownBlockKind, RichBlock, escape_math_fences,
+};
 use shale_core::{
     AppCommand, ConversationId, MessageId, MessageStatus, ProviderKind, Role, StopReason,
     ToolApprovalState, ToolCallId,
@@ -37,7 +39,7 @@ use crate::theme::{
     popover_shadow, provider_dot_color, provider_short_badge, tabular_mono_features, text_tooltip,
 };
 use crate::views::artifact_pane::compute_artifact_pane_effective_width;
-use crate::views::rich_blocks::uuid_element_key;
+use crate::views::rich_blocks::{split_message_blocks, uuid_element_key};
 use crate::views::{ShaleRootView, approval_args, keyed_focus_handle, tool_output_preview};
 
 /// Element id range reserved per message row for its citations.
@@ -2937,6 +2939,15 @@ fn strip_heading_prefix_if_safe<'a>(
     (trimmed, shifted)
 }
 
+/// Markdown that the find view shows for a block without a match. Math stays as written there.
+pub(crate) fn find_view_markdown(block: &MarkdownBlock, markdown: &str) -> String {
+    if matches!(block.kind, MarkdownBlockKind::CodeFence { .. }) {
+        markdown.to_owned()
+    } else {
+        escape_math_fences(markdown).into_owned()
+    }
+}
+
 /// Renders a message body with visible `StyledText::with_highlights` spans on every
 /// block containing In-Chat Find matches, while keeping non-matching blocks on the
 /// standard rich Markdown/Math/Mermaid renderer.
@@ -2959,7 +2970,7 @@ fn render_highlighted_message_body(
     let mono = cx.theme().mono_font_family.clone();
     let md_style = build_markdown_style_with_typography(p, prose_size_px, line_height);
     let bq_style = build_blockquote_style(p);
-    let blocks = split_rich_blocks(content);
+    let blocks = split_message_blocks(content, is_streaming);
 
     // Verify every match falls inside at least one parsed block; otherwise fall back
     // to highlighting the full message string so no counted occurrence is ever dropped.
@@ -2990,7 +3001,9 @@ fn render_highlighted_message_body(
     }
 
     let mut children: Vec<gpui_kit::AnyElement> = Vec::with_capacity(blocks.len());
+    let mut dedenter = ListTextDedenter::for_single_blocks();
     for (block_idx, block) in blocks.into_iter().enumerate() {
+        let markdown = dedenter.dedent(content, &block, block.as_str(content));
         match block {
             RichBlock::Markdown(mb) => {
                 let raw = mb.as_str(content);
@@ -3005,7 +3018,7 @@ fn render_highlighted_message_body(
                     )
                         .into();
                     children.push(
-                        TextView::markdown(id, raw.to_owned())
+                        TextView::markdown(id, find_view_markdown(&mb, &markdown))
                             .style(md_style.clone())
                             .blockquote_style(bq_style.clone())
                             .selectable(true)
