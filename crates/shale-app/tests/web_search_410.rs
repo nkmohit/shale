@@ -279,6 +279,19 @@ fn preferences(web_search: WebSearchConfig) -> AppCommand {
     }
 }
 
+/// Changes the web search settings and waits until they are stored.
+async fn save_preferences(engine: &EngineHandle, events: &mut Events, web_search: WebSearchConfig) {
+    engine.send(preferences(web_search.clone())).unwrap();
+    events
+        .until(|ev| match ev {
+            CoreEvent::PreferencesLoaded { preferences } => {
+                (preferences.web_search == web_search).then_some(())
+            }
+            _ => None,
+        })
+        .await;
+}
+
 fn ask(engine: &EngineHandle) {
     ask_model(
         engine,
@@ -525,13 +538,16 @@ async fn web_and_file_sources_of_a_reply_survive_a_restart() {
     let folder = store.add_knowledge_folder("", &notes).unwrap();
     store.index_knowledge_folder(&folder.id).unwrap();
     let (engine, mut events) = start(store.clone(), secrets.clone(), &base).await;
-    engine
-        .send(preferences(WebSearchConfig {
+    save_preferences(
+        &engine,
+        &mut events,
+        WebSearchConfig {
             enabled: true,
             backend: WebSearchBackend::Brave,
             ..WebSearchConfig::default()
-        }))
-        .unwrap();
+        },
+    )
+    .await;
     let chat = ConversationId::new();
     engine
         .send(AppCommand::SendMessage {
@@ -627,13 +643,16 @@ async fn enabled_search_without_a_backend_warns_and_offers_only_fetch() {
     let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
     let (engine, mut events) = start(store, secrets, &base).await;
 
-    engine
-        .send(preferences(WebSearchConfig {
+    save_preferences(
+        &engine,
+        &mut events,
+        WebSearchConfig {
             enabled: true,
             backend: WebSearchBackend::Tavily,
             ..WebSearchConfig::default()
-        }))
-        .unwrap();
+        },
+    )
+    .await;
     ask(&engine);
     events.until(finished).await;
 
@@ -671,13 +690,16 @@ async fn start_claude(base: &str, prefer_native: bool) -> (EngineHandle, Events,
             _ => None,
         })
         .await;
-    engine
-        .send(preferences(WebSearchConfig {
+    save_preferences(
+        &engine,
+        &mut events,
+        WebSearchConfig {
             enabled: true,
             prefer_native,
             ..WebSearchConfig::default()
-        }))
-        .unwrap();
+        },
+    )
+    .await;
     (engine, events, store)
 }
 
@@ -711,13 +733,16 @@ async fn web_tools_stay_available_with_a_preset_bound_to_mcp_servers() {
             _ => None,
         })
         .await;
-    engine
-        .send(preferences(WebSearchConfig {
+    save_preferences(
+        &engine,
+        &mut events,
+        WebSearchConfig {
             enabled: true,
             backend: WebSearchBackend::Brave,
             ..WebSearchConfig::default()
-        }))
-        .unwrap();
+        },
+    )
+    .await;
     ask(&engine);
     for _ in ["web_search", "web_fetch"] {
         let (conversation_id, message_id, tool_call_id) = events
@@ -897,13 +922,16 @@ async fn a_reply_from_native_search_is_marked_without_a_citation_or_a_tool_call(
     let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
     let (engine, mut events) = start(store.clone(), secrets, &base).await;
     for (prefer_native, expected) in [(true, marked), (false, None)] {
-        engine
-            .send(preferences(WebSearchConfig {
+        save_preferences(
+            &engine,
+            &mut events,
+            WebSearchConfig {
                 enabled: prefer_native,
                 prefer_native,
                 ..WebSearchConfig::default()
-            }))
-            .unwrap();
+            },
+        )
+        .await;
         ask(&engine);
         let reply = store.get_message(events.until(message_id).await).unwrap();
         assert!(reply.tool_calls.is_empty());
@@ -972,12 +1000,15 @@ async fn models_without_tool_support_get_a_warning_instead_of_web_tools() {
             _ => None,
         })
         .await;
-    engine
-        .send(preferences(WebSearchConfig {
+    save_preferences(
+        &engine,
+        &mut events,
+        WebSearchConfig {
             enabled: true,
             ..WebSearchConfig::default()
-        }))
-        .unwrap();
+        },
+    )
+    .await;
     ask_model(
         &engine,
         ConversationId::new(),
@@ -1033,13 +1064,16 @@ async fn always_allowed_web_search_runs_without_asking() {
             _ => None,
         })
         .await;
-    engine
-        .send(preferences(WebSearchConfig {
+    save_preferences(
+        &engine,
+        &mut events,
+        WebSearchConfig {
             enabled: true,
             backend: WebSearchBackend::Brave,
             ..WebSearchConfig::default()
-        }))
-        .unwrap();
+        },
+    )
+    .await;
     engine
         .send(AppCommand::SetToolAlwaysAllow {
             server_id: BUILTIN_WEB_SERVER_ID.into(),
