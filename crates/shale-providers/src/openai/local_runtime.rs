@@ -20,7 +20,7 @@ use shale_core::tokens::{MESSAGE_OVERHEAD_TOKENS, estimate_tokens};
 use shale_core::tree::{Message, Role};
 use tokio_util::sync::CancellationToken;
 
-use super::{OpenAiProvider, OpenAiSseDecoder, positive_u32_field, should_split_inline_think};
+use super::OpenAiProvider;
 use crate::convert::{
     ToolImages, args_object, assistant_replay_rounds, attachment_text, call_id, has_origin,
     inline_image, may_be_tool_image_rejection, next_synthetic_call_id, object_schema, system_text,
@@ -33,6 +33,9 @@ use crate::http::{
 use crate::sse::MAX_EVENT_BYTES;
 use crate::sse::SseEvent;
 use crate::traits::{ChatRequest, PartStream, StreamPart};
+
+use super::models::positive_u32_field;
+use super::stream::{OpenAiSseDecoder, should_split_inline_think};
 
 /// Longest wait for all context lookups of one model list.
 const CONTEXT_LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
