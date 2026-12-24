@@ -71,6 +71,9 @@ dirs = "6"
 # 5.4 never uses `cmd`, and the feature keeps it from using PowerShell.
 open = { version = "5.4", features = ["shellexecute-on-windows"] }
 
+# The Markdown parser that gpui-kit renders with
+markdown = "1.0.0"
+
 # Core data, serialization, errors & observability
 chardetng = "1.0.0"
 encoding_rs = "0.8.44"

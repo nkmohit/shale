@@ -53,8 +53,7 @@ use crate::distinct_names::distinct_names;
 
 pub use shale_core::SendMode;
 
-use shale_core::PreferenceChange;
-
+use crate::plain_text::strip_markdown_plain;
 use crate::theme::{format_bytes, format_number};
 
 /// Item that a [`PendingDelete`] removes once the user confirms it.
@@ -2549,6 +2548,8 @@ pub struct ShaleUiState {
     /// by the id their attachment will have. Sending waits for them.
     pub(crate) pending_image_conversions: Vec<AttachmentId>,
     pub preview_attachment_id: Option<AttachmentId>,
+    /// Attachment of a sent message whose preview is open, by position in the message.
+    pub opened_message_attachment: Option<(MessageId, usize)>,
     pub in_chat_find_open: bool,
     pub in_chat_find_query: String,
     pub in_chat_find_matches: Vec<InChatFindMatch>,
@@ -2917,6 +2918,7 @@ impl Default for ShaleUiState {
             pending_url_fetches: Vec::new(),
             pending_image_conversions: Vec::new(),
             preview_attachment_id: None,
+            opened_message_attachment: None,
             in_chat_find_open: false,
             in_chat_find_query: String::new(),
             in_chat_find_matches: Vec::new(),
@@ -3906,6 +3908,28 @@ impl ShaleUiState {
         self.active_artifact_revision_in(&branch)
     }
 
+    /// Keeps the pane on the opened snippet when its artifact was joined to an earlier one.
+    ///
+    /// An unnamed block has its own artifact while its reply is generated and can become a
+    /// revision of an earlier artifact when the reply ends.
+    fn follow_joined_artifact(&mut self) {
+        let Some(target_id) = self.artifact_pane.selected_artifact_id.as_deref() else {
+            return;
+        };
+        let branch = self.branch_artifacts();
+        if branch.iter().any(|h| h.id == target_id) {
+            return;
+        }
+        let joined = branch.iter().find_map(|h| {
+            h.revision_index_for_unnamed_id(target_id)
+                .map(|idx| (h.id.clone(), idx))
+        });
+        if let Some((id, idx)) = joined {
+            self.artifact_pane.selected_artifact_id = Some(id);
+            self.artifact_pane.selected_version_idx = idx;
+        }
+    }
+
     /// Reconciles Artifact Pane selection and view mode after a branch switch or
     /// same-conversation reload so stale ad-hoc blocks, line selections, revision
     /// indices, or unsupported view modes never persist.
@@ -3914,6 +3938,7 @@ impl ShaleUiState {
         self.artifact_pane.dropdown_open = false;
         self.artifact_pane.active_hunk_idx = 0;
         self.artifact_pane.clear_selection();
+        self.follow_joined_artifact();
 
         let branch = self.branch_artifacts();
         if let Some(ref target_id) = self.artifact_pane.selected_artifact_id
@@ -5520,6 +5545,7 @@ impl ShaleUiState {
                         }
                         effect.remeasure_row = Some(ix);
                     }
+                    self.follow_joined_artifact();
                 }
                 if !self.notices_shown_by_app {
                     self.push_reply_error(conversation_id, error);
@@ -5546,6 +5572,7 @@ impl ShaleUiState {
                         }
                         effect.remeasure_row = Some(ix);
                     }
+                    self.follow_joined_artifact();
                 }
                 if self.arena_slots.len() != session.columns.len()
                     || self
@@ -6807,6 +6834,20 @@ impl ShaleUiState {
             );
         }
         deleting
+    }
+
+    /// Records how "Copy plain" ended. Only a reply that was really converted is marked as
+    /// copied. Otherwise its Markdown is on the clipboard, and a notification says so.
+    pub fn set_plain_copy_result(&mut self, message_id: MessageId, converted: bool) {
+        self.copied_message_id = None;
+        self.copied_plain_message_id = converted.then_some(message_id);
+        if !converted {
+            self.push_notification(
+                NotificationLevel::Warning,
+                "Copied as Markdown",
+                "This reply could not be converted to plain text, so it was copied with its Markdown formatting.",
+            );
+        }
     }
 
     /// Appends a transient notification toast, coalescing identical active toasts with a count
@@ -10020,47 +10061,8 @@ pub fn filtered_slash_commands(draft: &str) -> Vec<&'static SlashCommand> {
         .collect()
 }
 
-/// Strips Markdown formatting into clean plain text for `"Copy plain"`.
-#[must_use]
-pub fn strip_markdown_plain(md: &str) -> String {
-    let mut out = String::with_capacity(md.len());
-    for line in md.lines() {
-        let trimmed = line.trim();
-        if trimmed.starts_with("```") {
-            continue;
-        }
-        if trimmed.starts_with('|') && trimmed.ends_with('|') {
-            let is_sep = trimmed.chars().all(|c| matches!(c, '|' | '-' | ':' | ' '));
-            if is_sep {
-                continue;
-            }
-            let cells: Vec<&str> = trimmed
-                .trim_matches('|')
-                .split('|')
-                .map(str::trim)
-                .collect();
-            if !out.is_empty() {
-                out.push('\n');
-            }
-            out.push_str(&cells.join(" — "));
-            continue;
-        }
-        let mut s = line.trim_start();
-        while let Some(rest) = s.strip_prefix('#') {
-            s = rest;
-        }
-        s = s.trim_start_matches([' ', '>']);
-        if let Some(rest) = s.strip_prefix("- ").or_else(|| s.strip_prefix("* ")) {
-            s = rest;
-        }
-        let clean = s.replace("**", "").replace("__", "").replace('`', "");
-        if !out.is_empty() {
-            out.push('\n');
-        }
-        out.push_str(&clean);
-    }
-    out.trim().to_owned()
-}
+/// Least source text that a branch-map preview is made from.
+const MIN_PREVIEW_SOURCE_BYTES: usize = 4 * 1024;
 
 /// Formats a single-line plain-text branch-map preview by stripping Markdown syntax
 /// (headings, blockquotes, list markers, emphasis, inline code, images, links) and
@@ -10070,7 +10072,9 @@ pub fn format_branch_preview(raw: &str, max_chars: usize) -> String {
     if max_chars == 0 {
         return String::new();
     }
-    let plain = strip_markdown_plain(raw);
+    // The start of a long message fills the preview. Parsing all of it would delay a frame.
+    let head = raw.floor_char_boundary(max_chars.saturating_mul(16).max(MIN_PREVIEW_SOURCE_BYTES));
+    let plain = strip_markdown_plain(raw.get(..head).unwrap_or(raw));
     let unlinked = strip_inline_markdown_links(&plain);
     let cleaned = unlinked.replace("~~", "").replace(['*', '_'], "");
 
@@ -10084,7 +10088,7 @@ pub fn format_branch_preview(raw: &str, max_chars: usize) -> String {
 
     let mut chars = collapsed.chars();
     let truncated: String = chars.by_ref().take(max_chars).collect();
-    if chars.next().is_some() {
+    if chars.next().is_some() || head < raw.len() {
         let trimmed = truncated.trim_end();
         format!("{trimmed}…")
     } else {
@@ -11337,6 +11341,25 @@ fn sort_conversation_summaries(conversations: &mut [ConversationSummary]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_plain_copy_shows_one_message_and_no_success() {
+        let mut state = ShaleUiState::default();
+        let message_id = MessageId::new();
+        state.set_plain_copy_result(message_id, true);
+        assert_eq!(state.copied_plain_message_id, Some(message_id));
+        assert!(state.notifications.is_empty());
+
+        state.set_plain_copy_result(message_id, false);
+        assert_eq!(state.copied_plain_message_id, None);
+        assert_eq!(state.copied_message_id, None);
+        let titles: Vec<_> = state
+            .notifications
+            .iter()
+            .map(|t| t.title.as_str())
+            .collect();
+        assert_eq!(titles, ["Copied as Markdown"]);
+    }
 
     fn sample_model(id: &str, provider_kind: ProviderKind) -> ModelInfo {
         ModelInfo {
@@ -14762,6 +14785,52 @@ mod tests {
         assert!(state.artifact_pane.selected_artifact_id.is_none());
         assert!(state.artifact_pane.selected_line_range().is_none());
         assert_eq!(state.artifact_pane.view_mode, ArtifactViewMode::Code);
+    }
+
+    #[test]
+    fn opened_snippet_stays_open_when_its_reply_ends_and_it_joins_an_earlier_artifact() {
+        let code: String = (0..15).map(|n| format!("value_{n} = {n}\n")).collect();
+        let edited = code.replace("value_3 = 3", "value_3 = 33");
+        let mut tree = ConversationTree::new(Conversation::new("Join"));
+        let conversation_id = tree.conversation().id;
+        let mut parent = None;
+        for (content, status) in [
+            (format!("```python\n{code}```"), MessageStatus::Complete),
+            (format!("```py\n{edited}```"), MessageStatus::Streaming),
+        ] {
+            parent = Some(
+                tree.insert_message(Message::assistant(
+                    conversation_id,
+                    parent,
+                    ProviderKind::Anthropic,
+                    "claude-sonnet-4-6",
+                    content,
+                    status,
+                ))
+                .unwrap(),
+            );
+        }
+        let mut state = ShaleUiState::default();
+        state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(tree),
+        });
+        let streaming = state.branch_artifacts();
+        assert_eq!(streaming.len(), 2);
+        state.artifact_pane.open = true;
+        state.artifact_pane.selected_artifact_id = Some(streaming[1].id.clone());
+
+        state.apply_core_event(CoreEvent::StreamFinished {
+            conversation_id,
+            message_id: parent.unwrap(),
+            usage: None,
+            latency: None,
+            status: MessageStatus::Complete,
+        });
+        assert_eq!(state.branch_artifacts().len(), 1);
+        let (history, revision) = state.active_artifact_revision().expect("still open");
+        assert_eq!(history.version_count(), 2);
+        assert_eq!(revision.version, 2);
+        assert!(revision.content.contains("value_3 = 33"));
     }
 
     #[test]

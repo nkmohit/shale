@@ -1235,3 +1235,45 @@ fn artifact_pane_unclosed_mermaid_preview_stops_streaming_with_its_message(
         .unwrap();
     }
 }
+
+#[gpui_kit::test]
+fn artifact_pane_says_when_another_branch_has_versions(cx: &mut TestAppContext) {
+    let mut tree = ConversationTree::new(Conversation::new("Regenerated"));
+    let conv_id = tree.conversation().id;
+    let user = tree
+        .insert_message(Message::user(conv_id, None, "write code"))
+        .expect("user message");
+    let mut reply = |body: &str| {
+        tree.insert_message(Message::assistant(
+            conv_id,
+            Some(user),
+            ProviderKind::Anthropic,
+            "claude-sonnet-4-6",
+            format!("```rust:main.rs\n{body}\n```"),
+            MessageStatus::Complete,
+        ))
+        .expect("reply");
+        tree.clone()
+    };
+    let single = reply("fn main() {}");
+    let regenerated = reply("fn main() { run() }");
+
+    for (tree, expected) in [(single, false), (regenerated, true)] {
+        let mut state = shale_ui::ShaleUiState::default();
+        state.active_tree = Some(tree);
+        let (handle, view, _captured) = mount_window(cx, state);
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.open_artifact_by_id("file:main.rs".to_owned(), None, None, window, cx);
+            });
+            window.render_frame(cx);
+            assert_eq!(
+                window
+                    .try_find("artifact-pane-other-branch-versions")
+                    .is_some(),
+                expected
+            );
+        })
+        .unwrap();
+    }
+}

@@ -6,7 +6,9 @@
 //! active [`ConversationTree`] branch and groups successive revisions into
 //! [`ArtifactHistory`] (`v1`, `v2`, …).
 
-use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::collections::{HashMap, HashSet};
+use std::hash::{Hash as _, Hasher as _};
 
 use serde::{Deserialize, Serialize};
 
@@ -142,14 +144,32 @@ const SOURCE_NAME_PARTS: &[&str] = &[
 /// Default number of unchanged context lines around each collapsed diff hunk.
 pub const DEFAULT_DIFF_CONTEXT_LINES: usize = 3;
 
-/// Minimum resizable width of the right-hand Artifact / Diff Side Pane in logical pixels.
-pub const ARTIFACT_PANE_MIN_WIDTH: f32 = 360.0;
+/// Share of lines, in percent, that an unnamed block must have in common with the latest
+/// revision of an unnamed artifact to become its next revision.
+///
+/// Boilerplate such as imports is normally a smaller share of a block. A block that falls
+/// short starts a new artifact, because a missing link between two versions is easier to
+/// live with than a diff between unrelated programs. A block that only grew or shrank is a
+/// revision too, although its share of common lines can be small.
+pub const MIN_REVISION_SIMILARITY_PERCENT: usize = 70;
 
-/// Maximum resizable width of the right-hand Artifact / Diff Side Pane in logical pixels.
-pub const ARTIFACT_PANE_MAX_WIDTH: f32 = 680.0;
+/// Share of the lines of the shorter block, in percent, that the longer one must contain for
+/// the two to be revisions of each other at any length.
+const MIN_CONTAINED_LINES_PERCENT: usize = 90;
 
-/// Default width of the right-hand Artifact / Diff Side Pane in logical pixels.
-pub const ARTIFACT_PANE_DEFAULT_WIDTH: f32 = 460.0;
+/// Shortest block that can be recognized as a part of a longer one.
+const MIN_CONTAINED_LINES: usize = 8;
+
+/// Fewest common lines or words that count as similarity, unless the two texts are equal.
+const MIN_COMMON_REVISION_PARTS: usize = 3;
+
+/// Blocks with fewer lines are compared by words. One edited line is a large share of a small
+/// diagram, and all of an SVG that is written on one line.
+const MIN_LINES_TO_COMPARE_LINES: usize = 6;
+
+/// Unnamed artifacts of the same language that a block is compared with, newest first. The
+/// artifact list is rebuilt while the pane renders, so the work per block must be bounded.
+const MAX_REVISION_CANDIDATES: usize = 16;
 
 /// One revision (`v1`, `v2`, …) of an extracted artifact along the active branch.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -284,6 +304,17 @@ impl ArtifactHistory {
         self.revisions.len()
     }
 
+    /// Returns the index of the revision that carried `id` while it was an artifact of its own.
+    ///
+    /// An unnamed block of a reply that is still being generated has its own artifact and
+    /// joins an earlier one, if it is similar, once the reply ends.
+    #[must_use]
+    pub fn revision_index_for_unnamed_id(&self, id: &str) -> Option<usize> {
+        self.revisions
+            .iter()
+            .position(|rev| unnamed_artifact_id(rev.message_id, rev.block_index) == id)
+    }
+
     /// Returns the latest revision, if any.
     #[must_use]
     pub fn latest(&self) -> Option<&ArtifactRevision> {
@@ -366,87 +397,337 @@ pub fn extract_tree_artifacts(tree: &ConversationTree) -> Vec<ArtifactHistory> {
     extract_branch_artifacts(&active)
 }
 
+/// Tells whether a branch that is not shown holds a version of `history`, for example the reply
+/// that a regenerated one replaced. Such versions are never part of `history` itself.
+///
+/// This reads the messages of all other branches, so callers that render should cache it.
+#[must_use]
+pub fn has_versions_on_other_branches(tree: &ConversationTree, history: &ArtifactHistory) -> bool {
+    let shown: HashSet<MessageId> = tree
+        .current_active_path()
+        .iter()
+        .map(|msg| msg.id)
+        .collect();
+    if shown.len() == tree.len() {
+        return false;
+    }
+    let file_key = artifact_file_key(history.filename.as_deref());
+    let versions: Vec<LineFingerprint> = if file_key.is_some() {
+        Vec::new()
+    } else {
+        history
+            .revisions
+            .iter()
+            .rev()
+            .take(MAX_REVISION_CANDIDATES)
+            .map(|revision| LineFingerprint::new(&revision.content))
+            .collect()
+    };
+    let bucket = unnamed_bucket(history.language.as_deref(), history.kind);
+    tree.all_messages()
+        .filter(|msg| !shown.contains(&msg.id) && !msg.status.is_in_progress())
+        .flat_map(|msg| {
+            extract_reply_artifacts(&msg.content, msg.status == MessageStatus::Complete)
+        })
+        .filter(is_extractable_artifact)
+        .any(|block| {
+            let block_key = artifact_file_key(block.filename.as_deref());
+            if file_key.is_some() || block_key.is_some() {
+                return file_key == block_key;
+            }
+            if unnamed_bucket(block.language.as_deref(), block.kind) != bucket {
+                return false;
+            }
+            let lines = LineFingerprint::new(&block.content);
+            versions
+                .iter()
+                .any(|version| version.revision_similarity(&lines).is_some())
+        })
+}
+
 /// Extracts and groups artifacts across an ordered slice of active-branch messages.
+///
+/// Blocks with the same file name are revisions of one artifact. An unnamed block becomes a
+/// revision only if its text is similar to the latest revision of an unnamed artifact of the
+/// same language (see [`MIN_REVISION_SIMILARITY_PERCENT`]). Otherwise it starts an artifact.
 #[must_use]
 pub fn extract_branch_artifacts(messages: &[&Message]) -> Vec<ArtifactHistory> {
     let mut histories: Vec<ArtifactHistory> = Vec::new();
-    let mut key_to_index: HashMap<String, usize> = HashMap::new();
+    let mut file_histories: HashMap<String, usize> = HashMap::new();
+    let mut unnamed_histories: Vec<UnnamedHistory> = Vec::new();
+    let mut unnamed_title_counts: HashMap<String, usize> = HashMap::new();
 
     for msg in messages {
-        let detected = extract_reply_artifacts(&msg.content, msg.status == MessageStatus::Complete);
-        let mut per_message_unnamed_slot: HashMap<String, usize> = HashMap::new();
+        let blocks: Vec<(usize, DetectedArtifact)> =
+            extract_reply_artifacts(&msg.content, msg.status == MessageStatus::Complete)
+                .into_iter()
+                .enumerate()
+                .filter(|(_, block)| is_extractable_artifact(block))
+                .collect();
+        let unnamed: Vec<UnnamedBlock> = blocks
+            .iter()
+            .filter(|(_, block)| artifact_file_key(block.filename.as_deref()).is_none())
+            .map(|(block_index, block)| UnnamedBlock {
+                block_index: *block_index,
+                bucket: unnamed_bucket(block.language.as_deref(), block.kind),
+                lines: LineFingerprint::new(&block.content),
+            })
+            .collect();
+        // The similarity of a block changes with every token. Comparing only finished replies
+        // keeps an artifact from moving between histories while the user looks at it.
+        let mut matches = if msg.status.is_in_progress() {
+            HashMap::new()
+        } else {
+            match_unnamed_blocks(&unnamed, &unnamed_histories)
+        };
+        let mut unnamed = unnamed.into_iter();
 
-        for (block_index, block) in detected.into_iter().enumerate() {
-            if !is_extractable_artifact(&block) {
+        for (block_index, block) in blocks {
+            let revision = new_revision(msg.id, block_index, block);
+            if let Some(file_key) = artifact_file_key(revision.filename.as_deref()) {
+                if let Some(&history_idx) = file_histories.get(&file_key) {
+                    append_revision(&mut histories, history_idx, revision);
+                } else {
+                    file_histories.insert(file_key.clone(), histories.len());
+                    histories.push(new_history(file_key, revision));
+                }
                 continue;
             }
 
-            let group_key = compute_group_key(&block, &mut per_message_unnamed_slot);
-            let title = build_artifact_title(
-                block.kind,
-                block.language.as_deref(),
-                block.filename.as_deref(),
-            );
-            let byte_len = block.content.len();
-
-            if let Some(&history_idx) = key_to_index.get(&group_key) {
-                if let Some(history) = histories.get_mut(history_idx) {
-                    let next_version = history.revisions.len().saturating_add(1);
-                    history.kind = block.kind;
-                    if block.language.is_some() {
-                        history.language = block.language.clone();
-                    }
-                    if block.filename.is_some() {
-                        history.filename = block.filename.clone();
-                        history.title = title.clone();
-                    }
-                    history.revisions.push(ArtifactRevision {
-                        version: next_version,
-                        message_id: msg.id,
-                        block_index,
-                        kind: block.kind,
-                        language: block.language,
-                        filename: block.filename,
-                        title,
-                        content: block.content,
-                        line_count: block.line_count,
-                        byte_len,
-                        closed: block.closed,
-                        start: block.start,
-                        end: block.end,
-                    });
-                }
-            } else {
-                let revision = ArtifactRevision {
-                    version: 1,
-                    message_id: msg.id,
-                    block_index,
-                    kind: block.kind,
-                    language: block.language.clone(),
-                    filename: block.filename.clone(),
-                    title: title.clone(),
-                    content: block.content,
-                    line_count: block.line_count,
-                    byte_len,
-                    closed: block.closed,
-                    start: block.start,
-                    end: block.end,
-                };
-                let idx = histories.len();
-                key_to_index.insert(group_key.clone(), idx);
-                histories.push(ArtifactHistory {
-                    id: group_key,
-                    title,
-                    kind: block.kind,
-                    language: block.language,
-                    filename: block.filename,
-                    revisions: vec![revision],
-                });
+            let Some(unnamed_block) = unnamed.next() else {
+                continue;
+            };
+            if let Some(slot) = matches.remove(&block_index)
+                && let Some(known) = unnamed_histories.get_mut(slot)
+            {
+                known.lines = unnamed_block.lines;
+                append_revision(&mut histories, known.history_idx, revision);
+                continue;
             }
+            unnamed_histories.push(UnnamedHistory {
+                history_idx: histories.len(),
+                bucket: unnamed_block.bucket,
+                lines: unnamed_block.lines,
+            });
+            let mut history = new_history(unnamed_artifact_id(msg.id, block_index), revision);
+            // Two artifacts called "Python Snippet" could not be told apart in the pane.
+            let count = unnamed_title_counts
+                .entry(history.title.clone())
+                .or_insert(0);
+            *count += 1;
+            if *count > 1 {
+                history.title = format!("{} {count}", history.title);
+            }
+            histories.push(history);
         }
     }
 
     histories
+}
+
+fn new_revision(
+    message_id: MessageId,
+    block_index: usize,
+    block: DetectedArtifact,
+) -> ArtifactRevision {
+    ArtifactRevision {
+        version: 1,
+        message_id,
+        block_index,
+        kind: block.kind,
+        title: build_artifact_title(
+            block.kind,
+            block.language.as_deref(),
+            block.filename.as_deref(),
+        ),
+        language: block.language,
+        filename: block.filename,
+        line_count: block.line_count,
+        byte_len: block.content.len(),
+        content: block.content,
+        closed: block.closed,
+        start: block.start,
+        end: block.end,
+    }
+}
+
+fn new_history(id: String, revision: ArtifactRevision) -> ArtifactHistory {
+    ArtifactHistory {
+        id,
+        title: revision.title.clone(),
+        kind: revision.kind,
+        language: revision.language.clone(),
+        filename: revision.filename.clone(),
+        revisions: vec![revision],
+    }
+}
+
+fn append_revision(
+    histories: &mut [ArtifactHistory],
+    history_idx: usize,
+    mut revision: ArtifactRevision,
+) {
+    let Some(history) = histories.get_mut(history_idx) else {
+        return;
+    };
+    revision.version = history.revisions.len().saturating_add(1);
+    history.kind = revision.kind;
+    if revision.language.is_some() {
+        history.language = revision.language.clone();
+    }
+    if revision.filename.is_some() {
+        history.filename = revision.filename.clone();
+        history.title = revision.title.clone();
+    }
+    history.revisions.push(revision);
+}
+
+/// Unnamed artifact that later blocks can join.
+struct UnnamedHistory {
+    history_idx: usize,
+    bucket: String,
+    /// Lines of the latest revision.
+    lines: LineFingerprint,
+}
+
+struct UnnamedBlock {
+    block_index: usize,
+    bucket: String,
+    lines: LineFingerprint,
+}
+
+/// Assigns the unnamed blocks of one reply to earlier unnamed artifacts, most similar pair
+/// first. Returns a map from block index to position in `histories`.
+///
+/// The position of a block in its reply plays no part, so a block that a reply inserts before
+/// an edited one does not take its place. An artifact gets at most one block of a reply: two
+/// similar blocks in one reply are two snippets, not two versions.
+fn match_unnamed_blocks(
+    blocks: &[UnnamedBlock],
+    histories: &[UnnamedHistory],
+) -> HashMap<usize, usize> {
+    let mut pairs: Vec<(usize, usize, usize)> = Vec::new();
+    for block in blocks {
+        let candidates = histories
+            .iter()
+            .enumerate()
+            .rev()
+            .filter(|(_, history)| history.bucket == block.bucket)
+            .take(MAX_REVISION_CANDIDATES);
+        for (slot, history) in candidates {
+            if let Some(similarity) = history.lines.revision_similarity(&block.lines) {
+                pairs.push((similarity, slot, block.block_index));
+            }
+        }
+    }
+    // Ties go to the newest artifact, then to the first block.
+    pairs.sort_unstable_by_key(|&(similarity, slot, block_index)| {
+        (
+            std::cmp::Reverse(similarity),
+            std::cmp::Reverse(slot),
+            block_index,
+        )
+    });
+
+    let mut matches: HashMap<usize, usize> = HashMap::new();
+    let mut taken: HashSet<usize> = HashSet::new();
+    for (_, slot, block_index) in pairs {
+        if !matches.contains_key(&block_index) && taken.insert(slot) {
+            matches.insert(block_index, slot);
+        }
+    }
+    matches
+}
+
+/// Sorted hashes of the lines and words of a block, for a comparison in linear time.
+///
+/// Indentation and lines without a letter or digit (`}`, `---`) are left out, because they say
+/// nothing about what a block contains.
+struct LineFingerprint {
+    text: u64,
+    lines: Vec<u64>,
+    words: Vec<u64>,
+}
+
+impl LineFingerprint {
+    fn new(content: &str) -> Self {
+        let mut lines: Vec<u64> = content
+            .lines()
+            .map(str::trim)
+            .filter(|line| line.chars().any(char::is_alphanumeric))
+            .map(hash_text)
+            .collect();
+        lines.sort_unstable();
+        let mut words: Vec<u64> = without_svg_root_tag(content)
+            .split(|ch: char| !ch.is_alphanumeric())
+            .filter(|word| !word.is_empty())
+            .map(hash_text)
+            .collect();
+        words.sort_unstable();
+        Self {
+            text: hash_text(content.trim()),
+            lines,
+            words,
+        }
+    }
+
+    /// Returns the share of common lines, or of common words for small blocks, in per mille if
+    /// `other` is similar enough to be a revision of `self`.
+    fn revision_similarity(&self, other: &Self) -> Option<usize> {
+        if self.text == other.text {
+            return Some(1000);
+        }
+        let shorter = self.lines.len().min(other.lines.len());
+        let (left, right) = if shorter < MIN_LINES_TO_COMPARE_LINES {
+            (&self.words, &other.words)
+        } else {
+            (&self.lines, &other.lines)
+        };
+        let common = count_common(left, right);
+        let total = left.len() + right.len();
+        let is_similar = common >= MIN_COMMON_REVISION_PARTS
+            && 2 * common * 100 >= total * MIN_REVISION_SIMILARITY_PERCENT;
+        let is_contained =
+            shorter >= MIN_CONTAINED_LINES && common * 100 >= shorter * MIN_CONTAINED_LINES_PERCENT;
+        (is_similar || is_contained).then(|| 2 * common * 1000 / total)
+    }
+}
+
+/// Skips `<svg …>` at the start: its namespace and size are the same in unrelated pictures.
+fn without_svg_root_tag(content: &str) -> &str {
+    let content = content.trim_start();
+    content
+        .strip_prefix("<svg")
+        .and_then(|rest| rest.split_once('>'))
+        .map_or(content, |(_, rest)| rest)
+}
+
+/// Counts the values that two sorted lists have in common.
+fn count_common(left: &[u64], right: &[u64]) -> usize {
+    let (mut left, mut right) = (left.iter().peekable(), right.iter().peekable());
+    let mut common = 0usize;
+    while let (Some(a), Some(b)) = (left.peek(), right.peek()) {
+        match a.cmp(b) {
+            std::cmp::Ordering::Less => {
+                left.next();
+            }
+            std::cmp::Ordering::Greater => {
+                right.next();
+            }
+            std::cmp::Ordering::Equal => {
+                common += 1;
+                left.next();
+                right.next();
+            }
+        }
+    }
+    common
+}
+
+fn hash_text(text: &str) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    text.hash(&mut hasher);
+    hasher.finish()
 }
 
 /// Extracts reviewable artifacts contained in a single [`Message`] (for rendering
@@ -457,29 +738,7 @@ pub fn extract_message_artifacts(message: &Message) -> Vec<ArtifactRevision> {
         .into_iter()
         .enumerate()
         .filter(|(_, block)| is_extractable_artifact(block))
-        .map(|(block_index, block)| {
-            let title = build_artifact_title(
-                block.kind,
-                block.language.as_deref(),
-                block.filename.as_deref(),
-            );
-            let byte_len = block.content.len();
-            ArtifactRevision {
-                version: 1,
-                message_id: message.id,
-                block_index,
-                kind: block.kind,
-                language: block.language,
-                filename: block.filename,
-                title,
-                content: block.content,
-                line_count: block.line_count,
-                byte_len,
-                closed: block.closed,
-                start: block.start,
-                end: block.end,
-            }
-        })
+        .map(|(block_index, block)| new_revision(message.id, block_index, block))
         .collect()
 }
 
@@ -655,35 +914,27 @@ fn is_structured_language(lang: Option<&str>) -> bool {
     )
 }
 
-fn compute_group_key(
-    block: &DetectedArtifact,
-    per_message_unnamed_slot: &mut HashMap<String, usize>,
-) -> String {
-    if let Some(ref filename) = block.filename {
-        let normalized = normalize_filename(filename);
-        if !normalized.is_empty() {
-            return format!("file:{normalized}");
-        }
-    }
+fn artifact_file_key(filename: Option<&str>) -> Option<String> {
+    let normalized = normalize_filename(filename?);
+    (!normalized.is_empty()).then(|| format!("file:{normalized}"))
+}
 
-    let base_bucket = match block.kind {
-        ArtifactKind::Html => "kind:html".to_owned(),
-        ArtifactKind::Svg => "kind:svg".to_owned(),
-        ArtifactKind::Mermaid => "kind:mermaid".to_owned(),
-        ArtifactKind::Diff => "kind:diff".to_owned(),
-        ArtifactKind::Code => {
-            let lang = block.language.as_deref().unwrap_or("text");
+/// Identifies an unnamed artifact by its first block. Unlike a running number, this does not
+/// change when a reply is added or another block no longer counts as an artifact.
+fn unnamed_artifact_id(message_id: MessageId, block_index: usize) -> String {
+    format!("unnamed:{}:{block_index}", message_id.as_uuid())
+}
+
+/// Groups unnamed blocks that can be revisions of each other. Tags of one language, such as
+/// `py` and `python`, share a bucket.
+fn unnamed_bucket(language: Option<&str>, kind: ArtifactKind) -> String {
+    let extension = default_extension(language, kind);
+    match language {
+        Some(lang) if extension == "txt" && !matches!(lang, "text" | "txt" | "plaintext") => {
             format!("lang:{lang}")
         }
-    };
-
-    let slot = per_message_unnamed_slot
-        .entry(base_bucket.clone())
-        .or_insert(0);
-    let current_slot = *slot;
-    *slot = slot.saturating_add(1);
-
-    format!("{base_bucket}#{current_slot}")
+        _ => format!("ext:{extension}"),
+    }
 }
 
 fn normalize_filename(raw: &str) -> String {
@@ -900,6 +1151,213 @@ mod tests {
         assert_eq!(restored_branch.len(), 1);
         assert_eq!(restored_branch[0].version_count(), 3);
         assert!(restored_branch[0].revisions[2].content.contains("3"));
+    }
+
+    const CSV_PARSER: &str = "import csv\nimport sys\n\ndef parse(path):\n    rows = []\n    with open(path) as handle:\n        reader = csv.reader(handle)\n        for row in reader:\n            rows.append(row)\n    return rows\n\nif __name__ == '__main__':\n    print(parse(sys.argv[1]))";
+    const HTTP_ROUTE: &str = "import sys\nfrom flask import Flask, jsonify\n\napp = Flask(__name__)\n\n@app.route('/users')\ndef users():\n    found = query('users')\n    if not found:\n        return jsonify([]), 404\n    return jsonify(found)\n\nif __name__ == '__main__':\n    app.run(port=8080)";
+
+    fn fence(info: &str, code: &str) -> String {
+        format!("```{info}\n{code}\n```\n")
+    }
+
+    /// Builds a branch with one user turn before every reply.
+    fn branch(replies: &[String]) -> ConversationTree {
+        let mut tree = ConversationTree::new(Conversation::new("Unnamed"));
+        let mut parent = None;
+        for reply in replies {
+            let user = push_user(&mut tree, parent, "Next");
+            parent = Some(push_assistant(&mut tree, Some(user), reply.clone()));
+        }
+        tree
+    }
+
+    fn contents(history: &ArtifactHistory) -> Vec<&str> {
+        history
+            .revisions
+            .iter()
+            .map(|r| r.content.as_str())
+            .collect()
+    }
+
+    #[test]
+    fn language_aliases_share_one_history() {
+        let edited = CSV_PARSER.replace("rows.append(row)", "rows.append(tuple(row))");
+        for (first, second) in [("python", "py"), ("py", "python")] {
+            let tree = branch(&[fence(first, CSV_PARSER), fence(second, &edited)]);
+            let histories = extract_tree_artifacts(&tree);
+            assert_eq!(histories.len(), 1);
+            assert_eq!(contents(&histories[0]), [CSV_PARSER, edited.as_str()]);
+            assert_eq!(histories[0].revisions[1].version, 2);
+        }
+        let config = "a: 1\nb: 2\nc: 3\nd: 4\ne: 5\nf: 6";
+        let tree = branch(&[fence("yaml", config), fence("yml", config)]);
+        assert_eq!(extract_tree_artifacts(&tree).len(), 1);
+    }
+
+    #[test]
+    fn unrelated_blocks_of_one_language_are_separate_artifacts() {
+        for lang in ["python", ""] {
+            let tree = branch(&[fence(lang, CSV_PARSER), fence(lang, HTTP_ROUTE)]);
+            let histories = extract_tree_artifacts(&tree);
+            assert_eq!(histories.len(), 2);
+            assert_eq!(contents(&histories[0]), [CSV_PARSER]);
+            assert_eq!(contents(&histories[1]), [HTTP_ROUTE]);
+            assert_ne!(histories[0].id, histories[1].id);
+            assert_ne!(histories[0].title, histories[1].title);
+            assert!(!histories[1].can_diff(0));
+        }
+    }
+
+    #[test]
+    fn a_block_inserted_before_an_edited_one_does_not_take_its_history() {
+        let edited = CSV_PARSER.replace("rows = []", "rows = list()");
+        let tree = branch(&[
+            fence("python", CSV_PARSER),
+            fence("python", HTTP_ROUTE) + &fence("python", &edited),
+        ]);
+        let histories = extract_tree_artifacts(&tree);
+        assert_eq!(histories.len(), 2);
+        assert_eq!(contents(&histories[0]), [CSV_PARSER, edited.as_str()]);
+        assert_eq!(contents(&histories[1]), [HTTP_ROUTE]);
+    }
+
+    #[test]
+    fn similar_blocks_in_one_reply_stay_apart_and_each_keeps_its_own_history() {
+        let sync = make_long_code(20, "sync");
+        let variant = sync.replace("sync_3 ", "other_3 ");
+        let both = fence("rust", &sync) + &fence("rust", &variant);
+        let swapped = fence("rust", &variant) + &fence("rust", &sync);
+        let tree = branch(&[both, swapped]);
+        let histories = extract_tree_artifacts(&tree);
+        assert_eq!(histories.len(), 2);
+        assert_eq!(contents(&histories[0]), [sync.as_str(), sync.as_str()]);
+        assert_eq!(
+            contents(&histories[1]),
+            [variant.as_str(), variant.as_str()]
+        );
+    }
+
+    #[test]
+    fn similarity_limit_is_exact() {
+        let old = make_long_code(20, "a");
+        let with_kept = |kept: usize| {
+            let kept: Vec<&str> = old.lines().take(kept).collect();
+            format!(
+                "{}\n{}",
+                kept.join("\n"),
+                make_long_code(20 - kept.len(), "b")
+            )
+        };
+        for (kept, expected) in [(14, 1), (13, 2)] {
+            let tree = branch(&[fence("rust", &old), fence("rust", &with_kept(kept))]);
+            assert_eq!(extract_tree_artifacts(&tree).len(), expected, "{kept} kept");
+        }
+    }
+
+    #[test]
+    fn a_block_that_only_grew_or_shrank_is_a_revision() {
+        let small = make_long_code(15, "a");
+        let grown = format!("{small}\n{}", make_long_code(30, "b"));
+        // 14 of 15 lines are above the limit of 90 percent, and 13 are below it.
+        let edited = grown.replacen("a_3 ", "c_3 ", 1);
+        let edited_twice = edited.replacen("a_5 ", "c_5 ", 1);
+        for (first, second, expected) in [
+            (&small, &grown, 1),
+            (&grown, &small, 1),
+            (&small, &edited, 1),
+            (&small, &edited_twice, 2),
+        ] {
+            let tree = branch(&[fence("rust", first), fence("rust", second)]);
+            assert_eq!(extract_tree_artifacts(&tree).len(), expected);
+        }
+    }
+
+    #[test]
+    fn small_diagrams_keep_their_versions_and_unrelated_ones_stay_apart() {
+        let icon = |shape: &str| {
+            format!(
+                "<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"24\" height=\"24\" viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\">{shape}</svg>"
+            )
+        };
+        let circle = icon("<circle cx=\"5\" cy=\"5\" r=\"4\" fill=\"red\"/>");
+        let cases = [
+            (
+                "mermaid",
+                "graph TD\n  A-->B\n  B-->C".to_owned(),
+                "graph TD\n  A-->B\n  B-->D".to_owned(),
+                1,
+            ),
+            (
+                "mermaid",
+                "graph TD\n  A[Login]-->B[Home]\n  B-->C[Logout]".to_owned(),
+                "graph TD\n  A[Cart]-->B[Pay]\n  B-->C[Ship]".to_owned(),
+                2,
+            ),
+            ("svg", circle.clone(), circle.replace("red", "blue"), 1),
+            ("svg", circle, icon("<path d=\"M12 5v14\"/>"), 2),
+        ];
+        for (lang, first, second, expected) in cases {
+            let tree = branch(&[fence(lang, &first), fence(lang, &second)]);
+            assert_eq!(
+                extract_tree_artifacts(&tree).len(),
+                expected,
+                "{first} / {second}"
+            );
+        }
+    }
+
+    #[test]
+    fn versions_on_other_branches_are_reported_but_not_mixed_in() {
+        for (info, other, expected) in [
+            ("python", CSV_PARSER, true),
+            ("python", HTTP_ROUTE, false),
+            ("python:a.py", HTTP_ROUTE, true),
+        ] {
+            let mut tree = branch(&[fence(info, other)]);
+            let first = tree.conversation().active_leaf.expect("reply");
+            let histories = extract_tree_artifacts(&tree);
+            assert!(!has_versions_on_other_branches(&tree, &histories[0]));
+
+            let user = tree.get(first).expect("reply").parent_id;
+            push_assistant(&mut tree, user, fence(info, CSV_PARSER));
+            let histories = extract_tree_artifacts(&tree);
+            assert_eq!(histories.len(), 1);
+            assert_eq!(contents(&histories[0]), [CSV_PARSER]);
+            assert_eq!(
+                has_versions_on_other_branches(&tree, &histories[0]),
+                expected,
+                "{info}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_streaming_block_joins_only_when_its_reply_ends_and_its_id_still_resolves() {
+        let mut tree = branch(&[fence("python", CSV_PARSER)]);
+        let parent = tree.conversation().active_leaf;
+        let conv_id = tree.conversation().id;
+        let user = push_user(&mut tree, parent, "Again");
+        let reply = tree
+            .insert_message(Message::assistant(
+                conv_id,
+                Some(user),
+                ProviderKind::Anthropic,
+                "claude-sonnet-4-6",
+                fence("py", CSV_PARSER),
+                crate::tree::MessageStatus::Streaming,
+            ))
+            .expect("insert streaming reply");
+        let streaming = extract_tree_artifacts(&tree);
+        assert_eq!(streaming.len(), 2);
+
+        tree.get_mut(reply).expect("reply").status = crate::tree::MessageStatus::Complete;
+        let done = extract_tree_artifacts(&tree);
+        assert_eq!(done.len(), 1);
+        assert_eq!(done[0].id, streaming[0].id);
+        assert_eq!(
+            done[0].revision_index_for_unnamed_id(&streaming[1].id),
+            Some(1)
+        );
     }
 
     #[test]

@@ -33,7 +33,8 @@ use crate::motion::{
     INSPECTOR_EXPANDED_WIDTH, SIDEBAR_COLLAPSED_WIDTH, SIDEBAR_EXPANDED_WIDTH,
     render_streaming_caret,
 };
-use crate::state::{AppMode, InChatFindField, KnowledgeCitation, PaidAction, strip_markdown_plain};
+use crate::plain_text::try_strip_markdown_plain;
+use crate::state::{AppMode, InChatFindField, KnowledgeCitation, PaidAction};
 use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, format_number, format_usd, kbd_chip, platform_shortcut,
     popover_shadow, provider_dot_color, provider_short_badge, tabular_mono_features, text_tooltip,
@@ -42,11 +43,15 @@ use crate::views::artifact_pane::compute_artifact_pane_effective_width;
 use crate::views::model_markdown::{describe_destination, follow_link, model_markdown};
 use crate::views::rich_blocks::{split_message_blocks, uuid_element_key};
 use crate::views::{
-    MIN_POINTER_TARGET, ShaleRootView, approval_args, keyed_focus_handle, tool_output_preview,
+    ShaleRootView, approval_args, attachments, keyed_focus_handle, tool_output_preview,
 };
 
 /// Element id range reserved per message row for its citations.
 const CITATION_IDS_PER_ROW: usize = shale_core::KnowledgeCitation::MAX_INDEX + 1;
+
+/// Longest reply that "Copy plain" converts on the UI thread. `gpui-kit` uses the same limit
+/// for the Markdown that it parses there.
+const MAX_IMMEDIATE_PLAIN_COPY_BYTES: usize = 4 * 1024;
 
 /// Warning banner naming why the provider ended a reply early.
 pub(crate) fn render_ended_early_notice(
@@ -109,19 +114,44 @@ pub(crate) fn estimate_thread_card_inner_width(
 }
 
 impl ShaleRootView {
-    fn copy_message_markdown(&mut self, message_id: MessageId, cx: &mut Context<Self>) {
-        if let Some(message) = self
-            .state
-            .active_tree
-            .as_ref()
-            .and_then(|tree| tree.get(message_id))
-        {
-            cx.write_to_clipboard(ClipboardItem::new_string(message.content.clone()));
-            self.state.copied_message_id = Some(message_id);
-            self.state.copied_plain_message_id = None;
-            self.state.announce("Copied");
-            cx.notify();
+    /// Copies a reply without its Markdown syntax. A long reply is converted in the background,
+    /// and reaches the clipboard when that is done.
+    fn copy_message_plain(&mut self, msg_id: MessageId, cx: &mut Context<Self>) {
+        let Some(message) = self.state.active_tree.as_ref().and_then(|t| t.get(msg_id)) else {
+            return;
+        };
+        let content = message.content.clone();
+        if content.len() <= MAX_IMMEDIATE_PLAIN_COPY_BYTES {
+            let plain = try_strip_markdown_plain(&content);
+            self.finish_plain_copy(msg_id, &content, plain, cx);
+            return;
         }
+        let converted = cx.background_spawn(async move {
+            let plain = try_strip_markdown_plain(&content);
+            (content, plain)
+        });
+        self.plain_copy_task = Some(cx.spawn(async move |this, cx| {
+            let (content, plain) = converted.await;
+            // The window may have closed in the meantime.
+            let _ = this.update(cx, |this, cx| {
+                this.finish_plain_copy(msg_id, &content, plain, cx);
+            });
+        }));
+    }
+
+    /// Puts the converted reply on the clipboard, or its Markdown if `plain` is `None`.
+    fn finish_plain_copy(
+        &mut self,
+        msg_id: MessageId,
+        content: &str,
+        plain: Option<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.plain_copy_task = None;
+        self.state.set_plain_copy_result(msg_id, plain.is_some());
+        let text = plain.unwrap_or_else(|| content.trim().to_owned());
+        cx.write_to_clipboard(ClipboardItem::new_string(text));
+        cx.notify();
     }
 
     pub(crate) fn render_thread(
@@ -373,8 +403,9 @@ fn render_message_row(
 
     // Create the focus handles first: they need `&mut App`, and the row borrows its message
     // from the view until it is built. Nothing below this point may need `&mut App`.
-    let (has_reasoning, citations, calls_with_output) = {
-        let state = &view.read(cx).state;
+    let (msg_id, has_reasoning, citations, calls_with_output, attachment_strip) = {
+        let root = view.read(cx);
+        let state = &root.state;
         let Some(msg) = state
             .active_path_node(ix)
             .and_then(|node| state.active_tree.as_ref()?.get(node.message_id))
@@ -382,6 +413,7 @@ fn render_message_row(
             return div().into_any_element();
         };
         (
+            msg.id,
             msg.reasoning.is_some(),
             state
                 .citations_for_message(msg)
@@ -392,6 +424,9 @@ fn render_message_row(
                 .iter()
                 .map(|call| call.output.is_some())
                 .collect::<Vec<_>>(),
+            (msg.role == Role::User)
+                .then(|| root.attachment_strip(msg.id, &msg.attachments))
+                .flatten(),
         )
     };
     let reasoning_focus =
@@ -419,6 +454,10 @@ fn render_message_row(
                 .then(|| keyed_focus_handle(("focus-mcp-out-toggle", ix * 16 + tc_idx), window, cx))
         })
         .collect();
+    // Starts a decode, so it needs `&mut App` too.
+    let attachments_el = attachment_strip.map(|strip| {
+        attachments::render_attachment_strip(view, msg_id, ix, strip, &mono, p, window, cx)
+    });
     let cx: &App = cx;
 
     // Build the row while borrowing `&Message` directly from the active tree via
@@ -426,7 +465,6 @@ fn render_message_row(
     // clones of the `Message`, its tool calls (with their whole output), and its citations.
     let (
         conv_id,
-        msg_id,
         is_user,
         compact,
         highlighted,
@@ -690,7 +728,7 @@ fn render_message_row(
                                         ));
                                         this.state.copied_message_id = Some(msg_id);
                                         this.state.copied_plain_message_id = None;
-                                        this.state.announce("Copied");
+                                        this.plain_copy_task = None;
                                         cx.notify();
                                     }
                                 });
@@ -1145,7 +1183,19 @@ fn render_message_row(
                     .tooltip("Copy Markdown")
                     .on_click(move |_, _, cx| {
                         view_copy.update(cx, |this, cx| {
-                            this.copy_message_markdown(msg_id, cx);
+                            if let Some(text) = this
+                                .state
+                                .active_tree
+                                .as_ref()
+                                .and_then(|t| t.get(msg_id))
+                                .map(|m| m.content.clone())
+                            {
+                                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(text));
+                                this.state.copied_message_id = Some(msg_id);
+                                this.state.copied_plain_message_id = None;
+                                this.plain_copy_task = None;
+                                cx.notify();
+                            }
                         });
                     }),
             );
@@ -1165,21 +1215,7 @@ fn render_message_row(
                     .tooltip("Copy plain text without Markdown formatting")
                     .on_click(move |_, _, cx| {
                         view_copy_plain.update(cx, |this, cx| {
-                            if let Some(plain_text) = this
-                                .state
-                                .active_tree
-                                .as_ref()
-                                .and_then(|t| t.get(msg_id))
-                                .map(|m| strip_markdown_plain(&m.content))
-                            {
-                                cx.write_to_clipboard(gpui_kit::ClipboardItem::new_string(
-                                    plain_text,
-                                ));
-                                this.state.copied_plain_message_id = Some(msg_id);
-                                this.state.copied_message_id = None;
-                                this.state.announce("Copied plain");
-                                cx.notify();
-                            }
+                            this.copy_message_plain(msg_id, cx);
                         });
                     }),
             );
@@ -1458,7 +1494,6 @@ fn render_message_row(
 
         (
             conv_id,
-            msg_id,
             is_user,
             compact,
             highlighted,
@@ -1849,6 +1884,7 @@ fn render_message_row(
             .gap(row_gap)
             .child(header)
             .child(body_el)
+            .when_some(attachments_el, |this, strip| this.child(strip))
             .when(show_assistant_actions_row, |this| this.child(actions_row))
     } else {
         v_flex()

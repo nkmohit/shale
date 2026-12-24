@@ -27,6 +27,7 @@ pub mod mcp_context;
 pub mod mcp_credentials;
 pub mod mention;
 pub mod mermaid;
+pub mod panic;
 pub mod preset;
 pub mod prompts;
 pub mod provider;
@@ -53,9 +54,10 @@ pub use arena::{
     MAX_ARENA_COLUMNS,
 };
 pub use artifact::{
-    ArtifactHistory, ArtifactRevision, DEFAULT_DIFF_CONTEXT_LINES, MIN_STRUCTURED_BLOCK_LINES,
-    MIN_SUBSTANTIAL_CODE_LINES, extract_branch_artifacts, extract_message_artifacts,
-    extract_tree_artifacts, format_line_quote, sanitize_artifact_filename,
+    ArtifactHistory, ArtifactRevision, DEFAULT_DIFF_CONTEXT_LINES, MIN_REVISION_SIMILARITY_PERCENT,
+    MIN_STRUCTURED_BLOCK_LINES, MIN_SUBSTANTIAL_CODE_LINES, extract_branch_artifacts,
+    extract_message_artifacts, extract_tree_artifacts, format_line_quote,
+    has_versions_on_other_branches, sanitize_artifact_filename,
 };
 pub use context_budget::{
     BudgetStatus, BudgetThresholds, CombinedSpendEvaluation, CompactionConfig, CompactionPlan,
@@ -140,6 +142,7 @@ pub use mermaid::{
     LayoutPoint, MAX_MERMAID_EDGES, MAX_MERMAID_INPUT_BYTES, MAX_MERMAID_LABEL_CHARS,
     MAX_MERMAID_NESTING, MAX_MERMAID_NODES, MermaidError, NodeShape, parse_and_layout_mermaid,
 };
+pub use panic::{catch_expected_panic, is_panic_expected};
 pub use preset::{AssistantPreset, builtin_presets};
 pub use prompts::{
     BUILTIN_PROMPT_VARIABLES, PROMPT_LIBRARY_SCHEMA_VERSION, PromptBuiltinContext, PromptCategory,

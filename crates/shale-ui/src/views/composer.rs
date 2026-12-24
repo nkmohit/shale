@@ -14,9 +14,8 @@ use gpui_kit::component::input::Textarea;
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    ClickEvent, Context, FocusHandle, Focusable as _, FontWeight, InteractiveElement as _,
-    IntoElement, ParentElement as _, SharedString, Styled as _, Window, div, prelude::*, px,
-    relative,
+    ClickEvent, Context, Focusable as _, FontWeight, InteractiveElement as _, IntoElement,
+    ParentElement as _, Role, SharedString, Styled as _, Window, div, prelude::*, px, relative,
 };
 
 use shale_core::{Attachment, AttachmentId, AttachmentKind, MentionCategory, decode_base64_utf8};
@@ -29,8 +28,8 @@ use crate::theme::{
     format_usd, kbd_chip, platform_shortcut, popover_shadow, provider_dot, tabular_mono_features,
     text_tooltip,
 };
-use crate::views::rich_blocks::uuid_element_key;
-use crate::views::{MIN_POINTER_TARGET, ShaleRootView, keyed_focus_handle};
+use crate::views::attachments::{PictureSize, attachment_icon, composer_picture, render_picture};
+use crate::views::{ShaleRootView, keyed_focus_handle};
 
 /// Center pane width below which the composer toolbar uses compact pill widths.
 const COMPACT_TOOLBAR_WIDTH: f32 = 680.0;
@@ -128,15 +127,15 @@ const ATTACHMENT_PREVIEW_FULL_HASH_BYTES: usize = 2048;
 const ATTACHMENT_PREVIEW_HEAD_HASH_BYTES: usize = 1536;
 const ATTACHMENT_PREVIEW_SAMPLE_BYTES: usize = 256;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct AttachmentPreviewFingerprint {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct AttachmentPreviewFingerprint {
     data_len: Option<usize>,
     hash: u64,
 }
 
 impl AttachmentPreviewFingerprint {
     #[must_use]
-    fn compute(att: &Attachment) -> Self {
+    pub(crate) fn compute(att: &Attachment) -> Self {
         let mut hasher = DefaultHasher::new();
         std::mem::discriminant(&att.kind).hash(&mut hasher);
         att.name.hash(&mut hasher);
@@ -1393,21 +1392,22 @@ impl ShaleRootView {
                 } else {
                     name.clone()
                 };
-                let kind_icon =
-                    match att.kind {
-                        AttachmentKind::Image if is_unsupported => IconName::TriangleAlert,
-                        AttachmentKind::Image => IconName::Palette,
-                        AttachmentKind::TextSnippet => {
-                            if att.path.as_deref().is_some_and(|u| {
-                                u.starts_with("http://") || u.starts_with("https://")
-                            }) {
-                                IconName::Globe
-                            } else {
-                                IconName::SquareTerminal
-                            }
-                        }
-                        AttachmentKind::File => IconName::FileText,
-                    };
+                let kind_icon = if is_unsupported {
+                    IconName::TriangleAlert
+                } else {
+                    attachment_icon(att)
+                };
+                // An image that the model cannot read shows the warning in place of its picture.
+                let thumbnail = (att.kind == AttachmentKind::Image && !is_unsupported).then(|| {
+                    let view = cx.entity();
+                    composer_picture(
+                        &self.attachment_cache,
+                        att,
+                        PictureSize::Thumbnail,
+                        &view,
+                        cx,
+                    )
+                });
                 let remove_label = format!("Remove {name}");
                 let remove_focus = keyed_focus_handle(("focus-remove-att", idx), window, cx);
                 // Keyed by attachment, not index, so the handle stays with its chip when an earlier
@@ -1425,19 +1425,15 @@ impl ShaleRootView {
                     h_flex()
                         .id(SharedString::from(format!("composer-att-{idx}")))
                         .test_support()
+                        .role(Role::Button)
                         .aria_label(chip_label)
                         .when(is_unsupported, |chip| {
                             chip.tooltip(text_tooltip("The selected model does not accept images"))
                         })
                         .track_focus(&chip_focus)
                         .cursor_pointer()
-                        .tab_index(0)
-                        .shale_focus_ring(p)
-                        .h(px(24.))
-                        .pl(px(8.))
-                        // The remove button is as tall as the chip and sits flush with its right
-                        // edge, so no strip of "open preview" is left around it.
-                        .pr(px(0.))
+                        .h(px(if thumbnail.is_some() { 48. } else { 24. }))
+                        .px(px(8.))
                         .gap(px(6.))
                         .rounded(px(6.))
                         .bg(if is_unsupported {
@@ -1467,13 +1463,30 @@ impl ShaleRootView {
                             }
                             cx.notify();
                         }))
-                        .child(Icon::new(kind_icon).xsmall().text_color(if is_unsupported {
-                            p.warning
-                        } else if is_previewed {
-                            p.primary
-                        } else {
-                            p.muted_foreground
-                        }))
+                        .child(match thumbnail {
+                            Some(picture) => div()
+                                .w(px(64.))
+                                .h(px(40.))
+                                .overflow_hidden()
+                                .rounded(px(3.))
+                                .child(render_picture(
+                                    format!("composer-att-picture-{idx}"),
+                                    &name,
+                                    picture,
+                                    p,
+                                ))
+                                .into_any_element(),
+                            None => Icon::new(kind_icon)
+                                .xsmall()
+                                .text_color(if is_unsupported {
+                                    p.warning
+                                } else if is_previewed {
+                                    p.primary
+                                } else {
+                                    p.muted_foreground
+                                })
+                                .into_any_element(),
+                        })
                         .child(
                             div()
                                 .text_size(px(12.))
@@ -1648,11 +1661,16 @@ impl ShaleRootView {
         {
             let preview_body =
                 cached_attachment_preview_body(&self.composer_attachment_preview_cache, att);
-            let close_focus = keyed_focus_handle("focus-composer-att-preview-close", window, cx);
+            let preview_picture = (att.kind == AttachmentKind::Image).then(|| {
+                let view = cx.entity();
+                composer_picture(&self.attachment_cache, att, PictureSize::Preview, &view, cx)
+            });
             card = card.child(
                 v_flex()
                     .id("composer-att-preview")
                     .test_support()
+                    .role(Role::Group)
+                    .aria_label(format!("Preview of {}", att.name))
                     .mx(px(12.))
                     .mt(px(8.))
                     .p(px(8.))
@@ -1700,6 +1718,16 @@ impl ShaleRootView {
                                     })),
                             ),
                     )
+                    .when_some(preview_picture, |this, picture| {
+                        this.child(div().w_full().h(px(200.)).overflow_hidden().child(
+                            render_picture(
+                                "composer-att-preview-picture".to_owned(),
+                                &att.name,
+                                picture,
+                                p,
+                            ),
+                        ))
+                    })
                     .child(
                         div()
                             .text_size(px(11.5))

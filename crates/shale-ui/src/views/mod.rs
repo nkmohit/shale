@@ -8,6 +8,7 @@ mod arena;
 mod arena_history;
 mod arena_params;
 mod artifact_pane;
+mod attachments;
 mod composer;
 pub(crate) mod composer_drafts;
 mod composer_paste;
@@ -456,9 +457,10 @@ pub struct ShaleRootView {
     /// Draft text and token estimates shared by the composer and the Inspector. Updated at the
     /// start of every render in Chat mode.
     composer_turn: composer_turn::ComposerTurn,
-    /// Focus handle of the attachment chip that opened the current preview, so closing the preview
-    /// from the keyboard can return focus to it.
-    attachment_preview_opener: Option<FocusHandle>,
+    /// Bounded cache of decoded attachment pictures and attachment token estimates.
+    attachment_cache: RefCell<attachments::AttachmentCache>,
+    /// Whether another branch holds versions of the artifact in the pane, and for what.
+    other_branch_versions: Option<(artifact_pane::OtherBranchKey, bool)>,
     /// Rolling GPUI frame-interval tracker driving the titlebar perf chip when enabled.
     frame_timing: FrameTimingTracker,
     /// Whether an `on_next_frame` sampling chain is currently active.
@@ -474,21 +476,8 @@ pub struct ShaleRootView {
     frame_sampler_generation: u64,
     /// Active GPUI timer driving toast auto-dismiss countdowns (idle when no toasts expire).
     toast_timer_task: Option<Task<()>>,
-    /// Sends edited preferences after a pause in typing; replaced by each further edit.
-    preference_save_task: Option<Task<()>>,
-    /// Stored token limit from before the Max tokens edit in progress, from its first valid
-    /// change until the text becomes invalid or the edit ends.
-    max_tokens_before_edit: Option<Option<u32>>,
-    /// Pending refresh at the next local midnight. Replacing it cancels the previous one.
-    sidebar_day_timer: Option<Task<()>>,
-    /// Running background parse of a pasted Zed theme.
-    zed_theme_import_task: Option<Task<()>>,
-    /// Focus handles of the toasts' buttons, keyed by toast id so focus stays with its toast when
-    /// the stack reorders.
-    toast_focus_handles: Vec<toast::ToastFocusHandles>,
-    /// Lets the toast timer read keyboard focus, which lives on the window.
-    window_handle: gpui_kit::AnyWindowHandle,
-    notification_history_scroll: ScrollHandle,
+    /// "Copy plain" of a long reply that is still being converted. A newer copy replaces it.
+    plain_copy_task: Option<Task<()>>,
     /// Host callback notified whenever live RSS telemetry visibility changes on this window.
     on_rss_visibility_change: Option<RssVisibilityCallback>,
     /// Last reported live-RSS visibility state for this window (prevents duplicate callbacks).
@@ -1092,7 +1081,8 @@ impl ShaleRootView {
             arena_diff_cache: RefCell::default(),
             composer_attachment_preview_cache: RefCell::default(),
             composer_turn: composer_turn::ComposerTurn::default(),
-            attachment_preview_opener: None,
+            attachment_cache: RefCell::default(),
+            other_branch_versions: None,
             frame_timing: FrameTimingTracker::new(),
             frame_sampler_scheduled: false,
             frame_sampler_idle_frames: 0,
@@ -1107,10 +1097,7 @@ impl ShaleRootView {
             on_rss_visibility_change: None,
             live_rss_visible: false,
             latency_probe: None,
-            zed_theme_import_task: None,
-            sidebar_day_timer: None,
-            preference_save_task: None,
-            max_tokens_before_edit: None,
+            plain_copy_task: None,
             _subscriptions: subscriptions,
         };
         view.sync_live_rss_visibility(window);
@@ -1137,6 +1124,14 @@ impl ShaleRootView {
             .map_or(0, |cache| cache.len())
     }
 
+    /// Number of attachment pictures decoded and ready to paint on this view.
+    #[must_use]
+    pub fn decoded_attachment_picture_count(&self) -> usize {
+        self.attachment_cache
+            .try_borrow()
+            .map_or(0, |cache| cache.ready_count())
+    }
+
     /// Number of tool-argument approval previews currently cached on this view.
     #[must_use]
     pub fn cached_approval_preview_count(&self) -> usize {
@@ -1147,7 +1142,11 @@ impl ShaleRootView {
 
     /// Releases per-conversation view and thread-local render caches when switching
     /// away from or closing a conversation.
-    fn clear_conversation_view_caches(&self) {
+    fn clear_conversation_view_caches(&mut self, cx: &mut Context<Self>) {
+        for image in self.attachment_cache.get_mut().clear() {
+            cx.drop_image(image, None);
+        }
+        self.other_branch_versions = None;
         if let Ok(mut cache) = self.approval_preview_cache.try_borrow_mut() {
             cache.clear();
         }
@@ -1340,7 +1339,7 @@ impl ShaleRootView {
             self.focus_handle.focus(window, cx);
         }
         if effect.conversation_changed {
-            self.clear_conversation_view_caches();
+            self.clear_conversation_view_caches(cx);
         }
         if let Some((draft, selected)) = selected_slash_item {
             self.state.slash_menu_selected = self
@@ -8653,6 +8652,7 @@ impl Render for ShaleRootView {
         self.note_render_for_frame_sampler(window, cx);
         self.sync_arena_scroll_from_drift();
         self.sync_live_input_values(cx);
+        self.attachment_cache.get_mut().begin_render();
         // The model, chat, branch and budget can change in many places (pickers, presets,
         // shortcuts, settings, engine events), so over-budget questions are checked here,
         // before their banner is drawn.
