@@ -1457,3 +1457,27 @@ fn sidebar_keys_keep_the_focused_row_in_view_without_a_jump(cx: &mut TestAppCont
     })
     .unwrap();
 }
+
+/// The delete icon has the focus after a click and disappears with its folder.
+#[gpui_kit::test]
+fn shortcuts_work_after_a_folder_is_deleted(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    // Another folder must remain, whose icon could wrongly take over the focus.
+    let mut second = state.folders[0].clone();
+    second.id = shale_core::FolderId::new();
+    state.folders.push(second);
+    state.bump_sidebar_generation();
+    let folder_count = state.folders.len();
+    let (handle, view, _) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.hover("sidebar-folder-0", cx);
+        window.click("sidebar-folder-delete-0", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().folders.len(), folder_count - 1);
+
+        window.press(&mod_shortcut("k"), cx);
+        assert!(view.read(cx).state().command_palette_open);
+    })
+    .unwrap();
+}

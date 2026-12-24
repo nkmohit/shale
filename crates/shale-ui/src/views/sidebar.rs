@@ -793,9 +793,12 @@ fn render_sidebar_row(
                                 .focus_visible(|s| {
                                     s.opacity(1.0).border_1().border_color(p.primary)
                                 })
-                                .on_click(move |_, _, cx| {
+                                .on_click(move |_, window, cx| {
                                     cx.stop_propagation();
                                     view_delete.update(cx, |this, cx| {
+                                        // The focused icon goes away with its folder, and keys
+                                        // would then reach nothing until the next click.
+                                        this.sidebar_list_focus.focus(window, cx);
                                         this.state.folders.retain(|f| f.id != folder_id);
                                         for c in &mut this.state.conversations {
                                             if c.folder_id == Some(folder_id) {
