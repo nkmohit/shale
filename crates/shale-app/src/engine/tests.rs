@@ -5570,6 +5570,21 @@ async fn text_that_a_full_queue_refuses_is_given_back() {
     for command in message_commands(chat) {
         commands.send(command).expect_err("the queue is full");
     }
+    let preset = shale_core::builtin_presets().remove(0);
+    commands
+        .send(AppCommand::SavePreset {
+            preset: preset.clone(),
+        })
+        .expect_err("the queue is full");
+    commands
+        .send(AppCommand::SaveFolderSetup {
+            window_id: WindowId::new(),
+            request_id: 41,
+            folder_id: shale_core::FolderId::new(),
+            loaded: shale_core::FolderSettings::default(),
+            settings: shale_core::FolderSettings::default(),
+        })
+        .expect_err("the queue is full");
     let engine = tokio::spawn(run_engine_loop(
         Arc::clone(&state),
         cmd_rx,
@@ -5577,14 +5592,23 @@ async fn text_that_a_full_queue_refuses_is_given_back() {
         None,
     ));
     let (mut message, mut edit, mut answer) = (false, false, false);
+    let (mut kept_preset, mut folder) = (false, false);
     tokio::time::timeout(Duration::from_secs(20), async {
-        while !(message && edit && answer) {
+        while !(message && edit && answer && kept_preset && folder) {
             match events.recv().await.expect("engine runs") {
                 CoreEvent::SendRejected { conversation_id } => message |= conversation_id == chat,
                 CoreEvent::EditRejected { content, .. } => edit |= content == "A long edit",
                 CoreEvent::QuickAskPromotionFailed {
                     conversation_id, ..
                 } => answer |= conversation_id == chat,
+                CoreEvent::PresetNotSaved { preset: returned } => kept_preset |= returned == preset,
+                CoreEvent::FolderSaveFinished {
+                    request_id,
+                    outcome,
+                    ..
+                } => {
+                    folder |= request_id == 41 && outcome == shale_core::FolderSaveOutcome::Failed;
+                }
                 _ => {}
             }
         }
