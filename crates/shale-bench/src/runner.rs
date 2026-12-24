@@ -13,7 +13,10 @@ use serde::{Deserialize, Serialize};
 use shale_core::ConversationTree;
 use tempfile::TempDir;
 
-use crate::budgets::{CiBudgets, DesktopBudgets, GateMeasurement, GateStatus};
+use crate::budgets::{
+    CiBudgets, DesktopBudgets, GateMeasurement, GateStatus, LatencyBucket, worst_bucket,
+};
+use crate::corpus::fts5_query_buckets;
 use crate::hardware::{HardwareInfo, read_self_pss_kb, read_self_rss_kb};
 use crate::html_export::bench_html_export;
 use crate::knowledge::{
@@ -25,10 +28,10 @@ use crate::mock_server::{
     spawn_mock_server,
 };
 use crate::seed::{
-    DEFAULT_FTS5_BENCH_QUERIES, DEFAULT_SEED, SeedConfig, generate_single_branching_tree,
-    open_shale_store, seed_sqlite_database,
+    DEFAULT_SEED, SeedConfig, generate_single_branching_tree, open_shale_store,
+    seed_sqlite_database,
 };
-use crate::stats::{SummaryStats, csv_escape};
+use crate::stats::{SummaryStats, csv_escape, fastest_per_sample};
 use crate::ui_gates::{bench_app_runtime_gates, bench_headless_ui_gates};
 
 /// Configuration for `shale-bench ci`.
@@ -67,15 +70,24 @@ pub struct CiRunConfig {
     /// Message count for Gate 10 (`Shareable HTML Export`). Default: `1,000`.
     #[serde(default = "default_html_export_messages")]
     pub html_export_messages: usize,
-    /// Scroll step samples for Gate 8a (`10k Scroll Frame Pacing`). Default: `30`.
-    #[serde(default = "default_ui_samples")]
+    /// Fewest wheel frames for Gate 8a (`10k Scroll Frame Pacing`). Default: `300`.
+    #[serde(default = "default_ui_scroll_steps")]
     pub ui_scroll_steps: usize,
-    /// Streaming token samples for Gate 8b (`Token Arrival to Pixels`). Default: `30`.
+    /// Fewest rows that Gate 8a scrolls through; it adds frames until it has. Default: `2,000`.
+    #[serde(default = "default_ui_scroll_rows")]
+    pub ui_scroll_rows: usize,
+    /// Stream deltas into a new reply for Gate 8b; long replies get half. Default: `200`.
     #[serde(default = "default_ui_samples")]
     pub ui_token_samples: usize,
-    /// Composer keystroke samples for Gate 8c (`Keystroke to Glyph`). Default: `30`.
+    /// Key events per draft length for Gate 8c. Default: `200`.
     #[serde(default = "default_ui_samples")]
     pub ui_keystroke_samples: usize,
+    /// How often Gates 2 and 8a-8c repeat their work to keep the fastest time per sample. Default: `3`.
+    #[serde(default = "default_latency_passes")]
+    pub latency_passes: usize,
+    /// Report Gates 8a-8c as skipped, for builds without optimization. Default: `false`.
+    #[serde(default)]
+    pub skip_ui_gates: bool,
     /// Enable Gate 9a/9b/9c real-binary cold start, idle RSS, and idle CPU checks.
     #[serde(default)]
     pub enable_app_gates: bool,
@@ -106,7 +118,19 @@ const fn default_html_export_messages() -> usize {
 }
 
 const fn default_ui_samples() -> usize {
-    30
+    200
+}
+
+const fn default_ui_scroll_steps() -> usize {
+    300
+}
+
+const fn default_ui_scroll_rows() -> usize {
+    2_000
+}
+
+const fn default_latency_passes() -> usize {
+    3
 }
 
 const fn default_app_runs() -> usize {
@@ -144,9 +168,12 @@ impl Default for CiRunConfig {
             knowledge_docs: DEFAULT_KNOWLEDGE_DOC_COUNT,
             knowledge_top_k: DEFAULT_KNOWLEDGE_TOP_K,
             html_export_messages: default_html_export_messages(),
-            ui_scroll_steps: default_ui_samples(),
+            ui_scroll_steps: default_ui_scroll_steps(),
+            ui_scroll_rows: default_ui_scroll_rows(),
             ui_token_samples: default_ui_samples(),
             ui_keystroke_samples: default_ui_samples(),
+            latency_passes: default_latency_passes(),
+            skip_ui_gates: false,
             enable_app_gates: false,
             require_app_gates: false,
             app_runs: default_app_runs(),
@@ -176,8 +203,11 @@ impl CiRunConfig {
             self.knowledge_docs = (clamped / 5).clamp(50, DEFAULT_KNOWLEDGE_DOC_COUNT);
             self.html_export_messages = (clamped / 10).max(40);
             self.ui_scroll_steps = 15;
-            self.ui_token_samples = 15;
+            self.ui_scroll_rows = 0;
+            // A delta into a long reply takes hundreds of milliseconds without optimization.
+            self.ui_token_samples = 5;
             self.ui_keystroke_samples = 15;
+            self.latency_passes = 1;
         }
         self
     }
@@ -199,6 +229,9 @@ pub struct CiSuiteReport {
     pub hardware: HardwareInfo,
     pub seed: u64,
     pub gates: Vec<GateMeasurement>,
+    /// Latency per bucket of the gates that measure several kinds of work.
+    #[serde(default)]
+    pub latency_buckets: Vec<LatencyBucket>,
     pub arena_detail: ArenaThroughputReport,
     pub knowledge_detail: KnowledgeBenchDetail,
     pub budgets: CiBudgets,
@@ -243,7 +276,7 @@ pub async fn run_ci_suite(config: &CiRunConfig) -> Result<CiSuiteReport> {
     gates.push(gate_switch);
 
     // Gate 2: SQLite WAL + FTS5 full-text search via `shale_store::Store::search_messages`.
-    let gate_fts = bench_sqlite_fts5(config)?;
+    let (gate_fts, mut latency_buckets) = bench_sqlite_fts5(config)?;
     gates.push(gate_fts);
 
     // Gate 3: Loaded working-set RSS in an isolated process loading from `shale_store::Store`.
@@ -268,9 +301,10 @@ pub async fn run_ci_suite(config: &CiRunConfig) -> Result<CiSuiteReport> {
     })?;
     gates.push(gate_knowledge);
 
-    // Gates 8a, 8b, 8c: Headless GPUI 10k scroll frame pacing, token-to-pixels, keystroke-to-glyph.
-    let ui_gates = bench_headless_ui_gates(config)?;
-    gates.extend(ui_gates);
+    // Gates 8a, 8b, 8c: Headless GPUI 10k scroll, stream delta to paint, key input to paint.
+    let ui_report = bench_headless_ui_gates(config)?;
+    gates.extend(ui_report.gates);
+    latency_buckets.extend(ui_report.buckets);
 
     // Gates 9a, 9b, 9c: Real-binary cold start, idle RSS, and background idle CPU (when enabled).
     let app_gates = bench_app_runtime_gates(config, &hardware)?;
@@ -283,6 +317,7 @@ pub async fn run_ci_suite(config: &CiRunConfig) -> Result<CiSuiteReport> {
         hardware,
         seed: config.seed,
         gates,
+        latency_buckets,
         arena_detail,
         knowledge_detail,
         budgets: config.budgets,
@@ -331,7 +366,9 @@ pub fn run_working_set_probe(db_path: &Path) -> Result<WorkingSetProbeResult> {
     })
 }
 
-fn bench_conversation_tree(config: &CiRunConfig) -> Result<(GateMeasurement, GateMeasurement)> {
+pub(crate) fn bench_conversation_tree(
+    config: &CiRunConfig,
+) -> Result<(GateMeasurement, GateMeasurement)> {
     let fixture = generate_single_branching_tree(
         config.seed,
         config.tree_messages,
@@ -463,7 +500,14 @@ fn bench_conversation_tree(config: &CiRunConfig) -> Result<(GateMeasurement, Gat
     Ok((gate_load, gate_switch))
 }
 
-fn bench_sqlite_fts5(config: &CiRunConfig) -> Result<GateMeasurement> {
+/// Corpora below this size have too few messages for the expected hits of each query bucket.
+const MIN_MESSAGES_FOR_EXPECTED_HITS: usize = 10_000;
+
+pub(crate) fn bench_sqlite_fts5(
+    config: &CiRunConfig,
+) -> Result<(GateMeasurement, Vec<LatencyBucket>)> {
+    const GATE_ID: &str = "gate2_sqlite_fts5";
+    const SEARCH_LIMIT: usize = 50;
     let temp_dir = TempDir::new().context("failed to create temp directory for FTS5 benchmark")?;
     let db_path = temp_dir.path().join("shale_fts5_bench.sqlite");
 
@@ -477,54 +521,84 @@ fn bench_sqlite_fts5(config: &CiRunConfig) -> Result<GateMeasurement> {
     let (conv_count, msg_count) = seed_sqlite_database(seed_cfg, &db_path)?;
     let seed_secs = seed_start.elapsed().as_secs_f64();
 
-    // Benchmark the real `shale_store::Store::search_messages` query path.
-    let store = open_shale_store(&db_path)?;
-
-    // 5 warmup queries
-    for &q in DEFAULT_FTS5_BENCH_QUERIES.iter().take(5) {
-        let (hits, _) = store
-            .search_messages(q, 50)
-            .with_context(|| format!("warmup Store::search_messages failed for '{q}'"))?;
-        std::hint::black_box(hits.len());
-    }
-
-    // 50 measured diverse queries via `shale_store::Store::search_messages` (`LIMIT 50`)
-    let mut query_samples_ms = Vec::with_capacity(DEFAULT_FTS5_BENCH_QUERIES.len());
+    let query_buckets = fts5_query_buckets(conv_count, SEARCH_LIMIT);
+    let query_count: usize = query_buckets.iter().map(|b| b.queries.len()).sum();
     let mut total_hits = 0usize;
+    let mut unexpected_hits = Vec::new();
+    let mut passes = Vec::with_capacity(config.latency_passes.max(1));
+    for pass in 0..config.latency_passes.max(1) {
+        // A new store has an empty page cache, so every pass does the same work.
+        let store = open_shale_store(&db_path)?;
+        // Not one of the measured queries, whose pages would then be cached already.
+        store
+            .search_messages("warmup", SEARCH_LIMIT)
+            .context("warmup Store::search_messages failed")?;
 
-    for &q in DEFAULT_FTS5_BENCH_QUERIES {
-        let t0 = Instant::now();
-        let (hits, _) = store
-            .search_messages(q, 50)
-            .with_context(|| format!("measured Store::search_messages failed for '{q}'"))?;
-        let elapsed_ms = t0.elapsed().as_secs_f64() * 1_000.0;
-        total_hits += hits.len();
-        std::hint::black_box(hits);
-        query_samples_ms.push(elapsed_ms);
+        let mut samples_ms = Vec::with_capacity(query_count);
+        for bucket in &query_buckets {
+            for query in &bucket.queries {
+                let started_at = Instant::now();
+                let (hits, _) = store
+                    .search_messages(query, SEARCH_LIMIT)
+                    .with_context(|| format!("Store::search_messages failed for '{query}'"))?;
+                samples_ms.push(started_at.elapsed().as_secs_f64() * 1_000.0);
+                if pass == 0 {
+                    total_hits += hits.len();
+                    let (fewest, most) = bucket.expected_hits;
+                    if msg_count >= MIN_MESSAGES_FOR_EXPECTED_HITS
+                        && !(fewest..=most).contains(&hits.len())
+                    {
+                        unexpected_hits.push(format!(
+                            "'{query}' ({}) returned {} hits, expected {fewest} to {most}",
+                            bucket.name,
+                            hits.len()
+                        ));
+                    }
+                }
+                std::hint::black_box(hits);
+            }
+        }
+        passes.push(samples_ms);
     }
+    let samples_ms =
+        fastest_per_sample(&passes).context("FTS5 passes recorded different sample counts")?;
+
+    let mut remaining = samples_ms.as_slice();
+    let mut buckets = Vec::with_capacity(query_buckets.len());
+    for bucket in &query_buckets {
+        let (bucket_samples, rest) = remaining.split_at(bucket.queries.len());
+        remaining = rest;
+        buckets.push(LatencyBucket::new(
+            GATE_ID,
+            bucket.name,
+            bucket_samples,
+            config.budgets.fts5_100k_p50_ms,
+            Some(config.budgets.fts5_100k_p95_ms),
+        ));
+    }
+    let worst = worst_bucket(&buckets).context("Gate 2 needs a query bucket")?;
 
     let db_bytes = fs::metadata(&db_path).map_or(0, |m| m.len())
         + fs::metadata(temp_dir.path().join("shale_fts5_bench.sqlite-wal")).map_or(0, |m| m.len());
     let db_mib = (db_bytes as f64) / (1_024.0 * 1_024.0);
 
-    let stats = SummaryStats::from_samples(&query_samples_ms);
-    let status = if total_hits > 0 {
-        GateMeasurement::evaluate_p50_and_p95(
-            stats.p50,
-            config.budgets.fts5_100k_p50_ms,
-            stats.p95,
-            config.budgets.fts5_100k_p95_ms,
-        )
-    } else {
-        GateStatus::Fail
-    };
+    let failed = !unexpected_hits.is_empty() || buckets.iter().any(LatencyBucket::fails_gate);
+    let mut notes = format!(
+        "slowest bucket: {}; {total_hits} ranked hits across {query_count} `shale-store` queries (fastest of {} passes per query); DB size {db_mib:.1} MiB (seeded in {seed_secs:.2}s, WAL + porter unicode61)",
+        worst.name,
+        config.latency_passes.max(1)
+    );
+    if !unexpected_hits.is_empty() {
+        let _ = write!(notes, "; WRONG WORKLOAD: {}", unexpected_hits.join("; "));
+    }
 
-    Ok(GateMeasurement {
-        gate_id: "gate2_sqlite_fts5".to_owned(),
+    let gate = GateMeasurement {
+        gate_id: GATE_ID.to_owned(),
         title: "SQLite FTS5 Search".to_owned(),
         workload: format!(
-            "{msg_count} messages ({conv_count} chats × {}), 50 `Store::search_messages` queries (`LIMIT 50`)",
-            config.fts_messages_per_chat
+            "{msg_count} messages ({conv_count} chats × {}), {query_count} `Store::search_messages` queries in {} buckets (`LIMIT {SEARCH_LIMIT}`)",
+            config.fts_messages_per_chat,
+            buckets.len()
         ),
         unit: "ms".to_owned(),
         budget_label: format!(
@@ -532,12 +606,15 @@ fn bench_sqlite_fts5(config: &CiRunConfig) -> Result<GateMeasurement> {
             config.budgets.fts5_100k_p50_ms, config.budgets.fts5_100k_p95_ms
         ),
         budget_limit: config.budgets.fts5_100k_p95_ms,
-        stats: Some(stats),
-        status,
-        notes: format!(
-            "{total_hits} ranked hits across 50 `shale-store` queries; DB size {db_mib:.1} MiB (seeded in {seed_secs:.2}s, WAL + porter unicode61)"
-        ),
-    })
+        stats: Some(worst.stats),
+        status: if failed {
+            GateStatus::Fail
+        } else {
+            GateStatus::Pass
+        },
+        notes,
+    };
+    Ok((gate, buckets))
 }
 
 fn bench_working_set_rss(config: &CiRunConfig) -> Result<GateMeasurement> {
@@ -1440,6 +1517,25 @@ pub fn format_ci_markdown(report: &CiSuiteReport) -> String {
         );
     }
 
+    if !report.latency_buckets.is_empty() {
+        md.push_str("\n### Latency by Workload Bucket\n\n");
+        md.push_str("| Gate | Bucket | Samples | p50 | p95 | Max | Status |\n");
+        md.push_str("| --- | --- | ---: | ---: | ---: | ---: | :---: |\n");
+        for bucket in &report.latency_buckets {
+            let _ = writeln!(
+                md,
+                "| `{}` | {} | {} | {:.3} ms | {:.3} ms | {:.3} ms | {} |",
+                bucket.gate_id,
+                bucket.name,
+                bucket.stats.count,
+                bucket.stats.p50,
+                bucket.stats.p95,
+                bucket.stats.max,
+                bucket.status_label()
+            );
+        }
+    }
+
     md.push_str("\n### Methodology & Scope Notes\n\n");
     md.push_str(
         "- **Store Working-Set RSS (Headless)**: Runs `shale-bench working-set-probe` in an isolated child process that only calls `Store::list_conversations` and `Store::load_tree`. It does **not** initialize GPUI, load fonts, run text layout, or allocate GPU buffers; full-GUI application RAM with 50 chats × 500 messages loaded is **not yet measured**.\n",
@@ -1448,10 +1544,13 @@ pub fn format_ci_markdown(report: &CiSuiteReport) -> String {
         "- **4-Way Arena Flush CPU, Tokens Dropped (Headless)**: Measures only headless 8 ms coalescer flush CPU (string append + incremental Markdown block splitting) and verifies dropped *tokens* against a local mock SSE server. It does **not** measure end-to-end token-to-pixel latency or UI dropped frames; both are **not yet measured**.\n",
     );
     md.push_str(
+        "- **Buckets and passes**: Gates 2 and 8a-8c split their work into the buckets listed above. Every enforced bucket must meet its ceilings; the 20 KB and 50 KB replies of Gate 8b are only reported. The same work is repeated and the shortest time of each sample is kept, because other programs on a busy machine can only make a sample slower.\n",
+    );
+    md.push_str(
         "- **Core & Storage Microbenchmarks**: `ConversationTree` load/switch, SQLite FTS5 search, Local Knowledge Base hybrid search, and the shareable HTML export time headless `shale-core` and `shale-store` crate paths directly without GUI rendering.\n",
     );
     md.push_str(
-        "- **Headless GPUI Proxies (`gate8a`–`gate8c`)**: Measure CPU-side GPUI layout and paint commits in a headless `TestAppContext` without GPU presentation or display scanout; hardware GPU scroll pacing, end-to-end token-to-pixel latency, and hardware keystroke-to-glyph latency remain **not yet measured**.\n",
+        "- **Headless GPUI Proxies (`gate8a`–`gate8c`)**: Measure CPU-side GPUI input, layout and paint in a headless `TestAppContext` without GPU presentation or display scanout. Gate 8a scrolls a mixed thread with wheel events, 8b streams into replies of up to 50 KB up to the frame that shows the text (without the wait of up to 8 ms in the stream coalescer), and 8c sends real key events; hardware GPU scroll pacing, end-to-end token-to-pixel latency, and hardware keystroke-to-glyph latency remain **not yet measured**. The app fades new text in over 280 ms of real time. 8b sends its deltas back to back instead of every 8 ms or more, so more pieces fade at once than in the app, and the first frame that holds the text paints it almost transparent.\n",
     );
     if any_app_measured {
         let env_label = if software_rasterizer {
@@ -1809,6 +1908,19 @@ mod tests {
     }
 
     #[test]
+    fn fts5_queries_find_what_each_bucket_promises() -> Result<()> {
+        // The smallest corpus whose hits are checked. Timings of a debug build mean nothing.
+        let mut config = CiRunConfig::default().with_message_scale(MIN_MESSAGES_FOR_EXPECTED_HITS);
+        config.latency_passes = 1;
+        config.budgets.fts5_100k_p50_ms = f64::MAX;
+        config.budgets.fts5_100k_p95_ms = f64::MAX;
+        let (gate, buckets) = bench_sqlite_fts5(&config)?;
+        assert_eq!(gate.status, GateStatus::Pass, "{}", gate.notes);
+        assert_eq!(buckets.len(), 6);
+        Ok(())
+    }
+
+    #[test]
     fn bench_release_binary_size_enforces_compressed_and_raw_caps() -> Result<()> {
         let dir = TempDir::new()?;
         let bin = dir.path().join("shale-mock");
@@ -1860,6 +1972,7 @@ mod tests {
             hardware,
             seed: DEFAULT_SEED,
             gates,
+            latency_buckets: Vec::new(),
             arena_detail: ArenaThroughputReport {
                 columns: Vec::new(),
                 total_tokens_received: 800,

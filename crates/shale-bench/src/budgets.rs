@@ -55,32 +55,32 @@ pub struct CiBudgets {
     #[serde(default = "default_html_export_growth_max")]
     pub html_export_growth_max: f64,
     /// Maximum headless GPUI 10k-message scroll CPU frame time `p50` in ms
-    /// (`12.0 ms` release CI proxy ceiling; `350.0 ms` debug).
+    /// (`12.0 ms` release CI proxy ceiling).
     /// Hardware desktop target is `DesktopBudgets::scroll_frame_p50_ms` = `8.3 ms` (120 FPS).
     #[serde(default = "default_scroll_10k_headless_p50_ms")]
     pub scroll_10k_headless_p50_ms: f64,
     /// Maximum headless GPUI 10k-message scroll CPU frame time `p95` in ms
-    /// (`25.0 ms` release CI proxy ceiling; `500.0 ms` debug).
+    /// (`25.0 ms` release CI proxy ceiling).
     /// Hardware desktop target is `DesktopBudgets::scroll_frame_p95_ms` = `12.0 ms`.
     #[serde(default = "default_scroll_10k_headless_p95_ms")]
     pub scroll_10k_headless_p95_ms: f64,
     /// Maximum headless GPUI token-arrival-to-frame-commit `p50` in ms
-    /// (`8.3 ms` release CI proxy ceiling; `200.0 ms` debug).
+    /// (`8.3 ms` release CI proxy ceiling).
     /// Hardware desktop target is `DesktopBudgets::token_to_pixels_p95_ms` = `8.3 ms` (< 1 frame at 120 Hz).
     #[serde(default = "default_token_to_pixels_p50_ms")]
     pub token_to_pixels_p50_ms: f64,
     /// Maximum headless GPUI token-arrival-to-frame-commit `p95` in ms
-    /// (`16.6 ms` release CI proxy ceiling; `300.0 ms` debug).
+    /// (`16.6 ms` release CI proxy ceiling).
     /// Hardware desktop target is `DesktopBudgets::token_to_pixels_p95_ms` = `8.3 ms`.
     #[serde(default = "default_token_to_pixels_p95_ms")]
     pub token_to_pixels_p95_ms: f64,
     /// Maximum headless GPUI keystroke-to-glyph frame commit `p50` in ms
-    /// (`10.0 ms` release CI proxy ceiling; `200.0 ms` debug).
+    /// (`10.0 ms` release CI proxy ceiling).
     /// Hardware desktop target is `DesktopBudgets::keystroke_to_glyph_p95_ms` = `10.0 ms`.
     #[serde(default = "default_keystroke_to_glyph_p50_ms")]
     pub keystroke_to_glyph_p50_ms: f64,
     /// Maximum headless GPUI keystroke-to-glyph frame commit `p95` in ms
-    /// (`16.6 ms` release CI proxy ceiling; `300.0 ms` debug).
+    /// (`16.6 ms` release CI proxy ceiling).
     /// Hardware desktop target is `DesktopBudgets::keystroke_to_glyph_p95_ms` = `10.0 ms`.
     #[serde(default = "default_keystroke_to_glyph_p95_ms")]
     pub keystroke_to_glyph_p95_ms: f64,
@@ -138,51 +138,27 @@ const fn default_html_export_growth_max() -> f64 {
 }
 
 const fn default_scroll_10k_headless_p50_ms() -> f64 {
-    if cfg!(debug_assertions) {
-        350.0
-    } else {
-        RELEASE_SCROLL_10K_HEADLESS_P50_MS
-    }
+    RELEASE_SCROLL_10K_HEADLESS_P50_MS
 }
 
 const fn default_scroll_10k_headless_p95_ms() -> f64 {
-    if cfg!(debug_assertions) {
-        500.0
-    } else {
-        RELEASE_SCROLL_10K_HEADLESS_P95_MS
-    }
+    RELEASE_SCROLL_10K_HEADLESS_P95_MS
 }
 
 const fn default_token_to_pixels_p50_ms() -> f64 {
-    if cfg!(debug_assertions) {
-        200.0
-    } else {
-        RELEASE_TOKEN_TO_PIXELS_P50_MS
-    }
+    RELEASE_TOKEN_TO_PIXELS_P50_MS
 }
 
 const fn default_token_to_pixels_p95_ms() -> f64 {
-    if cfg!(debug_assertions) {
-        300.0
-    } else {
-        RELEASE_TOKEN_TO_PIXELS_P95_MS
-    }
+    RELEASE_TOKEN_TO_PIXELS_P95_MS
 }
 
 const fn default_keystroke_to_glyph_p50_ms() -> f64 {
-    if cfg!(debug_assertions) {
-        200.0
-    } else {
-        RELEASE_KEYSTROKE_TO_GLYPH_P50_MS
-    }
+    RELEASE_KEYSTROKE_TO_GLYPH_P50_MS
 }
 
 const fn default_keystroke_to_glyph_p95_ms() -> f64 {
-    if cfg!(debug_assertions) {
-        300.0
-    } else {
-        RELEASE_KEYSTROKE_TO_GLYPH_P95_MS
-    }
+    RELEASE_KEYSTROKE_TO_GLYPH_P95_MS
 }
 
 const fn default_cold_start_headless_p50_ms() -> f64 {
@@ -378,5 +354,134 @@ impl GateMeasurement {
         } else {
             GateStatus::Fail
         }
+    }
+}
+
+/// Latency of one part of a gate's workload, such as one reply length or one kind of query.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct LatencyBucket {
+    pub gate_id: String,
+    pub name: String,
+    pub stats: SummaryStats,
+    pub p50_limit_ms: f64,
+    /// `None` for a bucket with too few samples for a steady `p95`.
+    pub p95_limit_ms: Option<f64>,
+    /// Result against the ceilings, also for a bucket that is not enforced.
+    pub status: GateStatus,
+    /// Whether a failure of this bucket fails its gate.
+    pub enforced: bool,
+}
+
+impl LatencyBucket {
+    /// Summarizes `samples_ms` and compares them with both ceilings.
+    #[must_use]
+    pub fn new(
+        gate_id: &str,
+        name: &str,
+        samples_ms: &[f64],
+        p50_limit_ms: f64,
+        p95_limit_ms: Option<f64>,
+    ) -> Self {
+        let stats = SummaryStats::from_samples(samples_ms);
+        let status = if stats.count == 0 {
+            GateStatus::Fail
+        } else {
+            GateMeasurement::evaluate_p50_and_p95(
+                stats.p50,
+                p50_limit_ms,
+                stats.p95,
+                p95_limit_ms.unwrap_or(f64::INFINITY),
+            )
+        };
+        Self {
+            gate_id: gate_id.to_owned(),
+            name: name.to_owned(),
+            stats,
+            p50_limit_ms,
+            p95_limit_ms,
+            status,
+            enforced: true,
+        }
+    }
+
+    /// Reports the bucket and its result without failing the gate.
+    #[must_use]
+    pub fn report_only(mut self) -> Self {
+        self.enforced = false;
+        self
+    }
+
+    /// Returns `true` if this bucket must fail its gate.
+    #[must_use]
+    pub const fn fails_gate(&self) -> bool {
+        self.enforced && self.status.is_failure()
+    }
+
+    /// The result, with a note if the ceilings are exceeded but not enforced.
+    #[must_use]
+    pub const fn status_label(&self) -> &'static str {
+        match (self.status, self.enforced) {
+            (GateStatus::Pass, _) => "PASS",
+            (GateStatus::Skipped, _) => "SKIPPED",
+            (GateStatus::Fail, true) => "FAIL",
+            (GateStatus::Fail, false) => "OVER CEILING, NOT ENFORCED",
+        }
+    }
+
+    /// Share of the tighter ceiling that this bucket uses (`1.0` is exactly at the ceiling).
+    fn budget_use(&self) -> f64 {
+        let p95_use = self
+            .p95_limit_ms
+            .map_or(0.0, |limit| self.stats.p95 / limit);
+        (self.stats.p50 / self.p50_limit_ms).max(p95_use)
+    }
+}
+
+/// Returns the enforced bucket that is closest to its ceilings, or furthest above them.
+#[must_use]
+pub fn worst_bucket(buckets: &[LatencyBucket]) -> Option<&LatencyBucket> {
+    buckets
+        .iter()
+        .filter(|bucket| bucket.enforced)
+        .max_by(|a, b| a.budget_use().total_cmp(&b.budget_use()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ceilings_are_the_release_values_in_every_build_profile() {
+        let budgets = CiBudgets::default();
+        assert_eq!(budgets.scroll_10k_headless_p50_ms, 12.0);
+        assert_eq!(budgets.scroll_10k_headless_p95_ms, 25.0);
+        assert_eq!(budgets.token_to_pixels_p50_ms, 8.3);
+        assert_eq!(budgets.token_to_pixels_p95_ms, 16.6);
+        assert_eq!(budgets.keystroke_to_glyph_p50_ms, 10.0);
+        assert_eq!(budgets.keystroke_to_glyph_p95_ms, 16.6);
+    }
+
+    #[test]
+    fn the_worst_bucket_decides_by_either_percentile() {
+        let steady = LatencyBucket::new("g", "steady", &[4.0; 100], 10.0, Some(20.0));
+        let mut spiky_samples = vec![1.0; 90];
+        spiky_samples.extend([30.0; 10]);
+        let spiky = LatencyBucket::new("g", "spiky", &spiky_samples, 10.0, Some(20.0));
+        assert_eq!(steady.status, GateStatus::Pass);
+        assert_eq!(spiky.status, GateStatus::Fail);
+        let reported =
+            LatencyBucket::new("g", "reported", &[90.0; 100], 10.0, Some(20.0)).report_only();
+        assert_eq!(reported.status, GateStatus::Fail);
+        assert!(!reported.fails_gate() && spiky.fails_gate());
+        assert_eq!(reported.status_label(), "OVER CEILING, NOT ENFORCED");
+        let buckets = [steady, spiky, reported];
+        assert_eq!(
+            worst_bucket(&buckets).map(|bucket| bucket.name.as_str()),
+            Some("spiky")
+        );
+        assert_eq!(
+            LatencyBucket::new("g", "empty", &[], 10.0, Some(20.0)).status,
+            GateStatus::Fail
+        );
     }
 }
