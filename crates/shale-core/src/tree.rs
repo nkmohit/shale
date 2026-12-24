@@ -173,6 +173,21 @@ pub struct Attachment {
     pub data_base64: Option<String>,
 }
 
+/// Most pixels a generated image may have, in any shape. The largest size sold today, 8K,
+/// is just below it.
+///
+/// A file of a few hundred kilobytes can declare gigabytes of pixels, so this is checked
+/// against the size in the file header before anything is decoded.
+pub const MAX_IMAGE_PIXELS: u64 = 8192 * 8192;
+
+/// Counts the image attachments in `attachments`.
+pub(crate) fn count_images(attachments: &[Attachment]) -> u64 {
+    attachments
+        .iter()
+        .filter(|att| att.kind == AttachmentKind::Image)
+        .count() as u64
+}
+
 impl Attachment {
     /// Returns `true` for an image whose data is stored, so that it can be sent to a model.
     ///
@@ -635,6 +650,7 @@ impl Message {
     /// [`ConversationTree::insert_new_message`] stamps messages later than the latest one
     /// in the conversation. Such a message gets today's rates, not announced later ones.
     ///
+    /// Generated images are priced per image where the model is sold that way.
     /// Returns `None` when token usage, provider/model metadata, or model
     /// pricing is unavailable.
     #[must_use]
@@ -642,6 +658,13 @@ impl Message {
         let usage = self.usage.as_ref()?;
         let provider = self.provider_id?;
         let model_id = self.model_id.as_deref()?;
+        let images = self.generated_image_count();
+        let priced_at = self.created_at.min(Utc::now());
+        if images > 0 {
+            return crate::provider::estimate_cost_with_images_at(
+                provider, model_id, usage, images, priced_at,
+            );
+        }
         let last_tool_round = self
             .tool_calls
             .iter()
@@ -652,9 +675,19 @@ impl Message {
             MessageStatus::Complete | MessageStatus::EndedEarly(_)
         );
         let requests = turn_request_count(last_tool_round, answered);
-        let priced_at = self.created_at.min(Utc::now());
         crate::provider::pricing_for_model_at(provider, model_id, priced_at)
             .map(|pricing| pricing.estimate_turn_cost_usd(usage, requests))
+    }
+
+    /// Number of images the model generated in this message.
+    ///
+    /// Images on user messages are vision inputs and are not counted.
+    #[must_use]
+    pub fn generated_image_count(&self) -> u64 {
+        if self.role != Role::Assistant {
+            return 0;
+        }
+        count_images(&self.attachments)
     }
 }
 

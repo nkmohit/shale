@@ -229,8 +229,10 @@ mod tests {
     fn name_rules_never_contradict_the_built_in_catalog() {
         for model in builtin_model_catalog() {
             let by_name = vision_support_by_name(model.provider_kind, &model.id);
-            // An unknown local model is fine, because its images are sent.
-            if by_name.is_some() || !model.provider_kind.is_local() {
+            // An unknown local model is fine, because its images are sent. So is one that makes
+            // pictures, because its endpoint refuses attached images itself.
+            if by_name.is_some() || !(model.provider_kind.is_local() || model.supports_image_output)
+            {
                 assert_eq!(by_name, model.supports_vision, "{}", model.id);
             }
         }

@@ -47,6 +47,7 @@ mod delete_confirm;
 mod elicitation;
 mod helpers;
 mod html_export;
+mod images;
 mod layout_and_chrome;
 mod lazy_settings_inputs;
 mod local_models;

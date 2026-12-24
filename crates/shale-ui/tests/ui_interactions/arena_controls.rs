@@ -212,6 +212,7 @@ fn arena_empty_slots_choose_add_remove_and_run_selected_targets(cx: &mut TestApp
                 supports_vision: Some(false),
                 supports_tools: true,
                 supports_reasoning: false,
+                supports_image_output: false,
                 pricing: None,
             }],
             detected_server: Some("Ollama".into()),

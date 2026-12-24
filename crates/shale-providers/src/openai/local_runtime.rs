@@ -28,8 +28,9 @@ use crate::convert::{
 };
 use crate::error::{ProviderError, redact};
 use crate::http::{
-    Flow, ReqCtx, SseDecoder, StreamRequest, drive_sse, get_json, join_url, send_request,
+    Flow, ReqCtx, RetryRule, SseDecoder, StreamRequest, drive_sse, get_json, join_url, send_request,
 };
+use crate::sse::MAX_EVENT_BYTES;
 use crate::sse::SseEvent;
 use crate::traits::{ChatRequest, PartStream, StreamPart};
 
@@ -54,6 +55,7 @@ impl OpenAiProvider {
         let ctx = ReqCtx {
             label: self.label(),
             secret: self.api_key.as_ref(),
+            retry: RetryRule::Transient,
         };
         let host = ModelHost::of(self.kind, &self.base_url.url, &req.model);
         let mut body = ollama_chat_body(req, host, &self.reasoning_origin, tool_images)?;
@@ -123,6 +125,8 @@ impl OpenAiProvider {
             label: self.label(),
             secret: self.api_key.clone(),
             attempts: *attempts,
+            retry: RetryRule::Transient,
+            max_event_bytes: MAX_EVENT_BYTES,
             header_timeout: req.response_header_timeout,
         };
         let (label, secret) = (self.label(), self.api_key.clone());
@@ -303,6 +307,7 @@ impl OpenAiProvider {
         let ctx = ReqCtx {
             label: self.label(),
             secret: self.api_key.as_ref(),
+            retry: RetryRule::Transient,
         };
         get_json(
             || match body {

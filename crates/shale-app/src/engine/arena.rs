@@ -7,7 +7,7 @@ use shale_core::{
     ArenaColumn, ArenaContext, ArenaSession, ArenaSessionId, ArenaTarget, ConversationId,
     CoreEvent, GenerationMeter, ImageTokenRule, MAX_ARENA_COLUMNS, Message, MessageId,
     MessageStatus, ModelPricing, NotificationLevel, ProviderConfig, RequestLimits, ResponseLatency,
-    TokenUsage, clean_imported_messages, estimate_cost_for_model,
+    TokenUsage, clean_imported_messages, estimate_cost_with_images,
 };
 use shale_mcp::{ToolOutputBudget, apply_tool_output_budget};
 use shale_providers::{
@@ -467,7 +467,7 @@ pub(super) async fn run_arena_column(
         session_id,
         column_index,
         history,
-        target,
+        mut target,
         knowledge,
     } = request;
     let mut guard = ArenaColumnGuard::new(Arc::clone(&state), session_id, column_index);
@@ -523,7 +523,17 @@ pub(super) async fn run_arena_column(
         }
     };
 
+    let image_output = state.is_image_output_model(
+        Some(resolved_cfg.id),
+        target.provider_kind,
+        &target.model_id,
+    );
     let mut messages = history.as_ref().clone();
+    if image_output {
+        // As in Chat, only the prompt is sent.
+        messages.drain(..messages.len().saturating_sub(1));
+        target.params.system_prompt = None;
+    }
     let request_limits = shale_core::request_limits(
         resolved_cfg.kind,
         &resolved_cfg.base_url,
@@ -543,7 +553,7 @@ pub(super) async fn run_arena_column(
     .await;
 
     let mut passages = KnowledgeContext::default();
-    if let Some((conversation_id, message_id)) = knowledge {
+    if let Some((conversation_id, message_id)) = knowledge.filter(|_| !image_output) {
         // Collects the sources of the answer under the ID that it gets in the conversation.
         let mut answer = Message::assistant(
             conversation_id,
@@ -635,7 +645,8 @@ pub(super) async fn run_arena_column(
             Some(resolved_cfg.id),
             target.provider_kind,
             &target.model_id,
-        ));
+        ))
+        .with_image_output(image_output);
     left_out.extend(fit_request(&mut req, request_limits));
     state.report_left_out_images(&left_out, request_limits, target.provider_kind);
     // Only now is it known which of them are sent.
@@ -737,6 +748,20 @@ pub(super) async fn run_arena_column(
                     reasoning_delta: delta.reasoning,
                 });
             }
+            Ok(CoalescedEvent::Image(attachment)) => {
+                if let Ok(mut arenas) = state.active_arenas.lock()
+                    && let Some(run) = arenas.get_mut(&session_id)
+                {
+                    let _ = run
+                        .session
+                        .push_attachment(column_index, (*attachment).clone());
+                }
+                state.emit(CoreEvent::ArenaAttachmentAdded {
+                    session_id,
+                    column_index,
+                    attachment,
+                });
+            }
             Ok(CoalescedEvent::Usage(u)) => {
                 final_usage = Some(u);
             }
@@ -803,7 +828,10 @@ pub(super) async fn run_arena_column(
         Some(ResponseLatency::from_generation(
             generation.first_delta_ms().unwrap_or(total_ms),
             total_ms,
-            final_usage.and_then(|u| generation.sample(&u)),
+            // A picture has no speed.
+            final_usage
+                .filter(|_| !image_output)
+                .and_then(|u| generation.sample(&u)),
         ))
     });
 
@@ -948,7 +976,9 @@ impl ArenaColumnCompletion {
                 self.usage = resolved;
                 // Both were derived from the usage that was just replaced.
                 self.cost_usd = None;
-                let sample = resolved.and_then(|u| self.generation.sample_estimated(&u));
+                let sample = resolved
+                    .filter(|_| column.generated_image_count() == 0)
+                    .and_then(|u| self.generation.sample_estimated(&u));
                 self.latency = self
                     .latency
                     .map(|l| ResponseLatency::from_generation(l.ttft_ms, l.total_ms, sample));
@@ -957,9 +987,16 @@ impl ArenaColumnCompletion {
         if self.cost_usd.is_none()
             && let Some(usage) = self.usage
         {
+            let images = column.generated_image_count();
             self.cost_usd = match self.pricing {
-                Some(pricing) => Some(pricing.estimate_cost_usd(&usage)),
-                None => estimate_cost_for_model(column.provider_kind, &column.model_id, &usage),
+                // `pricing` is a text token rate and does not cover images.
+                Some(pricing) if images == 0 => Some(pricing.estimate_cost_usd(&usage)),
+                _ => estimate_cost_with_images(
+                    column.provider_kind,
+                    &column.model_id,
+                    &usage,
+                    images,
+                ),
             };
         }
     }
@@ -1023,7 +1060,12 @@ async fn finish_arena_column(
         session_has_usage = sess.columns.iter().any(|c| c.usage.is_some());
         col_cost_meta = sess.columns.get(column_index).map(|c| {
             let started_at = c.started_at.unwrap_or(sess.created_at);
-            (c.provider_kind, c.model_id.clone(), started_at)
+            (
+                c.provider_kind,
+                c.model_id.clone(),
+                c.generated_image_count(),
+                started_at,
+            )
         });
         let store = Arc::clone(&state.store);
         match tokio::task::spawn_blocking(move || store.save_arena_session(&sess)).await {
@@ -1063,11 +1105,18 @@ async fn finish_arena_column(
     });
 
     if saved_ok {
-        if let (Some(col_usage), Some((provider_kind, model_id, started_at))) =
+        if let (Some(col_usage), Some((provider_kind, model_id, image_count, started_at))) =
             (usage, col_cost_meta)
         {
             state
-                .record_incremental_cost(provider_kind, &model_id, col_usage, cost_usd, started_at)
+                .record_incremental_cost(
+                    provider_kind,
+                    &model_id,
+                    col_usage,
+                    image_count,
+                    cost_usd,
+                    started_at,
+                )
                 .await;
         } else if is_last_column && session_has_usage {
             state.emit_cost_summary().await;
@@ -1311,7 +1360,37 @@ impl EngineState {
 mod tests {
     use super::super::tests::test_engine_state;
     use super::*;
-    use shale_core::{ModelParams, ProviderKind};
+    use shale_core::{
+        Attachment, AttachmentId, AttachmentKind, ModelParams, ProviderKind,
+        estimate_cost_for_model,
+    };
+
+    #[test]
+    fn failed_image_column_is_priced_per_image_not_at_the_text_rate() {
+        let mut column = ArenaColumn::new(ProviderKind::OpenAi, "dall-e-3", ModelParams::default());
+        column.attachments.push(Attachment {
+            id: AttachmentId::new(),
+            name: "generated-1.png".into(),
+            mime_type: "image/png".into(),
+            kind: AttachmentKind::Image,
+            size_bytes: 3,
+            path: None,
+            data_base64: Some("AAAA".into()),
+        });
+        let mut completion = ArenaColumnCompletion {
+            session_id: ArenaSessionId::new(),
+            column_index: 0,
+            usage: Some(TokenUsage::default()),
+            latency: None,
+            cost_usd: None,
+            pricing: Some(ModelPricing::new(1.0, 1.0)),
+            generation: GenerationMeter::default(),
+            input_estimate: None,
+            status: MessageStatus::Error("connection lost".into()),
+        };
+        completion.account_for_partial_output(&column);
+        assert_eq!(completion.cost_usd, Some(0.04));
+    }
 
     /// Stores and registers a live two-column run: column 0 is complete and
     /// column 1 is streaming, with text that has not reached SQLite yet.

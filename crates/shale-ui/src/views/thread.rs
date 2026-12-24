@@ -40,6 +40,7 @@ use crate::theme::{
     popover_shadow, provider_dot_color, provider_short_badge, tabular_mono_features, text_tooltip,
 };
 use crate::views::artifact_pane::compute_artifact_pane_effective_width;
+use crate::views::generated_image::ImageOwner;
 use crate::views::model_markdown::{describe_destination, follow_link, model_markdown};
 use crate::views::rich_blocks::{split_message_blocks, uuid_element_key};
 use crate::views::{
@@ -503,6 +504,9 @@ fn render_message_row(
     let attachments_el = attachment_strip.map(|strip| {
         attachments::render_attachment_strip(view, msg_id, ix, strip, &mono, p, window, cx)
     });
+    let images_block = view.update(cx, |this, cx| {
+        this.render_generated_images(ImageOwner::Message(msg_id), cx)
+    });
     let cx: &App = cx;
 
     // Build the row while borrowing `&Message` directly from the active tree via
@@ -523,6 +527,7 @@ fn render_message_row(
         reasoning_info,
         citations_info,
         tool_cards_data,
+        awaiting_image,
     ) = {
         let root = view.read(cx);
         let Some(tree) = root.state.active_tree.as_ref() else {
@@ -550,6 +555,13 @@ fn render_message_row(
             MessageStatus::Pending | MessageStatus::Streaming
         );
         let is_cancelled = matches!(msg.status, MessageStatus::Cancelled);
+        let is_image_reply = is_assistant
+            && msg
+                .provider_id
+                .zip(msg.model_id.as_deref())
+                .is_some_and(|(provider, model_id)| root.state.is_image_model(provider, model_id));
+        // A picture cannot be continued: its model would draw the instruction.
+        let can_continue = msg.status.can_continue() && !is_image_reply;
 
         let copied = root.state.copied_message_id == Some(msg_id);
         let copied_plain = root.state.copied_plain_message_id == Some(msg_id);
@@ -661,7 +673,12 @@ fn render_message_row(
         let mut telemetry = h_flex().gap(px(6.)).items_center().flex_shrink_0();
         if is_assistant && is_streaming {
             let reduced_motion = root.is_reduced_motion(cx);
-            let sparkline_samples = root.state.token_rate_samples.clone();
+            // The samples come from earlier text replies. A picture has no speed.
+            let sparkline_samples = if is_image_reply {
+                Vec::new()
+            } else {
+                root.state.token_rate_samples.clone()
+            };
             let current_tps = sparkline_samples
                 .last()
                 .copied()
@@ -1303,12 +1320,26 @@ fn render_message_row(
                     .on_click(move |_, window, cx| {
                         view_regen.update(cx, |this, cx| {
                             let use_knowledge = this.state.uses_knowledge();
+                            let Some(target) = this
+                                .state
+                                .active_tree
+                                .as_ref()
+                                .and_then(|t| t.get(msg_id))
+                                .map(|m| this.state.regenerate_target(m))
+                            else {
+                                return;
+                            };
+                            let Some((provider_id, provider, model_id)) = target else {
+                                this.state.notify_no_local_image_model();
+                                cx.notify();
+                                return;
+                            };
                             let command = AppCommand::Regenerate {
                                 conversation_id: conv_id,
                                 assistant_message_id: msg_id,
-                                provider_id: this.state.active_provider_id,
-                                provider: this.state.active_provider,
-                                model_id: this.state.active_model_id.clone(),
+                                provider_id,
+                                provider,
+                                model_id,
                                 params: this.state.model_params.clone(),
                                 use_knowledge,
                                 preset_id: this.state.active_preset_for_command(),
@@ -1363,7 +1394,7 @@ fn render_message_row(
 
             // Later messages answered the text as it stands, so only the last
             // reply can be extended in place.
-            if is_last && msg.status.can_continue() {
+            if is_last && can_continue {
                 let view_continue = view.clone();
                 secondary_left = secondary_left.child(
                     Button::new(SharedString::from(format!("msg-continue-{ix}")))
@@ -1538,6 +1569,8 @@ fn render_message_row(
                 .collect()
         };
 
+        let awaiting_image = is_image_reply && is_streaming && msg.attachments.is_empty();
+
         (
             conv_id,
             is_user,
@@ -1553,6 +1586,7 @@ fn render_message_row(
             reasoning_info,
             citations_info,
             tool_cards_data,
+            awaiting_image,
         )
     };
 
@@ -1947,6 +1981,15 @@ fn render_message_row(
             .when_some(reasoning_block, |this, block| this.child(block))
             .when(has_tool_calls, |this| this.child(tool_cards))
             .child(body_el)
+            .when(awaiting_image, |this| {
+                this.child(
+                    div()
+                        .text_size(px(12.))
+                        .text_color(p.muted_foreground)
+                        .child("Generating image…"),
+                )
+            })
+            .when_some(images_block, |this, images| this.child(images))
             .when_some(sources_block, |this, src| this.child(src))
             .when_some(error_banner, |this, err| this.child(err))
             .when_some(ended_early_notice, |this, notice| this.child(notice))

@@ -5,8 +5,8 @@ use std::time::Duration;
 
 use futures::StreamExt as _;
 use shale_core::{
-    ConversationId, ConversationTree, CoreEvent, Message, MessageId, MessageStatus, ToolCallRecord,
-    move_text_to_reasoning,
+    Attachment, ConversationId, ConversationTree, CoreEvent, Message, MessageId, MessageStatus,
+    ToolCallRecord, move_text_to_reasoning,
 };
 use shale_providers::CoalescedStream;
 use tokio::sync::{Mutex as AsyncMutex, Notify, oneshot, watch};
@@ -64,6 +64,9 @@ pub(super) struct ActiveStream {
     content: String,
     reasoning: Option<String>,
     tool_calls: Vec<ToolCallRecord>,
+    attachments: Vec<Attachment>,
+    /// The reply is a paid picture that a second Regenerate must not order again.
+    makes_image: bool,
     persisted_content_len: usize,
     persisted_reasoning_len: usize,
 }
@@ -113,6 +116,7 @@ impl StreamRegistry {
             msg.content.clone_from(&active.content);
             msg.reasoning.clone_from(&active.reasoning);
             msg.tool_calls.clone_from(&active.tool_calls);
+            msg.attachments.clone_from(&active.attachments);
             msg.status = MessageStatus::Streaming;
         } else if let Some(term) = self.last_terminal.get(&conversation_id)
             && let Some(msg) = tree.get_mut(term.message.id)
@@ -124,6 +128,7 @@ impl StreamRegistry {
                 .clone_from(&term.message.reasoning_origin);
             msg.tool_calls.clone_from(&term.message.tool_calls);
             msg.citations.clone_from(&term.message.citations);
+            msg.attachments.clone_from(&term.message.attachments);
             msg.usage = term.message.usage;
             msg.latency = term.message.latency;
             msg.status = term.message.status.clone();
@@ -425,6 +430,8 @@ impl EngineState {
                 content: message.content.clone(),
                 reasoning: message.reasoning.clone(),
                 tool_calls: message.tool_calls.clone(),
+                attachments: message.attachments.clone(),
+                makes_image: false,
                 persisted_content_len: message.content.len(),
                 persisted_reasoning_len: message.reasoning.as_deref().map_or(0, str::len),
             };
@@ -433,6 +440,30 @@ impl EngineState {
             }
         }
         run
+    }
+
+    /// Marks a registered stream as one that generates a picture.
+    pub(super) fn mark_stream_makes_image(
+        &self,
+        conversation_id: ConversationId,
+        message_id: MessageId,
+    ) {
+        if let Ok(mut reg) = self.streams.lock()
+            && let Some(active) = reg.active.get_mut(&conversation_id)
+            && active.message_id == message_id
+        {
+            active.makes_image = true;
+        }
+    }
+
+    /// Returns `true` while a picture is being generated in this conversation and the user
+    /// has not stopped it.
+    pub(super) fn is_generating_image(&self, conversation_id: ConversationId) -> bool {
+        self.streams.lock().is_ok_and(|reg| {
+            reg.active
+                .get(&conversation_id)
+                .is_some_and(|active| active.makes_image && !active.cancel.is_cancelled())
+        })
     }
 
     /// Overwrites `message` with the content streamed for it so far.
@@ -447,6 +478,7 @@ impl EngineState {
             message.content.clone_from(&active.content);
             message.reasoning.clone_from(&active.reasoning);
             message.tool_calls.clone_from(&active.tool_calls);
+            message.attachments.clone_from(&active.attachments);
             return true;
         }
         false
@@ -548,6 +580,35 @@ impl EngineState {
             content_start,
         });
         must_rewrite
+    }
+
+    /// Records a generated image on the live stream and forwards it to the UI.
+    pub(super) fn record_stream_image_and_emit(
+        &self,
+        conversation_id: ConversationId,
+        message_id: MessageId,
+        attachment: Box<Attachment>,
+    ) -> bool {
+        let Ok(mut reg) = self.streams.lock() else {
+            return false;
+        };
+        if reg.deleted_conversations.contains(&conversation_id) {
+            return false;
+        }
+        if let Some(active) = reg.active.get_mut(&conversation_id)
+            && active.message_id == message_id
+        {
+            if active.suppress_events.load(Ordering::SeqCst) {
+                return false;
+            }
+            active.attachments.push((*attachment).clone());
+        }
+        self.emit(CoreEvent::MessageAttachmentAdded {
+            conversation_id,
+            message_id,
+            attachment,
+        });
+        true
     }
 
     pub(super) fn record_tool_call_and_emit(
@@ -789,6 +850,7 @@ impl EngineState {
             msg.content.clone_from(&active.content);
             msg.reasoning.clone_from(&active.reasoning);
             msg.tool_calls.clone_from(&active.tool_calls);
+            msg.attachments.clone_from(&active.attachments);
             msg.status = MessageStatus::Streaming;
         } else if let Some(term) = reg.last_terminal.get(&conversation_id)
             && (term.seq > pre_load_terminal_seq
@@ -803,6 +865,7 @@ impl EngineState {
                 .clone_from(&term.message.reasoning_origin);
             msg.tool_calls.clone_from(&term.message.tool_calls);
             msg.citations.clone_from(&term.message.citations);
+            msg.attachments.clone_from(&term.message.attachments);
             msg.usage = term.message.usage;
             msg.latency = term.message.latency;
             msg.status = term.message.status.clone();

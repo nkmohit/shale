@@ -107,6 +107,8 @@ pub struct UsageRecord {
     pub model_id: String,
     pub occurred_at: DateTime<Utc>,
     pub usage: TokenUsage,
+    /// Pictures that the request made. Some models are sold per picture.
+    pub generated_images: u64,
     /// Cost from provider-reported pricing. `None` prices the tokens from the
     /// built-in table whenever a summary is computed.
     pub cost_usd: Option<f64>,

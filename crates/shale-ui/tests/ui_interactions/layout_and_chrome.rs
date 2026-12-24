@@ -372,6 +372,7 @@ fn issue_163_titlebar_does_not_shift_horizontally_when_model_or_perf_chip_change
         supports_vision: Some(false),
         supports_tools: true,
         supports_reasoning: false,
+        supports_image_output: false,
         pricing: None,
     });
     state.models.push(shale_core::ModelInfo {
@@ -383,6 +384,7 @@ fn issue_163_titlebar_does_not_shift_horizontally_when_model_or_perf_chip_change
         supports_vision: Some(true),
         supports_tools: true,
         supports_reasoning: true,
+        supports_image_output: false,
         pricing: None,
     });
 
@@ -457,6 +459,7 @@ fn titlebar_mode_tabs_and_composer_chips_stay_stable_across_model_name_lengths(
             supports_tools: true,
             supports_vision: Some(true),
             supports_reasoning: true,
+            supports_image_output: false,
         },
         shale_core::ModelInfo {
             id: "claude-sonnet-4".into(),
@@ -468,6 +471,7 @@ fn titlebar_mode_tabs_and_composer_chips_stay_stable_across_model_name_lengths(
             supports_tools: true,
             supports_vision: Some(true),
             supports_reasoning: true,
+            supports_image_output: false,
         },
         shale_core::ModelInfo {
             id: "shale-mock-delta-long".into(),
@@ -479,6 +483,7 @@ fn titlebar_mode_tabs_and_composer_chips_stay_stable_across_model_name_lengths(
             supports_tools: true,
             supports_vision: Some(false),
             supports_reasoning: true,
+            supports_image_output: false,
         },
     ];
     state.active_provider = ProviderKind::OpenAi;
@@ -592,6 +597,7 @@ fn titlebar_and_composer_widths_stay_stable_at_compact_viewport(cx: &mut TestApp
             supports_tools: true,
             supports_vision: Some(true),
             supports_reasoning: true,
+            supports_image_output: false,
         },
         shale_core::ModelInfo {
             id: "very-long-model".into(),
@@ -603,6 +609,7 @@ fn titlebar_and_composer_widths_stay_stable_at_compact_viewport(cx: &mut TestApp
             supports_tools: true,
             supports_vision: Some(false),
             supports_reasoning: true,
+            supports_image_output: false,
         },
     ];
     state.active_provider = ProviderKind::OpenAi;

@@ -276,6 +276,98 @@ pub(crate) fn cached_attachment_preview_body(
     build_attachment_preview_body(att)
 }
 
+/// Text for the estimated cost of the next message. Pictures get a third decimal, because
+/// most cost a few cents.
+fn next_cost_label(cost_usd: Option<f64>, makes_image: bool) -> String {
+    match cost_usd {
+        Some(usd) if usd <= 0.0 => "Local ($0.00)".to_owned(),
+        Some(usd) if makes_image => format!("~${usd:.3} per image"),
+        Some(usd) => format!("~{}", format_usd(usd)),
+        None => "Unknown".to_owned(),
+    }
+}
+
+/// The over-budget question for a draft that asks for a picture.
+fn image_over_budget_question(spend: f64, limit: f64, cost_usd: Option<f64>) -> String {
+    let (spend_text, limit_text) = (format_usd(spend), format_usd(limit));
+    let price = match cost_usd {
+        Some(_) => format!("This image: {}.", next_cost_label(cost_usd, true)),
+        None => "The price of this image is unknown.".to_owned(),
+    };
+    if spend < limit {
+        format!(
+            "{price} With it, monthly spend ({spend_text}) reaches your {limit_text} budget. Send anyway?"
+        )
+    } else {
+        format!(
+            "Monthly spend ({spend_text}) reached your {limit_text} budget. {price} Send anyway?"
+        )
+    }
+}
+
+/// Over-budget banner with `question` and the buttons to confirm or cancel.
+fn over_budget_banner(
+    surface: &'static str,
+    confirm_label: &'static str,
+    question: String,
+    on_confirm: fn(&mut ShaleRootView, &mut Window, &mut Context<ShaleRootView>),
+    p: ShalePalette,
+    cx: &mut Context<ShaleRootView>,
+) -> impl IntoElement + use<> {
+    h_flex()
+        .id(SharedString::from(format!("{surface}-over-budget-banner")))
+        .test_support()
+        .w_full()
+        .px(px(12.))
+        .py(px(6.))
+        .bg(p.danger.opacity(0.10))
+        .border_b_1()
+        .border_color(p.danger.opacity(0.35))
+        .items_center()
+        .justify_between()
+        .gap(px(8.))
+        .child(
+            // Wraps instead of truncating: the model name is at the end of the question.
+            div()
+                .id(SharedString::from(format!(
+                    "{surface}-over-budget-question"
+                )))
+                .test_support()
+                .aria_label(question.clone())
+                .flex_1()
+                .min_w_0()
+                .text_size(px(11.5))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(p.danger)
+                .child(question),
+        )
+        .child(
+            h_flex()
+                .gap(px(6.))
+                .items_center()
+                .flex_shrink_0()
+                .child(
+                    Button::new(SharedString::from(format!("{surface}-over-budget-confirm")))
+                        .outline()
+                        .xsmall()
+                        .label(confirm_label)
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            on_confirm(this, window, cx);
+                        })),
+                )
+                .child(
+                    Button::new(SharedString::from(format!("{surface}-over-budget-cancel")))
+                        .ghost()
+                        .xsmall()
+                        .label("Cancel")
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.state.clear_over_budget_confirms();
+                            cx.notify();
+                        })),
+                ),
+        )
+}
+
 /// One-line description of a failed first message: its opening text, else its attachment names.
 fn failed_send_summary(failed: &PendingSend) -> String {
     const MAX_CHARS: usize = 120;
@@ -395,58 +487,7 @@ impl ShaleRootView {
             format_usd(spend),
             format_usd(limit),
         );
-        h_flex()
-            .id(SharedString::from(format!("{surface}-over-budget-banner")))
-            .test_support()
-            .w_full()
-            .px(px(12.))
-            .py(px(6.))
-            .bg(p.danger.opacity(0.10))
-            .border_b_1()
-            .border_color(p.danger.opacity(0.35))
-            .items_center()
-            .justify_between()
-            .gap(px(8.))
-            .child(
-                // Wraps instead of truncating: the model name is at the end of the question.
-                div()
-                    .id(SharedString::from(format!(
-                        "{surface}-over-budget-question"
-                    )))
-                    .test_support()
-                    .aria_label(question.clone())
-                    .flex_1()
-                    .min_w_0()
-                    .text_size(px(11.5))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(p.danger_on_tint)
-                    .child(question),
-            )
-            .child(
-                h_flex()
-                    .gap(px(6.))
-                    .items_center()
-                    .flex_shrink_0()
-                    .child(
-                        Button::new(SharedString::from(format!("{surface}-over-budget-confirm")))
-                            .outline()
-                            .xsmall()
-                            .label(confirm_label)
-                            .on_click(cx.listener(move |this, _, window, cx| {
-                                on_confirm(this, window, cx);
-                            })),
-                    )
-                    .child(
-                        Button::new(SharedString::from(format!("{surface}-over-budget-cancel")))
-                            .ghost()
-                            .xsmall()
-                            .label("Cancel")
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.state.clear_over_budget_confirms();
-                                cx.notify();
-                            })),
-                    ),
-            )
+        over_budget_banner(surface, confirm_label, question, on_confirm, p, cx)
     }
 
     /// Closes the attachment preview and returns the focus handle of the chip that opened it.
@@ -477,9 +518,11 @@ impl ShaleRootView {
         let next_turn = self.composer_turn.estimate.clone();
         let tok_est = next_turn.draft_readout_tokens;
         let next_budget = next_turn.budget;
+        let makes_image = self.state.draft_makes_image(text_value.as_ref());
         let next_turn_cost = self
             .state
-            .estimated_next_turn_cost_usd(next_budget.used_tokens);
+            .draft_cost_usd(text_value.as_ref(), next_budget.used_tokens);
+        let next_cost_text = next_cost_label(next_turn_cost, makes_image);
         let has_branch_messages = self
             .state
             .active_tree
@@ -1130,14 +1173,30 @@ impl ShaleRootView {
         if self.state.pending_over_budget_confirm || held_command.is_some() {
             let confirm_label =
                 held_command.map_or("Send anyway", |held| held.action.confirm_label());
-            card = card.child(self.render_over_budget_banner(
-                "composer",
-                confirm_label,
-                held_command.and_then(|held| held.billed_model_id.as_deref()),
-                Self::confirm_over_budget_send,
-                p,
-                cx,
-            ));
+            card = if makes_image && held_command.is_none() {
+                let question = image_over_budget_question(
+                    self.state.monthly_cost_summary().total_cost_usd,
+                    self.state.monthly_budget_usd,
+                    next_turn_cost,
+                );
+                card.child(over_budget_banner(
+                    "composer",
+                    confirm_label,
+                    question,
+                    Self::confirm_over_budget_send,
+                    p,
+                    cx,
+                ))
+            } else {
+                card.child(self.render_over_budget_banner(
+                    "composer",
+                    confirm_label,
+                    held_command.and_then(|held| held.billed_model_id.as_deref()),
+                    Self::confirm_over_budget_send,
+                    p,
+                    cx,
+                ))
+            };
         }
 
         // One folder at a time, so that every folder gets its own answer.
@@ -1280,6 +1339,23 @@ impl ShaleRootView {
                                     })),
                             ),
                     ),
+            );
+        }
+
+        if let Some(summary) = self.state.image_send_summary(text_value.as_ref()) {
+            let notice = format!("{summary} Price: {next_cost_text}.");
+            card = card.child(
+                div()
+                    .id("composer-image-notice")
+                    .test_support()
+                    .aria_label(notice.clone())
+                    .px(px(12.))
+                    .py(px(6.))
+                    .border_b_1()
+                    .border_color(p.border_subtle)
+                    .text_size(px(11.5))
+                    .text_color(p.muted_foreground)
+                    .child(notice),
             );
         }
 
@@ -2417,9 +2493,9 @@ impl ShaleRootView {
                             )
                         };
                         let cost_suffix = match next_turn_cost {
-                            Some(usd) if usd <= 0.0 => " · Local ($0.00)".to_owned(),
-                            Some(usd) => format!(" · ~{}", format_usd(usd)),
+                            None if makes_image => " · Price unknown".to_owned(),
                             None => String::new(),
+                            Some(_) => format!(" · {next_cost_text}"),
                         };
                         let reserve_suffix = match next_budget.reserved_output_tokens {
                             0 => String::new(),
@@ -2698,11 +2774,6 @@ impl ShaleRootView {
                             .child(value),
                     )
             };
-            let cost_str = match next_turn_cost {
-                Some(usd) if usd <= 0.0 => "Local ($0.00)".to_owned(),
-                Some(usd) => format!("~{}", format_usd(usd)),
-                None => "Unknown".to_owned(),
-            };
             v_flex()
                 .id("context-budget-popover")
                 .test_support()
@@ -2782,7 +2853,7 @@ impl ShaleRootView {
                     "Remaining headroom",
                     format!("{} tok", format_number(next_budget.remaining_tokens as u64)),
                 ))
-                .child(row("Est. next turn cost", cost_str))
+                .child(row("Est. next turn cost", next_cost_text.clone()))
                 .when(has_branch_messages, |this| {
                     let compacting = self.state.compaction_in_progress;
                     this.child(

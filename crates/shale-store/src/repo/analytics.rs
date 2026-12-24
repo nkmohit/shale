@@ -8,7 +8,7 @@ use rusqlite::{Connection, Row, params, params_from_iter};
 use shale_core::usage_by_day::{DailyUsageRow, UsageTotals, utc_offsets_between};
 use shale_core::{
     CostPeriod, CostSummary, ModelCostBreakdown, ModelPricing, ProviderKind, TokenUsage,
-    pricing_change_instants, pricing_for_model_at,
+    estimate_cost_with_images_at, pricing_change_instants, pricing_for_model_at,
 };
 
 use crate::db::Store;
@@ -275,13 +275,13 @@ fn for_each_cost_group(
     let mut stmt = conn.prepare_cached(if earliest.is_some() {
         "SELECT provider_id, model_id, occurred_at, input_tokens, output_tokens,
                 reasoning_tokens, cached_tokens, cache_creation_tokens, cost_usd,
-                request_count
+                request_count, generated_images
          FROM usage_ledger
          WHERE occurred_at >= ?1"
     } else {
         "SELECT provider_id, model_id, occurred_at, input_tokens, output_tokens,
                 reasoning_tokens, cached_tokens, cache_creation_tokens, cost_usd,
-                request_count
+                request_count, generated_images
          FROM usage_ledger"
     })?;
     // Finding the rates of a model searches the whole price table, so it is done only once.
@@ -333,17 +333,26 @@ fn for_each_cost_group(
         let segment = boundaries.partition_point(|&boundary| boundary <= occurred_at);
         // Prompt-length tiers are decided per request, so entries are priced one by one: adding
         // up their tokens first would lose which rates apply.
+        let images = token_count(row, 10)?;
+        // Any instant in the segment selects the same rates.
+        let priced_at = segment
+            .checked_sub(1)
+            .and_then(|index| DateTime::from_timestamp_micros(boundaries[index]))
+            .unwrap_or(DateTime::<Utc>::MIN_UTC);
         let cost = row.get::<_, Option<f64>>(8)?.or_else(|| {
+            if images > 0 {
+                let model_id = &models[model].1;
+                return estimate_cost_with_images_at(
+                    kind,
+                    model_id,
+                    &entry_usage,
+                    images,
+                    priced_at,
+                );
+            }
             rates
                 .entry((model, segment))
-                .or_insert_with(|| {
-                    // Any instant in the segment selects the same rates.
-                    let priced_at = segment
-                        .checked_sub(1)
-                        .and_then(|index| DateTime::from_timestamp_micros(boundaries[index]))
-                        .unwrap_or(DateTime::<Utc>::MIN_UTC);
-                    pricing_for_model_at(kind, &models[model].1, priced_at)
-                })
+                .or_insert_with(|| pricing_for_model_at(kind, &models[model].1, priced_at))
                 .map(|pricing| pricing.estimate_turn_cost_usd(&entry_usage, turn_requests))
         });
         let key = GroupKey {

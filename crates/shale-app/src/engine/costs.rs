@@ -6,7 +6,7 @@ use chrono::{DateTime, Datelike, FixedOffset, Local, NaiveDate, TimeZone as _, U
 use shale_core::usage_by_day::{UsageByDay, UsageTotals};
 use shale_core::{
     CoreEvent, CostPeriod, CostSummary, Message, NotificationLevel, ProviderId, ProviderKind,
-    SpendGuardrail, SpendScope, SpendStatus, TokenUsage, UsageRecord, estimate_cost_for_model_at,
+    SpendGuardrail, SpendScope, SpendStatus, TokenUsage, UsageRecord, estimate_cost_with_images_at,
 };
 
 use super::preferences::edit_stored_preferences;
@@ -398,6 +398,7 @@ impl EngineState {
         provider_kind: ProviderKind,
         model_id: &str,
         usage: TokenUsage,
+        image_count: u64,
         explicit_cost_usd: Option<f64>,
         requested_at: DateTime<Utc>,
     ) {
@@ -412,7 +413,15 @@ impl EngineState {
         let priced_at = requested_at.min(Utc::now());
         let resolved_cost = explicit_cost_usd
             .filter(|usd| usd.is_finite() && *usd >= 0.0)
-            .or_else(|| estimate_cost_for_model_at(provider_kind, model_id, &usage, priced_at));
+            .or_else(|| {
+                estimate_cost_with_images_at(
+                    provider_kind,
+                    model_id,
+                    &usage,
+                    image_count,
+                    priced_at,
+                )
+            });
 
         let cached_update = self.cost_cache.lock().ok().and_then(|mut guard| {
             let cache = guard.as_mut()?;
@@ -470,6 +479,7 @@ impl EngineState {
                     added.provider_kind,
                     &added.model_id,
                     added.usage,
+                    added.generated_images,
                     added.cost_usd,
                     added.occurred_at,
                 )
@@ -488,6 +498,7 @@ impl EngineState {
                         provider_kind,
                         model_id,
                         usage,
+                        message.generated_image_count(),
                         message.estimated_cost_usd(),
                         // The ledger does not keep a date in the future either.
                         message.created_at.min(Utc::now()),
@@ -512,6 +523,7 @@ impl EngineState {
                     record.provider_kind,
                     &record.model_id,
                     record.usage,
+                    record.generated_images,
                     record.cost_usd,
                     record.occurred_at,
                 )

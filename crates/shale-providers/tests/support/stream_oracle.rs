@@ -150,6 +150,7 @@ fn check_parts(kind: ProviderKind, parts: &[StreamPart]) {
                     );
                 }
             }
+            StreamPart::Image(_) => panic!("{kind:?}: unexpected image"),
             StreamPart::WebResults | StreamPart::WebCitation(_) => {
                 assert_eq!(kind, ProviderKind::Anthropic, "unexpected web result");
             }

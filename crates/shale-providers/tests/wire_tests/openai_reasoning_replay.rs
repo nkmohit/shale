@@ -104,6 +104,7 @@ async fn run_round(
             | StreamPart::Progress
             | StreamPart::Finish(_)
             | StreamPart::Refusal(_)
+            | StreamPart::Image(_)
             | StreamPart::WebResults
             | StreamPart::WebCitation(_)
             | StreamPart::ReplayState { .. } => {}

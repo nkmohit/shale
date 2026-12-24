@@ -129,7 +129,15 @@ async fn openai_compat_list_models_together_groq_mistral_deepseek_discovery() {
     )
     .expect("build together");
     let t_models = together.list_models().await.expect("together models");
-    assert_eq!(t_models.len(), 3);
+    assert_eq!(
+        t_models.iter().filter(|m| !m.supports_image_output).count(),
+        3
+    );
+    assert_eq!(
+        t_models.iter().filter(|m| m.supports_image_output).count(),
+        1,
+        "the image model is listed under its own capability"
+    );
     let llama = t_models
         .iter()
         .find(|m| m.id == "meta-llama/Llama-3.3-70B-Instruct-Turbo")
@@ -283,6 +291,7 @@ async fn openai_compat_422_retry_deepseek_cache_usage_and_structured_reasoning_p
             StreamPart::TextWasReasoning
             | StreamPart::Progress
             | StreamPart::ToolCall { .. }
+            | StreamPart::Image(_)
             | StreamPart::WebResults
             | StreamPart::WebCitation(_)
             | StreamPart::ReplayState { .. } => {}

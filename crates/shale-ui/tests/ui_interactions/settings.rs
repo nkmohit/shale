@@ -196,6 +196,7 @@ fn provider_url_sync_preset_sliders_ollama_detection_and_theme_bootstrap(cx: &mu
             supports_vision: Some(false),
             supports_tools: true,
             supports_reasoning: false,
+            supports_image_output: false,
             pricing: None,
         };
         view.update(cx, |v, cx| {
@@ -1790,6 +1791,7 @@ fn issue_150_honest_local_detection_session_only_badges_and_pluralization(cx: &m
             supports_vision: Some(false),
             supports_tools: true,
             supports_reasoning: false,
+            supports_image_output: false,
             pricing: None,
         };
         view.update(cx, |v, cx| {
@@ -1880,6 +1882,7 @@ fn issue_150_honest_local_detection_session_only_badges_and_pluralization(cx: &m
                 supports_vision: Some(false),
                 supports_tools: true,
                 supports_reasoning: false,
+                supports_image_output: false,
                 pricing: None,
             })
             .collect();
@@ -1948,6 +1951,7 @@ fn issue_150_honest_local_detection_session_only_badges_and_pluralization(cx: &m
                         supports_vision: Some(false),
                         supports_tools: true,
                         supports_reasoning: false,
+                        supports_image_output: false,
                         pricing: None,
                     }],
                 },

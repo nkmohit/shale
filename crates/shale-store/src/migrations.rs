@@ -630,6 +630,14 @@ const V18_MESSAGE_OUTSIDE_ORIGINS: &str = r#"
 ALTER TABLE messages ADD COLUMN outside_origins_json TEXT;
 "#;
 
+/// Schema version 19: number of pictures that a reply made, for its price.
+///
+/// The ledger has it too, because some models are sold per picture.
+const V19_GENERATED_IMAGES: &str = r#"
+ALTER TABLE messages ADD COLUMN generated_images INTEGER NOT NULL DEFAULT 0;
+ALTER TABLE usage_ledger ADD COLUMN generated_images INTEGER NOT NULL DEFAULT 0;
+"#;
+
 /// All migrations in ascending version order.
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -721,6 +729,11 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 18,
         name: "message_outside_origins",
         sql: V18_MESSAGE_OUTSIDE_ORIGINS,
+    },
+    Migration {
+        version: 19,
+        name: "generated_images",
+        sql: V19_GENERATED_IMAGES,
     },
 ];
 

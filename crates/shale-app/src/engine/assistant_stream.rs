@@ -411,7 +411,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
         provider_id,
         provider_kind,
         model_id,
-        params,
+        mut params,
         use_knowledge,
         resumed,
         tool_scope,
@@ -430,6 +430,9 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
         Arc::clone(&suppress_events),
         Arc::clone(&persist_lock),
     );
+    if state.is_image_output_model(provider_id, provider_kind, &model_id) {
+        state.mark_stream_makes_image(conversation_id, message_id);
+    }
 
     // Covers the whole turn with its tool rounds, and ends however the task ends.
     let running = state.running_work.begin();
@@ -498,7 +501,17 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             }
         };
 
-        let knowledge = if use_knowledge {
+        let image_output =
+            state.is_image_output_model(Some(resolved_cfg.id), provider_kind, &model_id);
+        if image_output {
+            // A picture is made from one prompt and what the user attached to it. The rest of
+            // the chat may be private or come from a local model, and `/image` can go to
+            // another provider, so it stays here.
+            history.drain(..history.len().saturating_sub(1));
+            params.system_prompt = None;
+        }
+        // Retrieved passages would become part of the picture, not grounding for an answer.
+        let knowledge = if use_knowledge && !image_output {
             retrieve_knowledge_context(
                 &state,
                 &resolved_cfg,
@@ -545,7 +558,8 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
         // Images are replayed with the whole branch, so one image from an earlier vision turn
         // would otherwise make every later turn on a text-only model fail.
         let vision_support = state.vision_support(&resolved_cfg, &model_id).await;
-        if vision_support == Some(false) {
+        // An image model refuses the image itself: a picture without it would be billed too.
+        if vision_support == Some(false) && !image_output {
             let omitted = omit_images_for_text_only_model(&mut history);
             if omitted > 0 {
                 state.notify(
@@ -686,8 +700,11 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
         // Servers such as Ollama refuse the whole request when it offers tools to a model that
         // cannot use them. The composer tells the user when tools are left out.
         let lacks_tools = state.model_lacks_tools(resolved_cfg.id, provider_kind, &model_id);
-        let mut offer_tools = params.tools_enabled && !lacks_tools;
-        let web = if params.tools_enabled {
+        let mut offer_tools = params.tools_enabled && !lacks_tools && !image_output;
+        let web = if image_output {
+            // A picture request holds the prompt only, so no search is offered.
+            None
+        } else if params.tools_enabled {
             let supports_tools = if lacks_tools {
                 Some(false)
             } else {
@@ -788,6 +805,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                 .with_native_web_search(web.as_ref().is_some_and(|w| w.native_search))
                 .with_replay_state(replay_state.clone())
                 .with_vision(sees_tool_images)
+                .with_image_output(image_output)
                 .with_prompt_reuse(prompt_reuse)
                 .with_local_runtime(local_runtime.num_ctx, local_runtime.keep_loaded)
                 .with_response_header_timeout(state.response_header_timeout())
@@ -795,7 +813,8 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                     effective_provider_id,
                     provider_kind,
                     &model_id,
-                ));
+                ))
+                .with_image_output(image_output);
 
             left_out_images.extend(fit_request(&mut chat_req, request_limits));
             if !suppress_events.load(Ordering::SeqCst) {
@@ -1059,6 +1078,11 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                         )
                         .await;
                     }
+                    Ok(CoalescedEvent::Image(attachment)) => {
+                        progress.meter.record_image();
+                        assistant_msg.attachments.push((*attachment).clone());
+                        state.record_stream_image_and_emit(conversation_id, message_id, attachment);
+                    }
                     Ok(CoalescedEvent::WebCitation(page)) => {
                         save_outside_origin(
                             &state,
@@ -1158,7 +1182,10 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                     .meter
                     .finish_interrupted_round(round_usage, &round_text, &round_reasoning);
             } else {
-                progress.meter.finish_round(round_usage);
+                // A picture has no speed, but its tokens can be part of the usage.
+                progress
+                    .meter
+                    .finish_round(round_usage.filter(|_| !image_output));
             }
             if let Some(usage) = &round_usage {
                 state.emit_request_measurement(&assistant_msg, &chat_req, provider_kind, usage);

@@ -7742,6 +7742,7 @@ dependencies = [
  "bytes",
  "encoding_rs",
  "futures",
+ "image",
  "markup5ever",
  "minisign",
  "minisign-verify",

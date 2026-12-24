@@ -4577,6 +4577,7 @@ async fn live_totals_price_and_place_requests_by_their_own_date() {
             input_tokens: 1_000_000,
             ..TokenUsage::default()
         },
+        generated_images: 0,
         cost_usd: None,
     };
     for occurred_at in [change - chrono::Duration::microseconds(1), change] {

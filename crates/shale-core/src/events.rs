@@ -1858,6 +1858,8 @@ pub enum AppCommand {
     ///
     /// Never replaces an existing file: a taken name gets a number instead.
     ExportArtifact { filename: String, content: String },
+    /// Saves a generated image to the export folder off the UI thread.
+    SaveImage { attachment: Box<Attachment> },
     /// Writes a checked copy of the whole database into the export folder.
     ///
     /// Never replaces an existing file.
@@ -2268,6 +2270,12 @@ pub enum CoreEvent {
         message_id: MessageId,
         content_start: usize,
     },
+    /// An assistant message received a generated image.
+    MessageAttachmentAdded {
+        conversation_id: ConversationId,
+        message_id: MessageId,
+        attachment: Box<Attachment>,
+    },
     /// Streaming finished (completed or cancelled) with final metrics.
     StreamFinished {
         conversation_id: ConversationId,
@@ -2308,6 +2316,12 @@ pub enum CoreEvent {
     ArenaTextWasReasoning {
         session_id: ArenaSessionId,
         column_index: usize,
+    },
+    /// One column of an arena session received a generated image.
+    ArenaAttachmentAdded {
+        session_id: ArenaSessionId,
+        column_index: usize,
+        attachment: Box<Attachment>,
     },
     /// One column of an arena session finished streaming.
     ArenaColumnFinished {

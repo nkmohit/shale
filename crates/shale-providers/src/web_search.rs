@@ -13,7 +13,7 @@ use url::Url;
 use crate::error::ProviderError;
 use crate::html_text::strip_html_to_text;
 use crate::http::{
-    HardenedClient, HttpClientPool, ReqCtx, get_json_billed, join_url, sensitive_header,
+    HardenedClient, HttpClientPool, ReqCtx, RetryRule, get_json, join_url, sensitive_header,
     validate_base_url,
 };
 
@@ -125,6 +125,7 @@ impl WebSearchClient {
         let ctx = ReqCtx {
             label: self.backend.label(),
             secret: self.api_key.as_ref(),
+            retry: RetryRule::Transient,
         };
         let endpoint = join_url(&self.base_url, "search");
 

@@ -807,6 +807,7 @@ fn lost_ledger_rows_are_restored_and_never_shared() {
                 input_tokens: 5,
                 ..TokenUsage::default()
             },
+            generated_images: 0,
             cost_usd: Some(0.25),
         })
         .expect("new usage");
