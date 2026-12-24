@@ -1199,6 +1199,12 @@ struct PendingAnthropicTool {
     provider_state: Option<Value>,
 }
 
+/// Builds the production decoder for [`crate::fuzzing`], as for a request with
+/// native web search, which also records the content blocks for replay.
+pub(crate) fn sse_decoder_for_fuzzing() -> impl SseDecoder {
+    AnthropicSseDecoder::new(None, true, false)
+}
+
 struct AnthropicSseDecoder {
     secret: Option<SecretKey>,
     blocks: HashMap<usize, ActiveBlock>,
