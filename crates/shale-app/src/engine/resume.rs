@@ -400,8 +400,8 @@ fn mark_chat_as_local(
         endpoint: Some(EndpointClass::Local),
         ..binding.clone()
     };
-    let params = conversation.model_params.clone().unwrap_or_default();
-    store.set_conversation_selection(conversation.id, conversation.preset_id, &marked, &params)?;
+    // The parameters stay as they are. Without any, the chat still follows its preset.
+    store.set_conversation_model(conversation.id, &marked)?;
     *binding = marked;
     Ok(true)
 }
