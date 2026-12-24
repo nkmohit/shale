@@ -1,0 +1,255 @@
+//! Regression tests for issue #535: shipped migrations are append-only.
+//!
+//! A database that has recorded a version in `schema_migrations` never runs that
+//! migration again, so editing its SQL changes fresh installs only and lets
+//! existing databases diverge silently. Upgrade tests that build their "legacy"
+//! database from `MIGRATIONS` cannot see such an edit, because the legacy side
+//! changes with it. These tests compare against data that does not come from the
+//! current migration code: pinned hashes, and the schema dumps in
+//! `tests/fixtures/schema_v<N>.sql`.
+//!
+//! Each dump was made by running the migration SQL found in the commit that
+//! shipped that version (named in the file header) and writing out the `sql`
+//! column of `sqlite_master`, without `sqlite_*` objects and FTS5 shadow tables,
+//! which SQLite recreates by itself.
+//!
+//! When a new migration ships, append an entry to [`SHIPPED`] and add its dump.
+//! Never change an existing entry or dump to make a test pass: put the schema
+//! change in a new migration instead.
+
+use std::sync::Arc;
+
+use rusqlite::Connection;
+use rusqlite::functions::FunctionFlags;
+use shale_store::{MemorySecretStore, Store, migrations};
+use tempfile::tempdir;
+
+struct ShippedMigration {
+    version: i64,
+    name: &'static str,
+    /// [`migration_hash`] of the migration as it was shipped.
+    hash: u64,
+    /// Complete schema of a database last opened by a build at this version.
+    schema: &'static str,
+}
+
+/// Append-only. A migration that is newer than the last entry is not checked by
+/// hash until it is added here, but every frozen schema is still upgraded
+/// through it.
+const SHIPPED: &[ShippedMigration] = &[
+    ShippedMigration {
+        version: 1,
+        name: "initial_schema",
+        hash: 0xeda6_dccd_9983_7b42,
+        schema: include_str!("fixtures/schema_v1.sql"),
+    },
+    ShippedMigration {
+        version: 2,
+        name: "local_knowledge_base",
+        hash: 0x3a0e_9a0b_02e1_6c5d,
+        schema: include_str!("fixtures/schema_v2.sql"),
+    },
+    ShippedMigration {
+        version: 3,
+        name: "mcp_tool_timeout",
+        hash: 0x8cdd_08e2_2f31_82af,
+        schema: include_str!("fixtures/schema_v3.sql"),
+    },
+    ShippedMigration {
+        version: 4,
+        name: "knowledge_folders_unique_root_path",
+        hash: 0xf704_68e3_c8cf_64f2,
+        schema: include_str!("fixtures/schema_v4.sql"),
+    },
+    ShippedMigration {
+        version: 5,
+        name: "defer_streaming_fts",
+        hash: 0xd1e8_8d1a_d63f_a1f9,
+        schema: include_str!("fixtures/schema_v5.sql"),
+    },
+    ShippedMigration {
+        version: 6,
+        name: "perf_sidebar_and_cost_indexes",
+        hash: 0x5203_d836_0502_7ce3,
+        schema: include_str!("fixtures/schema_v6.sql"),
+    },
+    ShippedMigration {
+        version: 7,
+        name: "knowledge_semantic_embeddings",
+        hash: 0x8c9e_dbff_a73d_3329,
+        schema: include_str!("fixtures/schema_v7.sql"),
+    },
+    ShippedMigration {
+        version: 8,
+        name: "prompt_templates",
+        hash: 0x4415_3352_3ac2_ca58,
+        schema: include_str!("fixtures/schema_v8.sql"),
+    },
+    ShippedMigration {
+        version: 9,
+        name: "fts_unspaced_scripts",
+        hash: 0x24be_3c8a_7599_adbf,
+        schema: include_str!("fixtures/schema_v9.sql"),
+    },
+    ShippedMigration {
+        version: 10,
+        name: "knowledge_index_report",
+        hash: 0x0f78_5249_eccd_f4d7,
+        schema: include_str!("fixtures/schema_v10.sql"),
+    },
+];
+
+/// Synthetic rows that use only version 1 columns, so they fit every schema.
+const LEGACY_ROWS: &str = r#"
+INSERT INTO conversations (id, title, pinned, created_at, updated_at, active_leaf)
+VALUES ('00000000-0000-4000-8000-000000000001', 'Legacy chat', 1, 1000, 2000,
+        '00000000-0000-4000-8000-000000000003');
+INSERT INTO messages (id, conversation_id, parent_id, role, content, status_json, created_at)
+VALUES ('00000000-0000-4000-8000-000000000002', '00000000-0000-4000-8000-000000000001',
+        NULL, 'user', 'legacy question', '{"status":"complete"}', 1000),
+       ('00000000-0000-4000-8000-000000000003', '00000000-0000-4000-8000-000000000001',
+        '00000000-0000-4000-8000-000000000002', 'assistant', 'legacy answer',
+        '{"status":"complete"}', 2000);
+INSERT INTO mcp_servers (id, name, transport_json)
+VALUES ('legacy', 'Legacy Server', '{"type":"stdio","command":"echo"}');
+INSERT INTO app_settings (key, value) VALUES ('ui.theme', 'slate-dark');
+"#;
+
+/// 64-bit FNV-1a over `version NUL name NUL sql`. It only has to notice edits,
+/// not resist an attacker, so it does not justify a hashing dependency.
+fn migration_hash(migration: &migrations::Migration) -> u64 {
+    let input = format!(
+        "{}\0{}\0{}",
+        migration.version, migration.name, migration.sql
+    );
+    input.bytes().fold(0xcbf2_9ce4_8422_2325, |hash, byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x0100_0000_01b3)
+    })
+}
+
+/// Every schema object as `(type, name, table, sql)`, in a stable order.
+fn schema_objects(conn: &Connection) -> Vec<(String, String, String, Option<String>)> {
+    conn.prepare("SELECT type, name, tbl_name, sql FROM sqlite_master ORDER BY type, name")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+fn recorded_migrations(conn: &Connection) -> Vec<(i64, String)> {
+    conn.prepare("SELECT version, name FROM schema_migrations ORDER BY version")
+        .unwrap()
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
+        .unwrap()
+        .collect::<Result<_, _>>()
+        .unwrap()
+}
+
+#[test]
+fn shipped_migrations_are_never_edited() {
+    assert!(
+        migrations::MIGRATIONS
+            .windows(2)
+            .all(|pair| pair[0].version < pair[1].version),
+        "migrations must be listed in ascending version order"
+    );
+    assert!(
+        migrations::MIGRATIONS.len() >= SHIPPED.len(),
+        "a shipped migration was removed"
+    );
+    for (shipped, current) in SHIPPED.iter().zip(migrations::MIGRATIONS) {
+        assert_eq!(
+            (current.version, current.name),
+            (shipped.version, shipped.name),
+            "shipped migrations must keep their position, version and name"
+        );
+        assert_eq!(
+            migration_hash(current),
+            shipped.hash,
+            "migration {} ({}) was edited after it shipped. Existing databases never run it \
+             again, so restore its SQL and add a new migration instead of updating this hash",
+            shipped.version,
+            shipped.name
+        );
+    }
+}
+
+#[test]
+fn every_shipped_schema_upgrades_to_the_fresh_schema() {
+    let dir = tempdir().unwrap();
+    let open_store =
+        |path: &std::path::Path| Store::open(path, Arc::new(MemorySecretStore::new())).unwrap();
+
+    let fresh_path = dir.path().join("fresh.db");
+    drop(open_store(&fresh_path));
+    let fresh = Connection::open(&fresh_path).unwrap();
+    let fresh_objects = schema_objects(&fresh);
+    let fresh_migrations = recorded_migrations(&fresh);
+
+    for shipped in SHIPPED {
+        let version = shipped.version;
+        let path = dir.path().join(format!("legacy_v{version}.db"));
+        {
+            let conn = Connection::open(&path).unwrap();
+            // SQLite stores DDL text verbatim, so a CRLF checkout of the fixture
+            // would otherwise differ from the LF text compiled into the crate.
+            conn.execute_batch(&shipped.schema.replace("\r\n", "\n"))
+                .unwrap();
+            // The triggers call this function since version 9. Shale registers the real
+            // one, which returns text like LEGACY_ROWS unchanged.
+            conn.create_scalar_function(
+                "shale_fts_text",
+                1,
+                FunctionFlags::SQLITE_UTF8 | FunctionFlags::SQLITE_INNOCUOUS,
+                |ctx| ctx.get::<String>(0),
+            )
+            .unwrap();
+            conn.execute_batch(LEGACY_ROWS).unwrap();
+            assert_eq!(migrations::current_version(&conn).unwrap(), version);
+        }
+
+        let store = open_store(&path);
+        assert_eq!(
+            store.schema_version().unwrap(),
+            migrations::latest_version()
+        );
+
+        let conversations = store.list_conversations().unwrap();
+        assert_eq!(conversations.len(), 1, "from v{version}");
+        assert_eq!(conversations[0].title, "Legacy chat");
+        assert!(conversations[0].pinned);
+        assert_eq!(conversations[0].message_count, 2, "from v{version}");
+        assert_eq!(conversations[0].preview.as_deref(), Some("legacy answer"));
+        let (hits, _) = store.search_messages("legacy question", 10).unwrap();
+        assert_eq!(hits.len(), 1, "from v{version}");
+        let question = store.get_message(hits[0].message_id).unwrap();
+        assert_eq!(question.content, "legacy question");
+        assert_eq!(
+            store.get_mcp_server("legacy").unwrap().name,
+            "Legacy Server"
+        );
+        assert_eq!(
+            store.get_setting("ui.theme").unwrap().as_deref(),
+            Some("slate-dark")
+        );
+        drop(store);
+
+        let upgraded = Connection::open(&path).unwrap();
+        assert_eq!(recorded_migrations(&upgraded), fresh_migrations);
+        let upgraded_objects = schema_objects(&upgraded);
+        let only_upgraded: Vec<_> = upgraded_objects
+            .iter()
+            .filter(|object| !fresh_objects.contains(object))
+            .collect();
+        let only_fresh: Vec<_> = fresh_objects
+            .iter()
+            .filter(|object| !upgraded_objects.contains(object))
+            .collect();
+        assert!(
+            only_upgraded.is_empty() && only_fresh.is_empty(),
+            "a database upgraded from v{version} does not match a fresh one.\n\
+             only in upgraded: {only_upgraded:#?}\nonly in fresh: {only_fresh:#?}"
+        );
+    }
+}

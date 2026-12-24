@@ -255,6 +255,138 @@ async fn multi_instance_provider_routing_presets_and_delete() {
     task_b.abort();
 }
 
+/// Retrieved passages change with every question, so an Anthropic request must not pay
+/// for caching anything that follows them.
+#[tokio::test]
+async fn retrieved_passages_stay_outside_the_anthropic_prompt_cache() {
+    let kb_dir = tempdir().unwrap();
+    std::fs::write(
+        kb_dir.path().join("notes.md"),
+        "The ZirconiumWarpEngine processes 42-byte ring frames.\n",
+    )
+    .unwrap();
+
+    // Only the captured request matters, not how the client reads this mock's reply.
+    let (mock_url, captured, mock_task) = spawn_capturing_openai_mock("unused", "unused").await;
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store,
+        secrets,
+        base_test_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+
+    let mut cfg = ProviderConfig::for_kind(ProviderKind::Anthropic);
+    cfg.base_url = mock_url.clone();
+    cfg.enabled = true;
+    let account = cfg.keychain_account.clone();
+    handle
+        .send(AppCommand::SaveProviderConfig { config: cfg })
+        .unwrap();
+    // Provider and key saves run in separate lanes, so wait for each of them. The store
+    // may keep an existing row's id for this kind, so take the id from the event.
+    let provider_id = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ProvidersUpdated { providers, .. } => providers
+            .iter()
+            .find(|p| p.kind == ProviderKind::Anthropic && p.base_url == mock_url)
+            .map(|p| p.id),
+        _ => None,
+    })
+    .await;
+    handle
+        .send(AppCommand::SaveApiKey {
+            provider_id: Some(provider_id),
+            provider: ProviderKind::Anthropic,
+            account,
+            api_key: SecretKey::new("sk-ant-test"),
+        })
+        .unwrap();
+    recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+        CoreEvent::ProvidersUpdated {
+            configured_keys, ..
+        } if configured_keys.contains(&ProviderKind::Anthropic) => Some(()),
+        _ => None,
+    })
+    .await;
+    handle
+        .send(AppCommand::AddKnowledgeFolder {
+            path: kb_dir.path().to_string_lossy().into_owned(),
+        })
+        .unwrap();
+    recv_until(&mut rx, Duration::from_secs(5), |ev| {
+        matches!(ev, CoreEvent::KnowledgeFolderIndexed { .. }).then_some(())
+    })
+    .await;
+
+    for use_knowledge in [true, false] {
+        let conv_id = ConversationId::new();
+        handle
+            .send(AppCommand::SendMessage {
+                conversation_id: conv_id,
+                parent_id: None,
+                content: "How large are ZirconiumWarpEngine ring frames?".into(),
+                attachments: vec![],
+                provider_id: Some(provider_id),
+                provider: ProviderKind::Anthropic,
+                model_id: "claude-opus-5-6".into(),
+                params: ModelParams {
+                    system_prompt: Some("You are concise.".into()),
+                    ..ModelParams::default()
+                },
+                use_knowledge,
+            })
+            .unwrap();
+        recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+            CoreEvent::StreamFinished {
+                conversation_id, ..
+            }
+            | CoreEvent::StreamError {
+                conversation_id, ..
+            } if conversation_id == conv_id => Some(()),
+            _ => None,
+        })
+        .await;
+    }
+
+    // Auto-title requests on the same mock carry no system prompt.
+    let chats: Vec<serde_json::Value> = captured
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|r| serde_json::from_str::<serde_json::Value>(&r.body).ok())
+        .filter(|body| body["system"].is_array())
+        .collect();
+    assert_eq!(chats.len(), 2, "both turns must reach the mock");
+
+    let with_passages = &chats[0];
+    assert_eq!(with_passages["system"][0]["text"], "You are concise.");
+    assert!(with_passages["system"][0]["cache_control"].is_object());
+    let passages = &with_passages["system"][1];
+    assert!(
+        passages["text"]
+            .as_str()
+            .unwrap()
+            .contains("<retrieved_document")
+    );
+    assert!(passages["cache_control"].is_null());
+    assert!(
+        !with_passages["messages"]
+            .to_string()
+            .contains("cache_control")
+    );
+
+    // Without passages the next turn repeats the whole prompt, so it is cached. Its
+    // system block matches the one above and can be read from the cache.
+    assert_eq!(chats[1]["system"].as_array().unwrap().len(), 1);
+    assert_eq!(chats[1]["system"][0], with_passages["system"][0]);
+    assert!(chats[1]["messages"].to_string().contains("cache_control"));
+
+    handle.shutdown();
+    mock_task.abort();
+}
+
 #[tokio::test]
 async fn knowledge_citations_event_lists_only_passages_in_the_prompt() {
     // Six matching files of about 2,000 characters do not fit the 8,000-character context.
@@ -362,6 +494,7 @@ async fn local_knowledge_rag_indexes_injects_cited_context_and_respects_toggles(
         "# Warp Engine\n\nThe ZirconiumWarpEngine processes 42-byte ring frames with zero heap allocation.\n",
     )
     .unwrap();
+    std::fs::write(kb_dir.path().join("binary.txt"), b"bin\0ary").unwrap();
 
     let (mock_url, captured, mock_task) =
         spawn_capturing_openai_mock("rag-model", "Ring frames are 42 bytes [1].").await;
@@ -419,6 +552,9 @@ async fn local_knowledge_rag_indexes_injects_cited_context_and_respects_toggles(
     })
     .await;
     assert_eq!(folders.len(), 1);
+    let report = folders[0].index_report.as_ref().expect("index report");
+    assert_eq!(report.failed_count, 1);
+    assert_eq!(report.skipped_files[0].relative_path, "binary.txt");
 
     // 2. Send a RAG-enabled message and verify citations event + injected system context.
     let conv_id = ConversationId::new();

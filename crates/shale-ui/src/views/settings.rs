@@ -11,8 +11,8 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
-    Styled as _, Window, div, prelude::*, px, relative,
+    ClickEvent, Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
+    SharedString, Styled as _, Window, div, prelude::*, px, relative,
 };
 use shale_core::{
     AppCommand, CostPeriod, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, ExportFormat, GlobalHotkeyState,
@@ -30,7 +30,10 @@ use crate::theme::{
     core_rgba_to_hsla, format_number, format_usd, kbd_chip, platform_shortcut, provider_dot,
     provider_dot_color, tabular_mono_features,
 };
-use crate::views::{McpExternalImportSource, McpFormTransport, ShaleRootView, keyed_focus_handle};
+use crate::views::{
+    McpExternalImportSource, McpFormTransport, REASONING_LEVEL_HINT, ShaleRootView,
+    keyed_focus_handle,
+};
 
 impl ShaleRootView {
     pub(crate) fn render_settings(
@@ -3355,11 +3358,11 @@ impl ShaleRootView {
                         .px(px(10.))
                         .py(px(6.))
                         .rounded(px(6.))
-                        .bg(p.warning.opacity(0.12))
+                        .bg(p.warning_tint(0.12))
                         .border_1()
                         .border_color(p.warning.opacity(0.4))
                         .text_size(px(11.5))
-                        .text_color(p.warning)
+                        .text_color(p.warning_on_tint)
                         .child(format!(
                             "Hotkey slot {slot} is already assigned to \"{other_name}\"."
                         )),
@@ -3367,7 +3370,23 @@ impl ShaleRootView {
             })
             .child(provider_row)
             .child(param_fields)
-            .child(effort_row)
+            .child(
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap(px(4.))
+                    .child(effort_row)
+                    .child(
+                        div()
+                            .id("settings-preset-reasoning-hint")
+                            .test_support()
+                            .w_full()
+                            .min_w_0()
+                            .text_size(px(11.))
+                            .text_color(p.tertiary)
+                            .child(REASONING_LEVEL_HINT),
+                    ),
+            )
             .when_some(mcp_binding_row, |this, row| this.child(row))
             .child(
                 settings_labeled_field(
@@ -3951,10 +3970,12 @@ impl ShaleRootView {
 
         let (status_label, status_bg, status_fg) = match status.state {
             GlobalHotkeyState::Active => ("Active", p.success.opacity(0.14), p.success),
-            GlobalHotkeyState::Degraded => ("Degraded", p.warning.opacity(0.14), p.warning),
-            GlobalHotkeyState::PermissionDenied => {
-                ("Permission Required", p.warning.opacity(0.14), p.warning)
-            }
+            GlobalHotkeyState::Degraded => ("Degraded", p.warning_tint(0.14), p.warning_on_tint),
+            GlobalHotkeyState::PermissionDenied => (
+                "Permission Required",
+                p.warning_tint(0.14),
+                p.warning_on_tint,
+            ),
             GlobalHotkeyState::Error => ("Error", p.danger.opacity(0.14), p.danger),
             GlobalHotkeyState::Inactive => ("Not Probed", p.elevated, p.muted_foreground),
         };
@@ -5116,6 +5137,114 @@ impl ShaleRootView {
                                 ),
                         ),
                 );
+
+                if let Some(notice) = folder.index_limit_notice() {
+                    folder_list = folder_list.child(
+                        div()
+                            .id(SharedString::from(format!(
+                                "settings-knowledge-limit-{idx}"
+                            )))
+                            .test_support()
+                            .aria_label(notice.clone())
+                            .px(px(12.))
+                            .pb(px(8.))
+                            .text_size(px(11.))
+                            .text_color(p.warning)
+                            .child(notice),
+                    );
+                }
+
+                if let Some(summary) = folder.skipped_files_summary()
+                    && let Some(report) = &folder.index_report
+                {
+                    let expanded = self.state.expanded_knowledge_reports.contains(&folder.id);
+                    let fid_report = folder.id.clone();
+                    let mut details = v_flex()
+                        .w_full()
+                        .px(px(12.))
+                        .pb(px(8.))
+                        .gap(px(4.))
+                        .items_start()
+                        .child(
+                            Button::new(SharedString::from(format!(
+                                "settings-knowledge-skipped-{idx}"
+                            )))
+                            .ghost()
+                            .xsmall()
+                            .icon(if expanded {
+                                IconName::ChevronDown
+                            } else {
+                                IconName::ChevronRight
+                            })
+                            .label(summary)
+                            .on_click(cx.listener(
+                                move |this, _, _, cx| {
+                                    let open = &mut this.state.expanded_knowledge_reports;
+                                    if !open.remove(&fid_report) {
+                                        open.insert(fid_report.clone());
+                                    }
+                                    cx.notify();
+                                },
+                            )),
+                        );
+                    if expanded {
+                        let unlisted = (report.failed_count + report.online_only_count)
+                            .saturating_sub(report.skipped_files.len());
+                        details = details.child(
+                            // `overflow_y_scrollbar` replaces the id of its element, so the
+                            // id goes on a wrapper. It also gives each folder's list its
+                            // own scroll position.
+                            div()
+                                .id(SharedString::from(format!(
+                                    "settings-knowledge-skipped-list-{idx}"
+                                )))
+                                .test_support()
+                                .aria_label(format!("Files skipped in {}", folder.name))
+                                .w_full()
+                                .child(
+                                    v_flex()
+                                        .w_full()
+                                        .max_h(px(200.))
+                                        .overflow_y_scrollbar()
+                                        .gap(px(4.))
+                                        .children(report.skipped_files.iter().map(|file| {
+                                            h_flex()
+                                                .w_full()
+                                                .gap(px(10.))
+                                                .justify_between()
+                                                .text_size(px(11.))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .truncate()
+                                                        .font_family(mono.clone())
+                                                        .text_color(p.foreground)
+                                                        .child(file.relative_path.clone()),
+                                                )
+                                                .child(
+                                                    div()
+                                                        .flex_shrink_0()
+                                                        .text_color(p.muted_foreground)
+                                                        .child(file.status_text()),
+                                                )
+                                        }))
+                                        .when(unlisted > 0, |this| {
+                                            this.child(
+                                                div()
+                                                    .text_size(px(11.))
+                                                    .text_color(p.muted_foreground)
+                                                    .child(format!(
+                                                        "and {} more",
+                                                        format_number(unlisted as u64)
+                                                    )),
+                                            )
+                                        }),
+                                ),
+                        );
+                    }
+                    folder_list = folder_list.child(details);
+                }
             }
             knowledge_card = knowledge_card.child(folder_list);
         }
@@ -5201,6 +5330,14 @@ impl ShaleRootView {
                                     .small()
                                     .aria_label("Semantic embeddings model name"),
                             ),
+                        )
+                        .child(
+                            Button::new("settings-knowledge-embed-test-btn")
+                                .small()
+                                .label("Test embeddings")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.test_knowledge_embedding_settings(cx);
+                                })),
                         )
                         .child(
                             Button::new("settings-knowledge-embed-save-btn")
@@ -5449,7 +5586,12 @@ impl ShaleRootView {
                             .small()
                             .label("Export Markdown")
                             .disabled(active_id.is_none())
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                                // The second click of a double click would export a
+                                // second, numbered copy.
+                                if event.click_count() > 1 {
+                                    return;
+                                }
                                 if let Some(cid) = active_id {
                                     let custom = this.export_path_input.read(cx).value().trim().to_owned();
                                     let destination_path = if custom.is_empty() {
@@ -5461,6 +5603,9 @@ impl ShaleRootView {
                                         conversation_id: cid,
                                         format: ExportFormat::Markdown,
                                         destination_path,
+                                        // Neither the default name nor a typed path
+                                        // confirms that a file may be replaced.
+                                        overwrite_existing: false,
                                     });
                                 }
                                 cx.notify();
@@ -5472,7 +5617,12 @@ impl ShaleRootView {
                             .small()
                             .label("Export JSON")
                             .disabled(active_id.is_none())
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                                // The second click of a double click would export a
+                                // second, numbered copy.
+                                if event.click_count() > 1 {
+                                    return;
+                                }
                                 if let Some(cid) = active_id {
                                     let custom = this.export_path_input.read(cx).value().trim().to_owned();
                                     let destination_path = if custom.is_empty() {
@@ -5484,6 +5634,9 @@ impl ShaleRootView {
                                         conversation_id: cid,
                                         format: ExportFormat::Json,
                                         destination_path,
+                                        // Neither the default name nor a typed path
+                                        // confirms that a file may be replaced.
+                                        overwrite_existing: false,
                                     });
                                 }
                                 cx.notify();

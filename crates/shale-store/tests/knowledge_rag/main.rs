@@ -10,7 +10,7 @@ use chrono::Utc;
 
 use rusqlite::{Connection, params};
 
-use shale_core::{Conversation, Message};
+use shale_core::{Conversation, KnowledgeSkipReason, Message};
 
 use shale_store::{
     CitedPassage, EMBEDDING_DIM, MAX_INDEXABLE_FILE_BYTES, MemorySecretStore, Store, StoreError,
@@ -23,6 +23,7 @@ use tempfile::tempdir;
 mod indexing_and_search;
 mod pdf_extraction;
 mod scale_and_edge_cases;
+mod unicode_file_names;
 
 fn mem_store() -> Store {
     Store::open_in_memory(Arc::new(MemorySecretStore::new())).expect("in-memory store")

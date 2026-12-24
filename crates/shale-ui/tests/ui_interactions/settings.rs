@@ -549,7 +549,11 @@ fn knowledge_rag_universal_import_external_config_and_sanitized_export(cx: &mut 
             "GPUI Virtualized Scroll & MCP Tools",
             shale_core::ExportFormat::Markdown
         ),
-        "gpui-virtualized-scroll-mcp-tools.md"
+        "gpui-virtualized-scroll-&-mcp-tools.md"
+    );
+    assert_eq!(
+        shale_ui::sanitized_export_filename("日本語メモ", shale_core::ExportFormat::Markdown),
+        "日本語メモ.md"
     );
     assert_eq!(
         shale_ui::sanitized_export_filename("   ", shale_core::ExportFormat::Json),
@@ -623,8 +627,9 @@ fn knowledge_rag_universal_import_external_config_and_sanitized_export(cx: &mut 
         );
 
         // 4. Safe title-derived sanitized exports (never bare "conversation.md" / "conversation.json")
-        window.click("export-md-btn", cx);
-        window.click("export-json-btn", cx);
+        // A double click must export once, because a second export would leave a numbered copy.
+        window.double_click("export-md-btn", cx);
+        window.double_click("export-json-btn", cx);
     })
     .unwrap();
 
@@ -646,14 +651,19 @@ fn knowledge_rag_universal_import_external_config_and_sanitized_export(cx: &mut 
     assert!(cmds.iter().any(|c| matches!(c, AppCommand::ImportExternalConfig { source_path } if source_path == "/tmp/claude_desktop_config.json")));
     assert!(cmds.iter().any(|c| matches!(
         c,
-        AppCommand::ExportConversation { format: shale_core::ExportFormat::Markdown, destination_path, .. }
-        if destination_path == "gpui-virtualized-scroll-mcp-tools.md"
+        AppCommand::ExportConversation { format: shale_core::ExportFormat::Markdown, destination_path, overwrite_existing: false, .. }
+        if destination_path == "gpui-virtualized-scroll-&-mcp-tools.md"
     )));
     assert!(cmds.iter().any(|c| matches!(
         c,
-        AppCommand::ExportConversation { format: shale_core::ExportFormat::Json, destination_path, .. }
-        if destination_path == "gpui-virtualized-scroll-mcp-tools.json"
+        AppCommand::ExportConversation { format: shale_core::ExportFormat::Json, destination_path, overwrite_existing: false, .. }
+        if destination_path == "gpui-virtualized-scroll-&-mcp-tools.json"
     )));
+    let exports = cmds
+        .iter()
+        .filter(|c| matches!(c, AppCommand::ExportConversation { .. }))
+        .count();
+    assert_eq!(exports, 2, "one export per double-clicked button");
 }
 
 #[gpui_kit::test]
@@ -971,6 +981,38 @@ fn knowledge_index_progress_offers_cancel_until_the_index_ends(cx: &mut TestAppC
 }
 
 #[gpui_kit::test]
+fn test_embeddings_button_sends_the_typed_endpoint_without_saving(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.knowledge_embeddings = shale_core::KnowledgeEmbeddingConfig {
+        enabled: true,
+        endpoint_url: " http://127.0.0.1:11434 ".into(),
+        model: "nomic-embed-text".into(),
+    };
+    let (handle, _view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("sidebar-settings", cx);
+        window.click("settings-nav-Data", cx);
+        window.click("settings-knowledge-embed-test-btn", cx);
+    })
+    .unwrap();
+
+    let cmds = commands.lock().unwrap();
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        AppCommand::TestKnowledgeEmbeddings { config }
+            if config.endpoint_url == "http://127.0.0.1:11434"
+                && config.model == "nomic-embed-text"
+    )));
+    assert!(
+        !cmds
+            .iter()
+            .any(|c| matches!(c, AppCommand::SavePreferences { .. }))
+    );
+}
+
+#[gpui_kit::test]
 fn issue_353_settings_presets_actions_stay_in_bounds_at_900x600(cx: &mut TestAppContext) {
     let mut state = demo_showcase_state();
     state.sidebar_collapsed = false;
@@ -1040,6 +1082,7 @@ fn issue_353_settings_presets_actions_stay_in_bounds_at_900x600(cx: &mut TestApp
             "settings-preset-temp-label",
             "settings-preset-top-p-label",
             "settings-preset-max-tokens-label",
+            "settings-preset-reasoning-hint",
             "settings-preset-prompt-label",
         ] {
             assert_in_horizontal_bounds(window, label_id, pane_left, pane_right, ctx_label);
@@ -1221,4 +1264,73 @@ fn issue_353_settings_presets_actions_stay_in_bounds_at_900x600(cx: &mut TestApp
             .any(|c| matches!(c, AppCommand::SavePreset { .. })),
         "clicking Reset Built-ins at 900x600 @ 140% must emit SavePreset commands"
     );
+}
+
+#[gpui_kit::test]
+fn knowledge_folder_row_shows_limit_and_opens_skipped_files(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Data;
+    let (handle, view, _commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert!(window.try_find("settings-knowledge-skipped-0").is_none());
+        assert!(window.try_find("settings-knowledge-limit-0").is_none());
+
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::KnowledgeFoldersUpdated {
+                    folders: vec![shale_core::KnowledgeFolderSummary {
+                        id: "docs".into(),
+                        name: "docs".into(),
+                        root_path: "/tmp/docs".into(),
+                        enabled: true,
+                        doc_count: 10_000,
+                        chunk_count: 20_000,
+                        semantic_chunk_count: None,
+                        last_indexed_at: None,
+                        index_report: Some(shale_core::KnowledgeIndexReport {
+                            skipped_files: vec![shale_core::KnowledgeSkippedFile {
+                                relative_path: "big.md".into(),
+                                reason: shale_core::KnowledgeSkipReason::TooLarge,
+                                earlier_passages_kept: false,
+                            }],
+                            failed_count: 1,
+                            online_only_count: 2,
+                            truncated: true,
+                            eligible_files: 12_000,
+                            scan_incomplete: false,
+                        }),
+                    }],
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        let folder = &view.read(cx).state().knowledge_folders[0];
+        assert_eq!(
+            folder.skipped_files_summary().as_deref(),
+            Some("1 file could not be indexed · 2 online-only files skipped")
+        );
+        assert!(
+            folder
+                .index_limit_notice()
+                .unwrap()
+                .starts_with("Indexed 10,000 of 12,000 files (limit reached).")
+        );
+        assert!(window.try_find("settings-knowledge-limit-0").is_some());
+
+        let list = "settings-knowledge-skipped-list-0";
+        assert!(window.try_find(list).is_none());
+        window.click("settings-knowledge-skipped-0", cx);
+        window.render_frame(cx);
+        assert!(window.try_find(list).is_some());
+        window.click("settings-knowledge-skipped-0", cx);
+        window.render_frame(cx);
+        assert!(window.try_find(list).is_none());
+    })
+    .unwrap();
 }

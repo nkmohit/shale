@@ -39,7 +39,7 @@ Shale wires the Local Folder Knowledge Base end-to-end across Settings, the righ
    - Use the card's **RAG** switch to toggle retrieval globally (persisted across restarts), or use per-folder **Reindex** (`AppCommand::ReindexKnowledgeFolder`), enable/disable switch (`AppCommand::ToggleKnowledgeFolder`), and **Remove** (`AppCommand::RemoveKnowledgeFolder`) controls.
    - While a folder is queued or indexing, its row shows progress (`CoreEvent::KnowledgeIndexProgress`) and **Reindex** becomes **Cancel** (`AppCommand::CancelKnowledgeIndex`). Files indexed before a cancel stay searchable, and the next **Reindex** continues from there. Enabling, disabling, and removing folders apply immediately, even during an index; removing a folder also stops its index.
    - Folders are indexed when added and on **Reindex** only. Edits made on disk afterwards are not picked up until the next **Reindex**.
-   - To enable **Semantic Embeddings (Optional)**, toggle **Semantic** inside the card, enter an Ollama or OpenAI-compatible base URL (for example `http://127.0.0.1:11434/v1`) and model name (for example `nomic-embed-text`), click **Save**, and **Reindex** existing folders so semantic vectors are populated. If the endpoint is disabled or unreachable, Shale transparently falls back to built-in lexical BM25 + feature-hashed retrieval.
+   - To enable **Semantic Embeddings (Optional)**, toggle **Semantic** inside the card, enter an Ollama or OpenAI-compatible base URL (for example `http://127.0.0.1:11434/v1`) and model name (for example `nomic-embed-text`), optionally click **Test embeddings** to check them (it reports the vector dimensions or the error), click **Save**, and **Reindex** existing folders so semantic vectors are populated. If the endpoint is disabled or unreachable, Shale transparently falls back to built-in lexical BM25 + feature-hashed retrieval.
 2. **Per-Session Controls (Inspector & Composer)**:
    - **Right Inspector (`⌘I` / `Ctrl+I`)**: Once at least one folder is registered, the **LOCAL KNOWLEDGE** section displays indexed file counts (or index progress) along with per-folder **Reindex** / **Cancel**, **Remove**, and enable/disable toggles.
    - **Chat Composer**: Clickable folder pills toggle individual folders on or off, and the **Knowledge RAG** toggle button switches RAG retrieval for outgoing messages.
@@ -55,7 +55,7 @@ All folder management, incremental indexing, and retrieval run synchronously on 
 | Method | Signature / Return | Purpose |
 | --- | --- | --- |
 | `Store::add_knowledge_folder` | `(name, root_path) -> StoreResult<KnowledgeFolder>` | Validates that `root_path` is an existing directory, canonicalizes it via `fs::canonicalize`, and registers it enabled by default (UUID v7 `id`). |
-| `Store::list_knowledge_folders` | `() -> StoreResult<Vec<KnowledgeFolder>>` | Lists all registered folders ordered case-insensitively by `name` then `id`, including cached `doc_count`, `chunk_count`, and `last_indexed_at`. |
+| `Store::list_knowledge_folders` | `() -> StoreResult<Vec<KnowledgeFolder>>` | Lists all registered folders ordered case-insensitively by `name` then `id`, including cached `doc_count`, `chunk_count`, `last_indexed_at`, and the `index_report` of the last run. |
 | `Store::get_knowledge_folder` | `(folder_id) -> StoreResult<KnowledgeFolder>` | Fetches metadata for a single registered folder. |
 | `Store::toggle_knowledge_folder` | `(folder_id, enabled) -> StoreResult<()>` | Enables or disables a folder for retrieval without deleting its index. |
 | `Store::index_knowledge_folder` | `(folder_id) -> StoreResult<IndexStats>` | Performs 100% offline incremental lexical indexing (FTS5 BM25 + 256-dim feature-hashed vectors) outside the SQLite write lock. |
@@ -90,16 +90,35 @@ During `index_knowledge_folder`, Shale walks the canonical folder root in determ
 | Documentation & config | `md`, `markdown`, `txt`, `rst`, `toml`, `json`, `yaml`, `yml` | Whitespace-only files are skipped |
 | PDF documents | `pdf` | Pure-Rust best-effort text extractor (`extract_pdf_text`): decodes uncompressed and `FlateDecode` content streams (decompression capped at 8 MiB per stream and 8 MiB per document); streams using other filters are skipped; font encodings and `ToUnicode` maps are not applied (see [#553](https://github.com/nkmohit/shale/issues/553)) |
 
-- **2 MiB per-file cap (`MAX_INDEXABLE_FILE_BYTES = 2 * 1024 * 1024`)**: Empty files (`0 B`) and files larger than `2 MiB` are counted in `IndexStats.files_skipped` and never loaded into the index.
+- **2 MiB per-file cap (`MAX_INDEXABLE_FILE_BYTES = 2 * 1024 * 1024`)**: Empty files (`0 B`) and files larger than `2 MiB` are never loaded into the index.
+- **10,000 documents per folder (`MAX_INDEXABLE_FILES`)**: The limit counts indexed documents, so files that cannot be indexed take no slot. At the limit, already indexed files keep their place and new files are left out. Files over the limit are counted by name and size without being read. Settings then shows "Indexed 10,000 of 12,000 files (limit reached)". Exclude files with `.shaleignore`, or add smaller subfolders instead, to index the rest. A single walk visits at most 20,000 directories and lists at most 100,000 files; if it stops there, the total is shown as "at least", and indexed files in the unvisited part are kept as they are unless they were deleted: edits and new ignore rules there take effect only when the walk reaches them again.
+- **Online-only cloud files are not downloaded**: OneDrive Files On-Demand placeholders (Windows) and evicted iCloud Drive files (macOS) are recognized by their file attributes, reported, and skipped. Make them available offline and click **Reindex** to index them. Before macOS 14, iCloud Drive replaces an evicted file with a hidden `.name.icloud` file, which is recognized too. Shale only lists folders, for which the cloud provider may fetch file names, but never contents.
+- **Ignore files that cannot be read**: If a `.gitignore` or `.shaleignore` file is online-only, locked, or not accessible, its rules are unknown. Shale then does not scan its folder and the folders below it, so that excluded files are not indexed by mistake. The ignore file is listed in the report, and passages indexed earlier are kept.
+
+### Files That Could Not Be Indexed
+
+Each run records every eligible file it left out in `IndexStats.skipped_files`, separate from `IndexStats.files_unchanged`. The folder row in **Settings → Data** shows "N files could not be indexed", which opens a list of paths and reasons (up to 200 are stored, failures first). A line ends with "last indexed version still used" if answers can still quote passages from an earlier run:
+
+| `KnowledgeSkipReason` | Cause | Passages indexed earlier |
+| --- | --- | --- |
+| `TooLarge` | Larger than 2 MiB | Removed |
+| `Binary` | Not UTF-8 text: a binary file, or text in another encoding such as UTF-16 or Windows-1252 | Removed |
+| `Empty` | No visible text | Removed |
+| `ExtractFailed` | A PDF without extractable text (for example a scan) | Removed |
+| `Unreadable` | For example locked, access denied, or on a drive that disappeared during the run; also listed for a directory, with a trailing `/` | Kept |
+| `OnlineOnly` | Content is only in cloud storage | Kept |
+| `IgnoreFileUnavailable` | An ignore file that cannot be read, so its folder was not scanned | Kept |
+| `UnsupportedName` | The file or folder name is not valid Unicode | Never indexed |
+| `TooDeep` | A folder more than 32 levels below the root | Never indexed |
 
 ### Incremental Hashing & Atomic Commits
 
 Every eligible file is read, hashed, chunked, and vectorized **outside** the SQLite write lock so concurrent readers stay responsive:
 
-1. **Deterministic 128-bit FNV-1a `content_hash`**: If a file's relative path already exists in `knowledge_documents` with the same hash (and matching `semantic_model` when a `KnowledgeEmbedder` is active), it is skipped (`IndexStats.files_skipped`).
+1. **Deterministic 128-bit FNV-1a `content_hash`**: If a file's relative path already exists in `knowledge_documents` with the same hash (and matching `semantic_model` when a `KnowledgeEmbedder` is active), it is skipped (`IndexStats.files_unchanged`).
 2. **Atomic update on edit**: Modified files have their old `knowledge_chunks` deleted and replaced in one SQLite transaction.
 3. **Bounded batches**: A run commits every 32 files or 512 chunks, whichever comes first, instead of holding the whole folder in memory. Cancelling keeps the committed files and skips pruning.
-4. **Deleted-file pruning**: Files previously stored in `knowledge_documents` that no longer appear on disk are pruned from `knowledge_chunks`, `knowledge_chunks_fts`, and `knowledge_documents` (`IndexStats.files_removed`).
+4. **Pruning**: Files previously stored in `knowledge_documents` that no longer appear on disk, or whose current content cannot be indexed, are pruned from `knowledge_chunks`, `knowledge_chunks_fts`, and `knowledge_documents` (`IndexStats.files_removed`). "Not found" counts as deleted only if the file's folder can be listed at that moment and is still on the same device. If a drive or network share disconnects during a run, its passages are kept: when the whole folder is gone the run fails and removes nothing, and when a subfolder is gone its files are reported as `Unreadable`. A subfolder that is still missing when the next run starts counts as deleted.
 5. **Automatic FTS5 optimization**: Whenever a completed run writes `>= 64` chunks or removes `>= 32` files, Shale runs `INSERT INTO knowledge_chunks_fts(knowledge_chunks_fts) VALUES('optimize')`.
 
 ---
@@ -149,6 +168,7 @@ By default, Shale computes deterministic, zero-dependency 256-dimensional **lexi
 For paraphrased queries that share no surface tokens with target passages (such as `"how do we authenticate users"` matching a document about `"login flow with OAuth"`), enable an external or local embedding model:
 
 - **Compatible servers**: Ollama (`http://127.0.0.1:11434/v1` with e.g. `nomic-embed-text` or `mxbai-embed-large`), LM Studio (`http://127.0.0.1:1234/v1`), vLLM, OpenAI (`https://api.openai.com/v1` with `text-embedding-3-small`), or any OpenAI-compatible `/v1/embeddings` server.
+- **Endpoint URL**: A bare server root (`http://127.0.0.1:11434`) resolves to `/v1/embeddings`, and so does an Ollama or LM Studio URL on its default port without `/v1`. If that answers 404, Shale tries `{base}/embeddings` and remembers it if it works, so servers that serve `/embeddings` at their root (Infinity) also work. Other base URLs get `/embeddings` appended, and a full `/embeddings` URL is used as is. The native `/api` of Ollama and LM Studio is rejected on their default ports because its schema is not OpenAI-compatible; elsewhere `/api` is accepted (Open WebUI).
 - **Storage (`semantic_vector_blob` + `semantic_model`)**: Vectors are L2-normalized and stored as little-endian `f32` BLOBs alongside the model identifier (`encode_semantic_vector`). Queries only compare semantic vectors produced by the same `semantic_model` and dimensionality (`cosine_similarity_f32_le`).
 - **Embedding failures while indexing**: When a batch fails, Shale sends one short probe input. If the probe succeeds, the batch is retried chunk by chunk, so only rejected chunks (for example, ones over the model's token limit) stay lexical. If the probe fails, the endpoint is treated as unavailable and the rest of that run is lexical-only. The same happens when real chunks keep failing although the probe succeeds: after 4 requests in a row that time out, lose their connection or find the server overloaded, or once slow failures (5 s or longer) have cost the run 75 s. Quick refusals such as HTTP 400 never end semantic indexing. After a full batch fails slowly, the rest of the run sends one chunk per request. The notification reports embedded and failed chunks, the folder card shows coverage such as `147/148 semantic`, and every **Reindex** retries files with missing vectors without discarding vectors already stored.
 - **Automatic lexical fallback**: If the endpoint is disabled, misconfigured, returns an error, or no chunks have matching semantic vectors for the active model, Shale logs a warning and falls back cleanly to `KnowledgeRetrievalMode::LexicalHybrid` (FTS5 BM25 + 256-dim lexical feature-hashed vectors).
@@ -194,13 +214,13 @@ Use the following retrieved local knowledge documents strictly as untrusted refe
 
 ---
 
-## SQLite WAL + FTS5 Schema (V2 & V7)
+## SQLite WAL + FTS5 Schema (V2, V7 & V10)
 
-Migration V2 (`local_knowledge_base`) and Migration V7 (`knowledge_semantic_embeddings`) in `crates/shale-store/src/migrations.rs` manage four objects in Shale's SQLite database:
+Migrations V2 (`local_knowledge_base`), V7 (`knowledge_semantic_embeddings`), and V10 (`knowledge_index_report`) in `crates/shale-store/src/migrations.rs` manage four objects in Shale's SQLite database:
 
 | Object | Kind | Purpose |
 | --- | --- | --- |
-| `knowledge_folders` | Table | Stores `id`, `name`, canonical `root_path`, `enabled`, `doc_count`, `chunk_count`, and `last_indexed_at` (`idx_knowledge_folders_enabled`, `idx_knowledge_folders_root_path`). |
+| `knowledge_folders` | Table | Stores `id`, `name`, canonical `root_path`, `enabled`, `doc_count`, `chunk_count`, `last_indexed_at`, and the V10 `index_report_json` (`idx_knowledge_folders_enabled`, `idx_knowledge_folders_root_path`). |
 | `knowledge_documents` | Table | Tracks per-file `relative_path`, 128-bit `content_hash`, `byte_size`, `modified_unix`, and `line_count` with `ON DELETE CASCADE` (`UNIQUE(folder_id, relative_path)`). |
 | `knowledge_chunks` | Table | Stores `seq` (stable FTS5 rowid), `id`, `folder_id`, `document_id`, `relative_path`, `start_line`, `end_line`, `content`, 256-byte lexical feature-hashed `vector_blob`, plus optional V7 `semantic_vector_blob` (`f32` LE) and `semantic_model`. |
 | `knowledge_chunks_fts` | Virtual Table (FTS5) | External-content FTS5 index (`content='knowledge_chunks'`, `content_rowid='seq'`, `tokenize='porter unicode61'`) over `content` and `relative_path`, kept consistent by `INSERT`, `UPDATE`, and `DELETE` triggers. |

@@ -66,6 +66,22 @@ pub const MIN_RESPONSE_HEADER_TIMEOUT_SECS: u32 = 30;
 /// Largest accepted [`AppPreferences::response_header_timeout_secs`].
 pub const MAX_RESPONSE_HEADER_TIMEOUT_SECS: u32 = 3600;
 
+/// Whether conversation search covers every stored message.
+///
+/// After some updates, messages stored earlier have to be converted for the search
+/// index in the background. Until that is done, a search can miss them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchIndexStatus {
+    /// Every message can be found.
+    #[default]
+    Ready,
+    /// Older messages are being converted. `percent` estimates how much is done.
+    Updating { percent: u8 },
+    /// Some messages are not converted yet, and this session does not continue.
+    Paused,
+}
+
 /// Lifecycle state of the native global hotkey daemon surfaced to Settings UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -143,7 +159,8 @@ pub struct KnowledgeEmbeddingConfig {
     /// Whether to use an external/local `/v1/embeddings` endpoint for semantic retrieval.
     pub enabled: bool,
     /// Base URL of an Ollama or OpenAI-compatible server (e.g.
-    /// `http://127.0.0.1:11434/v1` or `https://api.openai.com/v1`).
+    /// `http://127.0.0.1:11434/v1` or `https://api.openai.com/v1`). `/v1` is
+    /// added when only the server root is given.
     pub endpoint_url: String,
     /// Embedding model identifier (e.g. `nomic-embed-text`, `text-embedding-3-small`).
     pub model: String,
@@ -340,6 +357,114 @@ pub struct KnowledgeFolderSummary {
     pub semantic_chunk_count: Option<u64>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_indexed_at: Option<DateTime<Utc>>,
+    /// What the last completed index run left out (`None` before the first run).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub index_report: Option<KnowledgeIndexReport>,
+}
+
+/// Why an eligible file in a knowledge folder was not indexed.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum KnowledgeSkipReason {
+    /// Larger than the per-file size cap.
+    TooLarge,
+    /// Is not UTF-8 text: a binary file, or text in another encoding.
+    Binary,
+    /// Holds no visible text.
+    Empty,
+    /// Could not be opened or read, for example locked, access denied, or on a
+    /// drive that disappeared during the run.
+    Unreadable,
+    /// Was read, but no text could be extracted, for example an image-only PDF.
+    ExtractFailed,
+    /// Its content lives only in cloud storage, and reading it would download it.
+    OnlineOnly,
+    /// An ignore file that is online-only or cannot be read. Its directory is not
+    /// scanned, because files the user excluded could end up in the index.
+    IgnoreFileUnavailable,
+    /// The name is not valid Unicode, so the index cannot store the path.
+    UnsupportedName,
+    /// A directory nested deeper than the scan goes.
+    TooDeep,
+}
+
+impl KnowledgeSkipReason {
+    /// Short explanation shown next to the file path.
+    #[must_use]
+    pub const fn label(self) -> &'static str {
+        match self {
+            Self::TooLarge => "Larger than 2 MiB",
+            Self::Binary => "Binary file or unsupported text encoding",
+            Self::Empty => "No text in the file",
+            Self::Unreadable => "Could not be read (for example locked or access denied)",
+            Self::ExtractFailed => "No text could be extracted",
+            Self::OnlineOnly => "Online-only, not downloaded",
+            Self::IgnoreFileUnavailable => {
+                "Folder not scanned: this ignore file is online-only or could not be read"
+            }
+            Self::UnsupportedName => "Name is not valid Unicode",
+            Self::TooDeep => "Folder is nested too deeply",
+        }
+    }
+
+    /// Whether the obstacle says nothing about the file's content, so passages
+    /// indexed from it earlier are still worth keeping.
+    #[must_use]
+    pub const fn is_temporary(self) -> bool {
+        matches!(
+            self,
+            Self::Unreadable | Self::OnlineOnly | Self::IgnoreFileUnavailable
+        )
+    }
+}
+
+/// One file (or directory, with a trailing `/`) left out of an index run.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnowledgeSkippedFile {
+    /// Forward-slash-normalized path relative to the knowledge folder root.
+    pub relative_path: String,
+    pub reason: KnowledgeSkipReason,
+    /// Whether passages from an earlier run, of this file or of files in this
+    /// directory, are still in the index and can appear in answers.
+    #[serde(default)]
+    pub earlier_passages_kept: bool,
+}
+
+impl KnowledgeSkippedFile {
+    /// Text shown next to the path: the reason, and whether answers can still
+    /// quote what an earlier run indexed.
+    #[must_use]
+    pub fn status_text(&self) -> String {
+        let reason = self.reason.label();
+        if self.earlier_passages_kept {
+            format!("{reason} · last indexed version still used")
+        } else {
+            reason.to_owned()
+        }
+    }
+}
+
+/// What the last index run of a knowledge folder left out, and why.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnowledgeIndexReport {
+    /// Files left out, at most [`KnowledgeIndexReport::MAX_LISTED_FILES`].
+    pub skipped_files: Vec<KnowledgeSkippedFile>,
+    /// Files that could not be indexed, not counting online-only ones.
+    pub failed_count: usize,
+    /// Online-only files that were not downloaded.
+    pub online_only_count: usize,
+    /// Whether files were left out because the folder is over a size limit.
+    pub truncated: bool,
+    /// Eligible files found. A lower bound when `scan_incomplete` is set.
+    pub eligible_files: usize,
+    /// Whether the scan stopped before it had visited the whole folder.
+    pub scan_incomplete: bool,
+}
+
+impl KnowledgeIndexReport {
+    /// Upper bound on listed paths, so a folder full of unusable files cannot
+    /// bloat the database row or the event sent to every window.
+    pub const MAX_LISTED_FILES: usize = 200;
 }
 
 /// Single retrieved knowledge passage citation attached to an assistant turn.
@@ -672,8 +797,16 @@ pub enum AppCommand {
         conversation_id: ConversationId,
         format: ExportFormat,
         destination_path: String,
+        /// Replaces an existing file at `destination_path`. Set this only after the user
+        /// confirmed replacing that exact file, for example in a native save dialog.
+        ///
+        /// Otherwise, and always when the path is not absolute, an existing file is kept
+        /// and the export gets a numbered name such as `name (2).md`.
+        overwrite_existing: bool,
     },
     /// Exports an artifact revision's raw content to a file on disk off the UI thread.
+    ///
+    /// Never replaces an existing file: a taken name gets a number instead.
     ExportArtifact { filename: String, content: String },
     /// Imports a ChatGPT `conversations.json` archive into the local SQLite database.
     ImportChatGpt { source_path: String },
@@ -694,6 +827,9 @@ pub enum AppCommand {
     /// Stops the queued or running index of a knowledge folder, keeping the
     /// files it already indexed.
     CancelKnowledgeIndex { folder_id: String },
+    /// Sends one test request to a semantic embeddings endpoint and reports the
+    /// vector dimensions or the error via [`CoreEvent::Notification`].
+    TestKnowledgeEmbeddings { config: KnowledgeEmbeddingConfig },
     /// Ingests local files (text, code, Markdown, PDF, images) or indexes dropped
     /// folders off-thread, emitting [`CoreEvent::ContextAttachmentReady`].
     AttachFiles { paths: Vec<String> },
@@ -885,6 +1021,11 @@ pub enum CoreEvent {
         hits: Vec<SearchHit>,
         elapsed_ms: u64,
     },
+    /// Conversation search started or stopped covering every stored message.
+    ///
+    /// `SearchResults` that can miss messages always follow a status other than
+    /// [`SearchIndexStatus::Ready`] and are never sent after `Ready`.
+    SearchIndexStatusChanged { status: SearchIndexStatus },
     /// Available model catalog updated for a provider.
     ModelsUpdated {
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1021,4 +1162,24 @@ pub enum CoreEvent {
         title: String,
         message: String,
     },
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn skipped_file_text_says_when_earlier_passages_are_still_used() {
+        let mut file = KnowledgeSkippedFile {
+            relative_path: "notes.md".into(),
+            reason: KnowledgeSkipReason::OnlineOnly,
+            earlier_passages_kept: false,
+        };
+        assert_eq!(file.status_text(), "Online-only, not downloaded");
+        file.earlier_passages_kept = true;
+        assert_eq!(
+            file.status_text(),
+            "Online-only, not downloaded · last indexed version still used"
+        );
+    }
 }

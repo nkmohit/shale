@@ -731,3 +731,73 @@ fn cancelled_index_keeps_committed_files_and_prunes_nothing()
     assert_eq!(store.get_knowledge_folder(&folder.id)?.doc_count, 100);
     Ok(())
 }
+
+#[test]
+fn files_that_cannot_be_indexed_are_reported_with_reasons() {
+    let dir = tempdir().unwrap();
+    let root = dir.path().join("docs");
+    fs::create_dir_all(&root).unwrap();
+    let oversized = vec![b'x'; MAX_INDEXABLE_FILE_BYTES as usize + 1];
+    fs::write(root.join("a.md"), "the zanzibar passage\n").unwrap();
+    fs::write(root.join("unchanged.md"), "stays the same\n").unwrap();
+    fs::write(root.join("big.md"), &oversized).unwrap();
+    fs::write(root.join("blank.md"), " \n").unwrap();
+    fs::write(root.join("data.txt"), b"\x00\x01\x02\xff").unwrap();
+    fs::write(root.join("latin1.txt"), b"caf\xe9\n").unwrap();
+    fs::write(root.join("scan.pdf"), b"%PDF-1.4\nno text here\n%%EOF\n").unwrap();
+    fs::write(root.join("zero.md"), "").unwrap();
+
+    let store = mem_store();
+    let folder = store.add_knowledge_folder("docs", &root).unwrap();
+    assert!(folder.index_report.is_none());
+    let reasons = |files: &[shale_core::KnowledgeSkippedFile]| -> Vec<(String, _)> {
+        files
+            .iter()
+            .map(|f| (f.relative_path.clone(), f.reason))
+            .collect()
+    };
+
+    let first = store.index_knowledge_folder(&folder.id).unwrap();
+    assert_eq!((first.files_indexed, first.files_unchanged), (2, 0));
+    let expected: Vec<(String, _)> = [
+        ("big.md", KnowledgeSkipReason::TooLarge),
+        ("data.txt", KnowledgeSkipReason::Binary),
+        ("latin1.txt", KnowledgeSkipReason::Binary),
+        ("scan.pdf", KnowledgeSkipReason::ExtractFailed),
+        ("blank.md", KnowledgeSkipReason::Empty),
+        ("zero.md", KnowledgeSkipReason::Empty),
+    ]
+    .map(|(path, reason)| (path.to_owned(), reason))
+    .to_vec();
+    assert_eq!(reasons(&first.skipped_files), expected);
+
+    // An indexed file that outgrows the cap loses its passages, but not silently.
+    fs::write(root.join("a.md"), &oversized).unwrap();
+    let second = store.index_knowledge_folder(&folder.id).unwrap();
+    assert_eq!((second.files_unchanged, second.files_removed), (1, 1));
+    assert_eq!(second.files_skipped, 1 + second.skipped_files.len());
+    assert!(
+        second
+            .skipped_files
+            .iter()
+            .any(|f| { f.relative_path == "a.md" && f.reason == KnowledgeSkipReason::TooLarge })
+    );
+    assert!(
+        second
+            .skipped_files
+            .iter()
+            .all(|f| f.relative_path != "unchanged.md")
+    );
+    let hits = store.query_knowledge(None, "zanzibar", 5).unwrap();
+    assert!(hits.passages.is_empty());
+
+    // The report survives for the folder list.
+    let report = store.list_knowledge_folders().unwrap()[0]
+        .index_report
+        .clone()
+        .unwrap();
+    assert_eq!(report.failed_count, 7);
+    assert_eq!(report.online_only_count, 0);
+    assert!(!report.truncated);
+    assert_eq!(report.skipped_files, second.skipped_files);
+}
