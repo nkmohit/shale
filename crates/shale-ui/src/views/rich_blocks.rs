@@ -5,7 +5,7 @@
 //! math (`$$...$$`, `\[...\]`) and Mermaid diagrams (`flowchart`, `sequenceDiagram`,
 //! `stateDiagram-v2`) using pure-Rust GPUI primitives and `PathBuilder` vectors.
 
-use std::borrow::Borrow;
+use std::borrow::{Borrow, Cow};
 use std::cell::RefCell;
 use std::collections::HashMap;
 use std::hash::Hash;
@@ -13,14 +13,19 @@ use std::sync::Arc;
 
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
+use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::text::TextView;
 use gpui_kit::component::{ActiveTheme as _, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, ClipboardItem, ElementId, FontWeight, Hsla, IntoElement, ParentElement as _,
-    PathBuilder, SharedString, Styled as _, WeakEntity, canvas, div, point, prelude::*, px,
+    PathBuilder, ScrollHandle, SharedString, Styled as _, WeakEntity, Window, canvas, div, point,
+    prelude::*, px,
 };
 use shale_core::MessageId;
-use shale_core::markdown::{MarkdownBlockKind, RichBlock, split_rich_blocks};
+use shale_core::markdown::{
+    ListTextDedenter, MarkdownBlockKind, RichBlock, escape_math_fences, split_finished_rich_blocks,
+    split_rich_blocks,
+};
 use shale_core::math::{
     AccentKind, MathNode, MathSpace, MathStyle, MatrixStyle, ParsedMath, find_math_spans,
     parse_latex_detailed, render_inline_math_unicode,
@@ -442,7 +447,7 @@ thread_local! {
 }
 
 fn may_contain_inline_math(text: &str) -> bool {
-    text.contains('$') || text.contains("\\[")
+    text.contains('$') || text.contains(r"\[") || text.contains(r"\(")
 }
 
 fn render_inline_math_block(raw: &str) -> Option<SharedString> {
@@ -523,6 +528,70 @@ fn analyze_rich_blocks(
     (has_rich_card, has_inline_math, inline_math_rendered)
 }
 
+/// Splits a message into blocks. Only a streaming message can still close a formula in a list.
+pub(super) fn split_message_blocks(content: &str, is_streaming: bool) -> Vec<RichBlock> {
+    if is_streaming {
+        split_rich_blocks(content)
+    } else {
+        split_finished_rich_blocks(content)
+    }
+}
+
+/// One piece of a rich message body, in display order.
+#[derive(Debug)]
+enum RichPart {
+    /// Markdown between two cards, parsed as one document.
+    Markdown(String),
+    /// A math or diagram card with its index among the message's blocks.
+    Card(usize, RichBlock),
+}
+
+/// Joins the Markdown between cards. `inline_math_rendered` replaces the source of the blocks
+/// that contain inline math, as resolved by [`analyze_rich_blocks`]. Delimiters that are left over
+/// after that are text, and are escaped once the Markdown around them is complete.
+fn rich_message_parts(
+    content: &str,
+    blocks: Vec<RichBlock>,
+    mut inline_math_rendered: Vec<Option<SharedString>>,
+) -> Vec<RichPart> {
+    let mut parts = Vec::with_capacity(blocks.len());
+    let mut md_buf = String::new();
+    let mut dedenter = ListTextDedenter::between_cards();
+
+    for (block_idx, block) in blocks.into_iter().enumerate() {
+        let rendered = inline_math_rendered
+            .get_mut(block_idx)
+            .and_then(Option::take);
+        let markdown = rendered
+            .as_ref()
+            .map_or_else(|| block.as_str(content), SharedString::as_str);
+        let markdown = dedenter.dedent(content, &block, markdown);
+        if matches!(block, RichBlock::Markdown(_)) {
+            if !md_buf.is_empty() && !md_buf.ends_with("\n\n") {
+                if md_buf.ends_with('\n') {
+                    md_buf.push('\n');
+                } else {
+                    md_buf.push_str("\n\n");
+                }
+            }
+            md_buf.push_str(&markdown);
+        } else {
+            parts.push(RichPart::Markdown(std::mem::take(&mut md_buf)));
+            parts.push(RichPart::Card(block_idx, block));
+        }
+    }
+    parts.push(RichPart::Markdown(md_buf));
+    for part in &mut parts {
+        if let RichPart::Markdown(text) = part
+            && let Cow::Owned(escaped) = escape_math_fences(text)
+        {
+            *text = escaped;
+        }
+    }
+    parts.retain(|part| !matches!(part, RichPart::Markdown(text) if text.trim().is_empty()));
+    parts
+}
+
 /// Renders a message body, seamlessly mixing Markdown, native LaTeX math display cards,
 /// inline Unicode math, and native GPUI Mermaid vector diagrams.
 #[must_use]
@@ -537,6 +606,7 @@ pub(crate) fn render_rich_message_body(
     workspace: Option<WeakEntity<ShaleRootView>>,
     prose_size_px: f32,
     line_height: f32,
+    available_width: Option<f32>,
     p: ShalePalette,
     cx: &App,
 ) -> AnyElement {
@@ -558,17 +628,21 @@ pub(crate) fn render_rich_message_body(
     }
 
     let raw_content = content.as_str();
-    let blocks = split_rich_blocks(raw_content);
+    let blocks = split_message_blocks(raw_content, is_streaming);
 
-    let (has_rich_card, has_inline_math, mut inline_math_rendered) =
+    let (has_rich_card, has_inline_math, inline_math_rendered) =
         analyze_rich_blocks(raw_content, &blocks, cached_inline_math_block);
 
     // Fallback fast path when delimiters appeared (e.g. `$100` currency or `mermaid` in a code
     // block body) but no actual math spans or Mermaid cards were produced.
     if !has_rich_card && !has_inline_math {
+        let escaped = match escape_math_fences(raw_content) {
+            Cow::Owned(escaped) => Some(SharedString::from(escaped)),
+            Cow::Borrowed(_) => None,
+        };
         return render_plain_markdown(
             msg_id,
-            content,
+            escaped.unwrap_or(content),
             md_style,
             bq_style,
             enable_stream_fade,
@@ -576,80 +650,57 @@ pub(crate) fn render_rich_message_body(
         );
     }
 
-    let mut children: Vec<AnyElement> = Vec::with_capacity(blocks.len());
-    let mut md_buf = String::new();
+    let parts = rich_message_parts(raw_content, blocks, inline_math_rendered);
+    let mut children: Vec<AnyElement> = Vec::with_capacity(parts.len());
     let mut md_chunk_idx = 0usize;
 
-    let flush_markdown = |buf: &mut String, chunk_idx: &mut usize, out: &mut Vec<AnyElement>| {
-        if buf.trim().is_empty() {
-            buf.clear();
-            return;
-        }
-        let chunk = std::mem::take(buf);
-        let id: ElementId = (
-            "msg-md-chunk",
-            uuid_element_key(msg_id.as_uuid(), *chunk_idx as u64),
-        )
-            .into();
-        *chunk_idx += 1;
-        let tv = TextView::markdown(id, chunk)
-            .style(md_style.clone())
-            .blockquote_style(bq_style.clone())
-            .selectable(true)
-            .stream_fade(enable_stream_fade);
-        if let Some(ws) = workspace.clone() {
-            out.push(
-                tv.code_block_actions(move |block, window, cx| {
-                    code_block_actions_with_pane(block, ws.clone(), msg_id, window, cx)
-                })
-                .into_any_element(),
-            );
-        } else {
-            out.push(
-                tv.code_block_actions(code_block_copy_actions)
-                    .into_any_element(),
-            );
-        }
-    };
-
-    for (block_idx, block) in blocks.into_iter().enumerate() {
-        match block {
-            RichBlock::Markdown(mb) => {
-                let raw = mb.as_str(raw_content);
-                if !md_buf.is_empty() && !md_buf.ends_with("\n\n") {
-                    if md_buf.ends_with('\n') {
-                        md_buf.push('\n');
-                    } else {
-                        md_buf.push_str("\n\n");
-                    }
-                }
-                if let Some(rendered) = inline_math_rendered
-                    .get_mut(block_idx)
-                    .and_then(Option::take)
-                {
-                    md_buf.push_str(rendered.as_ref());
+    for part in parts {
+        match part {
+            RichPart::Markdown(chunk) => {
+                let id: ElementId = (
+                    "msg-md-chunk",
+                    uuid_element_key(msg_id.as_uuid(), md_chunk_idx as u64),
+                )
+                    .into();
+                md_chunk_idx += 1;
+                let tv = TextView::markdown(id, chunk)
+                    .style(md_style.clone())
+                    .blockquote_style(bq_style.clone())
+                    .selectable(true)
+                    .stream_fade(enable_stream_fade);
+                children.push(if let Some(ws) = workspace.clone() {
+                    tv.code_block_actions(move |block, window, cx| {
+                        code_block_actions_with_pane(block, ws.clone(), msg_id, window, cx)
+                    })
+                    .into_any_element()
                 } else {
-                    md_buf.push_str(raw);
-                }
+                    tv.code_block_actions(code_block_copy_actions)
+                        .into_any_element()
+                });
             }
-            RichBlock::MathDisplay { source, closed, .. } => {
-                flush_markdown(&mut md_buf, &mut md_chunk_idx, &mut children);
+            RichPart::Card(block_idx, RichBlock::MathDisplay { source, closed, .. }) => {
                 children.push(
                     render_math_display_card(row_ix, block_idx, &source, closed, p, cx)
                         .into_any_element(),
                 );
             }
-            RichBlock::Mermaid { source, closed, .. } => {
-                flush_markdown(&mut md_buf, &mut md_chunk_idx, &mut children);
+            RichPart::Card(block_idx, RichBlock::Mermaid { source, closed, .. }) => {
                 children.push(
-                    render_mermaid_diagram_card(row_ix, block_idx, &source, closed, p, cx)
-                        .into_any_element(),
+                    render_mermaid_diagram_card(
+                        row_ix,
+                        block_idx,
+                        &source,
+                        closed,
+                        available_width,
+                        p,
+                        cx,
+                    )
+                    .into_any_element(),
                 );
             }
+            RichPart::Card(_, RichBlock::Markdown(_)) => {}
         }
     }
-
-    flush_markdown(&mut md_buf, &mut md_chunk_idx, &mut children);
 
     v_flex()
         .w_full()
@@ -1194,6 +1245,60 @@ fn render_math_node(
     }
 }
 
+/// Minimum readable scale factor for Mermaid diagrams so node labels stay crisp
+/// (`>= 10.5px`) rather than shrinking to illegible truncated text.
+pub(crate) const MERMAID_MIN_READABLE_SCALE: f32 = 0.76;
+/// Fallback target fit width when no narrower viewport width is supplied.
+const MERMAID_DEFAULT_MAX_FIT_WIDTH: f32 = 680.0;
+/// Horizontal padding inside the Mermaid scroll viewport on each side of the canvas.
+const MERMAID_CANVAS_PAD_X: f32 = 12.0;
+/// Top padding inside the Mermaid scroll viewport.
+const MERMAID_CANVAS_PAD_TOP: f32 = 12.0;
+/// Bottom padding inside the Mermaid scroll viewport (leaves room for the horizontal scrollbar).
+const MERMAID_CANVAS_PAD_BOTTOM: f32 = 16.0;
+
+/// Computed rendering geometry for a laid-out Mermaid diagram inside its card viewport.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) struct MermaidCanvasMetrics {
+    /// Applied scale factor in `[MERMAID_MIN_READABLE_SCALE, 1.0]`.
+    pub(crate) scale: f32,
+    /// Rendered stage width in logical pixels.
+    pub(crate) canvas_w: f32,
+    /// Rendered stage height in logical pixels.
+    pub(crate) canvas_h: f32,
+    /// True when the scaled canvas exceeds the viewport's inner width and requires
+    /// horizontal scrolling.
+    pub(crate) needs_horizontal_scroll: bool,
+}
+
+/// Computes the readable scale factor, stage dimensions, and horizontal-overflow flag
+/// for a Mermaid [`LayoutGraph`] inside a card of `available_width` inner pixels.
+#[must_use]
+pub(crate) fn compute_mermaid_canvas_metrics(
+    graph_width: f32,
+    graph_height: f32,
+    available_width: Option<f32>,
+) -> MermaidCanvasMetrics {
+    let target_fit_w = available_width
+        .filter(|w| w.is_finite() && *w > 0.0)
+        .map(|w| (w - MERMAID_CANVAS_PAD_X * 2.0).max(180.0))
+        .unwrap_or(MERMAID_DEFAULT_MAX_FIT_WIDTH);
+    let scale = if graph_width > target_fit_w {
+        (target_fit_w / graph_width).clamp(MERMAID_MIN_READABLE_SCALE, 1.0)
+    } else {
+        1.0
+    };
+    let canvas_w = (graph_width * scale).max(180.0);
+    let canvas_h = (graph_height * scale).max(96.0);
+    let needs_horizontal_scroll = canvas_w > target_fit_w + 0.5;
+    MermaidCanvasMetrics {
+        scale,
+        canvas_w,
+        canvas_h,
+        needs_horizontal_scroll,
+    }
+}
+
 /// Renders a Mermaid fenced block natively in GPUI using [`parse_and_layout_mermaid`],
 /// painting directional edges/arrowheads on a GPUI `canvas` and placing styled `LayoutNode`
 /// cards/pills at deterministic coordinates. Degrades cleanly on malformed syntax.
@@ -1202,6 +1307,7 @@ pub(crate) fn render_mermaid_diagram_card(
     block_idx: usize,
     source: &str,
     closed: bool,
+    available_width: Option<f32>,
     p: ShalePalette,
     cx: &App,
 ) -> impl IntoElement {
@@ -1209,6 +1315,7 @@ pub(crate) fn render_mermaid_diagram_card(
         &format!("r{row_ix}-b{block_idx}"),
         source,
         closed,
+        available_width,
         p,
         cx,
     )
@@ -1221,6 +1328,7 @@ pub(crate) fn render_mermaid_diagram_card_with_id_suffix(
     id_suffix: &str,
     source: &str,
     closed: bool,
+    available_width: Option<f32>,
     p: ShalePalette,
     cx: &App,
 ) -> impl IntoElement + use<> {
@@ -1264,9 +1372,16 @@ pub(crate) fn render_mermaid_diagram_card_with_id_suffix(
         (DiagramKind::Sequence, _) => "sequenceDiagram",
         (DiagramKind::State, _) => "stateDiagram-v2",
     };
-    let stats_label = format!("{} nodes · {} edges", graph.nodes.len(), graph.edges.len());
+    let mut stats_label = format!("{} nodes · {} edges", graph.nodes.len(), graph.edges.len());
+    if !graph.groups.is_empty() {
+        let plural = if graph.groups.len() == 1 { "" } else { "s" };
+        stats_label.push_str(&format!(" · {} group{plural}", graph.groups.len()));
+    }
+    let metrics = compute_mermaid_canvas_metrics(graph.width, graph.height, available_width);
+    let scroll_hint_id: SharedString = format!("mermaid-scroll-hint-{id_suffix}").into();
 
-    let diagram_body = render_mermaid_canvas(graph, id_suffix, p, &mono);
+    let diagram_body = render_mermaid_canvas(graph, metrics, id_suffix, p, &mono);
+    let mono_hint = mono.clone();
 
     v_flex()
         .id(card_id)
@@ -1329,14 +1444,42 @@ pub(crate) fn render_mermaid_diagram_card_with_id_suffix(
                         ),
                 )
                 .child(
-                    Button::new(copy_id)
-                        .ghost()
-                        .xsmall()
-                        .icon(IconName::Copy)
-                        .label("Copy source")
-                        .on_click(move |_, _, cx| {
-                            cx.write_to_clipboard(ClipboardItem::new_string(copy_source.clone()));
-                        }),
+                    h_flex()
+                        .gap(px(6.))
+                        .items_center()
+                        .flex_shrink_0()
+                        .when(metrics.needs_horizontal_scroll, |this| {
+                            this.child(
+                                div()
+                                    .id(scroll_hint_id)
+                                    .test_support()
+                                    .aria_label("Scroll horizontally to view full diagram")
+                                    .px(px(6.))
+                                    .py(px(1.))
+                                    .rounded(px(4.))
+                                    .bg(p.elevated)
+                                    .border_1()
+                                    .border_color(p.border_subtle)
+                                    .text_size(px(10.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .font_family(mono_hint)
+                                    .text_color(p.muted_foreground)
+                                    .whitespace_nowrap()
+                                    .child("Scroll →"),
+                            )
+                        })
+                        .child(
+                            Button::new(copy_id)
+                                .ghost()
+                                .xsmall()
+                                .icon(IconName::Copy)
+                                .label("Copy source")
+                                .on_click(move |_, _, cx| {
+                                    cx.write_to_clipboard(ClipboardItem::new_string(
+                                        copy_source.clone(),
+                                    ));
+                                }),
+                        ),
                 ),
         )
         .child(diagram_body)
@@ -1421,20 +1564,96 @@ fn render_mermaid_fallback_card(
         )
 }
 
+/// Horizontal scroll viewport for Mermaid diagrams that centers diagrams that fit while
+/// left-aligning wider diagrams at `scroll_offset.x = 0` with an always-visible horizontal
+/// scrollbar whenever overflow is present.
+struct MermaidScrollViewport {
+    scroll_id: SharedString,
+    surface: Hsla,
+    stage: AnyElement,
+}
+
+impl IntoElement for MermaidScrollViewport {
+    type Element = gpui_kit::ViewElement<Self>;
+
+    fn into_element(self) -> Self::Element {
+        gpui_kit::ViewElement::new(self)
+    }
+}
+
+impl gpui_kit::RenderOnce for MermaidScrollViewport {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let scroll_handle = window
+            .use_keyed_state(self.scroll_id.clone(), cx, |_, _| ScrollHandle::default())
+            .read(cx)
+            .clone();
+        let area_id: SharedString = format!("{}-area", self.scroll_id).into();
+        let content_id: SharedString = format!("{}-content", self.scroll_id).into();
+        let scrollbar_id: SharedString = format!("{}-scrollbar", self.scroll_id).into();
+
+        // Safe horizontal centering:
+        // Applying `justify_center()` directly on an `overflow_x_scroll()` container causes
+        // Flexbox/Taffy to place oversized children at negative X offsets, cropping both the
+        // start and end nodes on initial paint and making the left edge unreachable because
+        // GPUI clamps `scroll_offset.x <= 0`.
+        //
+        // Placing a `flex_none().w_auto().min_w_full()` wrapper inside a start-aligned
+        // horizontal scroll area centers diagrams that fit while starting wider diagrams
+        // flush at the left padding edge so the entry node is completely visible and
+        // horizontal scrolling reaches the end node.
+        div()
+            .id(self.scroll_id)
+            .test_support()
+            .relative()
+            .w_full()
+            .min_w_0()
+            .bg(self.surface)
+            .overflow_hidden()
+            .child(
+                div()
+                    .id(area_id)
+                    .w_full()
+                    .min_w_0()
+                    .flex()
+                    .flex_row()
+                    .overflow_x_scroll()
+                    .restrict_scroll_to_axis()
+                    .track_scroll(&scroll_handle)
+                    .child(
+                        div()
+                            .id(content_id)
+                            .flex_none()
+                            .w_auto()
+                            .min_w_full()
+                            .px(px(MERMAID_CANVAS_PAD_X))
+                            .pt(px(MERMAID_CANVAS_PAD_TOP))
+                            .pb(px(MERMAID_CANVAS_PAD_BOTTOM))
+                            .flex()
+                            .justify_center()
+                            .child(self.stage),
+                    ),
+            )
+            .child(
+                div().absolute().inset_0().child(
+                    Scrollbar::horizontal(&scroll_handle)
+                        .id(scrollbar_id)
+                        .mode(ScrollbarMode::Always)
+                        .viewport_from_layout(),
+                ),
+            )
+    }
+}
+
 fn render_mermaid_canvas(
     graph: Arc<LayoutGraph>,
+    metrics: MermaidCanvasMetrics,
     id_suffix: &str,
     p: ShalePalette,
     mono: &SharedString,
 ) -> impl IntoElement + use<> {
-    let max_fit_w = 680.0_f32;
-    let scale = if graph.width > max_fit_w {
-        (max_fit_w / graph.width).clamp(0.76, 1.0)
-    } else {
-        1.0
-    };
-    let canvas_w = (graph.width * scale).max(180.0);
-    let canvas_h = (graph.height * scale).max(96.0);
+    let scale = metrics.scale;
+    let canvas_w = metrics.canvas_w;
+    let canvas_h = metrics.canvas_h;
 
     let graph_for_paint = Arc::clone(&graph);
     let lifelines: Vec<(f32, f32, f32)> = if graph.kind == DiagramKind::Sequence {
@@ -1547,8 +1766,42 @@ fn render_mermaid_canvas(
         .relative()
         .w(px(canvas_w))
         .h(px(canvas_h))
-        .flex_shrink_0()
-        .child(edge_layer);
+        .flex_shrink_0();
+
+    // Paint subgraph / composite-state containers underneath the edges, outermost first.
+    for (g_idx, group) in graph.groups.iter().enumerate() {
+        stage = stage.child(
+            div()
+                .id(SharedString::from(format!(
+                    "mermaid-group-{id_suffix}-{g_idx}"
+                )))
+                .test_support()
+                .aria_label(group.title.clone())
+                .absolute()
+                .left(px(group.x * scale))
+                .top(px(group.y * scale))
+                .w(px(group.w * scale))
+                .h(px(group.h * scale))
+                .px(px(10. * scale))
+                .pt(px(6. * scale))
+                .rounded(px(8.))
+                .bg(p.muted.opacity(0.45))
+                .border_1()
+                .border_color(p.border)
+                .overflow_hidden()
+                .child(
+                    div()
+                        .w_full()
+                        .text_size(px((11.5 * scale).clamp(10.0, 11.5)))
+                        .line_height(px(16. * scale))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.muted_foreground)
+                        .truncate()
+                        .child(group.title.clone()),
+                ),
+        );
+    }
+    stage = stage.child(edge_layer);
 
     // Paint positioned LayoutNode cards/pills.
     for (n_idx, node) in graph.nodes.iter().enumerate() {
@@ -1563,6 +1816,8 @@ fn render_mermaid_canvas(
                 .id(SharedString::from(format!(
                     "mermaid-node-{id_suffix}-{n_idx}"
                 )))
+                .test_support()
+                .aria_label("Start state")
                 .absolute()
                 .left(px(nx))
                 .top(px(ny))
@@ -1577,6 +1832,8 @@ fn render_mermaid_canvas(
                 .id(SharedString::from(format!(
                     "mermaid-node-{id_suffix}-{n_idx}"
                 )))
+                .test_support()
+                .aria_label("End state")
                 .absolute()
                 .left(px(nx))
                 .top(px(ny))
@@ -1598,6 +1855,21 @@ fn render_mermaid_canvas(
                         .child(div().w(px(8.)).h(px(8.)).rounded_full().bg(p.primary)),
                 )
                 .into_any_element(),
+            // The bar keeps its laid-out thickness, which is below the minimum card size.
+            NodeShape::StateFork => div()
+                .id(SharedString::from(format!(
+                    "mermaid-node-{id_suffix}-{n_idx}"
+                )))
+                .test_support()
+                .aria_label(node.label.clone())
+                .absolute()
+                .left(px(nx))
+                .top(px(ny))
+                .w(px(node.w * scale))
+                .h(px(node.h * scale))
+                .rounded(px(2.))
+                .bg(p.primary)
+                .into_any_element(),
             shape => {
                 let (radius, bg, border, is_participant, is_decision) = match shape {
                     NodeShape::Stadium | NodeShape::Circle | NodeShape::DoubleCircle => (
@@ -1609,7 +1881,7 @@ fn render_mermaid_canvas(
                     ),
                     NodeShape::Diamond => (
                         px(10.),
-                        p.warning.opacity(0.12),
+                        p.warning_tint(0.12),
                         p.warning.opacity(0.50),
                         false,
                         true,
@@ -1625,6 +1897,8 @@ fn render_mermaid_canvas(
                     .id(SharedString::from(format!(
                         "mermaid-node-{id_suffix}-{n_idx}"
                     )))
+                    .test_support()
+                    .aria_label(node.label.clone())
                     .absolute()
                     .left(px(nx))
                     .top(px(ny))
@@ -1648,7 +1922,11 @@ fn render_mermaid_canvas(
                             .text_center()
                             .text_size(px(font_sz))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(if is_decision { p.warning } else { p.foreground })
+                            .text_color(if is_decision {
+                                p.warning_on_tint
+                            } else {
+                                p.foreground
+                            })
                             .truncate()
                             .child(node.label.clone()),
                     )
@@ -1699,15 +1977,11 @@ fn render_mermaid_canvas(
         );
     }
 
-    div()
-        .id(SharedString::from(format!("mermaid-scroll-{id_suffix}")))
-        .w_full()
-        .overflow_x_scroll()
-        .p(px(12.))
-        .bg(p.surface)
-        .flex()
-        .justify_center()
-        .child(stage)
+    MermaidScrollViewport {
+        scroll_id: SharedString::from(format!("mermaid-scroll-{id_suffix}")),
+        surface: p.surface,
+        stage: stage.into_any_element(),
+    }
 }
 
 fn polyline_midpoint(points: &[LayoutPoint]) -> Option<LayoutPoint> {
@@ -1798,7 +2072,11 @@ fn paint_arrowhead(
 }
 
 #[cfg(test)]
+mod nested_content_tests;
+
+#[cfg(test)]
 mod tests {
+    use super::nested_content_tests::message_parts;
     use super::*;
 
     #[test]
@@ -1918,6 +2196,71 @@ mod tests {
                     "FALSE NEGATIVE: parser found rich content but guard returned false for: {input:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn quoted_display_math_stays_in_one_blockquote_without_stray_markers() {
+        let content = "> **Theorem.**\n> $$\n> a^2 + b^2 = c^2\n> $$";
+        let blocks = split_rich_blocks(content);
+        assert!(
+            matches!(
+                blocks.as_slice(),
+                [RichBlock::Markdown(mb)] if mb.kind == MarkdownBlockKind::Blockquote
+            ),
+            "expected a single blockquote, got {blocks:?}"
+        );
+
+        let (_, has_inline_math, rendered) =
+            analyze_rich_blocks(content, &blocks, render_inline_math_block);
+        assert!(has_inline_math);
+        assert_eq!(
+            rendered[0].as_ref().map(SharedString::as_ref),
+            Some("> **Theorem.**\n> a² + b² = c²")
+        );
+    }
+
+    fn markdown_after_first_card(content: &str) -> String {
+        let mut parts = message_parts(content, false).into_iter();
+        parts
+            .by_ref()
+            .find(|part| matches!(part, RichPart::Card(..)))
+            .expect("no card");
+        match parts.next() {
+            Some(RichPart::Markdown(text)) => text,
+            other => panic!("expected Markdown after the card, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn markdown_after_nested_card_is_dedented_out_of_its_list() {
+        let cases = [
+            (
+                "- a\n    - b\n      $$x$$\n      more\n    - c\n        - e\n- d\n",
+                "more\n- c\n    - e\n\n- d\n",
+            ),
+            // Text directly below a formula continues it, however far it is indented.
+            ("- a\n    $$x$$\n          more\n", "more\n"),
+            // Code inside the item stays code, and so does code after the list.
+            ("- a\n    $$x$$\n\n      code\n", "    code\n"),
+            (
+                "- a\n    $$x$$\n\nDone.\n\n    code\n",
+                "Done.\n\n    code\n",
+            ),
+            // Not nested at all: unchanged.
+            ("$$x$$\n    code\n", "    code\n"),
+            // The item stays open after a paragraph line with too little indentation.
+            ("- a\n    $$x$$\nlazy\n\n    more\n", "lazy\n\nmore\n"),
+            ("- a\n\t$$x$$\n\n\tmore\n", "more\n"),
+            // Math and diagrams indented up to three spaces are in the list, too.
+            ("- a\n  $$x$$\n    - b\n", "  - b\n"),
+            (
+                "- a\n  ```mermaid\n  flowchart TD\n  ```\n    - b\n",
+                "  - b\n",
+            ),
+        ];
+        for (content, expected) in cases {
+            assert_eq!(markdown_after_first_card(content), expected, "{content:?}");
         }
     }
 
@@ -2118,7 +2461,7 @@ mod tests {
         assert!(has_inline_math);
         // 3 non-code-fence blocks (plain, inline math, currency); code fence is skipped.
         assert_eq!(per_block_calls, 3);
-        // Plain prose has no `$` or `\[` and bypasses the cache; only the 2 `$`-bearing blocks miss.
+        // Plain prose has no `$`, `\[`, or `\(` and bypasses the cache; only the 2 `$`-bearing blocks miss.
         assert_eq!(cache_misses, 2);
         assert_eq!(cache.inner.len(), 2);
         assert!(rendered.iter().flatten().count() == 1);
@@ -2144,5 +2487,96 @@ mod tests {
             assert!(cache.inner.len() <= cache.inner.max_entries());
         }
         assert!(cache.inner.len() <= cache.inner.max_entries());
+    }
+
+    #[test]
+    fn inline_math_block_renders_paren_delimiters_and_keeps_escaped_brackets() {
+        let render = |raw: &str| {
+            InlineMathCache::with_gen_cap(4).get_or_render_with(raw, render_inline_math_block)
+        };
+        assert_eq!(
+            render(r"The area is \(\pi r^2\).").as_deref(),
+            Some("The area is πr².")
+        );
+        // `None` leaves the block to the Markdown parser, which shows `[1]`.
+        assert_eq!(render(r"See \[1\] for details."), None);
+    }
+
+    #[test]
+    fn mermaid_canvas_metrics_fit_narrow_and_medium_diagrams_without_scroll() {
+        // Narrow diagram fits natively at 1.0 scale.
+        let narrow = compute_mermaid_canvas_metrics(380.0, 140.0, Some(626.0));
+        assert!((narrow.scale - 1.0).abs() < 1e-4);
+        assert!((narrow.canvas_w - 380.0).abs() < 1e-3);
+        assert!(!narrow.needs_horizontal_scroll);
+
+        // Medium diagram (680px) inside a 900x600 chat card (626px inner -> 602px target)
+        // scales smoothly above MERMAID_MIN_READABLE_SCALE (602/680 = 0.885) and fits cleanly.
+        let medium = compute_mermaid_canvas_metrics(680.0, 160.0, Some(626.0));
+        assert!(medium.scale >= MERMAID_MIN_READABLE_SCALE);
+        assert!(medium.scale < 1.0);
+        assert!((medium.canvas_w - 602.0).abs() < 0.5);
+        assert!(!medium.needs_horizontal_scroll);
+    }
+
+    #[test]
+    fn mermaid_canvas_metrics_clamp_wide_diagrams_to_readable_scale_and_enable_scroll() {
+        let demo_lr = concat!(
+            "flowchart LR\n",
+            "    Prompt([User Prompt]) --> Hybrid{Hybrid Search}\n",
+            "    Hybrid -->|BM25| FTS[SQLite FTS5]\n",
+            "    Hybrid -->|Cosine| Vec[Chunk Vectors]\n",
+            "    FTS --> RRF[RRF Ranker]\n",
+            "    Vec --> RRF\n",
+            "    RRF --> Cite([Cited Context])"
+        );
+        let graph = parse_and_layout_mermaid(demo_lr).expect("demo LR flowchart lays out");
+        assert!(
+            graph.width > 800.0,
+            "expected wide LR flowchart, got width {}",
+            graph.width
+        );
+
+        // At 900x600 with sidebar open (626px card inner width -> 602px target), the diagram
+        // stays at MERMAID_MIN_READABLE_SCALE and enables horizontal scrolling instead of
+        // shrinking to illegible text.
+        let narrow_w =
+            crate::views::thread::estimate_thread_card_inner_width(900.0, false, false, 0.0);
+        let narrow_metrics =
+            compute_mermaid_canvas_metrics(graph.width, graph.height, Some(narrow_w));
+        assert!((narrow_metrics.scale - MERMAID_MIN_READABLE_SCALE).abs() < 1e-4);
+        assert!(narrow_metrics.needs_horizontal_scroll);
+        assert!(narrow_metrics.canvas_w > narrow_w - MERMAID_CANVAS_PAD_X * 2.0);
+
+        // At 1440x900 (758px card inner width -> 734px target), the demo diagram fits cleanly
+        // without horizontal scrolling.
+        let wide_w =
+            crate::views::thread::estimate_thread_card_inner_width(1440.0, false, true, 0.0);
+        let wide_metrics = compute_mermaid_canvas_metrics(graph.width, graph.height, Some(wide_w));
+        assert!(wide_metrics.scale >= MERMAID_MIN_READABLE_SCALE);
+        assert!(!wide_metrics.needs_horizontal_scroll);
+        assert!(wide_metrics.canvas_w <= wide_w - MERMAID_CANVAS_PAD_X * 2.0 + 0.5);
+
+        // Extra-wide diagrams clamp cleanly to MERMAID_MIN_READABLE_SCALE even on wide windows.
+        let extra_wide = compute_mermaid_canvas_metrics(1800.0, 180.0, Some(wide_w));
+        assert!((extra_wide.scale - MERMAID_MIN_READABLE_SCALE).abs() < 1e-4);
+        assert!(extra_wide.needs_horizontal_scroll);
+    }
+
+    #[test]
+    fn estimate_thread_card_inner_width_accounts_for_side_panes_and_max_column() {
+        let w_900_open =
+            crate::views::thread::estimate_thread_card_inner_width(900.0, false, false, 0.0);
+        let w_900_collapsed =
+            crate::views::thread::estimate_thread_card_inner_width(900.0, true, false, 0.0);
+        let w_1440 =
+            crate::views::thread::estimate_thread_card_inner_width(1440.0, false, true, 0.0);
+        let w_with_artifact =
+            crate::views::thread::estimate_thread_card_inner_width(1440.0, false, false, 460.0);
+
+        assert!((w_900_open - 626.0).abs() < 1.0, "got {w_900_open}");
+        assert!(w_900_collapsed > w_900_open);
+        assert!((w_1440 - 758.0).abs() < 1.0, "got {w_1440}");
+        assert!(w_with_artifact < w_1440);
     }
 }

@@ -56,6 +56,54 @@ fn math_currency_and_escaped_dollar_safety() {
 }
 
 #[test]
+fn math_in_blockquotes_drops_quote_markers_from_latex() {
+    let cases = [
+        // The reported theorem callout, and its CRLF form.
+        (
+            "> **Theorem.**\n> $$\n> a^2 + b^2 = c^2\n> $$",
+            "> **Theorem.**\n> a² + b² = c²",
+        ),
+        (
+            "> **Theorem.**\r\n> $$\r\n> a^2 + b^2 = c^2\r\n> $$\r\n",
+            "> **Theorem.**\r\n> a² + b² = c²\r\n",
+        ),
+        ("> $$\n> x^2 + y^2\n> $$\n", "> x² + y²\n"),
+        (
+            "> \\[\n> x^2\n> \\]\n> Therefore done.",
+            "> x²\n> Therefore done.",
+        ),
+        // Markers without a following space, nested quotes, and quotes indented in a list.
+        (">$$\n>x^2\n>$$", ">x²"),
+        ("> > $$\n> > x^2\n> > $$", "> > x²"),
+        ("- item\n    > $$\n    > x^2\n    > $$", "- item\n    > x²"),
+        // A list inside a quote.
+        (
+            "> - item\n>     $$\n>     x^2\n>     $$\n> - next",
+            "> - item\n>     x²\n> - next",
+        ),
+        // Inline math that wraps onto the next quoted line.
+        ("> so $x^2 +\n> y^2$ holds", "> so x² + y² holds"),
+    ];
+    for (input, expected) in cases {
+        assert_eq!(render_inline_math_unicode(input), expected, "{input:?}");
+    }
+}
+
+#[test]
+fn math_in_blockquotes_keeps_greater_than_relations() {
+    // Only the container's own marker is removed; a second `>` is part of the formula.
+    let quoted = render_inline_math_unicode("> $$\n> a\n> > b\n> $$");
+    assert_eq!(quoted, render_inline_math_unicode("> $$a > b$$"));
+    assert_eq!(quoted.matches('>').count(), 2);
+
+    // Outside a quote, a line that starts with `>` is an ordinary relation.
+    assert_eq!(
+        render_inline_math_unicode("where $$a\n> b$$"),
+        render_inline_math_unicode("where $$a > b$$")
+    );
+}
+
+#[test]
 fn math_superscripts_subscripts_and_combined() {
     let ast = parse_latex(r"x_i^2 + y^2_i = r^{n+1}");
     assert_eq!(ast.render_unicode(), "xᵢ² + yᵢ² = rⁿ⁺¹");
@@ -404,6 +452,9 @@ fn math_fuzz_property_never_panics() {
         r"\$",
         r"\[",
         r"\]",
+        r"\(",
+        r"\)",
+        "~~~",
         "{",
         "}",
         "[",
@@ -458,5 +509,241 @@ fn math_fuzz_property_never_panics() {
         let _ = split_inline_math(&s);
         let detailed = parse_latex_detailed(&s);
         let _ = detailed.ast.render_unicode();
+    }
+}
+
+/// Parses rendered prose with the constructs that gpui-kit's `TextView` enables and returns
+/// every node in document order.
+fn markdown_nodes(rendered: &str) -> Vec<markdown::mdast::Node> {
+    fn collect(node: &markdown::mdast::Node, out: &mut Vec<markdown::mdast::Node>) {
+        out.push(node.clone());
+        for child in node.children().into_iter().flatten() {
+            collect(child, out);
+        }
+    }
+    let mut options = markdown::ParseOptions::gfm();
+    options.constructs.math_text = true;
+    options.constructs.math_flow = true;
+    let root = markdown::to_mdast(rendered, &options).expect("Markdown without MDX always parses");
+    let mut nodes = Vec::new();
+    collect(&root, &mut nodes);
+    nodes
+}
+
+/// Asserts that `source` displays as one paragraph of plain text equal to `expected`.
+#[track_caller]
+fn assert_displays_as_plain_text(source: &str, expected: &str) {
+    use markdown::mdast::Node;
+
+    let rendered = render_inline_math_unicode(source);
+    let mut shown = String::new();
+    for node in markdown_nodes(&rendered) {
+        match node {
+            Node::Root(_) | Node::Paragraph(_) => {}
+            Node::Text(text) => shown.push_str(&text.value),
+            other => panic!("`{source}` rendered as `{rendered}`, which contains {other:?}"),
+        }
+    }
+    assert_eq!(shown, expected, "source `{source}`, rendered `{rendered}`");
+}
+
+#[test]
+fn math_paren_delimiters_render_like_inline_dollars() {
+    assert_eq!(render_inline_math_unicode(r"\(x^2\)"), "x²");
+    for content in [
+        "x",
+        "ABC",
+        "x^2 + y^2",
+        r"\pi r^2",
+        r" \alpha ",
+        "a < b",
+        "speed = distance / time",
+    ] {
+        let paren = format!(r"The value \({content}\) here");
+        let spans = find_math_spans(&paren);
+        assert_eq!(spans.len(), 1, "{paren}");
+        assert!(!spans[0].display);
+        assert_eq!(spans[0].content(&paren), content);
+        assert_eq!(
+            render_inline_math_unicode(&paren),
+            render_inline_math_unicode(&format!("The value ${}$ here", content.trim())),
+        );
+    }
+
+    for literal in [
+        r"Escaped backslash \\(x^2\\) stays",
+        r"Code `\(x^2\)` stays",
+        r"Unclosed \(x^2 stays",
+        "Paragraph \\(x\n\ny\\) break",
+        r"Empty \(\) stays",
+        r"Prose \(see the docs\) stays",
+    ] {
+        assert_eq!(render_inline_math_unicode(literal), literal);
+    }
+}
+
+#[test]
+fn math_escaped_parens_after_names_and_in_addresses_are_not_math() {
+    for literal in [
+        r"[CreateFile](https://msdn.microsoft.com/en-us/library/windows/desktop/aa363858\(v=vs.85\).aspx)",
+        r"[Template](https://en.wikipedia.org/wiki/Template_\(C%2B%2B\))",
+        r"call f\(x\) and g\(a, b\)",
+        // The address is skipped even if its content has LaTeX syntax or follows a separator.
+        r"[a](https://example.com/-\(x_1\)) and ![b](../img/\(2\).png 'title')",
+        r"[a](<my docs/\(x^2\).md>)",
+        r"[a](x_(b)/\(c\))",
+        r"See https://example.com/-\(x^2\) and <https://example.com/\[a_1\]>",
+        "[a]: https://example.com/-\\(v=1\\)",
+        r"**f**\(x\), `g`\(x\), h_\(x\), v\[0\]\(x\), f\(x\)\(y\)",
+    ] {
+        assert_eq!(find_math_spans(literal), Vec::new(), "{literal}");
+        assert_eq!(render_inline_math_unicode(literal), literal);
+    }
+
+    for (source, expected) in [
+        (r"where\(x^2\) is", "wherex² is"),
+        (r"\(x\)\(y\)", "xy"),
+        (r"a [link](/a\(b\)) and \(y\)", r"a [link](/a\(b\)) and y"),
+        (r"[\(x\)](/a\(b\))", r"[x](/a\(b\))"),
+        // Not a link: an address has no spaces.
+        (r"[0, 1](\( x + y \))", "[0, 1](x + y)"),
+        (r"https://example.com \(x\)", "https://example.com x"),
+    ] {
+        assert_eq!(render_inline_math_unicode(source), expected, "{source}");
+    }
+}
+
+#[test]
+fn math_in_html_blocks_uses_html_escapes() {
+    for (source, expected) in [
+        (
+            r#"<p align="center">$|x| \le 1$</p>"#,
+            r#"<p align="center">|x| ≤ 1</p>"#,
+        ),
+        (
+            r"<DIV>costs \$5, $a < b$</DIV>",
+            "<DIV>costs $5, a &lt; b</DIV>",
+        ),
+        // An inline tag begins a paragraph, whose Markdown is parsed.
+        (r"<b>x</b> $|x|$", r"<b>x</b> \|x\|"),
+    ] {
+        assert_eq!(render_inline_math_unicode(source), expected, "{source}");
+    }
+}
+
+#[test]
+fn math_escaped_brackets_in_prose_are_not_display_math() {
+    for literal in [
+        r"See \[1\]",
+        r"See \[1\] and \[2\] for details.",
+        r"\[1\] Smith, J. (2020)",
+        r"array\[i\] = 0",
+        r"Press \[Enter\] to continue",
+        r"Footnote \[^1\] label",
+        r"Set \[user_name\] or \[key=value\]",
+        r"- \[ \] open task",
+        r"- \[x\]",
+        r"Link \[https://example.com/a_b?c=d\]",
+    ] {
+        assert_eq!(find_math_spans(literal), Vec::new(), "{literal}");
+        assert_eq!(render_inline_math_unicode(literal), literal);
+    }
+
+    // Math inside escaped brackets is still found on its own.
+    assert_eq!(
+        render_inline_math_unicode(r"\[see $x^2$ and \(y^2\)\]"),
+        r"\[see x² and y²\]"
+    );
+
+    for math in [
+        r"so \[E = mc^2\] holds",
+        r"so \[\frac{1}{2}\] holds",
+        r"so \[a = b\] holds",
+        r"so \[x_i\] holds",
+        "1. \\[\n   a + b\n   \\]",
+        "- item:\n     \\[\n     a + b\n     \\]\n  end",
+        r"> \[n + 1\]",
+        r"> > \[n + 1\]",
+    ] {
+        let spans = find_math_spans(math);
+        assert_eq!(spans.len(), 1, "{math}");
+        assert!(spans[0].display);
+    }
+}
+
+#[test]
+fn math_scan_of_unmatched_delimiters_is_linear() {
+    for unit in [
+        r"\[a ",
+        r"\(a ",
+        r"\[a \(b ",
+        "$$a ` ",
+        "$a ` ",
+        "~",
+        "](",
+        "](<",
+        "://",
+        "*",
+    ] {
+        let scan = |bytes: usize| {
+            // The first letter keeps a run of `~` from opening a code fence.
+            let input = format!("x{}", unit.repeat(bytes / unit.len()));
+            (0..5)
+                .map(|_| {
+                    let start = std::time::Instant::now();
+                    std::hint::black_box(find_math_spans(&input));
+                    start.elapsed()
+                })
+                .min()
+                .expect("five samples")
+        };
+        // Sixteen times the input takes about 16x as long when linear and 256x when quadratic.
+        // The ratio holds in debug builds and on slow machines, unlike an absolute limit.
+        let small = scan(10_000);
+        let large = scan(160_000);
+        assert!(
+            large < small * 80,
+            "`{unit}`: 10 KB took {small:?}, 160 KB took {large:?}"
+        );
+    }
+}
+
+#[test]
+fn math_output_is_not_reinterpreted_as_markdown() {
+    for (source, expected) in [
+        (
+            "The convolution $f * g$ and $g * h$ commute.",
+            "The convolution f*g and g*h commute.",
+        ),
+        ("Let $x_1 * y_1 * z$", "Let x₁*y₁*z"),
+        ("$p^*$, $q^*$ are optima", "p^*, q^* are optima"),
+        ("$[0,1]$(see docs)", "[0, 1](see docs)"),
+        ("[a]$(b)$", "[a](b)"),
+        (r"$\text{# x}$ leads", "# x leads"),
+        // Prices around escaped math must not pair up into a dollar span that shows `\*`.
+        (
+            r"Costs $5 or \$6 for $f*g$, else $10.",
+            "Costs $5 or $6 for f*g, else $10.",
+        ),
+    ] {
+        assert_displays_as_plain_text(source, expected);
+    }
+}
+
+#[test]
+fn math_rendering_leaves_code_unchanged() {
+    let rendered = render_inline_math_unicode(r"Use `echo \$HOME` and $a^2$, \$5");
+    assert_eq!(rendered, r"Use `echo \$HOME` and a², $5");
+    assert!(markdown_nodes(&rendered).iter().any(
+        |node| matches!(node, markdown::mdast::Node::InlineCode(code) if code.value == r"echo \$HOME")
+    ));
+
+    for literal in [
+        r"Code `\[x^2\]` and ``\(x^2\)`` and `$x$`",
+        r"Pay $5, then run `a$` or \[x^2 `\]`",
+        "- item\n  ~~~sh\n  echo $x$ \\(x^2\\)\n  ~~~",
+        "- item\n    ```sh\n    echo $x$ still streaming",
+    ] {
+        assert_eq!(render_inline_math_unicode(literal), literal);
     }
 }

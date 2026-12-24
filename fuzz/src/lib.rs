@@ -1,4 +1,4 @@
-//! Shared fuzz driver entry points for all 9 untrusted input parsers in Shale.
+//! Shared fuzz driver entry points for all 10 untrusted input parsers in Shale.
 //!
 //! Each `fuzz_targets/*.rs` binary delegates directly to its corresponding
 //! `fuzz_*` function in this library so the exact same parser paths and
@@ -35,6 +35,7 @@ use shale_providers::config_import::{
     import_cursor_mcp_json, import_vscode_mcp_json, import_zed_settings_json,
 };
 use shale_providers::sse::{SseEvent, SseParser, ThinkSegment, ThinkTagSplitter};
+use shale_providers::{strip_html_to_text, validate_context_url};
 use shale_store::{
     ImportOptions, MAX_IMPORT_JSON_DEPTH, MemorySecretStore, Store, detect_import_format,
     extract_pdf_text, import_auto, import_chatgpt_reader,
@@ -55,7 +56,7 @@ const FUZZ_MCP_SSE_CAP: usize = 64 * 1024;
 /// Function signature shared by all fuzz target drivers.
 pub type FuzzDriver = fn(&[u8]);
 
-/// Registry of all 9 fuzz targets and their driver functions.
+/// Registry of all 10 fuzz targets and their driver functions.
 pub const TARGETS: &[(&str, FuzzDriver)] = &[
     ("fuzz_sse", fuzz_sse),
     ("fuzz_markdown", fuzz_markdown),
@@ -66,6 +67,7 @@ pub const TARGETS: &[(&str, FuzzDriver)] = &[
     ("fuzz_config_import", fuzz_config_import),
     ("fuzz_theme_json", fuzz_theme_json),
     ("fuzz_mcp_jsonrpc", fuzz_mcp_jsonrpc),
+    ("fuzz_url_context", fuzz_url_context),
 ];
 
 /// Fuzz driver for `shale-providers` SSE framing and inline `<think>` splitting.
@@ -476,6 +478,30 @@ fn exercise_incoming_messages(
                 }
             }
         }
+    }
+}
+
+/// Fuzz driver for `shale-providers` `@url` HTML-to-text extraction and URL validation.
+pub fn fuzz_url_context(data: &[u8]) {
+    let input = String::from_utf8_lossy(data);
+
+    let text = strip_html_to_text(&input);
+    assert_eq!(text, text.trim_end());
+    // The worst growth is a short `<pre>` that needs a long code fence.
+    assert!(
+        text.len() <= input.len() * 4 + 64,
+        "{} input bytes grew to {}",
+        input.len(),
+        text.len()
+    );
+
+    if let Ok(url) = validate_context_url(&input) {
+        assert!(matches!(url.scheme(), "http" | "https"));
+        assert!(url.username().is_empty() && url.password().is_none());
+        assert!(
+            validate_context_url(url.as_str()).is_ok(),
+            "accepted URL was rejected after normalization: {url}"
+        );
     }
 }
 
@@ -951,6 +977,19 @@ mod tests {
         assert!(
             parse_payload(&read_seed("fuzz_mcp_jsonrpc", "deep_nested.json")).is_err(),
             "deep_nested.json should be rejected by JSON depth limit"
+        );
+
+        // fuzz_url_context
+        let page = strip_html_to_text(&read_seed_str("fuzz_url_context", "docs_page.html"));
+        assert!(page.contains("```\ndef f(x):\n    return x\n```"), "{page}");
+        assert!(page.contains("Name | Type\nid | int"), "{page}");
+        assert!(!page.contains("hidden"), "{page}");
+        let entities =
+            strip_html_to_text(&read_seed_str("fuzz_url_context", "dense_entities.html"));
+        assert!(entities.starts_with("&<>—’…"), "{entities}");
+        assert!(
+            validate_context_url(read_seed_str("fuzz_url_context", "public_url.txt").trim())
+                .is_ok()
         );
     }
 }
