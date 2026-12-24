@@ -413,15 +413,31 @@ async fn stop_during_executing_tool_call_records_cancelled_after_start_not_denie
     mock_task.abort();
 }
 
-#[tokio::test]
-async fn stop_during_persist_of_auto_approved_tool_does_not_dispatch() {
-    struct ClearPause(shale_core::ConversationId);
-    impl Drop for ClearPause {
-        fn drop(&mut self) {
-            shale_app::engine::clear_pause_after_tool_persist(self.0);
-        }
-    }
+struct ClearPause(shale_core::ConversationId);
 
+impl Drop for ClearPause {
+    fn drop(&mut self) {
+        shale_app::engine::clear_pause_after_tool_persist(self.0);
+    }
+}
+
+/// An auto-approved call of the slow tool that is written to the database but
+/// not sent yet. The engine is held there for a short time.
+struct UnsentAutoApprovedCall {
+    handle: shale_app::EngineHandle,
+    rx: mpsc::UnboundedReceiver<CoreEvent>,
+    store: Arc<Store>,
+    conv_id: shale_core::ConversationId,
+    msg_id: shale_core::MessageId,
+    tool_call_id: shale_core::ToolCallId,
+    started_flag: std::path::PathBuf,
+    cancel_log: std::path::PathBuf,
+    mock_task: tokio::task::JoinHandle<()>,
+    pause: ClearPause,
+    _tmp: tempfile::TempDir,
+}
+
+async fn unsent_auto_approved_call() -> UnsentAutoApprovedCall {
     let (mock_url, mock_task) = spawn_tool_call_mock_server(1).await;
     let tmp = tempfile::tempdir().unwrap();
     let started_flag = tmp.path().join("tool-started");
@@ -477,7 +493,7 @@ async fn stop_during_persist_of_auto_approved_tool_does_not_dispatch() {
     .await;
 
     let conv_id = shale_core::ConversationId::new();
-    let _pause = ClearPause(conv_id);
+    let pause = ClearPause(conv_id);
     shale_app::engine::pause_after_tool_persist(conv_id);
 
     handle
@@ -512,6 +528,37 @@ async fn stop_during_persist_of_auto_approved_tool_does_not_dispatch() {
     })
     .await
     .expect("auto-approved tool call was not persisted");
+
+    UnsentAutoApprovedCall {
+        handle,
+        rx,
+        store,
+        conv_id,
+        msg_id,
+        tool_call_id,
+        started_flag,
+        cancel_log,
+        mock_task,
+        pause,
+        _tmp: tmp,
+    }
+}
+
+#[tokio::test]
+async fn stop_during_persist_of_auto_approved_tool_does_not_dispatch() {
+    let UnsentAutoApprovedCall {
+        handle,
+        mut rx,
+        store,
+        conv_id,
+        msg_id,
+        tool_call_id,
+        started_flag,
+        cancel_log,
+        mock_task,
+        pause: _pause,
+        _tmp,
+    } = unsent_auto_approved_call().await;
 
     handle
         .send(AppCommand::StopGeneration {
@@ -560,6 +607,222 @@ async fn stop_during_persist_of_auto_approved_tool_does_not_dispatch() {
     assert!(
         !cancel_text.contains("notifications/cancelled"),
         "unstarted stop contacted the server: {cancel_text}"
+    );
+
+    handle.shutdown();
+    mock_task.abort();
+}
+
+#[tokio::test]
+async fn withdrawing_always_allow_during_persist_asks_before_dispatch() {
+    let UnsentAutoApprovedCall {
+        handle,
+        mut rx,
+        store,
+        conv_id,
+        msg_id,
+        tool_call_id,
+        started_flag,
+        mock_task,
+        pause,
+        _tmp,
+        ..
+    } = unsent_auto_approved_call().await;
+
+    handle
+        .send(AppCommand::SetToolAlwaysAllow {
+            server_id: "mock-slow".into(),
+            tool_name: "echo_tool".into(),
+            allowed: false,
+        })
+        .unwrap();
+    // The hold on the first write has started. Later writes need none.
+    drop(pause);
+
+    let asked = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::ToolApprovalRequested { tool_call, .. } => Some(tool_call),
+        CoreEvent::StreamFinished { .. } => panic!("the call finished without asking"),
+        CoreEvent::StreamError { error, .. } => panic!("unexpected stream error: {error}"),
+        _ => None,
+    })
+    .await;
+    assert_eq!(asked.id, tool_call_id);
+    assert_eq!(asked.approval, ToolApprovalState::Pending);
+    assert_eq!(
+        store.get_message(msg_id).unwrap().tool_calls[0].approval,
+        ToolApprovalState::Pending
+    );
+    assert!(
+        !started_flag.exists(),
+        "a call whose approval was withdrawn must not be sent"
+    );
+
+    // The user's own approval sends the same call.
+    handle
+        .send(AppCommand::ApproveToolCall {
+            conversation_id: conv_id,
+            message_id: msg_id,
+            tool_call_id,
+        })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !started_flag.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the approved call was not sent");
+
+    handle.shutdown();
+    mock_task.abort();
+}
+
+#[tokio::test]
+async fn branch_navigation_keeps_pending_mcp_approval_on_streaming_branch() {
+    let (mock_url, mock_task) = spawn_tool_call_mock_server(1).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let crash_flag = tmp.path().join("no_crash");
+
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+
+    // A finished answer to page back to while its regenerated sibling waits for approval.
+    let conv = shale_core::Conversation::new("Compare replies");
+    let conv_id = conv.id;
+    store.create_conversation(&conv).unwrap();
+    let prompt = shale_core::Message::user(conv_id, None, "Run a tool");
+    store.insert_message(&prompt).unwrap();
+    let old_reply = shale_core::Message::assistant(
+        conv_id,
+        Some(prompt.id),
+        ProviderKind::OpenAiCompatible,
+        "gpt-4.1",
+        "Old answer",
+        MessageStatus::Complete,
+    );
+    store.insert_message(&old_reply).unwrap();
+    store.set_active_leaf(conv_id, Some(old_reply.id)).unwrap();
+
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store.clone(),
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+    configure_openai_compat_provider(&handle, &mut rx, mock_url, ProviderKind::OpenAiCompatible)
+        .await;
+    handle
+        .send(AppCommand::SaveMcpServer {
+            config: mock_stdio_mcp_config("mock-fs", &crash_flag),
+        })
+        .unwrap();
+    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::McpServersUpdated { servers, tools }
+            if servers.iter().any(|(cfg, st)| {
+                cfg.id == "mock-fs" && matches!(st, shale_core::McpServerStatus::Connected { .. })
+            }) && !tools.is_empty() =>
+        {
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+
+    handle
+        .send(AppCommand::Regenerate {
+            conversation_id: conv_id,
+            assistant_message_id: old_reply.id,
+            provider_id: None,
+            provider: ProviderKind::OpenAiCompatible,
+            model_id: "gpt-4.1".into(),
+            params: ModelParams::default(),
+            use_knowledge: false,
+        })
+        .unwrap();
+    let (new_id, call_id) = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::ToolApprovalRequested {
+            message_id,
+            tool_call,
+            ..
+        } => Some((message_id, tool_call.id)),
+        CoreEvent::StreamError { error, .. } => panic!("unexpected stream error: {error}"),
+        _ => None,
+    })
+    .await;
+
+    // Leave through the sibling arrow, return, then leave again through the branch map.
+    let navigation = [
+        (
+            AppCommand::SwitchBranch {
+                conversation_id: conv_id,
+                message_id: new_id,
+                delta: -1,
+            },
+            old_reply.id,
+        ),
+        (
+            AppCommand::SwitchBranch {
+                conversation_id: conv_id,
+                message_id: old_reply.id,
+                delta: 1,
+            },
+            new_id,
+        ),
+        (
+            AppCommand::SelectBranchNode {
+                conversation_id: conv_id,
+                message_id: old_reply.id,
+            },
+            old_reply.id,
+        ),
+    ];
+    for (command, expected_leaf) in navigation {
+        handle.send(command).unwrap();
+        recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+            CoreEvent::ConversationLoaded { tree }
+                if tree.conversation().active_leaf == Some(expected_leaf) =>
+            {
+                let live = tree.get(new_id).expect("streaming reply in tree");
+                assert_eq!(live.status, MessageStatus::Streaming);
+                assert_eq!(live.tool_calls[0].approval, ToolApprovalState::Pending);
+                Some(())
+            }
+            CoreEvent::StreamFinished { status, .. } => {
+                panic!("branch navigation ended the stream: {status:?}")
+            }
+            _ => None,
+        })
+        .await;
+    }
+
+    handle
+        .send(AppCommand::ApproveToolCall {
+            conversation_id: conv_id,
+            message_id: new_id,
+            tool_call_id: call_id,
+        })
+        .unwrap();
+    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::StreamFinished {
+            message_id, status, ..
+        } if message_id == new_id => {
+            assert_eq!(status, MessageStatus::Complete);
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+    assert!(
+        store
+            .get_message(new_id)
+            .unwrap()
+            .content
+            .contains("Tool round finished cleanly.")
+    );
+    assert_eq!(
+        store.get_conversation(conv_id).unwrap().active_leaf,
+        Some(old_reply.id)
     );
 
     handle.shutdown();
