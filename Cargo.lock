@@ -7354,6 +7354,7 @@ dependencies = [
  "minisign",
  "rusqlite",
  "serde_json",
+ "sha2 0.11.3",
  "shale-bench",
  "shale-core",
  "shale-mcp",

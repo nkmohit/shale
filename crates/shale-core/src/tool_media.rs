@@ -11,11 +11,9 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
+use crate::image::MAX_IMAGE_BYTES;
 use crate::mcp::ToolCallRecord;
 use crate::mention::{decode_base64, encode_base64};
-
-/// Maximum decoded byte size of a single image, attached or returned by a tool (20 MiB).
-pub const MAX_IMAGE_BYTES: usize = 20 * 1024 * 1024;
 
 /// Maximum pixels in one frame of a tool image.
 ///

@@ -11,6 +11,7 @@ use tokio::sync::Mutex as AsyncMutex;
 
 use super::assistant_stream::{AssistantStreamParams, spawn_assistant_stream};
 use super::image_metadata::clean_message_images;
+use super::images::fit_new_attachments;
 use super::titles::derive_conversation_title;
 use super::tree_cache::reconcile_tree_in_progress_messages;
 use super::*;
@@ -112,6 +113,7 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
 
         let mut user_msg = Message::user(conversation_id, effective_parent, stored_content);
         user_msg.attachments = attachments;
+        fit_new_attachments(&mut user_msg.attachments);
         let user_id = tree.insert_message(user_msg.clone())?;
         store.insert_message(&user_msg)?;
 
@@ -240,6 +242,7 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
             None => store.load_tree(conversation_id)?,
         };
         reconcile_tree_in_progress_messages(&task_state, &mut tree)?;
+        fit_new_attachments(&mut attachments);
         let branched_id = tree.edit_and_branch(target_message_id, new_content, attachments)?;
         let branched_msg = tree.get(branched_id).cloned().ok_or_else(|| {
             shale_store::StoreError::from(shale_core::CoreError::MessageNotFound(branched_id))

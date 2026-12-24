@@ -12,6 +12,7 @@ pub mod error;
 pub mod events;
 pub mod filename;
 pub mod ids;
+pub mod image;
 pub mod markdown;
 pub mod math;
 pub mod mcp;
@@ -66,6 +67,7 @@ pub use ids::{
     ArenaSessionId, AttachmentId, ConversationId, FolderId, MessageId, PresetId, ProviderId,
     ToolCallId, WindowId,
 };
+pub use image::{MAX_IMAGE_BYTES, sniff_image_mime};
 pub use markdown::{
     MarkdownBlock, MarkdownBlockKind, RichBlock, split_frozen_and_tail, split_markdown_blocks,
     split_rich_blocks, split_rich_frozen_and_tail,
@@ -116,9 +118,9 @@ pub use tokens::{
     estimate_message_tokens, estimate_next_turn_budget, estimate_tokens, estimate_turn_cost_usd,
 };
 pub use tool_media::{
-    ImageInfo, MAX_IMAGE_BYTES, MAX_IMAGE_PIXELS, MAX_TOOL_IMAGE_BYTES_PER_MESSAGE,
-    MAX_TOOL_IMAGES_PER_CALL, MAX_TOOL_OUTPUT_PARTS, ToolImage, ToolImageError, ToolOutputPart,
-    decode_untrusted_base64, inspect_image, sniff_audio_mime, trim_tool_images,
+    ImageInfo, MAX_IMAGE_PIXELS, MAX_TOOL_IMAGE_BYTES_PER_MESSAGE, MAX_TOOL_IMAGES_PER_CALL,
+    MAX_TOOL_OUTPUT_PARTS, ToolImage, ToolImageError, ToolOutputPart, decode_untrusted_base64,
+    inspect_image, sniff_audio_mime, trim_tool_images,
 };
 pub use tree::{
     Attachment, AttachmentKind, Conversation, ConversationTree, Folder, InChatMatch, Message,

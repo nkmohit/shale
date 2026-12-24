@@ -547,7 +547,6 @@ async fn gemini_generation_selects_thinking_field_and_unsigned_tool_replay() {
             content: "22C sunny".into(),
             is_error: false,
             structured_content: None,
-        })
             parts: Vec::new(),
         });
         answer.tool_calls.push(call);

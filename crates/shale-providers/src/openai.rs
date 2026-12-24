@@ -246,7 +246,7 @@ impl OpenAiProvider {
             body.insert("stream_options".into(), json!({ "include_usage": true }));
         }
 
-        let messages = serialize_messages(req, tool_images)?;
+        let messages = serialize_messages(req, self.kind, tool_images)?;
         body.insert("messages".into(), Value::Array(messages));
 
         let is_reasoning_family =
@@ -327,6 +327,7 @@ impl Default for OpenAiRequestOptions {
 
 fn serialize_messages(
     req: &ChatRequest,
+    provider: ProviderKind,
     tool_images: &ToolImages,
 ) -> Result<Vec<Value>, ProviderError> {
     let mut out = Vec::new();
@@ -338,7 +339,7 @@ fn serialize_messages(
         match msg.role {
             Role::System | Role::Tool => {}
             Role::User => {
-                out.push(serialize_user_message(msg)?);
+                out.push(serialize_user_message(msg, provider)?);
             }
             Role::Assistant => {
                 if !assistant_has_payload(msg) {
@@ -430,10 +431,10 @@ fn image_part(mime_type: &str, data_base64: &str) -> Value {
     })
 }
 
-fn serialize_user_message(msg: &Message) -> Result<Value, ProviderError> {
+fn serialize_user_message(msg: &Message, provider: ProviderKind) -> Result<Value, ProviderError> {
     let mut images = Vec::new();
     for att in &msg.attachments {
-        if let Some(img) = inline_image(att)? {
+        if let Some(img) = inline_image(att, provider)? {
             images.push(img);
         }
     }

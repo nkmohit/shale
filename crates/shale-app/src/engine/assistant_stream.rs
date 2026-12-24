@@ -17,6 +17,7 @@ use shale_providers::{
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
 use super::image_metadata::clean_history_images;
+use super::images::{fit_history_images, omitted_images_warning};
 use super::knowledge::inject_knowledge_context;
 use super::mcp::{
     PendingWireToolCall, RefusedToolCallParams, ToolRoundContext, execute_round_tool_calls,
@@ -229,29 +230,55 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             return;
         }
 
-        // Images are replayed on every turn, and those stored by older versions or imported
-        // still hold their metadata. The request and the cached tree get the cleaned image, the
-        // stored message does not change. An image that cannot be cleaned is replaced by a note.
+        // Images are replayed on every turn, and this turn may use another provider than
+        // the one they were attached for. Fit them once, before the tool rounds.
         if history.iter().any(|msg| !msg.attachments.is_empty()) {
+            let limits = shale_providers::image_limits(resolved_cfg.kind);
+            let fit_cancel = cancel.clone();
             let task_state = Arc::clone(&state);
-            let cleaned = tokio::task::spawn_blocking(move || {
-                let omitted = clean_history_images(&mut history);
+            let fit_task = tokio::task::spawn_blocking(move || {
+                // Clean first: this also turns the picture, so that fitting finds it upright.
+                let mut omitted = clean_history_images(&mut history);
+                // Fitted pictures must not go in here, their limits belong to one provider.
                 task_state.cache_cleaned_images(conversation_id, &history);
+                omitted.extend(fit_history_images(&mut history, limits, &fit_cancel));
                 (history, omitted)
-            })
-            .await;
-            match cleaned {
-                Ok((cleaned_history, omitted)) => {
-                    history = cleaned_history;
-                    if !suppress_events.load(Ordering::SeqCst) {
-                        state.notify_images_not_sent(&omitted);
+            });
+            // Stop ends the turn at once. The task sees the same token and ends soon after.
+            let fitted = tokio::select! {
+                biased;
+                () = cancel.cancelled() => None,
+                fitted = fit_task => Some(fitted),
+            };
+            let Some(fitted) = fitted.filter(|_| !cancel.is_cancelled()) else {
+                finalize_cancelled(
+                    &state,
+                    &mut assistant_msg,
+                    total_usage,
+                    first_token_ms,
+                    overall_started,
+                    &suppress_events,
+                    &persist_lock,
+                )
+                .await;
+                return;
+            };
+            match fitted {
+                Ok((fitted_history, omitted)) => {
+                    history = fitted_history;
+                    if !omitted.is_empty() && !suppress_events.load(Ordering::SeqCst) {
+                        state.notify(
+                            NotificationLevel::Warning,
+                            "Image Not Sent",
+                            omitted_images_warning(&omitted),
+                        );
                     }
                 }
                 Err(err) => {
                     persist_and_emit_stream_error(
                         &state,
                         &mut assistant_msg,
-                        format!("Could not remove image metadata: {err}"),
+                        format!("Could not prepare image attachments: {err}"),
                         &suppress_events,
                         &persist_lock,
                     )

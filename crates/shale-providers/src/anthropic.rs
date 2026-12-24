@@ -734,7 +734,7 @@ fn image_block(mime_type: &str, data_base64: &str) -> Value {
 fn build_user_blocks(msg: &Message) -> Result<Vec<Value>, ProviderError> {
     let mut blocks = Vec::new();
     for att in &msg.attachments {
-        if let Some(img) = inline_image(att)? {
+        if let Some(img) = inline_image(att, ProviderKind::Anthropic)? {
             blocks.push(image_block(img.mime_type, img.data_base64));
         }
     }

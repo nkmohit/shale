@@ -23,6 +23,8 @@ use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageEncoder as _, ImageFormat, ImageResult, Limits};
 use shale_core::{Attachment, AttachmentKind, Message};
 
+use super::images::{check_decoded_size, jpeg_has_end_marker};
+
 /// Largest decoded pixel buffer accepted, so a small file cannot expand without bound.
 const MAX_DECODED_BYTES: u64 = 512 * 1024 * 1024;
 
@@ -203,9 +205,14 @@ fn bake_orientation(
     format: ImageFormat,
     orientation: Orientation,
 ) -> ImageResult<Option<(Vec<u8>, &'static str)>> {
+    // The decoder fills the missing part of a cut-off JPEG with gray, so turning it would
+    // hide the damage from the check that runs after the cleaning.
+    if format == ImageFormat::Jpeg && !jpeg_has_end_marker(bytes) {
+        return Ok(None);
+    }
     let input = Cursor::new(bytes);
     let decoded = match format {
-        ImageFormat::Jpeg => decode_bounded(JpegDecoder::new(input)?)?,
+        ImageFormat::Jpeg => decode_bounded(format, JpegDecoder::new(input)?)?,
         ImageFormat::Png => {
             // Reading the header already unpacks some chunks, before the size check below.
             let mut limits = Limits::no_limits();
@@ -214,14 +221,14 @@ fn bake_orientation(
             if decoder.is_apng()? {
                 return Ok(None);
             }
-            decode_bounded(decoder)?
+            decode_bounded(format, decoder)?
         }
         _ => {
             let decoder = WebPDecoder::new(input)?;
             if decoder.has_animation() {
                 return Ok(None);
             }
-            decode_bounded(decoder)?
+            decode_bounded(format, decoder)?
         }
     };
     let Some((mut image, icc_profile)) = decoded else {
@@ -258,9 +265,11 @@ fn bake_orientation(
 /// Decodes an image and the color profile that describes the decoded pixels, or returns
 /// `None` when the pixels would need too much memory.
 fn decode_bounded(
+    format: ImageFormat,
     mut decoder: impl ImageDecoder,
 ) -> ImageResult<Option<(DynamicImage, Option<Vec<u8>>)>> {
-    if decoder.total_bytes() > MAX_DECODED_BYTES {
+    let (width, height) = decoder.dimensions();
+    if check_decoded_size(format, width, height, decoder.total_bytes()).is_err() {
         return Ok(None);
     }
     let icc_profile = decoder.icc_profile()?;

@@ -607,6 +607,56 @@ async fn switch_branch_on_cache_miss_waits_for_stream_checkpoint_and_caches_pers
 }
 
 #[test]
+fn ingest_local_file_types_images_by_content_and_shrinks_oversized_ones() {
+    use super::attachments::ingest_local_file;
+
+    let dir = tempfile::tempdir().expect("tempdir");
+    let ingest = |name: &str, bytes: &[u8]| {
+        let path = dir.path().join(name);
+        std::fs::write(&path, bytes).expect("write image");
+        ingest_local_file(&path.to_string_lossy())
+    };
+
+    let mut webp = Vec::new();
+    image::DynamicImage::new_rgb8(4, 4)
+        .write_to(
+            &mut std::io::Cursor::new(&mut webp),
+            image::ImageFormat::WebP,
+        )
+        .expect("encode webp");
+    let att = ingest("photo.jpg", &webp).expect("mislabeled WebP is accepted");
+    assert_eq!(att.mime_type, "image/webp");
+    assert_eq!(att.size_bytes, webp.len() as u64);
+
+    // HEIC photos renamed to .jpg are common and no provider adapter can send them.
+    let err = ingest("renamed.jpg", b"\0\0\0\x18ftypheic").expect_err("not a supported image");
+    assert!(err.contains("not a PNG, JPEG, WebP, or GIF"), "{err}");
+
+    let limits = shale_providers::PORTABLE_IMAGE_LIMITS;
+    let mut seed = 1_u32;
+    let noise = image::RgbImage::from_fn(1_200, 1_100, |_, _| {
+        seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+        let [_, r, g, b] = seed.to_le_bytes();
+        image::Rgb([r, g, b])
+    });
+    let mut png = Vec::new();
+    noise
+        .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+        .expect("encode png");
+    assert!(png.len() > limits.max_bytes);
+    let att = ingest("screenshot.png", &png).expect("oversized image is shrunk");
+    assert!(att.size_bytes <= limits.max_bytes as u64);
+    assert_eq!(att.mime_type, "image/jpeg");
+
+    png.truncate(limits.max_bytes + 1);
+    png[40..].fill(0);
+    for corrupt in [&png[..], &png[..1_000]] {
+        let err = ingest("corrupt.png", corrupt).expect_err("damaged at any size");
+        assert!(err.contains("damaged"), "{err}");
+    }
+}
+
+#[test]
 fn embedding_endpoint_shares_the_key_of_the_provider_it_resolves_to() {
     use super::knowledge::embedding_endpoint_matches_provider as matches;
 
