@@ -26,6 +26,7 @@ use super::knowledge::{
     handle_remove_knowledge_folder, handle_search_knowledge_preview,
     handle_test_knowledge_embeddings, handle_toggle_knowledge_folder,
 };
+use super::library::{LibraryTransfer, dispatch_library_transfer};
 use super::mcp::{
     dispatch_approve_tool_call, dispatch_deny_tool_call, dispatch_set_tool_always_allow,
     handle_delete_mcp_server, handle_save_mcp_server, handle_set_mcp_server_enabled,
@@ -462,6 +463,38 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
                 window_id,
             },
         ),
+        AppCommand::ExportLibrary {
+            window_id,
+            destination,
+            permission,
+        } => dispatch_library_transfer(
+            state,
+            window_id,
+            LibraryTransfer::Export {
+                destination,
+                permission,
+            },
+        ),
+        AppCommand::PreviewLibraryImport { window_id, source } => {
+            dispatch_library_transfer(state, window_id, LibraryTransfer::Preview { source });
+        }
+        AppCommand::ImportLibrary {
+            window_id,
+            source,
+            file,
+            choices,
+        } => dispatch_library_transfer(
+            state,
+            window_id,
+            LibraryTransfer::Import {
+                source,
+                file,
+                choices,
+            },
+        ),
+        AppCommand::StopLibraryTransfer => {
+            state.cancel_background_task(BackgroundTaskKey::LibraryTransfer);
+        }
         AppCommand::ExportArtifact { filename, content } => {
             dispatch_export_artifact(state, filename, content);
         }

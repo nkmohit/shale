@@ -11,8 +11,8 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    ClickEvent, Context, FontWeight, Hsla, InteractiveElement as _, IntoElement,
-    ParentElement as _, Pixels, SharedString, Styled as _, Window, div, prelude::*, px, relative,
+    Context, FontWeight, Hsla, InteractiveElement as _, IntoElement, ParentElement as _, Pixels,
+    SharedString, Styled as _, Window, div, prelude::*, px, relative,
 };
 use shale_core::{
     AppCommand, CostPeriod, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, ExportFormat, ExternalAppKind,
@@ -5594,6 +5594,7 @@ impl ShaleRootView {
             .child(knowledge_card)
             .child(migration_cards)
             .child(export_card)
+            .child(self.render_library_card(cx))
     }
 }
 

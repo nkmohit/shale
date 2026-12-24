@@ -18,6 +18,7 @@ pub mod import_chatgpt;
 pub mod importers;
 pub mod integrity;
 pub mod knowledge;
+mod library;
 pub mod migrations;
 pub mod pdf;
 mod profile;
@@ -54,6 +55,10 @@ pub use knowledge::{
     chunk_document, cosine_similarity_f32_le, cosine_similarity_quantized, embed_text,
     encode_semantic_vector, extract_pdf_text, format_cited_context, normalize_f32_vector,
     quantize_embedding,
+};
+pub use library::{
+    LIBRARY_FORMAT, LIBRARY_VERSION, LibraryExportOutcome, LibraryImportOutcome,
+    LibraryImportPreview,
 };
 pub use relocate::{
     DefaultDatabase, DefaultDatabaseStatus, PreparedDatabase, is_windows_network_path,

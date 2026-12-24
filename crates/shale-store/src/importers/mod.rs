@@ -39,6 +39,7 @@ use shale_core::ConversationTree;
 use crate::db::Store;
 use crate::error::{StoreError, StoreResult};
 use crate::import_chatgpt::import_chatgpt_in_tx;
+use crate::library::refuse_library_file;
 
 use chatbox::parse_chatbox;
 use cherry::parse_cherry_studio;
@@ -49,8 +50,10 @@ use markdown::parse_markdown;
 pub(crate) use markdown::update_fence_state;
 use materialize::materialize_conversation;
 use openwebui::parse_open_webui;
-use persist::{PersistNotes, persist_tree_tx};
+pub(crate) use persist::{PersistNotes, persist_tree_tx, quoted_title};
 use shale::parse_shale_json;
+
+pub(crate) use types::MAX_SHALE_JSON_STRUCTURE;
 
 pub use detect::detect_import_format;
 pub use types::{
@@ -126,6 +129,7 @@ pub fn import_auto<'a>(
                 File::open(path)?
                     .take(2 * FORMAT_SNIFF_PREFIX_BYTES as u64)
                     .read_to_end(&mut start)?;
+                refuse_library_file(&start)?;
                 byte_limit_for(&start, &options)
             } else {
                 max_bytes
@@ -254,10 +258,17 @@ fn read_more_bounded<R: Read>(
 ///
 /// The imported messages are already saved and searchable, and the next import tries
 /// again, so a failure here must not be reported as a failed import.
-fn optimize_search_index(store: &Store) {
+pub(crate) fn optimize_search_index(store: &Store) {
     if let Err(err) = store.optimize_fts() {
         tracing::warn!(error = %err, "could not optimize the search index after an import");
     }
+}
+
+/// Checks one part of a Shale file before it is parsed and returns the weight of its
+/// structure, or the reason why it is refused.
+pub(crate) fn check_shale_json_limits(json: &[u8]) -> Result<usize, String> {
+    // `serde_json` stops one level before `MAX_IMPORT_JSON_DEPTH`.
+    check_json_limits(json, &JsonLimits::shale_json(MAX_IMPORT_JSON_DEPTH - 1))
 }
 
 /// Returns the reason why a Shale JSON export could not be imported again, if any.
@@ -267,9 +278,7 @@ pub(crate) fn shale_json_import_obstacle(json: &str, message_count: usize) -> Op
             "it has more than the maximum of {MAX_IMPORT_MESSAGES} messages"
         ));
     }
-    // `serde_json` stops one level before `MAX_IMPORT_JSON_DEPTH`.
-    let limits = JsonLimits::shale_json(MAX_IMPORT_JSON_DEPTH - 1);
-    check_json_limits(json.as_bytes(), &limits).err()
+    check_shale_json_limits(json.as_bytes()).err()
 }
 
 fn import_directory(

@@ -1,6 +1,6 @@
 //! Arena session persistence.
 
-use rusqlite::{OptionalExtension, Row, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
 use shale_core::{ArenaSession, ArenaSessionId, CoreError};
 
 use crate::db::Store;
@@ -99,6 +99,43 @@ impl Store {
             )? > 0)
         })
     }
+}
+
+/// Calls `visit` for every arena session, oldest first, with one in memory at a time. A
+/// damaged row is passed on as an error, so that `visit` can skip it.
+pub(crate) fn visit_arena_sessions(
+    conn: &Connection,
+    mut visit: impl FnMut(StoreResult<ArenaSession>) -> StoreResult<()>,
+) -> StoreResult<()> {
+    let mut statement = conn.prepare(
+        "SELECT id, prompt, columns_json, winner, created_at FROM arena_sessions
+         ORDER BY created_at, id",
+    )?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        visit(arena_from_row(arena_row(row)?))?;
+    }
+    Ok(())
+}
+
+/// Inserts an arena session. Returns `false` if its id is stored already.
+pub(crate) fn insert_arena_session_tx(
+    conn: &Connection,
+    session: &ArenaSession,
+) -> StoreResult<bool> {
+    let inserted = conn
+        .prepare_cached(
+            "INSERT INTO arena_sessions (id, prompt, columns_json, winner, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5) ON CONFLICT(id) DO NOTHING",
+        )?
+        .execute(params![
+            session.id.to_string(),
+            session.prompt,
+            serde_json::to_string(&session.columns)?,
+            session.winner.map(|w| w as i64),
+            to_micros(session.created_at),
+        ])?;
+    Ok(inserted > 0)
 }
 
 type ArenaRow = (String, String, String, Option<i64>, i64);

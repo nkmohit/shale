@@ -24,13 +24,14 @@ use crate::error::{StoreError, StoreResult};
 pub use conversations::DeletedUsageEntry;
 pub use mcp::{McpServerImport, mcp_env_account, mcp_header_account, mcp_url_query_account};
 
+pub(crate) use arena::{insert_arena_session_tx, visit_arena_sessions};
 pub(crate) use conversations::{
     advance_conversation_tx, conversation_exists_tx, extend_active_branch_tx,
-    insert_conversation_tx,
+    insert_conversation_tx, load_conversation,
 };
-pub(crate) use messages::insert_message_tx;
+pub(crate) use messages::{insert_message_tx, visit_messages};
 pub(crate) use presets::upsert_preset_tx;
-pub(crate) use prompts::upsert_prompt_template_tx;
+pub(crate) use prompts::{decode_prompt_template_row, upsert_prompt_template_tx};
 pub(crate) use providers::upsert_provider_config_tx;
 pub(crate) use settings::{get_setting_tx, set_setting_tx};
 
@@ -102,7 +103,7 @@ pub(super) fn opt_to_json<T: Serialize>(v: &Option<T>) -> StoreResult<Option<Str
 // Shared transaction helpers
 // ---------------------------------------------------------------------------
 
-pub(super) fn next_sort(conn: &Connection, table: &'static str) -> StoreResult<i64> {
+pub(crate) fn next_sort(conn: &Connection, table: &'static str) -> StoreResult<i64> {
     let sql = format!("SELECT COALESCE(MAX(sort_order), -1) + 1 FROM {table}");
     Ok(conn.query_row(&sql, [], |r| r.get(0))?)
 }

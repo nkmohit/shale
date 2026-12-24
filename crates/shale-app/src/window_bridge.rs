@@ -34,9 +34,8 @@ fn should_deliver_event_to_window(event: &CoreEvent, target_window_id: WindowId)
     match event {
         CoreEvent::SearchResults { window_id, .. }
         | CoreEvent::SaveDestinationChecked { window_id, .. }
-        | CoreEvent::ExportNeedsReplaceConfirmation { window_id, .. } => {
-            *window_id == target_window_id
-        }
+        | CoreEvent::ExportNeedsReplaceConfirmation { window_id, .. }
+        | CoreEvent::LibraryTransferUpdated { window_id, .. } => *window_id == target_window_id,
         _ => true,
     }
 }

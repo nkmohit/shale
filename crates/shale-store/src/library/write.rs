@@ -1,0 +1,238 @@
+//! Writes a library file from one state of the database, holding one message at a time.
+
+use std::fs::File;
+use std::io::{BufWriter, Seek as _, SeekFrom, Write as _};
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use chrono::Utc;
+use rusqlite::Connection;
+use shale_core::ConversationId;
+use shale_core::library::LibraryCounts;
+
+use crate::error::{StoreError, StoreResult};
+use crate::export::redact_private_details;
+use crate::importers::quoted_title;
+use crate::repo::{load_conversation, visit_arena_sessions, visit_messages};
+
+use super::format::{
+    ChatSize, Header, LIBRARY_FORMAT, LIBRARY_VERSION, LibraryProvider, LibraryServer,
+    LibrarySettings, Record, check_line,
+};
+use super::portable::{portable_provider_address, portable_transport};
+use super::reason_of;
+use super::rows::LibraryRows;
+
+/// What a finished export contains.
+pub(super) struct Written {
+    pub(super) bytes: u64,
+    pub(super) contents: LibraryCounts,
+    pub(super) left_out: Vec<String>,
+}
+
+struct LibraryWriter<'a> {
+    output: BufWriter<&'a mut File>,
+    line: Vec<u8>,
+    bytes: u64,
+    contents: LibraryCounts,
+    cancel: &'a AtomicBool,
+}
+
+impl LibraryWriter<'_> {
+    /// Writes one record and returns its size and structure. A record that the reader
+    /// would refuse is not written, and the error is [`StoreError::Import`].
+    fn write(&mut self, record: &Record) -> StoreResult<(usize, usize)> {
+        if self.cancel.load(Ordering::Acquire) {
+            return Err(StoreError::Stopped);
+        }
+        self.line.clear();
+        self.line.shrink_to(1024 * 1024);
+        serde_json::to_writer(&mut self.line, record)?;
+        let structure = check_line(&self.line).map_err(StoreError::Import)?;
+        record
+            .check_size(self.line.len())
+            .map_err(StoreError::Import)?;
+        record.count_into(&mut self.contents)?;
+        self.write_line()?;
+        Ok((self.line.len() - 1, structure))
+    }
+
+    fn write_line(&mut self) -> StoreResult<()> {
+        self.line.push(b'\n');
+        self.output.write_all(&self.line)?;
+        self.bytes += self.line.len() as u64;
+        Ok(())
+    }
+
+    /// Removes everything that was written after `bytes`.
+    fn rewind(&mut self, bytes: u64, contents: LibraryCounts) -> StoreResult<()> {
+        self.output.flush()?;
+        let file = self.output.get_mut();
+        file.set_len(bytes)?;
+        file.seek(SeekFrom::Start(bytes))?;
+        self.bytes = bytes;
+        self.contents = contents;
+        Ok(())
+    }
+}
+
+/// Whether `error` is about one item, so that the others can still be exported.
+fn concerns_one_item(error: &StoreError) -> bool {
+    matches!(
+        error,
+        StoreError::Import(_)
+            | StoreError::Corrupt { .. }
+            | StoreError::Core(_)
+            | StoreError::Json(_)
+    )
+}
+
+pub(super) fn write_library(
+    conn: &Connection,
+    file: &mut File,
+    cancel: &AtomicBool,
+) -> StoreResult<Written> {
+    let mut writer = LibraryWriter {
+        output: BufWriter::with_capacity(256 * 1024, file),
+        line: Vec::new(),
+        bytes: 0,
+        contents: LibraryCounts::default(),
+        cancel,
+    };
+    serde_json::to_writer(
+        &mut writer.line,
+        &Header {
+            format: LIBRARY_FORMAT,
+            version: LIBRARY_VERSION,
+            created_at: Utc::now(),
+        },
+    )?;
+    writer.write_line()?;
+
+    let mut left_out = Vec::new();
+    write_configuration(conn, &mut writer, &mut left_out)?;
+
+    let mut statement =
+        conn.prepare("SELECT id, title FROM conversations ORDER BY created_at, id")?;
+    let mut chats = statement.query([])?;
+    while let Some(chat) = chats.next()? {
+        let id: String = chat.get(0)?;
+        let (bytes, contents) = (writer.bytes, writer.contents);
+        match write_chat(conn, &mut writer, &id) {
+            Ok(()) => {}
+            Err(error) if concerns_one_item(&error) => {
+                writer.rewind(bytes, contents)?;
+                let title: String = chat.get(1).unwrap_or_default();
+                left_out.push(format!(
+                    "Chat {}: {}",
+                    quoted_title(&title),
+                    reason_of(&error)
+                ));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+
+    visit_arena_sessions(conn, |run| {
+        let written = run.and_then(|run| writer.write(&Record::ArenaRun(run)).map(|_| ()));
+        match written {
+            Err(error) if concerns_one_item(&error) => {
+                left_out.push(format!("An Arena run: {}", reason_of(&error)));
+                Ok(())
+            }
+            other => other,
+        }
+    })?;
+
+    let contents = writer.contents;
+    writer.write(&Record::End(contents))?;
+    writer.output.flush()?;
+    Ok(Written {
+        bytes: writer.bytes,
+        contents,
+        left_out,
+    })
+}
+
+fn write_chat(conn: &Connection, writer: &mut LibraryWriter<'_>, id: &str) -> StoreResult<()> {
+    let id: ConversationId = id
+        .parse()
+        .map_err(|err| StoreError::corrupt("conversation id", err))?;
+    let conversation = load_conversation(conn, id)?;
+    writer.write(&Record::Chat(conversation))?;
+    let mut size = ChatSize::default();
+    visit_messages(conn, id, |message| {
+        let message = redact_private_details(&message).into_owned();
+        let (bytes, structure) = writer.write(&Record::Message(Box::new(message)))?;
+        size.add_message(bytes, structure)
+            .map_err(StoreError::Import)
+    })
+}
+
+fn write_configuration(
+    conn: &Connection,
+    writer: &mut LibraryWriter<'_>,
+    left_out: &mut Vec<String>,
+) -> StoreResult<()> {
+    let rows = LibraryRows::load(conn)?;
+    left_out.extend(
+        rows.unreadable
+            .iter()
+            .map(|kind| format!("A {kind}: its data is damaged")),
+    );
+    let mut write = |name: &str, record: Record| match writer.write(&record) {
+        Err(error) if concerns_one_item(&error) => {
+            left_out.push(format!("{}: {}", quoted_title(name), reason_of(&error)));
+            Ok(())
+        }
+        other => other.map(|_| ()),
+    };
+    for folder in rows.folders {
+        write(&folder.name.clone(), Record::Folder(folder))?;
+    }
+    let mut without_address = Vec::new();
+    for server in rows.servers {
+        match portable_transport(&server.transport) {
+            Some(transport) => write(
+                &server.name.clone(),
+                Record::McpServer(LibraryServer {
+                    transport,
+                    ..server
+                }),
+            )?,
+            None => without_address.push(format!("MCP server {}", quoted_title(&server.name))),
+        }
+    }
+    for preset in rows.presets {
+        write(&preset.name.clone(), Record::Preset(Box::new(preset)))?;
+    }
+    for prompt in rows.prompts {
+        write(&prompt.title.clone(), Record::Prompt(prompt))?;
+    }
+    for provider in rows.providers {
+        match portable_provider_address(&provider.base_url) {
+            Some(base_url) => write(
+                &provider.display_name.clone(),
+                Record::Provider(LibraryProvider {
+                    base_url,
+                    ..provider
+                }),
+            )?,
+            None => {
+                without_address.push(format!("Provider {}", quoted_title(&provider.display_name)));
+            }
+        }
+    }
+    for folder in rows.knowledge_folders {
+        write(&folder.name.clone(), Record::KnowledgeFolder(folder))?;
+    }
+    if let Some(preferences) = rows.preferences {
+        let settings = LibrarySettings::from_preferences(&preferences);
+        write("Settings", Record::Settings(Box::new(settings)))?;
+    }
+    left_out.extend(
+        without_address
+            .into_iter()
+            .map(|item| format!("{item}: its address is not a valid http(s) address")),
+    );
+    Ok(())
+}

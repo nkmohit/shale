@@ -285,7 +285,7 @@ pub enum PermittedWrite {
 /// Looks which file exists at `path` right now, or returns `None` if there is nothing.
 ///
 /// A symbolic link or non-regular file is an error, because Shale never writes over one.
-fn identify_file(path: &Path) -> std::io::Result<Option<FileIdentity>> {
+pub(crate) fn identify_file(path: &Path) -> std::io::Result<Option<FileIdentity>> {
     let meta = match std::fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
@@ -358,10 +358,23 @@ pub fn write_permitted_file(
     contents: &[u8],
     permission: &SavePermission,
 ) -> StoreResult<PermittedWrite> {
-    let path = path.as_ref();
+    write_permitted_file_with(path.as_ref(), permission, |file| {
+        Ok(file.write_all(contents)?)
+    })
+}
+
+/// Like [`write_permitted_file`], for contents that `write` produces piece by piece.
+///
+/// `write` runs at most once. If it fails, the unfinished file is deleted.
+pub(crate) fn write_permitted_file_with(
+    path: &Path,
+    permission: &SavePermission,
+    write: impl FnOnce(&mut std::fs::File) -> StoreResult<()>,
+) -> StoreResult<PermittedWrite> {
     let may_replace = match permission {
         SavePermission::KeepBoth => {
-            return write_private_file_unique(path, contents).map(PermittedWrite::Written);
+            let tmp = write_private_temp_sibling(path, write)?;
+            return persist_unique(tmp, path).map(PermittedWrite::Written);
         }
         SavePermission::Replace(agreed) => Some(agreed),
         SavePermission::CreateOnly => None,
@@ -372,7 +385,7 @@ pub fn write_permitted_file(
     {
         return Ok(PermittedWrite::Taken(existing));
     }
-    let mut tmp = write_private_temp_sibling(path, contents)?;
+    let mut tmp = write_private_temp_sibling(path, write)?;
 
     let _replacing = REPLACING_FILE
         .lock()
@@ -414,8 +427,12 @@ const MAX_FILE_NAME_BYTES: usize = 255;
 /// briefly holds the name. `persist_over_placeholder` lists these cases.
 pub fn write_private_file_unique(path: impl AsRef<Path>, contents: &[u8]) -> StoreResult<PathBuf> {
     let path = path.as_ref();
-    let mut tmp = write_private_temp_sibling(path, contents)?;
+    let tmp = write_private_temp_sibling(path, |file| Ok(file.write_all(contents)?))?;
+    persist_unique(tmp, path)
+}
 
+/// Gives a finished temporary file the name `path`, or the next free numbered name.
+fn persist_unique(mut tmp: TempFileGuard, path: &Path) -> StoreResult<PathBuf> {
     for number in 1..=MAX_NUMBERED_NAME {
         let candidate = if number == 1 {
             path.to_path_buf()
@@ -541,8 +558,11 @@ impl Drop for TempFileGuard {
 }
 
 /// Checks the export destination `path`, creates its folder if needed, and writes
-/// `contents` to a new private temporary file next to it.
-fn write_private_temp_sibling(path: &Path, contents: &[u8]) -> StoreResult<TempFileGuard> {
+/// the contents to a new private temporary file next to it.
+fn write_private_temp_sibling(
+    path: &Path,
+    write: impl FnOnce(&mut std::fs::File) -> StoreResult<()>,
+) -> StoreResult<TempFileGuard> {
     let file_name = path.file_name().ok_or_else(|| {
         StoreError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -612,7 +632,7 @@ fn write_private_temp_sibling(path: &Path, contents: &[u8]) -> StoreResult<TempF
         use std::os::unix::fs::PermissionsExt;
         file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
-    file.write_all(contents)?;
+    write(&mut file)?;
     flush_or_fall_back(&file, file.sync_all())?;
     Ok(guard)
 }
@@ -830,7 +850,7 @@ const LOCAL_PRIVATE_TEXT_FLAG: &str = "seed.local_private_text.v2";
 /// Name under which the built-in local preset ships.
 const LOCAL_PRIVATE_PRESET_NAME: &str = "Local Private";
 /// Setting that holds the saved `AppPreferences`, including the active system prompt.
-const PREFERENCES_SETTING_KEY: &str = "ui.preferences.v1";
+pub(crate) const PREFERENCES_SETTING_KEY: &str = "ui.preferences.v1";
 /// "Local Private" text seeded by earlier versions. It promised offline use, which
 /// is wrong while web search is on.
 const OLD_LOCAL_PRIVATE_DESCRIPTION: &str =
@@ -1203,6 +1223,7 @@ fn correct_local_private_text(tx: &rusqlite::Transaction<'_>) -> StoreResult<()>
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write as _;
     use std::sync::{Arc, mpsc};
     use std::thread;
     use std::time::Duration;
@@ -1377,7 +1398,8 @@ mod tests {
             std::fs::create_dir(&folder).unwrap();
             let free = dir.path().join("notes (3).md");
 
-            let mut tmp = write_private_temp_sibling(&free, b"export").unwrap();
+            let mut tmp =
+                write_private_temp_sibling(&free, |file| Ok(file.write_all(b"export")?)).unwrap();
             let tmp_path = tmp.path.clone();
             let mut persist = |destination: &std::path::Path| {
                 if use_placeholder {

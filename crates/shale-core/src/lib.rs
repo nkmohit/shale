@@ -12,6 +12,7 @@ pub mod error;
 pub mod events;
 pub mod filename;
 pub mod ids;
+pub mod library;
 pub mod markdown;
 pub mod math;
 pub mod mcp;

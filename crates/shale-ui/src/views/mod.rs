@@ -6,6 +6,7 @@ mod artifact_pane;
 mod composer;
 mod empty_state;
 mod inspector;
+mod library;
 pub mod overlays;
 mod quick_ask;
 pub mod rich_blocks;
@@ -188,6 +189,7 @@ pub struct ShaleRootView {
     /// They are asked one by one, because GPUI's own prompt, used where the system has none,
     /// drops the previous question when another one opens.
     export_questions: std::collections::VecDeque<ExportQuestion>,
+    library_panel: library::LibraryPanel,
     pub(crate) monthly_budget_input: Entity<InputState>,
     pub(crate) editing_preset_id: Option<PresetId>,
     pub(crate) new_preset_name_input: Entity<InputState>,
@@ -1021,6 +1023,7 @@ impl ShaleRootView {
             last_export_click: None,
             last_save_request: 0,
             export_questions: std::collections::VecDeque::new(),
+            library_panel: library::LibraryPanel::default(),
             monthly_budget_input,
             editing_preset_id: None,
             new_preset_name_input,
@@ -1133,6 +1136,12 @@ impl ShaleRootView {
                 if self.export_questions.len() == 1 {
                     self.ask_before_replacing_export(window, cx);
                 }
+            }
+            return;
+        }
+        if let CoreEvent::LibraryTransferUpdated { window_id, update } = event {
+            if window_id == self.state.window_id {
+                self.apply_library_update(*update, cx);
             }
             return;
         }

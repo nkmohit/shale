@@ -5,6 +5,7 @@ use serde_json::Value;
 
 use crate::error::{StoreError, StoreResult};
 use crate::export::EXPORT_FORMAT;
+use crate::library::refuse_library_file;
 
 use super::common::{strip_utf8_bom, trim_leading_ws};
 use super::markdown::{parse_markdown_turn_header, update_fence_state};
@@ -20,6 +21,8 @@ pub fn detect_import_format(bytes: &[u8]) -> StoreResult<ImportSourceFormat> {
     if trimmed.is_empty() {
         return Err(StoreError::Import("import input is empty".to_owned()));
     }
+
+    refuse_library_file(trimmed)?;
 
     let prefix_len = trimmed.len().min(FORMAT_SNIFF_PREFIX_BYTES);
     let prefix_bytes = &trimmed[..prefix_len];

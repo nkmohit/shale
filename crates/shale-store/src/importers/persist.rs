@@ -18,14 +18,14 @@ use super::types::{ImportReport, ImportSourceFormat};
 /// What happened to entries that were not simply added, counted so that the user gets
 /// one line for each kind instead of one for each entry.
 #[derive(Default)]
-pub(super) struct PersistNotes {
-    already_stored: u64,
+pub(crate) struct PersistNotes {
+    pub(crate) already_stored: u64,
     cancelled: u64,
     differing: u64,
 }
 
 impl PersistNotes {
-    pub(super) fn add_to(&self, report: &mut ImportReport) {
+    pub(crate) fn add_to(&self, report: &mut ImportReport) {
         let counted = |count: u64, one: &str, many: &str| {
             format!("{count} {}", if count == 1 { one } else { many })
         };
@@ -53,7 +53,7 @@ impl PersistNotes {
 }
 
 /// Conversation title for a warning, shortened because a file can hold any length.
-pub(super) fn quoted_title(full_title: &str) -> String {
+pub(crate) fn quoted_title(full_title: &str) -> String {
     const MAX_TITLE_CHARS: usize = 60;
     let mut title: String = full_title.chars().take(MAX_TITLE_CHARS).collect();
     if full_title.chars().nth(MAX_TITLE_CHARS).is_some() {
@@ -62,7 +62,7 @@ pub(super) fn quoted_title(full_title: &str) -> String {
     format!("\"{title}\"")
 }
 
-pub(super) fn persist_tree_tx(
+pub(crate) fn persist_tree_tx(
     tx: &rusqlite::Transaction<'_>,
     format: ImportSourceFormat,
     mut tree: ConversationTree,

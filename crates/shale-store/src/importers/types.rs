@@ -25,7 +25,7 @@ pub const MAX_SHALE_JSON_IMPORT_BYTES: usize = 1024 * 1024 * 1024;
 /// up to a hundred times its size in memory, so the byte limit alone does not
 /// protect against it. This many values need at most about 1.5 GiB, while a plain
 /// message counts around 40, so [`MAX_IMPORT_MESSAGES`] of them still fit.
-pub(super) const MAX_SHALE_JSON_STRUCTURE: usize = 10_000_000;
+pub(crate) const MAX_SHALE_JSON_STRUCTURE: usize = 10_000_000;
 
 /// Upper bound on one string in a Shale JSON export (64 MiB).
 ///
@@ -175,7 +175,7 @@ pub struct ImportReport {
 }
 
 impl ImportReport {
-    pub(super) fn new(format: ImportSourceFormat) -> Self {
+    pub(crate) fn new(format: ImportSourceFormat) -> Self {
         Self {
             format,
             conversations_imported: 0,

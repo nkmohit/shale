@@ -15,6 +15,7 @@ use crate::context_budget::SpendScope;
 use crate::ids::{
     ArenaSessionId, ConversationId, FolderId, MessageId, PresetId, ProviderId, ToolCallId, WindowId,
 };
+use crate::library::{LibraryImportChoices, LibraryTransferUpdate};
 use crate::mcp::{
     McpServerConfig, McpServerStatus, McpToolSpec, ToolCallRecord, parse_scoped_tool_key,
 };
@@ -819,6 +820,30 @@ pub enum AppCommand {
         destination: PathBuf,
         permission: SavePermission,
     },
+    /// Writes the whole library to the file that the user chose in a save dialog.
+    ///
+    /// Replaces only the file that `permission` names. The engine answers this command and
+    /// the next two with [`CoreEvent::LibraryTransferUpdated`], and runs one at a time.
+    ExportLibrary {
+        window_id: WindowId,
+        destination: PathBuf,
+        permission: SavePermission,
+    },
+    /// Reads a library file and reports what an import would do, without changing anything.
+    PreviewLibraryImport {
+        window_id: WindowId,
+        source: PathBuf,
+    },
+    /// Imports the library file that a preview has read, all or nothing.
+    ImportLibrary {
+        window_id: WindowId,
+        source: PathBuf,
+        /// The file from the preview. Any other file is refused.
+        file: FileIdentity,
+        choices: LibraryImportChoices,
+    },
+    /// Stops the running library export, preview or import. Nothing of it is kept.
+    StopLibraryTransfer,
     /// Exports an artifact revision's raw content to a file on disk off the UI thread.
     ///
     /// Never replaces an existing file: a taken name gets a number instead.
@@ -1185,6 +1210,12 @@ pub enum CoreEvent {
         destination: PathBuf,
         /// The file that the question is about. The answer covers no other file.
         existing: FileIdentity,
+    },
+    /// A library export, preview or import has ended or needs an answer. Meant for the
+    /// window that asked for it only.
+    LibraryTransferUpdated {
+        window_id: WindowId,
+        update: Box<LibraryTransferUpdate>,
     },
     /// User-facing status toast notification.
     Notification {

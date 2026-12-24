@@ -209,6 +209,8 @@ pub(super) enum BackgroundTaskKey {
     ImportChatGpt,
     ImportAuto,
     ExportConversation(ConversationId),
+    /// Export, preview and import of the library, which exclude each other.
+    LibraryTransfer,
     ExportArtifact(u64),
     RefreshModels {
         provider_id: Option<ProviderId>,
@@ -412,6 +414,15 @@ impl EngineState {
         self.active_background_task_count
             .store(reg.tasks.len(), Ordering::SeqCst);
         true
+    }
+
+    /// Asks a running task to stop. The task itself decides when that is possible.
+    pub(super) fn cancel_background_task(&self, key: BackgroundTaskKey) {
+        if let Ok(reg) = self.background_tasks.lock()
+            && let Some(task) = reg.tasks.get(&key)
+        {
+            task.cancel.cancel();
+        }
     }
 
     pub(super) fn finish_background_task(&self, key: BackgroundTaskKey, generation: u64) {

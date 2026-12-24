@@ -184,7 +184,10 @@ fn build_conversation_summary(row: RawConversationSummaryRow) -> StoreResult<Con
     })
 }
 
-fn load_conversation(conn: &Connection, id: ConversationId) -> StoreResult<Conversation> {
+pub(crate) fn load_conversation(
+    conn: &Connection,
+    id: ConversationId,
+) -> StoreResult<Conversation> {
     let sql = format!("SELECT {CONVERSATION_COLUMNS} FROM conversations WHERE id = ?1");
     conn.query_row(&sql, params![id.to_string()], ConversationRow::read)
         .optional()?

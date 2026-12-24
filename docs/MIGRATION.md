@@ -237,4 +237,34 @@ After moving your keys, history, MCP servers, and folders into Shale, run throug
 4. **Test an MCP approval card**: Enable one server in **Settings → MCP Servers**, ask a question that triggers a tool call, and verify the inline **Pending** approval card displays the full JSON arguments before execution.
 5. **Confirm portable backups**: Open **Settings → Data → Export Active Thread** to export any thread as clean **Markdown** (**Export Markdown**, active branch with branch labels; hidden `<!-- shale:… -->` comments mark where each message starts and ends, so keep them if you plan to import the file again) or lossless **JSON** (**Export JSON**, `shale.conversation` v1 preserving the entire branch tree; local attachment paths are left out and `@url` addresses are reduced to their host), with an optional custom destination path (type it or click **Browse…**; a destination chosen with **Browse…** is used for one export and then cleared).
    To carry a thread between two profiles or machines, export it as JSON and import the file under **Universal Chat Import**. Importing a newer export of the same thread adds the messages that are missing and keeps everything already there, including your local title. A JSON export can be up to 1 GiB, with attachments embedded; larger threads are refused at export time. A reply that was still being generated when the file was exported is imported as cancelled, and it keeps its partial text even if you later import an export with the finished reply. The import summary says how many replies were cut off this way and gives the first reasons why threads were skipped.
+   To move everything at once, use a library file (next section).
 6. **Optional isolated profiles**: Launch Shale against a separate database file at any time with `shale --db /path/to/work.db` (or `shale --db :memory:` for ephemeral testing). On macOS and Linux Shale gives the database files mode `0600`, so other users cannot read them unless, on macOS, the folder passes on access control list (ACL) entries that allow it. Shale does not change the permissions of an existing folder that you choose. Choose a folder that only you can write to: anyone else who can write there could delete or replace the database, and Shale warns you at startup if the folder's mode allows that.
+
+---
+
+## Moving the whole library
+
+**Settings → Data → Whole Library** writes everything into one file and brings it into another profile or computer (`AppCommand::ExportLibrary`, `AppCommand::ImportLibrary`).
+
+**In the file:** all chats with every branch, their folders and embedded attachments, Arena runs, presets, prompts, the names and addresses of providers, MCP servers, the names and locations of knowledge folders, and the display, budget and knowledge settings. Anyone who has the file can read them. On macOS and Linux only your user can open the file (mode `0600`). On Windows it gets the permissions of the folder you save it in.
+
+**Not in the file:**
+
+- API keys and tokens, and the values of variables, headers and URL queries. A key that somebody typed into a chat, a preset or a prompt is part of that text and stays in it.
+- Most arguments of MCP servers. Shale keeps the names of options and of the package that a launcher such as `npx`, `uvx` or `docker` runs. Everything else becomes `[REDACTED]`, because a token looks like any other word. A program path is reduced to its file name, and unknown parts of an address are replaced.
+- "Always allow" permissions, the global shortcut, the web search service, imported themes, the search index, and the files in knowledge folders. Only the location of a knowledge folder is included, so that you can set it up again.
+
+**Importing** first shows what will be added, what is here already and what differs. Nothing changes until you click **Import**.
+
+- Chats return to their folders. A folder of the same name is used if there is one. Chats that are here already gain only the messages they lack, and importing the same file again adds nothing.
+- A preset, a prompt or a setting that differs here is replaced only if you turn that on. Providers and MCP servers that exist here are never replaced, because their stored keys would then go to an address or program that the file chose.
+- New MCP servers and providers are added turned off. Enter their keys and arguments before you turn them on.
+- Shale asks you to choose each knowledge folder again. It never uses the path in the file by itself.
+- An import is saved all or nothing. If it fails or you click **Stop**, nothing has changed. While it is being saved, other changes wait.
+- A file from a newer version of Shale is refused with a message that asks you to update.
+
+A chat can have up to 200,000 messages and 1 GiB, and a message 256 MiB. A chat above that is left out, and the export names it.
+
+**This is not a backup of the database.** A copy of `shale.db` restores exactly one state of one profile and replaces what is there, including permissions, indexes and every setting. A library file is made for moving: it leaves out what belongs to one computer, is added to what is there, and can be read by later versions of Shale. Neither one contains the keys in your OS keychain.
+
+The file (`.shalelibrary`) is text with one JSON object per line. The first line is `{"format":"shale.library","version":1,…}`, each following line is `{"type":…,"data":…}`, and the last one has the type `end` with the number of items.

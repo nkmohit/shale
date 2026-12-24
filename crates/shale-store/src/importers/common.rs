@@ -60,11 +60,14 @@ pub(super) fn check_json_depth(bytes: &[u8], max_depth: usize) -> StoreResult<()
         max_structure: usize::MAX,
         max_string_bytes: usize::MAX,
     };
-    check_json_limits(bytes, &limits).map_err(StoreError::Import)
+    check_json_limits(bytes, &limits)
+        .map(|_| ())
+        .map_err(StoreError::Import)
 }
 
-/// Scans raw JSON without allocating and returns the reason if it exceeds `limits`.
-pub(super) fn check_json_limits(bytes: &[u8], limits: &JsonLimits) -> Result<(), String> {
+/// Scans raw JSON without allocating and returns the weight of its structure, or the
+/// reason if it exceeds `limits`.
+pub(super) fn check_json_limits(bytes: &[u8], limits: &JsonLimits) -> Result<usize, String> {
     let max_depth = limits.max_depth;
     let mut in_string = false;
     let mut escaped = false;
@@ -116,7 +119,7 @@ pub(super) fn check_json_limits(bytes: &[u8], limits: &JsonLimits) -> Result<(),
             );
         }
     }
-    Ok(())
+    Ok(structure)
 }
 
 // ---------------------------------------------------------------------------
