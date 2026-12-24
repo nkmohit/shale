@@ -562,6 +562,48 @@ fn deb_and_rpm_install_the_same_files() {
     );
 }
 
+/// Shale starts these programs for voice on Linux. A package must bring in each of them, and the
+/// Flatpak, which cannot, must say so.
+#[test]
+fn linux_packages_recommend_the_programs_that_voice_starts() {
+    let backend = read_repo_normalized("crates/shale-app/src/voice/linux.rs");
+    let manifest = read_repo_normalized("crates/shale-app/Cargo.toml");
+    let deb = manifest
+        .lines()
+        .find(|line| line.starts_with("recommends = "))
+        .expect("deb recommendations");
+    let (_, rpm) = manifest
+        .split_once("[package.metadata.generate-rpm.recommends]")
+        .expect("rpm recommendations");
+    for (program, deb_package) in [
+        ("parecord", "pulseaudio-utils"),
+        ("paplay", "pulseaudio-utils"),
+        ("spd-say", "speech-dispatcher"),
+    ] {
+        assert!(backend.contains(&format!("\"{program}\"")), "{program}");
+        assert!(deb.contains(deb_package), "{deb_package}");
+        assert!(
+            rpm.contains(&format!("\"/usr/bin/{program}\" = \"*\"")),
+            "{program}"
+        );
+    }
+    // The fallbacks, for a system with ALSA only.
+    assert!(backend.contains("\"arecord\"") && backend.contains("\"aplay\""));
+    assert!(deb.contains("pulseaudio-utils | alsa-utils"));
+
+    let flatpak = read_repo_normalized("packaging/linux/flatpak/dev.shale.app.yml");
+    assert!(!flatpak.contains("- --socket=pulseaudio"));
+    assert!(read_repo_normalized("docs/VOICE.md").contains("not available in the Flatpak"));
+}
+
+/// The MSI and the ZIP hold only `shale.exe`, so it must not need the Visual C++ Redistributable.
+#[test]
+fn windows_release_links_the_c_runtime_statically() {
+    let windows = job_block(RELEASE_WORKFLOW, "build-windows");
+    assert!(windows.contains("RUSTFLAGS: \"-C target-feature=+crt-static\""));
+    assert!(windows.contains("(vcruntime|msvcp)140"));
+}
+
 #[test]
 fn publish_requires_every_artifact_before_writing_checksums() {
     let publish = job_block(RELEASE_WORKFLOW, "publish");
@@ -569,7 +611,7 @@ fn publish_requires_every_artifact_before_writing_checksums() {
         .find("release_guards.sh verify-artifacts")
         .expect("publish must verify the artifact set");
     let checksums = publish
-        .find("xargs sha256sum")
+        .find("sha256sum -- *")
         .expect("publish must write SHA256SUMS.txt");
     assert!(verify < checksums);
 
@@ -591,6 +633,7 @@ fn publish_requires_every_artifact_before_writing_checksums() {
             names.push(format!("shale-{version}-{arch}{suffix}"));
         }
     }
+    names.push(format!("shale-{version}-sbom.cdx.json"));
     let dir = tempfile::tempdir().expect("create tempdir");
     for name in &names {
         fs::write(dir.path().join(name), "x").expect("write artifact");

@@ -136,11 +136,11 @@ ci: add cross-platform release packaging workflow
 
 ## Release Signing
 
-Tagged releases publish `SHA256SUMS.txt` with a minisign signature that the in-app update checker verifies. Release tags fail before any build starts until the maintainer has done this once:
+Tagged releases publish `SHA256SUMS.txt` with a minisign signature that the in-app update checker verifies. A release tag cannot be published until the maintainer has done this once. Without the public key it fails before any build starts, and without the secrets it fails in `publish`:
 
 1. Install [minisign](https://jedisct1.github.io/minisign/) 2.0 or newer and create a password-protected Ed25519 key pair outside the repository: `minisign -G -E -p minisign.pub -s minisign.key`. Keep an offline backup of the secret key.
 2. Commit the public key: replace `crates/shale-providers/release-signing.pub` with `minisign.pub`.
-3. Create a GitHub environment named exactly `release` (**Settings → Environments**), turn on **Required reviewers**, and add the maintainer. Do this before pushing a tag: GitHub creates a missing environment by itself when a job names it, and that one has no reviewer.
+3. Create a GitHub environment named exactly `release` (**Settings → Environments**), turn on **Required reviewers**, and add the maintainer. Under **Deployment branches and tags**, allow only tags that match `v*`. Do this before pushing a tag: GitHub creates a missing environment by itself when a job names it, and that one has no reviewer.
 4. Add both secrets to that environment: `MINISIGN_SECRET_KEY` (the full contents of `minisign.key`) and `MINISIGN_PASSWORD`. If either already exists as a repository or organization secret, delete it there. Any workflow run on a pushed tag or branch can read those copies.
 
 Only the `publish` job, which signs the manifest, uses the `release` environment. On a tag push it waits until the reviewer approves it, so a pushed tag alone cannot reach the key. Before approving, check that the tag points at a reviewed commit on `main`, because the tagged commit supplies the workflow and scripts that receive the key.

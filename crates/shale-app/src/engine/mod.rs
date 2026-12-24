@@ -41,7 +41,7 @@ pub use settings::persisted_quick_ask_shortcut;
 
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -169,6 +169,10 @@ pub struct EngineConfig {
     /// Optional audio device override (used in tests so nothing records or plays).
     /// When `None`, the platform backend is used.
     pub audio_backend: Option<Arc<dyn AudioBackend>>,
+    /// Whether Shale runs inside the Flatpak sandbox. Only files that the user chose in a
+    /// file dialog reach the host there. Any other path may be a temporary folder that
+    /// disappears when Shale quits.
+    pub flatpak_sandbox: bool,
     /// Channel to the app's single global hotkey daemon. The engine never owns a
     /// daemon itself; when `None` (headless or tests), hotkey commands report an
     /// inactive status.
@@ -192,6 +196,8 @@ impl Default for EngineConfig {
             web_search_endpoint_override: None,
             force_native_web_search_support: false,
             audio_backend: None,
+            // Flatpak puts this file into every sandbox.
+            flatpak_sandbox: cfg!(target_os = "linux") && Path::new("/.flatpak-info").exists(),
             hotkey_requests: None,
         }
     }

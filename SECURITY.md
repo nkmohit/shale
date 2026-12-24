@@ -59,7 +59,7 @@ All ten parsers that process untrusted bytes (provider SSE streams, Markdown blo
 Every tagged release is published by `.github/workflows/release.yml` with:
 
 - **A signed checksum manifest:** `SHA256SUMS.txt` with a detached minisign signature, `SHA256SUMS.txt.minisig`. The public key is committed at `crates/shale-providers/release-signing.pub` and compiled into Shale, and the update checker rejects a manifest that is missing, unsigned, tampered with, or signed for another release. The checker does not download the release itself, so [check the file you download](#checking-a-download-yourself).
-- **Build provenance:** a keyless GitHub attestation for every asset. Verify it with `gh attestation verify <asset> --repo nkmohit/shale`.
+- **Build provenance:** a keyless GitHub attestation for every asset. It is weaker proof than the signature and the hash together: `gh attestation verify <asset> --repo nkmohit/shale` alone only shows that some workflow in this repository, on any branch, attested the file. Name the workflow and the tag too: `gh attestation verify <asset> --repo nkmohit/shale --signer-workflow nkmohit/shale/.github/workflows/release.yml --source-ref refs/tags/<tag>`. It does not replace [the check below](#checking-a-download-yourself).
 - **An SBOM:** `shale-<version>-sbom.cdx.json` (CycloneDX) lists the Cargo dependencies for all targets and the WiX Toolset version that built the MSI.
 
 A tag cannot be released until the maintainer has configured the signing key. See [Release Signing](CONTRIBUTING.md#release-signing).

@@ -493,6 +493,9 @@ jobs:
         shell: bash
         env:
           RUST_TARGET: ${{ matrix.target }}
+          # Links the C runtime into shale.exe. The MSI and the ZIP do not install the
+          # Visual C++ Redistributable, and a clean Windows does not have it.
+          RUSTFLAGS: "-C target-feature=+crt-static"
         run: cargo build --release -p shale-app --locked --target "${RUST_TARGET}"
 
       - name: Smoke test shale.exe
@@ -505,6 +508,11 @@ jobs:
           REPORTED="$("target/${RUST_TARGET}/release/shale.exe" --version | tr -d '\r')"
           if [ "${REPORTED}" != "shale ${WORKSPACE_VERSION}" ]; then
             echo "::error::shale.exe reported '${REPORTED}', expected 'shale ${WORKSPACE_VERSION}'"
+            exit 1
+          fi
+          # The runner has this DLL, so running shale.exe here does not show that it is needed.
+          if grep -aqiE '(vcruntime|msvcp)140.*\.dll' "target/${RUST_TARGET}/release/shale.exe"; then
+            echo "::error::shale.exe needs the Visual C++ Redistributable, which the installers do not include"
             exit 1
           fi
 
@@ -986,12 +994,24 @@ jobs:
       - name: Check that every release artifact exists
         run: bash packaging/scripts/release_guards.sh verify-artifacts "${GITHUB_REF_NAME#v}" release-assets
 
-      - name: Generate SHA256SUMS.txt
-        working-directory: release-assets
+      # The Homebrew and WinGet manifests quote checksums, so they are rendered from a
+      # first list. The published list below covers them as well.
+      - name: Render Homebrew and WinGet manifests
         run: |
           set -euo pipefail
-          LC_ALL=C ls -1 | grep -v '^SHA256SUMS\.txt$' | xargs sha256sum > SHA256SUMS.txt
-          cat SHA256SUMS.txt
+          (cd release-assets && sha256sum -- *) > "${RUNNER_TEMP}/platform-sums.txt"
+          python3 packaging/scripts/render_manifests.py \
+            --version "${GITHUB_REF_NAME#v}" \
+            --checksums "${RUNNER_TEMP}/platform-sums.txt" \
+            --output-dir release-assets
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          # Written elsewhere first, so that the list does not contain itself.
+          (cd release-assets && LC_ALL=C sha256sum -- *) > "${RUNNER_TEMP}/SHA256SUMS.txt"
+          mv "${RUNNER_TEMP}/SHA256SUMS.txt" release-assets/SHA256SUMS.txt
+          cat release-assets/SHA256SUMS.txt
 
       - name: Install minisign
         run: |
@@ -1004,15 +1024,6 @@ jobs:
           MINISIGN_SECRET_KEY: ${{ secrets.MINISIGN_SECRET_KEY }}
           MINISIGN_PASSWORD: ${{ secrets.MINISIGN_PASSWORD }}
         run: bash packaging/scripts/sign_checksums.sh release-assets/SHA256SUMS.txt "${GITHUB_REF_NAME}"
-
-      - name: Render Homebrew and WinGet manifests from SHA256SUMS.txt
-        run: |
-          set -euo pipefail
-          VERSION="${GITHUB_REF_NAME#v}"
-          python3 packaging/scripts/render_manifests.py \
-            --version "${VERSION}" \
-            --checksums release-assets/SHA256SUMS.txt \
-            --output-dir release-assets
 
       # Runs last so the attestation covers every published file, including the
       # signed manifest and the SBOM.
@@ -1028,7 +1039,7 @@ jobs:
           body: |
             Windows installer built with WiX Toolset ${{ needs.build-windows.outputs.wix_version }}.
 
-            Verify a download with `gh attestation verify <file> --repo ${{ github.repository }}`.
+            To check a download, follow [Checking a download yourself](https://github.com/${{ github.repository }}/blob/main/SECURITY.md#checking-a-download-yourself).
           generate_release_notes: true
           prerelease: ${{ contains(github.ref_name, '-') }}
           files: release-assets/*

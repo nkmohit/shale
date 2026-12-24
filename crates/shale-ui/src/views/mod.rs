@@ -43,7 +43,7 @@ use shale_core::{
     PromptBuiltinContext, PromptCategory, PromptImportMode, PromptTemplate, PromptVariable,
     ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, SavePermission, ShaleThemeTokens,
     ThemeAppearance, ToolApprovalState, ToolCallId, builtin_presets, decode_base64_utf8,
-    encode_base64, parse_mention_trigger, strip_mention_trigger,
+    encode_base64, is_portal_document, parse_mention_trigger, strip_mention_trigger,
 };
 
 use crate::actions::{
@@ -3936,7 +3936,14 @@ impl ShaleRootView {
                     cx.notify();
                     return;
                 }
-                this.apply_picked_path(&input, selection, window, cx);
+                // The folders of a portal path are not the real ones, so show only the name.
+                let shown = selection.map(|path| {
+                    path.map(|path| match path.file_name() {
+                        Some(name) if is_portal_document(&path) => name.into(),
+                        _ => path,
+                    })
+                });
+                this.apply_picked_path(&input, shown, window, cx);
                 if let Some(path) = picked {
                     this.last_save_request += 1;
                     let request_id = this.last_save_request;
@@ -4065,14 +4072,27 @@ impl ShaleRootView {
         // The order matters on macOS. GPUI gives the first keyboard focus, and with it the Space
         // key, to the last button that is not Cancel. Keep Both must be that button, because it
         // loses nothing. The first button would get the Return key, so it must not be Replace.
+        // The document portal of a Flatpak only passes on the name that the user chose, so there
+        // is no Keep Both. The portal exists on Linux only, so the macOS focus does not matter.
+        let (detail, answers): (_, &[&str]) = if is_portal_document(destination) {
+            (
+                "A file with this name already exists in the folder you chose. Replacing it overwrites its contents. To keep it, cancel and choose another name with Browse\u{2026}.".to_owned(),
+                &["Cancel", "Replace"],
+            )
+        } else {
+            (
+                format!(
+                    "A file with this name already exists in {}. Replacing it overwrites its contents. Keep Both saves the export under a new name.",
+                    folder.display()
+                ),
+                &["Cancel", "Replace", "Keep Both"],
+            )
+        };
         let answer = window.prompt(
             gpui_kit::PromptLevel::Warning,
             &format!("Replace \u{201c}{}\u{201d}?", name.display()),
-            Some(&format!(
-                "A file with this name already exists in {}. Replacing it overwrites its contents. Keep Both saves the export under a new name.",
-                folder.display()
-            )),
-            &["Cancel", "Replace", "Keep Both"],
+            Some(&detail),
+            answers,
             cx,
         );
         cx.spawn_in(window, async move |weak, cx| {

@@ -13,8 +13,13 @@ command: shale
 # Exported icons must carry the application ID. This also rewrites Icon= in the
 # desktop entry.
 rename-icon: shale
-# Deliberately no host filesystem or host command access: folders are opened
-# through the portal, and stdio MCP servers can only run what the sandbox holds.
+# Deliberately no host filesystem or host command access: files and folders are
+# opened and saved through the portal, and stdio MCP servers can only run what the
+# sandbox holds.
+# Deliberately no sound (--socket=pulseaudio) either, so voice does not work here:
+# that socket includes the microphone, the sandbox cannot see that the screen was
+# locked, which must end a recording, and the runtime has no spd-say for system
+# voices. docs/INSTALL_LINUX.md lists these limits for users.
 finish-args:
   # Provider APIs, local model runtimes on localhost, and remote MCP servers.
   - --share=network

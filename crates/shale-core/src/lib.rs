@@ -108,7 +108,7 @@ pub use provider::{
     estimate_cost_for_model, estimate_cost_for_model_at, pricing_change_instants,
     scheduled_model_pricing_at,
 };
-pub use save::{FileIdentity, SavePermission};
+pub use save::{FileIdentity, SavePermission, is_portal_document};
 pub use text::{fold_for_match, grapheme_count, normalize_lowercase_char, truncate_graphemes};
 pub use theme::{
     LayoutTokens, RgbaColor, ShaleThemeTokens, SyntaxColors, ThemeAppearance, TypographyTokens,

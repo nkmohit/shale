@@ -275,6 +275,7 @@ expected_artifacts() {
     printf 'shale-%s-%s-pc-windows-msvc.zip\n' "${version}" "${arch}"
     printf 'shale-%s-%s.msi\n' "${version}" "${arch}"
   done
+  printf 'shale-%s-sbom.cdx.json\n' "${version}"
 }
 
 verify_artifacts() {

@@ -7,7 +7,7 @@ use std::sync::atomic::Ordering;
 use shale_core::{
     ConversationId, CoreEvent, ExportFormat, ExternalAppKind, FileIdentity, ImportSummary,
     McpServerConfig, McpTransport, NotificationLevel, ProviderConfig, SavePermission, SecretKey,
-    WindowId,
+    WindowId, is_portal_document,
 };
 use shale_providers::{
     ExternalConfigImport, ImportedProviderModel, MAX_CONFIG_IMPORT_BYTES, current_target_platform,
@@ -24,6 +24,26 @@ use shale_store::{
 use super::mcp::prune_saved_always_allow_for_server;
 use super::scheduler::BackgroundTaskCancel;
 use super::*;
+
+/// Why the Flatpak refuses a destination that the user did not choose in a file dialog.
+const SANDBOX_NEEDS_DIALOG: &str = "the Flatpak version of Shale can only save where you choose in a file dialog. Click Browse… in Settings → Data → Export Active Thread, then export again";
+
+fn sandbox_refusal(reason: &str) -> shale_store::StoreError {
+    shale_store::StoreError::Io(std::io::Error::new(
+        std::io::ErrorKind::PermissionDenied,
+        reason,
+    ))
+}
+
+/// Names a file for the user. The folders of a portal path are not the real ones.
+fn shown_path(path: &Path) -> String {
+    match path.file_name() {
+        Some(name) if is_portal_document(path) => {
+            format!("{} in the folder you chose", Path::new(name).display())
+        }
+        _ => path.display().to_string(),
+    }
+}
 
 /// Where a conversation export is written.
 pub(super) enum ExportDestination {
@@ -120,6 +140,7 @@ async fn handle_export_conversation(
     let store = Arc::clone(&state.store);
     let state_for_overlay = Arc::clone(state);
     let export_dir_override = state.config.export_dir_override.clone();
+    let flatpak_sandbox = state.config.flatpak_sandbox;
     let cancel_flag = cancel.flag();
     let bridge_cancel = cancel.clone();
     let bridge = tokio::spawn(async move {
@@ -128,6 +149,22 @@ async fn handle_export_conversation(
     let res = tokio::task::spawn_blocking(move || {
         if cancel_flag.load(Ordering::Acquire) {
             return Ok(ExportOutcome::Cancelled);
+        }
+        // The write would succeed, but only inside the sandbox.
+        match &destination {
+            ExportDestination::Requested(_) if flatpak_sandbox => {
+                return Err(sandbox_refusal(SANDBOX_NEEDS_DIALOG));
+            }
+            ExportDestination::Picked {
+                path,
+                permission: SavePermission::KeepBoth,
+                ..
+            } if is_portal_document(path) => {
+                return Err(sandbox_refusal(
+                    "only the file name that you chose can be saved. Click Browse… and choose another name",
+                ));
+            }
+            _ => {}
         }
         let mut tree = match cached {
             Some(tree) => tree,
@@ -199,7 +236,7 @@ async fn handle_export_conversation(
                 "Export Complete",
                 format!(
                     "Exported conversation to {}{}",
-                    written.display(),
+                    shown_path(&written),
                     kept_existing_note(&requested, &written)
                 ),
             );
@@ -222,7 +259,7 @@ async fn handle_export_conversation(
         Ok(Ok(ExportOutcome::WriteFailed { path, error })) => state.notify(
             NotificationLevel::Error,
             "Export Failed",
-            format!("Could not write {}: {error}", path.display()),
+            format!("Could not write {}: {error}", shown_path(&path)),
         ),
         Ok(Err(err)) => {
             state.notify(NotificationLevel::Error, "Export Failed", format!("{err}"));
@@ -513,6 +550,11 @@ pub(super) async fn handle_import_default_external_config(
     app: ExternalAppKind,
     env: impl Fn(&str) -> Option<OsString>,
 ) {
+    // Flatpak points `XDG_CONFIG_HOME` at Shale's own folder and keeps the user's value here.
+    let env = |name: &str| match name {
+        "XDG_CONFIG_HOME" if state.config.flatpak_sandbox => env("HOST_XDG_CONFIG_HOME"),
+        _ => env(name),
+    };
     let Some(path) = external_config_path_from_env(app, current_target_platform(), env) else {
         state.notify(
             NotificationLevel::Warning,
@@ -879,6 +921,7 @@ pub(super) fn dispatch_export_artifact(
 ) {
     let s = Arc::clone(state);
     let export_dir_override = state.config.export_dir_override.clone();
+    let flatpak_sandbox = state.config.flatpak_sandbox;
     let safe_name =
         shale_core::sanitize_artifact_filename(&filename, None, shale_core::ArtifactKind::Code);
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -889,6 +932,11 @@ pub(super) fn dispatch_export_artifact(
         super::scheduler::BackgroundTaskKey::ExportArtifact(std::hash::Hasher::finish(&hasher));
     if !state.try_spawn_background_task(task_key, move |_cancel| async move {
         let res = tokio::task::spawn_blocking(move || {
+            if flatpak_sandbox {
+                return Err(sandbox_refusal(
+                    "the Flatpak version of Shale cannot reach your Downloads folder. Click Copy and paste the text into a file",
+                ));
+            }
             let base = default_export_dir(export_dir_override.as_deref());
             let target = base.join(&safe_name);
             let written = write_generated_file(&target, "artifact", content.as_bytes())?;

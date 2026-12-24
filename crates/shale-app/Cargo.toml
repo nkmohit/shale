@@ -94,7 +94,9 @@ storage, and deny-by-default MCP tool execution."""
 # the Wayland client at run time and reads the fontconfig configuration directly,
 # so dpkg-shlibdeps cannot see those.
 depends = "$auto, libvulkan1, libegl1, libwayland-client0, libwayland-egl1, fontconfig-config"
-recommends = "mesa-vulkan-drivers | vulkan-icd, gnome-keyring | org.freedesktop.secrets, xdg-desktop-portal"
+# Voice runs parecord and paplay, or else arecord and aplay, and spd-say. Shale
+# works without them and says which one is missing.
+recommends = "mesa-vulkan-drivers | vulkan-icd, gnome-keyring | org.freedesktop.secrets, xdg-desktop-portal, pulseaudio-utils | alsa-utils, speech-dispatcher"
 assets = [
     ["../../target/linux-package/usr/bin/shale", "usr/bin/shale", "755"],
     ["../../target/linux-package/usr/share/applications/dev.shale.app.desktop", "usr/share/applications/dev.shale.app.desktop", "644"],
@@ -133,3 +135,7 @@ fontconfig = "*"
 mesa-vulkan-drivers = "*"
 gnome-keyring = "*"
 xdg-desktop-portal = "*"
+# Programs for voice, by path because the package names differ.
+"/usr/bin/parecord" = "*"
+"/usr/bin/paplay" = "*"
+"/usr/bin/spd-say" = "*"

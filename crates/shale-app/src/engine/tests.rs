@@ -4,6 +4,7 @@ use super::conversations::{
     handle_switch_branch,
 };
 use super::import_export::{
+    ExportDestination, dispatch_export_artifact, dispatch_export_conversation,
     handle_import_default_external_config, resolve_export_path, write_generated_file,
 };
 use super::mcp::{
@@ -23,7 +24,7 @@ use super::*;
 use shale_core::{
     AssistantPreset, Conversation, ConversationTree, ExportFormat, ExternalAppKind, Folder,
     Message, MessageId, MessageStatus, ModelParams, PresetId, PromptTemplate, ProviderConfig,
-    SearchIndexStatus, TokenUsage, WindowId,
+    SavePermission, SearchIndexStatus, TokenUsage, WindowId,
 };
 use shale_providers::LinuxPackageFormat;
 use std::sync::atomic::AtomicBool;
@@ -568,6 +569,131 @@ async fn default_external_config_import_resolves_the_path_from_the_environment()
         _ => None,
     });
     assert_eq!(imported, Some(("Cursor".to_owned(), 1)));
+}
+
+/// Flatpak replaces `XDG_CONFIG_HOME`, so the user's own value must come from the variable in
+/// which Flatpak keeps it.
+#[tokio::test]
+async fn default_external_config_import_ignores_the_config_folder_of_the_flatpak_414() {
+    if !cfg!(target_os = "linux") {
+        return;
+    }
+    let (mut state, mut event_rx) = test_engine_state();
+    let sandbox = tempfile::tempdir().expect("sandbox folder");
+    let host = tempfile::tempdir().expect("host folder");
+    for (dir, server) in [(&sandbox, "wrong"), (&host, "right")] {
+        let config_dir = dir.path().join("Claude");
+        std::fs::create_dir(&config_dir).expect("create config folder");
+        std::fs::write(
+            config_dir.join("claude_desktop_config.json"),
+            format!(r#"{{"mcpServers": {{"{server}": {{"command": "npx"}}}}}}"#),
+        )
+        .expect("write config");
+    }
+    Arc::get_mut(&mut state)
+        .expect("state is not shared yet")
+        .config
+        .flatpak_sandbox = true;
+
+    handle_import_default_external_config(
+        &state,
+        ExternalAppKind::ClaudeDesktop,
+        |name| match name {
+            "XDG_CONFIG_HOME" => Some(sandbox.path().as_os_str().to_owned()),
+            "HOST_XDG_CONFIG_HOME" => Some(host.path().as_os_str().to_owned()),
+            _ => None,
+        },
+    )
+    .await;
+
+    let imported = std::iter::from_fn(|| event_rx.try_recv().ok())
+        .any(|event| matches!(event, CoreEvent::ExternalConfigImported { .. }));
+    assert!(imported);
+    let names: Vec<_> = state
+        .store
+        .list_mcp_servers()
+        .expect("list servers")
+        .into_iter()
+        .map(|server| server.name)
+        .collect();
+    assert_eq!(names, ["right"]);
+}
+
+/// Inside the Flatpak, a write to a typed or default path succeeds but only reaches a temporary
+/// folder of the sandbox. Shale must refuse it and must never report success.
+#[tokio::test]
+async fn flatpak_exports_only_to_a_destination_from_the_dialog_414() {
+    let (mut state, mut event_rx) = test_engine_state();
+    let folder = tempfile::tempdir().expect("export folder");
+    let config = &mut Arc::get_mut(&mut state)
+        .expect("state is not shared yet")
+        .config;
+    config.flatpak_sandbox = true;
+    config.export_dir_override = Some(folder.path().to_path_buf());
+
+    let conversation = Conversation::new("Notes");
+    let id = conversation.id;
+    state
+        .store
+        .save_tree(&ConversationTree::new(conversation))
+        .expect("save tree");
+
+    let mut next_message = async || {
+        loop {
+            let event = tokio::time::timeout(Duration::from_secs(5), event_rx.recv())
+                .await
+                .expect("answer in time")
+                .expect("event");
+            if let CoreEvent::Notification { title, message, .. } = event {
+                break (title, message);
+            }
+        }
+    };
+    let typed = folder.path().join("typed.md").display().to_string();
+    let portal = PathBuf::from("/run/user/1000/doc/1a2b3c/notes.md");
+    let picked = |path: PathBuf, permission| ExportDestination::Picked {
+        path,
+        permission,
+        window_id: WindowId::new(),
+    };
+    for (destination, hint) in [
+        (ExportDestination::Requested(String::new()), "Browse…"),
+        (ExportDestination::Requested("Notes.md".into()), "Browse…"),
+        (ExportDestination::Requested(typed), "Browse…"),
+        // The portal would take a second name and later delete the file.
+        (picked(portal, SavePermission::KeepBoth), "another name"),
+    ] {
+        wait_until_export_is_idle(&state).await;
+        dispatch_export_conversation(&state, id, ExportFormat::Markdown, destination);
+        let (title, message) = next_message().await;
+        assert_eq!(title, "Export Failed", "{message}");
+        assert!(message.contains(hint), "{message}");
+    }
+
+    dispatch_export_artifact(&state, "main.py".into(), "print(1)".into());
+    let (title, message) = next_message().await;
+    assert_eq!(title, "Artifact Save Failed", "{message}");
+    assert_eq!(std::fs::read_dir(folder.path()).unwrap().count(), 0);
+
+    // The path from the dialog is the only one that works.
+    wait_until_export_is_idle(&state).await;
+    let chosen = folder.path().join("chosen.md");
+    dispatch_export_conversation(
+        &state,
+        id,
+        ExportFormat::Markdown,
+        picked(chosen.clone(), SavePermission::CreateOnly),
+    );
+    let (title, message) = next_message().await;
+    assert_eq!(title, "Export Complete", "{message}");
+    assert!(chosen.is_file());
+}
+
+/// The engine reports an export just before it accepts the next one for the same thread.
+async fn wait_until_export_is_idle(state: &EngineState) {
+    while state.active_background_task_count.load(Ordering::Acquire) > 0 {
+        tokio::time::sleep(Duration::from_millis(1)).await;
+    }
 }
 
 #[tokio::test]
@@ -1254,7 +1380,7 @@ async fn preferences_save_overlapping_a_server_edit_does_not_bring_its_grant_bac
         let mut save = std::pin::pin!(handle_save_preferences(&state, from_ui));
         tokio::select! {
             biased;
-            () = &mut save => unreachable!("the write lock is held"),
+            _ = &mut save => unreachable!("the write lock is held"),
             () = std::future::ready(()) => {}
         }
         let _ = bound_tx.send(());
