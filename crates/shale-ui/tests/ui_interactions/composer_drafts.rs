@@ -3,7 +3,7 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use shale_core::{ConversationId, UnsentDraft};
+use shale_core::{Attachment, AttachmentId, AttachmentKind, ConversationId, UnsentDraft};
 
 use super::helpers::*;
 use super::*;
@@ -440,4 +440,250 @@ fn the_composer_has_focus_at_launch_and_after_a_mouse_send(cx: &mut TestAppConte
         assert!(composer_is_focused(&view, window, cx), "after a send");
     })
     .unwrap();
+}
+
+/// Sends a press or repeat of Enter without a release, or the release alone.
+fn enter_key(down: bool, handle: WindowHandle<Root>, cx: &mut TestAppContext) {
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let keystroke = gpui_kit::Keystroke::parse("enter").unwrap();
+        let event = if down {
+            gpui_kit::PlatformInput::KeyDown(gpui_kit::KeyDownEvent {
+                keystroke,
+                // X11 never marks repeats.
+                is_held: false,
+                prefer_character_input: false,
+            })
+        } else {
+            gpui_kit::PlatformInput::KeyUp(gpui_kit::KeyUpEvent { keystroke })
+        };
+        window.dispatch_event(event, cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn a_held_enter_that_opens_a_chat_does_not_touch_its_draft(cx: &mut TestAppContext) {
+    for (from_palette, mode) in [
+        (false, shale_ui::SendMode::EnterSends),
+        (true, shale_ui::SendMode::EnterSends),
+        // Here a repeat would add line breaks.
+        (false, shale_ui::SendMode::ModEnterSends),
+    ] {
+        let mut state = demo_showcase_state();
+        state.send_mode = mode;
+        let (handle, view, commands) = mount_window(cx, state);
+        let mut store = DraftStore::default();
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            if from_palette {
+                window.press(&mod_shortcut("k"), cx);
+                let state = view.read(cx).state();
+                let shown = state.active_conversation_id();
+                let other = state.conversations.iter().find(|c| Some(c.id) != shown);
+                let title = other.unwrap().title.clone();
+                let palette = view.read(cx).palette_input().clone();
+                palette.update(cx, |input, cx| input.set_value(title, window, cx));
+            } else {
+                window.press("f6", cx);
+                window.press("down", cx);
+                window.press("down", cx);
+            }
+            store.serve(&view, &commands, window, cx);
+        })
+        .unwrap();
+
+        enter_key(true, handle, cx);
+        // The chat is still loading when the first repeat arrives.
+        enter_key(true, handle, cx);
+        cx.update_window(handle.into(), |_, window, cx| {
+            assert!(composer_is_focused(&view, window, cx));
+            let others = store.serve(&view, &commands, window, cx);
+            assert!(sent_messages(&others).is_empty());
+            let opened = others.iter().find_map(|command| match command {
+                AppCommand::SelectConversation { conversation_id } => Some(*conversation_id),
+                _ => None,
+            });
+            let mut conversation = Conversation::new("opened");
+            conversation.id = opened.expect("Enter opened a chat");
+            let draft = UnsentDraft {
+                text: "not finished".into(),
+                attachments: Vec::new(),
+            };
+            store.0.insert(opened, draft);
+            let tree = ConversationTree::new(conversation);
+            view.update(cx, |v, cx| v.apply_core_event(loaded(&tree), window, cx));
+            store.serve(&view, &commands, window, cx);
+        })
+        .unwrap();
+        enter_key(true, handle, cx);
+        enter_key(true, handle, cx);
+        cx.update(|cx| assert_eq!(composer_text(&view, cx), "not finished"));
+        assert!(sent_messages(&commands.lock().unwrap()).is_empty());
+
+        // After the release, Enter works again.
+        enter_key(false, handle, cx);
+        enter_key(true, handle, cx);
+        enter_key(false, handle, cx);
+        if mode == shale_ui::SendMode::EnterSends {
+            assert_eq!(sent_messages(&commands.lock().unwrap()), ["not finished"]);
+        } else {
+            cx.update(|cx| assert!(composer_text(&view, cx).contains('\n')));
+        }
+    }
+}
+
+/// On macOS the release of Enter is not reported while `⌘` is down, but repeats are marked.
+#[gpui_kit::test]
+fn the_platform_repeat_mark_replaces_a_lost_release_of_enter(cx: &mut TestAppContext) {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static IS_REPEAT: AtomicBool = AtomicBool::new(false);
+    cx.update(|cx| {
+        shale_ui::set_key_repeat_probe(cx, || Some(IS_REPEAT.load(Ordering::Relaxed)));
+    });
+    let (handle, view, commands) = mount_window(cx, demo_showcase_state());
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.press("f6", cx);
+        window.press("down", cx);
+    })
+    .unwrap();
+    enter_key(true, handle, cx);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.input("typed", cx);
+    })
+    .unwrap();
+    IS_REPEAT.store(true, Ordering::Relaxed);
+    enter_key(true, handle, cx);
+    assert!(sent_messages(&commands.lock().unwrap()).is_empty());
+    IS_REPEAT.store(false, Ordering::Relaxed);
+    enter_key(true, handle, cx);
+    let commands = commands.lock().unwrap();
+    let sent = sent_messages(&commands);
+    assert_eq!(sent.len(), 1);
+    assert!(sent[0].contains("typed"));
+    cx.update(|cx| assert_eq!(composer_text(&view, cx), ""));
+}
+
+#[gpui_kit::test]
+fn text_sent_after_a_late_answer_is_no_longer_a_draft(cx: &mut TestAppContext) {
+    let (a, b) = (chat("chat a"), chat("chat b"));
+    let (handle, view, commands) = mount_window(cx, state_with_chat(&a));
+    let mut store = DraftStore::default();
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |v, cx| v.apply_core_event(loaded(&b), window, cx));
+        window.render_frame(cx);
+        window.input("x", cx);
+    })
+    .unwrap();
+    // The pause in typing is over before the database answers.
+    cx.executor().advance_clock(Duration::from_millis(600));
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        let request = commands
+            .lock()
+            .unwrap()
+            .iter()
+            .find_map(|command| match command {
+                AppCommand::LoadComposerDraft {
+                    window_id,
+                    request_seq,
+                    ..
+                } => Some((*window_id, *request_seq)),
+                _ => None,
+            });
+        let (window_id, request_seq) = request.expect("the draft was requested");
+        // Leaves only the save in the store. The answer below is the late one.
+        commands
+            .lock()
+            .unwrap()
+            .retain(|command| !matches!(command, AppCommand::LoadComposerDraft { .. }));
+        store.serve(&view, &commands, window, cx);
+        let slot = Some(b.conversation().id);
+        assert_eq!(store.0[&slot].text, "x");
+        let answer = CoreEvent::ComposerDraftLoaded {
+            window_id,
+            request_seq,
+            draft: UnsentDraft::default(),
+        };
+        view.update(cx, |v, cx| v.apply_core_event(answer, window, cx));
+        window.render_frame(cx);
+        window.click("composer-send-btn", cx);
+        let others = store.serve(&view, &commands, window, cx);
+        assert_eq!(sent_messages(&others), ["x"]);
+        assert_eq!(store.0[&slot].text, "", "the sent text is still a draft");
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn a_file_read_after_the_chat_changed_goes_to_the_chat_it_was_chosen_for(cx: &mut TestAppContext) {
+    let (a, b) = (chat("chat a"), chat("chat b"));
+    let file = Attachment {
+        id: AttachmentId::new(),
+        name: "notes.txt".into(),
+        mime_type: "text/plain".into(),
+        kind: AttachmentKind::File,
+        size_bytes: 1,
+        path: None,
+        data_base64: Some("YQ==".into()),
+    };
+    // Chosen in chat a, or without a chat before chat a was created for the text.
+    for starts_without_chat in [false, true] {
+        let state = if starts_without_chat {
+            shale_ui::ShaleUiState::default()
+        } else {
+            state_with_chat(&a)
+        };
+        let (handle, view, commands) = mount_window(cx, state);
+        let (_, other_view, _) = mount_window(cx, state_with_chat(&a));
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            view.update(cx, |v, cx| {
+                v.handle_dropped_paths(vec!["notes.txt".into()], cx);
+                v.state_mut().awaiting_new_conversation = starts_without_chat;
+                if starts_without_chat {
+                    v.apply_core_event(loaded(&a), window, cx);
+                }
+            });
+            let target = commands
+                .lock()
+                .unwrap()
+                .iter()
+                .find_map(|command| match command {
+                    AppCommand::AttachFiles { target, .. } => Some(*target),
+                    _ => None,
+                });
+            let ready = CoreEvent::ContextAttachmentReady {
+                target: target.or_else(|| panic!("the file is read")),
+                attachment: file.clone(),
+                source_url: None,
+            };
+            // Another window on the same chat did not ask for the file.
+            other_view.update(cx, |v, cx| v.apply_core_event(ready.clone(), window, cx));
+            assert!(other_view.read(cx).state().composer_attachments.is_empty());
+
+            // Still in chat a: into the composer.
+            view.update(cx, |v, cx| v.apply_core_event(ready.clone(), window, cx));
+            assert_eq!(
+                view.read(cx).state().composer_attachments,
+                std::slice::from_ref(&file)
+            );
+
+            view.update(cx, |v, cx| {
+                v.apply_core_event(loaded(&b), window, cx);
+                v.apply_core_event(ready, window, cx);
+            });
+            assert!(view.read(cx).state().composer_attachments.is_empty());
+            let expected = Some(a.conversation().id);
+            assert!(commands.lock().unwrap().iter().any(|command| matches!(
+                command,
+                AppCommand::AddDraftAttachment { conversation_id, attachment }
+                    if *conversation_id == expected && attachment.id == file.id
+            )));
+        })
+        .unwrap();
+    }
 }

@@ -38,7 +38,8 @@ pub(super) enum SendOutcome {
 }
 
 enum DraftChange {
-    /// [`AppCommand::SaveComposerDraft`] or [`AppCommand::LoadComposerDraft`].
+    /// [`AppCommand::SaveComposerDraft`], [`AppCommand::LoadComposerDraft`] or
+    /// [`AppCommand::AddDraftAttachment`].
     Command(AppCommand),
     BeginSend {
         send_id: u64,
@@ -239,6 +240,17 @@ impl Entries {
                 });
                 touched
             }
+            DraftChange::Command(AppCommand::AddDraftAttachment {
+                conversation_id: slot,
+                attachment,
+            }) => {
+                let entry = self.drafts.entry(slot).or_default();
+                entry.unclaimed = std::mem::take(&mut entry.unclaimed).followed_by(UnsentDraft {
+                    text: String::new(),
+                    attachments: vec![attachment],
+                });
+                vec![slot]
+            }
             DraftChange::Command(_) => Vec::new(),
             DraftChange::BeginSend {
                 send_id,
@@ -324,7 +336,7 @@ impl EngineState {
             .push_back(change);
     }
 
-    /// Queues a [`AppCommand::SaveComposerDraft`] or [`AppCommand::LoadComposerDraft`].
+    /// Queues one of the commands that [`DraftChange::Command`] names.
     pub(super) fn queue_draft_command(&self, command: AppCommand) {
         self.queue_draft_change(DraftChange::Command(command));
     }
@@ -433,7 +445,9 @@ pub(super) async fn flush_drafts_for_shutdown(
     commands.close();
     while let Ok(command) = commands.try_recv() {
         match command {
-            AppCommand::SaveComposerDraft { .. } => state.queue_draft_command(command),
+            AppCommand::SaveComposerDraft { .. } | AppCommand::AddDraftAttachment { .. } => {
+                state.queue_draft_command(command);
+            }
             AppCommand::SendMessage {
                 conversation_id,
                 content,

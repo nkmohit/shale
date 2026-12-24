@@ -2010,6 +2010,7 @@ async fn url_context_with_little_text_is_attached_and_warned_about() {
     let Ok(CoreEvent::ContextAttachmentReady {
         attachment,
         source_url: emitted_url,
+        ..
     }) = rx.try_recv()
     else {
         panic!("the page must be attached");

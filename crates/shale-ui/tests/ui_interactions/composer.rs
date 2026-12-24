@@ -490,11 +490,18 @@ fn composer_dropped_png_path_attaches_image_chip_and_submits_with_attachment(
         assert!(
             emitted.iter().any(|cmd| matches!(
                 cmd,
-                AppCommand::AttachFiles { paths } if paths == &vec!["/tmp/mock-screenshot.png".to_string()]
+                AppCommand::AttachFiles { paths, .. } if paths == &vec!["/tmp/mock-screenshot.png".to_string()]
             )),
             "dropping a file path must emit AppCommand::AttachFiles, got: {:?}",
             *emitted
         );
+        let target = emitted
+            .iter()
+            .find_map(|cmd| match cmd {
+                AppCommand::AttachFiles { target, .. } => Some(*target),
+                _ => None,
+            })
+            .unwrap();
         drop(emitted);
 
         // 2. Engine responds off-thread with CoreEvent::ContextAttachmentReady -> Image chip appears.
@@ -510,6 +517,7 @@ fn composer_dropped_png_path_attaches_image_chip_and_submits_with_attachment(
         view.update(cx, |v, cx| {
             v.apply_core_event(
                 CoreEvent::ContextAttachmentReady {
+                    target: Some(target),
                     attachment: png_att,
                     source_url: None,
                 },

@@ -381,3 +381,87 @@ async fn text_written_without_a_chat_moves_into_the_new_chat() {
     assert_eq!(fixture.stored(Some(fixture.chat)).text, "idea");
     assert!(fixture.stored(None).is_empty());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_chat_gets_its_automatic_title_only_with_the_message() {
+    let fixture = Fixture::new();
+    open(fixture.dir.path())
+        .rename_conversation(fixture.chat, "New Chat")
+        .unwrap();
+    let (engine, mut events) = fixture.engine();
+    let title = || {
+        let tree = open(fixture.dir.path()).load_tree(fixture.chat).unwrap();
+        tree.conversation().title.clone()
+    };
+
+    fixture.sql(FAIL_INSERTS);
+    engine
+        .send(fixture.send("Plan the garden party", Vec::new()))
+        .unwrap();
+    wait_for(&mut events, |event| {
+        matches!(event, CoreEvent::SendRejected { .. }).then_some(())
+    })
+    .await;
+    assert_eq!(title(), "New Chat");
+
+    fixture.sql("DROP TRIGGER fail_inserts;");
+    engine
+        .send(fixture.send("Fix the bicycle brakes", Vec::new()))
+        .unwrap();
+    wait_for(&mut events, |event| {
+        matches!(event, CoreEvent::MessageAdded { .. }).then_some(())
+    })
+    .await;
+    assert!(title().to_lowercase().contains("bicycle"), "{}", title());
+
+    // A title that cannot be stored does not take the saved message back.
+    let store = open(fixture.dir.path());
+    store.rename_conversation(fixture.chat, "New Chat").unwrap();
+    engine.shutdown_and_wait().await;
+    let (engine, mut events) = fixture.engine();
+    fixture.sql(
+        "CREATE TRIGGER fail_titles BEFORE UPDATE OF title ON conversations
+         BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+    );
+    engine
+        .send(fixture.send("Water the plants", Vec::new()))
+        .unwrap();
+    let saved = wait_for(&mut events, |event| match event {
+        CoreEvent::MessageAdded { .. } => Some(true),
+        CoreEvent::SendRejected { .. } => Some(false),
+        _ => None,
+    })
+    .await;
+    assert!(saved);
+    assert!(fixture.stored(Some(fixture.chat)).is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_late_file_joins_the_draft_of_its_chat() {
+    let fixture = Fixture::new();
+    let (engine, mut events) = fixture.engine();
+    let window = WindowId::new();
+    engine.send(fixture.save(window, "see file", true)).unwrap();
+    let attachment = file();
+    let add = AppCommand::AddDraftAttachment {
+        conversation_id: Some(fixture.chat),
+        attachment: attachment.clone(),
+    };
+    engine.send(add).unwrap();
+    let draft = fixture.load(&engine, &mut events, window).await;
+    assert_eq!(draft.text, "see file");
+    assert_eq!(draft.attachments, std::slice::from_ref(&attachment));
+    assert_eq!(fixture.stored(Some(fixture.chat)), draft);
+
+    // Quitting right after the file was read keeps it too.
+    let second = file();
+    engine
+        .send(AppCommand::AddDraftAttachment {
+            conversation_id: Some(fixture.chat),
+            attachment: second.clone(),
+        })
+        .unwrap();
+    engine.shutdown_and_wait().await;
+    let stored = fixture.stored(Some(fixture.chat)).attachments;
+    assert!(stored.contains(&attachment) && stored.contains(&second));
+}

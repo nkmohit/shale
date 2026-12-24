@@ -3723,9 +3723,11 @@ impl ShaleUiState {
                     .collect();
                 self.indexed_files = files;
             }
+            // The root view has already turned away files for another window or chat.
             CoreEvent::ContextAttachmentReady {
                 attachment,
                 source_url,
+                ..
             } => {
                 // A page belongs to the composer contents that asked for it, which Edit & Branch
                 // may have set aside or discarded while the page was loading.
@@ -10432,6 +10434,7 @@ mod tests {
     #[test]
     fn url_pages_arriving_around_a_message_edit_stay_with_the_text_that_requested_them() {
         let page_ready = |url: &str| CoreEvent::ContextAttachmentReady {
+            target: None,
             attachment: Attachment {
                 id: AttachmentId::new(),
                 name: url.into(),

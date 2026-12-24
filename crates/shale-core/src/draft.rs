@@ -2,7 +2,18 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::ids::{ConversationId, WindowId};
 use crate::tree::Attachment;
+
+/// The composer a file was chosen for: the window, and the chat it showed at that moment.
+///
+/// Reading a file takes time, and the window may show another chat when it is ready.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComposerTarget {
+    pub window_id: WindowId,
+    /// `None` stands for the composer while no chat is open.
+    pub conversation_id: Option<ConversationId>,
+}
 
 /// Unsent composer contents of one chat.
 ///

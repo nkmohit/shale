@@ -177,6 +177,10 @@ async fn photo_metadata_is_neither_sent_nor_stored() {
     std::fs::write(&path, &photo).expect("write photo");
     engine
         .send(AppCommand::AttachFiles {
+            target: shale_core::ComposerTarget {
+                window_id: shale_core::WindowId::new(),
+                conversation_id: None,
+            },
             paths: vec![path.to_string_lossy().into_owned()],
         })
         .expect("attach");

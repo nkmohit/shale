@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 use crate::analytics::{CostPeriod, CostSummary, SearchHit};
 use crate::arena::ArenaSession;
 use crate::context_budget::SpendScope;
-use crate::draft::UnsentDraft;
+use crate::draft::{ComposerTarget, UnsentDraft};
 use crate::ids::{
     ArenaSessionId, ConversationId, FolderId, MessageId, PresetId, ProviderId, ToolCallId, WindowId,
 };
@@ -676,6 +676,12 @@ pub enum AppCommand {
         /// Also moves the draft written while no chat was open into this new chat.
         take_new_chat_draft: bool,
     },
+    /// Adds a file to the draft of a chat that the window no longer shows. The next window that
+    /// opens the chat gets it.
+    AddDraftAttachment {
+        conversation_id: Option<ConversationId>,
+        attachment: Attachment,
+    },
     /// Loads and selects a conversation tree for display.
     SelectConversation { conversation_id: ConversationId },
     /// Creates a new empty conversation.
@@ -815,7 +821,13 @@ pub enum AppCommand {
     TestKnowledgeEmbeddings { config: KnowledgeEmbeddingConfig },
     /// Ingests local files (text, code, Markdown, PDF, images) or indexes dropped
     /// folders off-thread, emitting [`CoreEvent::ContextAttachmentReady`].
-    AttachFiles { paths: Vec<String> },
+    ///
+    /// The engine returns `target` with each file, so that the file reaches the chat it was chosen
+    /// for.
+    AttachFiles {
+        target: ComposerTarget,
+        paths: Vec<String>,
+    },
     /// Fetches and extracts readable text from a public URL off-thread with SSRF
     /// validation and a 512 KiB cap, emitting [`CoreEvent::ContextAttachmentReady`].
     FetchUrlContext { url: String },
@@ -1089,6 +1101,10 @@ pub enum CoreEvent {
     IndexedFilesLoaded { files: Vec<IndexedFileEntry> },
     /// An off-thread file ingestion or `@url` fetch produced a ready composer attachment.
     ContextAttachmentReady {
+        /// The composer a local file was chosen for. `None` for a page, which `source_url`
+        /// matches with the text that asked for it.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        target: Option<ComposerTarget>,
         attachment: Attachment,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         source_url: Option<String>,

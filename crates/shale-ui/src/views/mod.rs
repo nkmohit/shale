@@ -6,6 +6,7 @@ mod artifact_pane;
 mod composer;
 pub(crate) mod composer_drafts;
 mod empty_state;
+mod held_enter;
 mod inspector;
 pub mod overlays;
 mod quick_ask;
@@ -37,13 +38,13 @@ use gpui_kit::{
 use shale_core::mcp::strip_redacted_query;
 use shale_core::{
     AppCommand, ArenaTarget, AssistantPreset, Attachment, AttachmentId, AttachmentKind,
-    ConversationId, CoreEvent, DEFAULT_MCP_TOOL_TIMEOUT_SECS, ExternalAppKind, Folder, FolderId,
-    MAX_ARENA_COLUMNS, MAX_MCP_TOOL_TIMEOUT_SECS, MIN_MCP_TOOL_TIMEOUT_SECS, McpServerConfig,
-    McpTransport, MentionCategory, Message, MessageId, ModelParams, NotificationLevel, PresetId,
-    PromptBuiltinContext, PromptCategory, PromptImportMode, PromptTemplate, PromptVariable,
-    ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, ShaleThemeTokens, ThemeAppearance,
-    ToolApprovalState, ToolCallId, builtin_presets, decode_base64_utf8, encode_base64,
-    parse_mention_trigger, strip_mention_trigger,
+    ComposerTarget, ConversationId, CoreEvent, DEFAULT_MCP_TOOL_TIMEOUT_SECS, ExternalAppKind,
+    Folder, FolderId, MAX_ARENA_COLUMNS, MAX_MCP_TOOL_TIMEOUT_SECS, MIN_MCP_TOOL_TIMEOUT_SECS,
+    McpServerConfig, McpTransport, MentionCategory, Message, MessageId, ModelParams,
+    NotificationLevel, PresetId, PromptBuiltinContext, PromptCategory, PromptImportMode,
+    PromptTemplate, PromptVariable, ProviderConfig, ProviderId, ProviderKind, ReasoningEffort,
+    ShaleThemeTokens, ThemeAppearance, ToolApprovalState, ToolCallId, builtin_presets,
+    decode_base64_utf8, encode_base64, parse_mention_trigger, strip_mention_trigger,
 };
 
 use crate::actions::{
@@ -1088,6 +1089,9 @@ impl ShaleRootView {
     ) {
         if matches!(event, CoreEvent::ArenaStarted { .. }) {
             self.bump_arena_entrance_generation();
+        }
+        if self.redirect_late_attachment(&event) {
+            return;
         }
         let draft_context = self.before_core_event(&event, window, cx);
         let mut effect = self.state.apply_core_event(event);
@@ -3653,6 +3657,7 @@ impl ShaleRootView {
             MentionEntry::AttachIndexedFile(file) => {
                 self.strip_active_mention_from_composer(&val, trigger.as_ref(), window, cx);
                 self.emit_command(AppCommand::AttachFiles {
+                    target: self.composer_target(),
                     paths: vec![file.absolute_path],
                 });
                 cx.notify();
@@ -3738,6 +3743,8 @@ impl ShaleRootView {
 
     /// Opens the native OS file picker to attach one or more local files to the composer.
     pub(crate) fn prompt_attach_files(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        // The user may open another chat before choosing a file.
+        let target = self.composer_target();
         let rx = cx.prompt_for_paths(gpui_kit::PathPromptOptions {
             files: true,
             directories: false,
@@ -3749,7 +3756,7 @@ impl ShaleRootView {
                 && !paths.is_empty()
             {
                 let _ = weak.update(cx, |this, cx| {
-                    this.handle_dropped_paths(paths, cx);
+                    this.attach_paths(target, paths, cx);
                 });
             }
         })
@@ -3782,10 +3789,18 @@ impl ShaleRootView {
         .detach();
     }
 
-    /// Handles external file/folder paths dropped onto the thread/composer or chosen via picker.
-    ///
-    /// Emits [`AppCommand::AttachFiles`] so all disk I/O runs off-thread on `ShaleEngine`.
+    /// Handles external file/folder paths dropped or pasted onto the thread/composer.
     pub fn handle_dropped_paths(&mut self, paths: Vec<std::path::PathBuf>, cx: &mut Context<Self>) {
+        self.attach_paths(self.composer_target(), paths, cx);
+    }
+
+    /// Emits [`AppCommand::AttachFiles`] so all disk I/O runs off-thread on `ShaleEngine`.
+    fn attach_paths(
+        &mut self,
+        target: ComposerTarget,
+        paths: Vec<std::path::PathBuf>,
+        cx: &mut Context<Self>,
+    ) {
         let path_strings: Vec<String> = paths
             .into_iter()
             .map(|p| p.to_string_lossy().into_owned())
@@ -3796,6 +3811,7 @@ impl ShaleRootView {
             return;
         }
         self.emit_command(AppCommand::AttachFiles {
+            target,
             paths: path_strings,
         });
         cx.notify();
@@ -4775,6 +4791,11 @@ impl ShaleRootView {
         cx: &mut Context<Self>,
     ) {
         let ks = &event.keystroke;
+        // GPUI still calls the first listener for a key press that an interceptor has stopped.
+        if ks.key == "enter" && EnterPress::is_ignored(cx) {
+            cx.stop_propagation();
+            return;
+        }
         let plain = !ks.modifiers.control
             && !ks.modifiers.platform
             && !ks.modifiers.alt

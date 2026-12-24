@@ -243,7 +243,9 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
         } => {
             state.enqueue_search(window_id, request_seq, query, limit);
         }
-        command @ (AppCommand::SaveComposerDraft { .. } | AppCommand::LoadComposerDraft { .. }) => {
+        command @ (AppCommand::SaveComposerDraft { .. }
+        | AppCommand::LoadComposerDraft { .. }
+        | AppCommand::AddDraftAttachment { .. }) => {
             state.queue_draft_command(command);
             state.spawn_draft_worker();
         }
@@ -545,10 +547,10 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
                 handle_test_knowledge_embeddings(&s, config).await;
             });
         }
-        AppCommand::AttachFiles { paths } => {
+        AppCommand::AttachFiles { target, paths } => {
             let s = Arc::clone(state);
             tokio::spawn(async move {
-                handle_attach_files(&s, paths).await;
+                handle_attach_files(&s, target, paths).await;
             });
         }
         AppCommand::FetchUrlContext { url } => {

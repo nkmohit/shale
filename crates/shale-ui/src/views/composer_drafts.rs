@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use gpui_kit::{App, Context, Global, Task, WeakEntity, Window};
 use shale_core::{
-    AppCommand, Attachment, AttachmentId, ConversationId, CoreEvent, MentionCategory, MessageId,
-    UnsentDraft,
+    AppCommand, Attachment, AttachmentId, ComposerTarget, ConversationId, CoreEvent,
+    MentionCategory, MessageId, UnsentDraft,
 };
 
 use super::ShaleRootView;
@@ -39,9 +39,12 @@ pub(super) struct ComposerDrafts {
     /// Contents at the last save or load, to tell whether there is anything to report.
     saved_text: String,
     saved_attachments: Vec<AttachmentId>,
-    /// The next save must carry the attachments even if they did not change, because the engine
-    /// has them only as part of the draft it handed out.
-    must_send_attachments: bool,
+    /// The next save must report everything, even if nothing seems to have changed. The engine has
+    /// the draft it handed out only as such, and what this window saved before the answer came may
+    /// differ from what the composer holds now.
+    must_report_all: bool,
+    /// The chat that text written without a chat went to. A file chosen with that text follows it.
+    new_chat: Option<ConversationId>,
     /// Attachments seen by the last render, which is where changes to them are noticed.
     rendered_attachments: Vec<AttachmentId>,
     save_task: Option<Task<()>>,
@@ -219,13 +222,14 @@ impl ShaleRootView {
         }
         let ids: Vec<AttachmentId> = self.unsent_attachments().map(|a| a.id).collect();
         let attachments_changed = ids != self.drafts.saved_attachments;
-        let changed = attachments_changed || text != self.drafts.saved_text;
+        let changed =
+            self.drafts.must_report_all || attachments_changed || text != self.drafts.saved_text;
         if !changed && !(closing && self.drafts.requested) {
             return;
         }
-        let send_attachments = attachments_changed || self.drafts.must_send_attachments;
+        let send_attachments = attachments_changed || self.drafts.must_report_all;
         let attachments = send_attachments.then(|| self.unsent_attachments().cloned().collect());
-        self.drafts.must_send_attachments = false;
+        self.drafts.must_report_all = false;
         self.drafts.saved_text.clone_from(&text);
         self.drafts.saved_attachments = ids;
         self.emit_command(AppCommand::SaveComposerDraft {
@@ -274,11 +278,14 @@ impl ShaleRootView {
 
     fn enter_draft_slot(&mut self, slot: Option<ConversationId>) {
         self.drafts.slot = slot;
+        if slot.is_none() {
+            self.drafts.new_chat = None;
+        }
         self.drafts.requested = false;
         self.drafts.loading = false;
         self.drafts.saved_text.clear();
         self.drafts.saved_attachments.clear();
-        self.drafts.must_send_attachments = false;
+        self.drafts.must_report_all = false;
     }
 
     /// Empties the composer after the window left its chat without opening another. Edit & Branch
@@ -300,6 +307,40 @@ impl ShaleRootView {
         if idle && !self.drafts.requested {
             self.request_composer_draft(false);
         }
+    }
+
+    /// The composer as it is now, for files that are still to be read.
+    pub(super) fn composer_target(&self) -> ComposerTarget {
+        ComposerTarget {
+            window_id: self.state.window_id,
+            conversation_id: self.drafts.slot,
+        }
+    }
+
+    /// Returns `true` when `event` brings a file that does not belong into the composer this
+    /// window shows now. If the window showed another chat when the file was chosen, the file goes
+    /// into the draft of that chat.
+    pub(super) fn redirect_late_attachment(&self, event: &CoreEvent) -> bool {
+        let CoreEvent::ContextAttachmentReady {
+            target: Some(target),
+            attachment,
+            ..
+        } = event
+        else {
+            return false;
+        };
+        if target.window_id != self.state.window_id {
+            return true;
+        }
+        let conversation_id = target.conversation_id.or(self.drafts.new_chat);
+        if conversation_id == self.drafts.slot {
+            return false;
+        }
+        self.emit_command(AppCommand::AddDraftAttachment {
+            conversation_id,
+            attachment: attachment.clone(),
+        });
+        true
     }
 
     /// Handles the draft side of `event` before the state changes.
@@ -337,7 +378,7 @@ impl ShaleRootView {
                 self.drafts.loading = false;
                 self.drafts.saved_text.clone_from(&draft.text);
                 self.drafts.saved_attachments = attachment_ids(&draft.attachments);
-                self.drafts.must_send_attachments = true;
+                self.drafts.must_report_all = true;
                 self.put_before_draft(draft.clone(), window, cx);
             }
             CoreEvent::SendRejected { conversation_id }
@@ -391,6 +432,7 @@ impl ShaleRootView {
                 // Text written before any chat was open continues in the chat that opened for it.
                 self.release_new_chat_slot();
                 self.enter_draft_slot(shown);
+                self.drafts.new_chat = shown;
                 self.request_composer_draft(context.is_new_chat);
                 self.schedule_composer_draft_save(cx);
             } else {

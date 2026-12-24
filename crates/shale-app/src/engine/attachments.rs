@@ -1,12 +1,16 @@
 use std::sync::Arc;
 
-use shale_core::{Attachment, CoreEvent, NotificationLevel};
+use shale_core::{Attachment, ComposerTarget, CoreEvent, NotificationLevel};
 
 use super::image_metadata::strip_image_metadata;
 use super::knowledge::handle_add_knowledge_folder;
 use super::*;
 
-pub(super) async fn handle_attach_files(state: &Arc<EngineState>, paths: Vec<String>) {
+pub(super) async fn handle_attach_files(
+    state: &Arc<EngineState>,
+    target: ComposerTarget,
+    paths: Vec<String>,
+) {
     for raw_path in paths {
         let trimmed = raw_path.trim().to_owned();
         if trimmed.is_empty() {
@@ -47,6 +51,7 @@ pub(super) async fn handle_attach_files(state: &Arc<EngineState>, paths: Vec<Str
         match tokio::task::spawn_blocking(move || ingest_local_file(&ingest_path)).await {
             Ok(Ok(attachment)) => {
                 state.emit(CoreEvent::ContextAttachmentReady {
+                    target: Some(target),
                     attachment,
                     source_url: None,
                 });
@@ -309,6 +314,7 @@ pub(super) fn publish_url_context(
 ) {
     let warning = fetched.warning.take();
     state.emit(CoreEvent::ContextAttachmentReady {
+        target: None,
         attachment: attachment_from_fetched_url(fetched),
         source_url: Some(source_url),
     });

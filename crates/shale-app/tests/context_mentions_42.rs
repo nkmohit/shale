@@ -84,6 +84,10 @@ async fn attach_files_ingests_text_png_folder_and_rejects_binary() {
 
     engine
         .send(AppCommand::AttachFiles {
+            target: shale_core::ComposerTarget {
+                window_id: shale_core::WindowId::new(),
+                conversation_id: None,
+            },
             paths: vec![rust_file.to_string_lossy().into_owned()],
         })
         .expect("send attach rust file");
@@ -111,6 +115,10 @@ async fn attach_files_ingests_text_png_folder_and_rejects_binary() {
 
     engine
         .send(AppCommand::AttachFiles {
+            target: shale_core::ComposerTarget {
+                window_id: shale_core::WindowId::new(),
+                conversation_id: None,
+            },
             paths: vec![png_file.to_string_lossy().into_owned()],
         })
         .expect("send attach png");
@@ -131,6 +139,10 @@ async fn attach_files_ingests_text_png_folder_and_rejects_binary() {
 
     engine
         .send(AppCommand::AttachFiles {
+            target: shale_core::ComposerTarget {
+                window_id: shale_core::WindowId::new(),
+                conversation_id: None,
+            },
             paths: vec![bin_file.to_string_lossy().into_owned()],
         })
         .expect("send attach binary");
@@ -157,6 +169,10 @@ async fn attach_files_ingests_text_png_folder_and_rejects_binary() {
 
     engine
         .send(AppCommand::AttachFiles {
+            target: shale_core::ComposerTarget {
+                window_id: shale_core::WindowId::new(),
+                conversation_id: None,
+            },
             paths: vec![kb_dir.to_string_lossy().into_owned()],
         })
         .expect("send attach folder");

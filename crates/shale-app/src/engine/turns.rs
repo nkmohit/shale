@@ -91,13 +91,7 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
             None => match store.load_tree(conversation_id) {
                 Ok(tree) => (tree, false),
                 Err(shale_store::StoreError::NotFound { .. }) => {
-                    let title = if auto_title_enabled {
-                        derive_conversation_title(&content_clone)
-                            .unwrap_or_else(|| "New Chat".into())
-                    } else {
-                        "New Chat".into()
-                    };
-                    let mut conv = Conversation::new(title);
+                    let mut conv = Conversation::new("New Chat");
                     conv.id = conversation_id;
                     store.create_conversation(&conv)?;
                     (ConversationTree::new(conv), true)
@@ -118,20 +112,6 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
         user_msg.attachments = attachments;
         let user_id = tree.insert_message(user_msg.clone())?;
 
-        // Auto-title brand new conversations from the first user prompt.
-        let mut conversations_changed = created_conversation;
-        let existing_title = tree.conversation().title.trim();
-        if auto_title_enabled
-            && (existing_title.is_empty()
-                || existing_title.eq_ignore_ascii_case("new chat")
-                || existing_title.eq_ignore_ascii_case(FALLBACK_CONVERSATION_TITLE))
-            && let Some(derived) = derive_conversation_title(&content_clone)
-        {
-            tree.conversation_mut().title = derived.clone();
-            store.rename_conversation(conversation_id, &derived)?;
-            conversations_changed = true;
-        }
-
         // Snapshot prompt history BEFORE appending the empty assistant placeholder.
         let history: Vec<Message> = tree.active_path(user_id).into_iter().cloned().collect();
 
@@ -144,10 +124,31 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
             MessageStatus::Streaming,
         );
         tree.insert_message(assistant_msg.clone())?;
-        // Last, because a failure after this would hand back a message that is already saved.
+        // Last of the steps that can fail, because a failure after this would hand back a message
+        // that is already saved.
         store.insert_turn(&user_msg, &assistant_msg)?;
         // Here and not after the task: quitting drops the handler but lets this closure finish.
         task_state.finish_send(send_id, conversation_id, SendOutcome::Saved);
+
+        // Auto-title brand new conversations from the first user prompt. Only now, so that a chat
+        // never has the title of a message that is not in it. The message is saved, so a failure
+        // here must not reject it.
+        let mut conversations_changed = created_conversation;
+        let existing_title = tree.conversation().title.trim();
+        if auto_title_enabled
+            && (existing_title.is_empty()
+                || existing_title.eq_ignore_ascii_case("new chat")
+                || existing_title.eq_ignore_ascii_case(FALLBACK_CONVERSATION_TITLE))
+            && let Some(derived) = derive_conversation_title(&content_clone)
+        {
+            match store.rename_conversation(conversation_id, &derived) {
+                Ok(()) => {
+                    tree.conversation_mut().title = derived;
+                    conversations_changed = true;
+                }
+                Err(err) => tracing::warn!(error = %err, "could not store an automatic title"),
+            }
+        }
 
         Ok::<_, shale_store::StoreError>((
             tree,

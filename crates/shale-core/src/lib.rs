@@ -53,7 +53,7 @@ pub use diff::{
     build_side_by_side, build_side_by_side_hunks, collapse_hunks, compute_line_diff,
     detect_artifact_kind, extract_fenced_artifacts, format_unified_diff, parse_unified_diff,
 };
-pub use draft::UnsentDraft;
+pub use draft::{ComposerTarget, UnsentDraft};
 pub use error::{CoreError, CoreResult};
 pub use events::{
     AppCommand, AppPreferences, ArenaTarget, AutoTitleMode, ConversationSummary, CoreEvent,
