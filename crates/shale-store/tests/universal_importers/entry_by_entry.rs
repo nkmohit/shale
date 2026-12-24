@@ -39,6 +39,28 @@ fn cherry_studio_result_does_not_depend_on_the_order_of_keys() {
 }
 
 #[test]
+fn a_cherry_studio_block_that_is_linked_repeatedly_is_used_once() {
+    let export = json!({ "indexedDB": {
+        "topics": [{ "id": "t1", "messages": [
+            { "id": "m1", "role": "user", "blocks": ["b1", "b2", "b1", "b1"] }
+        ] }],
+        "message_blocks": [
+            { "id": "b1", "type": "main_text", "content": "First." },
+            { "id": "b2", "type": "main_text", "content": "Second." }
+        ]
+    } });
+    let store = mem_store();
+    store
+        .import_auto(export.to_string().as_str(), ImportOptions::default())
+        .unwrap();
+    let conversation = store.list_conversations().unwrap().remove(0);
+    let tree = store.load_tree(conversation.id).unwrap();
+    let content = &tree.all_messages().next().unwrap().content;
+    assert_eq!(content.matches("First.").count(), 1, "{content}");
+    assert!(content.contains("Second."), "{content}");
+}
+
+#[test]
 fn chatbox_sessions_are_found_before_and_after_their_list() {
     let list = r#""chat-sessions-list": [{"id": "a", "name": "Listed"}]"#;
     let session = r#""session:a": {"id": "a", "messages": [{"role": "user", "content": "Hi"}]}"#;

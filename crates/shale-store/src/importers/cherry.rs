@@ -279,10 +279,15 @@ fn parse_cherry_message(
     // Resolve Cherry Studio v1.2+ message blocks, embedded or linked by ID.
     let mut linked_blocks: Vec<Cow<'_, Value>> = Vec::new();
     if let Some(block_refs) = mobj.get("blocks").and_then(Value::as_array) {
+        // Every linked block is copied, so a prepared file could fill the memory by naming
+        // one large block many times.
+        let mut linked_ids = HashSet::new();
         for br in block_refs {
             match br {
                 Value::String(id) => {
-                    if let Some(raw) = blocks.by_id.get(id) {
+                    if let Some(raw) = blocks.by_id.get(id)
+                        && linked_ids.insert(id.as_str())
+                    {
                         linked_blocks.push(Cow::Owned(parse_part(raw, report.format)?));
                     }
                 }

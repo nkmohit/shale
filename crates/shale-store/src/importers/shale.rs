@@ -22,7 +22,12 @@ pub(super) fn parse_shale_json(
         for (index, item) in arr.into_iter().enumerate() {
             // Only one entry is held as a `Value` at a time. It settles repeated keys,
             // which would otherwise make the entry unreadable.
-            let item: Value = serde_json::from_str(item.get()).map_err(invalid)?;
+            let item: Value = serde_json::from_str(item.get()).map_err(|e| {
+                StoreError::Import(format!(
+                    "invalid Shale JSON array, counted from the start of entry {}: {e}",
+                    index + 1
+                ))
+            })?;
             let item_str = serde_json::to_string(&item)?;
             match parse_conversation_json(&item_str) {
                 Ok(tree) => out.push(ParsedConversation {
