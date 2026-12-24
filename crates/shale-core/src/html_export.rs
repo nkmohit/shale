@@ -46,7 +46,7 @@ and the part of a web address after “?”.";
 
 /// What redaction cannot find, in words for the user.
 pub const REDACTION_MISSES: &str = "Cannot find names, passwords, keys in other forms, other \
-folder paths, encoded text, or anything inside pictures. Read the file before you share it.";
+folder paths, encoded text, or anything that a picture shows. Read the file before you share it.";
 
 /// How many private details redaction replaced, by kind.
 ///

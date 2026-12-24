@@ -41,6 +41,19 @@ fn html_export_sends_the_chosen_content_and_shows_the_count(cx: &mut TestAppCont
                 CoreEvent::HtmlExportReported {
                     report: HtmlExportReport {
                         saved_path: None,
+                        ..report.clone()
+                    },
+                },
+                window,
+                cx,
+            );
+            // An older count, for options that are no longer chosen, can end last.
+            view.apply_core_event(
+                CoreEvent::HtmlExportReported {
+                    report: HtmlExportReport {
+                        options: HtmlExportOptions::default(),
+                        redactions: RedactionCounts::default(),
+                        saved_path: None,
                         ..report
                     },
                 },

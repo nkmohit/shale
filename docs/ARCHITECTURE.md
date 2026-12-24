@@ -195,8 +195,10 @@ Credentials never touch SQLite, FTS5, JSON exports, config files, or log output:
 **Settings → Data → Export HTML** writes one web page for people who do not have Shale (`crates/shale-store/src/export_html.rs`):
 
 - **Self-contained and inert**: the file has no script and loads nothing. Its content security policy allows only its own style (by hash) and `data:` pictures. Message text is escaped, and elements are written from the parsed Markdown, so raw HTML in a message shows as text. Links open only `http`, `https`, and `mailto` addresses. A picture that a message links from the web becomes a link.
-- **The sender chooses the content**: messages are always included. Other branches, tool calls and results, reasoning, the system prompt, attachments, and model and cost are options, and the file names the kinds that were left out. The system prompt is the current one of the conversation's preset, plus any system messages.
-- **Redaction** (`crates/shale-store/src/redaction.rs`, on by default) replaces keys and tokens in known forms, home folder and Windows drive paths, mail addresses, and web address queries, also in the title and the generated file name, and shows how many it replaced. It cannot find names, passwords, keys in other forms, encoded text, or anything inside pictures, so read the file before you share it.
+- **The sender chooses the content**: messages, their times, and the error text of failed replies are always included. Other branches, tool calls and results, reasoning, the system prompt, attachments, and model and cost are options, and the file names the kinds that were left out. The system prompt is the current one of the conversation's preset, plus any system messages.
+- **Pictures** go through the same cleaning as before a request (`crates/shale-app/src/engine/image_metadata.rs`), so location, camera and capture time are removed also from older and imported ones. A picture that cannot be cleaned is replaced by a sentence.
+- **Limits**: a message that the Markdown parser could not handle quickly, or that makes it panic, is written as plain text. Such a panic does not count as a crash.
+- **Redaction** (`crates/shale-store/src/redaction.rs`, on by default) replaces keys and tokens in known forms, home folder and Windows drive paths, mail addresses, and web address queries, also in the title and the generated file name, and shows how many it replaced. It cannot find names, passwords, keys in other forms, encoded text, or anything that a picture shows, so read the file before you share it.
 
 ### Deny-by-Default MCP Safety Boundary
 
@@ -237,4 +239,5 @@ Single source of truth: [`crates/shale-bench/src/budgets.rs`](../crates/shale-be
 | SQLite FTS5 search (100,000 messages) | CI Gate (`shale-bench ci`) | `p50 < 50.0 ms` & `p95 < 100.0 ms` |
 | Loaded working-set RSS (50 chats × 500 messages) | CI Gate (`shale-bench ci`) | `< 250 MiB` |
 | Knowledge base hybrid search (1,000 docs) | CI Gate (`shale-bench ci`) | `p50 < 200.0 ms` & `p95 < 250.0 ms` |
+| Shareable HTML export (1,000 messages) | CI Gate (`shale-bench ci`) | `p50 < 500 ms` goal (`< 1500 ms` CI ceiling), and at most 3 times as long for 2,000 messages |
 | Release download size (`target/release/shale`) | CI Gate (`shale-bench ci`) | `< 30 MB` gzip-9 (`< 60 MB` raw) with headroom tracking |

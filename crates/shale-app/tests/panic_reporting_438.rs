@@ -41,6 +41,20 @@ async fn background_panic_is_reported_without_its_message_and_engine_survives() 
     let (engine, mut events) =
         ShaleEngine::spawn_on(&tokio::runtime::Handle::current(), store, secrets, config);
 
+    // A panic that its caller handles is not reported: the first report below is the next one.
+    let handled = shale_core::catch_expected_panic(|| panic!("a parser gave up"));
+    assert!(handled.is_none());
+    assert_eq!(
+        std::fs::read_dir(dir.path())
+            .expect("read log dir")
+            .filter(|entry| {
+                let name = entry.as_ref().expect("dir entry").file_name();
+                name.to_string_lossy().starts_with("crash-")
+            })
+            .count(),
+        0
+    );
+
     let conversation_text = "the user's private words".to_owned();
     let task = tokio::task::spawn_blocking(move || panic!("cannot parse {conversation_text}"));
     assert!(task.await.is_err_and(|err| err.is_panic()));

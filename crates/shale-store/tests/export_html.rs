@@ -86,8 +86,17 @@ fn tool_call(name: &str, arguments: serde_json::Value, output: &str) -> ToolCall
     call
 }
 
+/// Exports with pictures that need no cleaning, which is the task of the app.
+fn export_with(
+    tree: &ConversationTree,
+    system_prompt: Option<&str>,
+    options: &HtmlExportOptions,
+) -> HtmlExport {
+    export_conversation_html(tree, system_prompt, options, &|_| Ok(None))
+}
+
 fn export(tree: &ConversationTree, options: &HtmlExportOptions) -> HtmlExport {
-    let export = export_conversation_html(tree, None, options);
+    let export = export_with(tree, None, options);
     assert_is_inert(&export.html);
     export
 }
@@ -262,7 +271,7 @@ fn hostile_content_stays_text_everywhere() {
             redact,
             ..EVERYTHING
         };
-        let html = export_conversation_html(&tree, Some(attack), &options).html;
+        let html = export_with(&tree, Some(attack), &options).html;
         assert_is_inert(&html);
         assert!(html.contains("&lt;script&gt;alert(1)&lt;/script&gt;"));
     }
@@ -329,6 +338,36 @@ fn only_whole_pictures_in_known_formats_are_embedded() {
 }
 
 #[test]
+fn every_embedded_picture_is_cleaned_first() {
+    let gif = encode_base64(b"GIF89a cleaned");
+    let picture =
+        |name: &str, data: &str| attachment(name, AttachmentKind::Image, Some(data.to_owned()));
+    let damaged = encode_base64(b"\x89PNG\r\n\x1a\n damaged");
+    let mut message = user("");
+    message.attachments = vec![picture("a", PNG), picture("b", &damaged)];
+    let tree = tree_with("T", vec![message]);
+    let clean = |data: &str| {
+        if data == PNG {
+            Ok(Some(gif.clone()))
+        } else {
+            Err("it is <damaged>".to_owned())
+        }
+    };
+    let html = export_conversation_html(&tree, None, &EVERYTHING, &clean).html;
+    assert_is_inert(&html);
+    assert!(!html.contains(PNG) && !html.contains(&damaged));
+    assert!(html.contains(&format!("src=\"data:image/gif;base64,{gif}\"")));
+    assert!(html.contains("<bdi>b</bdi> (not included: it is &lt;damaged&gt;)</p>"));
+
+    // Pictures that are not in the file are not read either.
+    let options = HtmlExportOptions {
+        attachments: false,
+        ..EVERYTHING
+    };
+    let _ = export_conversation_html(&tree, None, &options, &|_| panic!("cleaned in vain"));
+}
+
+#[test]
 fn direction_characters_cannot_disguise_names_code_or_links() {
     let mut message = assistant("`a\u{202e}b` שלום [x](https://example.com/\u{202e}gpj.exe)");
     message.attachments = vec![attachment(
@@ -363,6 +402,137 @@ fn long_and_deeply_nested_text_is_kept() {
     }
 }
 
+/// Runs `test` with as much stack as the threads that the app exports on.
+fn on_a_small_stack(test: fn()) {
+    std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(test)
+        .expect("thread")
+        .join()
+        .expect("test passes");
+}
+
+#[test]
+fn text_that_would_exhaust_the_parser_is_shown_as_it_is() {
+    on_a_small_stack(|| {
+        for (name, markdown) in [
+            ("footnotes in footnotes", "[^a]:".repeat(80_000)),
+            ("escapes in footnotes", r"[^\]a]:".repeat(50_000)),
+            (
+                "lists that go on in the next line",
+                (0..60)
+                    .map(|line| " ".repeat(line * 200) + &"+ ".repeat(100) + "a\n")
+                    .collect(),
+            ),
+            (
+                "the same with tabs",
+                (0..60)
+                    .map(|line| "\t".repeat(line * 50) + &"+ ".repeat(100) + "a\n")
+                    .collect(),
+            ),
+            ("unfinished HTML", "a ".to_owned() + &"<?".repeat(250_000)),
+            (
+                "unfinished HTML after line breaks of Windows",
+                "a <?\r\n".repeat(80_000),
+            ),
+            ("escaped backticks", "\\`` ".repeat(100_000)),
+            ("link ends", "[".repeat(200_000) + &"]".repeat(200_000)),
+            ("starts of formulas", "\\[ ".repeat(150_000)),
+            ("paragraphs", "a\n\n".repeat(150_000)),
+            (
+                "table cells",
+                "|a|a|\n|-|-|\n".to_owned() + &"|a|a|\n".repeat(80_000),
+            ),
+            ("emphasis", "*a ".repeat(100_000)),
+            ("backticks", (1..900).map(|n| "`".repeat(n) + " ").collect()),
+        ] {
+            let started = std::time::Instant::now();
+            let html = render(&markdown);
+            println!("{name}: {:?}", started.elapsed());
+            assert!(html.starts_with("<pre class=\"wrap\""), "{name}");
+            let text = html.replace("&lt;", "<").replace("&gt;", ">");
+            assert!(
+                text.contains(markdown.replace('\r', "").trim_end()),
+                "{name}"
+            );
+        }
+    });
+}
+
+#[test]
+fn text_just_below_the_limits_fits_the_stack() {
+    on_a_small_stack(|| {
+        for (name, markdown) in [
+            ("emphasis", "*a ".repeat(1_999) + &"a* ".repeat(1_999)),
+            ("strong", "*".repeat(1_999) + "a" + &"*".repeat(1_999)),
+            ("quotes", ">".repeat(100) + "a"),
+            ("lists", "- ".repeat(100) + "a"),
+            ("footnotes", "[^a]:".repeat(100) + "a"),
+            (
+                "table cells",
+                "|a|a|\n|-|-|\n".to_owned() + &"|a|a|\n".repeat(3_500),
+            ),
+            ("paragraphs", "a\n\n".repeat(7_500)),
+        ] {
+            let started = std::time::Instant::now();
+            let html = render(&markdown);
+            println!("{name}: {:?}", started.elapsed());
+            assert!(!html.starts_with("<pre class=\"wrap\""), "{name}");
+        }
+    });
+}
+
+#[test]
+fn long_ordinary_messages_are_still_formatted() {
+    let row = "| `code_name` | **bold** and *more* | [docs](https://example.com/a) | 1 < 2 |\n";
+    let html = render(&("| a | b | c | d |\n|---|---|---|---|\n".to_owned() + &row.repeat(500)));
+    assert_eq!(html.matches("<tr>").count(), 501);
+
+    let section = "## Part\n\nSome *text* with `code`, a_long_name and [a link](https://a.example/b).\n\n\
+                   - **One**: first\n    - > quoted\n\n```json\n{\"a\": [1, 2], \"b\": \"c\"}\n```\n\n";
+    let html = render(&section.repeat(700));
+    assert_eq!(html.matches("<h4 ").count(), 700);
+}
+
+#[test]
+fn a_panic_of_the_parser_does_not_stop_the_export() {
+    for markdown in [
+        "a\n===\n---\nb\n===",
+        "- ```\n1.",
+        "1. ```\n-",
+        "- $$\n1.",
+        "1. $$\n-",
+        "- $$$$$$$$$$]\n    ```$$\n1.",
+    ] {
+        let mut reply = assistant(markdown);
+        reply.reasoning = Some(markdown.into());
+        let html = export(&tree_with("T", vec![reply, user("next")]), &EVERYTHING).html;
+        assert!(html.contains("next"));
+    }
+    // Without a formula, this is the text that the parser gets.
+    assert_eq!(
+        render("a\n===\n---\nb\n==="),
+        "<pre class=\"wrap\" dir=\"auto\">a\n===\n---\nb\n===</pre>\n"
+    );
+}
+
+#[test]
+fn a_short_message_cannot_make_a_huge_file() {
+    // Text that looks like the mark of the first formula, as older versions wrote it.
+    let formula = "x+".repeat(60_000);
+    let marks = "\u{E000}0\u{E001}".repeat(20_000);
+    let html = render(&format!("$${formula}$$\n\n{marks}"));
+    assert!(html.len() < 2_000_000, "{}", html.len());
+    assert!(html.contains(&marks), "the marks are ordinary text");
+
+    // Every link repeats the address.
+    let address = format!("https://example.com/{}", "a".repeat(200_000));
+    let links = format!("{}\n\n[r]: {address}", "[r] ".repeat(3_000));
+    let html = render(&links);
+    assert!(html.len() < 2_000_000, "{}", html.len());
+    assert!(html.starts_with("<pre class=\"wrap\"") && html.contains(&address));
+}
+
 #[test]
 fn markdown_is_rendered_from_its_structure() {
     let html = render(
@@ -385,7 +555,18 @@ fn math_is_shown_as_symbols_and_kept_as_text_in_code() {
     assert!(html.contains("costs $5."));
     assert!(!html.contains(['\u{E000}', '\u{E001}']));
     // A message can contain the marks that the exporter uses itself.
-    assert!(render("\u{E000}7\u{E001} $x$").contains('\u{E000}'));
+    let html = render("\u{E000}0\u{E001} $x$");
+    assert!(html.contains("\u{E000}0\u{E001} <span class=\"math\" title=\"x\">"));
+    // A formula also comes back in the names of footnotes.
+    assert!(!render("a[^$x$]\n\n[^$x$]: b").contains('\u{E000}'));
+}
+
+#[test]
+fn a_formula_in_a_list_item_does_not_end_the_item() {
+    let html = render("- a\n\n  $$x^2$$\n\n    b\n- c");
+    assert_eq!(html.matches("<ul>").count(), 1, "{html}");
+    assert!(html.contains("title=\"x^2\""), "{html}");
+    assert!(!html.contains("<pre>"), "{html}");
 }
 
 #[test]
@@ -423,14 +604,14 @@ fn sender_choices_decide_what_goes_in() {
     tree.switch_to_branch(active.expect("active leaf"))
         .expect("known leaf");
 
-    let all = export_conversation_html(&tree, Some("Be kind"), &EVERYTHING).html;
+    let all = export_with(&tree, Some("Be kind"), &EVERYTHING).html;
     assert_is_inert(&all);
     let nothing = HtmlExportOptions {
         model_and_cost: false,
         redact: false,
         ..HtmlExportOptions::default()
     };
-    let least = export_conversation_html(&tree, Some("Be kind"), &nothing).html;
+    let least = export_with(&tree, Some("Be kind"), &nothing).html;
     for part in [
         "Be kind",
         "secret thought",
@@ -505,7 +686,7 @@ fn redaction_covers_every_part_and_counts() {
         redact: true,
         ..EVERYTHING
     };
-    let result = export_conversation_html(&tree, Some(secret), &options);
+    let result = export_with(&tree, Some(secret), &options);
     assert_is_inert(&result.html);
     for private in ["ghp_", "jane", "token=abc"] {
         assert!(!result.html.contains(private), "{private} is still there");
@@ -586,8 +767,9 @@ fn golden_file_for_code_math_tool_call_and_picture() -> TestResult {
     Ok(())
 }
 
+/// The time for this is measured by gate 10 of `shale-bench ci`, in an optimized build.
 #[test]
-fn a_thousand_messages_export_quickly() {
+fn a_thousand_messages_are_exported_completely() {
     let messages = (0..1_000)
         .map(|index| {
             if index % 2 == 0 {
@@ -604,17 +786,10 @@ fn a_thousand_messages_export_quickly() {
         redact: true,
         ..EVERYTHING
     };
-    let started = std::time::Instant::now();
-    let export = export_conversation_html(&tree, None, &options);
-    let elapsed = started.elapsed();
-    println!("exported 1,000 messages in {elapsed:?}");
+    let export = export_with(&tree, None, &options);
     assert_eq!(export.html.matches("<article").count(), 1_000);
-    // Unoptimized builds of the parsers are many times slower than what users run.
-    let limit = if cfg!(debug_assertions) { 60_000 } else { 500 };
-    assert!(
-        elapsed < std::time::Duration::from_millis(limit),
-        "{elapsed:?}"
-    );
+    assert_eq!(export.html.matches("<ul>").count(), 500);
+    assert_eq!(export.redactions.folder_paths, 500);
 }
 
 proptest! {

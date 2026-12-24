@@ -22,6 +22,7 @@ use shale_store::{
     write_private_file_atomic, write_private_file_unique,
 };
 
+use super::image_metadata::clean_base64_image;
 use super::mcp::prune_saved_always_allow_for_server;
 use super::scheduler::BackgroundTaskCancel;
 use super::*;
@@ -221,7 +222,14 @@ fn render_html_export(
         Some(Err(err)) => return Err(err),
     };
     let system_prompt = preset.as_ref().map(|preset| preset.system_prompt.as_str());
-    Ok(export_conversation_html(tree, system_prompt, options))
+    // Older and imported conversations can hold pictures with their original metadata.
+    let clean_picture = |data: &str| Ok(clean_base64_image(data)?.map(|image| image.data_base64));
+    Ok(export_conversation_html(
+        tree,
+        system_prompt,
+        options,
+        &clean_picture,
+    ))
 }
 
 /// Returns `true` if the export name comes from the title, not from the user. The settings

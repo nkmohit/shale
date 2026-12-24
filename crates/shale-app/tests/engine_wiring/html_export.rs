@@ -101,3 +101,70 @@ async fn html_export_counts_first_then_saves_without_replacing_a_file_655() {
     }
     handle.shutdown();
 }
+
+/// Pictures from before #855, or from an import, still have the metadata of the camera.
+#[tokio::test]
+async fn html_export_removes_metadata_from_older_pictures_655() {
+    use shale_core::{Attachment, AttachmentId, AttachmentKind, encode_base64};
+
+    let mut photo = Vec::new();
+    image::RgbImage::new(8, 8)
+        .write_to(
+            &mut std::io::Cursor::new(&mut photo),
+            image::ImageFormat::Jpeg,
+        )
+        .unwrap();
+    let clean_photo = encode_base64(&photo);
+    let mut segment = vec![0xFF, 0xE1, 0, 28];
+    segment.extend_from_slice(b"Exif\0\0GPS 52.52N, 13.40E");
+    segment.resize(2 + 28, 0);
+    photo.splice(2..2, segment);
+    let photo = encode_base64(&photo);
+    let damaged = encode_base64(b"\x89PNG\r\n\x1a\n GPS 52.52N, 13.40E");
+
+    let export_dir = tempdir().unwrap();
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let conversation = shale_core::Conversation::new("Photos");
+    store.create_conversation(&conversation).unwrap();
+    let mut message = shale_core::Message::user(conversation.id, None, "Look");
+    message.attachments = [&photo, &damaged]
+        .into_iter()
+        .map(|data| Attachment {
+            id: AttachmentId::new(),
+            name: "photo.jpg".into(),
+            mime_type: "image/jpeg".into(),
+            kind: AttachmentKind::Image,
+            size_bytes: 1,
+            path: None,
+            data_base64: Some(data.clone()),
+        })
+        .collect();
+    store.insert_message(&message).unwrap();
+
+    let cfg = base_test_config().with_export_dir(export_dir.path());
+    let (handle, mut rx) =
+        ShaleEngine::spawn_on(&tokio::runtime::Handle::current(), store, secrets, cfg);
+    wait_bootstrap(&mut rx).await;
+    handle
+        .send(AppCommand::ExportConversation {
+            conversation_id: conversation.id,
+            format: ExportFormat::Html(HtmlExportOptions {
+                attachments: true,
+                ..HtmlExportOptions::default()
+            }),
+            destination_path: String::new(),
+            overwrite_existing: false,
+        })
+        .unwrap();
+    let report = recv_report(&mut rx).await;
+    let html = std::fs::read_to_string(report.saved_path.unwrap()).unwrap();
+    assert!(html.contains(&format!("data:image/jpeg;base64,{clean_photo}")));
+    assert!(!html.contains(&photo) && !html.contains(&damaged));
+    assert_eq!(html.matches("<img").count(), 1);
+    assert!(
+        html.contains("(not included: it is damaged, so private details"),
+        "{html}"
+    );
+    handle.shutdown();
+}

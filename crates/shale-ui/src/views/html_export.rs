@@ -90,7 +90,7 @@ impl ShaleRootView {
                     .child("Share as a Web Page"),
             )
             .child(note(
-                "Writes one HTML file that opens in any browser without a network. Your messages and the replies are always included. Choose what else goes in:"
+                "Writes one HTML file that opens in any browser without a network. It always includes your messages and the replies, the time of each message, and the error text of replies that failed. Choose what else goes in:"
                     .to_owned(),
             ))
             .child(

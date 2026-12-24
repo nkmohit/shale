@@ -5,6 +5,7 @@
 pub mod budgets;
 pub mod compare;
 pub mod hardware;
+pub mod html_export;
 pub mod knowledge;
 pub mod mock_server;
 pub mod runner;
@@ -28,6 +29,7 @@ pub use hardware::{
     parse_windows_process_table, parse_windows_working_set_kb, read_self_pss_kb, read_self_rss_kb,
     sample_process_tree_cpu_secs, sample_process_tree_memory, terminate_process_tree,
 };
+pub use html_export::bench_html_export;
 pub use knowledge::{
     DEFAULT_KNOWLEDGE_BENCH_QUERIES, DEFAULT_KNOWLEDGE_DOC_COUNT, DEFAULT_KNOWLEDGE_TOP_K,
     KnowledgeBenchConfig, KnowledgeBenchDetail, KnowledgeCorpusSummary, KnowledgeDocKind,

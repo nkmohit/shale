@@ -46,11 +46,15 @@ pub fn subscribe_panic_notices() -> broadcast::Receiver<PanicNotice> {
 /// Installs the process-wide panic hook on top of the current one.
 ///
 /// Crash reports go next to `log`. Without a log directory the hook still
-/// announces the panic.
+/// announces the panic. A panic inside [`shale_core::catch_expected_panic`] is
+/// not reported, because its caller handles it.
 pub fn install_panic_hook(log: Option<Arc<RotatingLog>>) {
     let previous_hook = std::panic::take_hook();
     let reports_written = AtomicUsize::new(0);
     std::panic::set_hook(Box::new(move |info| {
+        if shale_core::is_panic_expected() {
+            return;
+        }
         previous_hook(info);
 
         let crash_report = log.as_deref().and_then(|log| {

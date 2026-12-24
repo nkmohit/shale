@@ -33,7 +33,7 @@ mod split_secrets;
 pub use db::{Store, write_private_file, write_private_file_atomic, write_private_file_unique};
 pub use error::{StoreError, StoreResult};
 pub use export::{export_conversation_json, export_conversation_markdown};
-pub use export_html::{HtmlExport, export_conversation_html, html_export_title};
+pub use export_html::{CleanPicture, HtmlExport, export_conversation_html, html_export_title};
 pub use import_chatgpt::{ImportReport, import_chatgpt_export, import_chatgpt_reader};
 pub use importers::{
     FORMAT_SNIFF_PREFIX_BYTES, ImportInput, ImportOptions, ImportReport as UniversalImportReport,

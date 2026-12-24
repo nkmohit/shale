@@ -4052,8 +4052,15 @@ impl ShaleUiState {
         format!("refresh-models:{provider_id}")
     }
 
-    /// Keeps the saved file of the last export when the same export is only counted again.
+    /// Keeps the saved file of the last export when the same export is only counted again, and
+    /// ignores a count that the user has made obsolete by choosing something else. Counts run at
+    /// the same time, so an older one can end last.
     fn apply_html_export_report(&mut self, mut report: HtmlExportReport) {
+        let is_current = report.options == self.html_export_options
+            && Some(report.conversation_id) == self.active_conversation_id();
+        if report.saved_path.is_none() && !is_current {
+            return;
+        }
         if report.saved_path.is_none()
             && let Some(last) = &self.last_html_export
             && last.conversation_id == report.conversation_id

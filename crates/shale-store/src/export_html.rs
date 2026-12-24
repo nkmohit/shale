@@ -8,8 +8,11 @@
 //! - Nothing loads by itself. Pictures are `data:` addresses made from attachments, there is
 //!   no script, and a content security policy forbids everything else as a second barrier.
 //! - Links only open `http`, `https` and `mailto` addresses.
+//! - A message cannot stop the export or make it very large. Text that the Markdown parser
+//!   cannot handle quickly and safely goes into the file as plain text, see [`parser_work`].
 
-use std::collections::{HashMap, HashSet};
+use std::borrow::Cow;
+use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write as _;
 use std::sync::LazyLock;
 
@@ -21,8 +24,8 @@ use shale_core::mermaid::{LayoutEdge, LayoutGraph, NodeShape, parse_and_layout_m
 use shale_core::theme::{RgbaColor, ShaleThemeTokens};
 use shale_core::{
     Attachment, AttachmentKind, ConversationTree, HtmlExportOptions, Message, MessageId,
-    MessageStatus, RedactionCounts, Role, ToolApprovalState, ToolCallRecord, decode_base64_utf8,
-    encode_base64,
+    MessageStatus, RedactionCounts, Role, ToolApprovalState, ToolCallRecord, catch_expected_panic,
+    decode_base64_utf8, encode_base64,
 };
 use syntect::parsing::{ParseState, ScopeStack, SyntaxReference, SyntaxSet};
 use syntect::util::LinesWithEndings;
@@ -37,25 +40,39 @@ const MAX_IMAGES_BASE64: usize = 32 * 1024 * 1024;
 /// Longest text attachment that is shown in full.
 const MAX_ATTACHMENT_TEXT: usize = 256 * 1024;
 
-/// Longest message that is parsed as Markdown. The parser needs more than linear time for some
-/// texts, so longer ones are shown as plain text.
+/// Longest message that is parsed as Markdown. Longer ones are shown as plain text.
 const MAX_MARKDOWN_BYTES: usize = 512 * 1024;
 /// Deepest nesting of quotes, lists and emphasis that is shown.
 const MAX_MARKDOWN_DEPTH: usize = 48;
-/// Most nested block markers on one line, and most emphasis markers in one paragraph, that reach
-/// the parser. It builds a tree as deep as the text asks for, which could exhaust the stack.
-const MAX_BLOCK_MARKERS: usize = 100;
+/// Most containers (quotes, list items and footnotes) within one another, and most emphasis
+/// markers in one paragraph, that reach the parser. It builds a tree as deep as the text asks
+/// for, and even dropping a very deep tree exhausts the stack.
+const MAX_CONTAINERS: usize = 100;
 const MAX_EMPHASIS_MARKERS: usize = 4_000;
+/// Most work for one message and for one export, in the unit of [`parser_work`]. A usual
+/// message needs less than a thousandth of the first.
+const MAX_MESSAGE_WORK: usize = 256 * 1024 * 1024;
+const MAX_EXPORT_WORK: usize = 16 * MAX_MESSAGE_WORK;
+/// Most HTML for one message: this much, and this many times the length of its text. Links can
+/// repeat one long address many times, so the length of a message alone limits nothing.
+const MIN_OUTPUT_LIMIT: usize = 1024 * 1024;
+const MAX_OUTPUT_GROWTH: usize = 16;
 
 /// Longest code block, longest line, and total amount of code that get colors.
 const MAX_COLORED_BLOCK: usize = 32 * 1024;
 const MAX_COLORED_LINE: usize = 1_000;
 const MAX_COLORED_TOTAL: usize = 256 * 1024;
 
-/// Marks where math was taken out of the text before the Markdown parser saw it, because the
-/// parser would read `_` and `*` in a formula as emphasis. Both are private use characters.
+/// Start and end of the mark that stands for a formula while the Markdown parser reads the text,
+/// because the parser would take `_` and `*` in a formula for emphasis. Both are private use
+/// characters. A message can contain them too, so [`new_math_mark`] adds a random part.
 const MATH_START: char = '\u{E000}';
 const MATH_END: char = '\u{E001}';
+
+/// Removes private details, such as the place and the camera, from a picture in base64. Returns
+/// `None` if there was nothing to remove, or the reason why the picture cannot be cleaned, which
+/// completes the sentence "not included: ...".
+pub type CleanPicture<'a> = &'a dyn Fn(&str) -> Result<Option<String>, String>;
 
 /// A finished export.
 #[derive(Debug, Clone)]
@@ -68,14 +85,15 @@ pub struct HtmlExport {
 /// Exports the active branch, or every branch, as one self-contained HTML file.
 ///
 /// `system_prompt` is the prompt of the conversation's preset. It is used only if `options`
-/// include the system prompt.
+/// include the system prompt. Every picture goes through `clean_picture` before it is embedded.
 #[must_use]
 pub fn export_conversation_html(
     tree: &ConversationTree,
     system_prompt: Option<&str>,
     options: &HtmlExportOptions,
+    clean_picture: CleanPicture<'_>,
 ) -> HtmlExport {
-    let mut page = Page::new(options);
+    let mut page = Page::new(options, clean_picture);
     let conversation = tree.conversation();
     let title = page.redact(&sanitize_markdown_heading(&conversation.title));
     let title = if title.is_empty() {
@@ -116,7 +134,12 @@ pub fn export_conversation_html(
 /// Returns the title that the export shows, for the name of the file.
 #[must_use]
 pub fn html_export_title(tree: &ConversationTree, options: &HtmlExportOptions) -> String {
-    Page::new(options).redact(&tree.conversation().title)
+    let title = &tree.conversation().title;
+    if options.redact {
+        redact_text(title, &mut RedactionCounts::default())
+    } else {
+        title.clone()
+    }
 }
 
 /// Returns the messages that are not on the active branch, as one list for each branch end.
@@ -167,30 +190,38 @@ impl LeftOut {
 
 struct Page<'a> {
     options: &'a HtmlExportOptions,
+    clean_picture: CleanPicture<'a>,
     out: String,
     redactions: RedactionCounts,
-    left_out: std::collections::BTreeSet<LeftOut>,
+    left_out: BTreeSet<LeftOut>,
     /// The number of each message in the file, for references between branches.
     numbers: HashMap<MessageId, usize>,
-    models: std::collections::BTreeSet<String>,
+    models: BTreeSet<String>,
     cost_usd: Option<f64>,
     images_base64: usize,
+    /// How much more [`parser_work`] this export may do.
+    work_left: usize,
+    /// Start of every mark for a formula, up to its number. See [`new_math_mark`].
+    math_mark: String,
     colored_bytes: usize,
     /// Loaded for the first code block with a language and freed with the page.
     syntaxes: Option<SyntaxSet>,
 }
 
 impl<'a> Page<'a> {
-    fn new(options: &'a HtmlExportOptions) -> Self {
+    fn new(options: &'a HtmlExportOptions, clean_picture: CleanPicture<'a>) -> Self {
         Self {
             options,
+            clean_picture,
             out: String::new(),
             redactions: RedactionCounts::default(),
-            left_out: std::collections::BTreeSet::new(),
+            left_out: BTreeSet::new(),
             numbers: HashMap::new(),
-            models: std::collections::BTreeSet::new(),
+            models: BTreeSet::new(),
             cost_usd: None,
             images_base64: 0,
+            work_left: MAX_EXPORT_WORK,
+            math_mark: new_math_mark(),
             colored_bytes: 0,
             syntaxes: None,
         }
@@ -429,13 +460,8 @@ impl<'a> Page<'a> {
         let data = attachment.data_base64.as_deref().map(str::trim);
 
         if attachment.kind == AttachmentKind::Image {
-            let picture = data.and_then(|data| Some((image_type(data)?, data)));
-            let fits = |data: &str| {
-                data.len() <= MAX_IMAGE_BASE64
-                    && self.images_base64 + data.len() <= MAX_IMAGES_BASE64
-            };
-            let problem = match picture {
-                Some((mime_type, data)) if fits(data) => {
+            match self.picture(data) {
+                Ok((mime_type, data)) => {
                     self.images_base64 += data.len();
                     let _ = write!(
                         self.out,
@@ -445,12 +471,9 @@ impl<'a> Page<'a> {
                     self.out.push_str("><figcaption dir=\"auto\">");
                     push_visible(&mut self.out, &name);
                     self.out.push_str("</figcaption></figure>\n");
-                    return;
                 }
-                Some(_) => "too large to include",
-                None => "not available",
-            };
-            self.attachment_line("Picture", &name, problem);
+                Err(problem) => self.attachment_line("Picture", &name, &problem),
+            }
             return;
         }
 
@@ -472,34 +495,94 @@ impl<'a> Page<'a> {
         self.out.push_str("</details>\n");
     }
 
+    /// Returns the type and the cleaned data of a picture, or why it is not in the file.
+    fn picture<'d>(&self, data: Option<&'d str>) -> Result<(&'static str, Cow<'d, str>), String> {
+        let fits = |data: &str| {
+            data.len() <= MAX_IMAGE_BASE64 && self.images_base64 + data.len() <= MAX_IMAGES_BASE64
+        };
+        let data = data
+            .filter(|data| image_type(data).is_some())
+            .ok_or("not available")?;
+        if !fits(data) {
+            return Err("too large to include".to_owned());
+        }
+        let cleaned =
+            (self.clean_picture)(data).map_err(|reason| format!("not included: {reason}"))?;
+        let data = cleaned.map_or(Cow::Borrowed(data), Cow::Owned);
+        // Cleaning can turn the pixels, which can change the format and the size.
+        let mime_type = image_type(&data).ok_or("not available")?;
+        if !fits(&data) {
+            return Err("too large to include".to_owned());
+        }
+        Ok((mime_type, data))
+    }
+
     fn attachment_line(&mut self, kind: &str, name: &str, note: &str) {
         let _ = write!(self.out, "<p class=\"note\">{kind}: <bdi>");
         push_visible(&mut self.out, name);
-        let _ = writeln!(self.out, "</bdi> ({note})</p>");
+        self.out.push_str("</bdi> (");
+        push_escaped(&mut self.out, note);
+        self.out.push_str(")</p>\n");
     }
 
     fn markdown(&mut self, source: &str) {
         let source = self.redact(source);
-        if source.len() > MAX_MARKDOWN_BYTES || nests_too_deeply(&source) {
+        if !self.formatted(&source) {
             self.plain(&source);
-            return;
         }
-        let (prepared, math) = take_out_math(&source);
-        let Ok(root) = markdown::to_mdast(&prepared, &markdown::ParseOptions::gfm()) else {
-            // Only MDX can fail to parse, and it is off.
-            self.plain(&source);
-            return;
+    }
+
+    /// Writes `source` as formatted text. Returns `false`, and writes nothing, if that would
+    /// take too long, become too large, or if the parser cannot read the text.
+    fn formatted(&mut self, source: &str) -> bool {
+        if source.len() > MAX_MARKDOWN_BYTES || math_search_work(source) > MAX_MESSAGE_WORK {
+            return false;
+        }
+        while source.contains(&self.math_mark) {
+            self.math_mark = new_math_mark();
+        }
+        let mark = self.math_mark.clone();
+        let (prepared, math) = take_out_math(source, &mark);
+        // This checks the text that the parser gets, in which formulas have become marks.
+        let work = parser_work(&prepared);
+        if work > MAX_MESSAGE_WORK.min(self.work_left) {
+            return false;
+        }
+        self.work_left -= work;
+        // Version 1.0.0 of the parser panics on some texts (wooorm/markdown-rs#275).
+        let parsed =
+            catch_expected_panic(|| markdown::to_mdast(&prepared, &markdown::ParseOptions::gfm()));
+        let Some(Ok(root)) = parsed else {
+            tracing::warn!("the Markdown parser failed, so a message is exported as plain text");
+            return false;
         };
-        let mut definitions = HashMap::new();
-        collect_definitions(&root, &mut definitions, 0);
-        MarkdownWriter {
+
+        let start = self.out.len();
+        let redactions = self.redactions;
+        let limit = start + MIN_OUTPUT_LIMIT + MAX_OUTPUT_GROWTH * source.len();
+        let mut addresses = HashMap::new();
+        collect_definitions(&root, &mut addresses, 0);
+        let mut writer = MarkdownWriter {
             page: self,
             source: &prepared,
+            mark: &mark,
             math: &math,
-            definitions: &definitions,
+            definitions: HashMap::new(),
+            limit,
             in_link: false,
+        };
+        // Many links can share one long address, so each address is checked only once.
+        writer.definitions = addresses
+            .into_iter()
+            .map(|(name, url)| (name, writer.safe_url(url)))
+            .collect();
+        writer.node(&root, 0);
+        if writer.is_full() {
+            self.out.truncate(start);
+            self.redactions = redactions;
+            return false;
         }
-        .node(&root, 0);
+        true
     }
 
     fn finish(
@@ -611,13 +694,22 @@ struct MarkdownWriter<'p, 'a, 'm> {
     page: &'p mut Page<'a>,
     /// The text that was parsed, to which the positions of the nodes refer.
     source: &'m str,
+    /// Start of the marks in `source`, and the formulas that they stand for.
+    mark: &'m str,
     math: &'m [Math],
-    definitions: &'m HashMap<&'m str, &'m str>,
+    /// The addresses of reference links by name, or `None` for those that must not open.
+    definitions: HashMap<&'m str, Option<String>>,
+    /// Length of the page at which writing stops, see [`MAX_OUTPUT_GROWTH`].
+    limit: usize,
     /// HTML does not allow a link inside another one, but a picture can be inside a link.
     in_link: bool,
 }
 
 impl MarkdownWriter<'_, '_, '_> {
+    fn is_full(&self) -> bool {
+        self.page.out.len() > self.limit
+    }
+
     fn nodes(&mut self, nodes: &[Node], depth: usize) {
         for node in nodes {
             self.node(node, depth);
@@ -631,6 +723,9 @@ impl MarkdownWriter<'_, '_, '_> {
     }
 
     fn node(&mut self, node: &Node, depth: usize) {
+        if self.is_full() {
+            return;
+        }
         if depth > MAX_MARKDOWN_DEPTH {
             let text = node
                 .position()
@@ -688,13 +783,15 @@ impl MarkdownWriter<'_, '_, '_> {
             Node::Code(code) => self.code_block(code.lang.as_deref(), &code.value),
             Node::ThematicBreak(_) => self.page.out.push_str("<hr>\n"),
             Node::FootnoteDefinition(note) => {
+                let name = self.restore_math(&note.identifier);
                 self.page.out.push_str("<div class=\"footnote\"><sup>");
-                self.page.code(&note.identifier);
+                self.page.code(&name);
                 self.wrapped("</sup> ", &note.children, "</div>\n", depth);
             }
             Node::FootnoteReference(note) => {
+                let name = self.restore_math(&note.identifier);
                 self.page.out.push_str("<sup>");
-                self.page.code(&note.identifier);
+                self.page.code(&name);
                 self.page.out.push_str("</sup>");
             }
             // Links use reference definitions, which show nothing themselves.
@@ -730,17 +827,24 @@ impl MarkdownWriter<'_, '_, '_> {
                     self.page.out.push_str("</code>");
                 }
             }
-            Node::Link(link) => self.link(&link.url, &link.children, depth),
-            Node::LinkReference(link) => {
-                match self.definitions.get(link.identifier.as_str()).copied() {
-                    Some(url) => self.link(url, &link.children, depth),
-                    None => self.nodes(&link.children, depth + 1),
-                }
+            Node::Link(link) => {
+                let url = self.safe_url(&link.url);
+                self.link(url.as_deref(), &link.children, depth);
             }
-            Node::Image(image) => self.remote_image(&image.alt, &image.url),
+            Node::LinkReference(link) => {
+                let url = self.definitions.get(link.identifier.as_str());
+                let url = url.cloned().flatten();
+                self.link(url.as_deref(), &link.children, depth);
+            }
+            Node::Image(image) => {
+                let url = self.safe_url(&image.url);
+                self.remote_image(&image.alt, url.as_deref());
+            }
             Node::ImageReference(image) => {
-                let url = self.definitions.get(image.identifier.as_str()).copied();
-                self.remote_image(&image.alt, url.unwrap_or_default());
+                // Inside a link, the address is not written, so it is not copied either.
+                let url = self.definitions.get(image.identifier.as_str());
+                let url = url.filter(|_| !self.in_link).cloned().flatten();
+                self.remote_image(&image.alt, url.as_deref());
             }
 
             // The parser creates these only for syntax that is off, or inside a node that is
@@ -798,10 +902,11 @@ impl MarkdownWriter<'_, '_, '_> {
         self.page.out.push_str("</code></pre>\n");
     }
 
-    fn link(&mut self, url: &str, children: &[Node], depth: usize) {
-        match self.safe_url(url) {
+    /// Writes a link to `url`, or only its text if the address must not open.
+    fn link(&mut self, url: Option<&str>, children: &[Node], depth: usize) {
+        match url {
             Some(url) => {
-                self.page.open_link(&url);
+                self.page.open_link(url);
                 self.in_link = true;
                 self.wrapped("", children, "</a>", depth);
                 self.in_link = false;
@@ -812,10 +917,10 @@ impl MarkdownWriter<'_, '_, '_> {
 
     /// Writes a picture from the web as a link, because loading it would tell its server who
     /// opened the file and when.
-    fn remote_image(&mut self, alt: &str, url: &str) {
+    fn remote_image(&mut self, alt: &str, url: Option<&str>) {
         let alt = self.restore_math(alt);
-        let url = self.safe_url(url).filter(|_| !self.in_link);
-        if let Some(url) = &url {
+        let url = url.filter(|_| !self.in_link);
+        if let Some(url) = url {
             self.page.open_link(url);
         }
         self.page.out.push_str("[picture");
@@ -844,7 +949,7 @@ impl MarkdownWriter<'_, '_, '_> {
     /// Writes the text and shows the formulas that [`take_out_math`] removed from it.
     fn text_with_math(&mut self, text: &str) {
         let mut rest = text;
-        while let Some((before, math, after)) = next_math(rest, self.math) {
+        while let Some((before, math, after)) = next_math(rest, self.mark, self.math) {
             self.page.text(before);
             self.page.out.push_str(if math.display {
                 "<span class=\"math display\""
@@ -864,7 +969,7 @@ impl MarkdownWriter<'_, '_, '_> {
     fn restore_math(&self, text: &str) -> String {
         let mut restored = String::with_capacity(text.len());
         let mut rest = text;
-        while let Some((before, math, after)) = next_math(rest, self.math) {
+        while let Some((before, math, after)) = next_math(rest, self.mark, self.math) {
             restored.push_str(before);
             restored.push_str(&math.original);
             rest = after;
@@ -883,10 +988,21 @@ struct Math {
     display: bool,
 }
 
-/// Replaces the formulas in `source` with numbered marks. Finds them the way the chat does.
-fn take_out_math(source: &str) -> (String, Vec<Math>) {
+/// Returns the start of a mark that no text can know in advance. The mark of the third formula is
+/// this, then `2`, then [`MATH_END`].
+fn new_math_mark() -> String {
+    let (random, _) = uuid::Uuid::new_v4().as_u64_pair();
+    format!("{MATH_START}{random:016x}-")
+}
+
+/// Replaces the formulas in `source` with marks that start with `mark`. Finds them the way the
+/// chat does.
+fn take_out_math(source: &str, mark: &str) -> (String, Vec<Math>) {
     let mut math = Vec::new();
-    if !source.contains('$') && !source.contains("\\[") {
+    if !["$", "\\[", "\\("]
+        .iter()
+        .any(|start| source.contains(start))
+    {
         return (source.to_owned(), math);
     }
     let mut prepared = String::with_capacity(source.len());
@@ -897,7 +1013,7 @@ fn take_out_math(source: &str) -> (String, Vec<Math>) {
             return;
         }
         prepared.push_str(&source[copied..range.start]);
-        let _ = write!(prepared, "{MATH_START}{}{MATH_END}", math.len());
+        let _ = write!(prepared, "{mark}{}{MATH_END}", math.len());
         copied = range.end;
         math.push(Math {
             original: source[range].to_owned(),
@@ -912,10 +1028,12 @@ fn take_out_math(source: &str) -> (String, Vec<Math>) {
                 closed: true,
                 ..
             } => {
-                // Keep the line break after the formula, which ends the paragraph.
-                let range = block.byte_range();
-                let length = block.as_str(source).trim_end().len();
-                take(range.start..range.start + length, latex.clone(), true);
+                // Keep the line break after the formula, which ends the paragraph, and the
+                // spaces before it, which can make it part of a list item.
+                let start = block.byte_range().start;
+                let text = block.as_str(source).trim_end();
+                let indent = text.len() - text.trim_start_matches([' ', '\t']).len();
+                take(start + indent..start + text.len(), latex.clone(), true);
             }
             RichBlock::Markdown(markdown)
                 if !matches!(markdown.kind, MarkdownBlockKind::CodeFence { .. }) =>
@@ -936,55 +1054,186 @@ fn take_out_math(source: &str) -> (String, Vec<Math>) {
     (prepared, math)
 }
 
-/// Splits `text` at its first mark. A mark that a message contains itself names no formula or
-/// repeats one of the same message, so it can do no harm.
-fn next_math<'t, 'm>(text: &'t str, math: &'m [Math]) -> Option<(&'t str, &'m Math, &'t str)> {
-    for (start, _) in text.match_indices(MATH_START) {
-        let after_start = &text[start + MATH_START.len_utf8()..];
-        let digits = after_start.bytes().take_while(u8::is_ascii_digit).count();
-        if let Some(rest) = after_start[digits..].strip_prefix(MATH_END)
-            && let Some(math) = after_start[..digits]
-                .parse()
-                .ok()
-                .and_then(|index: usize| math.get(index))
-        {
-            return Some((&text[..start], math, rest));
-        }
-    }
-    None
+/// Splits `text` at its first mark.
+fn next_math<'t, 'm>(
+    text: &'t str,
+    mark: &str,
+    math: &'m [Math],
+) -> Option<(&'t str, &'m Math, &'t str)> {
+    let (before, after) = text.split_once(mark)?;
+    let (number, rest) = after.split_once(MATH_END)?;
+    Some((before, math.get(number.parse::<usize>().ok()?)?, rest))
 }
 
-/// Whether `source` could nest deeper than the parser can handle safely.
-fn nests_too_deeply(source: &str) -> bool {
-    let too_many_blocks = source.lines().any(|line| {
-        let mut previous = ' ';
-        line.chars()
-            .take_while(|c| {
-                c.is_ascii_digit() || matches!(c, ' ' | '\t' | '>' | '-' | '+' | '*' | '.' | ')')
-            })
-            .filter(|c| {
-                // A list marker counts only if a space follows it.
-                let ends_list_marker =
-                    matches!(c, ' ' | '\t') && matches!(previous, '-' | '+' | '*' | '.' | ')');
-                let is_marker = *c == '>' || ends_list_marker;
-                previous = *c;
-                is_marker
-            })
-            .count()
-            > MAX_BLOCK_MARKERS
-    });
-    // Emphasis never reaches past a blank line.
-    let too_much_emphasis = source.split("\n\n").any(|paragraph| {
-        let mut previous = ' ';
-        let markers = paragraph.chars().filter(|c| {
-            // An underscore inside a word never opens emphasis.
-            let is_marker = matches!(c, '*' | '~') || (*c == '_' && !previous.is_alphanumeric());
-            previous = *c;
-            is_marker
-        });
-        markers.count() > MAX_EMPHASIS_MARKERS
-    });
-    too_many_blocks || too_much_emphasis
+/// The most bytes that the search for formulas may read more than once: from every start of a
+/// formula with brackets, it looks for the end.
+fn math_search_work(source: &str) -> usize {
+    let starts = source.matches("\\[").count() + source.matches("\\(").count();
+    starts.saturating_mul(source.len())
+}
+
+/// Estimates from above how many steps the Markdown parser needs for `source`, or returns
+/// `usize::MAX` if it could build too deep a tree. This reads `source` once and parses nothing.
+///
+/// Three things make version 1.0.0 of the parser slow:
+///
+/// - It looks for the end of HTML and code, and reads the label of a link again. None of this
+///   reaches beyond an empty line, so each counts with the length of its paragraph.
+/// - For each piece of a paragraph, such as a run of emphasis markers, it goes through a list of
+///   the earlier ones. It also walks through all nested emphasis for each piece of text.
+/// - For each piece of the whole message, which is a line, link or table cell, it goes through a
+///   list of the earlier ones.
+fn parser_work(source: &str) -> usize {
+    #[derive(Default)]
+    struct Paragraph {
+        length: usize,
+        /// Places from which the parser may read the rest of the paragraph.
+        searches: usize,
+        /// Code ends at the next run of as many backticks, so only the last run of each length
+        /// can be searched for in vain.
+        backtick_runs: BTreeSet<usize>,
+        pieces: usize,
+        /// Markers that can start emphasis.
+        emphasis_markers: usize,
+    }
+    impl Paragraph {
+        fn work(&self) -> usize {
+            if self.emphasis_markers > MAX_EMPHASIS_MARKERS {
+                return usize::MAX;
+            }
+            let searches = self.searches + self.backtick_runs.len();
+            (self.length.saturating_mul(searches))
+                .saturating_add(self.pieces.saturating_pow(2))
+                .saturating_add(3 * self.emphasis_markers.pow(2))
+        }
+    }
+
+    let (mut work, mut pieces) = (0_usize, 0_usize);
+    let mut paragraph = Paragraph::default();
+    // For the parser, `\n`, `\r\n` and a single `\r` end a line.
+    let lines = source
+        .split('\n')
+        .flat_map(|line| line.strip_suffix('\r').unwrap_or(line).split('\r'));
+    for line in lines {
+        pieces += 1;
+        if line.trim_matches([' ', '\t']).is_empty() {
+            work = work.saturating_add(std::mem::take(&mut paragraph).work());
+            continue;
+        }
+        let containers = containers_at_start(line);
+        if containers > MAX_CONTAINERS {
+            return usize::MAX;
+        }
+        pieces += containers;
+        paragraph.length += line.len() + 1;
+
+        let bytes = line.as_bytes();
+        let mut previous = b' ';
+        for (at, &byte) in bytes.iter().enumerate() {
+            let next = bytes.get(at + 1).copied().unwrap_or(b' ');
+            let starts_run = byte != previous;
+            let is_paragraph_piece = match byte {
+                b'|' => {
+                    pieces += 1;
+                    false
+                }
+                b']' => {
+                    pieces += 1;
+                    paragraph.searches += 1;
+                    true
+                }
+                b'[' | b'&' | b'\\' | b'!' | b'@' => true,
+                b'<' => {
+                    let starts_html =
+                        next.is_ascii_alphabetic() || matches!(next, b'/' | b'!' | b'?');
+                    paragraph.searches += usize::from(starts_html);
+                    true
+                }
+                b'`' => {
+                    if starts_run {
+                        let run = bytes[at..].iter().take_while(|b| **b == b'`').count();
+                        paragraph.backtick_runs.insert(run);
+                        // After a backslash, the parser takes the run for a shorter one, which
+                        // no later run may match.
+                        paragraph.searches += usize::from(previous == b'\\');
+                    }
+                    starts_run
+                }
+                b'*' | b'_' | b'~' => {
+                    // An underscore inside a word never starts emphasis.
+                    let is_inside_word = byte == b'_' && previous.is_ascii_alphanumeric();
+                    paragraph.emphasis_markers += usize::from(!is_inside_word);
+                    starts_run
+                }
+                // Addresses that become links without any markup.
+                b':' => next == b'/',
+                b'w' | b'W' => bytes[at..]
+                    .get(..4)
+                    .is_some_and(|start| start.eq_ignore_ascii_case(b"www.")),
+                _ => false,
+            };
+            paragraph.pieces += usize::from(is_paragraph_piece);
+            previous = byte;
+        }
+    }
+    work.saturating_add(paragraph.work())
+        .saturating_add(pieces.saturating_pow(2))
+}
+
+/// The most quotes, list items and footnotes that can be open after the start of `line`, or 0 if
+/// the line starts none. They are either new or continue from earlier lines. Without a marker, a
+/// container continues only on a line that is indented by at least two more columns.
+fn containers_at_start(line: &str) -> usize {
+    let (mut rest, mut columns, mut markers) = (line, 0, 0);
+    loop {
+        let text = rest.trim_start_matches([' ', '\t']);
+        let spaces = &rest[..rest.len() - text.len()];
+        // A tab is up to four columns wide.
+        columns += spaces.len() + 3 * spaces.matches('\t').count();
+        let Some(length) = container_marker_length(text) else {
+            break;
+        };
+        markers += 1;
+        rest = &text[length..];
+        // One space belongs to the marker.
+        rest = rest.strip_prefix(' ').unwrap_or(rest);
+    }
+    if markers == 0 {
+        0
+    } else {
+        markers + columns / 2
+    }
+}
+
+/// Returns the length of the marker of a quote, list item or footnote at the start of `text`.
+fn container_marker_length(text: &str) -> Option<usize> {
+    let bytes = text.as_bytes();
+    let length = match bytes.first()? {
+        b'>' => return Some(1),
+        b'[' if bytes.get(1) == Some(&b'^') => {
+            let mut end = 2;
+            loop {
+                match bytes.get(end)? {
+                    b']' => break,
+                    b'[' | b' ' | b'\t' => return None,
+                    b'\\' => end += 2,
+                    _ => end += 1,
+                }
+            }
+            return (bytes.get(end + 1) == Some(&b':')).then_some(end + 2);
+        }
+        b'-' | b'+' | b'*' => 1,
+        b'0'..=b'9' => {
+            let digits = bytes.iter().take_while(|b| b.is_ascii_digit()).count();
+            if !matches!(bytes.get(digits), Some(b'.' | b')')) {
+                return None;
+            }
+            digits + 1
+        }
+        _ => return None,
+    };
+    // A list marker counts only if a space or the end of the line follows it.
+    matches!(bytes.get(length), None | Some(b' ' | b'\t')).then_some(length)
 }
 
 fn collect_definitions<'n>(
