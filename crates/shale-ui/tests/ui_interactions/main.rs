@@ -31,6 +31,9 @@ use shale_ui::{
     benchmark_10k_state, demo_showcase_state, register_keybindings,
 };
 
+#[path = "../common/layout_audit.rs"]
+mod layout_audit;
+
 mod accessible_roles;
 mod activity;
 mod approvals;
@@ -41,6 +44,7 @@ mod artifact_pane;
 mod branch_map;
 mod chat;
 mod cold_start;
+mod compact_and_large_text;
 mod composer;
 mod composer_drafts;
 mod cost_and_inspector;
