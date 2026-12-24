@@ -7323,6 +7323,7 @@ dependencies = [
  "chrono",
  "encoding_rs",
  "icu_normalizer",
+ "markdown",
  "proptest",
  "serde",
  "serde_json",
