@@ -244,6 +244,9 @@ const TRUNCATED_TOOL_CALL_REASON: &str = "The model output was cut off by the to
 const INVALID_TOOL_ARGUMENTS_REASON: &str =
     "Tool call arguments were incomplete or not a JSON object. The tool was not executed.";
 
+/// Reason shown when a task that reads stored data panicked.
+const INTERNAL_ERROR: &str = "an internal error occurred";
+
 /// Shown on a response whose streaming task panicked.
 const STREAM_PANIC_ERROR: &str =
     "An internal error interrupted this response. The text received so far was kept.";

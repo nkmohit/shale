@@ -2,8 +2,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use shale_core::{
-    CoreEvent, DiscoveredRuntimeSummary, ModelInfo, NotificationLevel, ProviderId, ProviderKind,
-    SearchIndexStatus,
+    AppCommand, AppPreferences, CoreEvent, DiscoveredRuntimeSummary, ModelInfo, NotificationLevel,
+    PresetId, ProviderId, ProviderKind, SearchIndexStatus, StoredData,
 };
 use shale_providers::detect_local_servers;
 use shale_store::repo::McpCredentialMigration;
@@ -370,6 +370,7 @@ pub(super) fn spawn_bootstrap(
                         error = %err,
                         "blocking task panicked while loading AppPreferences"
                     );
+                    pref_state.report_unreadable(StoredData::Preferences, INTERNAL_ERROR.into());
                 }
             }
         });

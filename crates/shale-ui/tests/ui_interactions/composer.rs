@@ -1644,6 +1644,7 @@ fn state_with_staged_image(supports_vision: Option<bool>) -> shale_ui::ShaleUiSt
         pricing: Some(shale_core::ModelPricing::free()),
     };
     let mut state = shale_ui::ShaleUiState::default();
+    mark_everything_loaded(&mut state);
     state.active_tree = Some(shale_core::ConversationTree::new(
         shale_core::Conversation::new("Images"),
     ));
@@ -2355,6 +2356,7 @@ fn composer_toolbar_controls_do_not_clip_at_900x600_across_scales_and_large_thre
     let template = demo_showcase_state();
     let mut bench = benchmark_10k_state();
     bench.sidebar_collapsed = false;
+    mark_everything_loaded(&mut bench);
     bench.knowledge_folders = template.knowledge_folders;
     bench.knowledge_rag_enabled = true;
     bench.mcp_servers = template.mcp_servers;

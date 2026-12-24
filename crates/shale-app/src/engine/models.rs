@@ -5,7 +5,7 @@ use chrono::{DateTime, Utc};
 use shale_core::vision::{ModelVisionSupport, SavedModelVision, vision_support_by_name};
 use shale_core::{
     CoreEvent, DiscoveredRuntimeSummary, ModelInfo, ModelPricing, NotificationLevel,
-    ProviderConfig, ProviderId, ProviderKind, ToolRefusal, builtin_model_catalog,
+    ProviderConfig, ProviderId, ProviderKind, StoredData, ToolRefusal, builtin_model_catalog,
     scheduled_model_pricing_at,
 };
 use shale_providers::{ProviderError, discover_local_runtimes, discover_local_runtimes_at};
@@ -729,14 +729,11 @@ impl EngineState {
                 });
             }
             Ok(Err(err)) => {
-                self.notify(
-                    NotificationLevel::Error,
-                    "Provider Configuration Error",
-                    format!("Failed to load providers: {err}"),
-                );
+                self.report_unreadable(StoredData::Providers, err.to_string());
             }
             Err(err) => {
                 tracing::error!(error = %err, "blocking task panicked while loading providers");
+                self.report_unreadable(StoredData::Providers, INTERNAL_ERROR.into());
             }
         }
     }
@@ -760,6 +757,21 @@ impl EngineState {
                 state.emit_web_search_keys().await;
             }
         });
+    }
+
+    /// Tells the user and every window that `data` could not be read. A window that still waits
+    /// for it then says so, instead of asking the user to try again in a moment.
+    pub(super) fn report_unreadable(&self, data: StoredData, reason: String) {
+        self.notify(
+            NotificationLevel::Error,
+            "Could Not Read Your Data",
+            format!(
+                "Shale could not read your {}: {}. Quit Shale and open it again.",
+                data.label(),
+                reason.trim_end_matches('.')
+            ),
+        );
+        self.emit(CoreEvent::StoredDataUnreadable { data, reason });
     }
 }
 

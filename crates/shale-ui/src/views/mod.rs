@@ -74,10 +74,11 @@ use shale_core::{
     ConversationId, CoreEvent, DEFAULT_MCP_TOOL_TIMEOUT_SECS, ExternalAppKind, Folder, FolderId,
     MAX_ARENA_COLUMNS, MAX_MCP_TOOL_TIMEOUT_SECS, MIN_MCP_TOOL_TIMEOUT_SECS, McpServerConfig,
     McpTransport, MentionCategory, Message, MessageId, ModelParams, NotificationLevel, PresetId,
-    PromptBuiltinContext, PromptCategory, PromptImportMode, PromptTemplate, ProviderChoiceError,
-    ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, ReturnedPromptSource,
-    ShaleThemeTokens, ThemeAppearance, ToolApprovalState, ToolCallId, builtin_presets,
-    decode_base64_utf8, encode_base64, parse_mention_trigger, strip_mention_trigger,
+    PresetInstance, PromptBuiltinContext, PromptCategory, PromptImportMode, PromptTemplate,
+    ProviderChoiceError, ProviderConfig, ProviderId, ProviderKind, ReasoningEffort,
+    ReturnedPromptSource, ShaleThemeTokens, ThemeAppearance, ToolApprovalState, ToolCallId,
+    builtin_presets, decode_base64_utf8, encode_base64, parse_mention_trigger,
+    strip_mention_trigger,
 };
 
 use self::approval_keys::{ApprovalKeyGuard, platform_reports_repeat};
@@ -102,6 +103,7 @@ use crate::actions::{
 use crate::bench_probe::{
     NativeLatencyBenchConfig, NativeLatencyCompleteCallback, NativeLatencyProbe,
 };
+use crate::provider_routing::{NOTHING_CHANGED, NOTHING_SAVED, NOTHING_SENT};
 use crate::state::{
     AppMode, CommandCallback, ComposerMcpStatus, FrameTimingTracker, InChatFindField,
     InChatFindMatch, McpBlankValue, McpSecretsForm, MentionEntry, ModelPickerOption,
@@ -428,6 +430,7 @@ pub struct ShaleRootView {
     pub(crate) preset_editor_inputs: Option<PresetEditorInputs>,
     pub(crate) preset_editor_hotkey_slot: Option<u8>,
     pub(crate) preset_editor_provider: Option<ProviderKind>,
+    pub(crate) preset_editor_instance: Option<PresetInstance>,
     pub(crate) preset_editor_reasoning_effort: Option<ReasoningEffort>,
     pub(crate) preset_editor_tools_enabled: bool,
     pub(crate) preset_editor_mcp_servers: Vec<String>,
@@ -1068,6 +1071,7 @@ impl ShaleRootView {
             preset_editor_inputs: None,
             preset_editor_hotkey_slot: None,
             preset_editor_provider: None,
+            preset_editor_instance: None,
             preset_editor_reasoning_effort: None,
             preset_editor_tools_enabled: true,
             preset_editor_mcp_servers: Vec::new(),
@@ -1249,7 +1253,9 @@ impl ShaleRootView {
     ) {
         if matches!(
             event,
-            CoreEvent::ModelsUpdated { .. } | CoreEvent::ProvidersUpdated { .. }
+            CoreEvent::ModelsUpdated { .. }
+                | CoreEvent::ProvidersUpdated { .. }
+                | CoreEvent::LocalRuntimesDiscovered { .. }
         ) {
             self.palette_model_rows.take();
         }
@@ -1493,6 +1499,14 @@ impl ShaleRootView {
                     model_input.update(cx, |s, cx| s.set_value(model, window, cx));
                 }
             }
+        }
+        if effect.persist_preferences {
+            self.persist_preferences();
+        }
+        if let Some(preset) = effect.unsaved_preset
+            && self.is_preset_editor_empty(cx)
+        {
+            self.fill_preset_editor(&preset, window, cx);
         }
         if effect.sync_web_search {
             let url = self.state.web_search.searxng_url.clone();
@@ -2487,16 +2501,69 @@ impl ShaleRootView {
         cx.notify();
     }
 
-    /// Applies an [`AssistantPreset`] and synchronizes Inspector sliders & max-tokens input (#29).
+    /// Applies an [`AssistantPreset`], synchronizes Inspector sliders & max-tokens input (#29)
+    /// and saves the choice. Changes nothing until everything is loaded, and says so.
     pub fn apply_preset_and_sync(
         &mut self,
         preset: &AssistantPreset,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        if self.refuse_choice_while_loading(cx) {
+            return;
+        }
         self.state.apply_preset(preset);
+        self.save_applied_preset(preset.id, window, cx);
+    }
+
+    /// Saves a preset that was just applied.
+    fn save_applied_preset(
+        &mut self,
+        preset_id: PresetId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         self.sync_model_param_widgets(window, cx);
         self.persist_preferences();
+        self.emit_command(AppCommand::SelectPreset { preset_id });
+        self.refuse_undecided_provider(cx);
+    }
+
+    /// Tells the user that a preset or model cannot be chosen yet. Returns `true` in that case,
+    /// and the caller must not change anything.
+    pub(crate) fn refuse_choice_while_loading(&mut self, cx: &mut Context<Self>) -> bool {
+        self.refuse_while_loading("Choice Not Applied", NOTHING_CHANGED, cx)
+    }
+
+    /// Refuses to save a preset that names a provider while only the built-in ones are known.
+    fn refuse_preset_while_loading(&mut self, cx: &mut Context<Self>) -> bool {
+        self.refuse_while_loading("Preset Not Saved", NOTHING_SAVED, cx)
+    }
+
+    fn refuse_while_loading(
+        &mut self,
+        title: &str,
+        consequence: &str,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let Some(message) = self.state.loading_message(consequence) else {
+            return false;
+        };
+        self.state
+            .push_notification(NotificationLevel::Warning, title, message);
+        cx.notify();
+        true
+    }
+
+    /// Tells the user what to set up when no provider could be chosen for the selected
+    /// model. Returns `true` in that case, and the caller must not send anything.
+    pub(crate) fn refuse_undecided_provider(&mut self, cx: &mut Context<Self>) -> bool {
+        let provider_id = self.state.active_provider_id;
+        let Some(message) = self.state.undecided_provider_message(provider_id) else {
+            return false;
+        };
+        self.ask_for_provider(message, cx);
+        true
     }
 
     /// Synchronizes `temp_slider`, `top_p_slider`, and any materialized Inspector inputs with `state.model_params`.
@@ -3006,6 +3073,7 @@ impl ShaleRootView {
         self.editing_preset_id = None;
         self.preset_editor_hotkey_slot = None;
         self.preset_editor_provider = None;
+        self.preset_editor_instance = None;
         self.preset_editor_reasoning_effort = None;
         self.preset_editor_tools_enabled = true;
         self.preset_editor_mcp_servers.clear();
@@ -3026,8 +3094,40 @@ impl ShaleRootView {
         cx.notify();
     }
 
+    /// Returns whether the user has nothing in the preset editor that could get lost.
+    fn is_preset_editor_empty(&self, cx: &Context<Self>) -> bool {
+        self.editing_preset_id.is_none()
+            && self.preset_editor_inputs.as_ref().is_none_or(|i| {
+                [
+                    &i.name,
+                    &i.desc,
+                    &i.icon,
+                    &i.model,
+                    &i.temp,
+                    &i.top_p,
+                    &i.max_tokens,
+                ]
+                .into_iter()
+                .all(|input| input.read(cx).value().is_empty())
+                    && i.prompt.read(cx).value().is_empty()
+            })
+    }
+
     /// Populates the Settings -> Presets editor form for editing an existing preset.
     pub(crate) fn start_edit_preset(
+        &mut self,
+        preset: &AssistantPreset,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.fill_preset_editor(preset, window, cx);
+        if let Some(inputs) = &self.preset_editor_inputs {
+            inputs.name.update(cx, |s, cx| s.focus(window, cx));
+        }
+    }
+
+    /// Shows `preset` in the preset editor without moving the keyboard focus there.
+    fn fill_preset_editor(
         &mut self,
         preset: &AssistantPreset,
         window: &mut Window,
@@ -3036,6 +3136,7 @@ impl ShaleRootView {
         self.editing_preset_id = Some(preset.id);
         self.preset_editor_hotkey_slot = preset.hotkey_slot;
         self.preset_editor_provider = preset.default_provider;
+        self.preset_editor_instance = preset.default_instance.clone();
         self.preset_editor_reasoning_effort = preset.default_params.reasoning_effort;
         self.preset_editor_tools_enabled = preset.default_params.tools_enabled;
         self.preset_editor_mcp_servers = preset.enabled_mcp_servers.clone();
@@ -3092,7 +3193,6 @@ impl ShaleRootView {
         inputs.prompt.update(cx, |s, cx| {
             s.set_value(preset.system_prompt.clone(), window, cx)
         });
-        inputs.name.update(cx, |s, cx| s.focus(window, cx));
         cx.notify();
     }
 
@@ -3247,6 +3347,9 @@ impl ShaleRootView {
         };
         let prompt = inputs.prompt.read(cx).value().trim().to_owned();
 
+        if self.preset_editor_provider.is_some() && self.refuse_preset_while_loading(cx) {
+            return;
+        }
         let is_editing = self.editing_preset_id.is_some();
         let preset_id = self.editing_preset_id.unwrap_or_default();
         let default_params = ModelParams {
@@ -3268,13 +3371,20 @@ impl ShaleRootView {
             icon: if icon.is_empty() { "bot".into() } else { icon },
             system_prompt: prompt,
             default_provider: self.preset_editor_provider,
+            default_instance: self.preset_editor_instance.clone(),
             default_model: (!model_raw.is_empty()).then_some(model_raw),
             default_params,
             enabled_mcp_servers: self.preset_editor_mcp_servers.clone(),
             hotkey_slot: self.preset_editor_hotkey_slot,
         };
 
-        self.state.store_preset(preset.clone());
+        self.state.note_edited_preset(&preset);
+        self.state.submitted_presets.push(preset.clone());
+        if let Some(existing) = self.state.presets.iter_mut().find(|p| p.id == preset_id) {
+            *existing = preset.clone();
+        } else {
+            self.state.presets.push(preset.clone());
+        }
         self.emit_command(AppCommand::SavePreset { preset });
         if self.state.active_preset_id == Some(preset_id) {
             self.sync_model_param_widgets(window, cx);
@@ -3362,6 +3472,9 @@ impl ShaleRootView {
             cx.notify();
             return;
         }
+        if self.refuse_preset_while_loading(cx) {
+            return;
+        }
         let base_name = self
             .state
             .active_preset()
@@ -3374,6 +3487,7 @@ impl ShaleRootView {
             icon: "sparkles".into(),
             system_prompt: prompt,
             default_provider: Some(self.state.active_provider),
+            default_instance: self.state.active_instance(),
             default_model: Some(self.state.active_model_id.clone()),
             default_params: self.state.model_params.clone(),
             // An empty list would give the copy the tools of every server.
@@ -5641,10 +5755,11 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let refusal = self.state.loading_message(NOTHING_CHANGED);
         self.state
             .select_quick_ask_model(provider_id, provider, model_id);
-        if !self.state.quick_ask.is_streaming {
-            self.state.quick_ask.error = None;
+        if refusal.is_some() || !self.state.quick_ask.is_streaming {
+            self.state.quick_ask.error = refusal;
         }
         let qa_input = self.ensure_quick_ask_input(window, cx);
         qa_input.update(cx, |input, cx| input.focus(window, cx));
@@ -5669,6 +5784,15 @@ impl ShaleRootView {
         model: &ModelSelection,
         cx: &mut Context<Self>,
     ) -> Result<Option<ProviderId>, ProviderChoiceError> {
+        if *model == self.state.window_model() {
+            // First, because this text names the preset that led here.
+            if self.refuse_undecided_provider(cx) {
+                return Err(ProviderChoiceError::NotSetUp(model.provider));
+            }
+        } else if let Some(message) = self.state.loading_message(NOTHING_SENT) {
+            self.ask_for_provider(message, cx);
+            return Err(ProviderChoiceError::StillLoading);
+        }
         let choice =
             self.state
                 .request_provider_id(model.provider_id, model.provider, &model.model_id);
@@ -5795,6 +5919,12 @@ impl ShaleRootView {
 
         self.state.quick_ask.model_picker_open = false;
 
+        if let Some(message) = self.state.undecided_quick_ask_message() {
+            self.state.quick_ask.prompt = prompt;
+            self.state.quick_ask.error = Some(message);
+            cx.notify();
+            return;
+        }
         if self.state.is_quick_ask_provider_missing_key() {
             let provider_label = self.state.quick_ask_provider_label();
             self.state.quick_ask.prompt = prompt;
@@ -5915,6 +6045,19 @@ impl ShaleRootView {
         // Only promote the in-place answer when it cleanly completed for this exact prompt.
         // Mid-stream, cancelled, or errored answers stream fresh in the new conversation.
         let can_promote_answer = self.state.quick_ask.has_promotable_answer_for(&prompt);
+        // Promoting a finished answer only saves it, and so does a standalone window with any
+        // answer that was asked for; anything else needs a provider and streams (and bills) a
+        // new one.
+        let only_saves =
+            can_promote_answer || (standalone && self.state.quick_ask.was_asked(&prompt));
+        if !only_saves && let Some(message) = self.state.undecided_quick_ask_message() {
+            if !shows_answer {
+                self.state.quick_ask.prompt = prompt;
+            }
+            self.state.quick_ask.error = Some(message);
+            cx.notify();
+            return;
+        }
         // Saving text that already arrived needs no key, whatever state it ended in.
         let can_save_partial = standalone
             && self.state.quick_ask.was_asked(&prompt)
@@ -5936,10 +6079,6 @@ impl ShaleRootView {
             cx.notify();
             return;
         }
-        // Promoting a finished answer only saves it, and so does a standalone window with any
-        // answer that was asked for; anything else streams (and bills) a new one.
-        let only_saves =
-            can_promote_answer || (standalone && self.state.quick_ask.was_asked(&prompt));
         let provider_id = match self.state.quick_ask_request_provider_id() {
             Ok(id) => id,
             Err(_) if only_saves => None,
@@ -6376,6 +6515,7 @@ impl ShaleRootView {
             return;
         };
         match target {
+            _ if self.refuse_choice_while_loading(cx) => {}
             ModelPickerTarget::ActiveChat => {
                 self.state.select_model_with_provider(
                     option.provider_id,
@@ -8384,11 +8524,12 @@ impl ShaleRootView {
         if prompt.is_empty() {
             return;
         }
-        // Running with edits still in the parameter editor must use them, not drop them.
-        if !self.apply_arena_param_editor(cx) {
+        // The columns may still name built-in cards.
+        if let Some(message) = self.state.loading_message(NOTHING_SENT) {
+            self.ask_for_provider(message, cx);
             return;
         }
-        let targets: Vec<ArenaTarget> = self.state.resolved_arena_targets();
+        let mut targets: Vec<ArenaTarget> = self.state.resolved_arena_targets();
         if targets.is_empty() {
             return;
         }
@@ -8836,10 +8977,11 @@ impl ShaleRootView {
     }
 
     fn select_preset_hotkey(&mut self, slot: u8, window: &mut Window, cx: &mut Context<Self>) {
+        if self.refuse_choice_while_loading(cx) {
+            return;
+        }
         if let Some(preset_id) = self.state.select_preset_slot(slot) {
-            self.sync_model_param_widgets(window, cx);
-            self.emit_command(AppCommand::SelectPreset { preset_id });
-            self.persist_preferences();
+            self.save_applied_preset(preset_id, window, cx);
             cx.notify();
         }
     }

@@ -3,10 +3,40 @@
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-use crate::ids::PresetId;
+use crate::ids::{PresetId, ProviderId};
 use crate::provider::{
-    DEFAULT_LOCAL_MODEL_ID, DEFAULT_OPENAI_MODEL_ID, ModelParams, ProviderKind, ReasoningEffort,
+    DEFAULT_LOCAL_MODEL_ID, DEFAULT_OPENAI_MODEL_ID, ModelParams, ProviderConfig, ProviderKind,
+    ReasoningEffort,
 };
+
+/// The exact provider instance and address a preset was saved for.
+///
+/// Several instances can share a [`ProviderKind`], for example a local server and a
+/// hosted service that both speak the OpenAI protocol. The address is kept as well,
+/// because an instance can later be pointed somewhere else.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PresetInstance {
+    pub provider_id: ProviderId,
+    pub base_url: String,
+}
+
+impl PresetInstance {
+    /// Records `config` as it is configured now.
+    #[must_use]
+    pub fn of(config: &ProviderConfig) -> Self {
+        Self {
+            provider_id: config.id,
+            base_url: config.base_url.clone(),
+        }
+    }
+
+    /// Returns whether `config` is the recorded instance, still at the recorded address.
+    #[must_use]
+    pub fn matches(&self, config: &ProviderConfig) -> bool {
+        let address = |url: &str| url.trim().trim_end_matches('/').to_owned();
+        self.provider_id == config.id && address(&self.base_url) == address(&config.base_url)
+    }
+}
 
 /// The built-in "Local Private" preset. It promises that nothing leaves the local network.
 pub const LOCAL_PRIVATE_PRESET_ID: PresetId =
@@ -22,6 +52,10 @@ pub struct AssistantPreset {
     pub icon: String,
     pub system_prompt: String,
     pub default_provider: Option<ProviderKind>,
+    /// Instance of [`Self::default_provider`] to use. `None` for built-in presets and
+    /// for presets saved before instances were recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_instance: Option<PresetInstance>,
     pub default_model: Option<String>,
     pub default_params: ModelParams,
     /// IDs of the MCP servers whose tools requests may use. Empty means no restriction: every
@@ -33,32 +67,18 @@ pub struct AssistantPreset {
 }
 
 impl AssistantPreset {
-    /// Whether this preset runs on a local provider, like the built-in "Local
-    /// Private". While it is active, speech and message text must not go to a
-    /// hosted audio service either.
-    #[must_use]
-    pub fn is_local_only(&self) -> bool {
-        self.default_provider.is_some_and(|kind| kind.is_local())
-    }
-
-    /// Returns whether requests made with this preset may use tools of `server_id`.
+    /// Returns whether this is a preset that ships with Shale, still naming the same provider
+    /// and model.
     ///
-    /// Binding no server leaves the preset unrestricted. A bound server that was removed
-    /// still counts as a binding, so its removal never opens up the others.
+    /// Such a preset means the provider in general. A preset that a user saved or edited was
+    /// meant for one certain card, even if it did not record which.
     #[must_use]
-    pub fn allows_mcp_server(&self, server_id: &str) -> bool {
-        self.enabled_mcp_servers.is_empty()
-            || self.enabled_mcp_servers.iter().any(|id| id == server_id)
-    }
-
-    /// Parameters that selecting this preset applies, including its system prompt.
-    #[must_use]
-    pub fn applied_params(&self) -> ModelParams {
-        let mut params = self.default_params.clone();
-        if params.system_prompt.is_none() && !self.system_prompt.is_empty() {
-            params.system_prompt = Some(self.system_prompt.clone());
-        }
-        params
+    pub fn is_unchanged_builtin(&self) -> bool {
+        builtin_presets().iter().any(|builtin| {
+            builtin.id == self.id
+                && builtin.default_provider == self.default_provider
+                && builtin.default_model == self.default_model
+        })
     }
 }
 
@@ -75,6 +95,7 @@ pub fn builtin_presets() -> Vec<AssistantPreset> {
             system_prompt: "You are a clear, accurate, and thoughtful assistant. Answer directly, structure complex explanations cleanly with Markdown, and state uncertainty honestly."
                 .into(),
             default_provider: None,
+            default_instance: None,
             default_model: None,
             default_params: ModelParams {
                 temperature: Some(0.7),
@@ -92,6 +113,7 @@ pub fn builtin_presets() -> Vec<AssistantPreset> {
             system_prompt: "You are a principal Rust and systems software engineer. Prefer idiomatic, safe, zero-cost abstractions, cite exact complexity and memory implications, avoid unnecessary allocations, and write compiling, well-typed code."
                 .into(),
             default_provider: Some(ProviderKind::Anthropic),
+            default_instance: None,
             default_model: Some("claude-sonnet-5-5".into()),
             default_params: ModelParams {
                 temperature: Some(0.2),
@@ -110,6 +132,7 @@ pub fn builtin_presets() -> Vec<AssistantPreset> {
             system_prompt: "You are a meticulous senior code reviewer. Prioritize bugs, race conditions, security vulnerabilities, error handling gaps, and API design issues over stylistic nitpicks. Provide concrete, minimal fixes."
                 .into(),
             default_provider: Some(ProviderKind::OpenAi),
+            default_instance: None,
             default_model: Some(DEFAULT_OPENAI_MODEL_ID.into()),
             default_params: ModelParams {
                 temperature: Some(0.1),
@@ -127,6 +150,7 @@ pub fn builtin_presets() -> Vec<AssistantPreset> {
             system_prompt: "You are a technical writer. Produce concise, scannable prose with active voice, concrete examples, and zero filler. Favor tables, bullet lists, and clear headings."
                 .into(),
             default_provider: None,
+            default_instance: None,
             default_model: None,
             default_params: ModelParams {
                 temperature: Some(0.4),
@@ -144,6 +168,7 @@ pub fn builtin_presets() -> Vec<AssistantPreset> {
             system_prompt: "You are a fast assistant running on a local model. Keep answers concise, practical, and directly actionable."
                 .into(),
             default_provider: Some(ProviderKind::Ollama),
+            default_instance: None,
             default_model: Some(DEFAULT_LOCAL_MODEL_ID.into()),
             default_params: ModelParams {
                 temperature: Some(0.5),

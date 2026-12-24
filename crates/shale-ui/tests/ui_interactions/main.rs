@@ -57,6 +57,7 @@ mod message_attachments;
 mod message_links;
 mod over_budget;
 mod overlays;
+mod preset_routing;
 mod provider_choice;
 mod quick_ask;
 mod quick_ask_models;

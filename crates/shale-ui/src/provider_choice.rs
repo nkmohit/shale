@@ -10,6 +10,7 @@ use shale_core::{
     ProviderConfig, ProviderId, ProviderKind, only_card_of_kind, resolve_provider_card,
 };
 
+use crate::provider_routing::CardSource;
 use crate::state::ShaleUiState;
 
 /// Returns whether two endpoint URLs reach the same server.
@@ -201,34 +202,9 @@ impl ShaleUiState {
                 && is_same_endpoint(url, c.effective_base_url())
         });
         if let (Some(card), None) = (cards.next(), cards.next()) {
-            self.active_provider_id = Some(card.id);
+            let id = card.id;
+            self.fill_in_card(Some(id), CardSource::ScannedServer);
             self.active_scanned_url = None;
-        }
-    }
-
-    /// Returns the ID to store when a preset switches to `kind`.
-    ///
-    /// The active card stays if it fits. Otherwise there must be exactly one that does. "Local
-    /// Private" accepts only cards on this computer or the local network. Which OpenAI-compatible
-    /// card a preset means is not recorded yet (#571), so for those the ID stays as it is.
-    pub(crate) fn provider_id_for_preset(&self, kind: ProviderKind) -> Option<ProviderId> {
-        if kind == ProviderKind::OpenAiCompatible || !self.providers.iter().any(|c| c.kind == kind)
-        {
-            return self.active_provider_id;
-        }
-        let fitting: Vec<ProviderId> = self
-            .providers
-            .iter()
-            .filter(|c| {
-                c.kind == kind
-                    && (!self.must_stay_local(kind) || c.endpoint_class() == EndpointClass::Local)
-            })
-            .map(|c| c.id)
-            .collect();
-        match (self.active_provider_id, fitting.as_slice()) {
-            (Some(active), _) if fitting.contains(&active) => Some(active),
-            (_, [only]) => Some(*only),
-            _ => Some(ProviderId::UNRESOLVED),
         }
     }
 
@@ -270,19 +246,13 @@ impl ShaleUiState {
         kind: ProviderKind,
         model_id: &str,
     ) -> Result<Option<ProviderId>, ProviderChoiceError> {
+        if !self.is_everything_loaded() {
+            return Err(ProviderChoiceError::StillLoading);
+        }
         if provider_id == Some(ProviderId::UNRESOLVED) {
             return Err(ProviderChoiceError::NotSetUp(kind));
         }
         let must_stay_local = self.must_stay_local(kind);
-        // Until the engine has reported the stored cards, only the engine can decide. It applies
-        // the same rule and returns the prompt if the card is unclear, but knows no presets.
-        if !self.providers_loaded {
-            return if must_stay_local {
-                Err(ProviderChoiceError::StillLoading)
-            } else {
-                Ok(provider_id)
-            };
-        }
         if !self.providers.iter().any(|c| c.kind == kind) {
             // Built-in kinds have a default address, custom endpoints have none.
             return if kind == ProviderKind::OpenAiCompatible {
@@ -381,7 +351,7 @@ mod tests {
     }
 
     fn state_with(cards: &[&ProviderConfig]) -> ShaleUiState {
-        let mut state = ShaleUiState::default();
+        let mut state = ShaleUiState::loaded();
         let mut providers = ProviderConfig::default_configs();
         providers.extend(cards.iter().map(|c| (*c).clone()));
         let _ = state.apply_core_event(CoreEvent::ProvidersUpdated {
@@ -587,7 +557,7 @@ mod tests {
 
     fn restart(state: &ShaleUiState, providers: Vec<ProviderConfig>) -> ShaleUiState {
         let json = serde_json::to_string(&state.to_preferences()).expect("save");
-        let mut restarted = ShaleUiState::default();
+        let mut restarted = ShaleUiState::loaded();
         set_providers(&mut restarted, providers);
         let _ = restarted.apply_core_event(CoreEvent::PreferencesLoaded {
             preferences: serde_json::from_str(&json).expect("load"),
@@ -612,7 +582,7 @@ mod tests {
             .into_iter()
             .filter(|c| c.kind != COMPATIBLE)
             .collect();
-        let mut state = ShaleUiState::default();
+        let mut state = ShaleUiState::loaded();
         set_providers(&mut state, built_in.clone());
         scan(
             &mut state,
@@ -673,7 +643,7 @@ mod tests {
             })
             .expect("save");
             assert!(saved.get("active_scanned_url").is_none());
-            let mut state = ShaleUiState::default();
+            let mut state = ShaleUiState::loaded();
             set_providers(&mut state, vec![hosted.clone()]);
             let _ = state.apply_core_event(CoreEvent::PreferencesLoaded {
                 preferences: serde_json::from_value(saved).expect("load"),
@@ -748,7 +718,7 @@ mod tests {
 
     #[test]
     fn local_ollama_models_are_not_offered_on_a_hosted_ollama_card() {
-        let mut state = ShaleUiState::default();
+        let mut state = ShaleUiState::loaded();
         let hosted = set_ollama_url(&mut state, "https://ollama.example.com");
         scan(
             &mut state,
@@ -881,5 +851,56 @@ mod tests {
             state.active_request_provider_id(),
             Err(ProviderChoiceError::Unavailable(COMPATIBLE))
         );
+    }
+
+    /// A preset for a hosted endpoint names the same model as the scanned local server.
+    #[test]
+    fn model_picked_from_a_scanned_server_does_not_follow_the_preset() {
+        let hosted = compatible_card(HOSTED_URL);
+        let preset = shale_core::AssistantPreset {
+            id: shale_core::PresetId::new(),
+            default_provider: Some(COMPATIBLE),
+            default_instance: Some(shale_core::PresetInstance::of(&hosted)),
+            default_model: Some("shared".into()),
+            ..shale_core::builtin_presets().remove(0)
+        };
+        let other_url = "http://127.0.0.1:8080/v1";
+        // With two servers, no address is saved.
+        for urls in [&[LOCAL_URL][..], &[LOCAL_URL, other_url][..]] {
+            let mut state = state_with(&[&hosted]);
+            let presets = CoreEvent::PresetsUpdated {
+                presets: vec![preset.clone()],
+                active_preset_id: Some(preset.id),
+            };
+            let _ = state.apply_core_event(presets.clone());
+            state.apply_preset(&preset);
+            assert_eq!(state.active_request_provider_id(), Ok(Some(hosted.id)));
+
+            let servers = urls.iter().map(|url| scanned(COMPATIBLE, url, "shared"));
+            scan(&mut state, servers.collect());
+            state.select_model_with_provider(None, COMPATIBLE, "shared");
+            assert_eq!(state.active_scanned_url.is_some(), urls.len() == 1);
+
+            let preferences = state.to_preferences();
+            let _ = state.apply_core_event(CoreEvent::PreferencesLoaded { preferences });
+            let mut restarted = restart(&state, vec![hosted.clone()]);
+            let _ = restarted.apply_core_event(presets);
+            for state in [&state, &restarted] {
+                assert_eq!(state.active_provider_id, Some(ProviderId::UNRESOLVED));
+                assert!(state.active_request_provider_id().is_err());
+                assert!(state.quick_ask_request_provider_id().is_err());
+                let message = state.undecided_provider_message(state.active_provider_id);
+                assert!(message.is_some_and(|text| text.contains("Install")));
+            }
+
+            // Once the server has a card, the saved address leads to it.
+            let local = compatible_card(LOCAL_URL);
+            set_providers(&mut restarted, vec![hosted.clone(), local.clone()]);
+            if urls.len() == 1 {
+                assert_eq!(restarted.active_request_provider_id(), Ok(Some(local.id)));
+            } else {
+                assert!(restarted.active_request_provider_id().is_err());
+            }
+        }
     }
 }
