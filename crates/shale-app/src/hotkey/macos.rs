@@ -1,4 +1,4 @@
-//! macOS Carbon virtual keycodes, permission guidance, dispatch helper, and [`MacOsBackend`].
+//! macOS Carbon virtual keycodes, user guidance, dispatch helper, and [`MacOsBackend`].
 
 use std::collections::BTreeMap;
 
@@ -9,15 +9,7 @@ use super::{
     HotkeyEventSink, KeyCode, Modifiers, Platform, RegisteredShortcut, ShortcutBinding,
 };
 
-/// macOS Accessibility / Input Monitoring permission state.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum MacOsPermissionState {
-    Granted,
-    Denied,
-    Unknown,
-}
-
-/// macOS Carbon/CGEvent virtual keycode and modifier encoding.
+/// macOS Carbon virtual keycode and modifier encoding.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct MacOsKeySpec {
     pub virtual_keycode: u16,
@@ -135,10 +127,96 @@ pub const fn keycode_to_macos_vk(key: KeyCode) -> u16 {
     }
 }
 
-/// Returns actionable macOS Accessibility / Input Monitoring setup instructions.
+/// Modifiers that change the character of a key, besides Command.
+#[cfg(any(target_os = "macos", test))]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MacOsKeyLevel {
+    Plain,
+    Shift,
+    Option,
+    OptionShift,
+}
+
+/// Finds the virtual keycode of the key that types `key` on a keyboard layout.
+///
+/// `kVK_ANSI_*` codes are positions on a US keyboard, so [`keycode_to_macos_vk`]
+/// is right only for the keys that have a name and no character. `typed` returns
+/// what a virtual keycode types on the layout. `Ok(None)` means that the layout
+/// cannot type the character at all, as with a layout for another script.
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn resolve_vk_on_layout(
+    key: KeyCode,
+    typed: impl Fn(u16, MacOsKeyLevel) -> Option<char>,
+) -> Result<Option<u16>, String> {
+    let name = key.canonical_name();
+    let mut characters = name.chars();
+    let (Some(character), None) = (characters.next(), characters.next()) else {
+        return Ok(Some(keycode_to_macos_vk(key)));
+    };
+    let character = character.to_ascii_lowercase();
+    // The main block (0x00 to 0x32) and the two extra keys of Japanese keyboards.
+    // The numeric keypad is left out, because it repeats characters of the block.
+    let keys = || (0x00..=0x32).chain([0x5d, 0x5e]);
+
+    let direct: Vec<u16> = keys()
+        .filter(|vk| typed(*vk, MacOsKeyLevel::Plain) == Some(character))
+        .collect();
+    match direct[..] {
+        [vk] => return Ok(Some(vk)),
+        [] => {}
+        _ => {
+            return Err(format!(
+                "the current keyboard layout has more than one '{name}' key, and Shale cannot \
+                 tell which one you mean. Choose another key"
+            ));
+        }
+    }
+    let needs_modifier = [
+        MacOsKeyLevel::Shift,
+        MacOsKeyLevel::Option,
+        MacOsKeyLevel::OptionShift,
+    ]
+    .into_iter()
+    .any(|level| keys().any(|vk| typed(vk, level) == Some(character)));
+    if needs_modifier {
+        return Err(format!(
+            "'{name}' is typed with ⇧ or ⌥ on the current keyboard layout. Choose a key that \
+             types its character without them"
+        ));
+    }
+    Ok(None)
+}
+
+/// Returns what to do when the global shortcut does not work on macOS.
+///
+/// Carbon `RegisterEventHotKey` needs no privacy permission, so this must never
+/// ask for Accessibility or Input Monitoring access.
 #[must_use]
-pub fn macos_permission_guidance() -> String {
-    "Grant Accessibility and Input Monitoring access in System Settings -> Privacy & Security -> Accessibility (and Input Monitoring) for Shale, then toggle Global Shortcuts back on. Until granted, use ⌘⇧Space while Shale is focused.".to_owned()
+pub fn macos_hotkey_guidance() -> String {
+    "Shale needs no privacy permission for this. Choose another shortcut in Settings -> Keybindings, or check whether another app already uses it. ⌘⇧Space opens Quick Ask while Shale is focused.".to_owned()
+}
+
+/// Explains why Carbon `RegisterEventHotKey` refused `shortcut` with `status`.
+///
+/// Some macOS 15 versions refuse shortcuts whose only modifiers are Option or
+/// Option+Shift, with a status that says nothing about the cause. Other versions
+/// accept them, so this is decided by the refusal and not by the version.
+#[cfg(any(target_os = "macos", test))]
+pub(super) fn carbon_registration_error(shortcut: GlobalShortcut, status: i32) -> HotkeyError {
+    let modifiers = shortcut.normalize_for_platform(Platform::MacOs).modifiers;
+    if modifiers == Modifiers::ALT || modifiers == Modifiers::ALT | Modifiers::SHIFT {
+        return HotkeyError::ReservedShortcut {
+            shortcut,
+            reason: format!(
+                "this macOS version does not allow global shortcuts that use only ⌥ or ⌥⇧ as modifiers. Add ⌘ or ⌃ to {}",
+                shortcut.format_for_platform(Platform::MacOs)
+            ),
+        };
+    }
+    HotkeyError::BackendFailure {
+        backend: BackendKind::MacOs,
+        detail: format!("Carbon RegisterEventHotKey failed with OSStatus {status}"),
+    }
 }
 
 /// Carbon `noErr` (`0`) returned when a Shale hotkey event is handled.
@@ -180,33 +258,17 @@ pub fn dispatch_macos_carbon_hotkey(
 }
 
 /// macOS Carbon global hotkey backend adapter.
+#[derive(Default)]
 pub struct MacOsBackend {
-    permission: MacOsPermissionState,
     #[cfg(target_os = "macos")]
     native: Option<MacOsNativeState>,
 }
 
 impl MacOsBackend {
-    /// Creates a macOS backend with an explicit Accessibility permission state.
-    #[must_use]
-    pub fn with_permission(permission: MacOsPermissionState) -> Self {
-        Self {
-            permission,
-            #[cfg(target_os = "macos")]
-            native: None,
-        }
-    }
-
-    /// Creates a macOS backend probing the host permission state.
+    /// Creates a macOS backend that is not started yet.
     #[must_use]
     pub fn new() -> Self {
-        Self::with_permission(probe_macos_permission())
-    }
-}
-
-impl Default for MacOsBackend {
-    fn default() -> Self {
-        Self::new()
+        Self::default()
     }
 }
 
@@ -214,17 +276,6 @@ impl Drop for MacOsBackend {
     fn drop(&mut self) {
         let _ = self.stop();
     }
-}
-
-#[cfg(target_os = "macos")]
-fn probe_macos_permission() -> MacOsPermissionState {
-    // Carbon RegisterEventHotKey does not require Accessibility permissions.
-    MacOsPermissionState::Granted
-}
-
-#[cfg(not(target_os = "macos"))]
-fn probe_macos_permission() -> MacOsPermissionState {
-    MacOsPermissionState::Denied
 }
 
 impl HotkeyBackend for MacOsBackend {
@@ -237,41 +288,20 @@ impl HotkeyBackend for MacOsBackend {
     }
 
     fn availability(&self) -> BackendAvailability {
-        match self.permission {
-            MacOsPermissionState::Denied => BackendAvailability::Unavailable {
-                reason: "macOS Accessibility / Input Monitoring permission is not granted"
-                    .to_owned(),
-                fallback_instructions: macos_permission_guidance(),
-            },
-            MacOsPermissionState::Unknown => BackendAvailability::Unavailable {
-                reason: "macOS Accessibility permission state could not be verified".to_owned(),
-                fallback_instructions: macos_permission_guidance(),
-            },
-            MacOsPermissionState::Granted => {
-                #[cfg(target_os = "macos")]
-                {
-                    BackendAvailability::Available
-                }
-                #[cfg(not(target_os = "macos"))]
-                {
-                    BackendAvailability::Unavailable {
-                        reason: "macOS Carbon global hotkey backend is only supported on macOS"
-                            .to_owned(),
-                        fallback_instructions: macos_permission_guidance(),
-                    }
-                }
+        #[cfg(target_os = "macos")]
+        {
+            BackendAvailability::Available
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            BackendAvailability::Unavailable {
+                reason: "macOS Carbon global hotkey backend is only supported on macOS".to_owned(),
+                fallback_instructions: macos_hotkey_guidance(),
             }
         }
     }
 
     fn start(&mut self, sink: HotkeyEventSink) -> Result<(), HotkeyError> {
-        if self.permission != MacOsPermissionState::Granted {
-            return Err(HotkeyError::PermissionDenied {
-                backend: BackendKind::MacOs,
-                detail: "Accessibility / Input Monitoring permission required".to_owned(),
-                fallback_instructions: macos_permission_guidance(),
-            });
-        }
         #[cfg(target_os = "macos")]
         {
             if self.native.is_some() {
@@ -286,7 +316,7 @@ impl HotkeyBackend for MacOsBackend {
             Err(HotkeyError::PortalUnavailable {
                 backend: BackendKind::MacOs,
                 reason: "macOS Carbon global hotkey backend is only supported on macOS".to_owned(),
-                fallback_instructions: macos_permission_guidance(),
+                fallback_instructions: macos_hotkey_guidance(),
             })
         }
     }
@@ -298,7 +328,7 @@ impl HotkeyBackend for MacOsBackend {
                 return Err(HotkeyError::PortalUnavailable {
                     backend: BackendKind::MacOs,
                     reason: "macOS Carbon hotkey backend is not started".to_owned(),
-                    fallback_instructions: macos_permission_guidance(),
+                    fallback_instructions: macos_hotkey_guidance(),
                 });
             };
             native.register(binding)
@@ -309,7 +339,7 @@ impl HotkeyBackend for MacOsBackend {
             Err(HotkeyError::PortalUnavailable {
                 backend: BackendKind::MacOs,
                 reason: "macOS Carbon global hotkey backend is only supported on macOS".to_owned(),
-                fallback_instructions: macos_permission_guidance(),
+                fallback_instructions: macos_hotkey_guidance(),
             })
         }
     }

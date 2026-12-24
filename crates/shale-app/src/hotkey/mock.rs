@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use super::{
     BackendAvailability, BackendKind, GlobalShortcut, HotkeyBackend, HotkeyError, HotkeyEvent,
-    HotkeyEventSink, Platform, RegisteredShortcut, ShortcutBinding, macos_permission_guidance,
+    HotkeyEventSink, Platform, RegisteredShortcut, ShortcutBinding,
 };
 
 #[derive(Debug)]
@@ -190,7 +190,8 @@ impl HotkeyBackend for MockHotkeyBackend {
                 return Err(HotkeyError::PermissionDenied {
                     backend: BackendKind::Mock,
                     detail: "simulated OS accessibility permission denial".to_owned(),
-                    fallback_instructions: macos_permission_guidance(),
+                    fallback_instructions: "Grant the permission in the system settings."
+                        .to_owned(),
                 });
             }
             if let BackendAvailability::Unavailable {

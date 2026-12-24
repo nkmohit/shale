@@ -4,14 +4,14 @@ use std::collections::BTreeMap;
 
 use tokio::sync::mpsc;
 
-use super::shortcut::reserved_system_shortcut_reason;
 use super::status::{
     conflict_fallback_instructions, failure_details_from_error, generic_fallback_instructions,
 };
 use super::{
     BackendAvailability, BackendKind, ConflictReport, GlobalShortcut, HotkeyBackend, HotkeyError,
-    HotkeyEvent, HotkeyEventSink, Platform, RegisteredShortcut, RegistrationFailureReason,
-    ShortcutBinding, select_default_backend,
+    HotkeyEvent, HotkeyEventSink, InAppShortcut, Platform, RegisteredShortcut,
+    RegistrationFailureReason, ShortcutBinding, ShortcutRejection, ShortcutRules,
+    select_default_backend,
 };
 
 /// Current lifecycle state of a [`HotkeyDaemon`].
@@ -55,6 +55,7 @@ pub struct HotkeyDaemon {
     pub(super) state: DaemonState,
     pub(super) bindings: BTreeMap<String, RegisteredShortcut>,
     shortcut_index: BTreeMap<GlobalShortcut, String>,
+    pub(super) rules: ShortcutRules,
 }
 
 impl HotkeyDaemon {
@@ -62,13 +63,23 @@ impl HotkeyDaemon {
     /// into a pre-created [`HotkeyEventSink`].
     #[must_use]
     pub fn with_sink(backend: Box<dyn HotkeyBackend>, sink: HotkeyEventSink) -> Self {
+        let rules = ShortcutRules::for_platform(backend.platform());
         Self {
             backend,
             sink,
             state: DaemonState::Idle,
             bindings: BTreeMap::new(),
             shortcut_index: BTreeMap::new(),
+            rules,
         }
+    }
+
+    /// Also refuses shortcuts that Shale uses inside its own window.
+    #[must_use]
+    pub fn with_in_app_shortcuts(mut self, in_app: Vec<InAppShortcut>) -> Self {
+        self.rules =
+            ShortcutRules::for_platform(self.backend.platform()).with_in_app_shortcuts(in_app);
+        self
     }
 
     /// Creates a new [`HotkeyDaemon`] wrapping `backend` and returns its
@@ -285,7 +296,7 @@ impl HotkeyDaemon {
         }
     }
 
-    /// Checks whether `shortcut` conflicts with an existing binding or OS-reserved key.
+    /// Checks whether `shortcut` conflicts with an existing binding or the shortcut rules.
     #[must_use]
     pub fn detect_conflict(
         &self,
@@ -295,12 +306,12 @@ impl HotkeyDaemon {
         let platform = self.backend.platform();
         let normalized = shortcut.normalize_for_platform(platform);
 
-        if let Some(reason) = reserved_system_shortcut_reason(normalized, platform) {
+        if let Err(rejection) = self.rules.check(normalized) {
             return Some(ConflictReport {
                 shortcut: normalized,
                 conflicting_id: None,
-                is_system_reserved: true,
-                message: reason.to_owned(),
+                is_system_reserved: matches!(rejection, ShortcutRejection::Reserved { .. }),
+                message: rejection.to_string(),
             });
         }
 
@@ -338,28 +349,14 @@ impl HotkeyDaemon {
         let platform = self.backend.platform();
         let normalized = binding.shortcut.normalize_for_platform(platform);
 
-        if let Err(err) = binding.shortcut.validate_for_global_registration(platform) {
-            let reason = match &err {
-                HotkeyError::ReservedShortcut { reason, .. } => {
-                    RegistrationFailureReason::ReservedBySystem {
-                        detail: reason.clone(),
-                    }
-                }
-                HotkeyError::UnsafeGlobalShortcut { reason, .. } => {
-                    RegistrationFailureReason::InvalidShortcut {
-                        detail: reason.clone(),
-                    }
-                }
-                _ => RegistrationFailureReason::InvalidShortcut {
-                    detail: err.to_string(),
-                },
-            };
-            self.sink.emit(HotkeyEvent::RegistrationFailed {
-                id: binding.id,
-                shortcut: normalized,
-                reason,
-                fallback_instructions: conflict_fallback_instructions(platform, normalized),
-            });
+        if let Err(rejection) = self.rules.check(binding.shortcut) {
+            let err = HotkeyError::from_rejection(&binding.id, binding.shortcut, rejection);
+            self.report_refusal(
+                &binding.id,
+                normalized,
+                &err,
+                conflict_fallback_instructions(platform, normalized),
+            );
             return Err(err);
         }
 
@@ -453,6 +450,23 @@ impl HotkeyDaemon {
         }
     }
 
+    /// Tells the user that the rules refused `shortcut`.
+    pub(super) fn report_refusal(
+        &self,
+        id: &str,
+        shortcut: GlobalShortcut,
+        err: &HotkeyError,
+        fallback_instructions: String,
+    ) {
+        let (reason, _) = failure_details_from_error(err, self.backend.platform(), shortcut);
+        self.sink.emit(HotkeyEvent::RegistrationFailed {
+            id: id.to_owned(),
+            shortcut,
+            reason,
+            fallback_instructions,
+        });
+    }
+
     /// Rebinds an existing shortcut ID to a new shortcut, rolling back to the
     /// prior shortcut if registering the new one fails.
     pub fn rebind(
@@ -469,7 +483,9 @@ impl HotkeyDaemon {
 
         let platform = self.backend.platform();
         let normalized_new = new_shortcut.normalize_for_platform(platform);
-        new_shortcut.validate_for_global_registration(platform)?;
+        self.rules
+            .check(new_shortcut)
+            .map_err(|rejection| HotkeyError::from_rejection(id, new_shortcut, rejection))?;
 
         if let Some(conflict) = self.detect_conflict(normalized_new, Some(id)) {
             let err = HotkeyError::Conflict {
@@ -491,7 +507,7 @@ impl HotkeyDaemon {
         }
 
         if normalized_new == previous.effective {
-            return Ok(previous);
+            return self.restore_lost_binding(id);
         }
 
         // Release old shortcut before acquiring the new one.
@@ -523,6 +539,77 @@ impl HotkeyDaemon {
                 Err(err)
             }
         }
+    }
+
+    /// Registers a bound shortcut again if it has stopped working. The binding
+    /// stays if that fails, so that it can be tried once more later.
+    pub(super) fn restore_lost_binding(
+        &mut self,
+        id: &str,
+    ) -> Result<RegisteredShortcut, HotkeyError> {
+        let Some(previous) = self.bindings.get(id).cloned() else {
+            return Err(HotkeyError::NotRegistered { id: id.to_owned() });
+        };
+        if self.backend.binding_problem(id).is_none() {
+            return Ok(previous);
+        }
+        let restored = self.backend.restore_binding(id)?;
+        self.shortcut_index.remove(&previous.effective);
+        let registered = RegisteredShortcut {
+            requested: previous.requested,
+            effective: restored
+                .effective
+                .normalize_for_platform(self.backend.platform()),
+            ..restored
+        };
+        self.shortcut_index
+            .insert(registered.effective, id.to_owned());
+        self.bindings.insert(id.to_owned(), registered.clone());
+        Ok(registered)
+    }
+
+    /// Tries once to get a Quick Ask shortcut back after the backend lost its
+    /// connection. Returns whether to try again later.
+    ///
+    /// Binding may show a dialog of the desktop. `may_bind` therefore allows it
+    /// only once, and a user who declines or misses it is not asked again.
+    pub(super) fn recover_quick_ask(&mut self, may_bind: &mut bool) -> bool {
+        let id = super::QUICK_ASK_SHORTCUT_ID;
+        let Some(binding) = self.bindings.get(id) else {
+            return false;
+        };
+        let shortcut = binding.effective;
+        if self.backend.binding_problem(id).is_none() {
+            return false;
+        }
+        if let Err(err) = self.backend.reconnect() {
+            tracing::debug!(error = %err, "global hotkey backend cannot reconnect yet");
+            return true;
+        }
+        if std::mem::take(may_bind)
+            && let Err(err) = self.restore_lost_binding(id)
+        {
+            tracing::warn!(error = %err, "failed to bind the global Quick Ask shortcut again");
+        }
+        let status = self.status_snapshot(id, &shortcut.to_string());
+        if let (Some(problem), Some(fallback_instructions)) = (
+            self.backend.binding_problem(id),
+            status.fallback_instructions.clone(),
+        ) {
+            self.sink.emit(HotkeyEvent::RegistrationFailed {
+                id: id.to_owned(),
+                shortcut,
+                reason: RegistrationFailureReason::BackendUnavailable { detail: problem },
+                fallback_instructions,
+            });
+        }
+        self.sink.emit(HotkeyEvent::StatusChanged(status));
+        false
+    }
+
+    /// Lets the backend report on `lost` when the system drops its connection.
+    pub(super) fn watch_connection(&mut self, lost: std::sync::mpsc::Sender<()>) -> bool {
+        self.backend.watch_connection(lost)
     }
 
     /// Unregisters a previously registered shortcut by ID.

@@ -312,7 +312,7 @@ fn daemon_degrades_gracefully_in_headless_and_permission_denied_environments() {
     assert!(
         mac_daemon
             .fallback_instructions()
-            .is_some_and(|s| s.contains("Accessibility"))
+            .is_some_and(|s| s.contains("Grant the permission"))
     );
     assert!(matches!(
         mac_rx.try_recv(),

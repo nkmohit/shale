@@ -222,50 +222,51 @@ fn encodes_and_parses_xdg_portal_trigger_strings() {
 fn validates_unsafe_and_os_reserved_global_shortcuts() {
     let bare_space = GlobalShortcut::new(Modifiers::NONE, KeyCode::Space);
     assert!(matches!(
-        bare_space.validate_for_global_registration(Platform::Linux),
-        Err(HotkeyError::UnsafeGlobalShortcut { .. })
+        ShortcutRules::for_platform(Platform::Linux).check(bare_space),
+        Err(ShortcutRejection::Unsafe { .. })
     ));
 
     let shift_a = parse_shortcut("Shift+A").expect("shift a");
     assert!(matches!(
-        shift_a.validate_for_global_registration(Platform::Linux),
-        Err(HotkeyError::UnsafeGlobalShortcut { .. })
+        ShortcutRules::for_platform(Platform::Linux).check(shift_a),
+        Err(ShortcutRejection::Unsafe { .. })
     ));
 
     // Unmodified function keys are permitted if constructed programmatically.
     let f12 = GlobalShortcut::new(Modifiers::NONE, KeyCode::F12);
     assert!(
-        f12.validate_for_global_registration(Platform::Linux)
+        ShortcutRules::for_platform(Platform::Linux)
+            .check(f12)
             .is_ok()
     );
 
     let cad = parse_shortcut("Ctrl+Alt+Delete").expect("cad");
     assert!(matches!(
-        cad.validate_for_global_registration(Platform::Linux),
-        Err(HotkeyError::ReservedShortcut { .. })
+        ShortcutRules::for_platform(Platform::Linux).check(cad),
+        Err(ShortcutRejection::Reserved { .. })
     ));
 
     let cmd_q = parse_shortcut("Cmd+Q").expect("cmd q");
     assert!(matches!(
-        cmd_q.validate_for_global_registration(Platform::MacOs),
-        Err(HotkeyError::ReservedShortcut { .. })
+        ShortcutRules::for_platform(Platform::MacOs).check(cmd_q),
+        Err(ShortcutRejection::Reserved { .. })
     ));
     assert!(
-        cmd_q
-            .validate_for_global_registration(Platform::Linux)
+        ShortcutRules::for_platform(Platform::Linux)
+            .check(cmd_q)
             .is_ok()
     );
 
     let alt_f4 = parse_shortcut("Alt+F4").expect("alt f4");
     assert!(matches!(
-        alt_f4.validate_for_global_registration(Platform::Windows),
-        Err(HotkeyError::ReservedShortcut { .. })
+        ShortcutRules::for_platform(Platform::Windows).check(alt_f4),
+        Err(ShortcutRejection::Reserved { .. })
     ));
 
     let vt_switch = parse_shortcut("Ctrl+Alt+F2").expect("vt switch");
     assert!(matches!(
-        vt_switch.validate_for_global_registration(Platform::Linux),
-        Err(HotkeyError::ReservedShortcut { .. })
+        ShortcutRules::for_platform(Platform::Linux).check(vt_switch),
+        Err(ShortcutRejection::Reserved { .. })
     ));
 }
 

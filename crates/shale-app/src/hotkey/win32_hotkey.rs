@@ -7,7 +7,7 @@ use super::win_queue::{
     WinCommand, WindowsSharedState, dispatch_wm_hotkey as queue_dispatch_wm_hotkey, drain_commands,
     drain_registered_atoms, enqueue_and_post,
 };
-use super::windows::WindowsKeySpec;
+use super::windows::{WindowsKeySpec, resolve_vk_on_layout};
 use super::{
     BackendKind, HotkeyError, HotkeyEventSink, Platform, RegisteredShortcut, ShortcutBinding,
 };
@@ -66,12 +66,34 @@ unsafe extern "system" {
         w_msg_filter_max: u32,
     ) -> i32;
     fn PostThreadMessageW(id_thread: u32, msg: u32, w_param: usize, l_param: isize) -> i32;
+    fn GetForegroundWindow() -> *mut c_void;
+    fn GetWindowThreadProcessId(h_wnd: *mut c_void, process_id: *mut u32) -> u32;
+    fn GetKeyboardLayout(id_thread: u32) -> *mut c_void;
+    fn VkKeyScanExW(ch: u16, layout: *mut c_void) -> i16;
 }
 
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn GetCurrentThreadId() -> u32;
     fn GetLastError() -> u32;
+}
+
+/// Returns the keyboard layout the user is typing with.
+///
+/// Layouts belong to threads, and the hotkey threads never receive input. The
+/// thread of the focused window has the layout that the user selected.
+fn active_keyboard_layout() -> *mut c_void {
+    // SAFETY: these calls take no pointers that they keep. A null window gives
+    // thread 0, for which `GetKeyboardLayout` uses the calling thread.
+    unsafe {
+        let focused_thread = GetWindowThreadProcessId(GetForegroundWindow(), std::ptr::null_mut());
+        let layout = GetKeyboardLayout(focused_thread);
+        if layout.is_null() {
+            GetKeyboardLayout(0)
+        } else {
+            layout
+        }
+    }
 }
 
 pub(super) struct WindowsNativeState {
@@ -122,7 +144,18 @@ impl WindowsNativeState {
         binding: &ShortcutBinding,
     ) -> Result<RegisteredShortcut, HotkeyError> {
         let effective = binding.shortcut.normalize_for_platform(Platform::Windows);
-        let spec = WindowsKeySpec::from_shortcut(effective);
+        let mut spec = WindowsKeySpec::from_shortcut(effective);
+        // The binding follows the layout that is active now. Windows sends layout
+        // changes only to focused windows, which this backend does not have.
+        let layout = active_keyboard_layout();
+        spec.vk_code = resolve_vk_on_layout(effective.key, |character| {
+            // SAFETY: `layout` came from `GetKeyboardLayout`.
+            unsafe { VkKeyScanExW(character, layout) }
+        })
+        .map_err(|reason| HotkeyError::UnsafeGlobalShortcut {
+            shortcut: effective,
+            reason,
+        })?;
         {
             let guard = self.shared.lock().unwrap_or_else(|e| e.into_inner());
             if let Some((existing_id, _)) = guard
@@ -282,6 +315,42 @@ fn run_message_loop(shared: Arc<Mutex<WindowsSharedState>>, ready_tx: std_mpsc::
     for atom_id in drain_registered_atoms(&shared) {
         unsafe {
             let _ = UnregisterHotKey(std::ptr::null_mut(), atom_id);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::KeyCode;
+    use super::super::windows::keycode_to_windows_vk;
+    use super::*;
+
+    #[test]
+    fn punctuation_resolves_through_the_active_layout() {
+        const US_ENGLISH: usize = 0x0409_0409;
+        const HKL_MASK: usize = 0xffff_ffff;
+        let layout = active_keyboard_layout();
+        for key in [
+            KeyCode::Minus,
+            KeyCode::Equal,
+            KeyCode::BracketLeft,
+            KeyCode::BracketRight,
+            KeyCode::Backslash,
+            KeyCode::Semicolon,
+            KeyCode::Quote,
+            KeyCode::Comma,
+            KeyCode::Period,
+            KeyCode::Slash,
+            KeyCode::Backquote,
+        ] {
+            let resolved = resolve_vk_on_layout(key, |character| {
+                // SAFETY: `layout` came from `GetKeyboardLayout`.
+                unsafe { VkKeyScanExW(character, layout) }
+            });
+            // Other layouts may lack a key or need Shift for it.
+            if layout as usize & HKL_MASK == US_ENGLISH {
+                assert_eq!(resolved, Ok(keycode_to_windows_vk(key)), "{key:?}");
+            }
         }
     }
 }

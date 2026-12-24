@@ -50,7 +50,7 @@ fn x11_macos_and_windows_key_encoders_and_adapters_work_deterministically() {
     ));
     x11_backend.stop().expect("x11 stop");
 
-    // macOS Carbon key spec + Accessibility permission / platform honesty.
+    // macOS Carbon key spec + platform honesty.
     let mac_spec = MacOsKeySpec::from_shortcut(qa);
     assert_eq!(mac_spec.virtual_keycode, 0x31); // kVK_Space
     assert_eq!(
@@ -58,26 +58,22 @@ fn x11_macos_and_windows_key_encoders_and_adapters_work_deterministically() {
         MacOsKeySpec::CMD_KEY | MacOsKeySpec::SHIFT_KEY
     );
 
-    let denied_mac = MacOsBackend::with_permission(MacOsPermissionState::Denied);
-    assert!(matches!(
-        denied_mac.availability(),
-        BackendAvailability::Unavailable {
-            ref fallback_instructions,
-            ..
-        } if fallback_instructions.contains("Accessibility")
-    ));
+    // Carbon hotkeys need no privacy permission, so the user is never sent to grant one.
+    let guidance = macos_hotkey_guidance();
+    assert!(guidance.contains("no privacy permission"));
+    assert!(!guidance.contains("Accessibility") && !guidance.contains("Input Monitoring"));
 
-    let mut granted_mac = MacOsBackend::with_permission(MacOsPermissionState::Granted);
+    let mut mac_backend = MacOsBackend::new();
     let (mac_sink, _mac_rx) = shale_app::hotkey::HotkeyEventSink::channel();
     #[cfg(target_os = "macos")]
     {
         let _guard = NATIVE_HOTKEY_TEST_LOCK
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        assert_eq!(granted_mac.availability(), BackendAvailability::Available);
-        if granted_mac.start(mac_sink).is_ok() {
+        assert_eq!(mac_backend.availability(), BackendAvailability::Available);
+        if mac_backend.start(mac_sink).is_ok() {
             if registers_real_shortcuts() {
-                let mac_reg = granted_mac
+                let mac_reg = mac_backend
                     .register(&ShortcutBinding::default_quick_ask())
                     .expect("mac register");
                 assert_eq!(
@@ -85,24 +81,24 @@ fn x11_macos_and_windows_key_encoders_and_adapters_work_deterministically() {
                     GlobalShortcut::new(Modifiers::SUPER | Modifiers::SHIFT, KeyCode::Space)
                 );
             }
-            granted_mac.stop().expect("mac stop");
+            mac_backend.stop().expect("mac stop");
         }
     }
     #[cfg(not(target_os = "macos"))]
     {
         assert!(matches!(
-            granted_mac.availability(),
+            mac_backend.availability(),
             BackendAvailability::Unavailable { .. }
         ));
         assert!(matches!(
-            granted_mac.start(mac_sink),
+            mac_backend.start(mac_sink),
             Err(HotkeyError::PortalUnavailable {
                 backend: BackendKind::MacOs,
                 ..
             })
         ));
         assert!(matches!(
-            granted_mac.register(&ShortcutBinding::default_quick_ask()),
+            mac_backend.register(&ShortcutBinding::default_quick_ask()),
             Err(HotkeyError::PortalUnavailable {
                 backend: BackendKind::MacOs,
                 ..

@@ -46,7 +46,7 @@ impl WindowsKeySpec {
     }
 }
 
-/// Maps a [`KeyCode`] to its Win32 `VK_*` virtual-key code.
+/// Maps a [`KeyCode`] to its Win32 `VK_*` virtual-key code on a US layout.
 #[must_use]
 pub const fn keycode_to_windows_vk(key: KeyCode) -> u32 {
     match key {
@@ -125,6 +125,40 @@ pub const fn keycode_to_windows_vk(key: KeyCode) -> u32 {
         KeyCode::Slash => 0xbf,
         KeyCode::Backquote => 0xc0,
     }
+}
+
+/// Finds the virtual key that types `key` on a keyboard layout.
+///
+/// Letters, digits, and named keys have the same code on every layout, but the
+/// `VK_OEM_*` codes of punctuation belong to different characters on each one.
+/// `scan` is `VkKeyScanExW` for that layout: the virtual key in the low byte and
+/// the modifiers needed to type the character in the high byte, or `-1`.
+#[cfg(any(target_os = "windows", test))]
+pub(super) fn resolve_vk_on_layout(
+    key: KeyCode,
+    scan: impl FnOnce(u16) -> i16,
+) -> Result<u32, String> {
+    let name = key.canonical_name();
+    let &[character] = name.as_bytes() else {
+        return Ok(keycode_to_windows_vk(key));
+    };
+    if character.is_ascii_alphanumeric() {
+        return Ok(keycode_to_windows_vk(key));
+    }
+    let scanned = scan(u16::from(character));
+    if scanned == -1 {
+        return Err(format!(
+            "the active keyboard layout has no '{name}' key. Choose another key"
+        ));
+    }
+    let [virtual_key, modifiers] = scanned.to_le_bytes();
+    if modifiers != 0 {
+        return Err(format!(
+            "'{name}' is typed with Shift or AltGr on the active keyboard layout. Choose a key \
+             that types its character without them"
+        ));
+    }
+    Ok(u32::from(virtual_key))
 }
 
 /// Windows `RegisterHotKey` dedicated message-loop backend adapter.

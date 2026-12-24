@@ -54,8 +54,8 @@ mod mock_bus_portal_tests {
     use futures::StreamExt as _;
     use shale_app::hotkey::{
         BackendKind, DaemonStartOutcome, GlobalShortcut, HotkeyAction, HotkeyEvent,
-        ShortcutBinding, WaylandPortalBackend, XDG_GLOBAL_SHORTCUTS_INTERFACE,
-        XDG_PORTAL_OBJECT_PATH, XDG_REQUEST_INTERFACE,
+        ShortcutBinding, WaylandPortalBackend, XDG_GLOBAL_SHORTCUTS_INTERFACE, XDG_PORTAL_BUS_NAME,
+        XDG_PORTAL_OBJECT_PATH, XDG_REQUEST_INTERFACE, XDG_SESSION_INTERFACE,
     };
     use std::collections::HashMap;
     use std::io::{Read as _, Write as _};
@@ -75,6 +75,18 @@ mod mock_bus_portal_tests {
 
     type Options = HashMap<String, OwnedValue>;
 
+    /// How a portal session ends without a request from the client.
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum SessionEnd {
+        /// The portal sends `Session.Closed`, for example because the user
+        /// withdrew the permission.
+        Closed,
+        /// The portal service loses its bus name, as when it crashes or restarts.
+        PortalGone,
+        /// The bus closes the connection.
+        BusGone,
+    }
+
     /// How the mock portal answers `BindShortcuts`.
     #[derive(Clone, Copy, PartialEq)]
     enum BindBehavior {
@@ -84,6 +96,8 @@ mod mock_bus_portal_tests {
         GrantAmidForgeries,
         /// Grants the shortcut, then calls two methods on the client.
         GrantThenCallClient,
+        /// Grants the shortcut, then ends the session in this way.
+        GrantThenEnd(SessionEnd),
         /// Reports that the user cancelled, then activates the rejected shortcut.
         Cancel,
         /// Acknowledges the call, then drops the connection without a response.
@@ -268,6 +282,34 @@ mod mock_bus_portal_tests {
                     bus.send(&activated(PORTAL, &session, 42_000))
                         .await
                         .expect("send");
+                    match behavior {
+                        BindBehavior::GrantThenEnd(SessionEnd::Closed) => {
+                            let details = HashMap::<&str, Value<'_>>::new();
+                            let closed = signal(
+                                PORTAL,
+                                &session,
+                                XDG_SESSION_INTERFACE,
+                                "Closed",
+                                &(details,),
+                            );
+                            bus.send(&closed).await.expect("send");
+                        }
+                        BindBehavior::GrantThenEnd(SessionEnd::PortalGone) => {
+                            let gone = signal(
+                                "org.freedesktop.DBus",
+                                "/org/freedesktop/DBus",
+                                "org.freedesktop.DBus",
+                                "NameOwnerChanged",
+                                &(XDG_PORTAL_BUS_NAME, PORTAL, ""),
+                            );
+                            bus.send(&gone).await.expect("send");
+                        }
+                        BindBehavior::GrantThenEnd(SessionEnd::BusGone) => {
+                            bus.close().await.expect("close connection");
+                            return observed;
+                        }
+                        _ => {}
+                    }
                     if behavior == BindBehavior::GrantThenCallClient {
                         for member in ["Ping", "NoSuchMethod"] {
                             let call = Message::method_call("/", member)
@@ -567,6 +609,45 @@ mod mock_bus_portal_tests {
 
         daemon.shutdown().expect("clean shutdown");
         server.join().expect("mock bus thread");
+    }
+
+    #[test]
+    fn every_end_of_the_session_is_reported() {
+        for (end, reason) in [
+            (SessionEnd::Closed, "closed the session"),
+            (SessionEnd::PortalGone, "stopped or restarted"),
+            (SessionEnd::BusGone, "D-Bus session bus ended"),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let socket = dir.path().join("bus");
+            let server = spawn_bus(&socket, 2, Some(BindBehavior::GrantThenEnd(end)));
+            let (mut daemon, mut events) = portal_daemon("GNOME", &socket, Duration::from_secs(5));
+            assert!(matches!(daemon.start(), DaemonStartOutcome::Active { .. }));
+            daemon
+                .register(ShortcutBinding::default_quick_ask())
+                .expect("register Quick Ask");
+
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let snapshot = loop {
+                let snapshot = daemon.status_snapshot(QUICK_ASK_SHORTCUT_ID, "");
+                if snapshot.state != GlobalHotkeyState::Active {
+                    break snapshot;
+                }
+                assert!(Instant::now() < deadline, "{end:?} was not noticed");
+                std::thread::sleep(Duration::from_millis(5));
+            };
+            assert_eq!(snapshot.state, GlobalHotkeyState::Degraded);
+            let diagnostic = snapshot.diagnostic.expect("reason");
+            assert!(diagnostic.contains(reason), "{end:?}: {diagnostic}");
+
+            let events: Vec<_> = std::iter::from_fn(|| events.try_recv().ok()).collect();
+            assert!(
+                matches!(events[0], HotkeyEvent::Triggered { .. }),
+                "a shortcut pressed before the end still counts: {events:?}"
+            );
+            let _ = daemon.shutdown();
+            server.join().expect("mock bus thread");
+        }
     }
 
     #[test]

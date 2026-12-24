@@ -19,10 +19,12 @@ use ashpd::zbus::address::Address;
 use ashpd::zbus::address::transport::{Transport, Unix, UnixSocket};
 use ashpd::zbus::zvariant::OwnedValue;
 use futures::StreamExt as _;
+use futures::stream::BoxStream;
 
 use super::{
     BoundPortalShortcut, PortalShortcutSpec, PortalSignal, PortalSignalCallback, SessionEnv,
-    XDG_GLOBAL_SHORTCUTS_INTERFACE, XDG_PORTAL_BUS_NAME, XDG_PORTAL_OBJECT_PATH, parse_shortcut,
+    XDG_GLOBAL_SHORTCUTS_INTERFACE, XDG_PORTAL_BUS_NAME, XDG_PORTAL_OBJECT_PATH,
+    XDG_SESSION_INTERFACE, parse_shortcut,
 };
 
 const CLOSE_TIMEOUT: Duration = Duration::from_millis(250);
@@ -252,7 +254,7 @@ impl LivePortalSession {
 
         let runtime = PortalRuntime::start()?;
         let env = env.clone();
-        let (shortcuts, session) = runtime.run(async move {
+        let (shortcuts, session, handle) = runtime.run(async move {
             let connection = connect_session_bus(&env, timeout).await?;
             // Starting the object server makes zbus answer incoming method calls
             // (`Peer.Ping`, or `UnknownMethod`) instead of letting callers time out.
@@ -262,23 +264,28 @@ impl LivePortalSession {
                 let shortcuts = GlobalShortcuts::with_connection(connection)
                     .await
                     .map_err(to_call_error)?;
-                forward_signals(&shortcuts, callback)
+                // Before the session exists, so that none of its signals is missed.
+                let signals = subscribe_to_shortcuts(&shortcuts)
                     .await
                     .map_err(to_call_error)?;
                 let session = shortcuts
                     .create_session(Default::default())
                     .await
                     .map_err(to_call_error)?;
-                Ok::<_, PortalCallError>((Arc::new(shortcuts), Arc::new(session)))
+                // `Session::path` is private to ashpd; the session serializes as its object path.
+                let handle = serde_json::to_value(&session)
+                    .ok()
+                    .and_then(|value| value.as_str().map(str::to_owned))
+                    .ok_or_else(|| "portal session has no object path".to_owned())?;
+                // After it exists, because `CreateSession` may be what starts the portal.
+                let ended = session_end(&shortcuts, handle.clone())
+                    .await
+                    .map_err(to_call_error)?;
+                forward_signals(signals, ended, handle.clone(), callback);
+                Ok::<_, PortalCallError>((Arc::new(shortcuts), Arc::new(session), handle))
             })
             .await
         })?;
-
-        // `Session::path` is private to ashpd; the session serializes as its object path.
-        let handle = serde_json::to_value(&*session)
-            .ok()
-            .and_then(|value| value.as_str().map(str::to_owned))
-            .ok_or_else(|| "portal session has no object path".to_owned())?;
 
         Ok(Self {
             runtime,
@@ -340,14 +347,13 @@ fn to_bound_shortcut(shortcut: &Shortcut) -> BoundPortalShortcut {
     }
 }
 
-/// Subscribes to the portal signals and forwards them to `callback` until the bus disconnects.
+/// Subscribes to the signals of the `GlobalShortcuts` portal.
 ///
-/// Must run inside the portal runtime. zbus only delivers signals whose sender
-/// currently owns the portal bus name, so other bus peers cannot forge them.
-async fn forward_signals(
+/// zbus only delivers signals whose sender currently owns the portal bus name,
+/// so other bus peers cannot forge them.
+async fn subscribe_to_shortcuts(
     shortcuts: &GlobalShortcuts,
-    callback: SharedSignalCallback,
-) -> Result<(), ashpd::Error> {
+) -> Result<BoxStream<'static, PortalSignal>, ashpd::Error> {
     let activated = shortcuts
         .receive_activated()
         .await?
@@ -373,20 +379,75 @@ async fn forward_signals(
                 shortcuts: signal.shortcuts().iter().map(to_bound_shortcut).collect(),
             });
 
-    let mut signals =
-        futures::stream::select_all([activated.boxed(), deactivated.boxed(), changed.boxed()]);
-    tokio::spawn(async move {
-        while let Some(signal) = signals.next().await {
-            // Clone the callback out so it never runs while the slot is locked.
-            let current = callback
-                .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                .clone();
-            if let Some(deliver) = current {
-                deliver(signal);
-            }
+    Ok(
+        futures::stream::select_all([activated.boxed(), deactivated.boxed(), changed.boxed()])
+            .boxed(),
+    )
+}
+
+/// Yields the reason when the portal closes the session or the portal service stops.
+///
+/// A portal that stops or crashes does not close its sessions, so the owner of
+/// its bus name is watched too.
+async fn session_end(
+    shortcuts: &GlobalShortcuts,
+    session_handle: String,
+) -> Result<BoxStream<'static, &'static str>, ashpd::Error> {
+    // `Session::receive_closed` drops a signal without the optional details.
+    let session = zbus::Proxy::new(
+        shortcuts.connection(),
+        XDG_PORTAL_BUS_NAME,
+        session_handle,
+        XDG_SESSION_INTERFACE,
+    )
+    .await?;
+    let closed = session
+        .receive_signal("Closed")
+        .await?
+        .map(|_| "The desktop portal closed the session of the shortcut");
+    let restarted = shortcuts
+        .receive_owner_changed()
+        .await?
+        .map(|_| "The desktop portal stopped or restarted");
+    Ok(futures::stream::select(closed, restarted).boxed())
+}
+
+/// Forwards `signals` to `callback` until the session ends or the bus disconnects.
+///
+/// Must run inside the portal runtime.
+fn forward_signals(
+    mut signals: BoxStream<'static, PortalSignal>,
+    mut ended: BoxStream<'static, &'static str>,
+    session_handle: String,
+    callback: SharedSignalCallback,
+) {
+    let deliver = move |signal| {
+        // Clone the callback out so it never runs while the slot is locked.
+        let current = callback
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .clone();
+        if let Some(deliver) = current {
+            deliver(signal);
         }
-        tracing::warn!("D-Bus session bus disconnected; portal global shortcuts stopped");
+    };
+    tokio::spawn(async move {
+        // Every stream ends when the bus connection does.
+        let reason = loop {
+            tokio::select! {
+                biased;
+                signal = signals.next() => match signal {
+                    Some(signal) => deliver(signal),
+                    None => break None,
+                },
+                reason = ended.next() => break reason,
+            }
+        };
+        deliver(PortalSignal::SessionLost {
+            session_handle,
+            reason: reason
+                .unwrap_or("The connection to the D-Bus session bus ended")
+                .to_owned(),
+        });
     });
-    Ok(())
 }

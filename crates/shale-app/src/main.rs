@@ -36,9 +36,10 @@ use shale_app::startup::{StartupFailed, StartupResources, prepare_startup, repor
 use shale_app::windows_console::attach_parent_console;
 use shale_app::{
     APP_ID, APP_NAME, CliAction, CliConfig, CoreEventReceiver, DeferredHotkeyDaemon, EngineConfig,
-    HotkeyEvent, HotkeyRequest, HotkeyRequestSender, LazyEventBroadcaster, RefusedCommands,
-    RssSnapshot, ShaleEngine, StartupTracer, backup_summary, execute_backup_db, execute_restore_db,
-    help_text, parse_args, persisted_quick_ask_shortcut, restore_summary, version_text,
+    HotkeyEvent, HotkeyRequest, HotkeyRequestSender, LazyEventBroadcaster, QuickAskShortcutConfig,
+    RefusedCommands, RssSnapshot, ShaleEngine, StartupTracer, backup_summary, execute_backup_db,
+    execute_restore_db, help_text, parse_args, persisted_quick_ask_shortcut, restore_summary,
+    version_text,
 };
 use shale_core::{AppCommand, ConversationId, SecretStore, WindowId};
 use shale_store::Store;
@@ -295,7 +296,10 @@ impl PreparedApp {
 
         // The UI owns the only global hotkey daemon; the engine reaches it through
         // this channel, drained by `spawn_hotkey_request_loop`.
-        let quick_ask_shortcut = persisted_quick_ask_shortcut(&store);
+        let quick_ask_shortcut = QuickAskShortcutConfig {
+            shortcut: persisted_quick_ask_shortcut(&store),
+            in_app_shortcuts: shale_ui::in_app_shortcuts(),
+        };
         let (hotkey_requests, hotkey_request_rx) = HotkeyRequestSender::channel();
 
         let bench_latency = if let Some(out_path) = shale_app::resolve_bench_latency_out(
@@ -374,10 +378,10 @@ impl PreparedApp {
         //   inline startup on the main thread right after the first GPUI frame.
         #[cfg(target_os = "macos")]
         let (deferred_hotkey, hotkey_rx) =
-            DeferredHotkeyDaemon::pending_with_shortcut(&quick_ask_shortcut);
+            DeferredHotkeyDaemon::pending_with_shortcut(quick_ask_shortcut);
         #[cfg(not(target_os = "macos"))]
         let (deferred_hotkey, hotkey_rx) =
-            DeferredHotkeyDaemon::spawn_default_with_shortcut(&quick_ask_shortcut);
+            DeferredHotkeyDaemon::spawn_default_with_shortcut(quick_ask_shortcut);
 
         #[cfg(target_os = "macos")]
         let deferred_hotkey_inline = Some(Arc::clone(&deferred_hotkey));
