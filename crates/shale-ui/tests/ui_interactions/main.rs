@@ -47,6 +47,7 @@ mod cost_and_inspector;
 mod damaged_database;
 mod delete_confirm;
 mod elicitation;
+mod font_scaling;
 mod helpers;
 mod html_export;
 mod images;

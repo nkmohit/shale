@@ -40,8 +40,9 @@ use crate::state::{
     AppMode, InChatFindField, KnowledgeCitation, ModelPickerTarget, ModelSelection, PaidAction,
 };
 use crate::theme::{
-    ShaleFocusRingExt as _, ShalePalette, format_number, format_usd, kbd_chip, platform_shortcut,
-    popover_shadow, provider_dot_color, provider_short_badge, tabular_mono_features, text_tooltip,
+    ShaleFocusRingExt as _, ShalePalette, UiFontScale, format_number, format_usd, kbd_chip,
+    platform_shortcut, popover_shadow, provider_dot_color, provider_short_badge,
+    tabular_mono_features, text_tooltip,
 };
 use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
 use crate::views::artifact_pane::compute_artifact_pane_effective_width;
@@ -66,6 +67,7 @@ pub(crate) fn render_ended_early_notice(
     id: SharedString,
     reason: &StopReason,
     p: ShalePalette,
+    ui: UiFontScale,
 ) -> impl IntoElement + use<> {
     let notice = SharedString::from(reason.notice().into_owned());
     h_flex()
@@ -90,7 +92,7 @@ pub(crate) fn render_ended_early_notice(
             div()
                 .flex_1()
                 .min_w_0()
-                .text_size(px(12.5))
+                .text_size(ui.px(12.5))
                 .text_color(p.foreground)
                 .child(notice),
         )
@@ -179,6 +181,19 @@ impl ShaleRootView {
         }
     }
 
+    /// Measures every message again after the zoom changed, and keeps the reader at the same
+    /// place inside the message at the top of the view.
+    ///
+    /// Runs before the list is laid out and compares against the applied zoom, so it covers every
+    /// way the zoom can change, including a change made in another window.
+    pub(crate) fn sync_message_list_zoom(&mut self, cx: &mut Context<Self>) {
+        let ui = UiFontScale::from_app(cx);
+        if self.measured_message_zoom != ui {
+            self.measured_message_zoom = ui;
+            self.scroller.update(cx, |s, cx| s.remeasure(cx));
+        }
+    }
+
     pub(crate) fn render_thread(
         &self,
         window: &mut Window,
@@ -206,7 +221,9 @@ impl ShaleRootView {
         .with_row_style(row_style)
         .with_list_style(list_style);
 
+        let (composer, floating) = self.render_composer(window, cx);
         v_flex()
+            .on_children_prepainted(self.fit_composer_to_column())
             .id("shale-thread-pane")
             .role(AccessRole::Region)
             .test_support()
@@ -253,10 +270,11 @@ impl ShaleRootView {
                     })
                     .when(self.state.in_chat_find_open, |this| {
                         this.child(self.render_in_chat_find_bar(window, cx))
-                    }),
+                    })
+                    .children(floating),
             )
             .children(self.render_elicitation_card(cx))
-            .child(self.render_composer(window, cx))
+            .child(composer)
             .into_any_element()
     }
 
@@ -267,6 +285,7 @@ impl ShaleRootView {
     ) -> impl IntoElement {
         let p = ShalePalette::from_app(cx);
         let mono = cx.theme().mono_font_family.clone();
+        let ui = UiFontScale::from_app(cx);
         let total = self.state.in_chat_find_matches.len();
         let has_query = !self.state.in_chat_find_query.trim().is_empty();
         let counter_label = if total > 0 {
@@ -278,16 +297,18 @@ impl ShaleRootView {
             String::new()
         };
 
-        h_flex()
+        let bar = h_flex()
             .id("shale-in-chat-find")
             .role(AccessRole::Search)
             .test_support()
             .aria_label("In-chat find bar")
-            .absolute()
-            .top(px(12.))
-            .right(px(20.))
-            .h(px(36.))
+            .max_w_full()
+            .min_h(ui.px(36.))
+            .py(px(4.))
             .px(px(10.))
+            // In a narrow pane the query field shrinks. Enlarged controls would leave too little
+            // of it, so they move to a second line instead.
+            .when(ui.factor() > 1.0, |this| this.flex_wrap())
             .gap(px(6.))
             .rounded(px(8.))
             .bg(p.popover)
@@ -296,19 +317,34 @@ impl ShaleRootView {
             .shadow(popover_shadow(p))
             .items_center()
             .child(
-                Icon::new(IconName::Search)
-                    .xsmall()
-                    .text_color(p.muted_foreground),
-            )
-            .child(
-                div().w(px(188.)).child(
-                    Input::new(self.in_chat_find_input())
-                        .id("in-chat-find-input")
-                        .appearance(false)
-                        .small()
-                        .aria_label("Find in conversation"),
-                ),
-            )
+                h_flex()
+                    .min_w_0()
+                    .gap(px(6.))
+                    .child(
+                        Icon::new(IconName::Search)
+                            .xsmall()
+                            .flex_shrink_0()
+                            .text_color(p.muted_foreground),
+                    )
+                    .child(
+                        div()
+                            .id("in-chat-find-field")
+                            .test_support()
+                            .w(ui.px(188.))
+                            .min_w_0()
+                            .child(
+                                Input::new(self.in_chat_find_input())
+                                    .id("in-chat-find-input")
+                                    .appearance(false)
+                                    .small()
+                                    .aria_label("Find in conversation"),
+                            ),
+                    ),
+            );
+        let controls = h_flex()
+            .ml_auto()
+            .flex_shrink_0()
+            .gap(px(6.))
             .when(!counter_label.is_empty(), |this| {
                 this.child(
                     div()
@@ -316,7 +352,7 @@ impl ShaleRootView {
                         .test_support()
                         .a11y_static_text(counter_label.clone())
                         .px(px(4.))
-                        .text_size(px(11.))
+                        .text_size(ui.px(11.))
                         .font_weight(FontWeight::MEDIUM)
                         .font_family(mono)
                         .font_features(tabular_mono_features())
@@ -371,7 +407,16 @@ impl ShaleRootView {
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.close_in_chat_find(window, cx);
                     })),
-            )
+            );
+
+        // Bounds the bar on both sides, so that it never grows past the edge of the pane.
+        h_flex()
+            .absolute()
+            .top(px(12.))
+            .left(px(20.))
+            .right(px(20.))
+            .justify_end()
+            .child(bar.child(controls))
     }
 }
 
@@ -448,6 +493,7 @@ fn render_message_row(
 ) -> gpui_kit::AnyElement {
     let p = ShalePalette::from_app(cx);
     let mono = cx.theme().mono_font_family.clone();
+    let ui = UiFontScale::from_app(cx);
     let row_group: SharedString = format!("msg-row-grp-{ix}").into();
     let rating_prefix = format!("msg-rate-{ix}");
     let rating_focus = RatingFocus::new(&rating_prefix, window, cx);
@@ -627,7 +673,7 @@ fn render_message_row(
         // Header bar
         let role_glyph = if is_user {
             div()
-                .size(px(16.))
+                .size(ui.px(16.))
                 .rounded_md()
                 .bg(p.elevated)
                 .border_1()
@@ -645,7 +691,7 @@ fn render_message_row(
             let kind = msg.provider_id.unwrap_or(ProviderKind::Anthropic);
             let dot = provider_dot_color(kind, p.is_dark);
             div()
-                .size(px(16.))
+                .size(ui.px(16.))
                 .rounded_md()
                 .bg(dot.opacity(0.18))
                 .border_1()
@@ -654,7 +700,7 @@ fn render_message_row(
                 .items_center()
                 .justify_center()
                 .flex_shrink_0()
-                .text_size(px(11.))
+                .text_size(ui.px(11.))
                 .font_family(mono.clone())
                 .font_weight(FontWeight::BOLD)
                 // The brand colors are too light for text in light themes.
@@ -679,7 +725,7 @@ fn render_message_row(
                 .small()
                 .child(
                     div()
-                        .text_size(px(11.))
+                        .text_size(ui.px(11.))
                         .font_weight(FontWeight::MEDIUM)
                         .font_family(mono.clone())
                         .whitespace_nowrap()
@@ -703,7 +749,7 @@ fn render_message_row(
                     .small()
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(ui.px(11.))
                             .font_weight(FontWeight::MEDIUM)
                             .font_family(mono.clone())
                             .whitespace_nowrap()
@@ -713,7 +759,7 @@ fn render_message_row(
         });
 
         // Assistant telemetry strip (tabular mono >= 11px Medium)
-        let mut telemetry = h_flex().gap(px(6.)).items_center().flex_shrink_0();
+        let mut telemetry = h_flex().gap(px(6.)).items_center().min_w_0().flex_wrap();
         if is_assistant && is_streaming {
             let reduced_motion = root.is_reduced_motion(cx);
             // The samples come from earlier text replies. A picture has no speed.
@@ -743,7 +789,7 @@ fn render_message_row(
                     } else {
                         format!("Streaming rate {streaming_label}")
                     })
-                    .h(px(20.))
+                    .h(ui.px(20.))
                     .px(px(6.))
                     .gap(px(6.))
                     .rounded(px(5.))
@@ -753,11 +799,11 @@ fn render_message_row(
                     .items_center()
                     .flex_shrink_0()
                     .when(!reduced_motion, |this| {
-                        this.child(render_sparkline(sparkline_samples, p.primary))
+                        this.child(render_sparkline(sparkline_samples, p.primary, ui))
                     })
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(ui.px(11.))
                             .font_family(mono.clone())
                             .font_features(tabular_mono_features())
                             .font_weight(FontWeight::MEDIUM)
@@ -783,18 +829,33 @@ fn render_message_row(
             }
             if !parts.is_empty() {
                 let telemetry_text = parts.join(" · ");
+                let last_part = parts.len() - 1;
                 telemetry = telemetry.child(
-                    div()
+                    h_flex()
                         .id(SharedString::from(format!("msg-telemetry-{ix}")))
                         .test_support()
-                        .a11y_static_text(telemetry_text.clone())
-                        .text_size(px(11.))
+                        .a11y_static_text(telemetry_text)
+                        .text_size(ui.px(11.))
                         .font_weight(FontWeight::MEDIUM)
                         .font_family(mono.clone())
                         .font_features(tabular_mono_features())
                         .text_color(p.tertiary)
                         .whitespace_nowrap()
-                        .child(telemetry_text),
+                        .min_w_0()
+                        // One item per value, so that a narrow row breaks between values.
+                        .flex_wrap()
+                        .gap_x(ui.px(6.))
+                        .children(parts.into_iter().enumerate().map(|(part_ix, part)| {
+                            div()
+                                .id(SharedString::from(format!("msg-telemetry-{ix}-{part_ix}")))
+                                .test_support()
+                                .flex_shrink_0()
+                                .child(if part_ix < last_part {
+                                    format!("{part} ·")
+                                } else {
+                                    part
+                                })
+                        })),
                 );
             }
         } else if is_user {
@@ -864,7 +925,7 @@ fn render_message_row(
                     .id(SharedString::from(format!("msg-timestamp-{ix}")))
                     .test_support()
                     .a11y_static_text(timestamp.clone())
-                    .text_size(px(11.))
+                    .text_size(ui.px(11.))
                     .font_weight(FontWeight::MEDIUM)
                     .font_family(mono.clone())
                     .font_features(tabular_mono_features())
@@ -875,26 +936,32 @@ fn render_message_row(
         }
 
         let header = h_flex()
-            .h(px(20.))
+            .min_h(ui.px(20.))
             .w_full()
             .items_center()
             .justify_between()
             .gap_2()
             .min_w_0()
+            // Telemetry may not fit beside the model name in a narrow window. It then moves to its
+            // own line instead of covering the name.
+            .flex_wrap()
             .child(
                 h_flex()
-                    .gap_2()
+                    .gap_x_2()
                     .items_center()
                     .min_w_0()
+                    .flex_wrap()
                     .child(role_glyph)
                     .child(
                         div()
                             .id(("msg-author", ix))
                             .a11y_static_text(role_name.clone())
+                            .test_support()
                             .text_xs()
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.muted_foreground)
                             .truncate()
+                            .tooltip(text_tooltip(role_name.clone()))
                             .child(role_name),
                     )
                     .when_some(provider_tag, |this, tag| this.child(tag))
@@ -1020,21 +1087,21 @@ fn render_message_row(
                         .child(Icon::new(IconName::FileText).xsmall().text_color(p.primary))
                         .child(
                             div()
-                                .text_size(px(11.5))
+                                .text_size(ui.px(11.5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(p.foreground)
                                 .child(art.title.clone()),
                         )
                         .child(
                             div()
-                                .text_size(px(10.5))
+                                .text_size(ui.px(10.5))
                                 .font_family(mono.clone())
                                 .text_color(p.muted_foreground)
                                 .child(format!("{meta_tag} · {art_lines}L")),
                         )
                         .child(
                             div()
-                                .text_size(px(10.5))
+                                .text_size(ui.px(10.5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(p.primary)
                                 .child("Open"),
@@ -1102,7 +1169,7 @@ fn render_message_row(
                                     // unwrapped text, and the end of the error is cut off.
                                     .flex_1()
                                     .min_w_0()
-                                    .text_size(px(12.5))
+                                    .text_size(ui.px(12.5))
                                     .text_color(p.danger_on_tint)
                                     .child(err.clone()),
                             ),
@@ -1113,7 +1180,7 @@ fn render_message_row(
                         let view_switch = view.clone();
                         this.child(
                             h_flex()
-                                .gap(px(6.))
+                                .gap(ui.px(6.))
                                 .child(
                                     Button::new(("msg-add-api-key", ix))
                                         .outline()
@@ -1156,6 +1223,7 @@ fn render_message_row(
                 SharedString::from(format!("msg-ended-early-{ix}")),
                 reason,
                 p,
+                ui,
             )),
             _ => None,
         };
@@ -1186,7 +1254,7 @@ fn render_message_row(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .text_size(px(12.5))
+                        .text_size(ui.px(12.5))
                         .text_color(p.danger)
                         .child(text),
                 )
@@ -1253,7 +1321,7 @@ fn render_message_row(
             };
 
             h_flex()
-                .h(px(22.))
+                .h(ui.px(22.))
                 .px(px(4.))
                 .gap(px(2.))
                 .rounded(px(5.))
@@ -1285,7 +1353,7 @@ fn render_message_row(
                         .test_support()
                         .a11y_static_text(format!("{}/{}", sib_idx + 1, sib_total))
                         .px(px(4.))
-                        .text_size(px(11.))
+                        .text_size(ui.px(11.))
                         .font_weight(FontWeight::MEDIUM)
                         .font_family(mono.clone())
                         .font_features(tabular_mono_features())
@@ -1313,7 +1381,7 @@ fn render_message_row(
                             .test_support()
                             .a11y_static_text(label)
                             .px(px(4.))
-                            .text_size(px(11.))
+                            .text_size(ui.px(11.))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.primary)
                             .whitespace_nowrap()
@@ -1597,7 +1665,7 @@ fn render_message_row(
                 .bg(p.surface)
                 .border_1()
                 .border_color(p.border_subtle)
-                .text_size(px(11.))
+                .text_size(ui.px(11.))
                 .font_weight(FontWeight::MEDIUM)
                 .font_family(mono.clone())
                 .font_features(tabular_mono_features())
@@ -1628,7 +1696,7 @@ fn render_message_row(
         // itself stays tightly proportioned with symmetric vertical padding.
         let show_assistant_actions_row = !is_user || sib_total > 1;
         let actions_row = h_flex()
-            .min_h(px(24.))
+            .min_h(ui.px(24.))
             .w_full()
             .items_center()
             .gap(px(6.))
@@ -1758,7 +1826,7 @@ fn render_message_row(
                     .flex()
                     .items_center()
                     .gap(px(5.))
-                    .text_size(px(11.5))
+                    .text_size(ui.px(11.5))
                     .font_weight(FontWeight::MEDIUM)
                     .font_family(mono.clone())
                     .font_features(tabular_mono_features())
@@ -1819,8 +1887,8 @@ fn render_message_row(
                         .pl(px(12.))
                         .border_l_2()
                         .border_color(p.border)
-                        .text_size(px(12.5))
-                        .line_height(px(19.))
+                        .text_size(ui.px(12.5))
+                        .line_height(ui.px(19.))
                         .text_color(p.muted_foreground)
                         .child(reasoning_body),
                 )
@@ -1848,7 +1916,7 @@ fn render_message_row(
                 .tab_index(0)
                 .tab_stop(true)
                 .cursor_pointer()
-                .h(px(22.))
+                .h(ui.px(22.))
                 .px(px(8.))
                 .rounded(px(5.))
                 .bg(if sources_open {
@@ -1895,7 +1963,7 @@ fn render_message_row(
                 )
                 .child(
                     div()
-                        .text_size(px(11.))
+                        .text_size(ui.px(11.))
                         .font_weight(FontWeight::MEDIUM)
                         .font_family(mono.clone())
                         .font_features(tabular_mono_features())
@@ -1934,7 +2002,7 @@ fn render_message_row(
                     .tab_index(0)
                     .tab_stop(true)
                     .cursor_pointer()
-                    .h(px(20.))
+                    .h(ui.px(20.))
                     .px(px(6.))
                     .rounded(px(4.))
                     .bg(p.primary.opacity(0.14))
@@ -1958,7 +2026,7 @@ fn render_message_row(
                     })
                     .child(
                         div()
-                            .text_size(px(11.))
+                            .text_size(ui.px(11.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .font_family(mono.clone())
                             .font_features(tabular_mono_features())
@@ -1967,11 +2035,11 @@ fn render_message_row(
                     )
                     .child(
                         render_citation_location(cite)
-                            .text_size(px(11.))
+                            .text_size(ui.px(11.))
                             .font_weight(FontWeight::MEDIUM)
                             .font_family(mono.clone())
                             .text_color(p.muted_foreground)
-                            .max_w(px(180.)),
+                            .max_w(ui.px(180.)),
                     ),
             );
         }
@@ -2013,7 +2081,7 @@ fn render_message_row(
                                         .py(px(1.))
                                         .rounded(px(4.))
                                         .bg(p.primary.opacity(0.14))
-                                        .text_size(px(11.))
+                                        .text_size(ui.px(11.))
                                         .font_weight(FontWeight::SEMIBOLD)
                                         .font_family(mono.clone())
                                         .font_features(tabular_mono_features())
@@ -2023,7 +2091,7 @@ fn render_message_row(
                                 )
                                 .child(
                                     render_citation_location(cite)
-                                        .text_size(px(11.5))
+                                        .text_size(ui.px(11.5))
                                         .font_weight(FontWeight::MEDIUM)
                                         .font_family(mono.clone())
                                         .font_features(tabular_mono_features())
@@ -2032,7 +2100,7 @@ fn render_message_row(
                                 // Tells apart equal relative paths in different folders.
                                 .child(
                                     div()
-                                        .text_size(px(11.))
+                                        .text_size(ui.px(11.))
                                         .text_color(p.muted_foreground)
                                         .truncate()
                                         .child(cite.folder_name.clone()),
@@ -2044,7 +2112,7 @@ fn render_message_row(
                                     .id(("citation-status", ix * CITATION_IDS_PER_ROW + c_ix))
                                     .test_support()
                                     .a11y_static_text(notice)
-                                    .text_size(px(11.))
+                                    .text_size(ui.px(11.))
                                     .text_color(p.warning_on_tint)
                                     .child(notice),
                             )
@@ -2070,7 +2138,7 @@ fn render_message_row(
                                         .rounded(px(4.))
                                         .border_1()
                                         .border_color(gpui_kit::transparent_black())
-                                        .text_size(px(11.5))
+                                        .text_size(ui.px(11.5))
                                         .font_family(mono.clone())
                                         .text_color(p.primary)
                                         .truncate()
@@ -2084,8 +2152,8 @@ fn render_message_row(
                         )
                         .child(
                             div()
-                                .text_size(px(12.))
-                                .line_height(px(17.))
+                                .text_size(ui.px(12.))
+                                .line_height(ui.px(17.))
                                 .text_color(p.muted_foreground)
                                 .child(cite.excerpt.clone()),
                         ),
@@ -2147,7 +2215,7 @@ fn render_message_row(
             .when(awaiting_image, |this| {
                 this.child(
                     div()
-                        .text_size(px(12.))
+                        .text_size(ui.px(12.))
                         .text_color(p.muted_foreground)
                         .child("Generating image…"),
                 )
@@ -2267,6 +2335,7 @@ fn render_tool_call_card(
 ) -> impl IntoElement {
     let p = ShalePalette::from_app(cx);
     let mono = cx.theme().mono_font_family.clone();
+    let ui = UiFontScale::from_app(cx);
     let ToolCardData {
         id: tc_id,
         server_id,
@@ -2318,7 +2387,7 @@ fn render_tool_call_card(
         .small()
         .child(
             div()
-                .text_size(px(11.))
+                .text_size(ui.px(11.))
                 .font_weight(FontWeight::MEDIUM)
                 .whitespace_nowrap()
                 .child(state_label),
@@ -2329,7 +2398,7 @@ fn render_tool_call_card(
                 .small()
                 .child(
                     div()
-                        .text_size(px(11.))
+                        .text_size(ui.px(11.))
                         .font_weight(FontWeight::MEDIUM)
                         .whitespace_nowrap()
                         .child(state_label),
@@ -2341,7 +2410,7 @@ fn render_tool_call_card(
                 .small()
                 .child(
                     div()
-                        .text_size(px(11.))
+                        .text_size(ui.px(11.))
                         .font_weight(FontWeight::MEDIUM)
                         .whitespace_nowrap()
                         .child(state_label),
@@ -2356,7 +2425,7 @@ fn render_tool_call_card(
         .small()
         .child(
             div()
-                .text_size(px(11.))
+                .text_size(ui.px(11.))
                 .font_weight(FontWeight::MEDIUM)
                 .whitespace_nowrap()
                 .child(state_label),
@@ -2446,10 +2515,13 @@ fn render_tool_call_card(
         .when(is_pending, |this| this.border_l_4())
         .overflow_hidden()
         .child(
-            // Header strip (36px)
+            // Header strip (36px). In a narrow pane the state tag, and then the tool name, move to
+            // their own line, so that the name stays readable next to the decision.
             h_flex()
-                .h(px(36.))
+                .min_h(ui.px(36.))
+                .py(px(4.))
                 .px(px(12.))
+                .flex_wrap()
                 .border_b_1()
                 .border_color(p.border_subtle)
                 .items_center()
@@ -2457,9 +2529,10 @@ fn render_tool_call_card(
                 .gap(px(8.))
                 .child(
                     h_flex()
-                        .gap(px(6.))
+                        .gap_x(px(6.))
                         .items_center()
                         .min_w_0()
+                        .flex_wrap()
                         .child(Icon::new(IconName::SquareTerminal).small().text_color(
                             if is_pending {
                                 pending_accent
@@ -2471,12 +2544,19 @@ fn render_tool_call_card(
                             div()
                                 .id(("mcp-server-name", row_ix * 16 + tc_idx))
                                 .a11y_static_text(server_label.clone())
-                                .text_size(px(12.))
+                                .test_support()
+                                .text_size(ui.px(12.))
                                 .text_color(p.muted_foreground)
-                                .whitespace_nowrap()
+                                .truncate()
+                                .tooltip(text_tooltip(server_label.clone()))
                                 .child(server_label),
                         )
-                        .child(div().text_size(px(12.)).text_color(p.tertiary).child("/"))
+                        .child(
+                            div()
+                                .text_size(ui.px(12.))
+                                .text_color(p.tertiary)
+                                .child("/"),
+                        )
                         .child({
                             let tool_name_id: gpui_kit::ElementId = if is_primary_pending {
                                 "mcp-tool-name".into()
@@ -2487,11 +2567,12 @@ fn render_tool_call_card(
                                 .id(tool_name_id)
                                 .test_support()
                                 .a11y_static_text(tool_label.clone())
-                                .text_size(px(12.5))
+                                .text_size(ui.px(12.5))
                                 .font_family(mono.clone())
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.foreground)
                                 .truncate()
+                                .tooltip(text_tooltip(tool_label.clone()))
                                 .child(tool_label)
                         }),
                 )
@@ -2512,7 +2593,7 @@ fn render_tool_call_card(
                                             .small()
                                             .child(
                                                 div()
-                                                    .text_size(px(11.))
+                                                    .text_size(ui.px(11.))
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .whitespace_nowrap()
                                                     .child("auto-approved"),
@@ -2543,6 +2624,7 @@ fn render_tool_call_card(
                         .child(
                             div()
                                 .id(("mcp-approval-state", row_ix * 16 + tc_idx))
+                                .test_support()
                                 .a11y_static_text(state_label)
                                 .flex_shrink_0()
                                 .child(state_tag),
@@ -2560,7 +2642,7 @@ fn render_tool_call_card(
                     .w_full()
                     .px(px(12.))
                     .pt(px(8.))
-                    .child(render_tool_hints(hints_id, tool_title, &tool_hints, p)),
+                    .child(render_tool_hints(hints_id, tool_title, &tool_hints, p, ui)),
             )
         })
         .child({
@@ -2600,7 +2682,7 @@ fn render_tool_call_card(
                     div()
                         .w_full()
                         .min_w_0()
-                        .text_size(px(11.))
+                        .text_size(ui.px(11.))
                         .font_family(mono.clone())
                         .font_features(tabular_mono_features())
                         .text_color(if args_truncated {
@@ -2624,7 +2706,7 @@ fn render_tool_call_card(
                         .a11y_static_text(text.clone())
                         .w_full()
                         .min_w_0()
-                        .text_size(px(11.5))
+                        .text_size(ui.px(11.5))
                         .text_color(p.foreground)
                         .whitespace_normal()
                         .child(text),
@@ -2635,21 +2717,23 @@ fn render_tool_call_card(
                     ("mcp-grant-suspended", row_ix * 16 + tc_idx),
                     reason,
                     p,
+                    ui,
                     cx.theme().font_family.clone(),
                 ));
             }
             if let Some(note) = hidden_label.clone() {
-                block = block.child(approval_note(hidden_id, note, p, mono.clone()));
+                block = block.child(approval_note(hidden_id, note, p, ui, mono.clone()));
             }
             block = block.child(render_syntax_json_box(
                 &args_lines,
                 args_id,
                 args_aria.into(),
                 p,
+                ui,
                 mono.clone(),
             ));
             if let Some(note) = truncation_label.clone() {
-                block = block.child(approval_note(truncated_id, note, p, mono.clone()));
+                block = block.child(approval_note(truncated_id, note, p, ui, mono.clone()));
             }
             if show_copy || show_expander {
                 block = block.child(
@@ -2716,36 +2800,41 @@ fn render_tool_call_card(
                     .justify_between()
                     .gap(px(10.))
                     .flex_wrap()
+                    // The wrapper can shrink, which lets a long label wrap inside the card.
                     .child(
-                        Switch::new(("mcp-always-allow", row_ix * 16 + tc_idx))
-                            .small()
-                            .checked(always_allow)
-                            .label(format!(
-                                "Always allow {}/{}",
-                                approval_args::visible_label(&server_id),
-                                approval_args::visible_label(&tool_name),
-                            ))
-                            .on_change(move |checked, _, cx| {
-                                let key = scoped_key_allow.clone();
-                                let srv = server_id.clone();
-                                let tool = tool_name.clone();
-                                view_allow.update(cx, |this, cx| {
-                                    if *checked {
-                                        this.state.always_allow_tools.insert(key);
-                                    } else {
-                                        this.state.always_allow_tools.remove(&key);
-                                    }
-                                    this.emit_command(shale_core::AppCommand::SetToolAlwaysAllow {
-                                        server_id: srv,
-                                        tool_name: tool,
-                                        allowed: *checked,
-                                        shown_definition: shown_definition
-                                            .clone()
-                                            .filter(|_| *checked),
+                        div().min_w_0().child(
+                            Switch::new(("mcp-always-allow", row_ix * 16 + tc_idx))
+                                .small()
+                                .checked(always_allow)
+                                .label(format!(
+                                    "Always allow {}/{}",
+                                    approval_args::visible_label(&server_id),
+                                    approval_args::visible_label(&tool_name),
+                                ))
+                                .on_change(move |checked, _, cx| {
+                                    let key = scoped_key_allow.clone();
+                                    let srv = server_id.clone();
+                                    let tool = tool_name.clone();
+                                    view_allow.update(cx, |this, cx| {
+                                        if *checked {
+                                            this.state.always_allow_tools.insert(key);
+                                        } else {
+                                            this.state.always_allow_tools.remove(&key);
+                                        }
+                                        this.emit_command(
+                                            shale_core::AppCommand::SetToolAlwaysAllow {
+                                                server_id: srv,
+                                                tool_name: tool,
+                                                allowed: *checked,
+                                                shown_definition: shown_definition
+                                                    .clone()
+                                                    .filter(|_| *checked),
+                                            },
+                                        );
+                                        cx.notify();
                                     });
-                                    cx.notify();
-                                });
-                            }),
+                                }),
+                        ),
                     )
                     // Always present and equally wide with and without the text, so that the text
                     // can come and go without moving the buttons or changing the height of the
@@ -2755,14 +2844,14 @@ fn render_tool_call_card(
                             .id("mcp-shortcuts-off-note")
                             .test_support()
                             .flex_1()
-                            .min_w(px(if is_primary_pending {
+                            .min_w(ui.px(if is_primary_pending {
                                 SHORTCUTS_OFF_NOTE_MIN_WIDTH
                             } else {
                                 0.
                             }))
                             .truncate()
                             .text_right()
-                            .text_size(px(11.))
+                            .text_size(ui.px(11.))
                             .text_color(p.tertiary)
                             .when(draft_blocks_shortcuts, |this| {
                                 this.a11y_static_text(SHORTCUTS_OFF_NOTE)
@@ -2774,7 +2863,8 @@ fn render_tool_call_card(
                         h_flex()
                             .gap(px(8.))
                             .items_center()
-                            .flex_shrink_0()
+                            .min_w_0()
+                            .flex_wrap()
                             .child(
                                 Button::new(deny_id)
                                     .ghost()
@@ -2860,7 +2950,7 @@ fn render_tool_call_card(
                             .flex()
                             .items_center()
                             .gap(px(5.))
-                            .text_size(px(11.5))
+                            .text_size(ui.px(11.5))
                             .font_weight(FontWeight::MEDIUM)
                             .font_family(mono.clone())
                             .font_features(tabular_mono_features())
@@ -2904,7 +2994,7 @@ fn render_tool_call_card(
                                 .id(("mcp-out-hidden-images", row_ix * 16 + tc_idx))
                                 .test_support()
                                 .a11y_static_text(note.clone())
-                                .text_size(px(11.5))
+                                .text_size(ui.px(11.5))
                                 .text_color(p.muted_foreground)
                                 .child(note),
                         )
@@ -2930,7 +3020,7 @@ fn render_tool_call_card(
                             } else {
                                 p.border_subtle
                             })
-                            .text_size(px(11.5))
+                            .text_size(ui.px(11.5))
                             .font_family(mono.clone())
                             .text_color(if is_err { p.danger } else { p.muted_foreground })
                             .child(preview_text);
@@ -2939,6 +3029,7 @@ fn render_tool_call_card(
                                 ("mcp-out-hidden-revealed", row_ix * 16 + tc_idx),
                                 note,
                                 p,
+                                ui,
                                 mono.clone(),
                             ))
                         })
@@ -2957,6 +3048,7 @@ fn render_tool_call_card(
                                             ("mcp-out-truncated", row_ix * 16 + tc_idx),
                                             note,
                                             p,
+                                            ui,
                                             mono.clone(),
                                         )
                                     }))
@@ -2988,7 +3080,7 @@ fn render_tool_call_card(
 }
 
 /// Renders a 48x14px live token-rate sparkline canvas for active streaming turns.
-fn render_sparkline(samples: Vec<f32>, stroke_color: Hsla) -> impl IntoElement {
+fn render_sparkline(samples: Vec<f32>, stroke_color: Hsla, ui: UiFontScale) -> impl IntoElement {
     canvas(
         move |_bounds, _window, _cx| samples,
         move |bounds, samples, window, _cx| {
@@ -3020,8 +3112,8 @@ fn render_sparkline(samples: Vec<f32>, stroke_color: Hsla) -> impl IntoElement {
             }
         },
     )
-    .w(px(48.))
-    .h(px(14.))
+    .w(ui.px(48.))
+    .h(ui.px(14.))
 }
 
 /// Keeps a sideways swipe over a code block with long lines inside that block, as tables do.
@@ -3084,6 +3176,7 @@ pub fn code_block_copy_actions(
         .unwrap_or_else(|| "code".into());
     let p = ShalePalette::from_app(cx);
     let mono = cx.theme().mono_font_family.clone();
+    let ui = UiFontScale::from_app(cx);
     let sideways_mask = code_block_sideways_mask(block, window, cx);
     h_flex()
         .children(sideways_mask)
@@ -3092,7 +3185,7 @@ pub fn code_block_copy_actions(
         .px(px(4.))
         .child(
             div()
-                .text_size(px(11.))
+                .text_size(ui.px(11.))
                 .font_weight(FontWeight::MEDIUM)
                 .font_family(mono)
                 .text_color(p.muted_foreground)
@@ -3129,6 +3222,7 @@ pub(crate) fn code_block_actions_with_pane(
         .unwrap_or_else(|| "code".into());
     let p = ShalePalette::from_app(cx);
     let mono = cx.theme().mono_font_family.clone();
+    let ui = UiFontScale::from_app(cx);
     let sideways_mask = code_block_sideways_mask(block, window, cx);
     h_flex()
         .children(sideways_mask)
@@ -3137,7 +3231,7 @@ pub(crate) fn code_block_actions_with_pane(
         .px(px(4.))
         .child(
             div()
-                .text_size(px(11.))
+                .text_size(ui.px(11.))
                 .font_weight(FontWeight::MEDIUM)
                 .font_family(mono)
                 .text_color(p.muted_foreground)
@@ -3184,6 +3278,7 @@ pub(super) fn render_tool_hints(
     title: Option<String>,
     hints: &[McpToolHint],
     p: ShalePalette,
+    ui: UiFontScale,
 ) -> impl IntoElement + use<> {
     let aria = title
         .iter()
@@ -3204,7 +3299,7 @@ pub(super) fn render_tool_hints(
         .children(title.map(|title| {
             div()
                 .min_w_0()
-                .text_size(px(12.5))
+                .text_size(ui.px(12.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(p.foreground)
                 .truncate()
@@ -3227,7 +3322,7 @@ pub(super) fn render_tool_hints(
                 .small()
                 .child(
                     div()
-                        .text_size(px(11.))
+                        .text_size(ui.px(11.))
                         .font_weight(FontWeight::MEDIUM)
                         .whitespace_nowrap()
                         .child(hint.label()),
@@ -3235,7 +3330,7 @@ pub(super) fn render_tool_hints(
         }))
         .child(
             div()
-                .text_size(px(11.))
+                .text_size(ui.px(11.))
                 .text_color(p.muted_foreground)
                 .whitespace_nowrap()
                 .child("Reported by the server, not verified"),
@@ -3247,6 +3342,7 @@ fn approval_note(
     id: impl Into<gpui_kit::ElementId>,
     text: impl Into<SharedString>,
     p: ShalePalette,
+    ui: UiFontScale,
     mono: SharedString,
 ) -> impl IntoElement {
     let text = text.into();
@@ -3262,7 +3358,7 @@ fn approval_note(
         .bg(p.warning_tint(0.12))
         .border_1()
         .border_color(p.warning.opacity(0.45))
-        .text_size(px(11.5))
+        .text_size(ui.px(11.5))
         .font_family(mono)
         .text_color(p.warning_on_tint)
         .whitespace_normal()
@@ -3329,6 +3425,7 @@ pub(super) fn render_syntax_json_box(
     id: gpui_kit::ElementId,
     aria_label: SharedString,
     p: ShalePalette,
+    ui: UiFontScale,
     mono: SharedString,
 ) -> impl IntoElement + use<> {
     let mut box_el = v_flex()
@@ -3344,8 +3441,8 @@ pub(super) fn render_syntax_json_box(
         .border_1()
         .border_color(p.border_subtle)
         .font_family(mono)
-        .text_size(px(12.))
-        .line_height(px(17.))
+        .text_size(ui.px(12.))
+        .line_height(ui.px(17.))
         .text_color(p.syntax_punct);
 
     for line in lines {
@@ -3386,16 +3483,17 @@ fn render_arg_line(line: &approval_args::ArgLine, p: ShalePalette) -> impl IntoE
 /// Builds Shale's [`TextViewStyle`] with horizontal-scroll nowrap code blocks, adaptive tables, and tight headings.
 #[must_use]
 pub fn build_markdown_style(p: ShalePalette) -> TextViewStyle {
-    build_markdown_style_with_typography(p, 14.0, 1.55)
+    build_markdown_style_with_typography(p, 14.0, 1.55, UiFontScale::default())
 }
 
 /// Builds Shale's [`TextViewStyle`] scaled to the active `prose_size_px` (`12.0..=20.0`)
-/// and `line_height` (`1.3..=1.9`).
+/// and `line_height` (`1.3..=1.9`), with heading sizes enlarged by the UI zoom `ui`.
 #[must_use]
 pub fn build_markdown_style_with_typography(
     p: ShalePalette,
     prose_size_px: f32,
     line_height: f32,
+    ui: UiFontScale,
 ) -> TextViewStyle {
     let prose = prose_size_px.clamp(12.0, 20.0);
     let lh = line_height.clamp(1.3, 1.9);
@@ -3403,7 +3501,7 @@ pub fn build_markdown_style_with_typography(
 
     let mut code_block = StyleRefinement::default()
         .max_h(px(400.))
-        .pt(px(22.))
+        .pt(ui.px(22.))
         .pb(px(8.))
         .px(px(12.))
         .rounded_md()
@@ -3435,11 +3533,11 @@ pub fn build_markdown_style_with_typography(
     TextViewStyle::default()
         .paragraph_gap(gpui_kit::rems(gap_rem))
         .heading_font_size(move |level, _base| match level {
-            1 => px((prose + 2.0).clamp(14.0, 24.0)),
-            2 => px((prose + 1.0).clamp(13.0, 22.0)),
-            3 => px(prose),
-            4 => px((prose - 1.0).clamp(11.0, 19.0)),
-            _ => px((prose - 1.0).clamp(11.0, 19.0)),
+            1 => ui.px((prose + 2.0).clamp(14.0, 24.0)),
+            2 => ui.px((prose + 1.0).clamp(13.0, 22.0)),
+            3 => ui.px(prose),
+            4 => ui.px((prose - 1.0).clamp(11.0, 19.0)),
+            _ => ui.px((prose - 1.0).clamp(11.0, 19.0)),
         })
         .code_block(code_block)
         .table(table)
@@ -3679,7 +3777,8 @@ fn render_highlighted_message_body(
     cx: &App,
 ) -> gpui_kit::AnyElement {
     let mono = cx.theme().mono_font_family.clone();
-    let md_style = build_markdown_style_with_typography(p, prose_size_px, line_height);
+    let ui = UiFontScale::from_app(cx);
+    let md_style = build_markdown_style_with_typography(p, prose_size_px, line_height, ui);
     let bq_style = build_blockquote_style(p);
     let blocks = split_message_blocks(content, is_streaming);
 
@@ -3708,7 +3807,7 @@ fn render_highlighted_message_body(
             .w_full()
             .min_w_0()
             .whitespace_normal()
-            .line_height(px(21.))
+            .line_height(ui.px(21.))
             .child(StyledText::new(content.to_owned()).with_highlights(highlights))
             .into_any_element();
     }
@@ -3773,7 +3872,7 @@ fn render_highlighted_message_body(
                                         .items_center()
                                         .child(
                                             div()
-                                                .text_size(px(11.))
+                                                .text_size(ui.px(11.))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .font_family(mono.clone())
                                                 .text_color(p.muted_foreground)
@@ -3791,8 +3890,8 @@ fn render_highlighted_message_body(
                                         .px(px(12.))
                                         .pb(px(8.))
                                         .font_family(mono.clone())
-                                        .text_size(px(12.5))
-                                        .line_height(px(18.))
+                                        .text_size(ui.px(12.5))
+                                        .line_height(ui.px(18.))
                                         .child(
                                             StyledText::new(code_text.to_owned())
                                                 .with_highlights(highlights),
@@ -3811,10 +3910,10 @@ fn render_highlighted_message_body(
                             p,
                         );
                         let size = match level {
-                            1 => px(16.),
-                            2 => px(15.),
-                            3 => px(14.),
-                            _ => px(13.),
+                            1 => ui.px(16.),
+                            2 => ui.px(15.),
+                            3 => ui.px(14.),
+                            _ => ui.px(13.),
                         };
                         children.push(
                             div()
@@ -3823,7 +3922,7 @@ fn render_highlighted_message_body(
                                 .whitespace_normal()
                                 .text_size(size)
                                 .font_weight(FontWeight::SEMIBOLD)
-                                .line_height(px(22.))
+                                .line_height(ui.px(22.))
                                 .child(
                                     StyledText::new(heading_text.to_owned())
                                         .with_highlights(highlights),
@@ -3844,7 +3943,7 @@ fn render_highlighted_message_body(
                                 .ml(px(-2.))
                                 .text_color(p.muted_foreground)
                                 .whitespace_normal()
-                                .line_height(px(21.))
+                                .line_height(ui.px(21.))
                                 .child(StyledText::new(raw.to_owned()).with_highlights(highlights))
                                 .into_any_element(),
                         );
@@ -3860,7 +3959,7 @@ fn render_highlighted_message_body(
                                 .w_full()
                                 .min_w_0()
                                 .whitespace_normal()
-                                .line_height(px(21.))
+                                .line_height(ui.px(21.))
                                 .child(StyledText::new(raw.to_owned()).with_highlights(highlights))
                                 .into_any_element(),
                         );
@@ -3899,8 +3998,8 @@ fn render_highlighted_message_body(
                             .border_color(p.border)
                             .bg(p.muted)
                             .font_family(mono.clone())
-                            .text_size(px(12.5))
-                            .line_height(px(18.))
+                            .text_size(ui.px(12.5))
+                            .line_height(ui.px(18.))
                             .whitespace_normal()
                             .child(StyledText::new(raw.to_owned()).with_highlights(highlights))
                             .into_any_element(),
@@ -4072,8 +4171,8 @@ mod in_chat_find_highlight_tests {
 
         for style in [
             build_markdown_style(p),
-            build_markdown_style_with_typography(p, 14.0, 1.55),
-            build_markdown_style_with_typography(p, 20.0, 1.90),
+            build_markdown_style_with_typography(p, 14.0, 1.55, UiFontScale::default()),
+            build_markdown_style_with_typography(p, 20.0, 1.90, UiFontScale::default()),
         ] {
             assert_eq!(
                 style.table.overflow.x,

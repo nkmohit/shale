@@ -8,15 +8,17 @@ use gpui_kit::component::input::{Textarea, TextareaState};
 use gpui_kit::component::{Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
     AnyElement, App, ClickEvent, Context, Entity, FontWeight, InteractiveElement as _, IntoElement,
-    MouseButton, ParentElement as _, SharedString, Styled as _, Window, div, prelude::*, px,
+    MouseButton, ParentElement as _, Pixels, SharedString, Styled as _, Window, div, prelude::*,
+    px,
 };
 use shale_core::{
     AppCommand, FolderId, FolderSaveOutcome, FolderSettings, NotificationLevel, PresetId,
 };
 
 use crate::folder_setup::{FolderEditor, FolderSetupAction};
-use crate::theme::{ShalePalette, popover_shadow, text_tooltip};
-use crate::views::{MIN_POINTER_TARGET, ShaleRootView, keyed_focus_handle};
+use crate::theme::{ShalePalette, UiFontScale, popover_shadow, text_tooltip};
+use crate::views::composer::BANNER_TEXT_MIN_WIDTH;
+use crate::views::{ShaleRootView, keyed_focus_handle};
 
 type ButtonClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
@@ -280,6 +282,7 @@ impl ShaleRootView {
         let setup = self.state.folder_setup_line()?;
         let text = setup.text;
         let p = ShalePalette::from_app(cx);
+        let ui = UiFontScale::from_app(cx);
         let mut line = h_flex()
             .id(id)
             .test_support()
@@ -291,7 +294,9 @@ impl ShaleRootView {
             .py(px(3.))
             .gap(px(6.))
             .items_center()
-            .text_size(px(11.))
+            .flex_shrink_0()
+            .flex_wrap()
+            .text_size(ui.px(11.))
             .text_color(if setup.blocks_sending {
                 p.foreground
             } else {
@@ -301,7 +306,7 @@ impl ShaleRootView {
             .child(Icon::new(IconName::Folder).xsmall().flex_shrink_0())
             .child(
                 div()
-                    .min_w_0()
+                    .min_w(ui.px(BANNER_TEXT_MIN_WIDTH))
                     .flex_1()
                     .when(!setup.shows_full_text, |text| text.truncate())
                     .child(text),
@@ -594,6 +599,7 @@ pub(crate) fn render_folder_row_buttons(
     f_idx: usize,
     (folder_id, folder_name): (FolderId, &str),
     group: &SharedString,
+    size: Pixels,
     window: &mut Window,
     cx: &mut App,
 ) -> ([AnyElement; 2], bool) {
@@ -615,8 +621,8 @@ pub(crate) fn render_folder_row_buttons(
             .tab_index(0)
             .tab_stop(true)
             .cursor_pointer()
-            .w(MIN_POINTER_TARGET)
-            .h(MIN_POINTER_TARGET)
+            .w(size)
+            .h(size)
             .rounded(px(4.))
             .flex()
             .items_center()

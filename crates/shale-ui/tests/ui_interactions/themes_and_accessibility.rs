@@ -822,6 +822,7 @@ fn measure_markdown_table_layout(
                 p,
                 self.prose_size_px,
                 1.55,
+                shale_ui::UiFontScale::from_app(cx),
             );
             style.table_cell = style.table_cell.bg(rgb(SENTINEL_CELL_BG));
             div().w(px(self.container_width)).child(

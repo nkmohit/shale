@@ -14,8 +14,9 @@ use shale_core::{ProviderId, ProviderKind};
 
 use crate::fallback::CardModel;
 use crate::state::{AppMode, ModelPickerTarget, SettingsTab, short_model_label};
-use crate::theme::ShalePalette;
+use crate::theme::{ShalePalette, UiFontScale};
 use crate::views::ShaleRootView;
+use crate::views::composer::BANNER_TEXT_MIN_WIDTH;
 
 /// Extra bottom inset for toasts while a setup notice makes the composer card taller, so a
 /// missing-key toast never covers the notice's own actions.
@@ -111,7 +112,8 @@ impl ShaleRootView {
         let actions = h_flex()
             .gap(px(6.))
             .items_center()
-            .flex_shrink_0()
+            .flex_wrap()
+            .justify_end()
             .when(offer_rescan, |this| {
                 this.child(
                     Button::new(SharedString::from(format!("{id_prefix}-rescan")))
@@ -171,7 +173,8 @@ impl ShaleRootView {
         let actions = h_flex()
             .gap(px(6.))
             .items_center()
-            .flex_shrink_0()
+            .flex_wrap()
+            .justify_end()
             .child(
                 Button::new("composer-stand-in-return")
                     .outline()
@@ -220,6 +223,7 @@ fn notice_strip(
     cx: &App,
 ) -> impl IntoElement + use<> {
     let p = ShalePalette::from_app(cx);
+    let ui = UiFontScale::from_app(cx);
     h_flex()
         .id(id)
         .test_support()
@@ -232,11 +236,13 @@ fn notice_strip(
         .border_color(p.warning.opacity(0.35))
         .items_center()
         .justify_between()
+        // In a narrow column the buttons go below the text.
+        .flex_wrap()
         .gap(px(8.))
         .child(
             h_flex()
                 .flex_1()
-                .min_w_0()
+                .min_w(ui.px(BANNER_TEXT_MIN_WIDTH))
                 .gap(px(8.))
                 .items_center()
                 .child(
@@ -248,11 +254,11 @@ fn notice_strip(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .text_size(px(11.5))
+                        .text_size(ui.px(11.5))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(p.warning_on_tint)
                         .child(message),
                 ),
         )
-        .child(actions)
+        .child(div().ml_auto().max_w_full().child(actions))
 }

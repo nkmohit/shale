@@ -9,8 +9,8 @@ use std::time::Duration;
 
 use gpui_kit::component::input::{InputEvent, TextareaState};
 use gpui_kit::{
-    AppContext as _, Context, Entity, EntityInputHandler as _, Focusable as _, ScrollHandle,
-    Subscription, Task, Window,
+    AppContext as _, Context, Entity, EntityInputHandler as _, Focusable as _, Subscription, Task,
+    Window,
 };
 use shale_core::{
     AppCommand, CoreEvent, McpCompletionRef, McpPromptSpec, McpRequestId, McpResourceTemplateSpec,
@@ -102,8 +102,6 @@ pub(crate) struct ActivePromptVarFill {
     pub(crate) builtins: PromptBuiltinContext,
     /// `/command text` line that opened the strip, put back into the composer on cancel.
     pub(crate) typed_line: String,
-    /// Scrolls the fields when they do not all fit.
-    pub(crate) fields_scroll: ScrollHandle,
     pub(crate) suggestions: Option<FillSuggestions>,
     /// Newest completion request and its field; older replies are ignored.
     pending_completion: Option<(McpRequestId, usize)>,
@@ -123,7 +121,6 @@ impl ActivePromptVarFill {
             inputs,
             builtins: PromptBuiltinContext::default(),
             typed_line: String::new(),
-            fields_scroll: ScrollHandle::new(),
             suggestions: None,
             pending_completion: None,
             completion_debounce: None,
@@ -237,7 +234,7 @@ impl ShaleRootView {
             let input = cx.new(|cx| {
                 TextareaState::new(window, cx)
                     .placeholder(placeholder)
-                    .auto_grow(1, 6)
+                    .auto_grow(1, crate::views::composer::PROMPT_VAR_FIELD_MAX_ROWS)
                     .soft_wrap(true)
             });
             subscriptions.push(cx.subscribe_in(

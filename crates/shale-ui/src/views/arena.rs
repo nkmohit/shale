@@ -30,8 +30,8 @@ use crate::motion::{
 };
 use crate::state::{MIN_ARENA_COLUMNS, ModelPickerTarget, compute_arena_badges, short_model_label};
 use crate::theme::{
-    ShaleFocusRingExt as _, ShalePalette, format_number, format_usd, platform_shortcut,
-    provider_dot, tabular_mono_features,
+    ShaleFocusRingExt as _, ShalePalette, UiFontScale, format_number, format_usd,
+    platform_shortcut, provider_dot, tabular_mono_features,
 };
 use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
 use crate::views::generated_image::ImageOwner;
@@ -534,6 +534,7 @@ impl ShaleRootView {
                 p,
                 self.state.prose_size_px,
                 self.state.line_height,
+                UiFontScale::from_app(cx),
             );
             let bq_style = build_blockquote_style(p);
 
@@ -553,6 +554,7 @@ impl ShaleRootView {
                         SharedString::from(format!("arena-col-ended-early-{idx}")),
                         reason,
                         p,
+                        UiFontScale::from_app(cx),
                     )),
                     _ => None,
                 };

@@ -569,7 +569,8 @@ impl ShaleRootView {
                             v_flex()
                                 .relative()
                                 .flex_shrink_1()
-                                .min_h(px(44.))
+                                // One line of the message, so that the buttons stay in view at 140%.
+                                .min_h(px(28.))
                                 .max_h(max_body_height)
                                 .child(body)
                                 .vertical_scrollbar(&card.body_scroll),

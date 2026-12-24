@@ -946,9 +946,77 @@ pub fn apply_shale_light(cx: &mut App) {
     apply_shale_theme(&shale_light_tokens(), cx);
 }
 
+/// Minimum allowed global UI zoom factor (`85%`).
+pub const MIN_UI_FONT_SCALE: f32 = 0.85;
+
+/// Maximum allowed global UI zoom factor (`140%`).
+pub const MAX_UI_FONT_SCALE: f32 = 1.40;
+
+/// Default base UI and prose font size in logical pixels (`1.0rem` at `100%` zoom).
+pub const BASE_UI_FONT_SIZE_PX: f32 = 14.0;
+
+/// Normalizes a UI zoom factor into the supported `0.85..=1.40` range (`1.0` for non-finite values).
+#[must_use]
+pub fn clamp_ui_font_scale(ui_font_scale: f32) -> f32 {
+    if ui_font_scale.is_finite() {
+        ui_font_scale.clamp(MIN_UI_FONT_SCALE, MAX_UI_FONT_SCALE)
+    } else {
+        1.0
+    }
+}
+
+/// Scales a base logical-pixel dimension (font size, spacing, or row height) by `ui_font_scale`.
+#[must_use]
+pub fn scaled_ui_px(base_px: f32, ui_font_scale: f32) -> gpui_kit::Pixels {
+    px(base_px * clamp_ui_font_scale(ui_font_scale))
+}
+
+/// UI zoom factor currently applied to the global [`Theme`].
+///
+/// `gpui-kit` controls follow the zoom through the root rem size, but rem also carries the prose
+/// size preference. Fixed-size labels, and the boxes that hold them, multiply their `100%` pixel
+/// size by this factor instead, so they follow the zoom only.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct UiFontScale(f32);
+
+impl gpui_kit::Global for UiFontScale {}
+
+impl Default for UiFontScale {
+    fn default() -> Self {
+        Self(1.0)
+    }
+}
+
+impl UiFontScale {
+    /// Returns the applied zoom, or `100%` before any Shale theme was applied.
+    #[must_use]
+    pub fn from_app(cx: &App) -> Self {
+        cx.try_global::<Self>().copied().unwrap_or_default()
+    }
+
+    /// Returns the zoom as a factor (`1.0` at `100%`).
+    #[must_use]
+    pub fn factor(self) -> f32 {
+        self.0
+    }
+
+    /// Scales a size given in logical pixels at `100%`.
+    #[must_use]
+    pub fn px(self, base_px: f32) -> gpui_kit::Pixels {
+        scaled_ui_px(base_px, self.0)
+    }
+
+    /// Converts an available width to its `100%` equivalent for layout breakpoints, so that
+    /// enlarged content switches to its compact layout as early as it needs to.
+    #[must_use]
+    pub fn effective_width(self, width_px: f32) -> f32 {
+        width_px / self.0.max(1.0)
+    }
+}
+
 /// Updates GPUI's global prose & mono font sizes live from a UI scale factor (`0.85`–`1.40`).
 pub fn apply_ui_font_scale(scale: f32, cx: &mut App) {
-    apply_typography_settings(14.0, 13.0, scale, cx);
+    apply_typography_settings(BASE_UI_FONT_SIZE_PX, 13.0, scale, cx);
 }
 
 /// Danger-variant button colors derived from a theme's `error` token.
@@ -1032,15 +1100,11 @@ fn normalize_typography_triple(
     prose_size_px: f32,
     code_size_px: f32,
 ) -> (f32, f32, f32) {
-    let clamped_scale = if ui_font_scale.is_finite() {
-        ui_font_scale.clamp(0.85, 1.40)
-    } else {
-        1.0
-    };
+    let clamped_scale = clamp_ui_font_scale(ui_font_scale);
     let base_prose = if prose_size_px.is_finite() {
         prose_size_px.clamp(12.0, 20.0)
     } else {
-        14.0
+        BASE_UI_FONT_SIZE_PX
     };
     let base_code = if code_size_px.is_finite() {
         code_size_px.clamp(11.0, 18.0)
@@ -1088,6 +1152,7 @@ pub fn apply_typography_settings(
         normalize_typography_triple(ui_font_scale, prose_size_px, code_size_px);
     let prose = (base_prose * clamped_scale).clamp(11.0, 28.0);
     let mono = (base_code * clamped_scale).clamp(10.0, 25.0);
+    cx.set_global(UiFontScale(clamped_scale));
     Theme::update(cx, |theme| {
         theme.font_size = px(prose);
         theme.mono_font_size = px(mono);
@@ -1373,6 +1438,7 @@ pub fn apply_shale_theme_with_typography(
     let font_size = px((base_prose * clamped_scale).clamp(11.0, 28.0));
     let mono_size = px((base_code * clamped_scale).clamp(10.0, 25.0));
 
+    cx.set_global(UiFontScale(clamped_scale));
     Theme::update(cx, |theme| {
         theme.colors = colors;
         theme.font_family = sans_font;
@@ -1597,20 +1663,21 @@ pub fn text_tooltip(
 #[must_use]
 pub fn kbd_chip(label: impl Into<SharedString>, cx: &App) -> Div {
     let p = ShalePalette::from_app(cx);
+    let ui = UiFontScale::from_app(cx);
     let mono = cx.theme().mono_font_family.clone();
     div()
         .flex()
         .items_center()
         .justify_center()
-        .h(px(18.))
-        .min_w(px(18.))
+        .h(ui.px(18.))
+        .min_w(ui.px(18.))
         .px(px(5.))
         .rounded(px(4.))
         .bg(p.elevated)
         .border_1()
         .border_color(p.border)
         .border_b_2()
-        .text_size(px(11.))
+        .text_size(ui.px(11.))
         .font_weight(FontWeight::MEDIUM)
         .font_family(mono)
         .font_features(tabular_mono_features())

@@ -80,7 +80,9 @@ fn is_click_target(snapshot: &ElementSnapshot) -> bool {
         // Text fields: clicking one places the caret.
         && !name.contains("input")
         && !name.contains("search");
-    by_role || focusable_control || name.starts_with("composer-att-")
+    // The name inside a chip has a tooltip, but the click goes to the chip.
+    let is_chip = name.starts_with("composer-att-") && !name.starts_with("composer-att-name-");
+    by_role || focusable_control || is_chip
 }
 
 fn undersized_targets(surface: &str, window: &Window) -> Vec<String> {
