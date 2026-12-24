@@ -4761,8 +4761,8 @@ impl ShaleUiState {
     /// Marks the conversion of pasted image `id` as finished and returns the attachments of the
     /// draft it was pasted into, which Edit & Branch may have set aside in the meantime.
     ///
-    /// Returns `None` when that draft no longer exists: it was an edit that has since been
-    /// cancelled, replaced by another edit, or ended by a change of the chat.
+    /// Returns `None` when the window no longer holds that draft: the chat has changed, or it
+    /// was an edit that has since been cancelled or replaced by another one.
     pub(crate) fn finish_image_conversion(
         &mut self,
         id: AttachmentId,
@@ -4790,6 +4790,14 @@ impl ShaleUiState {
         self.stashed_composer_draft
             .as_ref()
             .map(|draft| (draft.text.as_str(), &draft.attachments[..]))
+    }
+
+    /// The files of the unsent draft, which Edit & Branch mode may have set aside.
+    pub(crate) fn draft_attachments_mut(&mut self) -> &mut Vec<Attachment> {
+        match &mut self.stashed_composer_draft {
+            Some(draft) => &mut draft.attachments,
+            None => &mut self.composer_attachments,
+        }
     }
 
     /// `@url` pages still loading for the unsent draft, not for an edit.
