@@ -1,6 +1,6 @@
 //! Full-text search hit and cost analytics models.
 
-use chrono::{DateTime, Utc};
+use chrono::{DateTime, Datelike, NaiveTime, Utc};
 use serde::{Deserialize, Serialize};
 
 use crate::ids::{ConversationId, MessageId};
@@ -27,6 +27,9 @@ pub enum CostPeriod {
     /// Rolling last 30 days (`now - 30 days`).
     #[default]
     Last30Days,
+    /// Current UTC calendar month. The monthly budget, its alerts, and the
+    /// sidebar meter all use this period.
+    ThisMonth,
     /// All recorded messages with no date cutoff.
     AllTime,
 }
@@ -39,6 +42,10 @@ impl CostPeriod {
         match self {
             Self::Last7Days => Some(now - chrono::Duration::days(7)),
             Self::Last30Days => Some(now - chrono::Duration::days(30)),
+            Self::ThisMonth => now
+                .date_naive()
+                .with_day(1)
+                .map(|first| first.and_time(NaiveTime::MIN).and_utc()),
             Self::AllTime => None,
         }
     }
@@ -49,6 +56,7 @@ impl CostPeriod {
         match self {
             Self::Last7Days => "7d",
             Self::Last30Days => "30d",
+            Self::ThisMonth => "Month",
             Self::AllTime => "All",
         }
     }
@@ -58,10 +66,38 @@ impl CostPeriod {
     pub const fn heading(self) -> &'static str {
         match self {
             Self::Last7Days => "Last 7 days",
-            Self::Last30Days => "This month",
+            Self::Last30Days => "Last 30 days",
+            Self::ThisMonth => "This month",
             Self::AllTime => "All time",
         }
     }
+}
+
+/// Feature that issued a billed request, recorded with each usage ledger entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UsageSource {
+    Chat,
+    Arena,
+    QuickAsk,
+    Title,
+    Compaction,
+}
+
+/// One billed request as kept in the usage ledger.
+///
+/// Entries outlive the conversation they came from, so this type must never
+/// carry message text, titles, or conversation/message identifiers.
+#[derive(Debug, Clone, PartialEq)]
+pub struct UsageRecord {
+    pub source: UsageSource,
+    pub provider_kind: ProviderKind,
+    pub model_id: String,
+    pub occurred_at: DateTime<Utc>,
+    pub usage: TokenUsage,
+    /// Cost from provider-reported pricing. `None` prices the tokens from the
+    /// built-in table whenever a summary is computed.
+    pub cost_usd: Option<f64>,
 }
 
 /// Aggregated token usage and USD spend for one provider/model pair.
@@ -215,6 +251,21 @@ impl CostSummary {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn this_month_starts_at_the_utc_calendar_month_boundary() {
+        let at = |s: &str| s.parse::<DateTime<Utc>>().unwrap();
+        let start = at("2026-03-01T00:00:00Z");
+        for now in [
+            "2026-03-01T00:00:00Z",
+            "2026-03-15T12:30:00Z",
+            "2026-03-31T23:59:59Z",
+        ] {
+            assert_eq!(CostPeriod::ThisMonth.since(at(now)), Some(start));
+        }
+        assert_eq!(CostPeriod::ThisMonth.heading(), "This month");
+        assert_eq!(CostPeriod::Last30Days.heading(), "Last 30 days");
+    }
 
     #[test]
     fn cost_summary_add_and_remove_entry_maintains_totals_and_sorting() {

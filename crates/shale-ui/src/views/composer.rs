@@ -14,9 +14,9 @@ use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, Size, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, Bounds, Context, Focusable as _, FontWeight, InteractiveElement as _,
-    IntoElement, ParentElement as _, Pixels, ScrollHandle, SharedString, Styled as _, Window, div,
-    prelude::*, px, relative,
+    AnyElement, App, Bounds, ClickEvent, Context, Focusable as _, FontWeight,
+    InteractiveElement as _, IntoElement, ParentElement as _, Pixels, ScrollHandle, SharedString,
+    Styled as _, Window, div, prelude::*, px, relative,
 };
 
 use shale_core::{
@@ -24,7 +24,9 @@ use shale_core::{
     estimate_attachment_tokens,
 };
 
-use crate::state::{MentionEntry, SendMode, ShaleUiState, SlashMenuItem, short_preset_label};
+use crate::state::{
+    MentionEntry, PendingSend, SendMode, ShaleUiState, SlashMenuItem, short_preset_label,
+};
 use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, UiFontScale, focus_ring_shadow, format_bytes,
     format_number, format_usd, kbd_chip, platform_shortcut, popover_shadow, provider_dot,
@@ -61,6 +63,8 @@ pub(crate) const COMPOSER_FIELD_MAX_ROWS: usize = 8;
 const TEXT_FIELD_LINE_HEIGHT: f32 = 1.25;
 /// Height (rem) of the kit's small input, which the template fields use.
 const PROMPT_VAR_FIELD_HEIGHT: f32 = 1.5;
+/// Least width (px at 100%) of the text of a banner beside its buttons.
+const BANNER_TEXT_MIN_WIDTH: f32 = 160.0;
 /// Most lines of template fields shown at once. More of them scroll.
 const PROMPT_VAR_MAX_LINES: f32 = 3.0;
 /// Largest share of the template field bar that the command takes beside the fields.
@@ -72,14 +76,17 @@ const PROMPT_VAR_BAR_GAP: f32 = 6.0;
 
 /// How the parts of the composer share the height they have.
 ///
-/// The toolbar and the banners never shrink. The chips give way first, down to one line, then the
-/// text field, and last the template fields. The text field can only change its height in whole
+/// The toolbar never shrinks. The chips give way first, down to one line, then the text field, then
+/// the template fields. The banners scroll only when they do not fit into the whole column. The text field can only change its height in whole
 /// rows, so the number of rows that fit is worked out from the heights of the last frame.
 #[derive(Clone, Copy, Debug, PartialEq)]
 struct ComposerFit {
     field_rows: usize,
     /// Replaces the usual share of the chat column when the smallest layout needs more than that.
     raised_max_height: Option<Pixels>,
+    /// Whether one line of chips stays visible. It gives way only to a question that would
+    /// otherwise not fit into the column.
+    keeps_chips: bool,
 }
 
 impl Default for ComposerFit {
@@ -87,6 +94,7 @@ impl Default for ComposerFit {
         Self {
             field_rows: COMPOSER_FIELD_MAX_ROWS,
             raised_max_height: None,
+            keeps_chips: true,
         }
     }
 }
@@ -119,6 +127,7 @@ impl ComposerSizes {
         ComposerFit {
             field_rows: rows.min(COMPOSER_FIELD_MAX_ROWS),
             raised_max_height: (smallest > usual_max).then_some(max_height),
+            keeps_chips: smallest <= self.column,
         }
     }
 }
@@ -250,6 +259,39 @@ pub(crate) fn composer_preset_pill_max_width(center_w: f32) -> f32 {
     } else {
         COMPOSER_PRESET_PILL_MAX_WIDTH
     }
+}
+
+fn folder_proposal_message(
+    proposal: &shale_core::KnowledgeFolderProposal,
+    embedding_host: Option<&str>,
+) -> String {
+    let count = format_number(u64::try_from(proposal.file_count).unwrap_or(u64::MAX));
+    let scope = if proposal.file_limit_reached {
+        format!("This folder is very large. Only the first {count} files")
+    } else if proposal.file_count == 1 {
+        "1 file".to_owned()
+    } else {
+        format!("Up to {count} files")
+    };
+    let upload = embedding_host
+        .map(|host| format!(" and sent to {host} for embeddings"))
+        .unwrap_or_default();
+    format!(
+        "Add \"{}\" as a knowledge source for all chats? {scope} will be indexed{upload}.",
+        proposal.name
+    )
+}
+
+/// Name of an MCP resource, cut so that it leaves room for its description.
+fn short_mcp_label(title: Option<&str>, name: &str) -> String {
+    const MAX_CHARS: usize = 40;
+    let label = title.unwrap_or(name);
+    if label.chars().count() <= MAX_CHARS {
+        return label.to_owned();
+    }
+    let mut short: String = label.chars().take(MAX_CHARS - 1).collect();
+    short.push('…');
+    short
 }
 
 fn format_compact_tokens(tokens: usize) -> String {
@@ -424,6 +466,34 @@ pub(crate) fn cached_attachment_preview_body(
     build_attachment_preview_body(att)
 }
 
+/// Heading of the group in the `/` menu that `item` belongs to.
+fn slash_group_header(item: &SlashMenuItem) -> String {
+    match item {
+        SlashMenuItem::Prompt(_) => "PROMPTS".to_owned(),
+        SlashMenuItem::McpPrompt(item) => format!("MCP · {}", item.server_name.to_uppercase()),
+        SlashMenuItem::Action(_) => "COMMANDS".to_owned(),
+    }
+}
+
+/// One-line description of a failed first message: its opening text, else its attachment names.
+fn failed_send_summary(failed: &PendingSend) -> String {
+    const MAX_CHARS: usize = 120;
+    let first_line = failed
+        .content
+        .lines()
+        .map(str::trim)
+        .find(|line| !line.is_empty());
+    match first_line {
+        Some(line) => line.chars().take(MAX_CHARS).collect(),
+        None => failed
+            .attachments
+            .iter()
+            .map(|attachment| attachment.name.as_str())
+            .collect::<Vec<_>>()
+            .join(", "),
+    }
+}
+
 impl ShaleRootView {
     /// Returns the listener for the column that holds the message area and the composer. It works
     /// out how many rows of the text field fit, and asks for one more frame when that changed.
@@ -446,6 +516,171 @@ impl ShaleRootView {
                 window.request_animation_frame();
             }
         }
+    }
+
+    /// Consent prompt for a dropped folder: what would be indexed, that every chat
+    /// can use it, and where its text would be sent.
+    fn render_folder_proposal(
+        &self,
+        proposal: &shale_core::KnowledgeFolderProposal,
+        p: ShalePalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let ui = UiFontScale::from_app(cx);
+        let message = folder_proposal_message(
+            proposal,
+            // Read when rendering: the endpoint can change while the prompt is open.
+            self.state.knowledge_embeddings.endpoint_host(),
+        );
+        let confirm_path = proposal.path.clone();
+        let cancel_path = proposal.path.clone();
+        h_flex()
+            .id("composer-folder-proposal")
+            .test_support()
+            .aria_label(message.clone())
+            .px(px(12.))
+            .py(px(6.))
+            .bg(p.primary.opacity(0.10))
+            .border_b_1()
+            .border_color(p.border_subtle)
+            .items_center()
+            .justify_between()
+            // In a narrow column the buttons go below the text.
+            .flex_wrap()
+            .gap(px(8.))
+            .child(
+                v_flex()
+                    .flex_1()
+                    .min_w(ui.px(BANNER_TEXT_MIN_WIDTH))
+                    .gap(px(2.))
+                    .child(
+                        // Wraps instead of truncating: the endpoint must stay visible.
+                        div()
+                            .text_size(ui.px(11.5))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.foreground)
+                            .child(message),
+                    )
+                    .child(
+                        div()
+                            .text_size(ui.px(11.))
+                            .text_color(p.muted_foreground)
+                            .truncate()
+                            .child(proposal.path.clone()),
+                    ),
+            )
+            .child(
+                h_flex()
+                    .ml_auto()
+                    .gap(px(6.))
+                    .items_center()
+                    .max_w_full()
+                    .flex_wrap()
+                    .justify_end()
+                    .child(
+                        Button::new("composer-folder-proposal-confirm")
+                            .outline()
+                            .xsmall()
+                            .label("Add and index")
+                            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                                // The next folder's prompt takes this one's place, so the
+                                // second half of a double-click must not confirm it.
+                                if event.click_count() <= 1 {
+                                    this.resolve_folder_proposal(&confirm_path, true, cx);
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new("composer-folder-proposal-cancel")
+                            .ghost()
+                            .xsmall()
+                            .label("Cancel")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                this.resolve_folder_proposal(&cancel_path, false, cx);
+                            })),
+                    ),
+            )
+    }
+
+    /// Renders the over-budget confirmation strip shared by the composer, Arena, and Quick Ask.
+    /// Element ids are `{surface}-over-budget-{banner,question,confirm,cancel}`. `model_id` names the
+    /// model that will be billed, for a held command that is not sent from the visible input.
+    pub(crate) fn render_over_budget_banner(
+        &self,
+        surface: &'static str,
+        confirm_label: &'static str,
+        model_id: Option<&str>,
+        on_confirm: fn(&mut Self, &mut Window, &mut Context<Self>),
+        p: ShalePalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let ui = UiFontScale::from_app(cx);
+        let spend = self.state.monthly_cost_summary().total_cost_usd;
+        let limit = self.state.monthly_budget_usd;
+        // The full id, because a shortened one can stand for models with different prices.
+        let with_model = model_id.map(|id| format!(" with {id}")).unwrap_or_default();
+        let question = format!(
+            "Monthly spend ({}) reached your {} budget. {confirm_label}{with_model}?",
+            format_usd(spend),
+            format_usd(limit),
+        );
+        h_flex()
+            .id(SharedString::from(format!("{surface}-over-budget-banner")))
+            .test_support()
+            .w_full()
+            .px(px(12.))
+            .py(px(6.))
+            .bg(p.danger.opacity(0.10))
+            .border_b_1()
+            .border_color(p.danger.opacity(0.35))
+            .items_center()
+            .justify_between()
+            // In a narrow column the buttons go below the text.
+            .flex_wrap()
+            .gap(px(8.))
+            .child(
+                // Wraps instead of truncating: the model name is at the end of the question.
+                div()
+                    .id(SharedString::from(format!(
+                        "{surface}-over-budget-question"
+                    )))
+                    .test_support()
+                    .aria_label(question.clone())
+                    .flex_1()
+                    .min_w(ui.px(BANNER_TEXT_MIN_WIDTH))
+                    .text_size(ui.px(11.5))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(p.danger)
+                    .child(question),
+            )
+            .child(
+                h_flex()
+                    .ml_auto()
+                    .gap(px(6.))
+                    .items_center()
+                    .max_w_full()
+                    .flex_wrap()
+                    .justify_end()
+                    .child(
+                        Button::new(SharedString::from(format!("{surface}-over-budget-confirm")))
+                            .outline()
+                            .xsmall()
+                            .label(confirm_label)
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                on_confirm(this, window, cx);
+                            })),
+                    )
+                    .child(
+                        Button::new(SharedString::from(format!("{surface}-over-budget-cancel")))
+                            .ghost()
+                            .xsmall()
+                            .label("Cancel")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.state.clear_over_budget_confirms();
+                                cx.notify();
+                            })),
+                    ),
+            )
     }
 
     /// Renders the composer, and separately the menus and popovers that float above it. The caller
@@ -488,8 +723,9 @@ impl ShaleRootView {
         let model_pill_w = composer_model_pill_width(center_w);
         let preset_pill_max_w = composer_preset_pill_max_width(center_w);
 
-        let model_label = self.state.active_model_short_name();
-        let provider = self.state.active_provider;
+        let composer_model = self.state.composer_model();
+        let model_label = self.state.model_short_name(&composer_model);
+        let provider = composer_model.provider;
         let preset_name = self
             .state
             .active_preset()
@@ -534,7 +770,13 @@ impl ShaleRootView {
             .count();
         let attachments = &self.state.composer_attachments;
         let has_sendable = has_text || !attachments.is_empty();
-        let pending_urls = self.state.pending_url_fetches.clone();
+        let pending_fetches: Vec<String> = self
+            .state
+            .pending_url_fetches
+            .iter()
+            .chain(self.state.pending_mcp_requests.iter().map(|p| &p.label))
+            .cloned()
+            .collect();
         let preview_attachment_id = self.state.preview_attachment_id;
         let knowledge_folders = self.state.knowledge_folders.clone();
         let editing_id = self.state.editing_message_id;
@@ -552,19 +794,19 @@ impl ShaleRootView {
         };
 
         let slash_menu = (!slash_items.is_empty()).then(|| {
-            // The rows are direct children of the list, together with up to two group headers.
-            let prompt_count = slash_items
-                .iter()
-                .filter(|item| matches!(item, SlashMenuItem::Prompt(_)))
-                .count();
-            let has_commands = prompt_count < slash_items.len();
+            // The rows are direct children of the list, together with one header for each group.
+            let headers: Vec<String> = slash_items.iter().map(slash_group_header).collect();
+            let headers_until = |end: usize| {
+                (0..end)
+                    .filter(|&ix| ix == 0 || headers[ix] != headers[ix - 1])
+                    .count()
+            };
             let selected_child_ix = match slash_selected {
                 // Shows the group header above the first row as well.
                 0 => 0,
-                ix => ix + usize::from(prompt_count > 0) + usize::from(ix >= prompt_count),
+                ix => ix + headers_until(ix + 1),
             };
-            let child_count =
-                slash_items.len() + usize::from(prompt_count > 0) + usize::from(has_commands);
+            let child_count = slash_items.len() + headers_until(slash_items.len());
             let scroll_handle = composer_menu_scroll_handle(
                 "slash-menu-scroll",
                 selected_child_ix,
@@ -580,38 +822,28 @@ impl ShaleRootView {
                 .max_h(px(COMPOSER_MENU_LIST_MAX_HEIGHT))
                 .track_scroll(&scroll_handle)
                 .overflow_y_scroll();
-            let mut rendered_prompts_hdr = false;
-            let mut rendered_commands_hdr = false;
+            let mut last_header: Option<&String> = None;
 
             for (idx, item) in slash_items.iter().enumerate() {
                 let is_sel = idx == slash_selected;
-                let is_prompt = matches!(item, SlashMenuItem::Prompt(_));
-                if is_prompt && !rendered_prompts_hdr {
-                    rendered_prompts_hdr = true;
+                let header = &headers[idx];
+                if last_header != Some(header) {
                     list = list.child(
                         div()
                             .flex_shrink_0()
                             .px(px(12.))
-                            .pt(px(2.))
+                            .pt(if last_header.is_some() {
+                                px(6.)
+                            } else {
+                                px(2.)
+                            })
                             .pb(px(4.))
                             .text_size(ui.px(10.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.tertiary)
-                            .child("PROMPTS"),
+                            .child(header.clone()),
                     );
-                } else if !is_prompt && !rendered_commands_hdr {
-                    rendered_commands_hdr = true;
-                    list = list.child(
-                        div()
-                            .flex_shrink_0()
-                            .px(px(12.))
-                            .pt(if rendered_prompts_hdr { px(6.) } else { px(2.) })
-                            .pb(px(4.))
-                            .text_size(ui.px(10.))
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.tertiary)
-                            .child("COMMANDS"),
-                    );
+                    last_header = Some(header);
                 }
 
                 let (cmd_name, description, badge_label, var_count): (
@@ -633,6 +865,16 @@ impl ShaleRootView {
                         };
                         (tpl.command.clone(), desc, badge, tpl.user_variables().len())
                     }
+                    SlashMenuItem::McpPrompt(item) => (
+                        item.command.clone(),
+                        if item.prompt.description.is_empty() {
+                            item.prompt.title.clone().unwrap_or_default()
+                        } else {
+                            item.prompt.description.clone()
+                        },
+                        "MCP".to_owned(),
+                        item.prompt.arguments.len(),
+                    ),
                     SlashMenuItem::Action(cmd) => (
                         cmd.name.to_owned(),
                         cmd.description.to_owned(),
@@ -792,7 +1034,7 @@ impl ShaleRootView {
                 )
         });
 
-        // Floating `@` Context Mention Popover (`@file`, `@folder`, `@knowledge`, `@url`)
+        // Floating `@` Context Mention Popover (`@file`, `@folder`, `@knowledge`, `@url`, `@mcp`)
         let mention_entries = if self.state.mention_menu_open && slash_menu.is_none() {
             self.state.mention_entries()
         } else {
@@ -809,6 +1051,7 @@ impl ShaleRootView {
             Some(MentionCategory::Folder) => "@FOLDER — LOCAL KNOWLEDGE",
             Some(MentionCategory::Knowledge) => "@KNOWLEDGE — CITED PASSAGES",
             Some(MentionCategory::Url) => "@URL — FETCH WEB CONTEXT",
+            Some(MentionCategory::Mcp) => "@MCP — SERVER RESOURCES",
         };
         let show_mention_menu = self.state.mention_menu_open && slash_menu.is_none();
         let mention_menu = show_mention_menu.then(|| {
@@ -857,6 +1100,7 @@ impl ShaleRootView {
                                 MentionCategory::Folder => IconName::FolderOpen,
                                 MentionCategory::Knowledge => IconName::BookOpen,
                                 MentionCategory::Url => IconName::Globe,
+                                MentionCategory::Mcp => IconName::HardDrive,
                             },
                             cat.as_prefix().to_owned(),
                             cat.description().to_owned(),
@@ -924,6 +1168,25 @@ impl ShaleRootView {
                             },
                             "SSRF-validated · 512 KiB max · HTML stripped".to_owned(),
                             "Web".to_owned(),
+                        ),
+                        MentionEntry::AttachMcpResource(resource) => (
+                            IconName::HardDrive,
+                            short_mcp_label(resource.title.as_deref(), &resource.name),
+                            if resource.description.is_empty() {
+                                resource.uri.clone()
+                            } else {
+                                resource.description.clone()
+                            },
+                            self.state.mcp_server_name(&resource.server_id),
+                        ),
+                        MentionEntry::FillMcpResourceTemplate(template) => (
+                            IconName::HardDrive,
+                            format!(
+                                "{}…",
+                                short_mcp_label(template.title.as_deref(), &template.name)
+                            ),
+                            template.uri_template.clone(),
+                            self.state.mcp_server_name(&template.server_id),
                         ),
                     };
 
@@ -1076,21 +1339,28 @@ impl ShaleRootView {
         });
 
         let rem = window.rem_size();
-        // Questions and warnings. They never shrink or scroll, because sending waits for them.
+        // Questions and warnings. Sending waits for them, so they keep their height. Only when all
+        // of them together are higher than the whole column do they scroll, so that Send stays.
+        let banners_scroll = window
+            .use_keyed_state("composer-banners-scroll", cx, |_, _| ScrollHandle::new())
+            .read(cx)
+            .clone();
         let mut banners = v_flex()
             .id("composer-banners")
             .test_support()
             .w_full()
-            .flex_shrink_0();
+            .min_h_0()
+            .track_scroll(&banners_scroll)
+            .overflow_y_scroll();
         // Chips and the attachment preview. They scroll when the composer reaches its height limit.
         let extras_scroll = window
             .use_keyed_state("composer-extras-scroll", cx, |_, _| ScrollHandle::new())
             .read(cx)
             .clone();
         let has_chips =
-            !attachments.is_empty() || !knowledge_folders.is_empty() || !pending_urls.is_empty();
+            !attachments.is_empty() || !knowledge_folders.is_empty() || !pending_fetches.is_empty();
         // One line of chips: the padding above it, a chip, and a little space below.
-        let extras_min_h = if has_chips {
+        let extras_min_h = if has_chips || self.state.failed_sends.len() > 1 {
             px(12.) + ui.px(24.)
         } else {
             px(0.)
@@ -1116,17 +1386,20 @@ impl ShaleRootView {
             COMPOSER_MAX_HEIGHT_SHARE
         };
         let composer_fit = self.composer_fit.clone();
+        let all_banners_scroll = banners_scroll.clone();
         let has_prompt_vars = self.active_prompt_vars.is_some();
         let card = v_flex()
             .on_children_prepainted(move |parts, _, _| {
                 // The children start with the banners, the chips, and the template fields while
                 // they are open. They end with the text field and the toolbar. Everything but
-                // the chips, the template fields, and the text field keeps its height.
+                // the chips, the template fields, and the text field keeps its height. The banners
+                // count in full, so that the composer gets higher when they do not fit.
                 let height = |ix: usize| parts.get(ix).map_or(px(0.), |part| part.size.height);
                 let prompt_vars = if has_prompt_vars { height(2) } else { px(0.) };
                 let all: Pixels = parts.iter().map(|part| part.size.height).sum();
                 let field = height(parts.len().saturating_sub(2));
-                let fixed = all - height(1) - prompt_vars - field;
+                let hidden_banners = all_banners_scroll.max_offset().y;
+                let fixed = all + hidden_banners - height(1) - prompt_vars - field;
                 composer_fit.sizes.set(ComposerSizes {
                     // Set by the column around the composer.
                     column: px(0.),
@@ -1202,31 +1475,51 @@ impl ShaleRootView {
             );
         }
 
-        if self.state.pending_over_budget_confirm {
-            let spend = self.state.monthly_cost_summary().total_cost_usd;
-            let limit = self.state.monthly_budget_usd;
+        let held_command = self.state.active_pending_paid_command();
+        if self.state.pending_over_budget_confirm || held_command.is_some() {
+            let confirm_label =
+                held_command.map_or("Send anyway", |held| held.action.confirm_label());
+            banners = banners.child(self.render_over_budget_banner(
+                "composer",
+                confirm_label,
+                held_command.and_then(|held| held.billed_model_id.as_deref()),
+                Self::confirm_over_budget_send,
+                p,
+                cx,
+            ));
+        }
+
+        // One folder at a time, so that every folder gets its own answer.
+        if let Some(proposal) = self.state.pending_folder_proposals.first() {
+            banners = banners.child(self.render_folder_proposal(proposal, p, cx));
+        }
+
+        let images_unsupported = self.state.staged_images_unsupported();
+        if self.state.pending_text_only_images_confirm && images_unsupported {
+            let has_other_content = !self.composer_input.read(cx).value().trim().is_empty()
+                || attachments.iter().any(|a| !a.has_image_data());
             banners = banners.child(
                 h_flex()
-                    .id("composer-over-budget-banner")
+                    .id("composer-text-only-images-banner")
                     .test_support()
                     .px(px(12.))
                     .py(px(6.))
-                    .bg(p.danger.opacity(0.10))
+                    .bg(p.warning.opacity(0.10))
                     .border_b_1()
-                    .border_color(p.danger.opacity(0.35))
+                    .border_color(p.warning.opacity(0.35))
                     .items_center()
                     .justify_between()
                     .gap(px(8.))
                     .child(
                         div()
+                            .min_w_0()
                             .text_size(ui.px(11.5))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.danger)
+                            .text_color(p.warning)
                             .truncate()
                             .child(format!(
-                                "Monthly spend ({}) reached your {} budget. Send anyway?",
-                                format_usd(spend),
-                                format_usd(limit),
+                                "{} does not accept images.",
+                                self.state.model_short_name(&composer_model)
                             )),
                     )
                     .child(
@@ -1235,21 +1528,38 @@ impl ShaleRootView {
                             .items_center()
                             .flex_shrink_0()
                             .child(
-                                Button::new("composer-over-budget-confirm")
+                                Button::new("composer-images-switch-model")
                                     .outline()
                                     .xsmall()
-                                    .label("Send anyway")
+                                    .label("Switch model")
                                     .on_click(cx.listener(|this, _, window, cx| {
-                                        this.confirm_over_budget_send(window, cx);
+                                        this.open_model_picker(
+                                            crate::state::ModelPickerTarget::ActiveChat,
+                                            window,
+                                            cx,
+                                        );
                                     })),
                             )
                             .child(
-                                Button::new("composer-over-budget-cancel")
+                                Button::new("composer-images-drop")
+                                    .outline()
+                                    .xsmall()
+                                    .label(if has_other_content {
+                                        "Send without images"
+                                    } else {
+                                        "Remove images"
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.send_without_unsupported_images(window, cx);
+                                    })),
+                            )
+                            .child(
+                                Button::new("composer-images-cancel")
                                     .ghost()
                                     .xsmall()
                                     .label("Cancel")
                                     .on_click(cx.listener(|this, _, _, cx| {
-                                        this.state.pending_over_budget_confirm = false;
+                                        this.state.pending_text_only_images_confirm = false;
                                         cx.notify();
                                     })),
                             ),
@@ -1257,7 +1567,7 @@ impl ShaleRootView {
             );
         }
 
-        // Context chips: local knowledge folder pills + pending URL pills + attached files
+        // Context chips: local knowledge folder pills + pending URL and MCP pills + attached files
         if has_chips {
             let mut chip_row = h_flex().px(px(12.)).pt(px(10.)).gap(px(6.)).flex_wrap();
             for (idx, folder) in knowledge_folders.into_iter().enumerate() {
@@ -1332,7 +1642,7 @@ impl ShaleRootView {
                         ),
                 );
             }
-            for (idx, pending_url) in pending_urls.into_iter().enumerate() {
+            for (idx, pending_url) in pending_fetches.into_iter().enumerate() {
                 let short_url: String = pending_url.chars().take(36).collect();
                 chip_row = chip_row.child(
                     h_flex()
@@ -1375,8 +1685,15 @@ impl ShaleRootView {
                 let is_snippet =
                     att.kind == AttachmentKind::TextSnippet && att.data_base64.is_some();
                 let is_previewed = preview_attachment_id == Some(att_id);
+                let is_unsupported = images_unsupported && att.has_image_data();
+                let chip_label = if is_unsupported {
+                    format!("{name} (not supported by this model)")
+                } else {
+                    name.clone()
+                };
                 let kind_icon =
                     match att.kind {
+                        AttachmentKind::Image if is_unsupported => IconName::TriangleAlert,
                         AttachmentKind::Image => IconName::Palette,
                         AttachmentKind::TextSnippet => {
                             if att.path.as_deref().is_some_and(|u| {
@@ -1395,19 +1712,26 @@ impl ShaleRootView {
                     h_flex()
                         .id(SharedString::from(format!("composer-att-{idx}")))
                         .test_support()
-                        .aria_label(name.clone())
+                        .aria_label(chip_label)
+                        .when(is_unsupported, |chip| {
+                            chip.tooltip(text_tooltip("The selected model does not accept images"))
+                        })
                         .cursor_pointer()
                         .h(ui.px(24.))
                         .px(px(8.))
                         .gap(px(6.))
                         .rounded(px(6.))
-                        .bg(if is_previewed {
+                        .bg(if is_unsupported {
+                            p.warning.opacity(0.12)
+                        } else if is_previewed {
                             p.primary.opacity(0.12)
                         } else {
                             p.elevated
                         })
                         .border_1()
-                        .border_color(if is_previewed {
+                        .border_color(if is_unsupported {
+                            p.warning.opacity(0.45)
+                        } else if is_previewed {
                             p.primary.opacity(0.45)
                         } else {
                             p.border_subtle
@@ -1425,7 +1749,9 @@ impl ShaleRootView {
                             cx.notify();
                         }))
                         .child(Icon::new(kind_icon).xsmall().flex_shrink_0().text_color(
-                            if is_previewed {
+                            if is_unsupported {
+                                p.warning
+                            } else if is_previewed {
                                 p.primary
                             } else {
                                 p.muted_foreground
@@ -1495,6 +1821,11 @@ impl ShaleRootView {
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     cx.stop_propagation();
                                     this.state.composer_attachments.retain(|a| a.id != att_id);
+                                    // Without images the banner is gone. A flag left set would
+                                    // swallow the next Esc and reopen it for the next image.
+                                    if !this.state.staged_images_unsupported() {
+                                        this.state.pending_text_only_images_confirm = false;
+                                    }
                                     if let Ok(mut cache) =
                                         this.composer_attachment_preview_cache.try_borrow_mut()
                                     {
@@ -1580,9 +1911,96 @@ impl ShaleRootView {
         let send_stop_focus = keyed_focus_handle("focus-composer-send-stop", window, cx);
         let paste_view = cx.entity().downgrade();
 
+        // First messages whose conversation could not be created, with a way to bring them back.
+        for (idx, failed) in self.state.failed_sends.iter().enumerate() {
+            let request_id = failed.request_id;
+            let summary = failed_send_summary(failed);
+            let row = h_flex()
+                .id(SharedString::from(format!("failed-send-{idx}")))
+                .test_support()
+                .aria_label(format!("Message not sent: {summary}"))
+                .w_full()
+                .px(px(10.))
+                .py(px(6.))
+                .gap(px(8.))
+                .items_center()
+                .bg(p.surface)
+                .border_b_1()
+                .border_color(p.border_subtle)
+                .child(
+                    div()
+                        .text_size(ui.px(11.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.foreground)
+                        .whitespace_nowrap()
+                        .flex_shrink_0()
+                        .child("Not sent"),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(ui.px(12.))
+                        .text_color(p.muted_foreground)
+                        .truncate()
+                        .child(summary),
+                )
+                .child(
+                    h_flex()
+                        .gap(px(4.))
+                        .items_center()
+                        .flex_shrink_0()
+                        .child(
+                            Button::new(SharedString::from(format!("failed-send-restore-{idx}")))
+                                .primary()
+                                .xsmall()
+                                .label("Restore")
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    this.restore_failed_send(request_id, window, cx);
+                                })),
+                        )
+                        .child(
+                            Button::new(SharedString::from(format!("failed-send-discard-{idx}")))
+                                .ghost()
+                                .xsmall()
+                                .label("Discard")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.discard_failed_send(request_id, cx);
+                                })),
+                        ),
+                );
+            // The first one stays in view like the questions. More of them could take the whole
+            // column, so they scroll with the chips.
+            if idx == 0 {
+                banners = banners.child(row);
+            } else {
+                extras = extras.child(row);
+            }
+        }
+
+        // A restored draft can go to another model than the rest of the window. Say so up front.
+        if let Some(notice) = self.state.composer_draft_model_notice() {
+            banners = banners.child(
+                div()
+                    .id("composer-draft-model")
+                    .test_support()
+                    .aria_label(notice.clone())
+                    .w_full()
+                    .px(px(10.))
+                    .py(px(6.))
+                    .bg(p.surface)
+                    .border_b_1()
+                    .border_color(p.border_subtle)
+                    .text_size(ui.px(12.))
+                    .text_color(p.foreground)
+                    .child(notice),
+            );
+        }
+
         // Stays outside the scrolling part, because typing goes into its fields. With many fields,
         // the fields scroll beside or below the command and the buttons.
         let mut prompt_var_bar = None;
+        let mut prompt_var_suggestions = None;
         if let Some(ref active_vars) = self.active_prompt_vars {
             // Keeps the focused field in view, also when Tab moves to a hidden one.
             let focused_field = active_vars
@@ -1611,8 +2029,8 @@ impl ShaleRootView {
                 .gap(px(PROMPT_VAR_BAR_GAP))
                 .track_scroll(&fields_scroll)
                 .overflow_y_scroll();
-            for (idx, (var, input_entity)) in active_vars
-                .variables
+            for (idx, (field, input_entity)) in active_vars
+                .fields
                 .iter()
                 .zip(active_vars.inputs.iter())
                 .enumerate()
@@ -1630,14 +2048,18 @@ impl ShaleRootView {
                                 .font_family(mono.clone())
                                 .text_color(p.tertiary)
                                 .truncate()
-                                .child(format!("{}:", var.name)),
+                                .child(if field.required {
+                                    format!("{}*:", field.name)
+                                } else {
+                                    format!("{}:", field.name)
+                                }),
                         )
                         .child(
                             div().w(ui.px(140.)).min_w(px(80.)).child(
                                 Input::new(input_entity)
                                     .id(SharedString::from(format!("prompt-var-input-{idx}")))
                                     .small()
-                                    .aria_label(format!("Template variable {}", var.name)),
+                                    .aria_label(format!("Template variable {}", field.name)),
                             ),
                         ),
                 );
@@ -1654,7 +2076,7 @@ impl ShaleRootView {
                 .text_color(p.primary)
                 .min_w_0()
                 .truncate()
-                .child(active_vars.template.command.clone());
+                .child(active_vars.source.label().to_owned());
             let buttons = h_flex()
                 .h(prompt_vars_header_h)
                 .gap(px(4.))
@@ -1689,10 +2111,12 @@ impl ShaleRootView {
                 .test_support()
                 .aria_label(format!(
                     "Fill template variables for {}",
-                    active_vars.template.command
+                    active_vars.source.label()
                 ))
                 .w_full()
                 .min_h(prompt_vars_min_h)
+                // After the text field, but before the banners.
+                .flex_shrink(1_000.)
                 .px(px(10.))
                 .py(px(PROMPT_VAR_BAR_PADDING_Y))
                 .gap(px(PROMPT_VAR_BAR_GAP))
@@ -1729,21 +2153,76 @@ impl ShaleRootView {
                         .child(h_flex().flex_shrink_0().child(buttons)),
                 )
             });
+
+            if let Some(suggestions) = &active_vars.suggestions {
+                let mut row = h_flex()
+                    .id("prompt-var-suggestions")
+                    .test_support()
+                    .flex_shrink_0()
+                    .aria_label("Argument suggestions")
+                    .w_full()
+                    .px(px(10.))
+                    .py(px(4.))
+                    .gap(px(4.))
+                    .flex_wrap()
+                    .items_center()
+                    .bg(p.surface)
+                    .border_b_1()
+                    .border_color(p.border_subtle);
+                for (idx, value) in suggestions.values.iter().enumerate() {
+                    let is_sel = suggestions.selected == Some(idx);
+                    row = row.child(
+                        div()
+                            .id(SharedString::from(format!("prompt-var-suggestion-{idx}")))
+                            .test_support()
+                            .aria_label(value.clone())
+                            .cursor_pointer()
+                            .max_w(px(220.))
+                            .px(px(6.))
+                            .py(px(2.))
+                            .rounded(px(4.))
+                            .border_1()
+                            .border_color(if is_sel { p.primary } else { p.border_subtle })
+                            .text_size(ui.px(11.))
+                            .font_family(mono.clone())
+                            .text_color(if is_sel { p.primary } else { p.foreground })
+                            .hover(|s| s.bg(p.sidebar_hover))
+                            .truncate()
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                this.accept_fill_suggestion(idx, window, cx);
+                            }))
+                            .child(value.clone()),
+                    );
+                }
+                prompt_var_suggestions = Some(row);
+            }
         }
 
         let card = card
-            .child(banners)
             .child(
                 v_flex()
                     .relative()
                     .w_full()
-                    .min_h(extras_min_h)
+                    .min_h_0()
+                    .child(banners)
+                    .vertical_scrollbar(&banners_scroll),
+            )
+            .child(
+                v_flex()
+                    .relative()
+                    .w_full()
+                    .min_h(if fit.keeps_chips {
+                        extras_min_h
+                    } else {
+                        px(0.)
+                    })
                     // Shrinks to its minimum before the text field loses any height.
-                    .flex_shrink(1_000_000.)
+                    .flex_shrink(1_000_000_000.)
                     .child(extras)
                     .vertical_scrollbar(&extras_scroll),
             )
             .children(prompt_var_bar)
+            .children(prompt_var_suggestions)
             .child(
                 v_flex()
                     .id("composer-input-wrap")
@@ -1752,7 +2231,7 @@ impl ShaleRootView {
                     // space reaches it, one frame later, it is cut off here instead of pushing
                     // the toolbar out of the window. The template fields shrink after it.
                     .min_h(field_padding + field_line)
-                    .flex_shrink(1_000.)
+                    .flex_shrink(1_000_000.)
                     .overflow_hidden()
                     .aria_label(send_hint.clone())
                     .tooltip(text_tooltip(send_hint.clone()))
@@ -2201,10 +2680,8 @@ impl ShaleRootView {
                                         .gap(px(4.))
                                         .flex_shrink_0()
                                         .whitespace_nowrap()
-                                        .on_click(cx.listener(|this, _, _, cx| {
-                                            if !this.state.compaction_in_progress {
-                                                this.compact_active_branch(cx);
-                                            }
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.compact_active_branch(window, cx);
                                         }))
                                         .child(
                                             div()
@@ -2511,9 +2988,9 @@ impl ShaleRootView {
                                 } else {
                                     "Compact branch"
                                 })
-                                .disabled(compacting)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    this.compact_active_branch(cx);
+                                .disabled(compacting || self.state.is_streaming())
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    this.compact_active_branch(window, cx);
                                 })),
                         ),
                     )
@@ -2578,7 +3055,7 @@ mod tests {
             sizes.fit(),
             ComposerFit {
                 field_rows: 4,
-                raised_max_height: None,
+                ..ComposerFit::default()
             }
         );
         let roomy = ComposerSizes {
@@ -2596,6 +3073,7 @@ mod tests {
             ComposerFit {
                 field_rows: 1,
                 raised_max_height: Some(px(525.)),
+                keeps_chips: true,
             }
         );
         let overfull = ComposerSizes {
@@ -2604,6 +3082,7 @@ mod tests {
         };
         assert_eq!(overfull.fit().raised_max_height, Some(px(566.)));
         assert_eq!(overfull.fit().field_rows, 1);
+        assert!(!overfull.fit().keeps_chips);
     }
 
     #[test]

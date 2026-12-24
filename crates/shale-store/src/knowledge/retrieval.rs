@@ -18,6 +18,13 @@ use super::{EMBEDDING_DIM, MAX_OR_TERMS, MIN_SEMANTIC_SIMILARITY, MIN_VECTOR_SIM
 // ---------------------------------------------------------------------------
 
 pub(super) fn sanitize_fts_or_query(input: &str) -> Option<String> {
+    let terms = fts_or_terms(input);
+    (!terms.is_empty()).then(|| terms.join(" OR "))
+}
+
+/// Quoted FTS5 terms of `input` without stop words, or with them when the input
+/// has nothing else.
+pub(super) fn fts_or_terms(input: &str) -> Vec<String> {
     let cleaned: String = input
         .chars()
         .map(|c| if c == '\0' || c.is_control() { ' ' } else { c })
@@ -47,15 +54,10 @@ pub(super) fn sanitize_fts_or_query(input: &str) -> Option<String> {
         }
     }
 
-    let chosen = if content_terms.is_empty() {
+    if content_terms.is_empty() {
         all_terms
     } else {
         content_terms
-    };
-    if chosen.is_empty() {
-        None
-    } else {
-        Some(chosen.join(" OR "))
     }
 }
 

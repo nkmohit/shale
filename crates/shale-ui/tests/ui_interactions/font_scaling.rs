@@ -552,6 +552,13 @@ fn crowded_chat_state() -> shale_ui::ShaleUiState {
     let mut state = chat_with_metadata_state();
     // Panes open at once, so the column has its final width when it is measured.
     state.reduced_motion = true;
+    // Past the budget, because the question is dropped when it no longer applies.
+    state.monthly_budget_usd = 10.0;
+    state.confirm_over_budget_send = true;
+    state.monthly_cost_summary = CostSummary {
+        total_cost_usd: 12.5,
+        ..CostSummary::default()
+    };
     let tree = state.active_tree.as_mut().expect("chat");
     let msg_id = tree.conversation().active_leaf.expect("message");
     let msg = tree.get_mut(msg_id).expect("message");
@@ -573,6 +580,7 @@ fn crowded_chat_state() -> shale_ui::ShaleUiState {
         path: "docs".into(),
         indexed_files: 1_240,
         chunk_count: 9_000,
+        semantic_chunk_count: None,
         enabled: true,
     }];
     let files = (0..9)
@@ -736,11 +744,12 @@ fn check_chat_surfaces(cx: &mut TestAppContext, width: f32, height: f32) {
                     break;
                 }
                 window.render_frame(cx);
-                // A new size of the menu list, or of the growing text field, shows one frame later.
+                // A new size of the menu list, the text field, or the composer shows one frame later.
                 let settles_later = matches!(
                     surface,
                     ChatSurface::SlashMenu
                         | ChatSurface::MentionMenu
+                        | ChatSurface::EditAndBudgetBanners
                         | ChatSurface::LongDraftWithPreview
                 );
                 if settles_later && !last {
@@ -763,9 +772,11 @@ fn check_chat_surfaces(cx: &mut TestAppContext, width: f32, height: f32) {
                 ];
                 if matches!(
                     surface,
-                    ChatSurface::AttachmentPreview | ChatSurface::LongDraftWithPreview
+                    ChatSurface::AttachmentPreview
+                        | ChatSurface::EditAndBudgetBanners
+                        | ChatSurface::LongDraftWithPreview
                 ) {
-                    // The preview text may scroll. The field and the toolbar may not.
+                    // The chips and the preview text may scroll. The field and the toolbar may not.
                     scrolling.push("composer-extras");
                 }
                 if surface == ChatSurface::AttachmentPreview {
@@ -867,43 +878,40 @@ fn zoom_keeps_every_composer_and_chat_control_in_view_at_1024x700(cx: &mut TestA
 #[derive(Clone, Copy, Debug, PartialEq)]
 enum LongDraftCase {
     Plain,
-    Editing,
+    FolderProposal,
     OverBudget,
     EditingOverBudget,
     Streaming,
     ManyTemplateFields,
-    ManyTemplateFieldsWithBanners,
+    ManyTemplateFieldsOverBudget,
 }
 
 impl LongDraftCase {
     const ALL: [Self; 7] = [
         Self::Plain,
-        Self::Editing,
+        Self::FolderProposal,
         Self::OverBudget,
         Self::EditingOverBudget,
         Self::Streaming,
         Self::ManyTemplateFields,
-        Self::ManyTemplateFieldsWithBanners,
+        Self::ManyTemplateFieldsOverBudget,
     ];
 
     fn edits(self) -> bool {
-        matches!(
-            self,
-            Self::Editing | Self::EditingOverBudget | Self::ManyTemplateFieldsWithBanners
-        )
+        matches!(self, Self::EditingOverBudget)
     }
 
     fn over_budget(self) -> bool {
         matches!(
             self,
-            Self::OverBudget | Self::EditingOverBudget | Self::ManyTemplateFieldsWithBanners
+            Self::OverBudget | Self::EditingOverBudget | Self::ManyTemplateFieldsOverBudget
         )
     }
 
     fn has_fields(self) -> bool {
         matches!(
             self,
-            Self::ManyTemplateFields | Self::ManyTemplateFieldsWithBanners
+            Self::ManyTemplateFields | Self::ManyTemplateFieldsOverBudget
         )
     }
 
@@ -921,6 +929,12 @@ impl LongDraftCase {
             ids.extend([
                 "composer-over-budget-confirm",
                 "composer-over-budget-cancel",
+            ]);
+        }
+        if self == Self::FolderProposal {
+            ids.extend([
+                "composer-folder-proposal-confirm",
+                "composer-folder-proposal-cancel",
             ]);
         }
         if self.has_fields() {
@@ -948,6 +962,15 @@ fn controls_out_of_view(window: &gpui_kit::Window, ids: &[&'static str]) -> Vec<
             (!inside).then(|| format!("{id} {bounds:?} is not inside {composer:?}"))
         })
         .collect()
+}
+
+fn dropped_folder() -> shale_core::KnowledgeFolderProposal {
+    shale_core::KnowledgeFolderProposal {
+        path: "projects/engineering-handbook".into(),
+        name: "engineering-handbook".into(),
+        file_count: 1_240,
+        file_limit_reached: false,
+    }
 }
 
 /// Checks every zoom step, prose size, and side pane with a long draft and several chips.
@@ -999,6 +1022,11 @@ fn check_long_drafts(cx: &mut TestAppContext, cases: &[LongDraftCase]) {
                     };
                 state.editing_message_id = case.edits().then_some(message_id);
                 state.pending_over_budget_confirm = case.over_budget();
+                state.pending_folder_proposals = if case == LongDraftCase::FolderProposal {
+                    vec![dropped_folder()]
+                } else {
+                    Vec::new()
+                };
                 cx.notify();
             });
             let controls = case.controls();
@@ -1019,11 +1047,16 @@ fn check_long_drafts(cx: &mut TestAppContext, cases: &[LongDraftCase]) {
                         window.render_frame(cx);
                         window.render_frame(cx);
                         let mut found = controls_out_of_view(window, &controls);
-                        found.extend(outside_list_problem(
-                            window,
-                            "composer-extras",
-                            "composer-knowledge-0",
-                        ));
+                        // The chips give way only when the composer fills the whole column.
+                        let column = window.find("shale-thread-pane").bounds().size.height;
+                        let composer_height = window.find("shale-composer").bounds().size.height;
+                        if composer_height < column - px(1.) {
+                            found.extend(outside_list_problem(
+                                window,
+                                "composer-extras",
+                                "composer-knowledge-0",
+                            ));
+                        }
                         found.extend(elements_cut_off_below(
                             window,
                             "shale-composer",
@@ -1107,6 +1140,47 @@ fn tab_scrolls_the_focused_template_field_into_view(cx: &mut TestAppContext) {
             window.press("tab", cx);
             window.render_frame(cx);
             assert_eq!(field_problem(window, ix), None);
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn send_stays_in_view_when_every_banner_is_shown_at_once(cx: &mut TestAppContext) {
+    let mut state = crowded_chat_state();
+    state.editing_message_id = state
+        .active_tree
+        .as_ref()
+        .and_then(|tree| tree.conversation().active_leaf);
+    state.pending_over_budget_confirm = true;
+    state.pending_folder_proposals = vec![dropped_folder()];
+    state.failed_sends = (0..4)
+        .map(|request_id| shale_ui::PendingSend {
+            request_id,
+            content: "A first message that could not be sent".into(),
+            attachments: Vec::new(),
+            provider_id: None,
+            provider: ProviderKind::Anthropic,
+            model_id: "claude-sonnet-5-5".into(),
+            params: shale_core::ModelParams::default(),
+            use_knowledge: false,
+        })
+        .collect();
+    let (handle, view, _captured) = mount_window_with_size(cx, state, size(px(900.), px(600.)));
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.set_prose_size_px(20.0, cx);
+            v.toggle_inspector(window, cx);
+            v.composer_input().clone().update(cx, |input, cx| {
+                input.set_value("One more line of the question\n".repeat(12), window, cx);
+            });
+        });
+        for zoom in ZOOM_STEPS {
+            view.update(cx, |v, cx| v.set_ui_font_scale(zoom, cx));
+            window.render_frame(cx);
+            window.render_frame(cx);
+            let out_of_view = controls_out_of_view(window, &["composer-send-btn"]);
+            assert!(out_of_view.is_empty(), "{zoom}: {out_of_view:?}");
         }
     })
     .unwrap();

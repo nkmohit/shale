@@ -212,6 +212,44 @@ fn cursor_import_rejects_unsafe_mcp_urls_ssrf_and_query_credentials() {
     }
 }
 
+/// Imported URLs use the same blocklist as the MCP transport (issue #422).
+#[test]
+fn cursor_import_rejects_every_address_the_mcp_transport_blocks() {
+    for host in [
+        "100.100.100.200",
+        "0.1.2.3",
+        "240.0.0.1",
+        "[fd00:ec2::254]",
+        "[::169.254.169.254]",
+        "[::ffff:100.64.0.1]",
+        "[64:ff9b::a9fe:a9fe]",
+        "[64:ff9b:1::a9fe:a9fe]",
+        "[2002:a9fe:a9fe::1]",
+        "[2001:0:4136:e378:8000:63bf:3fff:fdd2]",
+    ] {
+        let raw = format!(r#"{{"mcpServers": {{"s": {{"url": "https://{host}/sse"}}}}}}"#);
+        assert!(
+            matches!(
+                import_cursor_mcp_json(&raw),
+                Err(ProviderError::InvalidConfig(ref msg)) if msg.contains("blocked")
+            ),
+            "expected import to block {host}"
+        );
+    }
+    // LAN servers over https:// stay importable.
+    let lan = r#"{"mcpServers": {"s": {"url": "https://192.168.1.50/sse"}}}"#;
+    assert_eq!(import_cursor_mcp_json(lan).expect("LAN server").len(), 1);
+}
+
+#[test]
+fn cursor_import_rejects_unterminated_block_comment() {
+    let raw = r#"{"mcpServers": {"s": {"command": "npx"}}} /* truncated"#;
+    assert!(matches!(
+        import_cursor_mcp_json(raw),
+        Err(ProviderError::InvalidConfig(ref msg)) if msg.contains("unterminated /* block comment")
+    ));
+}
+
 #[test]
 fn vscode_import_parses_servers_map_nested_mcp_and_input_placeholders() {
     let vscode_mcp = r#"{
@@ -1194,4 +1232,31 @@ fn launch_reference_warnings_name_the_reference_but_not_its_default_value() {
     assert_eq!(command.warnings.len(), 1, "{:?}", command.warnings);
     assert!(command.warnings[0].contains("`${SERVER_BIN}`"));
     assert!(!command.warnings[0].contains(SHELL_HINT));
+}
+
+/// One refused URL must not discard the other servers in the file.
+#[test]
+fn refused_mcp_url_skips_only_that_server_with_a_warning() {
+    let servers = r#"{
+        "local": {"command": "npx", "args": ["server"]},
+        "tailnet": {"url": "https://100.101.102.103/mcp"},
+        "remote": {"url": "https://mcp.example.com/mcp"}
+    }"#;
+    for (path, key) in [
+        (".cursor/mcp.json", "mcpServers"),
+        (".vscode/mcp.json", "servers"),
+        ("zed/settings.json", "context_servers"),
+    ] {
+        let raw = format!(r#"{{"{key}": {servers}}}"#);
+        let imported = detect_and_import_external_config(Some(path), &raw).expect(path);
+        let mut names: Vec<_> = imported.mcp_servers.iter().map(|s| &*s.name).collect();
+        names.sort_unstable();
+        assert_eq!(names, ["local", "remote"], "{path}");
+        assert_eq!(imported.warnings.len(), 1, "{path}");
+        let warning = &imported.warnings[0];
+        assert!(
+            warning.starts_with("Skipped MCP server `tailnet`: URL targets a blocked"),
+            "{path}: {warning}"
+        );
+    }
 }

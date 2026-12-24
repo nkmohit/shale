@@ -118,6 +118,7 @@ fn sidebar_folder_and_conversation_crud_emits_all_typed_commands(cx: &mut TestAp
         window.hover("sidebar-thread-0", cx);
         window.click("sidebar-thread-menu-0", cx);
         window.click("thread-action-delete", cx);
+        window.click("delete-confirm-accept", cx);
 
         // 4. Delete folder
         window.hover("sidebar-folder-0", cx);

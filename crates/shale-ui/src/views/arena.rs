@@ -38,6 +38,7 @@ use crate::theme::{
 use crate::views::rich_blocks::uuid_element_key;
 use crate::views::thread::{
     build_blockquote_style, build_markdown_style_with_typography, code_block_copy_actions,
+    format_tokens_per_sec, render_ended_early_notice,
 };
 use crate::views::{ShaleRootView, keyed_focus_handle};
 
@@ -551,6 +552,15 @@ impl ShaleRootView {
                     _ => None,
                 };
                 let is_error = error_message.is_some();
+                let ended_early_notice = match &col.status {
+                    MessageStatus::EndedEarly(reason) => Some(render_ended_early_notice(
+                        SharedString::from(format!("arena-col-ended-early-{idx}")),
+                        reason,
+                        p,
+                        UiFontScale::from_app(cx),
+                    )),
+                    _ => None,
+                };
                 let can_select_or_continue =
                     matches!(col.status, MessageStatus::Complete) && !col.content.trim().is_empty();
                 let col_badges = badges.get(idx).copied().unwrap_or_default();
@@ -579,7 +589,7 @@ impl ShaleRootView {
                                     .whitespace_nowrap()
                                     .child(
                                         col.latency
-                                            .map(|l| format!("{:.0} tok/s", l.tokens_per_sec))
+                                            .and_then(|l| format_tokens_per_sec(l.tokens_per_sec))
                                             .unwrap_or_else(|| "streaming".into()),
                                     ),
                             )
@@ -609,7 +619,7 @@ impl ShaleRootView {
                             )
                         })
                         .into_any_element(),
-                    MessageStatus::Cancelled => div()
+                    MessageStatus::Cancelled | MessageStatus::EndedEarly(_) => div()
                         .text_size(px(11.))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(p.tertiary)
@@ -720,11 +730,12 @@ impl ShaleRootView {
                     .unwrap_or_else(|| "—".into());
                 let tps_str = col
                     .latency
-                    .map(|l| {
+                    .and_then(|l| format_tokens_per_sec(l.tokens_per_sec))
+                    .map(|label| {
                         if layout.compact_telemetry {
-                            format!("{:.0}/s", l.tokens_per_sec)
+                            label.replace(" tok", "")
                         } else {
-                            format!("{:.0} tok/s", l.tokens_per_sec)
+                            label
                         }
                     })
                     .unwrap_or_else(|| "—".into());
@@ -989,6 +1000,9 @@ impl ShaleRootView {
                                         this.sync_arena_scroll_from(idx);
                                         cx.notify();
                                     }))
+                                    .when_some(ended_early_notice, |this, notice| {
+                                        this.child(div().pb(px(12.)).child(notice))
+                                    })
                                     .child(if let Some(err) = error_message {
                                         let display_err: SharedString = if err.trim().is_empty() {
                                             SharedString::from("Request failed")
@@ -1274,6 +1288,9 @@ impl ShaleRootView {
                                         } else {
                                             p.muted_foreground
                                         })
+                                        .id(("arena-col-tps", idx))
+                                        .test_support()
+                                        .aria_label(format!("Throughput {tps_str}"))
                                         .child(tps_str),
                                 )
                                 .when(!layout.compact_telemetry, |this| {
@@ -1674,58 +1691,14 @@ impl ShaleRootView {
             .overflow_hidden();
 
         if self.state.pending_arena_over_budget_confirm {
-            let spend = self.state.monthly_cost_summary().total_cost_usd;
-            let limit = self.state.monthly_budget_usd;
-            arena_composer_card = arena_composer_card.child(
-                h_flex()
-                    .id("arena-over-budget-banner")
-                    .test_support()
-                    .px(px(12.))
-                    .py(px(6.))
-                    .bg(p.danger.opacity(0.10))
-                    .border_b_1()
-                    .border_color(p.danger.opacity(0.35))
-                    .items_center()
-                    .justify_between()
-                    .gap(px(8.))
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(p.danger)
-                            .truncate()
-                            .child(format!(
-                                "Monthly spend ({}) reached your {} budget. Run Arena anyway?",
-                                format_usd(spend),
-                                format_usd(limit),
-                            )),
-                    )
-                    .child(
-                        h_flex()
-                            .gap(px(6.))
-                            .items_center()
-                            .flex_shrink_0()
-                            .child(
-                                Button::new("arena-over-budget-confirm")
-                                    .outline()
-                                    .xsmall()
-                                    .label("Run anyway")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.confirm_over_budget_arena_send(window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("arena-over-budget-cancel")
-                                    .ghost()
-                                    .xsmall()
-                                    .label("Cancel")
-                                    .on_click(cx.listener(|this, _, _, cx| {
-                                        this.state.pending_arena_over_budget_confirm = false;
-                                        cx.notify();
-                                    })),
-                            ),
-                    ),
-            );
+            arena_composer_card = arena_composer_card.child(self.render_over_budget_banner(
+                "arena",
+                "Run anyway",
+                None,
+                Self::confirm_over_budget_arena_send,
+                p,
+                cx,
+            ));
         }
 
         let arena_composer = div().px(px(16.)).pb(px(12.)).flex_shrink_0().child(

@@ -52,6 +52,7 @@ Shale builds its interface on `gpui-kit` (backed by official `gpui = "=0.3.0"` w
 | Crate | Responsibility | Allowed Side Effects |
 | --- | --- | --- |
 | `crates/shale-core` | Pure domain models, `ConversationTree`, pricing, themes, `AppCommand`/`CoreEvent` protocol | None (zero UI, HTTP, SQLite, or fs deps) |
+| `crates/shale-net` | Shared URL hygiene, SSRF IP/host blocklist, validating DNS resolver, proxy preflight | DNS lookups |
 | `crates/shale-store` | SQLite (WAL + FTS5) persistence, OS keychain `SecretStore`, export/import | Local SQLite & OS keychain |
 | `crates/shale-providers` | Streaming LLM clients (OpenAI, Anthropic, Google Gemini, OpenRouter, Ollama, LM Studio, OpenAI-compatible) | Outbound HTTPS / local loopback HTTP |
 | `crates/shale-mcp` | Model Context Protocol (MCP) client over `stdio` and Streamable HTTP | Managed child processes & HTTP |

@@ -1,23 +1,30 @@
 //! Conversation CRUD, tree persistence, and sidebar summaries.
 
-use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use shale_core::{
     Conversation, ConversationId, ConversationSummary, ConversationTree, FolderId, Message,
-    MessageId, PresetId, ProviderKind, TokenUsage,
+    MessageId, PresetId,
 };
 
 use crate::db::Store;
 use crate::error::{StoreError, StoreResult};
 
-use super::messages::{MESSAGE_COLUMNS, MessageRow, insert_message_tx};
+use super::messages::{
+    MESSAGE_COLUMNS, MessageRow, insert_message_tx, insert_message_without_spend_tx,
+};
+use super::settings::{delete_setting_tx, set_setting_tx};
 use super::{
-    enum_from_string, expect_one, from_micros, parse_id, parse_opt_id, to_micros,
-    validate_message_in_conversation, validate_parent_in_conversation,
+    expect_one, from_micros, parse_id, parse_opt_id, to_micros, validate_message_in_conversation,
+    validate_parent_in_conversation,
 };
 
 const CONVERSATION_COLUMNS: &str =
     "id, title, folder_id, pinned, preset_id, created_at, updated_at, active_leaf";
+
+/// `app_settings` key of a conversation's unsent composer text.
+fn composer_draft_key(id: ConversationId) -> String {
+    format!("composer_draft:{id}")
+}
 
 struct ConversationRow {
     id: String,
@@ -86,9 +93,6 @@ pub(crate) fn insert_conversation_tx(conn: &Connection, c: &Conversation) -> Sto
     ])?;
     Ok(())
 }
-
-/// Token usage record returned by [`Store::delete_conversation_returning_usage`].
-pub type DeletedUsageEntry = (DateTime<Utc>, ProviderKind, String, TokenUsage);
 
 type RawConversationSummaryRow = (
     String,
@@ -183,13 +187,35 @@ impl Store {
     ///
     /// Useful for forks produced by [`ConversationTree::fork_from`].
     pub fn save_tree(&self, tree: &ConversationTree) -> StoreResult<()> {
+        self.save_tree_with(tree, None, insert_message_tx)
+    }
+
+    /// Like [`Self::save_tree`], for a tree whose message usage is already in
+    /// the usage ledger (a promoted Quick Ask answer). The usage stays visible
+    /// on the messages but is not counted again.
+    ///
+    /// Stores `draft` as the conversation's unsent composer text in the same transaction.
+    pub fn save_tree_with_counted_usage(
+        &self,
+        tree: &ConversationTree,
+        draft: Option<&str>,
+    ) -> StoreResult<()> {
+        self.save_tree_with(tree, draft, insert_message_without_spend_tx)
+    }
+
+    fn save_tree_with(
+        &self,
+        tree: &ConversationTree,
+        draft: Option<&str>,
+        insert: impl Fn(&Connection, &Message) -> StoreResult<()>,
+    ) -> StoreResult<()> {
         let mut messages: Vec<&Message> = tree.all_messages().collect();
         messages.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
         self.with_tx(|tx| {
             let conv = tree.conversation();
             insert_conversation_tx(tx, conv)?;
             for m in &messages {
-                insert_message_tx(tx, m)?;
+                insert(tx, m)?;
             }
             for m in &messages {
                 if let Some(parent_id) = m.parent_id {
@@ -199,8 +225,21 @@ impl Store {
             if let Some(leaf_id) = conv.active_leaf {
                 validate_message_in_conversation(tx, conv.id, leaf_id)?;
             }
+            if let Some(draft) = draft {
+                set_setting_tx(tx, &composer_draft_key(conv.id), draft)?;
+            }
             Ok(())
         })
+    }
+
+    /// Reads the unsent composer text stored with a conversation.
+    pub fn composer_draft(&self, id: ConversationId) -> StoreResult<Option<String>> {
+        self.get_setting(&composer_draft_key(id))
+    }
+
+    /// Forgets the unsent composer text stored with a conversation, if any.
+    pub fn clear_composer_draft(&self, id: ConversationId) -> StoreResult<bool> {
+        self.delete_setting(&composer_draft_key(id))
     }
 
     /// Lists conversations: pinned first, then most recently updated.
@@ -332,69 +371,31 @@ impl Store {
         })
     }
 
-    /// Deletes a conversation; messages and their FTS rows cascade away.
-    /// Returns `false` if it did not exist.
-    pub fn delete_conversation(&self, id: ConversationId) -> StoreResult<bool> {
-        self.with_conn(|conn| {
-            Ok(conn.execute(
-                "DELETE FROM conversations WHERE id = ?1",
-                params![id.to_string()],
-            )? > 0)
+    /// Counts the branches of a conversation, i.e. its messages without a reply, matching
+    /// [`ConversationTree::branch_count`]. Returns `0` if the conversation does not exist.
+    pub fn count_conversation_branches(&self, id: ConversationId) -> StoreResult<usize> {
+        self.with_read_conn(|conn| {
+            let count: i64 = conn
+                .prepare_cached(
+                    "SELECT COUNT(*) FROM messages m
+                     WHERE m.conversation_id = ?1
+                       AND NOT EXISTS (SELECT 1 FROM messages child WHERE child.parent_id = m.id)",
+                )?
+                .query_row(params![id.to_string()], |r| r.get(0))?;
+            Ok(usize::try_from(count).unwrap_or(0))
         })
     }
 
-    /// Deletes a conversation atomically and returns the token-usage entries
-    /// that belonged to it so callers can update cached cost summaries
-    /// incrementally without rescanning the full `messages` table.
-    pub fn delete_conversation_returning_usage(
-        &self,
-        id: ConversationId,
-    ) -> StoreResult<(bool, Vec<DeletedUsageEntry>)> {
+    /// Deletes a conversation; messages and their FTS rows cascade away. Spend
+    /// stays in the usage ledger, which holds no link back to the conversation.
+    /// Returns `false` if it did not exist.
+    pub fn delete_conversation(&self, id: ConversationId) -> StoreResult<bool> {
         self.with_tx(|tx| {
-            let mut stmt = tx.prepare_cached(
-                "SELECT created_at, provider_id, model_id,
-                        usage_input_tokens, usage_output_tokens,
-                        usage_reasoning_tokens, usage_cached_tokens,
-                        usage_cache_creation_tokens
-                 FROM messages
-                 WHERE conversation_id = ?1
-                   AND usage_input_tokens IS NOT NULL
-                   AND provider_id IS NOT NULL
-                   AND model_id IS NOT NULL",
-            )?;
-            let mut rows = stmt.query(params![id.to_string()])?;
-            let mut removed = Vec::new();
-            while let Some(row) = rows.next()? {
-                let created_micros: i64 = row.get(0)?;
-                let provider: String = row.get(1)?;
-                let model: String = row.get(2)?;
-                let Ok(kind) = enum_from_string::<ProviderKind>("message provider", &provider)
-                else {
-                    continue;
-                };
-                let created_at = from_micros("message created_at", created_micros)?;
-                let usage = TokenUsage {
-                    input_tokens: u64::try_from(row.get::<_, i64>(3)?).unwrap_or(0),
-                    output_tokens: u64::try_from(row.get::<_, i64>(4)?).unwrap_or(0),
-                    reasoning_tokens: u64::try_from(row.get::<_, Option<i64>>(5)?.unwrap_or(0))
-                        .unwrap_or(0),
-                    cached_tokens: u64::try_from(row.get::<_, Option<i64>>(6)?.unwrap_or(0))
-                        .unwrap_or(0),
-                    cache_creation_tokens: u64::try_from(
-                        row.get::<_, Option<i64>>(7)?.unwrap_or(0),
-                    )
-                    .unwrap_or(0),
-                };
-                removed.push((created_at, kind, model, usage));
-            }
-            drop(rows);
-            drop(stmt);
-
-            let deleted = tx.execute(
+            delete_setting_tx(tx, &composer_draft_key(id))?;
+            Ok(tx.execute(
                 "DELETE FROM conversations WHERE id = ?1",
                 params![id.to_string()],
-            )? > 0;
-            Ok((deleted, removed))
+            )? > 0)
         })
     }
 }

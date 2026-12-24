@@ -23,6 +23,8 @@ use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageEncoder as _, ImageFormat, ImageResult, Limits};
 use shale_core::{Attachment, AttachmentKind, Message};
 
+use super::images::{check_decoded_size, jpeg_has_end_marker};
+
 /// Largest decoded pixel buffer accepted, so a small file cannot expand without bound.
 const MAX_DECODED_BYTES: u64 = 512 * 1024 * 1024;
 
@@ -84,7 +86,12 @@ pub(super) fn strip_image_metadata(bytes: &[u8]) -> Result<StrippedImage, String
             reencoded_mime: None,
         });
     }
-    match bake_orientation(&stripped.bytes, format, orientation) {
+    // A decoder that panics must not end every later turn with this picture.
+    let baked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        bake_orientation(&stripped.bytes, format, orientation)
+    }))
+    .unwrap_or(Ok(None));
+    match baked {
         // The encoders write color profiles in their own way, so bring them to the same form.
         Ok(Some((rotated, mime_type))) => Ok(StrippedImage {
             bytes: strip_image_metadata(&rotated)?.bytes,
@@ -203,9 +210,12 @@ fn bake_orientation(
     format: ImageFormat,
     orientation: Orientation,
 ) -> ImageResult<Option<(Vec<u8>, &'static str)>> {
+    if format == ImageFormat::Jpeg && !jpeg_has_end_marker(bytes) {
+        return Ok(None);
+    }
     let input = Cursor::new(bytes);
     let decoded = match format {
-        ImageFormat::Jpeg => decode_bounded(JpegDecoder::new(input)?)?,
+        ImageFormat::Jpeg => decode_bounded(format, JpegDecoder::new(input)?)?,
         ImageFormat::Png => {
             // Reading the header already unpacks some chunks, before the size check below.
             let mut limits = Limits::no_limits();
@@ -214,14 +224,14 @@ fn bake_orientation(
             if decoder.is_apng()? {
                 return Ok(None);
             }
-            decode_bounded(decoder)?
+            decode_bounded(format, decoder)?
         }
         _ => {
             let decoder = WebPDecoder::new(input)?;
             if decoder.has_animation() {
                 return Ok(None);
             }
-            decode_bounded(decoder)?
+            decode_bounded(format, decoder)?
         }
     };
     let Some((mut image, icc_profile)) = decoded else {
@@ -258,9 +268,11 @@ fn bake_orientation(
 /// Decodes an image and the color profile that describes the decoded pixels, or returns
 /// `None` when the pixels would need too much memory.
 fn decode_bounded(
+    format: ImageFormat,
     mut decoder: impl ImageDecoder,
 ) -> ImageResult<Option<(DynamicImage, Option<Vec<u8>>)>> {
-    if decoder.total_bytes() > MAX_DECODED_BYTES {
+    let (width, height) = decoder.dimensions();
+    if check_decoded_size(format, width, height, decoder.total_bytes()).is_err() {
         return Ok(None);
     }
     let icc_profile = decoder.icc_profile()?;

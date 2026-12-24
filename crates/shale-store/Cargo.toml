@@ -14,13 +14,12 @@ workspace = true
 
 [features]
 default = ["system-keyring"]
-system-keyring = ["dep:keyring"]
+system-keyring = ["dep:keyring", "dep:oo7", "dep:futures"]
 
 [dependencies]
 chrono.workspace = true
 dirs.workspace = true
 flate2.workspace = true
-keyring = { workspace = true, optional = true }
 rusqlite.workspace = true
 serde.workspace = true
 serde_json.workspace = true
@@ -29,6 +28,13 @@ tempfile.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
 uuid.workspace = true
+
+[target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]
+futures = { workspace = true, optional = true }
+oo7 = { workspace = true, optional = true }
+
+[target.'cfg(not(any(target_os = "linux", target_os = "freebsd")))'.dependencies]
+keyring = { workspace = true, optional = true }
 
 [dev-dependencies]
 proptest = "1.12.0"
