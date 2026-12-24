@@ -93,6 +93,7 @@ use crate::rss::sample_process_rss_bytes;
 use crate::rss_sampler::{
     RssSnapshot, RssTelemetryControl, rss_telemetry_channel, run_rss_sampler,
 };
+use crate::single_instance::InstanceLock;
 use crate::system_activity::RunningWork;
 use crate::voice::{AudioBackend, native_audio_backend};
 
@@ -295,6 +296,9 @@ pub struct EngineConfig {
     /// Opens OAuth authorization pages for MCP sign-in. Tests replace the
     /// system browser with a local client.
     pub browser_opener: BrowserOpener,
+    /// Proof that this process owns the database file. When `None`, the engine
+    /// tries to take the lock itself. Crash recovery is skipped without it.
+    pub instance_lock: Option<Arc<InstanceLock>>,
     /// Optional base URL replacing the selected web search backend's endpoint
     /// (used in tests against local loopback mock servers).
     pub web_search_endpoint_override: Option<String>,
@@ -331,6 +335,7 @@ impl Default for EngineConfig {
             chat_restore_mark: None,
             tool_output_budget: None,
             browser_opener: BrowserOpener::default(),
+            instance_lock: None,
             web_search_endpoint_override: None,
             force_native_web_search_support: false,
             audio_backend: None,
@@ -575,6 +580,22 @@ impl CommandSender {
             false
         });
         result
+    }
+}
+
+/// Takes the instance lock for a file-backed `store` when the caller did not
+/// pass one in. In-memory stores are private to the process and need none.
+fn acquire_instance_lock(store: &Store) -> Option<Arc<InstanceLock>> {
+    match InstanceLock::try_acquire(store.path()?) {
+        Ok(Some(lock)) => Some(Arc::new(lock)),
+        Ok(None) => {
+            tracing::warn!("another instance owns this database; skipping crash recovery");
+            None
+        }
+        Err(err) => {
+            tracing::warn!(error = %err, "cannot lock this database; skipping crash recovery");
+            None
+        }
     }
 }
 
@@ -861,6 +882,9 @@ struct EngineState {
     /// Folders whose removal is queued or running. No conversation searches them.
     knowledge_folders_being_removed: Mutex<HashSet<String>>,
     running_work: RunningWork,
+    /// Set once the MCP servers and other work for workspace windows have started. In
+    /// Quick Ask mode that happens only when such a window joins.
+    workspace_tasks_started: AtomicBool,
 }
 
 /// Background application engine wiring `shale-store`, `shale-providers`, and `shale-mcp`.
@@ -892,7 +916,7 @@ impl ShaleEngine {
         rt: &RuntimeHandle,
         store: Arc<Store>,
         secrets: Arc<dyn SecretStore>,
-        config: EngineConfig,
+        mut config: EngineConfig,
     ) -> (EngineHandle, CoreEventReceiver) {
         let (commands, cmd_rx) = CommandSender::channel();
         let (event_tx, event_rx) = core_event_channel();
@@ -908,15 +932,26 @@ impl ShaleEngine {
         let active_background_task_count = Arc::new(AtomicUsize::new(0));
         let running_work = RunningWork::default();
 
-        let startup_max_seq = match store.max_message_seq() {
-            Ok(seq) => Some(seq),
-            Err(err) => {
-                tracing::warn!(
-                    error = %err,
-                    "failed to capture startup message seq cutoff; skipping crash recovery"
-                );
-                None
+        // Rows left `pending` or `streaming` are only known to be orphaned while
+        // this engine owns the database. Otherwise they may be live replies of
+        // another instance, which recovery would mark as cancelled.
+        if config.instance_lock.is_none() {
+            config.instance_lock = acquire_instance_lock(&store);
+        }
+        let owns_database = store.path().is_none() || config.instance_lock.is_some();
+        let startup_max_seq = if owns_database {
+            match store.max_message_seq() {
+                Ok(seq) => Some(seq),
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "failed to capture startup message seq cutoff; skipping crash recovery"
+                    );
+                    None
+                }
             }
+        } else {
+            None
         };
 
         let audio = config
@@ -981,6 +1016,7 @@ impl ShaleEngine {
             unsaved_knowledge_exclusions: Mutex::new(HashSet::new()),
             knowledge_folders_being_removed: Mutex::new(HashSet::new()),
             running_work: running_work.clone(),
+            workspace_tasks_started: AtomicBool::new(false),
         });
 
         // RSS sampler task: paused, with no timer armed, until a focused, visible window

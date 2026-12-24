@@ -2,10 +2,14 @@
 
 use std::path::Path;
 use std::sync::{Arc, Mutex};
+use std::time::Duration;
 
-use shale_app::CliConfig;
 use shale_app::diagnostics::{Diagnostics, RotatingLog};
-use shale_app::startup::{StartupErrorPresenter, StartupErrorReport, prepare_startup};
+use shale_app::startup::{
+    StartupErrorPresenter, StartupErrorReport, StartupFailed, StartupResources,
+    claim_startup_database, prepare_startup,
+};
+use shale_app::{CliConfig, LaunchRequest};
 use shale_core::SecretStore;
 use shale_store::{MemorySecretStore, Store};
 use tempfile::TempDir;
@@ -23,6 +27,17 @@ fn secrets() -> Arc<dyn SecretStore> {
     Arc::new(MemorySecretStore::new())
 }
 
+/// The two startup steps in the order of the application.
+fn start(
+    config: &CliConfig,
+    diagnostics: &Diagnostics,
+    presenter: &RecordingPresenter,
+) -> Result<StartupResources, StartupFailed> {
+    let launch = LaunchRequest::from_environment(config.quick_ask);
+    let claimed = claim_startup_database(config, &launch, Duration::ZERO, diagnostics, presenter)?;
+    prepare_startup(config, claimed, secrets(), diagnostics, presenter)
+}
+
 /// Runs startup for `db_path`, expecting exactly one presented and logged error.
 fn failed_startup(db_path: &Path) -> StartupErrorReport {
     let log_dir = tempfile::tempdir().expect("log dir");
@@ -32,9 +47,8 @@ fn failed_startup(db_path: &Path) -> StartupErrorReport {
         db_path: Some(db_path.to_path_buf()),
         ..CliConfig::default()
     };
-    let result = prepare_startup(
+    let result = start(
         &config,
-        secrets(),
         &Diagnostics::with_log(Arc::clone(&log)),
         &presenter,
     );
@@ -211,7 +225,7 @@ fn successful_startup_presents_nothing() {
         demo_seed: true,
         ..CliConfig::default()
     };
-    let resources = prepare_startup(&config, secrets(), &Diagnostics::default(), &presenter);
+    let resources = start(&config, &Diagnostics::default(), &presenter);
     assert!(resources.is_ok());
     assert!(presenter.0.into_inner().expect("take reports").is_empty());
 }

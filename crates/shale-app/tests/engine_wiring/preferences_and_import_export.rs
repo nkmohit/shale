@@ -465,7 +465,8 @@ async fn universal_import_auto_local_discovery_and_external_config_secret_isolat
     for entry in std::fs::read_dir(dir.path()).unwrap() {
         let p = entry.unwrap().path();
         let name = p.file_name().unwrap().to_string_lossy();
-        if p.is_file() && name.starts_with("import_suite.db") {
+        // The lock file is always empty, and Windows refuses to read it while the engine runs.
+        if p.is_file() && name.starts_with("import_suite.db") && !name.ends_with(".lock") {
             let bytes = std::fs::read(&p).unwrap();
             for canary in [mcp_secret, provider_secret] {
                 assert!(

@@ -341,6 +341,8 @@ fn test_engine_state_with_store_and_notices(
         unsaved_knowledge_exclusions: Mutex::new(HashSet::new()),
         knowledge_folders_being_removed: Mutex::new(HashSet::new()),
         running_work: RunningWork::default(),
+        // Nothing was bootstrapped here, and a window sync must not start it in between.
+        workspace_tasks_started: AtomicBool::new(true),
     });
     (state, event_rx, notice_rx)
 }

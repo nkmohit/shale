@@ -18,9 +18,9 @@ use shale_app::cli::{
 use shale_app::engine::InitialConversation;
 use shale_app::system_appearance::StartupAppearance;
 use shale_app::{
-    APP_ID, CoreEventReceiver, DeferredHotkeyDaemon, HotkeyEvent, HotkeyRequest,
-    LazyEventBroadcaster, RefusedCommands, RssDemandTracker, RssSnapshot, RssTelemetryControl,
-    StartupTracer, rss_bytes_to_mib,
+    APP_ID, ActivationToken, CoreEventReceiver, DeferredHotkeyDaemon, ForwardedLaunch, HotkeyEvent,
+    HotkeyRequest, LaunchKind, LazyEventBroadcaster, RefusedCommands, RssDemandTracker,
+    RssSnapshot, RssTelemetryControl, StartupTracer, rss_bytes_to_mib,
 };
 use shale_core::session::WindowPlacement;
 use shale_core::{
@@ -36,7 +36,7 @@ use shale_ui::{
     CommandCallback, NativeLatencyBenchConfig, NewWindowCallback, RssVisibilityCallback,
     STANDALONE_QUICK_ASK_MIN_SIZE, ShaleRootView, ShaleUiState,
 };
-use tokio::sync::{broadcast, mpsc, watch};
+use tokio::sync::{broadcast, mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use crate::app_lifecycle::{ShutdownCoordinator, write_bench_ready_file};
@@ -51,6 +51,13 @@ const MIN_WINDOW_SIZE: (f32, f32) = (900.0, 600.0);
 
 /// Maximum number of queued [`CoreEvent`]s applied per UI event-loop wakeup.
 const MAX_EVENTS_PER_TICK: usize = 64;
+
+/// Whether a launch from another process can bring an open window to the front.
+///
+/// Wayland does not let an application raise its own window, and X11 window managers
+/// often only mark it as urgent. A new window does appear in front of the user there.
+pub(crate) const LAUNCH_CAN_RAISE_WINDOWS: bool =
+    !cfg!(any(target_os = "linux", target_os = "freebsd"));
 
 /// Returns `false` for window-scoped [`CoreEvent`] variants that belong to a
 /// different window, avoiding unnecessary cross-window wakes and updates.
@@ -259,6 +266,15 @@ fn report_window_closed(
 pub(crate) struct SecondaryWindowBridgeConfig {
     pub(crate) event_broadcaster: LazyEventBroadcaster,
     pub(crate) new_window_rx: mpsc::Receiver<Option<ConversationId>>,
+    /// Requests handed over by later `shale` launches on the same database.
+    pub(crate) launch_rx: mpsc::Receiver<ForwardedLaunch>,
+    /// Resolves once the primary window is open.
+    pub(crate) primary_opened_rx: oneshot::Receiver<()>,
+    /// See [`LAUNCH_CAN_RAISE_WINDOWS`].
+    pub(crate) launch_can_raise_windows: bool,
+    /// Whether the first workspace window opens at the saved place and with the saved chat,
+    /// because the primary window is a Quick Ask one.
+    pub(crate) restore_first_workspace: bool,
     /// Sends a command to the engine on behalf of the given secondary window.
     pub(crate) on_window_command: Arc<dyn Fn(WindowId, AppCommand) + Send + Sync>,
     pub(crate) refused_commands: watch::Receiver<RefusedCommands>,
@@ -292,6 +308,7 @@ pub(crate) struct PrimaryWindowBridgeConfig {
     pub(crate) notice_rx: Option<mpsc::Receiver<Notice>>,
     pub(crate) refused_commands: watch::Receiver<RefusedCommands>,
     pub(crate) hotkey_rx: mpsc::Receiver<HotkeyEvent>,
+    pub(crate) primary_opened_tx: oneshot::Sender<()>,
     pub(crate) hotkey_router: HotkeyWindowRouter,
     pub(crate) session: Arc<SessionRecorder>,
     pub(crate) initial_conversation: InitialConversation,
@@ -394,11 +411,37 @@ fn secondary_window_options(cx: &gpui::App) -> WindowOptions {
     })
 }
 
-/// Spawns the secondary workspace window listener sharing the single `ShaleEngine` & `Store`.
+/// Brings a window that was opened for another process to the front.
+///
+/// On Wayland this needs the activation token that the compositor gave that process.
+/// Without one, the compositor alone decides whether the new window gets the focus.
+fn bring_launched_window_forward(
+    activation_token: Option<&ActivationToken>,
+    window: &mut gpui::Window,
+    cx: &mut gpui::App,
+) {
+    #[cfg(target_os = "linux")]
+    if let Some(token) = activation_token
+        && crate::wayland_activation::activate_with_token(window, token)
+    {
+        return;
+    }
+    #[cfg(not(target_os = "linux"))]
+    let _ = activation_token;
+    cx.activate(true);
+    window.activate_window();
+}
+
+/// Spawns the listener that opens further windows sharing the single `ShaleEngine` & `Store`,
+/// for in-app requests and for launches forwarded by a second `shale` process.
 pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWindowBridgeConfig) {
     let SecondaryWindowBridgeConfig {
         event_broadcaster,
         mut new_window_rx,
+        mut launch_rx,
+        primary_opened_rx,
+        launch_can_raise_windows,
+        mut restore_first_workspace,
         on_window_command,
         refused_commands,
         on_new_window,
@@ -411,15 +454,44 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
     } = cfg;
 
     cx.spawn(async move |cx| {
+        // A launch can arrive before the first window is up. That window may be the one
+        // to answer it, and in-app requests cannot come from anywhere else.
+        tokio::select! {
+            biased;
+            () = ui_stop.cancelled() => return,
+            _ = primary_opened_rx => {}
+        }
+        // The launch channel is closed when this process runs without the
+        // single-instance guard, which must not end in-app window requests.
+        let mut launch_open = true;
         loop {
-            let target_conv = tokio::select! {
+            let (mut target_conv, launch) = tokio::select! {
                 biased;
                 () = ui_stop.cancelled() => break,
                 req = new_window_rx.recv() => match req {
-                    Some(conv_id) => conv_id,
+                    Some(conv_id) => (conv_id, None),
                     None => break,
                 },
+                req = launch_rx.recv(), if launch_open => match req {
+                    Some(launch) if launch.is_abandoned() => continue,
+                    Some(launch) => (None, Some(launch)),
+                    None => {
+                        launch_open = false;
+                        continue;
+                    }
+                },
             };
+            let quick_ask = launch
+                .as_ref()
+                .is_some_and(|launch| launch.request().kind == LaunchKind::QuickAsk);
+            if quick_ask
+                && cx.update(|cx| hotkey_router.show_quick_ask(launch_can_raise_windows, cx))
+            {
+                if let Some(launch) = launch {
+                    launch.confirm_shown();
+                }
+                continue;
+            }
 
             let mut win_rx = event_broadcaster.subscribe();
             let mut win_state = ShaleUiState::default();
@@ -440,36 +512,66 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
             win_state.inherit_global_theme = true;
             win_state.notices_shown_by_app = true;
             win_state.pending_conversation_id = target_conv;
+            let restore = !quick_ask && std::mem::take(&mut restore_first_workspace);
+            let last_placement = session.window_placement().filter(|_| restore);
+            if restore && target_conv.is_none() {
+                let chat_session = Arc::clone(&session);
+                let initial = cx
+                    .background_executor()
+                    .spawn(async move { chat_session.initial_conversation() })
+                    .await;
+                if session.skipped_last_chat() {
+                    notify_last_chat_skipped(&mut win_state);
+                }
+                // Without a saved chat, the engine loads none for this window.
+                if let InitialConversation::Saved(id) = initial {
+                    expect_initial_conversation(&mut win_state, initial);
+                    target_conv = Some(id);
+                }
+            }
             win_state.perf.rss_mb = rss_bytes_to_mib(rss_atomic.load(Ordering::Relaxed));
 
             let sec_rss_slot = rss_coordinator.allocate_slot();
             let sec_rss_cb = rss_coordinator.visibility_callback(sec_rss_slot);
             let open_secondary = cx.update(|cx| {
-                let opts = secondary_window_options(cx);
+                let opts = if quick_ask {
+                    primary_window_options(true, None, cx)
+                } else if restore {
+                    primary_window_options(false, last_placement.as_ref(), cx)
+                } else {
+                    secondary_window_options(cx)
+                };
                 let opened_with = normal_bounds(&opts);
                 gpui_kit::open_window(opts, cx, move |window, cx| {
                     let view = cx.new(|cx| {
-                        ShaleRootView::with_state(win_state, win_cmd, window, cx)
-                            .with_new_window_callback(win_new_win)
-                            .with_rss_visibility_callback(sec_rss_cb)
+                        let view = if quick_ask {
+                            ShaleRootView::quick_ask_window(win_state, win_cmd, window, cx)
+                        } else {
+                            ShaleRootView::with_state(win_state, win_cmd, window, cx)
+                                .with_new_window_callback(win_new_win)
+                        };
+                        view.with_rss_visibility_callback(sec_rss_cb)
                     });
                     win_hotkeys.register(&view, window, cx);
-                    track_window(
-                        &win_session,
-                        &view,
-                        opened_with,
-                        None,
-                        session_stop,
-                        window,
-                        cx,
-                    );
+                    if !quick_ask {
+                        track_window(
+                            &win_session,
+                            &view,
+                            opened_with,
+                            last_placement,
+                            session_stop,
+                            window,
+                            cx,
+                        );
+                    }
                     view
                 })
             });
 
             let Ok((win_handle, win_view)) = open_secondary.await else {
                 rss_coordinator.remove_slots(&[sec_rss_slot]);
-                tracing::warn!("failed to open secondary Shale workspace window");
+                // Dropping `launch` tells the other process that nothing was shown.
+                tracing::warn!("failed to open another Shale window");
                 continue;
             };
             let (win_view, win_closed) =
@@ -480,6 +582,19 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
             let close_cmd = Arc::clone(&on_command);
             let close_subscription = cx
                 .update(|cx| report_window_closed(cx, win_handle, win_id, close_cmd));
+
+            if let Some(launch) = launch {
+                let _ = win_handle.update(cx, |_, window, cx| {
+                    let token = launch.request().activation_token.as_ref();
+                    bring_launched_window_forward(token, window, cx);
+                });
+                if quick_ask {
+                    cx.update(|cx| {
+                        hotkey_router.close_unused_quick_asks(win_handle.window_id(), cx);
+                    });
+                }
+                launch.confirm_shown();
+            }
 
             // Hydrate SecretStoreStatus on the secondary window without duplicating
             // the startup warning notification toast.
@@ -656,6 +771,16 @@ pub(crate) fn spawn_hotkey_request_loop(
     .detach();
 }
 
+/// Says why the window does not show the last chat.
+fn notify_last_chat_skipped(state: &mut ShaleUiState) {
+    state.push_notification(
+        NotificationLevel::Warning,
+        "Last Chat Not Reopened",
+        "Shale closed unexpectedly while it was opening your last chat, so it started \
+         with an empty one. Your chats are still in the sidebar.",
+    );
+}
+
 /// Opens the primary GPUI window and bridges CoreEvents, keychain probe status,
 /// and throttled SQLite integrity checks into it. Also starts the global hotkey loop,
 /// which serves every window and outlives the primary one.
@@ -676,6 +801,7 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
         event_rx,
         notice_rx,
         refused_commands,
+        primary_opened_tx,
         hotkey_rx,
         hotkey_router,
         session,
@@ -691,12 +817,7 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
 
     let mut initial_state = ShaleUiState::default();
     if session.skipped_last_chat() {
-        initial_state.push_notification(
-            NotificationLevel::Warning,
-            "Last Chat Not Reopened",
-            "Shale closed unexpectedly while it was opening your last chat, so it started \
-             with an empty one. Your chats are still in the sidebar.",
-        );
+        notify_last_chat_skipped(&mut initial_state);
     }
     let primary_window_id = initial_state.window_id;
     initial_state.multi_window_scoped = true;
@@ -889,6 +1010,9 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
             report_window_closed(cx, window_handle, primary_window_id, close_cmd)
         });
 
+        // Launches that other processes handed over can be answered from now on.
+        let _ = primary_opened_tx.send(());
+
         // Monitor background OS keychain probe, inform the UI of the
         // resolved backend mode (keychain vs volatile session-only), and
         // surface an explicit warning notification if we fell back to
@@ -1056,7 +1180,7 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
         // The queue was created before startup bootstrap, so no early event is missed. It
         // is dropped if this window closes while secondary windows stay open.
         let bridge = PrimaryEventBridge {
-            window_handle: window_handle.into(),
+            window_handle,
             view,
             window_id: primary_window_id,
             event_rx,
@@ -1218,6 +1342,10 @@ mod tests {
                 cx,
                 SecondaryWindowBridgeConfig {
                     session: empty_session(),
+                    launch_rx: mpsc::channel(1).1,
+                    primary_opened_rx: oneshot::channel().1,
+                    launch_can_raise_windows: true,
+                    restore_first_workspace: false,
                     event_broadcaster: events.clone().into(),
                     new_window_rx,
                     on_window_command: Arc::new(|_, _| {}),
@@ -1285,6 +1413,7 @@ mod tests {
                 PrimaryWindowBridgeConfig {
                     session: empty_session(),
                     initial_conversation: InitialConversation::First,
+                    primary_opened_tx: oneshot::channel().0,
                     quick_ask: false,
                     startup_notices: Vec::new(),
                     restore_notice: None,
@@ -1440,6 +1569,66 @@ mod tests {
         assert!(!should_deliver_event_to_window(&primary, window, false));
     }
 
+    /// A process that was started for Quick Ask has no other window that would do this.
+    #[gpui::test]
+    fn first_workspace_window_of_a_quick_ask_process_opens_the_saved_chat(cx: &mut TestAppContext) {
+        let saved_id = ConversationId::new();
+        let store = Arc::new(
+            shale_store::Store::open_in_memory(Arc::new(MemorySecretStore::new()))
+                .expect("open store"),
+        );
+        store
+            .set_setting_json(
+                "ui.session.v1",
+                &shale_core::session::SessionState {
+                    window: None,
+                    last_chat: shale_core::session::LastChat::Open(saved_id),
+                },
+            )
+            .expect("save the session");
+        let (events, _) = broadcast::channel::<CoreEvent>(2);
+        let (new_window_tx, new_window_rx) = mpsc::channel(1);
+        let (command_tx, mut command_rx) = mpsc::channel(64);
+        let ui_stop = CancellationToken::new();
+        let _stop_on_exit = ui_stop.clone().drop_guard();
+        cx.update(|cx| {
+            gpui_kit::init(cx);
+            spawn_secondary_window_loop(
+                cx,
+                SecondaryWindowBridgeConfig {
+                    session: SessionRecorder::load(&store),
+                    launch_rx: mpsc::channel(1).1,
+                    primary_opened_rx: oneshot::channel().1,
+                    launch_can_raise_windows: true,
+                    restore_first_workspace: true,
+                    event_broadcaster: events.clone().into(),
+                    new_window_rx,
+                    on_window_command: Arc::new(move |_, command| {
+                        command_tx.try_send(command).expect("room for the command");
+                    }),
+                    refused_commands: watch::channel(RefusedCommands::default()).1,
+                    on_new_window: Arc::new(|_| {}),
+                    rss_atomic: Arc::new(AtomicU64::new(0)),
+                    rss_coordinator: RssWindowCoordinator::new(rss_telemetry_channel(0).0),
+                    deferred_secrets: memory_secrets(),
+                    hotkey_router: HotkeyWindowRouter::default(),
+                    ui_stop,
+                },
+            );
+        });
+        for expected in [vec![saved_id], Vec::new()] {
+            new_window_tx.try_send(None).expect("window loop runs");
+            cx.run_until_parked();
+            let selected: Vec<_> = std::iter::from_fn(|| command_rx.try_recv().ok())
+                .filter_map(|command| match command {
+                    AppCommand::SelectConversation { conversation_id } => Some(conversation_id),
+                    _ => None,
+                })
+                .collect();
+            assert_eq!(selected, expected);
+        }
+    }
+
     /// Issue #482: a window that lags while it waits for a chat that cannot be opened must
     /// reload the chat on screen, both at once and after every later lag.
     #[gpui::test]
@@ -1458,6 +1647,10 @@ mod tests {
                 cx,
                 SecondaryWindowBridgeConfig {
                     session: empty_session(),
+                    launch_rx: mpsc::channel(1).1,
+                    primary_opened_rx: oneshot::channel().1,
+                    launch_can_raise_windows: true,
+                    restore_first_workspace: false,
                     event_broadcaster: events.clone().into(),
                     new_window_rx,
                     on_window_command: Arc::new(move |_, command| {
@@ -1570,7 +1763,7 @@ mod tests {
                 let (window_handle, view) = opened.await.expect("open window");
                 *view_slot.borrow_mut() = Some(view.clone());
                 let bridge = PrimaryEventBridge {
-                    window_handle: window_handle.into(),
+                    window_handle,
                     view: view.downgrade(),
                     window_id,
                     event_rx,
@@ -1784,6 +1977,10 @@ mod tests {
                     cx,
                     SecondaryWindowBridgeConfig {
                         session: empty_session(),
+                        launch_rx: mpsc::channel(1).1,
+                        primary_opened_rx: oneshot::channel().1,
+                        launch_can_raise_windows: true,
+                        restore_first_workspace: false,
                         event_broadcaster: events.clone(),
                         new_window_rx,
                         on_window_command: Arc::new(|_, _| {}),
