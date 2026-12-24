@@ -1360,6 +1360,8 @@ pub enum AppCommand {
         model_id: String,
         params: ModelParams,
         use_knowledge: bool,
+        /// Preset active in the window that sends this. It limits the MCP servers of the reply.
+        preset_id: Option<PresetId>,
     },
     /// Edits an existing message non-destructively on a new branch and streams a response.
     EditAndBranch {
@@ -1372,6 +1374,8 @@ pub enum AppCommand {
         model_id: String,
         params: ModelParams,
         use_knowledge: bool,
+        /// See [`Self::SendMessage`].
+        preset_id: Option<PresetId>,
     },
     /// Regenerates an assistant turn as a new sibling branch under the same user prompt.
     Regenerate {
@@ -1382,6 +1386,8 @@ pub enum AppCommand {
         model_id: String,
         params: ModelParams,
         use_knowledge: bool,
+        /// See [`Self::SendMessage`].
+        preset_id: Option<PresetId>,
     },
     /// Resumes an assistant reply that stopped early, appending to the same message.
     ///
@@ -1393,6 +1399,8 @@ pub enum AppCommand {
         provider_id: Option<ProviderId>,
         params: ModelParams,
         use_knowledge: bool,
+        /// See [`Self::SendMessage`].
+        preset_id: Option<PresetId>,
     },
     /// Cancels an active generation stream or, if the conversation has none, its in-flight
     /// branch compaction and title regeneration.
@@ -1409,12 +1417,17 @@ pub enum AppCommand {
     },
     /// Clears one finished, failed, or stopped Arena column and runs only that column again.
     RetryArenaColumn {
+        window_id: WindowId,
         session_id: ArenaSessionId,
         column_index: usize,
         target: ArenaTarget,
     },
     /// Runs up to 4 models side-by-side on the same prompt.
+    ///
+    /// The run belongs to `window_id`: it replaces that window's earlier run, and no
+    /// other window's.
     RunArena {
+        window_id: WindowId,
         prompt: String,
         targets: Vec<ArenaTarget>,
     },
@@ -1422,6 +1435,7 @@ pub enum AppCommand {
     ///
     /// Every column receives the path from the root to `leaf_id` followed by `prompt`.
     RunArenaFromConversation {
+        window_id: WindowId,
         conversation_id: ConversationId,
         leaf_id: MessageId,
         prompt: String,
@@ -1437,12 +1451,17 @@ pub enum AppCommand {
         column_index: usize,
     },
     /// Lists up to `limit` persisted arena sessions, newest first.
-    ListArenaSessions { limit: usize },
+    ListArenaSessions { window_id: WindowId, limit: usize },
     /// Loads a persisted arena session so it can be viewed again.
-    OpenArenaSession { session_id: ArenaSessionId },
+    OpenArenaSession {
+        window_id: WindowId,
+        session_id: ArenaSessionId,
+    },
     /// Permanently deletes a persisted arena session.
     DeleteArenaSession { session_id: ArenaSessionId },
     /// Streams an ephemeral Quick Ask response in place inside the Quick Ask overlay.
+    ///
+    /// `params` are used as sent, because each window has its own model, parameters and preset.
     RunQuickAsk {
         window_id: WindowId,
         request_id: u64,
@@ -1477,8 +1496,12 @@ pub enum AppCommand {
         unsent_draft: Option<String>,
         provider: ProviderKind,
         model_id: String,
+        /// The asking window's parameters, used when `response` is empty and must be streamed.
+        params: ModelParams,
         usage: Option<TokenUsage>,
         latency: Option<ResponseLatency>,
+        /// See [`Self::SendMessage`].
+        preset_id: Option<PresetId>,
     },
     /// Executes an FTS5 full-text search across stored conversations, scoped
     /// to the originating window and monotonic per-window request sequence.
@@ -2106,8 +2129,11 @@ pub enum CoreEvent {
         message_id: MessageId,
         saved: bool,
     },
-    /// A new multi-model arena session has started.
-    ArenaStarted { session: Box<ArenaSession> },
+    /// A new multi-model arena session has started in `window_id`.
+    ArenaStarted {
+        window_id: WindowId,
+        session: Box<ArenaSession>,
+    },
     /// Incremental streamed delta for one column in an arena session.
     ArenaDelta {
         session_id: ArenaSessionId,
@@ -2148,16 +2174,21 @@ pub enum CoreEvent {
         session_id: ArenaSessionId,
         column_index: usize,
     },
+    /// Every column of an arena session has ended and its result is stored, so the session
+    /// can now be reopened or deleted from any window.
+    ArenaRunEnded { session_id: ArenaSessionId },
     /// Persisted arena sessions, newest first, in reply to [`AppCommand::ListArenaSessions`].
     ArenaSessionsListed {
+        window_id: WindowId,
         sessions: Vec<ArenaSessionSummary>,
         /// Whether older sessions exist beyond the requested limit.
         has_more: bool,
     },
     /// [`AppCommand::ListArenaSessions`] failed, so no list will follow.
-    ArenaSessionsListFailed,
+    ArenaSessionsListFailed { window_id: WindowId },
     /// A persisted arena session was loaded in reply to [`AppCommand::OpenArenaSession`].
     ArenaSessionLoaded {
+        window_id: WindowId,
         session: Box<ArenaSession>,
         /// Number of messages the run continued, when it has a [`ArenaSession::context`].
         #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -2356,6 +2387,9 @@ pub enum CoreEvent {
     /// A knowledge folder finished incremental indexing.
     KnowledgeFolderIndexed {
         folder_id: String,
+        /// Name to show, or `None` when the folder could not be read.
+        #[serde(default)]
+        folder_name: Option<String>,
         /// New or changed files written in this run.
         files_indexed: usize,
         /// Chunks written in this run.
@@ -2521,6 +2555,8 @@ pub enum CoreEvent {
         existing: FileIdentity,
     },
     /// User-facing status toast notification.
+    ///
+    /// With several windows open, the app decides which of them shows it: see [`Notice`].
     Notification {
         level: NotificationLevel,
         title: String,
@@ -2663,5 +2699,119 @@ mod tests {
         assert_eq!(numbers(&[27, 32, 27, 0, 1023, 1024]), [27, 32, 1023]);
         let many: Vec<usize> = (1..=100).collect();
         assert_eq!(numbers(&many), many);
+    }
+}
+
+/// What a [`Notice`] is about, which decides the windows that show it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeScope {
+    /// No window in particular. Exactly one window shows it.
+    App,
+    /// Something that this window asked for.
+    Window(WindowId),
+    /// A conversation. Every window that has it open shows the notice.
+    Conversation(ConversationId),
+}
+
+/// A toast that the engine asks for, with what it is about.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Notice {
+    pub scope: NoticeScope,
+    pub level: NotificationLevel,
+    pub title: String,
+    pub message: String,
+}
+
+/// Describes a finished index run: files in the index now, then what the run changed.
+fn index_run_summary(total: u64, updated: usize, removed: usize, skipped: usize) -> String {
+    let noun = if total == 1 { "file" } else { "files" };
+    let changes: Vec<String> = [
+        (updated, "updated"),
+        (removed, "removed"),
+        (skipped, "could not be indexed"),
+    ]
+    .into_iter()
+    .filter(|(count, _)| *count > 0)
+    .map(|(count, what)| format!("{} {what}", group_thousands(count as u64)))
+    .collect();
+    let changes = if changes.is_empty() {
+        "no changes".to_owned()
+    } else {
+        changes.join(", ")
+    };
+    format!("Up to date: {} {noun} ({changes})", group_thousands(total))
+}
+
+/// Writes `n` with a comma between each group of three digits.
+fn group_thousands(n: u64) -> String {
+    let digits = n.to_string();
+    let mut grouped = String::with_capacity(digits.len() + digits.len() / 3);
+    for (i, digit) in digits.chars().enumerate() {
+        if i > 0 && (digits.len() - i).is_multiple_of(3) {
+            grouped.push(',');
+        }
+        grouped.push(digit);
+    }
+    grouped
+}
+
+impl CoreEvent {
+    /// Returns the toast that this event asks for, if any.
+    #[must_use]
+    pub fn notice(&self) -> Option<Notice> {
+        match self {
+            Self::Notification {
+                level,
+                title,
+                message,
+            } => Some(Notice {
+                scope: NoticeScope::App,
+                level: *level,
+                title: title.clone(),
+                message: message.clone(),
+            }),
+            Self::StreamError {
+                conversation_id,
+                error,
+                ..
+            } => Some(Notice {
+                scope: NoticeScope::Conversation(*conversation_id),
+                level: NotificationLevel::Error,
+                title: "Stream error".into(),
+                message: error.clone(),
+            }),
+            Self::KnowledgeFolderIndexed {
+                folder_name,
+                files_indexed,
+                semantic_chunks_embedded,
+                semantic_chunks_failed,
+                files_skipped,
+                files_removed,
+                doc_count,
+                ..
+            } => {
+                let mut message =
+                    index_run_summary(*doc_count, *files_indexed, *files_removed, *files_skipped);
+                if *semantic_chunks_embedded > 0 || *semantic_chunks_failed > 0 {
+                    message.push_str(&format!(
+                        " · semantic: {semantic_chunks_embedded} embedded, {semantic_chunks_failed} failed"
+                    ));
+                }
+                Some(Notice {
+                    scope: NoticeScope::App,
+                    level: if *semantic_chunks_failed > 0 {
+                        NotificationLevel::Warning
+                    } else {
+                        NotificationLevel::Success
+                    },
+                    title: folder_name.as_ref().map_or_else(
+                        || "Knowledge folder indexed".to_owned(),
+                        |name| format!("Indexed “{name}”"),
+                    ),
+                    message,
+                })
+            }
+            _ => None,
+        }
     }
 }

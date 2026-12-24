@@ -32,11 +32,8 @@ pub(super) enum ToolScope {
 }
 
 impl ToolScope {
-    fn load(store: &Store) -> StoreResult<Self> {
-        let Some(preset_id) = store
-            .get_setting(ACTIVE_PRESET_SETTING_KEY)?
-            .and_then(|raw| raw.parse::<PresetId>().ok())
-        else {
+    fn load(store: &Store, preset_id: Option<PresetId>) -> StoreResult<Self> {
+        let Some(preset_id) = preset_id else {
             return Ok(Self::NoPreset);
         };
         match store.get_preset(preset_id) {
@@ -113,29 +110,35 @@ impl ToolScope {
 }
 
 impl EngineState {
-    /// Looks up the preset that applies to a request being dispatched now.
+    /// Looks up the preset that applies to a request being dispatched now, which is the one
+    /// active in the window that sent it.
     ///
     /// Call this while dispatching the command. The lookup runs on the preset lane, so it sees
     /// every preset change sent before the request and none sent after it.
-    pub(super) fn request_tool_scope(self: &Arc<Self>) -> PendingToolScope {
+    pub(super) fn request_tool_scope(
+        self: &Arc<Self>,
+        preset_id: Option<PresetId>,
+    ) -> PendingToolScope {
         let (scope_tx, scope_rx) = oneshot::channel();
         let state = Arc::clone(self);
         self.enqueue_lane(LaneKey::Presets, async move {
             let store = Arc::clone(&state.store);
-            let scope = match tokio::task::spawn_blocking(move || ToolScope::load(&store)).await {
-                Ok(Ok(scope)) => scope,
-                Ok(Err(err)) => {
-                    state.report_persistence_error(
-                        "Could not read the active preset, so no MCP tools were offered",
-                        err,
-                    );
-                    ToolScope::Unreadable
-                }
-                Err(err) => {
-                    tracing::error!(error = %err, "active preset lookup panicked");
-                    ToolScope::Unreadable
-                }
-            };
+            let scope =
+                match tokio::task::spawn_blocking(move || ToolScope::load(&store, preset_id)).await
+                {
+                    Ok(Ok(scope)) => scope,
+                    Ok(Err(err)) => {
+                        state.report_persistence_error(
+                            "Could not read the active preset, so no MCP tools were offered",
+                            err,
+                        );
+                        ToolScope::Unreadable
+                    }
+                    Err(err) => {
+                        tracing::error!(error = %err, "active preset lookup panicked");
+                        ToolScope::Unreadable
+                    }
+                };
             let _ = scope_tx.send(scope);
         });
         PendingToolScope(scope_rx)

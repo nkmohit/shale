@@ -536,6 +536,14 @@ impl ShaleUiState {
 
     /// Logs, announces and shows a toast that leads to `opens`, in place of the one with the same
     /// key.
+    /// Lets a toast that the app gave this window lead to `id`, which the window does not show.
+    pub fn link_notice(&mut self, toast_id: u64, id: ConversationId) {
+        if let Some(toast) = self.notifications.iter_mut().find(|t| t.id == toast_id) {
+            toast.key = Some(failure_notice_key(id));
+            toast.opens = Some(ActivitySource::Conversation(id));
+        }
+    }
+
     fn push_linked_notice(
         &mut self,
         key: String,
@@ -748,6 +756,7 @@ mod tests {
         let session_id = session.id;
         let mut state = ShaleUiState::default();
         let _ = state.apply_core_event(CoreEvent::ArenaStarted {
+            window_id: state.window_id,
             session: Box::new(session),
         });
         assert_eq!(state.arena_mark(), None, "the Arena is on screen");

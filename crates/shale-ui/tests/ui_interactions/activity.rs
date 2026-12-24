@@ -321,6 +321,7 @@ fn arena_run_that_fails_while_in_chat_marks_the_mode_button_and_shows_one_notice
     broadcast(
         &[&workspace],
         &CoreEvent::ArenaStarted {
+            window_id: cx.update(|cx| workspace.view.read(cx).state().window_id),
             session: Box::new(session),
         },
         cx,
@@ -573,7 +574,12 @@ fn arena_run_known_only_to_the_window_behind_is_still_reported(cx: &mut TestAppC
     let session_id = failed.id;
     for (workspace, session) in [(&behind, failed), (&front, run("front"))] {
         let session = Box::new(session);
-        broadcast(&[workspace], &CoreEvent::ArenaStarted { session }, cx);
+        let window_id = cx.update(|cx| workspace.view.read(cx).state().window_id);
+        broadcast(
+            &[workspace],
+            &CoreEvent::ArenaStarted { window_id, session },
+            cx,
+        );
     }
     behind.with_window(cx, |window, cx| {
         behind

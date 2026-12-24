@@ -1184,7 +1184,8 @@ impl ShaleRootView {
                 conversation_id: *conversation_id,
             });
         }
-        if matches!(event, CoreEvent::ArenaStarted { .. }) {
+        if matches!(event, CoreEvent::ArenaStarted { window_id, .. } if window_id == self.state.window_id)
+        {
             self.bump_arena_entrance_generation();
         }
         if let CoreEvent::SaveDestinationChecked {
@@ -1242,8 +1243,10 @@ impl ShaleRootView {
         self.refresh_untouched_rename_box(&event, window, cx);
         // Loaded sessions reach every window, but only the one that asked for it reopens it.
         let requested_arena_prompt = match &event {
-            CoreEvent::ArenaSessionLoaded { session, .. }
-                if self.state.arena_history.pending_reopen == Some(session.id) =>
+            CoreEvent::ArenaSessionLoaded {
+                window_id, session, ..
+            } if *window_id == self.state.window_id
+                && self.state.arena_history.pending_reopen == Some(session.id) =>
             {
                 Some(session.prompt.clone())
             }
@@ -5585,7 +5588,7 @@ impl ShaleRootView {
         let provider = self.state.quick_ask.provider;
         let provider_id = self.resolved_quick_ask_provider_id();
         let model_id = self.state.quick_ask.model_id.clone();
-        let params = self.state.model_params.clone();
+        let params = self.state.inherited_arena_params();
 
         self.standalone_save_failed = false;
         self.state.quick_ask.clear_answer();
@@ -5769,7 +5772,7 @@ impl ShaleRootView {
                 provider_id,
                 provider,
                 model_id,
-                params: self.state.model_params.clone(),
+                params: self.state.inherited_arena_params(),
                 use_knowledge: false,
                 knowledge_overrides: self.state.draft_knowledge_overrides.clone(),
             });
@@ -5864,8 +5867,10 @@ impl ShaleRootView {
             unsent_draft,
             provider,
             model_id,
+            params: self.state.inherited_arena_params(),
             usage,
             latency,
+            preset_id: self.state.active_preset_id,
         });
         conversation_id
     }
@@ -7681,6 +7686,7 @@ impl ShaleRootView {
                 model_id: model.model_id,
                 params: self.state.model_params.clone(),
                 use_knowledge,
+                preset_id: self.state.active_preset_id,
             });
             cx.notify();
             return;
@@ -7703,6 +7709,7 @@ impl ShaleRootView {
                 model_id: model.model_id,
                 params: self.state.model_params.clone(),
                 use_knowledge,
+                preset_id: self.state.active_preset_id,
             });
         } else {
             let request_id = self.state.begin_create_conversation();
@@ -7922,6 +7929,7 @@ impl ShaleRootView {
             return;
         }
         self.emit_command(AppCommand::RetryArenaColumn {
+            window_id: self.state.window_id,
             session_id,
             column_index,
             target,
@@ -8010,6 +8018,7 @@ impl ShaleRootView {
 
         if let Some(point) = &self.state.arena_branch_point {
             let run = AppCommand::RunArenaFromConversation {
+                window_id: self.state.window_id,
                 conversation_id: point.conversation_id,
                 leaf_id: point.leaf_id,
                 prompt,
@@ -8021,7 +8030,11 @@ impl ShaleRootView {
             };
             self.emit_command(run);
         } else {
-            self.emit_command(AppCommand::RunArena { prompt, targets });
+            self.emit_command(AppCommand::RunArena {
+                window_id: self.state.window_id,
+                prompt,
+                targets,
+            });
         }
         cx.notify();
     }

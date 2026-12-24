@@ -353,7 +353,7 @@ impl EngineState {
                     current_spend_usd: current_monthly_spend_usd,
                     budget_usd: prefs.monthly_budget_usd,
                 });
-                self.notify(
+                self.notify_app(
                     NotificationLevel::Warning,
                     format!("Monthly Spend Reached {threshold_pct}%"),
                     format!(
@@ -369,7 +369,7 @@ impl EngineState {
                     current_spend_usd: current_monthly_spend_usd,
                     budget_usd: prefs.monthly_budget_usd,
                 });
-                self.notify(
+                self.notify_app(
                     NotificationLevel::Error,
                     "Monthly Spend Cap Reached",
                     format!(

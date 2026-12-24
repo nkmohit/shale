@@ -7,7 +7,7 @@ use serde_json::Value;
 use shale_core::mcp::McpToolSpec;
 use shale_core::{
     BUILTIN_WEB_SERVER_ID, ConversationId, CoreEvent, Message, MessageStatus, ModelParams,
-    NotificationLevel, ProviderId, ProviderKind, Role, TokenUsage, ToolRefusal,
+    NoticeScope, NotificationLevel, ProviderId, ProviderKind, Role, TokenUsage, ToolRefusal,
     move_text_to_reasoning,
 };
 use shale_mcp::{ToolOutputBudget, apply_tool_output_budget};
@@ -24,6 +24,7 @@ use super::mcp::{
     PendingWireToolCall, RefusedToolCallParams, ToolRoundContext, execute_round_tool_calls,
     record_refused_tool_call,
 };
+use super::notices::with_notice_scope;
 use super::resume::{
     ResumePoint, ResumedReply, RunUsage, TurnProgress, only_user_prompt, push_resume_context,
 };
@@ -245,7 +246,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
         Arc::clone(&persist_lock),
     );
 
-    tokio::spawn(async move {
+    let run = async move {
         let _stream_guard = ActiveStreamGuard {
             state: Arc::clone(&state),
             conversation_id,
@@ -1138,7 +1139,11 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             round_msg.tool_calls = round_records;
             history.push(round_msg);
         }
-    });
+    };
+    tokio::spawn(with_notice_scope(
+        NoticeScope::Conversation(conversation_id),
+        run,
+    ));
 }
 
 #[cfg(test)]

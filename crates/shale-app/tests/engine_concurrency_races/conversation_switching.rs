@@ -121,6 +121,7 @@ async fn mid_stream_conversation_switch_away_and_back_drops_zero_tokens() {
             model_id: "gpt-4.1".into(),
             params: ModelParams::default(),
             use_knowledge: false,
+            preset_id: None,
         })
         .expect("send message");
 
@@ -311,6 +312,7 @@ async fn rapid_repeated_conversation_switching_under_continuous_stream_has_zero_
             model_id: model.clone(),
             params: ModelParams::default(),
             use_knowledge: false,
+            preset_id: None,
         })
         .expect("send");
 
@@ -547,6 +549,7 @@ async fn reveal_message_on_inactive_branch_keeps_the_live_stream_running() {
             model_id: "gpt-4.1".into(),
             params: ModelParams::default(),
             use_knowledge: false,
+            preset_id: None,
         })
         .expect("send message");
     let streaming_id = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
@@ -651,6 +654,7 @@ fn selection_superseding_commands(
                 model_id: model_id.clone(),
                 params: ModelParams::default(),
                 use_knowledge: false,
+                preset_id: None,
             },
         ),
         (
@@ -663,6 +667,7 @@ fn selection_superseding_commands(
                 model_id: model_id.clone(),
                 params: ModelParams::default(),
                 use_knowledge: false,
+                preset_id: None,
             },
         ),
         (
@@ -706,8 +711,10 @@ fn selection_superseding_commands(
                 unsent_draft: None,
                 provider: ProviderKind::OpenAiCompatible,
                 model_id,
+                params: ModelParams::default(),
                 usage: None,
                 latency: None,
+                preset_id: None,
             },
         ),
     ]

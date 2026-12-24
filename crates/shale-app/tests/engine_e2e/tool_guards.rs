@@ -212,6 +212,7 @@ async fn length_truncated_tool_call_is_not_executed() {
             model_id: "gpt-4.1".into(),
             params: ModelParams::default(),
             use_knowledge: false,
+            preset_id: None,
         })
         .unwrap();
 
@@ -435,6 +436,7 @@ async fn content_filter_tool_call_is_not_executed() {
             model_id: "gpt-4.1".into(),
             params: ModelParams::default(),
             use_knowledge: false,
+            preset_id: None,
         })
         .unwrap();
 
@@ -646,6 +648,7 @@ async fn invalid_tool_arguments_are_refused_and_the_loop_continues() {
             model_id: "gpt-4.1".into(),
             params: ModelParams::default(),
             use_knowledge: false,
+            preset_id: None,
         })
         .unwrap();
 
@@ -871,6 +874,7 @@ async fn anthropic_context_window_exceeded_tool_call_is_not_executed() {
             model_id: "claude-sonnet-4-5".into(),
             params: ModelParams::default(),
             use_knowledge: false,
+            preset_id: None,
         })
         .unwrap();
 

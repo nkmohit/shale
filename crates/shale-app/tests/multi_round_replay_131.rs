@@ -309,6 +309,7 @@ async fn e2e_openai_multi_round_tool_turn_replays_chronologically_on_next_user_t
             model_id: "gpt-4o".into(),
             params: ModelParams::default(),
             use_knowledge: false,
+            preset_id: None,
         })
         .expect("send turn 1");
 
@@ -366,6 +367,7 @@ async fn e2e_openai_multi_round_tool_turn_replays_chronologically_on_next_user_t
             model_id: "gpt-4o".into(),
             params: ModelParams::default(),
             use_knowledge: false,
+            preset_id: None,
         })
         .expect("send turn 2");
 
@@ -520,6 +522,7 @@ async fn e2e_gemini3_multi_round_persists_thought_signatures_across_turns() {
             model_id: "gemini-3-pro-preview".into(),
             params: ModelParams::default(),
             use_knowledge: false,
+            preset_id: None,
         })
         .expect("send turn 1");
 
@@ -584,6 +587,7 @@ async fn e2e_gemini3_multi_round_persists_thought_signatures_across_turns() {
             model_id: "gemini-3-pro-preview".into(),
             params: ModelParams::default(),
             use_knowledge: false,
+            preset_id: None,
         })
         .expect("send turn 2");
 
@@ -722,6 +726,7 @@ async fn approval_wait_between_tool_rounds_does_not_lower_throughput() {
             model_id: "local-model".into(),
             params: ModelParams::default(),
             use_knowledge: false,
+            preset_id: None,
         })
         .expect("send turn");
 

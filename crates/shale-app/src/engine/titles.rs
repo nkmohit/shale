@@ -3,13 +3,14 @@ use std::time::Duration;
 
 use shale_core::{
     AutoTitleMode, ConversationId, ConversationTree, CoreEvent, FALLBACK_CONVERSATION_TITLE,
-    Message, MessageId, ModelParams, NotificationLevel, ProviderId, ProviderKind, ReasoningEffort,
-    Role, TokenUsage, UsageRecord, UsageSource, truncate_conversation_title,
+    Message, MessageId, ModelParams, NoticeScope, NotificationLevel, ProviderId, ProviderKind,
+    ReasoningEffort, Role, TokenUsage, UsageRecord, UsageSource, truncate_conversation_title,
 };
 use shale_store::repo::TitleOrigin;
 use tokio::sync::oneshot;
 use tokio_util::sync::CancellationToken;
 
+use super::notices::with_notice_scope;
 use super::scheduler::BackgroundTaskKey;
 use super::utility_completion::{UtilityCompletion, run_utility_completion};
 use super::*;
@@ -537,14 +538,17 @@ pub(super) fn dispatch_regenerate_title(
                 conversation_id,
                 load_title_source(Arc::clone(&s), conversation_id),
             );
-            run_title_regeneration(
-                s,
-                conversation_id,
-                provider_id,
-                provider,
-                model_id,
-                source,
-                cancel.token().clone(),
+            with_notice_scope(
+                NoticeScope::Conversation(conversation_id),
+                run_title_regeneration(
+                    s,
+                    conversation_id,
+                    provider_id,
+                    provider,
+                    model_id,
+                    source,
+                    cancel.token().clone(),
+                ),
             )
         },
     ) {

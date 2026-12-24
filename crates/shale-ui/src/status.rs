@@ -817,6 +817,7 @@ mod tests {
         let session_id = session.id;
         let mut state = ShaleUiState::default();
         let _ = state.apply_core_event(CoreEvent::ArenaStarted {
+            window_id: state.window_id,
             session: Box::new(session),
         });
         for column_index in 0..2 {
@@ -850,6 +851,7 @@ mod tests {
         let session_id = session.id;
         let mut state = ShaleUiState::default();
         let _ = state.apply_core_event(CoreEvent::ArenaStarted {
+            window_id: state.window_id,
             session: Box::new(session),
         });
         assert_eq!(draw(&mut state).0, "Arena started: 4 models responding");

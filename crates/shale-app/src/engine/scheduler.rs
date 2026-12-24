@@ -5,11 +5,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use shale_core::{
-    ConversationId, CoreEvent, CostPeriod, ProviderId, ProviderKind, SearchIndexStatus, WindowId,
+    ConversationId, CoreEvent, CostPeriod, NoticeScope, ProviderId, ProviderKind,
+    SearchIndexStatus, WindowId,
 };
 use tokio::sync::{Notify, oneshot};
 use tokio_util::sync::CancellationToken;
 
+use super::notices::with_notice_scope;
 use super::*;
 
 /// Serialization key for non-blocking off-loop command lanes.
@@ -470,9 +472,12 @@ impl EngineState {
         F: Future<Output = T> + Send + 'static,
     {
         let (output_tx, output_rx) = oneshot::channel();
-        self.enqueue_conversation_task(conversation_id, async move {
-            let _ = output_tx.send(fut.await);
-        });
+        self.enqueue_conversation_task(
+            conversation_id,
+            with_notice_scope(NoticeScope::Conversation(conversation_id), async move {
+                let _ = output_tx.send(fut.await);
+            }),
+        );
         output_rx
     }
 

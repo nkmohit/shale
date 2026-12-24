@@ -94,6 +94,7 @@ impl Fixture {
             model_id: "gpt-4.1".into(),
             params: ModelParams::default(),
             use_knowledge: false,
+            preset_id: None,
         });
     }
 

@@ -71,6 +71,7 @@ fn arena_from_here_runs_on_the_branch_and_continue_returns_to_it(cx: &mut TestAp
                 prompt,
                 targets,
                 use_knowledge: false,
+                ..
             },
         ] = sent.as_slice()
         else {
@@ -110,6 +111,7 @@ fn arena_from_here_runs_on_the_branch_and_continue_returns_to_it(cx: &mut TestAp
         view.update(cx, |v, cx| {
             v.apply_core_event(
                 CoreEvent::ArenaStarted {
+                    window_id: v.state().window_id,
                     session: Box::new(session),
                 },
                 window,
@@ -203,7 +205,7 @@ fn column_stop_and_retry_buttons_act_on_one_column(cx: &mut TestAppContext) {
                 sent.as_slice(),
                 [
                     AppCommand::StopArenaColumn { session_id: stopped, column_index: 0 },
-                    AppCommand::RetryArenaColumn { session_id: retried, column_index: 1, target },
+                    AppCommand::RetryArenaColumn { session_id: retried, column_index: 1, target, .. },
                 ] if *stopped == session_id && *retried == session_id && target.model_id == "gpt-4o"
             ),
             "{sent:?}"

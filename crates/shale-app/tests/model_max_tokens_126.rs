@@ -245,6 +245,7 @@ async fn refresh_models_discovered_max_output_propagates_to_send_message_request
                 ..ModelParams::default()
             },
             use_knowledge: false,
+            preset_id: None,
         })
         .unwrap();
 
@@ -273,6 +274,7 @@ async fn refresh_models_discovered_max_output_propagates_to_send_message_request
                 ..ModelParams::default()
             },
             use_knowledge: false,
+            preset_id: None,
         })
         .unwrap();
 

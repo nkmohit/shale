@@ -50,6 +50,7 @@ async fn stop_generation_cancels_mid_stream_cleanly() {
             model_id: MOCK_ARENA_MODELS[0].0.into(),
             params: ModelParams::default(),
             use_knowledge: false,
+            preset_id: None,
         })
         .unwrap();
 
@@ -201,8 +202,10 @@ async fn provider_save_deduplicates_stop_reconciles_stuck_streaming_and_empty_qu
             unsent_draft: None,
             provider: ProviderKind::OpenAiCompatible,
             model_id: model.clone(),
+            params: ModelParams::default(),
             usage: None,
             latency: None,
+            preset_id: None,
         })
         .unwrap();
 
@@ -292,6 +295,7 @@ async fn stop_generation_persists_partial_usage_and_nonzero_tps() {
             model_id: MOCK_ARENA_MODELS[0].0.into(),
             params: ModelParams::default(),
             use_knowledge: false,
+            preset_id: None,
         })
         .unwrap();
 
@@ -423,6 +427,7 @@ async fn stopped_replies_with_unmarked_reasoning_are_timed_from_its_start() {
             model_id: MODEL.into(),
             params: ModelParams::default(),
             use_knowledge: false,
+            preset_id: None,
         })
         .unwrap();
     let (conversation_id, message_id) =
@@ -450,6 +455,7 @@ async fn stopped_replies_with_unmarked_reasoning_are_timed_from_its_start() {
 
     handle
         .send(AppCommand::RunArena {
+            window_id: shale_core::WindowId::new(),
             prompt: "Think, then answer.".into(),
             targets: vec![ArenaTarget::new(kind, MODEL, ModelParams::default())],
         })

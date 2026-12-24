@@ -257,15 +257,37 @@ fn select_provider_config_default_kind_is_deterministic() {
 }
 
 pub(super) fn test_engine_state() -> (Arc<EngineState>, mpsc::UnboundedReceiver<CoreEvent>) {
+    let (state, event_rx, _) = test_engine_state_with_notices();
+    (state, event_rx)
+}
+
+pub(super) fn test_engine_state_with_notices() -> (
+    Arc<EngineState>,
+    mpsc::UnboundedReceiver<CoreEvent>,
+    mpsc::UnboundedReceiver<shale_core::Notice>,
+) {
     let secrets: Arc<dyn SecretStore> = Arc::new(shale_store::MemorySecretStore::new());
     let store = Store::open_in_memory(Arc::clone(&secrets)).expect("in-memory store");
-    test_engine_state_with_store(store, secrets)
+    test_engine_state_with_store_and_notices(store, secrets)
 }
 
 fn test_engine_state_with_store(
     store: Store,
     secrets: Arc<dyn SecretStore>,
 ) -> (Arc<EngineState>, mpsc::UnboundedReceiver<CoreEvent>) {
+    let (state, event_rx, _) = test_engine_state_with_store_and_notices(store, secrets);
+    (state, event_rx)
+}
+
+fn test_engine_state_with_store_and_notices(
+    store: Store,
+    secrets: Arc<dyn SecretStore>,
+) -> (
+    Arc<EngineState>,
+    mpsc::UnboundedReceiver<CoreEvent>,
+    mpsc::UnboundedReceiver<shale_core::Notice>,
+) {
+    let (notice_tx, notice_rx) = mpsc::unbounded_channel();
     let store = Arc::new(store);
     let (event_tx, event_rx) = mpsc::unbounded_channel();
     let state = Arc::new(EngineState {
@@ -274,6 +296,7 @@ fn test_engine_state_with_store(
         mcp: Arc::new(McpManager::new()),
         event_tx,
         event_broadcaster: LazyEventBroadcaster::default(),
+        notice_tx,
         config: EngineConfig::default(),
         shutdown: CancellationToken::new(),
         streams: Mutex::new(StreamRegistry::new()),
@@ -317,7 +340,7 @@ fn test_engine_state_with_store(
         unsaved_knowledge_exclusions: Mutex::new(HashSet::new()),
         knowledge_folders_being_removed: Mutex::new(HashSet::new()),
     });
-    (state, event_rx)
+    (state, event_rx, notice_rx)
 }
 
 #[tokio::test]
@@ -1141,7 +1164,7 @@ async fn a_message_sent_during_a_deletion_replies_to_the_surviving_branch() {
             model_id: "mock-model".into(),
             params: ModelParams::default(),
             use_knowledge: false,
-            tool_scope: sending.request_tool_scope(),
+            tool_scope: sending.request_tool_scope(None),
         };
         handle_send_message(&sending, request).await;
     });
@@ -3283,7 +3306,7 @@ async fn assert_next_send_keeps_reply(
             model_id: "mock-model".into(),
             params: ModelParams::default(),
             use_knowledge: false,
-            tool_scope: state.request_tool_scope(),
+            tool_scope: state.request_tool_scope(None),
         },
     )
     .await;
@@ -3346,9 +3369,10 @@ async fn failed_selection_and_promotion_name_the_conversation_and_window() {
             unsent_draft: None,
             provider: ProviderKind::OpenAi,
             model_id: "gpt-4.1".into(),
+            params: ModelParams::default(),
             usage: None,
             latency: None,
-            tool_scope: state.request_tool_scope(),
+            tool_scope: state.request_tool_scope(None),
         },
     )
     .await;
@@ -4143,12 +4167,13 @@ async fn silent_server_ends_chat_arena_and_quick_ask_at_the_preferred_header_dea
             model_id: "local".into(),
             params: ModelParams::default(),
             use_knowledge: false,
-            tool_scope: state.request_tool_scope(),
+            tool_scope: state.request_tool_scope(None),
         },
     )
     .await;
     super::arena::handle_run_arena(
         &state,
+        shale_core::WindowId::new(),
         "ping".into(),
         vec![shale_core::ArenaTarget {
             provider_id: Some(cfg.id),

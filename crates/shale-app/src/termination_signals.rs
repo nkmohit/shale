@@ -528,6 +528,7 @@ mod tests {
                     model_id: MOCK_ARENA_MODELS[0].0.into(),
                     params: ModelParams::default(),
                     use_knowledge: false,
+                    preset_id: None,
                 })
                 .expect("send message");
             }

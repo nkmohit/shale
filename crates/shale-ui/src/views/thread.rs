@@ -1229,6 +1229,7 @@ fn render_message_row(
                                 model_id: this.state.active_model_id.clone(),
                                 params: this.state.model_params.clone(),
                                 use_knowledge,
+                                preset_id: this.state.active_preset_id,
                             };
                             this.request_paid_command(
                                 PaidAction::Regenerate,
@@ -1311,6 +1312,7 @@ fn render_message_row(
                                     provider_id,
                                     params: this.state.model_params.clone(),
                                     use_knowledge,
+                                    preset_id: this.state.active_preset_id,
                                 };
                                 this.request_paid_command(
                                     PaidAction::Continue,

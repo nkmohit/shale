@@ -139,6 +139,7 @@ async fn single_conversation_turns_and_mutations_emit_incremental_sidebar_and_co
             model_id: "gpt-4o".into(),
             params: ModelParams::default(),
             use_knowledge: false,
+            preset_id: None,
         })
         .unwrap();
 

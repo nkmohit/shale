@@ -94,6 +94,7 @@ impl Workspace {
                 model_id: "scope-model".into(),
                 params: ModelParams::default(),
                 use_knowledge: true,
+                preset_id: None,
             })
             .unwrap();
     }

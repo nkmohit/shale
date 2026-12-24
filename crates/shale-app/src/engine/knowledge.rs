@@ -1009,7 +1009,7 @@ async fn run_knowledge_index(job: KnowledgeIndexJob, kind: IndexRunKind) {
                 runtime.block_on(blocking_job.state.emit_knowledge_folders_updated());
             }
         };
-        store.index_knowledge_folder_with_control(
+        let result = store.index_knowledge_folder_with_control(
             &blocking_job.folder_id,
             embedder_ref,
             &IndexControl {
@@ -1018,15 +1018,17 @@ async fn run_knowledge_index(job: KnowledgeIndexJob, kind: IndexRunKind) {
                 on_commit: &on_commit,
                 accept_missing_files: kind == IndexRunKind::AsIs,
             },
-        )
+        );
+        let folder = store.get_knowledge_folder(&blocking_job.folder_id);
+        (result, folder.ok().map(|folder| folder.name))
     })
     .await;
 
-    let (result, ended_by_itself) = match res {
-        Ok(outcome) => (outcome.map_err(|err| err.to_string()), true),
+    let (result, folder_name, ended_by_itself) = match res {
+        Ok((outcome, name)) => (outcome.map_err(|err| err.to_string()), name, true),
         Err(err) => {
             tracing::error!(error = %err, "knowledge folder index panicked");
-            (Err("indexing stopped unexpectedly".into()), false)
+            (Err("indexing stopped unexpectedly".into()), None, false)
         }
     };
 
@@ -1040,6 +1042,7 @@ async fn run_knowledge_index(job: KnowledgeIndexJob, kind: IndexRunKind) {
         match result {
             Ok(stats) => state.emit(CoreEvent::KnowledgeFolderIndexed {
                 folder_id: job.folder_id.clone(),
+                folder_name,
                 files_indexed: stats.files_indexed,
                 chunks_indexed: stats.chunks_written,
                 semantic_chunks_embedded: stats.semantic_chunks_embedded,
