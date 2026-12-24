@@ -114,6 +114,7 @@ pub(super) fn parse_chatbox(
             created_at,
             updated_at,
             body: ParsedBody::Linear(parsed_msgs),
+            warnings: Vec::new(),
         });
     }
 

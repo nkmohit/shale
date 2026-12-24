@@ -6,6 +6,7 @@ use chrono::Utc;
 use rusqlite::OptionalExtension;
 use shale_core::{ConversationId, ConversationTree, Message, MessageId, MessageStatus};
 
+use crate::embedded_document::conversation_warning;
 use crate::error::StoreResult;
 use crate::export::redact_private_details;
 use crate::repo::{
@@ -55,18 +56,24 @@ impl PersistNotes {
 
 /// Conversation title for a warning, shortened because a file can hold any length.
 pub(crate) fn quoted_title(full_title: &str) -> String {
-    const MAX_TITLE_CHARS: usize = 60;
-    let mut title: String = full_title.chars().take(MAX_TITLE_CHARS).collect();
-    if full_title.chars().nth(MAX_TITLE_CHARS).is_some() {
-        title.push('…');
+    format!("\"{}\"", shortened(full_title))
+}
+
+/// Text from the file for a warning, cut after its first characters.
+pub(super) fn shortened(text: &str) -> String {
+    const MAX_CHARS: usize = 60;
+    let mut short: String = text.chars().take(MAX_CHARS).collect();
+    if short.len() < text.len() {
+        short.push('…');
     }
-    format!("\"{title}\"")
+    short
 }
 
 pub(super) fn persist_tree_tx(
     tx: &rusqlite::Transaction<'_>,
     format: ImportSourceFormat,
     mut tree: ConversationTree,
+    warnings: Vec<String>,
     skip_existing: bool,
     report: &mut ImportReport,
     notes: &mut PersistNotes,
@@ -131,6 +138,9 @@ pub(super) fn persist_tree_tx(
         insert_message_without_spend_tx(tx, &redact_private_details(msg))?;
     }
 
+    for warning in warnings {
+        report.push_warning(conversation_warning(format.display_name(), &conv, &warning));
+    }
     report.conversations_imported += 1;
     report.messages_imported += messages.len() as u64;
     notes.cancelled += cancelled.len() as u64;

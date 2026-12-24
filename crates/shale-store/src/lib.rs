@@ -12,6 +12,7 @@
 
 pub mod backup;
 pub mod db;
+mod embedded_document;
 pub mod error;
 pub mod export;
 mod fts_text;

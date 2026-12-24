@@ -129,6 +129,10 @@ pub(super) struct ParsedConversation {
     pub(super) created_at: Option<DateTime<Utc>>,
     pub(super) updated_at: Option<DateTime<Utc>>,
     pub(super) body: ParsedBody,
+    /// Content that could not be kept in full, without naming the chat: its final
+    /// title and ID are added when it is stored. Not reported when the chat exists
+    /// already, so a repeated import does not repeat old warnings.
+    pub(super) warnings: Vec<String>,
 }
 
 pub(super) enum ParsedBody {
@@ -403,20 +407,36 @@ pub(super) fn extract_str(obj: &serde_json::Map<String, Value>, keys: &[&str]) -
     None
 }
 
+/// Longest model name kept. It is stored with every reply, so a crafted long one
+/// would be multiplied by the number of messages.
+pub(crate) const MAX_MODEL_NAME_BYTES: usize = 256;
+
 pub(super) fn extract_model_name(val: Option<&Value>) -> Option<String> {
-    match val? {
+    let name = match val? {
         Value::String(s) => {
             let trimmed = s.trim();
             (!trimmed.is_empty()).then(|| trimmed.to_owned())
         }
         Value::Object(o) => extract_str(o, &["id", "model", "name", "slug"]),
         _ => None,
-    }
+    };
+    name.filter(|name| name.len() <= MAX_MODEL_NAME_BYTES)
 }
 
 /// Extracts text and optional reasoning from either a plain string or an array
 /// of structured content blocks (`text`, `main_text`, `thinking`, `reasoning`).
 pub(super) fn extract_content_and_reasoning(value: Option<&Value>) -> (String, Option<String>) {
+    extract_content_blocks(value, "\n", |_| None)
+}
+
+/// Like [`extract_content_and_reasoning`], joining text blocks with `separator`
+/// and offering every block of an unknown type to `render_other`, whose text is
+/// inserted at the position of that block.
+pub(super) fn extract_content_blocks(
+    value: Option<&Value>,
+    separator: &str,
+    mut render_other: impl FnMut(&serde_json::Map<String, Value>) -> Option<String>,
+) -> (String, Option<String>) {
     let Some(val) = value else {
         return (String::new(), None);
     };
@@ -459,7 +479,7 @@ pub(super) fn extract_content_and_reasoning(value: Option<&Value>) -> (String, O
                             "image" | "image_url" => {
                                 text_parts.push("*[image omitted]*".to_owned());
                             }
-                            _ => {}
+                            _ => text_parts.extend(render_other(obj)),
                         }
                     }
                     _ => {}
@@ -470,7 +490,7 @@ pub(super) fn extract_content_and_reasoning(value: Option<&Value>) -> (String, O
             } else {
                 Some(reasoning_parts.join("\n\n"))
             };
-            (text_parts.join("\n"), reasoning)
+            (text_parts.join(separator), reasoning)
         }
         Value::Object(obj) => {
             let text = obj

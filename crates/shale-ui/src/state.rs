@@ -8561,7 +8561,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
         mime_type: "text/markdown".into(),
         kind: AttachmentKind::File,
         size_bytes: 14_540,
-        path: None,
+        path: Some("docs/shale_architecture.md".into()),
         data_base64: None,
     }];
 

@@ -4,7 +4,7 @@ use gpui_kit::TestSupportExt as _;
 use gpui_kit::base::TestTextExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, Textarea};
-use gpui_kit::component::scroll::ScrollableElement as _;
+use gpui_kit::component::scroll::{ScrollableElement as _, Scrollbar};
 use gpui_kit::component::switch::Switch;
 use gpui_kit::component::tag::Tag;
 use gpui_kit::component::{
@@ -12,8 +12,9 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    ClickEvent, Context, FontWeight, Hsla, InteractiveElement as _, IntoElement,
-    ParentElement as _, Pixels, SharedString, Styled as _, Window, div, prelude::*, px, relative,
+    AnyElement, ClickEvent, Context, FontWeight, Hsla, InteractiveElement as _, IntoElement,
+    ListAlignment, ListState, ParentElement as _, Pixels, SharedString, Styled as _, Window, div,
+    list, prelude::*, px, relative,
 };
 use shale_core::{
     AppCommand, CostPeriod, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, ExportFormat, ExternalAppKind,
@@ -32,6 +33,9 @@ use crate::theme::{
     provider_dot_color, tabular_mono_features,
 };
 use crate::views::{McpFormTransport, REASONING_LEVEL_HINT, ShaleRootView, keyed_focus_handle};
+
+/// Import warnings shown at full height. Longer lists scroll inside the import card.
+const MAX_UNSCROLLED_IMPORT_WARNINGS: usize = 5;
 
 impl ShaleRootView {
     pub(crate) fn render_settings(
@@ -4992,6 +4996,97 @@ impl ShaleRootView {
             })
     }
 
+    /// Lists every warning of the last import, or nothing when there was none.
+    ///
+    /// An import can produce thousands of warnings, so a long list is virtualized.
+    fn render_import_warnings(
+        &self,
+        p: ShalePalette,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Option<AnyElement> {
+        let warnings = &self.state.last_import_summary.as_ref()?.warnings;
+        if warnings.is_empty() {
+            return None;
+        }
+
+        let rows = if warnings.len() <= MAX_UNSCROLLED_IMPORT_WARNINGS {
+            v_flex()
+                .children(
+                    warnings
+                        .iter()
+                        .enumerate()
+                        .map(|(index, warning)| import_warning_row(index, warning)),
+                )
+                .into_any_element()
+        } else {
+            let count = warnings.len();
+            // The count is part of the key, so the state always has the right length.
+            let list_state = window
+                .use_keyed_state(("settings-import-warnings-list", count), cx, |_, _| {
+                    // One scroll event can move at most by the rows measured ahead.
+                    ListState::new(count, ListAlignment::Top, px(1000.))
+                })
+                .read(cx)
+                .clone();
+            let view = cx.entity();
+            div()
+                .id("settings-import-warnings-scroll")
+                .test_support()
+                .relative()
+                .w_full()
+                .h(px(160.))
+                .overflow_hidden()
+                // Otherwise the settings page scrolls together with the list.
+                .on_scroll(|_, _, cx| cx.stop_propagation())
+                .child(
+                    list(list_state.clone(), move |index, _, cx| {
+                        view.read(cx)
+                            .state
+                            .last_import_summary
+                            .as_ref()
+                            .and_then(|summary| summary.warnings.get(index))
+                            .map_or_else(
+                                || div().into_any_element(),
+                                |warning| import_warning_row(index, warning),
+                            )
+                    })
+                    .size_full(),
+                )
+                .child(
+                    div().absolute().inset_0().child(
+                        Scrollbar::vertical(&list_state)
+                            .id("settings-import-warnings-scrollbar")
+                            .viewport_from_layout(),
+                    ),
+                )
+                .into_any_element()
+        };
+
+        Some(
+            v_flex()
+                .id("settings-import-warnings")
+                .test_support()
+                .aria_label("Import warnings")
+                .px(px(10.))
+                .py(px(6.))
+                .gap(px(4.))
+                .rounded(px(6.))
+                .bg(p.warning.opacity(0.12))
+                .border_1()
+                .border_color(p.warning.opacity(0.4))
+                .text_size(px(11.5))
+                .text_color(p.foreground)
+                .child(
+                    div()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child("Notes on this import"),
+                )
+                .child(rows)
+                .into_any_element(),
+        )
+    }
+
     fn render_settings_data(
         &self,
         window: &mut Window,
@@ -5351,7 +5446,12 @@ impl ShaleRootView {
             row
         };
 
-        let last_import = self.state.last_import_summary.clone();
+        let last_import = self
+            .state
+            .last_import_summary
+            .as_ref()
+            .map(import_summary_text);
+        let import_warnings = self.render_import_warnings(p, window, cx);
         let import_card = v_flex()
             .id("settings-universal-import-card")
             .test_support()
@@ -5411,12 +5511,12 @@ impl ShaleRootView {
                             })),
                     ),
             )
-            .when_some(last_import, |this, summary| {
+            .when_some(last_import, |this, summary_text| {
                 this.child(
                     div()
                         .id("settings-import-summary")
                         .test_support()
-                        .aria_label(import_summary_text(&summary))
+                        .aria_label(summary_text.clone())
                         .px(px(10.))
                         .py(px(6.))
                         .rounded(px(6.))
@@ -5426,8 +5526,9 @@ impl ShaleRootView {
                         .text_size(px(11.5))
                         .font_family(mono.clone())
                         .text_color(p.success)
-                        .child(import_summary_text(&summary)),
+                        .child(summary_text),
                 )
+                .children(import_warnings)
             });
 
         // 3. External IDE & App Config Import
@@ -5770,6 +5871,21 @@ impl ShaleRootView {
     }
 }
 
+fn import_warning_row(index: usize, warning: &str) -> AnyElement {
+    div()
+        .id(SharedString::from(format!(
+            "settings-import-warning-{index}"
+        )))
+        .test_support()
+        .aria_label(warning.to_owned())
+        .w_full()
+        .py(px(2.))
+        // Leaves room for the scrollbar.
+        .pr(px(12.))
+        .child(warning.to_owned())
+        .into_any_element()
+}
+
 fn import_summary_text(summary: &shale_core::ImportSummary) -> String {
     let mut text = format!(
         "Imported {} chats ({} messages) from {}",
@@ -5783,10 +5899,6 @@ fn import_summary_text(summary: &shale_core::ImportSummary) -> String {
     }
     if summary.skipped > 0 {
         text.push_str(&format!(", skipped {}", summary.skipped));
-    }
-    if let Some(details) = summary.details() {
-        text.push('\n');
-        text.push_str(&details);
     }
     text
 }
@@ -6063,7 +6175,7 @@ mod import_summary_tests {
     use super::import_summary_text;
 
     #[test]
-    fn import_summary_says_why_entries_were_skipped() {
+    fn import_summary_leaves_the_reasons_to_the_warning_list() {
         let mut summary = shale_core::ImportSummary {
             format: "Shale JSON".into(),
             conversations_imported: 0,
@@ -6075,12 +6187,16 @@ mod import_summary_tests {
         };
         assert_eq!(
             import_summary_text(&summary),
-            "Imported 0 chats (0 messages) from Shale JSON, skipped 1\n\
-             • skipped chat \"A\": its message ids are used"
+            "Imported 0 chats (0 messages) from Shale JSON, skipped 1"
+        );
+        // The notification has no list, so it names the first reasons.
+        assert_eq!(
+            summary.details().as_deref(),
+            Some("• skipped chat \"A\": its message ids are used")
         );
 
         summary.warnings = vec!["é".repeat(500); 6];
-        let text = import_summary_text(&summary);
+        let text = summary.details().unwrap();
         assert!(text.ends_with("• and 2 more"));
         assert!(text.chars().count() < 1_100);
     }

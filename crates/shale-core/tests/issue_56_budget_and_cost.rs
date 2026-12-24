@@ -57,7 +57,7 @@ fn estimate_next_turn_budget_does_not_double_count_history_and_flags_small_windo
         mime_type: "text/markdown".into(),
         kind: AttachmentKind::File,
         size_bytes: 16_000,
-        path: None,
+        path: Some("design.md".into()),
         data_base64: None,
     };
     let draft = "Summarize our remaining milestones for this release.";

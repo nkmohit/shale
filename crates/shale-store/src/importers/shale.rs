@@ -27,6 +27,7 @@ pub(super) fn parse_shale_json(
                     created_at: Some(tree.conversation().created_at),
                     updated_at: Some(tree.conversation().updated_at),
                     body: ParsedBody::NativeTree(tree),
+                    warnings: Vec::new(),
                 }),
                 Err(err) => {
                     report.skipped += 1;
@@ -54,6 +55,7 @@ pub(super) fn parse_shale_json(
             created_at: Some(tree.conversation().created_at),
             updated_at: Some(tree.conversation().updated_at),
             body: ParsedBody::NativeTree(tree),
+            warnings: Vec::new(),
         }])
     }
 }

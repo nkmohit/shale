@@ -855,6 +855,71 @@ fn reload_after_import_keeps_the_edit_the_draft_and_a_pending_click(cx: &mut Tes
 }
 
 #[gpui_kit::test]
+fn chatgpt_import_card_lists_every_warning_and_scrolls_long_lists(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Data;
+    // Tall enough to show the whole import card, so the pointer can reach the list.
+    let (handle, view, _commands) = mount_window_with_size(cx, state, size(px(1440.), px(2400.)));
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let import_with_warnings =
+            |count: usize, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
+                let warnings: Vec<String> = (0..count)
+                    .map(|n| format!("chat {n} lost a file"))
+                    .collect();
+                let summary: shale_core::ImportSummary = serde_json::from_value(json!({
+                    "format": "ChatGPT",
+                    "conversations_imported": 1,
+                    "messages_imported": 2,
+                    "skipped": 0,
+                    "warnings": warnings,
+                }))
+                .unwrap();
+                view.update(cx, |v, cx| {
+                    v.apply_core_event(CoreEvent::ImportCompleted { summary }, window, cx);
+                });
+                window.render_frame(cx);
+            };
+
+        import_with_warnings(0, window, cx);
+        assert!(window.try_find("settings-import-summary").is_some());
+        assert!(window.try_find("settings-import-warnings").is_none());
+
+        // A short list is shown in full.
+        import_with_warnings(2, window, cx);
+        assert!(window.try_find("settings-import-warnings-scroll").is_none());
+        assert_eq!(
+            window
+                .find("settings-import-warning-1")
+                .label()
+                .unwrap_or_default(),
+            "chat 1 lost a file"
+        );
+
+        // A long list draws only the visible rows, and scrolling reaches the last one.
+        import_with_warnings(300, window, cx);
+        assert!(window.try_find("settings-import-warning-0").is_some());
+        assert!(window.try_find("settings-import-warning-299").is_none());
+        for _ in 0..20 {
+            window.scroll(
+                "settings-import-warnings-scroll",
+                gpui_kit::ScrollDelta::Pixels(point(px(0.), px(-5000.))),
+                cx,
+            );
+        }
+        assert_eq!(
+            window
+                .find("settings-import-warning-299")
+                .label()
+                .unwrap_or_default(),
+            "chat 299 lost a file"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn settings_general_update_available_banner_and_error_status(cx: &mut TestAppContext) {
     let mut state = demo_showcase_state();
     state.mode = AppMode::Settings;

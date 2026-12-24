@@ -601,7 +601,7 @@ fn token_estimator_accuracy_code_prose_unicode_and_context_budget() {
         mime_type: "image/png".into(),
         kind: AttachmentKind::Image,
         size_bytes: 120_000,
-        path: None,
+        path: Some("diagram.png".into()),
         data_base64: None,
     });
     let mut m2 = Message::assistant(

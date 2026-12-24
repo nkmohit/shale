@@ -59,7 +59,7 @@ pub(crate) use markdown::update_fence_state;
 use materialize::materialize_conversation;
 use openwebui::parse_open_webui;
 pub(crate) use persist::quoted_title;
-use persist::{PersistNotes, persist_tree_tx};
+use persist::{PersistNotes, persist_tree_tx, shortened};
 use shale::parse_shale_json;
 
 pub use detect::detect_import_format;
@@ -329,7 +329,9 @@ fn stream_chatgpt_files(
             report.set_chatgpt_totals(totals);
             progress(&report);
         }
-        StreamEvent::SkippedInvalid(reason) => report.push_warning(reason),
+        StreamEvent::SkippedInvalid(text) | StreamEvent::Warning(text) => {
+            report.push_warning(text);
+        }
     });
     let (totals, error) = match result {
         Ok(totals) => (totals, None),
@@ -493,13 +495,11 @@ fn import_directory(
                 options.skip_existing,
                 max_messages,
                 combined.messages_imported,
+                &mut |warning| combined.push_warning(warning),
             )?;
             combined.conversations_imported += part.imported_conversations;
             combined.messages_imported += part.imported_messages;
             combined.skipped += part.skipped;
-            for w in part.warnings {
-                combined.push_warning(w);
-            }
         }
         Ok(combined)
     })?;
@@ -553,14 +553,18 @@ fn import_bytes(
 
     if format == ImportSourceFormat::ChatGpt {
         let report = store.with_tx(|tx| {
-            let part = import_chatgpt_in_tx(tx, bytes, options.skip_existing, max_messages, 0)?;
             let mut report = ImportReport::new(ImportSourceFormat::ChatGpt);
+            let part = import_chatgpt_in_tx(
+                tx,
+                bytes,
+                options.skip_existing,
+                max_messages,
+                0,
+                &mut |warning| report.push_warning(warning),
+            )?;
             report.conversations_imported = part.imported_conversations;
             report.messages_imported = part.imported_messages;
             report.skipped = part.skipped;
-            for w in part.warnings {
-                report.push_warning(w);
-            }
             Ok(report)
         })?;
         if report.messages_imported > 0 && options.optimize_fts {
@@ -591,14 +595,28 @@ fn import_bytes(
     // while they are saved.
     drop(raw_bytes);
 
-    let mut trees: Vec<ConversationTree> = Vec::with_capacity(parsed_conversations.len());
+    let mut trees: Vec<(ConversationTree, Vec<String>)> =
+        Vec::with_capacity(parsed_conversations.len());
     let mut cumulative_messages: usize = 0;
 
-    for parsed in parsed_conversations {
+    for mut parsed in parsed_conversations {
+        let warnings = std::mem::take(&mut parsed.warnings);
+        // Both come from the file, which can hold any length.
+        let exported_name = format!(
+            "{} (id {})",
+            quoted_title(parsed.title.as_deref().unwrap_or("Untitled")),
+            shortened(parsed.source_id.as_deref().unwrap_or("unknown"))
+        );
         let tree = match materialize_conversation(format, parsed, &mut report) {
             Some(tree) => tree,
             None => {
                 report.skipped += 1;
+                // Nothing was stored, so the export's own title and ID have to do.
+                for warning in warnings {
+                    report.push_warning(format!(
+                        "skipped {format} conversation {exported_name}: {warning}"
+                    ));
+                }
                 continue;
             }
         };
@@ -608,7 +626,7 @@ fn import_bytes(
                 "import exceeds maximum allowed message count of {max_messages}"
             )));
         }
-        trees.push(tree);
+        trees.push((tree, warnings));
     }
 
     const IMPORT_TX_BATCH_CONVERSATIONS: usize = 32;
@@ -622,9 +640,9 @@ fn import_bytes(
     while iter.peek().is_some() {
         let mut batch = Vec::new();
         let mut batch_messages = 0usize;
-        for tree in iter.by_ref() {
+        for (tree, warnings) in iter.by_ref() {
             batch_messages = batch_messages.saturating_add(tree.len());
-            batch.push(tree);
+            batch.push((tree, warnings));
             if !single_transaction
                 && (batch.len() >= IMPORT_TX_BATCH_CONVERSATIONS
                     || batch_messages >= IMPORT_TX_BATCH_MESSAGES)
@@ -633,11 +651,12 @@ fn import_bytes(
             }
         }
         store.with_tx(|tx| {
-            for tree in batch {
+            for (tree, warnings) in batch {
                 persist_tree_tx(
                     tx,
                     format,
                     tree,
+                    warnings,
                     options.skip_existing,
                     &mut report,
                     &mut notes,
