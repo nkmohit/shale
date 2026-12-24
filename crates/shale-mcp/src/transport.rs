@@ -408,6 +408,12 @@ pub trait Transport: Send + Sync + 'static {
     /// Gracefully terminates the connection. Idempotent.
     async fn shutdown(&self);
 
+    /// Removes this connection's configured credentials from `text`, which may
+    /// quote server output, before it is logged or shown.
+    fn scrub(&self, text: &str) -> String {
+        text.to_owned()
+    }
+
     /// Recent diagnostic output (e.g. the stderr tail of a subprocess).
     fn diagnostics(&self) -> Vec<String> {
         Vec::new()

@@ -21,6 +21,7 @@ pub mod markdown;
 pub mod math;
 pub mod mcp;
 pub mod mcp_context;
+pub mod mcp_credentials;
 pub mod mention;
 pub mod mermaid;
 pub mod preset;

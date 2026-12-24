@@ -16,7 +16,8 @@ use reqwest::dns::Resolve;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use reqwest::{Client, RequestBuilder, Response, StatusCode, Url, redirect};
 use serde_json::Value;
-use shale_core::mcp::strip_redacted_query;
+use shale_core::mcp::{redact_url, strip_redacted_query};
+use shale_core::mcp_credentials::url_path_credentials;
 use shale_net::{
     DnsProxyGuard, PreflightError, ProxyCheck, SystemDnsResolver, SystemProxySnapshot,
     authority_has_at, has_control_chars, is_blocked_host, is_loopback_host, proxy_host,
@@ -26,6 +27,7 @@ use tokio::sync::{oneshot, watch};
 use crate::error::{McpError, McpResult};
 use crate::http_stream::ServerStreamSlot;
 use crate::jsonrpc::{self, Incoming, RequestId};
+use crate::redact::{SecretScrubber, scrubbed_preview};
 use crate::transport::{MAX_MESSAGE_BYTES, Transport, TransportEventSender};
 
 pub use shale_net::{DnsPolicy, ValidatingDnsResolver, is_blocked_ip};
@@ -40,6 +42,7 @@ const ABANDONED_INITIALIZE_TIMEOUT: Duration = Duration::from_secs(10);
 const NOTIFY_TIMEOUT: Duration = Duration::from_secs(5);
 const SERVER_REPLY_TIMEOUT: Duration = Duration::from_secs(3);
 const ERROR_BODY_SNIPPET: usize = 512;
+const ERROR_BODY_READ_LIMIT: usize = 16 * 1024;
 
 /// Maximum number of server-initiated JSON-RPC requests answered per HTTP
 /// response stream or batch to prevent reply amplification.
@@ -284,18 +287,15 @@ pub struct HttpTransport {
     server_stream: Mutex<ServerStreamSlot>,
     /// Turns `true` once, on shutdown. Everything that reconnects stops then.
     pub(crate) closed: watch::Sender<bool>,
+    scrubber: SecretScrubber,
 }
 
 impl fmt::Debug for HttpTransport {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let mut safe_url = self.url.clone();
-        if safe_url.query().is_some() {
-            safe_url.set_query(Some("[REDACTED]"));
-        }
         let header_names: Vec<&str> = self.base_headers.keys().map(HeaderName::as_str).collect();
         let state = lock(&self.state);
         f.debug_struct("HttpTransport")
-            .field("url", &safe_url.as_str())
+            .field("url", &redact_url(self.url.as_str()))
             .field("header_names", &header_names)
             .field("has_session_id", &state.session_id.is_some())
             .field("protocol_version", &state.protocol_version)
@@ -419,6 +419,20 @@ impl HttpTransport {
             value.set_sensitive(true);
             base_headers.insert(name, value);
         }
+        // Error bodies and server log notifications may echo any of these.
+        let raw_query_values = url
+            .query()
+            .into_iter()
+            .flat_map(|query| query.split('&'))
+            .map(|pair| pair.split_once('=').map_or(pair, |(_, value)| value));
+        let scrubber = SecretScrubber::new(
+            headers
+                .values()
+                .cloned()
+                .chain(url_path_credentials(trimmed))
+                .chain(raw_query_values.map(str::to_owned))
+                .chain(url.query_pairs().map(|(_, value)| value.into_owned())),
+        );
         // Plain `http://` was limited to loopback hosts above, so it always gets
         // the loopback-only policy. Any other host may resolve to a LAN or public
         // address but not to loopback, which would let a remote name rebind to a
@@ -458,6 +472,7 @@ impl HttpTransport {
             events,
             server_stream: Mutex::new(ServerStreamSlot::default()),
             closed: watch::Sender::new(false),
+            scrubber,
         })
     }
 
@@ -493,28 +508,6 @@ impl HttpTransport {
 
     pub(crate) fn handshake_incomplete(&self) -> bool {
         lock(&self.state).handshake_incomplete
-    }
-
-    fn scrub_secrets(&self, text: &str) -> String {
-        let mut out = text.to_owned();
-        for value in self.base_headers.values() {
-            if let Ok(raw) = value.to_str() {
-                let raw = raw.trim();
-                if raw.len() >= 4 {
-                    out = out.replace(raw, "[REDACTED]");
-                }
-                if let Some(token) = raw
-                    .strip_prefix("Bearer ")
-                    .or_else(|| raw.strip_prefix("bearer "))
-                {
-                    let token = token.trim();
-                    if token.len() >= 4 {
-                        out = out.replace(token, "[REDACTED]");
-                    }
-                }
-            }
-        }
-        out
     }
 
     pub(crate) fn decorate(&self, builder: RequestBuilder, with_session: bool) -> RequestBuilder {
@@ -616,7 +609,9 @@ impl HttpTransport {
             StatusCode::NOT_FOUND if had_session => Err(McpError::SessionExpired),
             StatusCode::UNAUTHORIZED => Err(McpError::Unauthorized),
             _ => {
-                let snippet = self.scrub_secrets(&read_snippet(response).await);
+                let body = read_error_body(response).await;
+                let snippet =
+                    scrubbed_preview(&body, ERROR_BODY_SNIPPET, |text| self.scrubber.scrub(text));
                 Err(McpError::HttpStatus {
                     status: status.as_u16(),
                     body: snippet,
@@ -848,21 +843,27 @@ impl Drop for OpenedSession {
     }
 }
 
-async fn read_snippet(response: Response) -> String {
+/// Reads the start of an error body. More is read than is shown so that the
+/// caller can scrub credentials before cutting the text to its final size.
+async fn read_error_body(response: Response) -> String {
     let mut body = Vec::new();
     let mut stream = response.bytes_stream();
     while let Some(Ok(chunk)) = stream.next().await {
         body.extend_from_slice(&chunk);
-        if body.len() >= ERROR_BODY_SNIPPET {
+        if body.len() >= ERROR_BODY_READ_LIMIT {
             break;
         }
     }
-    body.truncate(ERROR_BODY_SNIPPET);
+    body.truncate(ERROR_BODY_READ_LIMIT);
     String::from_utf8_lossy(&body).trim().to_owned()
 }
 
 #[async_trait]
 impl Transport for HttpTransport {
+    fn scrub(&self, text: &str) -> String {
+        self.scrubber.scrub(text)
+    }
+
     async fn request(&self, id: u64, method: &str, params: Option<Value>) -> McpResult<Value> {
         if *self.closed.borrow() {
             return Err(McpError::NotConnected("disconnected".into()));

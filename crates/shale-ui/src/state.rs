@@ -8681,6 +8681,15 @@ impl ShaleUiState {
                     late_keychain_note!()
                 )
             }
+            (true, McpSecretsForm::EditOtherServer) => {
+                concat!(
+                    "Secrets saved for the previous server are not used for another one: enter each value again or remove its row. OS keychain is unavailable. Values you enter now are masked and kept in volatile memory for this session only (cleared on restart); never written to SQLite. ",
+                    late_keychain_note!()
+                )
+            }
+            (false, McpSecretsForm::EditOtherServer) => {
+                "Secrets saved for the previous server are not used for another one: enter each value again or remove its row. Values are masked and stored in the OS keychain; never written to SQLite."
+            }
             (false, McpSecretsForm::Add) => {
                 "Values are masked and stored in the OS keychain; never written to SQLite."
             }
@@ -8742,6 +8751,9 @@ pub enum McpSecretsForm {
     /// Edits a server and changes between Stdio and HTTP. Environment variables
     /// and headers are stored separately, so no saved value is kept.
     EditOtherTransport,
+    /// Edits a server and changes its address, command or package. Saved values
+    /// are not sent to another recipient, so they have to be entered again.
+    EditOtherServer,
 }
 
 /// What saving a blank value in an MCP secret row means.
@@ -8752,7 +8764,7 @@ pub enum McpBlankValue {
     /// The secret already saved for that key is kept.
     KeepsSaved,
     /// The row came from a saved server, but its secret will not be kept, because
-    /// the transport or the name of the row was changed.
+    /// the transport, the server or the name of the row was changed.
     NotCarriedOver,
 }
 
@@ -11000,6 +11012,7 @@ mod tests {
             state.mcp_secrets_help(McpSecretsForm::Add),
             state.mcp_secrets_help(McpSecretsForm::Edit),
             state.mcp_secrets_help(McpSecretsForm::EditOtherTransport),
+            state.mcp_secrets_help(McpSecretsForm::EditOtherServer),
             state.mcp_import_description(),
             state.data_external_config_description(),
         ] {

@@ -1249,7 +1249,7 @@ impl ShaleRootView {
             McpFormTransport::Stdio => "Add variable",
             McpFormTransport::Http => "Add header",
         };
-        let secrets_help = self.state.mcp_secrets_help(self.mcp_secrets_form());
+        let secrets_help = self.state.mcp_secrets_help(self.mcp_secrets_form(cx));
 
         let mut secret_rows_col = v_flex()
             .id("settings-mcp-secrets-list")

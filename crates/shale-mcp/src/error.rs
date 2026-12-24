@@ -126,6 +126,46 @@ impl FailureKind {
 }
 
 impl McpError {
+    /// Passes every text that can quote the server through `scrub`.
+    pub(crate) fn scrubbed(self, scrub: impl Fn(&str) -> String) -> Self {
+        match self {
+            Self::Http(text) => Self::Http(scrub(&text)),
+            Self::Rpc { code, message } => Self::Rpc {
+                code,
+                message: scrub(&message),
+            },
+            Self::Protocol(text) => Self::Protocol(scrub(&text)),
+            Self::NotConnected(text) => Self::NotConnected(scrub(&text)),
+            Self::InvalidConfig(text) => Self::InvalidConfig(scrub(&text)),
+            Self::Spawn { command, message } => Self::Spawn {
+                command,
+                message: scrub(&message),
+            },
+            Self::Closed(text) => Self::Closed(scrub(&text)),
+            Self::ResponseLost(text) => Self::ResponseLost(scrub(&text)),
+            Self::UnsupportedVersion(text) => Self::UnsupportedVersion(scrub(&text)),
+            Self::SessionUnavailable(text) => Self::SessionUnavailable(scrub(&text)),
+            Self::HttpStatus { status, body } => Self::HttpStatus {
+                status,
+                body: scrub(&body),
+            },
+            // Their text cannot be replaced, only the whole error.
+            Self::Io(_) | Self::Json(_) => {
+                let text = self.to_string();
+                let scrubbed = scrub(&text);
+                if scrubbed == text {
+                    self
+                } else {
+                    Self::Protocol(scrubbed)
+                }
+            }
+            Self::Timeout(_)
+            | Self::SessionExpired
+            | Self::Unauthorized
+            | Self::ResponseTooLarge(_) => self,
+        }
+    }
+
     /// Explains to the user why Shale stopped reconnecting and what to do.
     pub(crate) fn stopped_message(&self) -> String {
         let reason = match self {
