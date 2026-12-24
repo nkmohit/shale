@@ -10,6 +10,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::activity::{ActivityEvent, ActivitySource, ActivityTracker};
 use crate::status::{AnnouncedAction, AnnouncementQueue, NotificationLogEntry};
 use chrono::{DateTime, Duration, FixedOffset, Local, TimeZone, Utc};
 use serde_json::json;
@@ -32,8 +33,8 @@ use shale_core::{
     ModelCostBreakdown, ModelInfo, ModelParams, NotificationDuration, NotificationLevel, PresetId,
     PromptLibrary, PromptTemplate, ProviderConfig, ProviderId, ProviderKind, ReasoningEffort,
     ResponseLatency, Role, SearchHit, SearchIndexStatus, ShaleThemeTokens, SpendGuardrail,
-    SpendScope, SpendStatus, TokenEstimator, TokenMeasurement, TokenUsage, ToolCallId,
-    ToolCallRecord, ToolRefusal, UpdateCheckStatus, WindowId, builtin_model_catalog,
+    SpendScope, SpendStatus, TokenEstimator, TokenMeasurement, TokenUsage, ToolApprovalState,
+    ToolCallId, ToolCallRecord, ToolRefusal, UpdateCheckStatus, WindowId, builtin_model_catalog,
     builtin_presets, estimate_cost_for_model, estimate_message_tokens,
     estimate_message_tokens_without_images, estimate_tokens, estimate_tool_schema_tokens,
     estimate_turn_cost_usd, extract_tree_artifacts, fold_for_match, inline_image_data,
@@ -1184,6 +1185,8 @@ pub const TOAST_PROGRESS_DURATION_MS: u64 = 15_000;
 
 /// Toast key prefix of startup notices whose dismissal is recorded.
 const ACKNOWLEDGED_NOTICE_KEY_PREFIX: &str = "acknowledged-startup-notice:";
+/// Key prefix of startup notices that need no acknowledgement.
+const STARTUP_NOTICE_KEY_PREFIX: &str = "startup-notice:";
 
 /// Correlation key of the sticky notice that knowledge excerpts leave this device.
 const KNOWLEDGE_DISCLOSURE_TOAST_KEY: &str = "knowledge-disclosure";
@@ -1229,6 +1232,17 @@ pub struct ToastMessage {
     pub remaining_ms: Option<u64>,
     /// Whether the auto-dismiss timer is currently paused (e.g. while hovered).
     pub paused: bool,
+    /// What the toast is about, if it has a button that leads there.
+    pub opens: Option<ActivitySource>,
+}
+
+impl ToastMessage {
+    fn is_startup_notice(&self) -> bool {
+        self.key.as_deref().is_some_and(|key| {
+            key.starts_with(ACKNOWLEDGED_NOTICE_KEY_PREFIX)
+                || key.starts_with(STARTUP_NOTICE_KEY_PREFIX)
+        })
+    }
 }
 
 /// Unsent composer contents set aside while Edit & Branch borrows the shared composer.
@@ -1285,6 +1299,8 @@ pub struct CoreEventEffect {
     /// Text the composer must show because the event ended Edit & Branch mode. The matching
     /// attachments are already back in [`ShaleUiState::composer_attachments`].
     pub restore_composer_text: Option<String>,
+    /// News for a user who may be looking elsewhere.
+    pub activity: Option<ActivityEvent>,
 }
 
 impl CoreEventEffect {
@@ -2547,6 +2563,12 @@ pub struct ShaleUiState {
     pub notifications: Vec<ToastMessage>,
     /// How long new toasts stay visible.
     pub notification_duration: NotificationDuration,
+    /// Whether the user allows system notifications while Shale is not in front.
+    pub system_notifications: bool,
+    /// Replies, waiting tools and Arena results in every conversation, also those not open here.
+    pub(crate) activity: ActivityTracker,
+    /// Set while another window or application is in front, which also suspends toast countdowns.
+    pub(crate) window_inactive: bool,
     /// Recent notifications, oldest first, capped at [`crate::status::MAX_NOTIFICATION_LOG_ENTRIES`].
     pub notification_log: VecDeque<NotificationLogEntry>,
     /// Texts for the polite screen reader live region.
@@ -2765,6 +2787,9 @@ impl Default for ShaleUiState {
             token_rate_samples: Vec::new(),
             notifications: Vec::new(),
             notification_duration: NotificationDuration::default(),
+            system_notifications: false,
+            activity: ActivityTracker::default(),
+            window_inactive: false,
             notification_log: VecDeque::new(),
             polite_announcements: AnnouncementQueue::default(),
             assertive_announcements: AnnouncementQueue::default(),
@@ -4162,6 +4187,7 @@ impl ShaleUiState {
             }
             CoreEvent::ConversationLoaded { tree } => {
                 let loaded_id = tree.conversation().id;
+                self.track_loaded_tree(&tree);
                 if self.multi_window_scoped {
                     let active_matches = self
                         .active_tree
@@ -4314,6 +4340,7 @@ impl ShaleUiState {
                     .remove(&conversation_id);
                 self.deleting_messages
                     .retain(|(id, _)| *id != conversation_id);
+                self.forget_conversation_activity(conversation_id);
                 self.conversations.retain(|c| c.id != conversation_id);
                 if self
                     .arena_branch_point
@@ -4456,6 +4483,9 @@ impl ShaleUiState {
                 let streaming_reply_id = (message.role == Role::Assistant
                     && message.status.is_in_progress())
                 .then_some(message.id);
+                if let Some(message_id) = streaming_reply_id {
+                    self.activity.reply_running(conversation_id, message_id);
+                }
                 if let Some(tree) = &mut self.active_tree
                     && tree.conversation().id == conversation_id
                 {
@@ -4506,6 +4536,7 @@ impl ShaleUiState {
                 let delta_tokens = estimate_tokens(&text_delta).max(1) as f32;
                 let sample = (delta_tokens * 22.0).clamp(18.0, 140.0);
                 self.push_token_rate_sample(sample);
+                self.activity.reply_running(conversation_id, message_id);
 
                 if self.active_conversation_id() == Some(conversation_id) {
                     // Resolve the row first: this refreshes a stale cache from the message
@@ -4584,6 +4615,7 @@ impl ShaleUiState {
                 status,
             } => {
                 self.announced_reply_ids.remove(&message_id);
+                effect.activity = self.track_reply_ended(conversation_id, message_id, &status);
                 if let Some(lat) = latency
                     && lat.tokens_per_sec.is_finite()
                     && lat.tokens_per_sec >= 0.5
@@ -4632,6 +4664,11 @@ impl ShaleUiState {
                 error,
             } => {
                 self.announced_reply_ids.remove(&message_id);
+                effect.activity = self.track_reply_ended(
+                    conversation_id,
+                    message_id,
+                    &MessageStatus::Error(error.clone()),
+                );
                 let mut matched_active = false;
                 let mut token_delta: Option<(usize, usize)> = None;
                 if let Some(tree) = &mut self.active_tree
@@ -4658,7 +4695,7 @@ impl ShaleUiState {
                         effect.remeasure_row = Some(ix);
                     }
                 }
-                self.push_notification(NotificationLevel::Error, "Stream error", error);
+                self.push_reply_error(conversation_id, error);
             }
             CoreEvent::ArenaStarted { session } => {
                 if self.arena_slots.len() != session.columns.len()
@@ -4690,6 +4727,7 @@ impl ShaleUiState {
                     format!("Arena started: {} models responding", session.columns.len()),
                 );
                 self.arena_session = Some(*session);
+                self.mark_seen(ActivitySource::Arena);
                 self.invalidate_arena_text_cache();
                 self.mode = AppMode::Arena;
             }
@@ -4743,7 +4781,15 @@ impl ShaleUiState {
                         session.winner = None;
                     }
                     if was_in_progress {
-                        self.announce_arena_finished();
+                        effect.activity = self.track_arena_column_ended();
+                        // The notice about a failed run is announced itself. It is shown unless
+                        // the Arena is on screen.
+                        let has_notice = effect.activity
+                            == Some(ActivityEvent::ArenaEnded { failed: true })
+                            && self.shown_source() != Some(ActivitySource::Arena);
+                        if !has_notice {
+                            self.announce_arena_finished();
+                        }
                     }
                 }
             }
@@ -4880,6 +4926,12 @@ impl ShaleUiState {
                 message_id,
                 tool_call,
             } => {
+                effect.activity = self.track_tool_call(
+                    conversation_id,
+                    message_id,
+                    tool_call.id,
+                    &tool_call.approval,
+                );
                 let mut matched_active = false;
                 if let Some(tree) = &mut self.active_tree
                     && tree.conversation().id == conversation_id
@@ -4901,6 +4953,15 @@ impl ShaleUiState {
                 message_id,
                 tool_call,
             } => {
+                // Only a request makes a call wait, so an update can only settle it.
+                if tool_call.approval != ToolApprovalState::Pending {
+                    let _ = self.track_tool_call(
+                        conversation_id,
+                        message_id,
+                        tool_call.id,
+                        &tool_call.approval,
+                    );
+                }
                 let mut matched_active = false;
                 if let Some(tree) = &mut self.active_tree
                     && tree.conversation().id == conversation_id
@@ -5059,6 +5120,7 @@ impl ShaleUiState {
                 self.auto_title_mode = preferences.auto_title_mode;
                 self.auto_title_conversations = preferences.auto_title_mode != AutoTitleMode::Off;
                 self.notification_duration = preferences.notification_duration;
+                self.system_notifications = preferences.system_notifications;
                 self.knowledge_rag_enabled = preferences.knowledge_rag_enabled;
                 self.global_quick_ask_shortcut = preferences.global_quick_ask_shortcut.clone();
                 self.keep_in_tray = preferences.keep_in_tray;
@@ -5489,6 +5551,8 @@ impl ShaleUiState {
                 if window_id != self.window_id {
                     return effect;
                 }
+                // No other window shows this toast, so none can announce it.
+                self.toasts_announced_elsewhere = false;
                 self.push_notification(level, title, message);
             }
         }
@@ -5759,6 +5823,7 @@ impl ShaleUiState {
             count: 1,
             remaining_ms: duration,
             paused: false,
+            opens: None,
         });
     }
 
@@ -5810,9 +5875,8 @@ impl ShaleUiState {
     fn make_room_for_notification(&mut self) {
         while self.notifications.len() >= 3
             && let Some(oldest) = self.notifications.iter().position(|toast| {
-                toast.key.as_deref().is_none_or(|key| {
-                    !key.contains("startup-notice:") && key != KNOWLEDGE_DISCLOSURE_TOAST_KEY
-                })
+                !toast.is_startup_notice()
+                    && toast.key.as_deref() != Some(KNOWLEDGE_DISCLOSURE_TOAST_KEY)
             })
         {
             self.notifications.remove(oldest);
@@ -5833,7 +5897,7 @@ impl ShaleUiState {
         let title = title.into();
         let key = match acknowledge_id {
             Some(id) => format!("{ACKNOWLEDGED_NOTICE_KEY_PREFIX}{id}"),
-            None => format!("startup-notice:{title}"),
+            None => format!("{STARTUP_NOTICE_KEY_PREFIX}{title}"),
         };
         self.upsert_keyed_notification(key, level, title, message, None);
     }
@@ -5890,6 +5954,7 @@ impl ShaleUiState {
             count: 1,
             remaining_ms: duration_ms,
             paused: false,
+            opens: None,
         });
     }
 
@@ -6730,6 +6795,7 @@ impl ShaleUiState {
             confirm_over_budget_send: self.confirm_over_budget_send,
             auto_title_mode: self.auto_title_mode,
             notification_duration: self.notification_duration,
+            system_notifications: self.system_notifications,
             knowledge_rag_enabled: self.knowledge_rag_enabled,
             global_quick_ask_shortcut: self.global_quick_ask_shortcut.clone(),
             keep_in_tray: self.keep_in_tray,

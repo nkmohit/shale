@@ -96,6 +96,7 @@ impl ShaleRootView {
         let ultra_compact = vw < ULTRA_COMPACT_TITLEBAR_WIDTH;
 
         let active_mode = self.state.mode;
+        let arena_mark = self.state.arena_mark();
         let title = self.state.active_conversation_title().to_owned();
         let sidebar_collapsed = self.state.sidebar_collapsed;
         let inspector_collapsed = self.effective_inspector_collapsed(window);
@@ -106,6 +107,8 @@ impl ShaleRootView {
         let mode_btn =
             |mode: AppMode, id: &'static str, window: &mut Window, cx: &mut Context<Self>| {
                 let selected = active_mode == mode;
+                let mark = arena_mark.filter(|_| mode == AppMode::Arena);
+                let mark_id = "titlebar-arena-activity";
                 let btn_focus = keyed_focus_handle(
                     gpui_kit::SharedString::from(format!("focus-titlebar-{id}")),
                     window,
@@ -114,7 +117,10 @@ impl ShaleRootView {
                 div()
                     .id(id)
                     .test_support()
-                    .aria_label(mode.label())
+                    .aria_label(match mark {
+                        Some(mark) => format!("{}, {}", mode.label(), mark.arena_label()),
+                        None => mode.label().to_owned(),
+                    })
                     .track_focus(&btn_focus)
                     .tab_index(0)
                     .tab_stop(true)
@@ -148,7 +154,9 @@ impl ShaleRootView {
                     .on_click(cx.listener(move |this, _, window, cx| {
                         this.set_mode(mode, window, cx);
                     }))
+                    .gap(px(4.))
                     .child(mode.label())
+                    .children(mark.map(|m| m.render(mark_id, m.arena_label(), p)))
             };
 
         let left_cluster = h_flex()

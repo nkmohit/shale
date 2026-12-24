@@ -6,6 +6,7 @@
 extern crate gpui_kit as gpui;
 
 pub mod actions;
+pub mod activity;
 pub mod bench_probe;
 mod context_gauge;
 mod distinct_names;
@@ -17,6 +18,7 @@ pub mod theme;
 pub mod views;
 
 pub use actions::register_keybindings;
+pub use activity::{ActivityEvent, ActivityMark, ActivitySource};
 pub use bench_probe::{
     ActiveScrollStall, ContinuousScrollCapture, DEFAULT_CONTINUOUS_SCROLL_FRAMES,
     DEFAULT_CONTINUOUS_SCROLL_PX_PER_FRAME, DEFAULT_DISCRETE_INPUT_GAP_MS,
@@ -56,6 +58,7 @@ pub use theme::{
     set_always_visible_focus_rings_global, set_high_contrast_theme_global, shale_dark_tokens,
     shale_light_tokens, shale_strata_mark, tabular_mono_features,
 };
+pub use views::activity::register_system_notification_responses;
 pub use views::damaged_database::{DamagedDatabaseAction, DamagedDatabaseView, DamagedHistory};
 pub use views::overlays::parse_highlighted_snippet;
 pub use views::quick_ask::STANDALONE_QUICK_ASK_MIN_SIZE;

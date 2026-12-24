@@ -756,14 +756,14 @@ fn notify(
     window.render_frame(cx);
 }
 
-fn advance_ms(cx: &mut TestAppContext, ms: u64) {
+pub(super) fn advance_ms(cx: &mut TestAppContext, ms: u64) {
     cx.background_executor
         .advance_clock(std::time::Duration::from_millis(ms));
     cx.run_until_parked();
 }
 
 /// Moves focus with Tab, as a keyboard user would, until `id` has it.
-fn tab_to(id: &'static str, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
+pub(super) fn tab_to(id: &'static str, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App) {
     for _ in 0..300 {
         if window.find(id).focused() == Some(true) {
             return;
@@ -933,7 +933,7 @@ fn notification_duration_setting_applies_and_persists(cx: &mut TestAppContext) {
 }
 
 /// Texts of the two live regions as drawn, polite first.
-fn region_texts(
+pub(super) fn region_texts(
     handle: gpui_kit::AnyWindowHandle,
     view: &Entity<ShaleRootView>,
     cx: &mut TestAppContext,

@@ -1,5 +1,6 @@
 //! Root GPUI workspace view (`ShaleRootView`) coordinating all modes, panels, overlays, and inputs.
 
+pub mod activity;
 mod approval_args;
 mod approval_keys;
 mod arena;
@@ -388,11 +389,9 @@ pub struct ShaleRootView {
     frame_sampler_generation: u64,
     /// Active GPUI timer driving toast auto-dismiss countdowns (idle when no toasts expire).
     toast_timer_task: Option<Task<()>>,
-    /// Focus handles of the visible toasts' dismiss buttons, keyed by toast id so focus stays with
-    /// its toast when the stack reorders.
-    toast_focus_handles: Vec<(u64, FocusHandle)>,
-    /// Set while another window or app is active, which suspends toast countdowns.
-    window_inactive: bool,
+    /// Focus handles of the toasts' buttons, keyed by toast id so focus stays with its toast when
+    /// the stack reorders.
+    toast_focus_handles: Vec<toast::ToastFocusHandles>,
     /// Lets the toast timer read keyboard focus, which lives on the window.
     window_handle: gpui_kit::AnyWindowHandle,
     notification_history_scroll: ScrollHandle,
@@ -515,8 +514,8 @@ impl ShaleRootView {
         let mut subscriptions = Vec::with_capacity(8);
 
         subscriptions.push(cx.observe_window_activation(window, |this, window, cx| {
-            this.window_inactive = !window.is_window_active();
-            if !this.window_inactive {
+            this.state.window_inactive = !window.is_window_active();
+            if !this.state.window_inactive {
                 cx.set_global(LastActiveWindow(this.window_handle.window_id()));
             }
             this.ensure_toast_timer(cx);
@@ -933,7 +932,6 @@ impl ShaleRootView {
             frame_sampler_generation: 0,
             toast_timer_task: None,
             toast_focus_handles: Vec::new(),
-            window_inactive: false,
             window_handle: window.window_handle(),
             notification_history_scroll: ScrollHandle::new(),
             on_rss_visibility_change: None,
@@ -948,6 +946,7 @@ impl ShaleRootView {
         view.ensure_palette_input(window, cx);
         view.ensure_model_picker_input(window, cx);
         view.ensure_visible_inputs(window, cx);
+        view.join_workspaces(cx);
         view.sync_frame_sampler(window, cx);
         view.ensure_toast_timer(cx);
         view
@@ -1292,6 +1291,11 @@ impl ShaleRootView {
                 self.open_quick_ask(window, cx);
             }
         }
+        if let Some(activity) = effect.activity {
+            self.report_activity(activity, window, cx);
+        }
+        self.open_requested_activity(window, cx);
+        self.withdraw_settled_notifications(cx);
         self.sync_live_rss_visibility(window);
         self.sync_frame_sampler(window, cx);
         self.ensure_toast_timer(cx);
@@ -1558,7 +1562,7 @@ impl ShaleRootView {
     /// Countdowns are suspended while the window is inactive or a toast has keyboard focus, so a
     /// message cannot expire while the user is away from it or reaching for it.
     pub(crate) fn ensure_toast_timer(&mut self, cx: &mut Context<Self>) {
-        if self.window_inactive || !self.state.has_expiring_notifications() {
+        if self.state.window_inactive || !self.state.has_expiring_notifications() {
             self.toast_timer_task = None;
             return;
         }
@@ -7565,6 +7569,7 @@ impl Render for ShaleRootView {
         // shortcuts, settings, engine events), so over-budget questions are checked here,
         // before their banner is drawn.
         self.state.drop_stale_over_budget_confirms();
+        self.settle_watched_activity(cx);
 
         let p = ShalePalette::from_app(cx);
         let sans = cx.theme().font_family.clone();
