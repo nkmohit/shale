@@ -549,6 +549,75 @@ async fn external_config_import_skips_a_refused_url_and_names_the_server() {
 }
 
 #[tokio::test]
+async fn saved_artifacts_are_marked_as_downloaded_and_explain_an_added_txt() {
+    let export_dir = tempdir().unwrap();
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let cfg = base_test_config().with_export_dir(export_dir.path());
+    let (handle, mut rx) =
+        ShaleEngine::spawn_on(&tokio::runtime::Handle::current(), store, secrets, cfg);
+    wait_bootstrap(&mut rx).await;
+
+    for (requested, saved, is_explained) in [
+        ("setup.ps1", "setup.ps1.txt", true),
+        // A taken name gets a number, and the numbered file is marked too.
+        ("setup.ps1", "setup.ps1 (2).txt", true),
+        ("Invoice.xlsm.js", "Invoice.xlsm.js.txt", true),
+        ("app.js", "app.js", false),
+        ("notes.v2.txt", "notes.v2.txt", false),
+        ("notes", "notes.txt", false),
+    ] {
+        handle
+            .send(AppCommand::ExportArtifact {
+                filename: requested.into(),
+                content: format!("content of {saved}"),
+            })
+            .unwrap();
+        let message = recv_until(&mut rx, Duration::from_secs(3), |ev| match ev {
+            CoreEvent::Notification { title, message, .. } if title == "Artifact Saved" => {
+                Some(message)
+            }
+            CoreEvent::Notification {
+                level: NotificationLevel::Error,
+                message,
+                ..
+            } => panic!("saving {requested} failed: {message}"),
+            _ => None,
+        })
+        .await;
+        assert!(message.contains(saved), "{message}");
+        assert_eq!(message.contains("Added .txt"), is_explained, "{message}");
+
+        let path = export_dir.path().join(saved);
+        assert_eq!(
+            std::fs::read_to_string(&path).unwrap(),
+            format!("content of {saved}")
+        );
+        #[cfg(target_os = "macos")]
+        {
+            let output = std::process::Command::new("/usr/bin/xattr")
+                .args(["-p", "com.apple.quarantine"])
+                .arg(&path)
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{saved} has no download mark");
+        }
+        #[cfg(windows)]
+        {
+            let mut stream = path.into_os_string();
+            stream.push(":Zone.Identifier");
+            let mark = std::fs::read_to_string(stream).unwrap();
+            assert!(mark.contains("ZoneId=3"), "{mark:?}");
+        }
+    }
+    assert_eq!(
+        std::fs::read_to_string(export_dir.path().join("setup.ps1.txt")).unwrap(),
+        "content of setup.ps1.txt",
+        "a later save must not replace an earlier one"
+    );
+}
+
+#[tokio::test]
 async fn external_config_import_reports_warnings_and_never_stores_placeholders() {
     let dir = tempdir().unwrap();
     let config_path = dir.path().join("mcp.json");

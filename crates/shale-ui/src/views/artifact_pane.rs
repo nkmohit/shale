@@ -16,9 +16,7 @@ use std::sync::Arc;
 
 use gpui_kit::TestSupportExt as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
-use gpui_kit::component::input::Copy as CopySelection;
-use gpui_kit::component::scroll::{ScrollableElement as _, Scrollbar, ScrollbarMode};
-use gpui_kit::component::text::TextView;
+use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex,
 };
@@ -37,6 +35,7 @@ use shale_core::{
 use crate::state::{ArtifactPaneState, ArtifactViewMode};
 use crate::theme::{ShalePalette, TintedRowColors, tabular_mono_features};
 use crate::views::ShaleRootView;
+use crate::views::model_markdown::model_markdown;
 use crate::views::rich_blocks::{
     BlockProgress, BoundedGenCache, render_mermaid_diagram_card_with_id_suffix,
 };
@@ -1500,7 +1499,7 @@ impl ShaleRootView {
             )
             .into();
             container = container.child(
-                TextView::markdown(id, rev.content.clone())
+                model_markdown(id, rev.content.clone())
                     .style(md_style)
                     .blockquote_style(bq_style)
                     .selectable(true)

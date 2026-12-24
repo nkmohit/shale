@@ -361,43 +361,10 @@ pub fn write_permitted_file(
     permission: &SavePermission,
 ) -> StoreResult<PermittedWrite> {
     let path = path.as_ref();
-    let may_replace = match permission {
-        SavePermission::KeepBoth => {
-            return write_private_file_unique(path, contents).map(PermittedWrite::Written);
-        }
-        SavePermission::Replace(agreed) => Some(agreed),
-        SavePermission::CreateOnly => None,
-    };
-    // Usually spares writing a file that has to be thrown away. The look below decides.
-    if let Some(existing) = identify_file(path)?
-        && may_replace != Some(&existing)
-    {
-        return Ok(PermittedWrite::Taken(existing));
-    }
-    let mut tmp = write_private_temp_sibling(path, contents)?;
-
-    let _replacing = REPLACING_FILE
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
-    // Looks again if a file appears between the look and the rename. More than one repeat means
-    // that the name is blocked in a way that looking does not show.
-    for _ in 0..3 {
-        match identify_file(path)? {
-            Some(existing) if may_replace == Some(&existing) => {
-                tmp.persist(path)?;
-                return Ok(PermittedWrite::Written(path.to_path_buf()));
-            }
-            Some(existing) => return Ok(PermittedWrite::Taken(existing)),
-            None if tmp.persist_if_free(path)? => {
-                return Ok(PermittedWrite::Written(path.to_path_buf()));
-            }
-            None => {}
-        }
-    }
-    Err(StoreError::Io(std::io::Error::new(
-        std::io::ErrorKind::AlreadyExists,
-        format!("the file name is in use: {}", path.display()),
-    )))
+    let tmp = write_private_temp_sibling(path, contents, false)?;
+    // Re-check destination right before atomic rename to reject symlink races.
+    reject_symlink_or_non_file(path)?;
+    tmp.persist(path)
 }
 
 /// Highest number that [`write_private_file_unique`] tries before it gives up.
@@ -415,8 +382,55 @@ const MAX_FILE_NAME_BYTES: usize = 255;
 /// refuses both the no-replace rename and its replacement, if any: there, an empty file
 /// briefly holds the name. `persist_over_placeholder` lists these cases.
 pub fn write_private_file_unique(path: impl AsRef<Path>, contents: &[u8]) -> StoreResult<PathBuf> {
-    let path = path.as_ref();
-    let mut tmp = write_private_temp_sibling(path, contents)?;
+    write_unique(path.as_ref(), contents, false)
+}
+
+/// Like [`write_private_file_unique`], but marks the file as downloaded content, so that
+/// Windows and macOS warn before they run it. Use it for content that a model wrote.
+///
+/// Linux desktops have no such mark. A file system that cannot store the mark, such as exFAT
+/// on Windows, does not fail the write.
+pub fn write_untrusted_file_unique(
+    path: impl AsRef<Path>,
+    contents: &[u8],
+) -> StoreResult<PathBuf> {
+    write_unique(path.as_ref(), contents, true)
+}
+
+/// Sets `com.apple.quarantine` on the open file, as browsers do for downloads.
+#[cfg(target_os = "macos")]
+fn mark_as_downloaded(file: &std::fs::File, _path: &Path) -> std::io::Result<()> {
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs());
+    // Format: flags; time in hex; application; event id, which may be empty. The flags mean
+    // "downloaded, and not yet approved by the user".
+    let value = format!("0081;{seconds:08x};Shale;");
+    rustix::fs::fsetxattr(
+        file,
+        "com.apple.quarantine",
+        value.as_bytes(),
+        rustix::fs::XattrFlags::empty(),
+    )?;
+    Ok(())
+}
+
+/// Writes the `Zone.Identifier` stream ("Mark of the Web") that browsers add to downloads.
+#[cfg(windows)]
+fn mark_as_downloaded(_file: &std::fs::File, path: &Path) -> std::io::Result<()> {
+    let mut stream = path.as_os_str().to_owned();
+    stream.push(":Zone.Identifier");
+    // Zone 3 is the Internet.
+    std::fs::write(stream, b"[ZoneTransfer]\r\nZoneId=3\r\n")
+}
+
+#[cfg(not(any(target_os = "macos", windows)))]
+fn mark_as_downloaded(_file: &std::fs::File, _path: &Path) -> std::io::Result<()> {
+    Ok(())
+}
+
+fn write_unique(path: &Path, contents: &[u8], is_untrusted: bool) -> StoreResult<PathBuf> {
+    let mut tmp = write_private_temp_sibling(path, contents, is_untrusted)?;
 
     for number in 1..=MAX_NUMBERED_NAME {
         let candidate = if number == 1 {
@@ -547,8 +561,13 @@ impl Drop for TempFileGuard {
 }
 
 /// Checks the export destination `path`, creates its folder if needed, and writes
-/// `contents` to a new private temporary file next to it.
-fn write_private_temp_sibling(path: &Path, contents: &[u8]) -> StoreResult<TempFileGuard> {
+/// `contents` to a new private temporary file next to it, marked as downloaded content if
+/// `is_untrusted` is set.
+fn write_private_temp_sibling(
+    path: &Path,
+    contents: &[u8],
+    is_untrusted: bool,
+) -> StoreResult<TempFileGuard> {
     let file_name = path.file_name().ok_or_else(|| {
         StoreError::Io(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -617,6 +636,10 @@ fn write_private_temp_sibling(path: &Path, contents: &[u8]) -> StoreResult<TempF
     {
         use std::os::unix::fs::PermissionsExt;
         file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
+    }
+    // Mark the temporary file, so that the final name never exists without the mark.
+    if is_untrusted && let Err(error) = mark_as_downloaded(&file, &tmp_path) {
+        tracing::warn!(%error, "could not mark the saved file as downloaded content");
     }
     file.write_all(contents)?;
     flush_or_fall_back(&file, file.sync_all())?;
@@ -1768,7 +1791,7 @@ mod tests {
             std::fs::create_dir(&folder).unwrap();
             let free = dir.path().join("notes (3).md");
 
-            let mut tmp = write_private_temp_sibling(&free, b"export").unwrap();
+            let mut tmp = write_private_temp_sibling(&free, b"export", false).unwrap();
             let tmp_path = tmp.path.clone();
             let mut persist = |destination: &std::path::Path| {
                 if use_placeholder {

@@ -550,6 +550,39 @@ fn write_private_file_unique_gives_parallel_writers_different_files() {
 }
 
 #[test]
+fn untrusted_files_are_marked_as_downloaded_and_replace_nothing() {
+    let dir = tempdir().unwrap();
+    let target = dir.path().join("artifact.js");
+    std::fs::write(&target, b"old").unwrap();
+    let taken = target;
+    let target = shale_store::write_untrusted_file_unique(&taken, b"alert(1)").unwrap();
+    assert_eq!(target, dir.path().join("artifact (2).js"));
+    assert_eq!(std::fs::read_to_string(&taken).unwrap(), "old");
+    assert_eq!(std::fs::read_to_string(&target).unwrap(), "alert(1)");
+
+    #[cfg(target_os = "macos")]
+    {
+        let output = std::process::Command::new("/usr/bin/xattr")
+            .args(["-p", "com.apple.quarantine"])
+            .arg(&target)
+            .output()
+            .unwrap();
+        let value = String::from_utf8(output.stdout).unwrap();
+        assert!(
+            value.starts_with("0081;") && value.contains(";Shale;"),
+            "{value:?}"
+        );
+    }
+    #[cfg(windows)]
+    {
+        let mut stream = target.into_os_string();
+        stream.push(":Zone.Identifier");
+        let mark = std::fs::read_to_string(stream).unwrap();
+        assert!(mark.contains("ZoneId=3"), "{mark:?}");
+    }
+}
+
+#[test]
 fn mcp_server_tool_timeout_round_trips_and_migrates_from_v2() {
     let dir = tempfile::tempdir().unwrap();
     let db_path = dir.path().join("legacy_v2.db");

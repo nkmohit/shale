@@ -111,17 +111,17 @@ fn generated_name_rejected_by_the_file_system_falls_back_to_ascii_491() {
     // Too long for every file system, which stands in for any rejected name.
     let rejected = dir.path().join(format!("{}-notes.md", "語".repeat(300)));
     for expected in ["notes.md", "notes (2).md"] {
-        let written = write_generated_file(&rejected, "conversation", b"text").unwrap();
+        let written = write_generated_file(&rejected, "conversation", b"text", false).unwrap();
         assert_eq!(written, dir.path().join(expected));
     }
     let rejected = dir.path().join(format!("{}.py", "語".repeat(300)));
-    let written = write_generated_file(&rejected, "artifact", b"text").unwrap();
+    let written = write_generated_file(&rejected, "artifact", b"text", true).unwrap();
     assert_eq!(written, dir.path().join("artifact.py"));
 
     // A problem with the target itself is still reported.
     let folder = dir.path().join("folder.md");
     std::fs::create_dir(&folder).unwrap();
-    assert!(write_generated_file(&folder, "conversation", b"text").is_err());
+    assert!(write_generated_file(&folder, "conversation", b"text", false).is_err());
 }
 
 #[test]
