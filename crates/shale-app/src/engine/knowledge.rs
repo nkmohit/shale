@@ -1991,7 +1991,11 @@ mod folder_change_tests {
         })
         .await;
         let added = state.store.get_knowledge_folder(&added).expect("folder");
-        assert_eq!(added.root_path, slow_root.to_string_lossy());
+        // Stored without the Windows `\\?\` prefix.
+        assert_eq!(
+            added.root_path,
+            simplify_windows_path(&slow_root.to_string_lossy())
+        );
     }
 
     #[tokio::test]
