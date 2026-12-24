@@ -3,14 +3,20 @@
 use std::collections::BTreeMap;
 use std::sync::{Mutex, mpsc as std_mpsc};
 
+use super::macos::{
+    MacOsKeyLevel, carbon_registration_error, resolve_vk_on_layout as resolve_macos_vk,
+};
 use super::win_queue::{
     ERROR_HOTKEY_ALREADY_REGISTERED, WinCommand, WindowsSharedState, dispatch_wm_hotkey,
     drain_commands, drain_registered_atoms, enqueue_and_post,
 };
+use super::windows::resolve_vk_on_layout;
+use super::x11::X11Keymap;
 use super::{
     BackendKind, CARBON_EVENT_NOT_HANDLED_ERR, CARBON_HOT_KEY_SIGNATURE, CARBON_NO_ERR,
-    GlobalShortcut, HotkeyAction, HotkeyError, HotkeyEvent, HotkeyEventSink, Platform,
-    QUICK_ASK_SHORTCUT_ID, RegisteredShortcut, WindowsKeySpec, dispatch_macos_carbon_hotkey,
+    GlobalShortcut, HotkeyAction, HotkeyError, HotkeyEvent, HotkeyEventSink, KeyCode, Platform,
+    QUICK_ASK_SHORTCUT_ID, RegisteredShortcut, WindowsKeySpec, X11KeySpec,
+    dispatch_macos_carbon_hotkey, parse_shortcut,
 };
 
 fn sample_registered(backend: BackendKind, platform: Platform) -> RegisteredShortcut {
@@ -359,4 +365,180 @@ fn repeated_presses_leave_room_for_a_failure() {
 
     drop(rx);
     assert!(!sink.emit(failure), "the receiver is gone");
+}
+
+#[test]
+fn macos_refusal_of_option_only_shortcuts_says_what_to_change() {
+    let event_internal_err = -9868;
+    for raw in ["Alt+Space", "Alt+Shift+A"] {
+        let shortcut = parse_shortcut(raw).expect(raw);
+        let message = carbon_registration_error(shortcut, event_internal_err).to_string();
+        assert!(message.contains("Add ⌘ or ⌃"), "{message}");
+        assert!(!message.contains("OSStatus"), "{message}");
+    }
+    let other = carbon_registration_error(GlobalShortcut::default_quick_ask(), event_internal_err);
+    assert!(matches!(other, HotkeyError::BackendFailure { .. }));
+}
+
+#[test]
+fn windows_punctuation_follows_the_keyboard_layout() {
+    // What `VkKeyScanExW` returns for a German layout.
+    let german = |character: u16| match u8::try_from(character).unwrap() {
+        b'-' => 0x00bd,
+        b'.' => 0x00be,
+        b'/' => 0x0137, // Shift+7
+        b'[' => 0x0638, // AltGr+8
+        b'`' => -1,
+        other => panic!("unexpected lookup of {}", char::from(other)),
+    };
+    assert_eq!(resolve_vk_on_layout(KeyCode::Minus, german), Ok(0xbd));
+    assert_eq!(resolve_vk_on_layout(KeyCode::Period, german), Ok(0xbe));
+    for key in [KeyCode::Slash, KeyCode::BracketLeft] {
+        let err = resolve_vk_on_layout(key, german).unwrap_err();
+        assert!(err.contains("Shift or AltGr"), "{err}");
+    }
+    let err = resolve_vk_on_layout(KeyCode::Backquote, german).unwrap_err();
+    assert!(err.contains("has no '`' key"), "{err}");
+
+    // Letters, digits, and named keys do not depend on the layout.
+    let no_lookup = |_| panic!("no lookup expected");
+    assert_eq!(resolve_vk_on_layout(KeyCode::Q, no_lookup), Ok(0x51));
+    assert_eq!(resolve_vk_on_layout(KeyCode::Digit7, no_lookup), Ok(0x37));
+    assert_eq!(resolve_vk_on_layout(KeyCode::Space, no_lookup), Ok(0x20));
+}
+
+#[test]
+fn macos_characters_follow_the_keyboard_layout() {
+    use MacOsKeyLevel::{Option as Alt, Plain, Shift};
+
+    // Part of the German layout, as `UCKeyTranslate` reports it.
+    let german = |vk: u16, level: MacOsKeyLevel| match (vk, level) {
+        (0x06, Plain) => Some('y'),
+        (0x10, Plain) => Some('z'),
+        (0x1a, Plain) | (0x59, Plain) => Some('7'), // main block and keypad
+        (0x1a, Shift) => Some('/'),
+        (0x17, Alt) => Some('['),
+        (0x1b, Plain) => Some('ß'),
+        (0x2c, Plain) => Some('-'),
+        _ => None,
+    };
+    // On a US keyboard, Z is 0x06 and the minus key is 0x1b.
+    assert_eq!(resolve_macos_vk(KeyCode::Z, german), Ok(Some(0x10)));
+    assert_eq!(resolve_macos_vk(KeyCode::Minus, german), Ok(Some(0x2c)));
+    assert_eq!(resolve_macos_vk(KeyCode::Digit7, german), Ok(Some(0x1a)));
+    for key in [KeyCode::Slash, KeyCode::BracketLeft] {
+        let err = resolve_macos_vk(key, german).unwrap_err();
+        assert!(err.contains("⇧ or ⌥"), "{err}");
+    }
+    assert_eq!(resolve_macos_vk(KeyCode::Backquote, german), Ok(None));
+
+    // Two keys with the same character do not say which one was pressed.
+    let twice = |vk: u16, _| matches!(vk, 0x2a | 0x32).then_some('/');
+    let err = resolve_macos_vk(KeyCode::Slash, twice).unwrap_err();
+    assert!(err.contains("more than one '/' key"), "{err}");
+
+    // Keys without a character have the same code on every layout.
+    let no_lookup = |_, _| panic!("no lookup expected");
+    assert_eq!(resolve_macos_vk(KeyCode::Space, no_lookup), Ok(Some(0x31)));
+    assert_eq!(resolve_macos_vk(KeyCode::F5, no_lookup), Ok(Some(0x60)));
+}
+
+fn keysym(raw: &str) -> u32 {
+    X11KeySpec::from_shortcut(parse_shortcut(raw).expect(raw)).keysym
+}
+
+#[test]
+fn x11_keymap_change_moves_keycodes_and_num_lock() {
+    const NUM_LOCK: u32 = 0xff7f;
+    let (k, t) = (keysym("Ctrl+K"), keysym("Ctrl+T"));
+    // Keycodes 44, 45, and 46 with one layout.
+    let us = X11Keymap {
+        min_keycode: 44,
+        keys: vec![
+            vec![vec![k, 0x4b]],
+            vec![vec![t, 0x54]],
+            vec![vec![NUM_LOCK]],
+        ],
+        // Two keycodes for each of the eight modifiers, with NumLock on Mod2.
+        modifier_keycodes: vec![0, 0, 0, 0, 0, 0, 0, 0, 46, 0, 0, 0, 0, 0, 0, 0],
+    };
+    assert_eq!(us.resolve_keycodes(k, "K", 0), Ok(vec![44]));
+    assert_eq!(us.num_lock_mask(), X11KeySpec::MOD2_MASK);
+
+    // The other layout swaps both letters, and NumLock moves to Mod3.
+    let changed = X11Keymap {
+        keys: vec![
+            vec![vec![t, 0x54]],
+            vec![vec![k, 0x4b]],
+            vec![vec![NUM_LOCK]],
+        ],
+        modifier_keycodes: vec![0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 46, 0, 0, 0, 0],
+        ..us
+    };
+    assert_ne!(us, changed);
+    assert_eq!(changed.resolve_keycodes(k, "K", 0), Ok(vec![45]));
+    assert_eq!(changed.num_lock_mask(), 1 << 5);
+    let spec = X11KeySpec::from_shortcut(parse_shortcut("Ctrl+Shift+K").unwrap())
+        .with_num_lock_mask(changed.num_lock_mask());
+    let mask = X11KeySpec::CONTROL_MASK | X11KeySpec::SHIFT_MASK;
+    assert_eq!(
+        spec.ignore_lock_masks,
+        [mask, mask | 2, mask | 1 << 5, mask | 2 | 1 << 5]
+    );
+
+    let without_num_lock = X11Keymap {
+        modifier_keycodes: Vec::new(),
+        ..us
+    };
+    assert_eq!(without_num_lock.num_lock_mask(), 0);
+}
+
+#[test]
+fn x11_grabs_only_a_key_that_types_the_character_without_modifiers() {
+    let (minus, slash, bracket, seven) = (
+        keysym("Alt+-"),
+        keysym("Alt+/"),
+        keysym("Alt+["),
+        keysym("Alt+7"),
+    );
+    const SHARP_S: u32 = 0xdf;
+    // Three keys of a US keyboard, with a German layout as the second group.
+    let keymap = X11Keymap {
+        min_keycode: 16,
+        keys: vec![
+            vec![vec![seven, 0x26], vec![seven, slash, 0x7b]],
+            vec![vec![minus, 0x5f], vec![SHARP_S, 0x3f, 0x5c]],
+            vec![vec![slash, 0x3f], vec![minus, 0x5f]],
+            vec![vec![bracket, 0x7b], vec![0xfc, 0xdc]],
+            vec![vec![0x38, 0x2a], vec![0x38, 0x28, bracket]],
+        ],
+        modifier_keycodes: Vec::new(),
+    };
+    assert_eq!(keymap.resolve_keycodes(minus, "-", 0), Ok(vec![17]));
+    assert_eq!(keymap.resolve_keycodes(minus, "-", 1), Ok(vec![18]));
+    assert_eq!(keymap.resolve_keycodes(slash, "/", 0), Ok(vec![18]));
+    // Shift+7 and AltGr+8. The keys that US would use type other characters.
+    for (keysym, name) in [(slash, "/"), (bracket, "[")] {
+        let err = keymap.resolve_keycodes(keysym, name, 1).unwrap_err();
+        assert!(err.contains("Shift or AltGr"), "{err}");
+    }
+    let err = keymap
+        .resolve_keycodes(keysym("Alt+`"), "`", 1)
+        .unwrap_err();
+    assert!(err.contains("has no '`' key"), "{err}");
+
+    // GPUI does not report AltGr, so a second key that needs it is a doubt.
+    let mut doubtful = keymap;
+    doubtful.keys.push(vec![vec![0x75, 0x55, seven]]);
+    let err = doubtful.resolve_keycodes(seven, "7", 0).unwrap_err();
+    assert!(err.contains("more than one key for '7'"), "{err}");
+
+    // A Cyrillic layout is active, and the letter comes from the other one.
+    let (k, cyrillic) = (keysym("Alt+K"), 0x6cc);
+    let mixed = X11Keymap {
+        min_keycode: 45,
+        keys: vec![vec![vec![cyrillic], vec![k, 0x4b]]],
+        modifier_keycodes: Vec::new(),
+    };
+    assert_eq!(mixed.resolve_keycodes(k, "K", 0), Ok(vec![45]));
 }

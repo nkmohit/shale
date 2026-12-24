@@ -31,6 +31,7 @@ pub mod prompts;
 pub mod provider;
 pub mod save;
 pub mod session;
+pub mod shortcut;
 pub mod text;
 pub mod text_encoding;
 pub mod theme;

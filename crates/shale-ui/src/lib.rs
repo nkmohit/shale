@@ -17,7 +17,7 @@ pub mod status;
 pub mod theme;
 pub mod views;
 
-pub use actions::register_keybindings;
+pub use actions::{in_app_shortcuts, register_keybindings};
 pub use activity::{ActivityEvent, ActivityMark, ActivitySource};
 pub use bench_probe::{
     ActiveScrollStall, ContinuousScrollCapture, DEFAULT_CONTINUOUS_SCROLL_FRAMES,

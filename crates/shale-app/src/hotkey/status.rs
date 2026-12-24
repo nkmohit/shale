@@ -2,8 +2,8 @@
 
 use super::{
     BackendAvailability, BackendKind, DaemonState, GlobalShortcut, HotkeyAction, HotkeyDaemon,
-    HotkeyError, Platform, QUICK_ASK_SHORTCUT_ID, RegistrationFailureReason, ShortcutBinding,
-    parse_shortcut, select_default_backend,
+    HotkeyError, Platform, QUICK_ASK_SHORTCUT_ID, RegisteredShortcut, RegistrationFailureReason,
+    ShortcutBinding, ShortcutRules, parse_shortcut, select_default_backend,
 };
 
 impl HotkeyDaemon {
@@ -36,14 +36,11 @@ impl HotkeyDaemon {
                 fallback_instructions: None,
             },
             DaemonState::Running { backend } => {
-                if binding.is_some() {
-                    shale_core::GlobalHotkeyStatus {
-                        state: shale_core::GlobalHotkeyState::Active,
-                        backend: backend.to_string(),
-                        shortcut,
-                        portal_trigger_description,
-                        diagnostic: None,
-                        fallback_instructions: None,
+                if let Some(binding) = binding {
+                    let platform = self.backend.platform();
+                    match self.backend.binding_problem(shortcut_id) {
+                        Some(problem) => lost_binding_status(binding, platform, problem),
+                        None => active_binding_status(binding, platform),
                     }
                 } else {
                     shale_core::GlobalHotkeyStatus {
@@ -85,7 +82,8 @@ impl HotkeyDaemon {
     /// Reports the Quick Ask shortcut status, first retrying registration when a
     /// running daemon does not hold `configured_shortcut` (for example because
     /// another application owned it earlier). A degraded daemon probes its
-    /// backend again first, because the desktop portal may have started since.
+    /// backend again first, because the desktop portal may have started since. A
+    /// shortcut that was bound and has stopped working is bound again.
     ///
     /// Compares against the *requested* shortcut because a desktop portal may
     /// legitimately grant a different effective one, which must not be rebound
@@ -110,6 +108,9 @@ impl HotkeyDaemon {
         if can_register && !holds_configured {
             self.apply_quick_ask_shortcut(configured_shortcut)
         } else {
+            if let Err(err) = self.restore_lost_binding(QUICK_ASK_SHORTCUT_ID) {
+                tracing::info!(error = %err, "global Quick Ask shortcut still does not work");
+            }
             self.status_snapshot(QUICK_ASK_SHORTCUT_ID, configured_shortcut)
         }
     }
@@ -134,7 +135,7 @@ impl HotkeyDaemon {
                     portal_trigger_description: None,
                     diagnostic: Some(format!("Invalid shortcut: {parse_err}")),
                     fallback_instructions: Some(
-                        "Choose a shortcut with at least one modifier key (e.g. Ctrl+Shift+Space or Alt+Space) or a function key (F1-F12)."
+                        "Choose a shortcut with at least one modifier key (e.g. Ctrl+Shift+Space) or a function key (F1-F12)."
                             .to_owned(),
                     ),
                 };
@@ -142,13 +143,13 @@ impl HotkeyDaemon {
         };
 
         let formatted_shortcut = parsed.format_for_platform(platform);
-        if let Err(validation_err) = parsed.validate_for_global_registration(platform) {
+        if let Err(rejection) = self.rules.check(parsed) {
             return shale_core::GlobalHotkeyStatus {
                 state: shale_core::GlobalHotkeyState::Error,
                 backend: backend_name,
                 shortcut: formatted_shortcut,
                 portal_trigger_description: None,
-                diagnostic: Some(validation_err.to_string()),
+                diagnostic: Some(rejection.to_string()),
                 fallback_instructions: Some(conflict_fallback_instructions(platform, parsed)),
             };
         }
@@ -215,6 +216,42 @@ impl HotkeyDaemon {
     }
 }
 
+/// Status of a shortcut that works.
+pub(super) fn active_binding_status(
+    registered: &RegisteredShortcut,
+    platform: Platform,
+) -> shale_core::GlobalHotkeyStatus {
+    shale_core::GlobalHotkeyStatus {
+        state: shale_core::GlobalHotkeyState::Active,
+        backend: registered.backend.to_string(),
+        shortcut: registered.effective.format_for_platform(platform),
+        portal_trigger_description: registered.portal_trigger_description.clone(),
+        diagnostic: ShortcutRules::for_platform(platform)
+            .warning(registered.effective)
+            .map(ToOwned::to_owned),
+        fallback_instructions: None,
+    }
+}
+
+/// Status of a shortcut that worked and does not now, because of `problem`.
+pub(super) fn lost_binding_status(
+    registered: &RegisteredShortcut,
+    platform: Platform,
+    problem: String,
+) -> shale_core::GlobalHotkeyStatus {
+    let in_app = GlobalShortcut::default_quick_ask().format_for_platform(platform);
+    shale_core::GlobalHotkeyStatus {
+        state: shale_core::GlobalHotkeyState::Degraded,
+        backend: registered.backend.to_string(),
+        shortcut: registered.effective.format_for_platform(platform),
+        portal_trigger_description: None,
+        diagnostic: Some(problem),
+        fallback_instructions: Some(format!(
+            "Press \"Re-probe portal\" to try again, or choose another shortcut. {in_app} opens Quick Ask while Shale is focused."
+        )),
+    }
+}
+
 /// Probes the host's default global hotkey backend and validates `configured_shortcut`,
 /// returning a diagnostic [`shale_core::GlobalHotkeyStatus`] without registering OS grabs.
 #[must_use]
@@ -239,20 +276,20 @@ pub fn probe_default_hotkey_status(configured_shortcut: &str) -> shale_core::Glo
                 portal_trigger_description: None,
                 diagnostic: Some(format!("Invalid shortcut: {parse_err}")),
                 fallback_instructions: Some(
-                    "Choose a shortcut with at least one modifier key (e.g. Ctrl+Shift+Space or Alt+Space)."
+                    "Choose a shortcut with at least one modifier key (e.g. Ctrl+Shift+Space)."
                         .to_owned(),
                 ),
             };
         }
     };
 
-    if let Err(validation_err) = shortcut.validate_for_global_registration(platform) {
+    if let Err(rejection) = ShortcutRules::for_platform(platform).check(shortcut) {
         return shale_core::GlobalHotkeyStatus {
             state: shale_core::GlobalHotkeyState::Error,
             backend: backend_name,
             shortcut: formatted_shortcut,
             portal_trigger_description: None,
-            diagnostic: Some(validation_err.to_string()),
+            diagnostic: Some(rejection.to_string()),
             fallback_instructions: Some(conflict_fallback_instructions(platform, shortcut)),
         };
     }

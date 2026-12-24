@@ -3,10 +3,12 @@
 use std::error::Error;
 use std::fmt;
 
-use shale_core::{CoreEvent, NotificationLevel};
+use shale_core::{CoreEvent, GlobalHotkeyStatus, NotificationLevel};
 use tokio::sync::mpsc;
 
-use super::{GlobalShortcut, Platform, QUICK_ASK_SHORTCUT_ID, ShortcutParseError};
+use super::{
+    GlobalShortcut, Platform, QUICK_ASK_SHORTCUT_ID, ShortcutParseError, ShortcutRejection,
+};
 
 /// High-level Shale action invoked when a global shortcut fires.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -178,6 +180,9 @@ pub enum HotkeyEvent {
         reason: String,
         fallback_instructions: String,
     },
+    /// A shortcut stopped or started working without a request from Shale, for
+    /// example because the keyboard layout changed or the desktop portal restarted.
+    StatusChanged(GlobalHotkeyStatus),
 }
 
 /// Maps a [`HotkeyEvent`] from [`HotkeyDaemon`](super::HotkeyDaemon) into a UI-consumable [`CoreEvent`].
@@ -245,6 +250,15 @@ pub fn hotkey_event_to_core_event(event: HotkeyEvent) -> Option<CoreEvent> {
                 "global hotkey backend unavailable; falling back to in-app shortcut"
             );
             None
+        }
+        HotkeyEvent::StatusChanged(status) => {
+            tracing::info!(
+                state = ?status.state,
+                backend = %status.backend,
+                diagnostic = status.diagnostic.as_deref().unwrap_or_default(),
+                "global hotkey status changed"
+            );
+            Some(CoreEvent::GlobalHotkeyStatusUpdated { status })
         }
     }
 }
@@ -368,10 +382,7 @@ impl fmt::Display for HotkeyError {
                 write!(f, "shortcut {shortcut} is reserved by the OS: {reason}")
             }
             Self::UnsafeGlobalShortcut { shortcut, reason } => {
-                write!(
-                    f,
-                    "shortcut {shortcut} is unsafe as a global hotkey: {reason}"
-                )
+                write!(f, "shortcut {shortcut} cannot be a global hotkey: {reason}")
             }
             Self::DuplicateId { id } => write!(f, "shortcut ID '{id}' is already registered"),
             Self::NotRegistered { id } => write!(f, "shortcut ID '{id}' is not registered"),
@@ -400,6 +411,26 @@ impl fmt::Display for HotkeyError {
 }
 
 impl Error for HotkeyError {}
+
+impl HotkeyError {
+    /// Turns a refusal by [`ShortcutRules`](super::ShortcutRules) into a daemon error.
+    pub(super) fn from_rejection(
+        id: &str,
+        shortcut: GlobalShortcut,
+        rejection: ShortcutRejection,
+    ) -> Self {
+        match rejection {
+            ShortcutRejection::Unsafe { reason } => Self::UnsafeGlobalShortcut { shortcut, reason },
+            ShortcutRejection::Reserved { reason } => Self::ReservedShortcut { shortcut, reason },
+            ShortcutRejection::InApp { reason } => Self::Conflict {
+                id: id.to_owned(),
+                shortcut,
+                conflicting_id: None,
+                detail: reason,
+            },
+        }
+    }
+}
 
 impl From<ShortcutParseError> for HotkeyError {
     fn from(err: ShortcutParseError) -> Self {
@@ -440,6 +471,30 @@ pub trait HotkeyBackend: Send + Sync {
 
     /// Returns all currently active shortcut registrations held by this backend.
     fn active_bindings(&self) -> Vec<RegisteredShortcut>;
+
+    /// Why the shortcut registered under `id` does not work now, although it was
+    /// registered and nobody unregistered it. `None` while it works.
+    fn binding_problem(&self, _id: &str) -> Option<String> {
+        None
+    }
+
+    /// Registers a shortcut again that has a [`Self::binding_problem`]. This may
+    /// show a dialog of the desktop, like [`Self::register`].
+    fn restore_binding(&mut self, id: &str) -> Result<RegisteredShortcut, HotkeyError> {
+        Err(HotkeyError::NotRegistered { id: id.to_owned() })
+    }
+
+    /// Asks the backend to report on `lost` each time the system drops its
+    /// connection. Returns `false` if this backend has none that can be lost.
+    fn watch_connection(&mut self, _lost: std::sync::mpsc::Sender<()>) -> bool {
+        false
+    }
+
+    /// Opens a lost connection again. Never shows a dialog, so the shortcuts may
+    /// still need [`Self::restore_binding`] afterwards.
+    fn reconnect(&mut self) -> Result<(), HotkeyError> {
+        Ok(())
+    }
 
     /// Releases all registered shortcuts and stops any listener session.
     fn stop(&mut self) -> Result<(), HotkeyError>;

@@ -6,32 +6,269 @@ use std::sync::{Arc, Mutex};
 
 use x11rb::connection::Connection as _;
 use x11rb::errors::ReplyError;
+use x11rb::protocol::xkb::{self, ConnectionExt as _};
 use x11rb::protocol::xproto::{
     CLIENT_MESSAGE_EVENT, ClientMessageData, ClientMessageEvent, ConnectionExt as _,
-    CreateWindowAux, EventMask, GrabMode, ModMask, Window, WindowClass,
+    CreateWindowAux, EventMask, GrabMode, Mapping, ModMask, Window, WindowClass,
 };
 use x11rb::protocol::{ErrorKind, Event};
 use x11rb::rust_connection::RustConnection;
 
-use super::status::generic_fallback_instructions;
-use super::x11::X11KeySpec;
+use super::status::{
+    active_binding_status, failure_details_from_error, generic_fallback_instructions,
+    lost_binding_status,
+};
+use super::x11::{X11KeySpec, X11Keymap};
 use super::{
-    BackendAvailability, BackendKind, HotkeyError, HotkeyEvent, HotkeyEventSink, Platform,
-    RegisteredShortcut, ShortcutBinding,
+    BackendAvailability, BackendKind, GlobalShortcut, HotkeyError, HotkeyEvent, HotkeyEventSink,
+    Platform, RegisteredShortcut, ShortcutBinding,
 };
 
 struct X11SharedState {
     sink: HotkeyEventSink,
-    grabs: BTreeMap<String, (X11KeySpec, Vec<u8>, RegisteredShortcut)>,
+    keymap: X11Keymap,
+    grabs: BTreeMap<String, X11Grab>,
+}
+
+struct X11Grab {
+    spec: X11KeySpec,
+    /// Empty while the shortcut is not grabbed, see `problem`.
+    keycodes: Vec<u8>,
+    registered: RegisteredShortcut,
+    /// Why the last keyboard layout change left the shortcut without a grab.
+    problem: Option<HotkeyError>,
+}
+
+/// Asks the X server to report every change of the keyboard map.
+///
+/// A client that uses the XKB extension no longer gets the core `MappingNotify`
+/// for a new keymap, such as one from `setxkbmap`, so it must ask for the XKB
+/// events. They, like `MappingNotify`, do not depend on the focused window.
+fn select_keymap_events(conn: &RustConnection) -> Result<(), ReplyError> {
+    let version = conn.xkb_use_extension(1, 0)?.reply()?;
+    if !version.supported {
+        return Err(ReplyError::ConnectionError(
+            x11rb::errors::ConnectionError::UnsupportedExtension,
+        ));
+    }
+    let map_parts = xkb::MapPart::KEY_TYPES | xkb::MapPart::KEY_SYMS | xkb::MapPart::MODIFIER_MAP;
+    conn.xkb_select_events(
+        xkb::ID::USE_CORE_KBD.into(),
+        xkb::EventType::default(),
+        xkb::EventType::NEW_KEYBOARD_NOTIFY | xkb::EventType::MAP_NOTIFY,
+        map_parts,
+        map_parts,
+        &xkb::SelectEventsAux::new(),
+    )?
+    .check()
+}
+
+/// Reads the keyboard and modifier mapping that the X server uses now.
+///
+/// The core `GetKeyboardMapping` mixes the layouts and modifier levels of a key
+/// in one list, so the symbols come from the XKB extension.
+fn read_keymap(conn: &RustConnection) -> Result<X11Keymap, ReplyError> {
+    let none = xkb::MapPart::default();
+    let map = conn.xkb_get_map(
+        xkb::ID::USE_CORE_KBD.into(),
+        xkb::MapPart::KEY_SYMS,
+        none,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        xkb::VMod::default(),
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+    )?;
+    let modifiers = conn.get_modifier_mapping()?;
+    let map = map.reply()?;
+    let keys = map
+        .map
+        .syms_rtrn
+        .unwrap_or_default()
+        .iter()
+        .map(|key| {
+            // The low four bits hold the number of groups.
+            let groups = usize::from(key.group_info & 0x0f);
+            key.syms
+                .chunks(usize::from(key.width).max(1))
+                .take(groups)
+                .map(<[u32]>::to_vec)
+                .collect()
+        })
+        .collect();
+    Ok(X11Keymap {
+        min_keycode: map.first_key_sym,
+        keys,
+        modifier_keycodes: modifiers.reply()?.keycodes,
+    })
+}
+
+/// Returns which of the loaded keyboard layouts is in use now.
+fn active_group(conn: &RustConnection) -> Result<u8, ReplyError> {
+    let state = conn.xkb_get_state(xkb::ID::USE_CORE_KBD.into())?.reply()?;
+    Ok(state.group.into())
+}
+
+fn keymap_error(err: &ReplyError) -> HotkeyError {
+    HotkeyError::BackendFailure {
+        backend: BackendKind::X11,
+        detail: format!("failed to read X11 keyboard mapping: {err}"),
+    }
+}
+
+/// Finds the keys for `shortcut` on the current layout and grabs them.
+fn grab_shortcut(
+    conn: &RustConnection,
+    root: Window,
+    keymap: &X11Keymap,
+    id: &str,
+    shortcut: GlobalShortcut,
+) -> Result<(X11KeySpec, Vec<u8>), HotkeyError> {
+    let spec = X11KeySpec::from_shortcut(shortcut).with_num_lock_mask(keymap.num_lock_mask());
+    let group = active_group(conn).map_err(|err| keymap_error(&err))?;
+    let keycodes = keymap
+        .resolve_keycodes(spec.keysym, shortcut.key.canonical_name(), group)
+        .map_err(|reason| HotkeyError::UnsafeGlobalShortcut { shortcut, reason })?;
+    grab_keycodes(conn, root, &spec, &keycodes).map_err(|err| {
+        if is_already_grabbed(&err) {
+            HotkeyError::Conflict {
+                id: id.to_owned(),
+                shortcut,
+                conflicting_id: None,
+                detail: "XGrabKey BadAccess: key combination already grabbed by another X11 client"
+                    .to_owned(),
+            }
+        } else {
+            HotkeyError::BackendFailure {
+                backend: BackendKind::X11,
+                detail: format!("XGrabKey failed: {err}"),
+            }
+        }
+    })?;
+    Ok((spec, keycodes))
+}
+
+impl X11Grab {
+    /// Releases the old keys and grabs those that the current layout has.
+    fn move_to(
+        &mut self,
+        conn: &RustConnection,
+        root: Window,
+        keymap: &X11Keymap,
+    ) -> Result<(), HotkeyError> {
+        ungrab_keycodes(conn, root, &self.spec, &self.keycodes);
+        self.keycodes.clear();
+        let RegisteredShortcut { id, effective, .. } = &self.registered;
+        let grabbed = grab_shortcut(conn, root, keymap, id, *effective);
+        self.problem = grabbed.as_ref().err().cloned();
+        (self.spec, self.keycodes) = grabbed?;
+        Ok(())
+    }
+}
+
+/// Grabs `spec` on all `keycodes`, or on none of them if one fails.
+fn grab_keycodes(
+    conn: &RustConnection,
+    root: Window,
+    spec: &X11KeySpec,
+    keycodes: &[u8],
+) -> Result<(), ReplyError> {
+    for &keycode in keycodes {
+        for &modifiers in &spec.ignore_lock_masks {
+            let grabbed = conn
+                .grab_key(
+                    false,
+                    root,
+                    ModMask::from(modifiers),
+                    keycode,
+                    GrabMode::ASYNC,
+                    GrabMode::ASYNC,
+                )
+                .map_err(ReplyError::from)
+                .and_then(|cookie| cookie.check());
+            if let Err(err) = grabbed {
+                // Releasing a key that was not grabbed yet has no effect.
+                ungrab_keycodes(conn, root, spec, keycodes);
+                return Err(err);
+            }
+        }
+    }
+    let _ = conn.flush();
+    Ok(())
+}
+
+fn ungrab_keycodes(conn: &RustConnection, root: Window, spec: &X11KeySpec, keycodes: &[u8]) {
+    for &keycode in keycodes {
+        for &modifiers in &spec.ignore_lock_masks {
+            let _ = conn.ungrab_key(keycode, root, ModMask::from(modifiers));
+        }
+    }
+    let _ = conn.flush();
+}
+
+fn is_already_grabbed(err: &ReplyError) -> bool {
+    matches!(err, ReplyError::X11Error(x11_err) if x11_err.error_kind == ErrorKind::Access)
+}
+
+/// Moves every grab to the keycodes that the current layout has for it.
+///
+/// The X server grabs physical keys, so after a layout change the old grabs
+/// would fire on whatever character their keys type now. A switch between
+/// layouts that are both loaded is not a change: the shortcut stays on its key.
+fn regrab_after_mapping_change(conn: &RustConnection, root: Window, shared: &mut X11SharedState) {
+    let keymap = match read_keymap(conn) {
+        Ok(keymap) => keymap,
+        Err(err) => {
+            tracing::warn!(error = %err, "failed to read the changed X11 keyboard mapping");
+            return;
+        }
+    };
+    // One layout change sends several notifications.
+    if keymap == shared.keymap {
+        return;
+    }
+    shared.keymap = keymap;
+    for grab in shared.grabs.values_mut() {
+        let was_lost = grab.problem.is_some();
+        let moved = grab.move_to(conn, root, &shared.keymap);
+        let registered = &grab.registered;
+        let status = match moved {
+            Ok(()) if !was_lost => continue,
+            Ok(()) => active_binding_status(registered, Platform::Linux),
+            Err(err) => {
+                let (reason, fallback_instructions) =
+                    failure_details_from_error(&err, Platform::Linux, registered.effective);
+                shared.sink.emit(HotkeyEvent::RegistrationFailed {
+                    id: registered.id.clone(),
+                    shortcut: registered.effective,
+                    reason,
+                    fallback_instructions,
+                });
+                lost_binding_status(registered, Platform::Linux, lost_grab_problem(&err))
+            }
+        };
+        shared.sink.emit(HotkeyEvent::StatusChanged(status));
+    }
+}
+
+fn lost_grab_problem(err: &HotkeyError) -> String {
+    format!("The shortcut stopped working when the keyboard layout changed: {err}")
 }
 
 pub(super) struct X11NativeState {
     conn: Arc<RustConnection>,
     root: Window,
     wakeup_window: Window,
-    min_keycode: u8,
-    keysyms_per_keycode: usize,
-    keysyms: Vec<u32>,
     shared: Arc<Mutex<X11SharedState>>,
     stop_flag: Arc<AtomicBool>,
     listener_thread: Option<std::thread::JoinHandle<()>>,
@@ -98,23 +335,13 @@ impl X11NativeState {
             detail: format!("failed to create X11 wakeup window: {err}"),
         })?;
 
-        let min_keycode = conn.setup().min_keycode;
-        let max_keycode = conn.setup().max_keycode;
-        let count = max_keycode.saturating_sub(min_keycode).saturating_add(1);
-        let mapping = conn
-            .get_keyboard_mapping(min_keycode, count)
-            .map_err(|err| HotkeyError::BackendFailure {
-                backend: BackendKind::X11,
-                detail: format!("failed to request X11 keyboard mapping: {err}"),
-            })?
-            .reply()
-            .map_err(|err| HotkeyError::BackendFailure {
-                backend: BackendKind::X11,
-                detail: format!("failed to read X11 keyboard mapping: {err}"),
-            })?;
+        // Before the first read, so that no change in between is missed.
+        select_keymap_events(&conn).map_err(|err| keymap_error(&err))?;
+        let keymap = read_keymap(&conn).map_err(|err| keymap_error(&err))?;
 
         let shared = Arc::new(Mutex::new(X11SharedState {
             sink,
+            keymap,
             grabs: BTreeMap::new(),
         }));
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -134,9 +361,10 @@ impl X11NativeState {
                         Ok(Event::KeyPress(ev)) => {
                             let normalized_mask = u16::from(ev.state) & RELEVANT_MODS;
                             let guard = thread_shared.lock().unwrap_or_else(|e| e.into_inner());
-                            for (grab_spec, keycodes, registered) in guard.grabs.values() {
-                                if grab_spec.modifier_mask == normalized_mask
-                                    && keycodes.contains(&ev.detail)
+                            for grab in guard.grabs.values() {
+                                let registered = &grab.registered;
+                                if grab.spec.modifier_mask == normalized_mask
+                                    && grab.keycodes.contains(&ev.detail)
                                 {
                                     guard.sink.emit(HotkeyEvent::Triggered {
                                         id: registered.id.clone(),
@@ -148,6 +376,15 @@ impl X11NativeState {
                                     break;
                                 }
                             }
+                        }
+                        // Sent to every client. Shale has no use for pointer buttons.
+                        Ok(Event::MappingNotify(ev)) if ev.request != Mapping::POINTER => {
+                            let mut guard = thread_shared.lock().unwrap_or_else(|e| e.into_inner());
+                            regrab_after_mapping_change(&thread_conn, root, &mut guard);
+                        }
+                        Ok(Event::XkbNewKeyboardNotify(_) | Event::XkbMapNotify(_)) => {
+                            let mut guard = thread_shared.lock().unwrap_or_else(|e| e.into_inner());
+                            regrab_after_mapping_change(&thread_conn, root, &mut guard);
                         }
                         Ok(Event::ClientMessage(ev)) if ev.window == wakeup_window => {
                             if thread_stop.load(Ordering::Acquire) {
@@ -176,36 +413,19 @@ impl X11NativeState {
             conn,
             root,
             wakeup_window,
-            min_keycode,
-            keysyms_per_keycode: usize::from(mapping.keysyms_per_keycode),
-            keysyms: mapping.keysyms,
             shared,
             stop_flag,
             listener_thread: Some(listener_thread),
         })
     }
 
-    fn keycodes_for_keysym(&self, target_keysym: u32) -> Vec<u8> {
-        if self.keysyms_per_keycode == 0 {
-            return Vec::new();
-        }
-        let mut matches = Vec::new();
-        for (offset, chunk) in self.keysyms.chunks(self.keysyms_per_keycode).enumerate() {
-            if chunk.contains(&target_keysym)
-                && let Ok(offset_u8) = u8::try_from(offset)
-                && let Some(keycode) = self.min_keycode.checked_add(offset_u8)
-            {
-                matches.push(keycode);
-            }
-        }
-        matches
-    }
-
     pub(super) fn dispatch_keypress(&self, spec: X11KeySpec, timestamp_ms: u64) -> bool {
-        let normalized_mask = spec.modifier_mask & !(X11KeySpec::LOCK_MASK | X11KeySpec::MOD2_MASK);
         let shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-        for (grab_spec, _, registered) in shared.grabs.values() {
-            if grab_spec.keysym == spec.keysym && grab_spec.modifier_mask == normalized_mask {
+        let normalized_mask =
+            spec.modifier_mask & !(X11KeySpec::LOCK_MASK | shared.keymap.num_lock_mask());
+        for grab in shared.grabs.values() {
+            let registered = &grab.registered;
+            if grab.spec.keysym == spec.keysym && grab.spec.modifier_mask == normalized_mask {
                 return shared.sink.emit(HotkeyEvent::Triggered {
                     id: registered.id.clone(),
                     action: registered.action.clone(),
@@ -223,79 +443,28 @@ impl X11NativeState {
         binding: &ShortcutBinding,
     ) -> Result<RegisteredShortcut, HotkeyError> {
         let effective = binding.shortcut.normalize_for_platform(Platform::Linux);
+        // Held until the grab is stored, so that a layout change in between
+        // cannot leave it on the old keycodes.
+        let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
         let spec = X11KeySpec::from_shortcut(effective);
-        {
-            let shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some((existing_id, _)) = shared.grabs.iter().find(|(_, (s, _, _))| {
-                s.keysym == spec.keysym && s.modifier_mask == spec.modifier_mask
-            }) {
-                return Err(HotkeyError::Conflict {
-                    id: binding.id.clone(),
-                    shortcut: effective,
-                    conflicting_id: Some(existing_id.clone()),
-                    detail: "XGrabKey BadAccess: key combination already grabbed".to_owned(),
-                });
-            }
-        }
-
-        let keycodes = self.keycodes_for_keysym(spec.keysym);
-        if keycodes.is_empty() {
-            return Err(HotkeyError::BackendFailure {
-                backend: BackendKind::X11,
-                detail: format!(
-                    "X11 keymap has no keycode mapped to keysym 0x{:04x}",
-                    spec.keysym
-                ),
+        if let Some((existing_id, _)) = shared.grabs.iter().find(|(_, grab)| {
+            grab.spec.keysym == spec.keysym && grab.spec.modifier_mask == spec.modifier_mask
+        }) {
+            return Err(HotkeyError::Conflict {
+                id: binding.id.clone(),
+                shortcut: effective,
+                conflicting_id: Some(existing_id.clone()),
+                detail: "XGrabKey BadAccess: key combination already grabbed".to_owned(),
             });
         }
 
-        let mut applied: Vec<(u8, u16)> = Vec::new();
-        for &keycode in &keycodes {
-            for &lock_mask in &spec.ignore_lock_masks {
-                let mod_bits = spec.modifier_mask | lock_mask;
-                let grab_res = self
-                    .conn
-                    .grab_key(
-                        false,
-                        self.root,
-                        ModMask::from(mod_bits),
-                        keycode,
-                        GrabMode::ASYNC,
-                        GrabMode::ASYNC,
-                    )
-                    .map_err(ReplyError::from)
-                    .and_then(|cookie| cookie.check());
-
-                match grab_res {
-                    Ok(()) => applied.push((keycode, mod_bits)),
-                    Err(err) => {
-                        for (kc, mb) in applied {
-                            let _ = self.conn.ungrab_key(kc, self.root, ModMask::from(mb));
-                        }
-                        let _ = self.conn.flush();
-                        if matches!(
-                            &err,
-                            ReplyError::X11Error(x11_err)
-                                if x11_err.error_kind == ErrorKind::Access
-                        ) {
-                            return Err(HotkeyError::Conflict {
-                                id: binding.id.clone(),
-                                shortcut: effective,
-                                conflicting_id: None,
-                                detail:
-                                    "XGrabKey BadAccess: key combination already grabbed by another X11 client"
-                                        .to_owned(),
-                            });
-                        }
-                        return Err(HotkeyError::BackendFailure {
-                            backend: BackendKind::X11,
-                            detail: format!("XGrabKey failed: {err}"),
-                        });
-                    }
-                }
-            }
-        }
-        let _ = self.conn.flush();
+        let (spec, keycodes) = grab_shortcut(
+            &self.conn,
+            self.root,
+            &shared.keymap,
+            &binding.id,
+            effective,
+        )?;
 
         let registered = RegisteredShortcut {
             id: binding.id.clone(),
@@ -306,12 +475,40 @@ impl X11NativeState {
             backend: BackendKind::X11,
             portal_trigger_description: None,
         };
-        self.shared
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .grabs
-            .insert(binding.id.clone(), (spec, keycodes, registered.clone()));
+        shared.grabs.insert(
+            binding.id.clone(),
+            X11Grab {
+                spec,
+                keycodes,
+                registered: registered.clone(),
+                problem: None,
+            },
+        );
         Ok(registered)
+    }
+
+    /// Why the shortcut registered under `id` has no grab now.
+    pub(super) fn binding_problem(&self, id: &str) -> Option<String> {
+        let shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        shared
+            .grabs
+            .get(id)?
+            .problem
+            .as_ref()
+            .map(lost_grab_problem)
+    }
+
+    /// Tries again to grab a shortcut that a layout change left without a grab.
+    /// If that fails, the next layout change still tries once more.
+    pub(super) fn restore_binding(&self, id: &str) -> Result<RegisteredShortcut, HotkeyError> {
+        let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
+        let X11SharedState { keymap, grabs, .. } = &mut *shared;
+        let grab = grabs
+            .get_mut(id)
+            .ok_or_else(|| HotkeyError::NotRegistered { id: id.to_owned() })?;
+        *keymap = read_keymap(&self.conn).map_err(|err| keymap_error(&err))?;
+        grab.move_to(&self.conn, self.root, keymap)?;
+        Ok(grab.registered.clone())
     }
 
     pub(super) fn unregister(&self, id: &str) {
@@ -321,17 +518,8 @@ impl X11NativeState {
             .unwrap_or_else(|e| e.into_inner())
             .grabs
             .remove(id);
-        if let Some((spec, keycodes, _)) = removed {
-            for keycode in keycodes {
-                for &lock_mask in &spec.ignore_lock_masks {
-                    let _ = self.conn.ungrab_key(
-                        keycode,
-                        self.root,
-                        ModMask::from(spec.modifier_mask | lock_mask),
-                    );
-                }
-            }
-            let _ = self.conn.flush();
+        if let Some(grab) = removed {
+            ungrab_keycodes(&self.conn, self.root, &grab.spec, &grab.keycodes);
         }
     }
 
@@ -341,31 +529,18 @@ impl X11NativeState {
             .unwrap_or_else(|e| e.into_inner())
             .grabs
             .values()
-            .map(|(_, _, r)| r.clone())
+            .filter(|grab| grab.problem.is_none())
+            .map(|grab| grab.registered.clone())
             .collect()
     }
 
     pub(super) fn stop(&mut self) {
-        let grabs: Vec<(X11KeySpec, Vec<u8>)> = {
+        let grabs = {
             let mut shared = self.shared.lock().unwrap_or_else(|e| e.into_inner());
-            let items = shared
-                .grabs
-                .values()
-                .map(|(spec, keycodes, _)| (*spec, keycodes.clone()))
-                .collect();
-            shared.grabs.clear();
-            items
+            std::mem::take(&mut shared.grabs)
         };
-        for (spec, keycodes) in grabs {
-            for keycode in keycodes {
-                for &lock_mask in &spec.ignore_lock_masks {
-                    let _ = self.conn.ungrab_key(
-                        keycode,
-                        self.root,
-                        ModMask::from(spec.modifier_mask | lock_mask),
-                    );
-                }
-            }
+        for grab in grabs.values() {
+            ungrab_keycodes(&self.conn, self.root, &grab.spec, &grab.keycodes);
         }
         self.stop_flag.store(true, Ordering::Release);
         let wake_event = ClientMessageEvent {

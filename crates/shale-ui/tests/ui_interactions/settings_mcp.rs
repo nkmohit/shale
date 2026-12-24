@@ -899,6 +899,62 @@ fn settings_keybindings_global_hotkey_recorder_and_portal_diagnostics(cx: &mut T
     .unwrap();
 }
 
+/// GPUI reports `Alt+Shift+7` on a German keyboard as `alt-/`, without the Shift.
+#[gpui_kit::test]
+fn recorder_refuses_a_key_that_the_keystroke_does_not_identify(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Keybindings;
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let record = |keystroke: &str,
+                      shift: bool,
+                      window: &mut gpui_kit::Window,
+                      cx: &mut gpui_kit::App| {
+            commands.lock().unwrap().clear();
+            window.render_frame(cx);
+            window.click("global-hotkey-record-btn", cx);
+            window.render_frame(cx);
+            window.dispatch_event(
+                gpui_kit::PlatformInput::ModifiersChanged(gpui_kit::ModifiersChangedEvent {
+                    modifiers: gpui_kit::Modifiers {
+                        alt: true,
+                        shift,
+                        ..Default::default()
+                    },
+                    capslock: Default::default(),
+                }),
+                cx,
+            );
+            window.press(keystroke, cx);
+            window.render_frame(cx);
+            let state = view.read(cx).state();
+            assert!(!state.recording_global_shortcut, "{keystroke}");
+            let sent = commands.lock().unwrap().iter().find_map(|c| match c {
+                AppCommand::RebindGlobalShortcut { shortcut } => Some(shortcut.clone()),
+                _ => None,
+            });
+            (sent, state.global_shortcut_conflict.clone())
+        };
+
+        let (sent, problem) = record("alt-/", true, window, cx);
+        assert_eq!(sent, None);
+        assert!(problem.is_some_and(|text| text.contains("Shift turns the key into '/'")));
+
+        let (sent, problem) = record("alt-ß", false, window, cx);
+        assert_eq!(sent, None);
+        assert!(problem.is_some_and(|text| text.contains("cannot use 'ß'")));
+
+        // The same character typed without Shift names its key, and letters keep Shift.
+        let (sent, problem) = record("alt-/", false, window, cx);
+        assert_eq!((sent.as_deref(), problem), (Some("Alt+/"), None));
+        let (sent, problem) = record("alt-shift-j", true, window, cx);
+        assert_eq!((sent.as_deref(), problem), (Some("Alt+Shift+J"), None));
+    })
+    .unwrap();
+}
+
 #[gpui_kit::test]
 fn long_mcp_error_wraps_below_the_row_and_keeps_its_controls_in_bounds(cx: &mut TestAppContext) {
     // As long as the message gets: the server's error body is cut at 512 bytes.

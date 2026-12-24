@@ -3,6 +3,7 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
+use super::status::lost_binding_status;
 use super::{
     BackendAvailability, BackendKind, BoundPortalShortcut, GlobalShortcut, HotkeyAction,
     HotkeyBackend, HotkeyError, HotkeyEvent, HotkeyEventSink, LinuxDbusPortalTransport, Platform,
@@ -150,6 +151,13 @@ pub enum PortalSignal {
         session_handle: String,
         shortcuts: Vec<BoundPortalShortcut>,
     },
+    /// The portal closed the session, the portal service went away, or the
+    /// session bus disconnected. No other signal follows for this session.
+    SessionLost {
+        session_handle: String,
+        /// What happened, as a sentence without the final period.
+        reason: String,
+    },
 }
 
 /// Thread-safe callback invoked by a live [`PortalTransport`] when D-Bus portal signals arrive.
@@ -183,6 +191,12 @@ struct WaylandSignalDispatchState {
     session_handle: Option<String>,
     sink: Option<HotkeyEventSink>,
     actions: BTreeMap<String, (HotkeyAction, GlobalShortcut)>,
+    /// Shortcuts that the portal granted in this session.
+    granted: Vec<RegisteredShortcut>,
+    /// Why the session ended, if it did so without a request from Shale.
+    lost: Option<String>,
+    /// Told each time that `lost` is set.
+    watcher: Option<std::sync::mpsc::Sender<()>>,
 }
 
 /// Wayland [`HotkeyBackend`] driven by [`XdgPortalSession`] and a [`PortalTransport`].
@@ -262,6 +276,7 @@ impl WaylandPortalBackend {
                     .actions
                     .insert(id.clone(), (reg.action.clone(), reg.effective));
             }
+            guard.granted = self.active.values().cloned().collect();
         }
     }
 
@@ -276,10 +291,20 @@ impl WaylandPortalBackend {
         })?;
         self.session.on_create_session_response(code, handle)?;
         self.bind_attempted = false;
+        // What the previous session granted ended with it.
+        self.active.clear();
+        self.signal_state().lost = None;
+        self.sync_signal_state();
         Ok(())
     }
 
+    fn signal_state(&self) -> std::sync::MutexGuard<'_, WaylandSignalDispatchState> {
+        self.signal_state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     fn close_session(&mut self) {
+        // The end of the connection that follows is wanted, so it is no loss.
+        self.signal_state().session_handle = None;
         if let Some(close_req) = self.session.close() {
             let _ = self.transport.close_session(&close_req);
         }
@@ -383,6 +408,31 @@ impl HotkeyBackend for WaylandPortalBackend {
                         }
                     }
                 }
+                PortalSignal::SessionLost {
+                    session_handle,
+                    reason,
+                } => {
+                    if let Ok(mut guard) = signal_state.lock()
+                        && guard.session_handle.as_deref() == Some(session_handle.as_str())
+                        && guard.lost.is_none()
+                    {
+                        tracing::warn!(reason = %reason, "global shortcuts portal session ended");
+                        let problem = format!("{reason}. Shale tries to connect again");
+                        if let Some(event_sink) = &guard.sink {
+                            for registered in &guard.granted {
+                                event_sink.emit(HotkeyEvent::StatusChanged(lost_binding_status(
+                                    registered,
+                                    Platform::Linux,
+                                    problem.clone(),
+                                )));
+                            }
+                        }
+                        guard.lost = Some(problem);
+                        if let Some(watcher) = &guard.watcher {
+                            let _ = watcher.send(());
+                        }
+                    }
+                }
             }));
 
         self.open_session()?;
@@ -433,7 +483,46 @@ impl HotkeyBackend for WaylandPortalBackend {
     }
 
     fn active_bindings(&self) -> Vec<RegisteredShortcut> {
+        if self.signal_state().lost.is_some() {
+            return Vec::new();
+        }
         self.active.values().cloned().collect()
+    }
+
+    fn binding_problem(&self, id: &str) -> Option<String> {
+        if !self.bindings.contains_key(id) {
+            return None;
+        }
+        self.signal_state().lost.clone().or_else(|| {
+            (!self.active.contains_key(id)).then(|| {
+                "The desktop portal ended the session of the shortcut, and the shortcut is not \
+                 bound again. The desktop may ask you when it is bound, so Shale tries this by \
+                 itself only once after each start"
+                    .to_owned()
+            })
+        })
+    }
+
+    fn restore_binding(&mut self, id: &str) -> Result<RegisteredShortcut, HotkeyError> {
+        self.reconnect()?;
+        self.sync_portal_bindings()?;
+        self.active
+            .get(id)
+            .cloned()
+            .ok_or_else(|| HotkeyError::NotRegistered { id: id.to_owned() })
+    }
+
+    fn watch_connection(&mut self, lost: std::sync::mpsc::Sender<()>) -> bool {
+        self.signal_state().watcher = Some(lost);
+        true
+    }
+
+    fn reconnect(&mut self) -> Result<(), HotkeyError> {
+        if self.signal_state().lost.is_none() {
+            return Ok(());
+        }
+        self.close_session();
+        self.open_session()
     }
 
     fn stop(&mut self) -> Result<(), HotkeyError> {

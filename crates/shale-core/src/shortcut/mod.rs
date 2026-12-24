@@ -1,12 +1,165 @@
-//! Global shortcut parsing, normalization, formatting, and OS reserved-key validation.
+//! Global shortcut parsing, normalization, formatting, and the rules that decide
+//! which shortcuts Shale may register system-wide ([`ShortcutRules`]).
+
+mod keycode;
+mod rules;
 
 use std::error::Error;
 use std::fmt;
+use std::ops::{BitAnd, BitOr, BitOrAssign};
 use std::str::FromStr;
 
 use serde_json::{Value, json};
 
-use super::{HotkeyError, KeyCode, Modifiers, Platform};
+pub use keycode::KeyCode;
+pub use rules::{InAppShortcut, ShortcutRejection, ShortcutRules};
+
+/// Target desktop operating system for shortcut normalization and formatting.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord)]
+pub enum Platform {
+    MacOs,
+    Windows,
+    Linux,
+}
+
+impl Platform {
+    /// Returns the compile-time target platform.
+    #[must_use]
+    pub const fn current() -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            Self::MacOs
+        }
+        #[cfg(target_os = "windows")]
+        {
+            Self::Windows
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        {
+            Self::Linux
+        }
+    }
+
+    /// Returns a human-readable platform label.
+    #[must_use]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::MacOs => "macOS",
+            Self::Windows => "Windows",
+            Self::Linux => "Linux",
+        }
+    }
+}
+
+/// Bitmask of keyboard modifiers for a [`GlobalShortcut`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, PartialOrd, Ord)]
+pub struct Modifiers(u8);
+
+impl Modifiers {
+    /// No modifiers.
+    pub const NONE: Self = Self(0);
+    /// Control (`Ctrl` / `⌃`).
+    pub const CTRL: Self = Self(1 << 0);
+    /// Alt / Option (`Alt` / `⌥`).
+    pub const ALT: Self = Self(1 << 1);
+    /// Shift (`Shift` / `⇧`).
+    pub const SHIFT: Self = Self(1 << 2);
+    /// Super / Command / Windows (`Super` / `⌘` / `Win`).
+    pub const SUPER: Self = Self(1 << 3);
+    /// Cross-platform primary modifier: resolves to `⌘` on macOS and `Ctrl` elsewhere.
+    pub const CMD_OR_CTRL: Self = Self(1 << 4);
+
+    /// Returns an empty modifier set.
+    #[must_use]
+    pub const fn empty() -> Self {
+        Self::NONE
+    }
+
+    /// Returns `true` if no modifier flags are set.
+    #[must_use]
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+
+    /// Returns the raw underlying bitmask.
+    #[must_use]
+    pub const fn bits(self) -> u8 {
+        self.0
+    }
+
+    /// Returns `true` if all flags in `other` are set in `self`.
+    #[must_use]
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    /// Returns `true` if any flag in `other` is set in `self`.
+    #[must_use]
+    pub const fn intersects(self, other: Self) -> bool {
+        (self.0 & other.0) != 0
+    }
+
+    /// Returns the union of two modifier sets.
+    #[must_use]
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    /// Adds all flags from `other` into `self`.
+    pub fn insert(&mut self, other: Self) {
+        self.0 |= other.0;
+    }
+
+    /// Clears all flags in `other` from `self`.
+    pub fn remove(&mut self, other: Self) {
+        self.0 &= !other.0;
+    }
+
+    /// Returns `true` if at least one non-Shift command modifier is present.
+    #[must_use]
+    pub const fn has_primary_modifier(self) -> bool {
+        self.intersects(Self(
+            Self::CTRL.0 | Self::ALT.0 | Self::SUPER.0 | Self::CMD_OR_CTRL.0,
+        ))
+    }
+
+    /// Resolves [`Self::CMD_OR_CTRL`] into [`Self::SUPER`] on macOS or
+    /// [`Self::CTRL`] on Linux and Windows.
+    #[must_use]
+    pub const fn resolve_for_platform(self, platform: Platform) -> Self {
+        if !self.contains(Self::CMD_OR_CTRL) {
+            return self;
+        }
+        let stripped = self.0 & !Self::CMD_OR_CTRL.0;
+        let resolved = match platform {
+            Platform::MacOs => stripped | Self::SUPER.0,
+            Platform::Windows | Platform::Linux => stripped | Self::CTRL.0,
+        };
+        Self(resolved)
+    }
+}
+
+impl BitOr for Modifiers {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self::Output {
+        Self(self.0 | rhs.0)
+    }
+}
+
+impl BitOrAssign for Modifiers {
+    fn bitor_assign(&mut self, rhs: Self) {
+        self.0 |= rhs.0;
+    }
+}
+
+impl BitAnd for Modifiers {
+    type Output = Self;
+
+    fn bitand(self, rhs: Self) -> Self::Output {
+        Self(self.0 & rhs.0)
+    }
+}
 
 /// Errors produced when parsing an accelerator or XDG trigger string.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -234,31 +387,6 @@ impl GlobalShortcut {
         parts.join("-")
     }
 
-    /// Validates that this shortcut is safe to grab globally on `platform`
-    /// (not bare typing input and not reserved for critical OS operations).
-    pub fn validate_for_global_registration(self, platform: Platform) -> Result<(), HotkeyError> {
-        let normalized = self.normalize_for_platform(platform);
-        if normalized.modifiers.is_empty() && !normalized.key.is_function_key() {
-            return Err(HotkeyError::UnsafeGlobalShortcut {
-                shortcut: self,
-                reason: "global shortcut requires at least one modifier key".to_owned(),
-            });
-        }
-        if normalized.modifiers == Modifiers::SHIFT && normalized.key.is_printable_text_key() {
-            return Err(HotkeyError::UnsafeGlobalShortcut {
-                shortcut: self,
-                reason: "Shift alone with a text key interferes with normal typing".to_owned(),
-            });
-        }
-        if let Some(reason) = reserved_system_shortcut_reason(normalized, platform) {
-            return Err(HotkeyError::ReservedShortcut {
-                shortcut: self,
-                reason: reason.to_owned(),
-            });
-        }
-        Ok(())
-    }
-
     /// Serializes this shortcut into a compact JSON representation.
     #[must_use]
     pub fn to_json_value(self) -> Value {
@@ -399,55 +527,4 @@ pub fn parse_xdg_trigger(input: &str) -> Result<GlobalShortcut, ShortcutParseErr
     }
 
     Ok(GlobalShortcut::new(modifiers, parsed_key))
-}
-
-pub(super) fn reserved_system_shortcut_reason(
-    normalized: GlobalShortcut,
-    platform: Platform,
-) -> Option<&'static str> {
-    let mods = normalized.modifiers;
-    let key = normalized.key;
-
-    // Cross-platform secure attention sequence.
-    if mods == (Modifiers::CTRL | Modifiers::ALT) && key == KeyCode::Delete {
-        return Some("Ctrl+Alt+Delete is reserved by the operating system");
-    }
-
-    match platform {
-        Platform::MacOs => {
-            if mods == Modifiers::SUPER && key == KeyCode::Q {
-                return Some("⌘Q is reserved by macOS for quitting the active application");
-            }
-            if mods == Modifiers::SUPER && key == KeyCode::Tab {
-                return Some("⌘Tab is reserved by macOS for application switching");
-            }
-            if mods == (Modifiers::CTRL | Modifiers::SUPER) && key == KeyCode::Q {
-                return Some("⌘⌃Q is reserved by macOS for locking the screen");
-            }
-        }
-        Platform::Windows => {
-            if mods == Modifiers::ALT && key == KeyCode::F4 {
-                return Some("Alt+F4 is reserved by Windows for closing the active window");
-            }
-            if mods == Modifiers::ALT && key == KeyCode::Tab {
-                return Some("Alt+Tab is reserved by Windows for task switching");
-            }
-            if mods == Modifiers::SUPER && key == KeyCode::L {
-                return Some("Win+L is reserved by Windows for locking the workstation");
-            }
-            if mods == (Modifiers::CTRL | Modifiers::SHIFT) && key == KeyCode::Escape {
-                return Some("Ctrl+Shift+Escape is reserved by Windows Task Manager");
-            }
-        }
-        Platform::Linux => {
-            if mods == (Modifiers::CTRL | Modifiers::ALT) && key == KeyCode::Backspace {
-                return Some("Ctrl+Alt+Backspace is reserved for X11 server termination");
-            }
-            if mods == (Modifiers::CTRL | Modifiers::ALT) && key.is_function_key() {
-                return Some("Ctrl+Alt+F1..F12 is reserved for Linux virtual terminal switching");
-            }
-        }
-    }
-
-    None
 }

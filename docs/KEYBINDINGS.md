@@ -218,6 +218,32 @@ Quick Ask is designed for sub-second single-turn queries without leaving your wo
 | Open this prompt in Arena | `⌘⇧A` | `Ctrl+Shift+A` | Carries the prompt into the 4-model Arena composer (overlay only; not available in the standalone `--quick-ask` window) |
 | Dismiss | `Esc` | `Esc` | Closes Quick Ask without persisting an unsubmitted scratch turn |
 
+### System-wide shortcut
+
+**Settings → Keybindings** sets the shortcut that opens Quick Ask from any app. It starts as `⌘⇧Space` / `Ctrl+Shift+Space`. The key in the table above always works inside Shale, whatever you choose here.
+
+Shale refuses a shortcut that would interfere with something else:
+
+- shortcuts that the operating system uses, such as `⌘Space` on macOS, `Win+E` on Windows, or `Ctrl+Alt+T` on Linux
+- shortcuts that Shale uses in its own window, such as `⌘⇧N` / `Ctrl+Shift+N`
+- keys without a modifier or with only `Shift`, except function keys
+- on Windows, `Ctrl+Alt` with a key that types a character. Many keyboard layouts use it as `AltGr`, so it would block characters such as `@` or `€` in every app. On Linux, Shale allows it and shows a warning.
+
+The shortcut you press, the one Settings shows, and the one Shale registers are meant to be the same key with the same modifiers. Shale looks up which key types a letter, digit, or punctuation character on your keyboard layout, and refuses the shortcut with a reason when it cannot be sure:
+
+- a character that your layout types only with `Shift`, `⌥`, or `AltGr`, such as `/` on a German keyboard
+- `Shift` with a digit or punctuation key, because the system reports the shifted character and not the key
+- a character that more than one key types. On Linux (X11), this counts only if one of those keys needs `AltGr`. Otherwise each of them opens Quick Ask.
+
+A key on the numeric keypad counts as the key with the same character in the main block, because Shale cannot tell them apart when you record a shortcut.
+
+If a saved shortcut is no longer allowed, Shale tells you, keeps showing it in Settings, and uses the default until you choose another one. If it is allowed but your keyboard layout has no such key when Shale starts, Shale tells you and registers no global shortcut.
+
+- **macOS:** Shale needs no Accessibility or Input Monitoring permission for this. Some macOS 15 versions refuse shortcuts whose only modifiers are `⌥` or `⌥⇧`. Add `⌘` or `⌃` if that happens. Letters, digits, and punctuation are looked up on the keyboard layout that is active when the shortcut is registered. After you switch to another layout, the shortcut stays on the same key until Shale starts again.
+- **Windows:** punctuation keys follow the keyboard layout that is active when the shortcut is registered. After you switch to another layout, restart Shale to follow it. A character that needs `Shift` or `AltGr` on your layout cannot be used.
+- **Linux (X11):** the shortcut follows a change of the keyboard layout, such as one from `setxkbmap`. If the new layout has no such key, or another app holds it, Settings says so, and **Re-probe portal** tries again. If several layouts are loaded and you switch between them, the shortcut stays on the same key. Record a shortcut while a layout with Latin letters is active. With another one, such as Russian, Shale takes the letter from the US position of the key, so next to a German, French, or Dvorak layout a different key than the one you pressed can open Quick Ask.
+- **Linux (Wayland):** the desktop portal registers the shortcut. If the portal closes the session or restarts, Shale connects again and binds the shortcut once more by itself. It does that only once after each start, because some desktops ask you each time. After that, use **Re-probe portal** in Settings.
+
 ---
 
 ## Keybinding Architecture

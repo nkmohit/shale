@@ -276,7 +276,7 @@ impl ShaleRootView {
                     .accessibility_label("Open Quick Ask")
                     .tooltip(format!(
                         "Quick Ask ({})",
-                        platform_shortcut("⌘⇧Space", "Ctrl+Shift+Space")
+                        self.state.quick_ask_shortcut_label()
                     ))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.toggle_quick_ask(window, cx);

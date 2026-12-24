@@ -875,9 +875,15 @@ impl ShaleRootView {
                         subtitle: self
                             .tool_call_subtitle(&command.action)
                             .or_else(|| command.subtitle.map(str::to_owned)),
-                        shortcut: command
-                            .gpui_action
-                            .and_then(|build| shortcut_label(build().as_ref())),
+                        shortcut: match command.action {
+                            // The user can change this one.
+                            PaletteAction::OpenQuickAsk => {
+                                Some(self.state.quick_ask_shortcut_label())
+                            }
+                            _ => command
+                                .gpui_action
+                                .and_then(|build| shortcut_label(build().as_ref())),
+                        },
                         needs_explicit_choice: command
                             .gpui_action
                             .is_some_and(|build| needs_explicit_choice(build().as_ref())),
@@ -2476,7 +2482,7 @@ impl ShaleRootView {
     ) -> impl IntoElement {
         let p = ShalePalette::from_app(cx);
         let render_section = |section: ShortcutSection, cx: &Context<Self>| {
-            let rows = shortcut_reference_rows(section, self.state.send_mode);
+            let rows = shortcut_reference_rows(section, &self.state);
             if rows.is_empty() {
                 return None;
             }
@@ -2821,20 +2827,24 @@ impl ShaleRootView {
 /// can be empty on platforms where nothing in it has a shortcut.
 ///
 /// Rows come from [`SHORTCUTS`]. The composer section also covers the keys that the text input
-/// handles itself, which depend on the send mode.
+/// handles itself, which depend on the send mode of `state`.
 pub(crate) fn shortcut_reference_rows(
     section: ShortcutSection,
-    send_mode: SendMode,
+    state: &ShaleUiState,
 ) -> Vec<(&'static str, String)> {
     let is_mac = cfg!(target_os = "macos");
-    let mut rows: Vec<(&'static str, String)> = SHORTCUTS
-        .iter()
-        .filter(|shortcut| shortcut.section == section)
-        .filter_map(|shortcut| Some((shortcut.label, shortcut.keys_label(is_mac)?)))
-        .collect();
+    let mut rows: Vec<(&'static str, String)> = Vec::new();
+    for shortcut in SHORTCUTS.iter().filter(|s| s.section == section) {
+        if shortcut.label == "Quick Ask" {
+            // The user can change the system-wide one.
+            rows.extend(state.quick_ask_shortcut_rows());
+        } else if let Some(keys) = shortcut.keys_label(is_mac) {
+            rows.push((shortcut.label, keys));
+        }
+    }
     if section == ShortcutSection::Composer {
         let enter = platform_keystroke_label("enter", "enter");
-        let newline = match send_mode {
+        let newline = match state.send_mode {
             SendMode::EnterSends => {
                 // Plain Enter sends in addition to the `SendPrompt` binding, which is listed first.
                 if let Some((_, keys)) = rows.first_mut() {
@@ -2951,6 +2961,35 @@ mod tests {
     use super::*;
     use crate::actions::sounds_consequential;
     use std::collections::HashSet;
+    use std::sync::Arc;
+
+    use gpui_kit::TestAppContext;
+    use gpui_kit::base::Root;
+
+    #[gpui_kit::test]
+    fn palette_names_the_configured_quick_ask_shortcut(cx: &mut TestAppContext) {
+        cx.update(gpui_kit::init);
+        let mut state = crate::state::ShaleUiState::default();
+        let mut preferences = state.to_preferences();
+        preferences.global_quick_ask_shortcut = "Ctrl+Super+K".into();
+        state.apply_core_event(shale_core::CoreEvent::PreferencesLoaded { preferences });
+        let expected = crate::state::format_global_shortcut_display("Ctrl+Super+K");
+
+        let mut view = None;
+        cx.open_window(gpui_kit::size(px(1200.), px(800.)), |window, cx| {
+            let root = cx.new(|cx| ShaleRootView::with_state(state, Arc::new(|_| {}), window, cx));
+            view = Some(root.clone());
+            Root::new(root, window, cx)
+        });
+        view.expect("view mounted").update(cx, |view, cx| {
+            let entry = view
+                .filtered_palette_entries(cx)
+                .into_iter()
+                .find(|entry| matches!(entry.action, PaletteAction::OpenQuickAsk))
+                .expect("Quick Ask entry");
+            assert_eq!(entry.shortcut.as_deref(), Some(expected.as_str()));
+        });
+    }
 
     fn dummy_entry(group: &'static str, label: &str) -> PaletteEntry {
         PaletteEntry {
@@ -3037,19 +3076,25 @@ mod tests {
 
     #[test]
     fn in_app_reference_lists_every_bound_shortcut() {
-        for send_mode in [SendMode::EnterSends, SendMode::ModEnterSends] {
+        let mut state = ShaleUiState::default();
+        for send_mode in [SendMode::ModEnterSends, SendMode::EnterSends] {
+            state.send_mode = send_mode;
             let listed: HashSet<&str> = ShortcutSection::ALL
                 .into_iter()
-                .flat_map(|section| shortcut_reference_rows(section, send_mode))
+                .flat_map(|section| shortcut_reference_rows(section, &state))
                 .map(|(label, _)| label)
                 .collect();
             for shortcut in SHORTCUTS {
+                let label = match shortcut.label {
+                    "Quick Ask" => "Quick Ask Spotlight",
+                    label => label,
+                };
                 let bound = shortcut.keys_label(cfg!(target_os = "macos")).is_some();
-                assert_eq!(listed.contains(shortcut.label), bound, "{}", shortcut.label);
+                assert_eq!(listed.contains(label), bound, "{label}");
             }
         }
 
-        let composer = shortcut_reference_rows(ShortcutSection::Composer, SendMode::EnterSends);
+        let composer = shortcut_reference_rows(ShortcutSection::Composer, &state);
         assert_eq!(composer[0].0, "Send Prompt");
         assert_eq!(composer[1].0, "Insert Newline");
     }

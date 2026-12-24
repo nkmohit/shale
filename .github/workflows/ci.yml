@@ -136,7 +136,8 @@ jobs:
             libx11-xcb-dev \
             libzstd-dev \
             libvulkan1 \
-            mesa-vulkan-drivers
+            mesa-vulkan-drivers \
+            xvfb
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
@@ -156,6 +157,17 @@ jobs:
       - name: Run shale-ui tests
         if: ${{ !cancelled() && steps.workspace-tests.outcome != 'skipped' }}
         run: cargo test -p shale-ui --lib --test ui_interactions --no-fail-fast --locked
+
+      # Changes the keyboard layout of an X server with setxkbmap, so it needs a
+      # virtual one. The package selection is that of the workspace step, so that
+      # Cargo reuses its build.
+      - name: Test the X11 global shortcut across layout changes
+        if: ${{ !cancelled() && runner.os == 'Linux' && steps.workspace-tests.outcome != 'skipped' }}
+        env:
+          SHALE_X11_LAYOUT_TEST: "1"
+        run: |
+          xvfb-run -a -s "-screen 0 1280x1024x24 -noreset" \
+            cargo test --workspace --exclude shale-ui --test x11_layout_change --locked
 
   msrv:
     name: MSRV

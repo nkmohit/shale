@@ -4649,7 +4649,14 @@ impl ShaleRootView {
         let mono = cx.theme().mono_font_family.clone();
         let status = self.state.global_hotkey_status.clone();
         let recording = self.state.recording_global_shortcut;
-        let conflict = self.state.global_shortcut_conflict.clone();
+        let conflict = self.state.global_shortcut_conflict.clone().or_else(|| {
+            let problem = self.state.saved_shortcut_problem()?;
+            Some(format!(
+                "The saved shortcut {} is not used. {problem} Quick Ask uses {} until you choose another one.",
+                format_global_shortcut_display(&self.state.global_quick_ask_shortcut),
+                format_global_shortcut_display(DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT),
+            ))
+        });
         let current_shortcut_label =
             format_global_shortcut_display(&self.state.global_quick_ask_shortcut);
 
@@ -4923,7 +4930,7 @@ impl ShaleRootView {
             .overflow_hidden();
 
         for (section_idx, section) in ShortcutSection::ALL.into_iter().enumerate() {
-            let rows = shortcut_reference_rows(section, self.state.send_mode);
+            let rows = shortcut_reference_rows(section, &self.state);
             if rows.is_empty() {
                 continue;
             }
