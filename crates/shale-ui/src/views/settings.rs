@@ -16,6 +16,7 @@ use gpui_kit::{
     ListAlignment, ListState, ParentElement as _, Pixels, SharedString, Styled as _, Window, div,
     list, prelude::*, px, relative,
 };
+use shale_core::usage_by_day::{CostKnowledge, UsageTotals};
 use shale_core::{
     AppCommand, CostPeriod, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, ExportFormat, ExternalAppKind,
     GlobalHotkeyState, McpServerStatus, McpTransport, NotificationLevel, PromptCategory,
@@ -25,12 +26,13 @@ use shale_core::{
 
 use crate::state::{
     BUILTIN_PROVIDER_PRESETS, DeleteTarget, SendMode, SettingsTab, ShaleUiState,
-    TOAST_PROGRESS_DURATION_MS, format_global_shortcut_display, sanitized_export_filename,
+    TOAST_PROGRESS_DURATION_MS, format_global_shortcut_display, format_model_count,
+    sanitized_export_filename,
 };
 use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, apply_zed_theme_json, builtin_all_themes,
-    core_rgba_to_hsla, format_number, format_usd, kbd_chip, platform_shortcut, provider_dot,
-    provider_dot_color, tabular_mono_features,
+    core_rgba_to_hsla, format_cost, format_count, format_number, format_usd, kbd_chip,
+    platform_shortcut, provider_dot, provider_dot_color, tabular_mono_features,
 };
 use crate::views::{McpFormTransport, REASONING_LEVEL_HINT, ShaleRootView, keyed_focus_handle};
 
@@ -2216,10 +2218,19 @@ impl ShaleRootView {
         let summary = self.state.displayed_cost_summary();
         let total_cost = summary.total_cost_usd;
         let total_tokens = summary.total_usage.total_tokens();
-        let avg_per_req = if summary.total_requests > 0 {
-            total_cost / summary.total_requests as f64
+        let total_cost_text = format_cost(
+            total_cost,
+            summary.total_requests,
+            summary.unpriced_requests,
+        );
+        // Requests without a known price would pull the average down as if they were free.
+        let priced_requests = summary
+            .total_requests
+            .saturating_sub(summary.unpriced_requests);
+        let avg_per_req = if priced_requests > 0 {
+            format_usd(total_cost / priced_requests as f64)
         } else {
-            0.0
+            total_cost_text.clone()
         };
         let period = self.state.cost_period;
         let period_heading = period.heading();
@@ -2263,11 +2274,7 @@ impl ShaleRootView {
                     .items_center()
                     .text_size(px(11.5))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.state.select_cost_period(target_period);
-                        this.emit_command(AppCommand::RequestCostSummary {
-                            period: target_period,
-                        });
-                        cx.notify();
+                        this.request_cost_period(target_period, cx);
                     }))
                     .child(label)
             };
@@ -2371,133 +2378,212 @@ impl ShaleRootView {
                 ),
         );
 
-        let max_share = summary
-            .by_model
+        let providers = summary.by_provider();
+        let max_share = providers
             .iter()
-            .map(|r| r.cost_usd)
+            .map(|r| r.totals.cost_usd)
             .fold(0.0_f64, f64::max)
             .max(0.0001);
 
-        for (idx, row) in summary.by_model.iter().enumerate() {
-            let share_pct = if total_cost > 0.0 {
-                (row.cost_usd / total_cost) * 100.0
+        // Shared by the provider subtotals and the model rows below them.
+        let usage_row = |name: AnyElement, kind: ProviderKind, totals: &UsageTotals| {
+            let is_unknown = totals.cost_knowledge() == CostKnowledge::Unknown;
+            let share_text = if is_unknown {
+                "?".to_owned()
+            } else if total_cost > 0.0 {
+                format!("{:.0}%", (totals.cost_usd / total_cost) * 100.0)
             } else {
-                0.0
+                "0%".to_owned()
             };
-            let bar_ratio = if row.cost_usd > 0.0 {
-                (row.cost_usd / max_share).clamp(0.05, 1.0) as f32
+            let bar_ratio = if totals.cost_usd > 0.0 {
+                (totals.cost_usd / max_share).clamp(0.05, 1.0) as f32
             } else {
                 0.02
             };
-            let dot_color = provider_dot_color(row.provider_kind, p.is_dark);
+            let dot_color = provider_dot_color(kind, p.is_dark);
+            h_flex()
+                .h(px(38.))
+                .px(px(12.))
+                .border_t_1()
+                .border_color(p.border_subtle)
+                .items_center()
+                .text_size(px(12.))
+                .child(
+                    h_flex()
+                        .w(col_model_w)
+                        .gap(px(6.))
+                        .items_center()
+                        .min_w_0()
+                        .child(name),
+                )
+                .child(
+                    div()
+                        .w(col_reqs_w)
+                        .text_right()
+                        .font_family(mono.clone())
+                        .font_features(tabular_mono_features())
+                        .text_color(p.muted_foreground)
+                        .whitespace_nowrap()
+                        .child(format_number(totals.request_count)),
+                )
+                .child(
+                    div()
+                        .w(col_in_w)
+                        .text_right()
+                        .font_family(mono.clone())
+                        .font_features(tabular_mono_features())
+                        .text_color(p.muted_foreground)
+                        .whitespace_nowrap()
+                        .child(format_number(totals.usage.input_tokens)),
+                )
+                .child(
+                    div()
+                        .w(col_out_w)
+                        .text_right()
+                        .font_family(mono.clone())
+                        .font_features(tabular_mono_features())
+                        .text_color(p.muted_foreground)
+                        .whitespace_nowrap()
+                        .child(format_number(totals.usage.output_tokens)),
+                )
+                .child(
+                    div()
+                        .w(col_cost_w)
+                        .text_right()
+                        .font_family(mono.clone())
+                        .font_features(tabular_mono_features())
+                        .font_weight(FontWeight::MEDIUM)
+                        .whitespace_nowrap()
+                        .text_color(if is_unknown {
+                            p.muted_foreground
+                        } else if totals.cost_usd == 0.0 {
+                            p.success
+                        } else {
+                            p.foreground
+                        })
+                        .child(format_cost(
+                            totals.cost_usd,
+                            totals.request_count,
+                            totals.unpriced_requests,
+                        )),
+                )
+                .child(
+                    h_flex()
+                        .flex_1()
+                        .min_w(px(88.))
+                        .pl(px(12.))
+                        .gap(px(6.))
+                        .items_center()
+                        .child(
+                            div()
+                                .flex_1()
+                                .h(px(6.))
+                                .rounded_full()
+                                .bg(p.border_subtle)
+                                .overflow_hidden()
+                                .child(
+                                    div()
+                                        .h_full()
+                                        .w(relative(bar_ratio))
+                                        .rounded_full()
+                                        .bg(dot_color.opacity(0.85)),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .w(px(34.))
+                                .text_right()
+                                .text_size(px(11.))
+                                .font_weight(FontWeight::MEDIUM)
+                                .font_family(mono.clone())
+                                .font_features(tabular_mono_features())
+                                .text_color(p.tertiary)
+                                .whitespace_nowrap()
+                                .child(share_text),
+                        ),
+                )
+        };
 
-            table_inner = table_inner.child(
-                h_flex()
-                    .h(px(38.))
-                    .px(px(12.))
-                    .when(idx > 0, |this| {
-                        this.border_t_1().border_color(p.border_subtle)
+        for provider in &providers {
+            let kind = provider.provider_kind;
+            let totals = &provider.totals;
+            let collapsed = self.state.collapsed_usage_providers.contains(&kind);
+            let id = SharedString::from(format!("usage-provider-{}", kind.display_name()));
+            let focus = keyed_focus_handle(SharedString::from(format!("focus-{id}")), window, cx);
+            let name = h_flex()
+                .gap(px(6.))
+                .items_center()
+                .min_w_0()
+                .child(
+                    Icon::new(if collapsed {
+                        IconName::ChevronRight
+                    } else {
+                        IconName::ChevronDown
                     })
-                    .items_center()
-                    .text_size(px(12.))
-                    .child(
-                        h_flex()
-                            .w(col_model_w)
-                            .gap(px(6.))
-                            .items_center()
-                            .min_w_0()
-                            .child(provider_dot(row.provider_kind, cx))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .truncate()
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.foreground)
-                                    .child(row.model_id.clone()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w(col_reqs_w)
-                            .text_right()
-                            .font_family(mono.clone())
-                            .font_features(tabular_mono_features())
-                            .text_color(p.muted_foreground)
-                            .whitespace_nowrap()
-                            .child(format_number(row.request_count)),
-                    )
-                    .child(
-                        div()
-                            .w(col_in_w)
-                            .text_right()
-                            .font_family(mono.clone())
-                            .font_features(tabular_mono_features())
-                            .text_color(p.muted_foreground)
-                            .whitespace_nowrap()
-                            .child(format_number(row.usage.input_tokens)),
-                    )
-                    .child(
-                        div()
-                            .w(col_out_w)
-                            .text_right()
-                            .font_family(mono.clone())
-                            .font_features(tabular_mono_features())
-                            .text_color(p.muted_foreground)
-                            .whitespace_nowrap()
-                            .child(format_number(row.usage.output_tokens)),
-                    )
-                    .child(
-                        div()
-                            .w(col_cost_w)
-                            .text_right()
-                            .font_family(mono.clone())
-                            .font_features(tabular_mono_features())
-                            .font_weight(FontWeight::MEDIUM)
-                            .whitespace_nowrap()
-                            .text_color(if row.cost_usd == 0.0 {
-                                p.success
-                            } else {
-                                p.foreground
-                            })
-                            .child(format_usd(row.cost_usd)),
-                    )
-                    .child(
-                        h_flex()
-                            .flex_1()
-                            .min_w(px(88.))
-                            .pl(px(12.))
-                            .gap(px(6.))
-                            .items_center()
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .h(px(6.))
-                                    .rounded_full()
-                                    .bg(p.border_subtle)
-                                    .overflow_hidden()
-                                    .child(
-                                        div()
-                                            .h_full()
-                                            .w(relative(bar_ratio))
-                                            .rounded_full()
-                                            .bg(dot_color.opacity(0.85)),
-                                    ),
-                            )
-                            .child(
-                                div()
-                                    .w(px(34.))
-                                    .text_right()
-                                    .text_size(px(11.))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .font_family(mono.clone())
-                                    .font_features(tabular_mono_features())
-                                    .text_color(p.tertiary)
-                                    .whitespace_nowrap()
-                                    .child(format!("{share_pct:.0}%")),
-                            ),
-                    ),
+                    .xsmall()
+                    .flex_shrink_0()
+                    .text_color(p.tertiary),
+                )
+                .child(provider_dot(kind, cx))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(p.foreground)
+                        .child(kind.display_name()),
+                );
+            table_inner = table_inner.child(
+                usage_row(name.into_any_element(), kind, totals)
+                    .id(id)
+                    .test_support()
+                    .role(gpui_kit::Role::Button)
+                    .aria_expanded(!collapsed)
+                    .aria_label(format!(
+                        "{} subtotal: {}, {}, {}",
+                        kind.display_name(),
+                        format_cost(
+                            totals.cost_usd,
+                            totals.request_count,
+                            totals.unpriced_requests
+                        ),
+                        format_count(totals.request_count, "request"),
+                        format_model_count(provider.models.len()),
+                    ))
+                    .track_focus(&focus)
+                    .tab_index(0)
+                    .tab_stop(true)
+                    .cursor_pointer()
+                    .shale_focus_ring(p)
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let collapsed = &mut this.state.collapsed_usage_providers;
+                        if !collapsed.remove(&kind) {
+                            collapsed.insert(kind);
+                        }
+                        cx.notify();
+                    })),
             );
+            if collapsed {
+                continue;
+            }
+            for model in &provider.models {
+                let name = div()
+                    .flex_1()
+                    .min_w_0()
+                    .pl(px(18.))
+                    .truncate()
+                    .text_color(p.muted_foreground)
+                    .child(model.model_id.clone());
+                table_inner = table_inner.child(
+                    usage_row(name.into_any_element(), kind, &model.totals())
+                        .id(SharedString::from(format!(
+                            "usage-model-{}-{}",
+                            kind.display_name(),
+                            model.model_id
+                        )))
+                        .test_support(),
+                );
+            }
         }
 
         // Total footer row
@@ -2547,7 +2633,7 @@ impl ShaleRootView {
                         .font_family(mono.clone())
                         .font_features(tabular_mono_features())
                         .whitespace_nowrap()
-                        .child(format_usd(total_cost)),
+                        .child(total_cost_text.clone()),
                 )
                 .child(
                     div()
@@ -2591,7 +2677,7 @@ impl ShaleRootView {
                     .flex_wrap()
                     .child(settings_page_heading(
                         "Usage & Cost",
-                        "Local token accounting and per-model USD cost estimates across all providers.",
+                        "Local token accounting and USD cost estimates by day, provider, and model.",
                         p,
                     ))
                     .child(
@@ -2616,22 +2702,23 @@ impl ShaleRootView {
                     .child(stat_tile(
                         "cost-total-value",
                         period_heading,
-                        format_usd(total_cost),
+                        total_cost_text.clone(),
                         format!("Budget: {}/mo", format_usd(self.state.monthly_budget_usd)),
                     ))
                     .child(stat_tile(
                         "cost-tokens-value",
                         "Total tokens",
                         format_number(total_tokens),
-                        format!("{} requests", format_number(summary.total_requests)),
+                        format_count(summary.total_requests, "request"),
                     ))
                     .child(stat_tile(
                         "cost-avg-value",
                         "Avg / request",
-                        format_usd(avg_per_req),
+                        avg_per_req,
                         "Local models billed at $0.00".into(),
                     )),
             )
+            .child(self.render_usage_over_time(p, cx))
             .child({
                 let warning_pct = self.state.budget_warning_pct;
                 let confirm_over = self.state.confirm_over_budget_send;

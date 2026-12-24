@@ -30,6 +30,7 @@ pub mod theme;
 pub mod throughput;
 pub mod tokens;
 pub mod tree;
+pub mod usage_by_day;
 pub mod vision;
 pub mod web_search;
 
