@@ -288,24 +288,33 @@ CREATE TABLE sync_own_ids (
     device_id TEXT PRIMARY KEY NOT NULL
 );
 
-CREATE TABLE sync_origins (
-    device_id TEXT PRIMARY KEY NOT NULL,
-    origin_id TEXT NOT NULL,
-    last_hlc  INTEGER NOT NULL,
-    log_ended INTEGER NOT NULL DEFAULT 0
-);
-
-CREATE TABLE sync_segments (
-    device_id TEXT NOT NULL,
-    seq       INTEGER NOT NULL,
-    file_id   TEXT NOT NULL,
-    last_hlc  INTEGER NOT NULL,
-    PRIMARY KEY (device_id, seq)
+CREATE TABLE sync_files (
+    file_id       TEXT PRIMARY KEY NOT NULL,
+    device_id     TEXT NOT NULL,
+    seq           INTEGER NOT NULL,
+    chain         INTEGER NOT NULL,
+    previous_id   TEXT,
+    restored_from TEXT,
+    causes        TEXT
 ) WITHOUT ROWID;
 
-CREATE TABLE sync_waiting (
-    device_id TEXT PRIMARY KEY NOT NULL,
-    since     INTEGER NOT NULL
+CREATE INDEX idx_sync_files_chain ON sync_files(chain, seq);
+
+CREATE INDEX idx_sync_files_device ON sync_files(device_id, seq);
+
+CREATE TABLE sync_chains (
+    chain        INTEGER PRIMARY KEY NOT NULL,
+    parent_chain INTEGER,
+    parent_seq   INTEGER NOT NULL
+);
+
+CREATE TABLE sync_missing (
+    file_id   TEXT PRIMARY KEY NOT NULL,
+    device_id TEXT NOT NULL,
+    seq       INTEGER NOT NULL,
+    chain     INTEGER,
+    since     INTEGER NOT NULL,
+    given_up  INTEGER NOT NULL
 );
 
 CREATE TABLE sync_records (
@@ -314,8 +323,8 @@ CREATE TABLE sync_records (
     conversation_id TEXT,
     hash            TEXT NOT NULL,
     hlc             INTEGER NOT NULL,
-    device_id       TEXT NOT NULL,
-    deleted         INTEGER NOT NULL,
+    file_id         TEXT NOT NULL,
+    absent          INTEGER NOT NULL,
     PRIMARY KEY (kind, id)
 ) WITHOUT ROWID;
 
@@ -323,34 +332,53 @@ CREATE INDEX idx_sync_records_conversation
     ON sync_records(conversation_id)
     WHERE conversation_id IS NOT NULL;
 
-CREATE TABLE sync_outbox (
-    seq       INTEGER PRIMARY KEY NOT NULL,
-    file_id   TEXT NOT NULL,
-    last_hlc  INTEGER NOT NULL,
-    changes   INTEGER NOT NULL,
-    sealed    BLOB NOT NULL
+CREATE TABLE sync_deletions (
+    kind    TEXT NOT NULL,
+    id      TEXT NOT NULL,
+    file_id TEXT NOT NULL,
+    hlc     INTEGER NOT NULL,
+    PRIMARY KEY (kind, id, file_id)
+) WITHOUT ROWID;
+
+CREATE TABLE sync_incomplete (
+    conversation_id TEXT PRIMARY KEY NOT NULL
 );
 
+CREATE TABLE sync_outbox (
+    position INTEGER PRIMARY KEY NOT NULL,
+    file_id  TEXT NOT NULL,
+    changes  INTEGER NOT NULL,
+    sealed   BLOB NOT NULL
+);
+
+CREATE TABLE sync_backup (
+    kind TEXT NOT NULL,
+    id   TEXT NOT NULL,
+    hash TEXT NOT NULL,
+    PRIMARY KEY (kind, id)
+) WITHOUT ROWID;
+
 CREATE TABLE sync_history (
-    kind      TEXT NOT NULL,
-    id        TEXT NOT NULL,
-    hash      TEXT NOT NULL,
-    hlc       INTEGER NOT NULL,
-    device_id TEXT NOT NULL,
+    kind    TEXT NOT NULL,
+    id      TEXT NOT NULL,
+    hash    TEXT NOT NULL,
+    hlc     INTEGER NOT NULL,
+    file_id TEXT NOT NULL,
     PRIMARY KEY (kind, id, hash)
 ) WITHOUT ROWID;
 
 CREATE TABLE sync_conflicts (
     kind            TEXT NOT NULL,
     record_id       TEXT NOT NULL,
-    device_id       TEXT NOT NULL,
+    file_id         TEXT NOT NULL,
     hlc             INTEGER NOT NULL,
     conversation_id TEXT,
     payload_json    TEXT NOT NULL,
     hash            TEXT NOT NULL,
     recorded_at     INTEGER NOT NULL,
+    own             INTEGER NOT NULL,
     unsettled       INTEGER NOT NULL,
-    PRIMARY KEY (kind, record_id, device_id, hlc)
+    PRIMARY KEY (kind, record_id, file_id, hlc)
 );
 
 CREATE INDEX idx_sync_conflicts_conversation

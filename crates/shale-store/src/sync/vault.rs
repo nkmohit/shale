@@ -106,6 +106,24 @@ fn split_header(
     Ok((tag, nonce, body))
 }
 
+/// Draws the id of a blob that is about to be sealed. It is also the nonce, so
+/// it must be used for one blob only.
+pub(crate) fn new_blob_id() -> StoreResult<String> {
+    let mut nonce = [0u8; NONCE_LEN];
+    SystemRandom::new()
+        .fill(&mut nonce)
+        .map_err(|_| crypto_failure("random number generation"))?;
+    Ok(to_hex(&nonce))
+}
+
+/// Whether `text` has the form of a blob id.
+pub(crate) fn is_blob_id(text: &str) -> bool {
+    text.len() == NONCE_LEN * 2
+        && text
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
 /// Identifies one exact blob by its random nonce. Sealing the same content
 /// twice gives two ids. Needs only the first [`BLOB_HEADER_LEN`] bytes.
 pub(crate) fn blob_id(sealed: &[u8]) -> Option<String> {
@@ -211,16 +229,26 @@ impl Vault {
         split_header(sealed).is_ok_and(|(tag, _, _)| tag.as_slice() != vault_tag(&self.vault_id))
     }
 
-    /// Compresses and encrypts `plaintext`.
+    /// Compresses and encrypts `plaintext` under a fresh id.
     pub(crate) fn seal(&self, context: &str, plaintext: &[u8]) -> StoreResult<Vec<u8>> {
+        self.seal_as(&new_blob_id()?, context, plaintext)
+    }
+
+    /// Like [`Self::seal`], with an id from [`new_blob_id`] that was drawn before
+    /// because the content or its surroundings refer to it.
+    pub(crate) fn seal_as(
+        &self,
+        id: &str,
+        context: &str,
+        plaintext: &[u8],
+    ) -> StoreResult<Vec<u8>> {
+        let nonce: [u8; NONCE_LEN] = from_hex(id)
+            .and_then(|bytes| bytes.try_into().ok())
+            .ok_or_else(|| crypto_failure("encryption"))?;
         let mut encoder = ZlibEncoder::new(Vec::new(), Compression::default());
         encoder.write_all(plaintext)?;
         let mut body = encoder.finish()?;
 
-        let mut nonce = [0u8; NONCE_LEN];
-        SystemRandom::new()
-            .fill(&mut nonce)
-            .map_err(|_| crypto_failure("random number generation"))?;
         self.key
             .seal_in_place_append_tag(
                 Nonce::assume_unique_for_key(nonce),

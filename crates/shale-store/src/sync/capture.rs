@@ -9,17 +9,17 @@ use std::collections::{HashMap, HashSet};
 use chrono::Utc;
 use rusqlite::Connection;
 
+use super::log::{Segment, add_deletion, add_file, current_causes};
 use super::records::{
     CONVERSATION_FIELDS, LocalRecord, RecordKey, RecordKind, SYNCED_PREFERENCES, is_initial_value,
     read_local,
 };
 use super::state::{
-    ChangeOp, Origin, Segment, Shadow, SyncProfile, Version, all_shadows,
-    forget_conversation_children, get_shadow, load_profile, newest_own_file_id, put_origin,
-    put_shadow, save_profile, seen_clock,
+    ChangeOp, Shadow, SyncProfile, Version, all_shadows, get_shadow, has_backup_content,
+    is_in_backup, load_profile, mark_conversation_absent, put_shadow, save_profile,
 };
 use super::target::segment_name;
-use super::vault::{MAX_PLAINTEXT_BYTES, Vault, blob_id};
+use super::vault::{MAX_PLAINTEXT_BYTES, Vault, new_blob_id};
 use super::{SEGMENT_VERSION, SyncError};
 use crate::db::Store;
 use crate::error::{StoreError, StoreResult};
@@ -50,9 +50,11 @@ pub(crate) fn has_unsent_change(
     shadow: Option<&Shadow>,
 ) -> StoreResult<bool> {
     Ok(match (local, shadow) {
-        (Some(local), Some(shadow)) => shadow.deleted || shadow.hash != local.hash,
+        // While a chat is being fetched, its fields still have initial values.
+        (Some(local), Some(shadow)) if shadow.absent => !is_initial_value(key, &local.payload)?,
+        (Some(local), Some(shadow)) => shadow.hash != local.hash,
         (Some(local), None) => !is_initial_value(key, &local.payload)?,
-        (None, Some(shadow)) => !shadow.deleted && key.kind.can_be_deleted(),
+        (None, Some(shadow)) => !shadow.absent && key.kind.can_be_deleted(),
         (None, None) => false,
     })
 }
@@ -66,7 +68,7 @@ fn ids(conn: &Connection, sql: &str) -> StoreResult<Vec<String>> {
 /// Lists changed records in an order in which they can be applied one by one:
 /// folders before conversations, conversations before messages, parents before
 /// children, deletions last.
-fn changed_keys(conn: &Connection) -> StoreResult<Vec<RecordKey>> {
+pub(crate) fn changed_keys(conn: &Connection) -> StoreResult<Vec<RecordKey>> {
     let shadows = all_shadows(conn)?;
     let mut out = Vec::new();
     let mut visit = |key: RecordKey| -> StoreResult<()> {
@@ -104,7 +106,7 @@ fn changed_keys(conn: &Connection) -> StoreResult<Vec<RecordKey>> {
         let mut keys: Vec<RecordKey> = shadows
             .iter()
             .filter(|(key, shadow)| {
-                key.kind == kind && !shadow.deleted && !present.contains(key.id.as_str())
+                key.kind == kind && !shadow.absent && !present.contains(key.id.as_str())
             })
             .map(|(key, _)| key.clone())
             .collect();
@@ -180,14 +182,24 @@ fn changed_messages(
 }
 
 /// Re-reads one record inside the write transaction and records its change.
+/// With `only_backup`, values that were written after a restore are left out.
 fn capture_record(
     conn: &Connection,
     key: &RecordKey,
     profile: &mut SyncProfile,
+    file_id: &str,
+    only_backup: bool,
 ) -> StoreResult<Option<ChangeOp>> {
     let local = read_local(conn, key)?;
     let shadow = get_shadow(conn, key)?;
     if !has_unsent_change(key, local.as_ref(), shadow.as_ref())? {
+        return Ok(None);
+    }
+    if only_backup
+        && !local
+            .as_ref()
+            .map_or(Ok(false), |local| is_in_backup(conn, key, &local.hash))?
+    {
         return Ok(None);
     }
     if let Some(local) = &local {
@@ -201,7 +213,7 @@ fn capture_record(
             requires.push(RecordKey::new(RecordKind::Message, id));
         }
         for required in requires {
-            if get_shadow(conn, &required)?.is_none_or(|s| s.deleted) {
+            if get_shadow(conn, &required)?.is_none_or(|s| s.absent) {
                 return Ok(None);
             }
         }
@@ -214,35 +226,46 @@ fn capture_record(
     } else {
         (profile.last_hlc + 1).max(Utc::now().timestamp_millis() << 16)
     };
-    let deleted = local.is_none();
-    if deleted && key.kind == RecordKind::Conversation {
-        forget_conversation_children(conn, &key.id)?;
-    }
-    let (payload, hash, conversation_id) = match local {
-        Some(local) => (local.payload, local.hash, local.conversation_id),
-        None => (serde_json::Value::Null, String::new(), None),
-    };
     let version = Version {
         hlc: profile.last_hlc,
-        device_id: profile.device_id.clone(),
+        file_id: file_id.to_owned(),
     };
+    let op = |deleted, payload| ChangeOp {
+        kind: key.kind,
+        id: key.id.clone(),
+        hlc: version.hlc,
+        deleted,
+        payload,
+    };
+    let Some(local) = local else {
+        add_deletion(conn, key, &version)?;
+        if key.kind == RecordKind::Conversation {
+            mark_conversation_absent(conn, &key.id)?;
+        } else if let Some(shadow) = shadow {
+            put_shadow(
+                conn,
+                key,
+                None,
+                &Shadow {
+                    absent: true,
+                    ..shadow
+                },
+            )?;
+        }
+        return Ok(Some(op(true, serde_json::Value::Null)));
+    };
+    let op = op(false, local.payload);
     put_shadow(
         conn,
         key,
-        conversation_id.as_deref(),
+        local.conversation_id.as_deref(),
         &Shadow {
-            hash,
+            hash: local.hash,
             version,
-            deleted,
+            absent: false,
         },
     )?;
-    Ok(Some(ChangeOp {
-        kind: key.kind,
-        id: key.id.clone(),
-        hlc: profile.last_hlc,
-        deleted,
-        payload,
-    }))
+    Ok(Some(op))
 }
 
 /// Records every unsent local change in the outbox. The outbox row and the
@@ -261,52 +284,69 @@ pub(crate) fn capture_changes(
     #[cfg(test)]
     SCANS.with(|scans| scans.set(scans.get() + 1));
     let keys = store.with_read_snapshot(changed_keys)?;
-    let nothing_to_send = keys.is_empty();
-    let mut keys = keys.into_iter().peekable();
+    if store.with_read_conn(has_backup_content)?
+        && !write_segments(store, vault, &keys, true, cancelled)?
+    {
+        return Ok(());
+    }
+    if !write_segments(store, vault, &keys, false, cancelled)? {
+        return Ok(());
+    }
+    store.with_tx(|tx| {
+        if let Some(mut profile) = load_profile(tx)?
+            && profile.joining
+        {
+            profile.joining = false;
+            profile.restored_from = None;
+            save_profile(tx, &profile)?;
+            tx.execute("DELETE FROM sync_backup", [])?;
+        }
+        Ok(())
+    })?;
+    if keys.is_empty() {
+        store.set_synced_state(state)?;
+    }
+    Ok(())
+}
+
+/// Writes the changes of `keys` to the outbox. Returns `false` if cancelled.
+fn write_segments(
+    store: &Store,
+    vault: &Vault,
+    keys: &[RecordKey],
+    only_backup: bool,
+    cancelled: &dyn Fn() -> bool,
+) -> StoreResult<bool> {
+    let mut keys = keys.iter().peekable();
     while keys.peek().is_some() {
         if cancelled() {
-            return Ok(());
+            return Ok(false);
         }
         store.with_tx(|tx| {
             let mut profile = load_profile(tx)?.ok_or(SyncError::NotConfigured)?;
             if !profile.joining {
                 profile.last_hlc |= RESERVED_TICKS;
             }
+            let file_id = new_blob_id()?;
             let mut ops = Vec::new();
             let mut bytes = 0;
             while bytes < SEGMENT_TARGET_BYTES && ops.len() < SEGMENT_MAX_OPS {
                 let Some(key) = keys.next() else { break };
-                if let Some(op) = capture_record(tx, &key, &mut profile)? {
+                if let Some(op) = capture_record(tx, key, &mut profile, &file_id, only_backup)? {
                     bytes += serde_json::to_vec(&op)?.len();
                     ops.push(op);
                 }
             }
-            let Some(last) = ops.last() else {
+            if ops.is_empty() {
                 return Ok(());
-            };
-            let last_hlc = last.hlc;
-            let restored_from = profile
-                .joining
-                .then(|| profile.restored_from.clone())
-                .flatten();
-            if let Some(origin) = &restored_from {
-                put_origin(
-                    tx,
-                    &profile.device_id,
-                    &Origin {
-                        device_id: origin.clone(),
-                        last_hlc,
-                    },
-                )?;
             }
             let segment = Segment {
                 version: SEGMENT_VERSION,
                 device_id: profile.device_id.clone(),
                 seq: profile.next_seq,
-                previous: newest_own_file_id(tx, &profile.device_id)?,
-                restored_from,
-                file_id: String::new(),
-                seen: seen_clock(tx, &profile.device_id)?,
+                file_id,
+                causes: current_causes(tx, &profile.device_id)?,
+                restored_from: profile.restored_from.clone().filter(|_| only_backup),
                 ops,
             };
             let plaintext = serde_json::to_vec(&segment)?;
@@ -316,36 +356,20 @@ pub(crate) fn capture_changes(
                     "a single message is too large to sync",
                 ));
             }
-            let context = segment_name(&segment.device_id, segment.seq);
-            let sealed = vault.seal(&context, &plaintext)?;
+            let name = segment_name(&segment.device_id, segment.seq, &segment.file_id);
+            let sealed = vault.seal_as(&segment.file_id, &name, &plaintext)?;
+            add_file(tx, &segment)?;
             tx.execute(
-                "INSERT INTO sync_outbox (seq, file_id, last_hlc, changes, sealed)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
+                "INSERT INTO sync_outbox (file_id, changes, sealed) VALUES (?1, ?2, ?3)",
                 rusqlite::params![
-                    segment.seq,
-                    blob_id(&sealed),
-                    last_hlc,
+                    segment.file_id,
                     u32::try_from(segment.ops.len()).unwrap_or(u32::MAX),
                     sealed
                 ],
             )?;
             profile.next_seq += 1;
-            save_profile(tx, &profile)?;
-            Ok(())
+            save_profile(tx, &profile)
         })?;
     }
-    store.with_tx(|tx| {
-        if let Some(mut profile) = load_profile(tx)?
-            && profile.joining
-        {
-            profile.joining = false;
-            profile.restored_from = None;
-            save_profile(tx, &profile)?;
-        }
-        Ok(())
-    })?;
-    if nothing_to_send {
-        store.set_synced_state(state)?;
-    }
-    Ok(())
+    Ok(true)
 }

@@ -314,7 +314,7 @@ fn check(condition: bool, reason: &str) -> StoreResult<()> {
     }
 }
 
-fn row_exists(conn: &Connection, table: &str, id: &str) -> StoreResult<bool> {
+pub(crate) fn row_exists(conn: &Connection, table: &str, id: &str) -> StoreResult<bool> {
     let sql = format!("SELECT EXISTS(SELECT 1 FROM {table} WHERE id = ?1)");
     Ok(conn.query_row(&sql, params![id], |r| r.get(0))?)
 }
@@ -526,8 +526,8 @@ pub(crate) const fn has_conflict_copies(kind: RecordKind) -> bool {
 }
 
 fn conflict_copy_uuid(key: &RecordKey, version: &Version) -> StoreResult<uuid::Uuid> {
-    let Version { hlc, device_id } = version;
-    let seed = format!("{}|{}|{device_id}|{hlc}", key.kind.as_str(), key.id);
+    let Version { hlc, file_id } = version;
+    let seed = format!("{}|{}|{file_id}|{hlc}", key.kind.as_str(), key.id);
     uuid::Uuid::parse_str(&sha256_hex(seed.as_bytes())[..32])
         .map_err(|e| StoreError::corrupt("conflict copy id", e))
 }

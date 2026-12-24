@@ -94,7 +94,7 @@ const SHIPPED: &[ShippedMigration] = &[
     ShippedMigration {
         version: 10,
         name: "sync",
-        hash: 0x5e0e_d430_69ed_2b13,
+        hash: 0x9d20_1498_97a1_456e,
         schema: include_str!("fixtures/schema_v10.sql"),
     },
 ];

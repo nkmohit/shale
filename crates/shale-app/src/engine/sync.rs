@@ -147,7 +147,7 @@ async fn run_sync(state: &Arc<EngineState>, requested_by_user: bool) {
 
 /// Refreshes everything the merge may have changed.
 async fn publish_changes(state: &Arc<EngineState>, report: &SyncReport) {
-    if report.changes_received == 0 {
+    if report.changes_received == 0 && !report.changed_local_data() {
         return;
     }
     // Cached trees predate the merge, and tasks in flight must not put theirs back.

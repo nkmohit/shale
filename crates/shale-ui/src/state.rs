@@ -3693,15 +3693,12 @@ impl ShaleUiState {
                 self.sync_status = status;
             }
             CoreEvent::ConversationsSynced { conversation_ids } => {
-                // Reloading would discard an inline edit the user is typing, so
-                // that window keeps its tree until the chat is opened again.
+                // An inline edit that the user is typing survives the reload.
                 effect.reload_conversation = self
                     .active_tree
                     .as_ref()
                     .map(|tree| tree.conversation().id)
-                    .filter(|id| {
-                        self.editing_message_id.is_none() && conversation_ids.contains(id)
-                    });
+                    .filter(|id| conversation_ids.contains(id));
             }
             CoreEvent::CostSummaryUpdated {
                 period,
@@ -9941,6 +9938,12 @@ mod tests {
             Some("original prompt")
         );
 
+        // A merge of synced changes reloads the chat although an edit is open.
+        let conversation_id = tree.conversation().id;
+        let synced = state.apply_core_event(CoreEvent::ConversationsSynced {
+            conversation_ids: vec![conversation_id],
+        });
+        assert_eq!(synced.reload_conversation, Some(conversation_id));
         let kept = state.apply_core_event(CoreEvent::ConversationLoaded {
             tree: Box::new(tree),
         });

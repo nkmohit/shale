@@ -2,7 +2,8 @@
 //!
 //! Every device appends small encrypted segments to its own directory on a
 //! target the user owns and reads the segments of the others. There is no
-//! server and no shared mutable file. See `docs/SYNC.md` for the design.
+//! server and no shared mutable file. See `docs/SYNC.md` for the design and
+//! [`log`] for the rules of the change log.
 //!
 //! Sync is off until [`Store::enable_sync`] is called. Everything here blocks
 //! on disk and SQLite, so callers must use a background worker.
@@ -10,17 +11,20 @@
 mod apply;
 mod capture;
 mod error;
+mod log;
 mod records;
 mod state;
 mod target;
 mod vault;
 
 #[cfg(test)]
+mod history_tests;
+#[cfg(test)]
 mod recovery_tests;
 #[cfg(test)]
 mod tests;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::{Path, PathBuf};
 
 use chrono::{DateTime, Utc};
@@ -30,12 +34,19 @@ use shale_core::{ConversationId, SecretKey};
 pub use error::SyncError;
 pub use vault::MIN_PASSPHRASE_CHARS;
 
-use self::apply::{ApplyOutcome, Changes, apply_segment, settle_losers};
-use self::capture::capture_changes;
+use self::apply::{
+    ApplyOutcome, Changes, Wanted, apply_segment, complete_conversation, complete_records,
+    settle_losers, wanted_content, wanted_records,
+};
+use self::capture::{capture_changes, changed_keys};
+use self::log::{
+    FileRef, MissingFile, Segment, forget_missing, give_up, missing_files, newest_files,
+    note_missing,
+};
 use self::state::{
-    KnownSegment, Segment, SyncProfile, clear_state, followed_devices, fork_identity, last_segment,
-    load_profile, mark_sent, pending_segments, rewind_device, save_profile, segment_before,
-    update_waiting,
+    OutboxFile, SyncProfile, applied_files, begin_new_log, clear_state, incomplete_conversations,
+    joining_time, load_profile, mark_sent, newest_sent_file, pending_files, refetch_lost_rows,
+    save_profile, sealed_file,
 };
 use self::target::{FolderTarget, ROOT_DIR, SegmentListing, SyncTarget, segment_name};
 use self::vault::{Vault, VaultManifest, blob_id};
@@ -59,49 +70,36 @@ const MANIFEST_NAME: &str = "vault.json";
 /// between capture and apply. The next run continues where this one stopped.
 const MAX_CAPTURE_RETRIES: usize = 3;
 
-/// How many of the newest files of each log are compared with the target in
-/// every run. Comparing all of them would make a cloud client download files it
-/// has moved off the disk.
-const CHECKED_FILES: usize = 16;
+/// How many unreadable files of one log are looked at in a row. The files after
+/// them are waiting for them anyway.
+const LOOKAHEAD: usize = 8;
 
-/// How long a device may wait for missing files before that is reported as a
-/// problem. Until then a slow download is the likely reason.
+/// How long a file that others build on may be missing or damaged before that is
+/// reported as a problem and the others are applied without it. Until then a
+/// slow download is the likely reason.
 const LONG_WAIT_MICROS: i64 = 60 * 60 * 1_000_000;
 
 /// What the target says about the log this device has written so far.
 #[derive(Debug, PartialEq, Eq)]
 enum OwnLog {
     Intact,
-    /// Another copy of this database wrote to it, or may do so.
+    /// Another copy of this database wrote to it.
     Shared,
     /// Files that were written earlier are not there, or not completely.
     Incomplete,
 }
 
-/// Content of the place on the target where a pending segment goes.
-enum Slot {
-    /// Nothing, or our own interrupted upload.
-    Free,
-    /// The segment is already there.
-    Sent,
-    /// A file that this database did not write.
-    Taken,
-}
-
-/// Why reading a device's log stopped.
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum PullEnd {
-    /// There is no further file to read now.
-    EndOfFiles,
-    WaitingForPeers,
-    /// The log belongs to another vault, so none of it concerns this one.
-    OtherVault,
-    /// See [`ApplyOutcome::OwnLogContinued`].
-    OwnLogContinued,
-    /// See [`ApplyOutcome::Discontinued`]. Another log may still explain it.
-    Discontinued,
-    /// See [`ApplyOutcome::Superseded`].
-    Superseded,
+/// What kept files from being applied in one pass over the target.
+#[derive(Default)]
+struct Obstacles {
+    /// Files that others wait for or that are announced but not readable yet.
+    missing: BTreeSet<FileRef>,
+    /// Files that are there but cannot be used, and why.
+    damaged: BTreeMap<FileRef, String>,
+    /// Those of both that keep other files from being applied.
+    blocking: BTreeSet<String>,
+    /// Files that are fine but wait for others.
+    waiting: BTreeSet<String>,
 }
 
 /// How far reading the target got.
@@ -139,9 +137,23 @@ pub struct SyncReport {
     /// Problems that kept some changes from being read or sent. They are
     /// retried by the next run.
     pub issues: Vec<String>,
-    /// Devices with changes that cannot be read yet because files have not
-    /// arrived. While this is not zero, this device is not up to date.
+    /// Devices with files that others build on and that have not arrived. While
+    /// this is not zero, this device is not up to date.
     pub waiting_devices: usize,
+}
+
+impl SyncReport {
+    /// Whether the run changed anything that the app shows. That can happen
+    /// without receiving a file, for example when copies of losing values are
+    /// made after a long wait.
+    #[must_use]
+    pub fn changed_local_data(&self) -> bool {
+        !self.conversations_changed.is_empty()
+            || !self.conversations_deleted.is_empty()
+            || self.presets_changed
+            || self.prompt_templates_changed
+            || self.preferences_changed
+    }
 }
 
 /// The losing side of a concurrent edit, kept for recovery.
@@ -152,8 +164,8 @@ pub struct SyncConflict {
     pub payload_json: String,
 }
 
-/// True for failures confined to one remote file. They stop that device's log
-/// but must not stop the others.
+/// True for failures confined to one remote file. They hold up the files that
+/// build on it but must not stop the others.
 fn is_file_problem(err: &StoreError) -> bool {
     matches!(
         err,
@@ -164,68 +176,39 @@ fn is_file_problem(err: &StoreError) -> bool {
     )
 }
 
-fn open_segment(vault: &Vault, device_id: &str, seq: i64, bytes: &[u8]) -> StoreResult<Segment> {
+fn open_segment(
+    vault: &Vault,
+    device_id: &str,
+    seq: i64,
+    file_id: &str,
+    bytes: &[u8],
+) -> StoreResult<Segment> {
     #[derive(serde::Deserialize)]
     struct Header {
         version: u32,
     }
-    let name = segment_name(device_id, seq);
-    let plaintext = vault
-        .unseal(&name, bytes)
-        .map_err(|reason| SyncError::CorruptFile {
-            file: name.clone(),
-            reason: reason.to_owned(),
-        })?;
+    let name = segment_name(device_id, seq, file_id);
+    let corrupt = |reason: &str| SyncError::CorruptFile {
+        file: name.clone(),
+        reason: reason.to_owned(),
+    };
+    let plaintext = vault.unseal(&name, bytes).map_err(corrupt)?;
     // The content is authentic, so failing to parse it means a newer writer.
     match serde_json::from_slice::<Header>(&plaintext) {
         Ok(header) if header.version == SEGMENT_VERSION => {}
         _ => return Err(SyncError::Unsupported(name).into()),
     }
-    let mut segment: Segment =
+    let segment: Segment =
         serde_json::from_slice(&plaintext).map_err(|_| SyncError::Unsupported(name.clone()))?;
-    if segment.device_id != device_id || segment.seq != seq {
-        return Err(SyncError::CorruptFile {
-            file: name,
-            reason: "file does not match its name".to_owned(),
-        }
-        .into());
+    if (
+        segment.device_id.as_str(),
+        segment.seq,
+        segment.file_id.as_str(),
+    ) != (device_id, seq, file_id)
+    {
+        return Err(corrupt("file does not match its name").into());
     }
-    segment.file_id = blob_id(bytes).unwrap_or_default();
     Ok(segment)
-}
-
-/// Whether the target now holds a different, complete file in place of a
-/// segment that was already sent or applied. A missing or partial file says
-/// nothing about its content, so it does not count.
-fn was_replaced(
-    target: &dyn SyncTarget,
-    vault: &Vault,
-    device: &str,
-    known: &KnownSegment,
-) -> StoreResult<bool> {
-    let Some(header) = target.read_segment_header(device, known.seq)? else {
-        return Ok(false);
-    };
-    if blob_id(&header).as_ref() == Some(&known.file_id) {
-        return Ok(false);
-    }
-    Ok(target
-        .read_segment(device, known.seq)?
-        .is_some_and(|bytes| open_segment(vault, device, known.seq, &bytes).is_ok()))
-}
-
-fn inspect_slot(
-    target: &dyn SyncTarget,
-    vault: &Vault,
-    device: &str,
-    seq: i64,
-    sealed: &[u8],
-) -> StoreResult<Slot> {
-    Ok(match target.read_segment(device, seq)? {
-        Some(existing) if existing == sealed => Slot::Sent,
-        Some(existing) if open_segment(vault, device, seq, &existing).is_ok() => Slot::Taken,
-        _ => Slot::Free,
-    })
 }
 
 impl Store {
@@ -278,8 +261,17 @@ impl Store {
                 (manifest, key, false)
             }
         };
-        self.secrets().set(SYNC_KEY_ACCOUNT, &key)?;
+        self.use_vault(folder, manifest, &key, joining)
+    }
 
+    fn use_vault(
+        &self,
+        folder: &Path,
+        manifest: VaultManifest,
+        key: &SecretKey,
+        joining: bool,
+    ) -> StoreResult<()> {
+        self.secrets().set(SYNC_KEY_ACCOUNT, key)?;
         let folder = folder
             .to_str()
             .ok_or_else(|| SyncError::TargetUnavailable("the path is not valid Unicode".into()))?
@@ -299,7 +291,7 @@ impl Store {
                     vault_id: manifest.vault_id,
                     device_id: uuid::Uuid::new_v4().to_string(),
                     next_seq: 1,
-                    last_hlc: 0,
+                    last_hlc: if joining { joining_time() } else { 0 },
                     joining,
                     rereading: joining,
                     restored_from: None,
@@ -344,6 +336,7 @@ impl Store {
         let profile = self
             .with_read_conn(load_profile)?
             .ok_or(SyncError::NotConfigured)?;
+        self.leave_log_of_copied_file()?;
         let key = self
             .secrets()
             .get(SYNC_KEY_ACCOUNT)?
@@ -365,7 +358,7 @@ impl Store {
         let may_send = match self.check_own_log(&target, &vault, &listing) {
             Ok(OwnLog::Intact) => true,
             Ok(OwnLog::Shared) => {
-                self.fork_sync_identity(&target, &vault)?;
+                self.leave_shared_log(None)?;
                 true
             }
             Ok(OwnLog::Incomplete) => {
@@ -442,6 +435,46 @@ impl Store {
         Ok(report)
     }
 
+    /// Called when the database is opened and before every run. If the file is a
+    /// restored or copied one, it starts a new log before anything is written to
+    /// it. What it holds at that moment is what the backup held.
+    pub(crate) fn leave_log_of_copied_file(&self) -> StoreResult<()> {
+        let Some(profile) = self.with_read_conn(load_profile)? else {
+            return Ok(());
+        };
+        let (Some(owner), Some(current)) = (&profile.database_file, self.file_identity()) else {
+            return Ok(());
+        };
+        if *owner == current {
+            return Ok(());
+        }
+        let backup = self.with_read_snapshot(|conn| {
+            let mut backup = Vec::new();
+            for key in changed_keys(conn)? {
+                if let Some(local) = records::read_local(conn, &key)? {
+                    backup.push((key, local.hash));
+                }
+            }
+            Ok(backup)
+        })?;
+        self.leave_shared_log(Some(backup))
+    }
+
+    fn leave_shared_log(
+        &self,
+        backup: Option<Vec<(records::RecordKey, String)>>,
+    ) -> StoreResult<()> {
+        tracing::warn!("this database is a restored or copied one; syncing under a new device id");
+        let database_file = self.file_identity();
+        self.with_tx(|tx| {
+            let mut profile = load_profile(tx)?.ok_or(SyncError::NotConfigured)?;
+            if backup.is_some() {
+                refetch_lost_rows(tx)?;
+            }
+            begin_new_log(tx, &mut profile, database_file, backup)
+        })
+    }
+
     /// Finds out whether this device may continue its own log.
     fn check_own_log(
         &self,
@@ -449,121 +482,53 @@ impl Store {
         vault: &Vault,
         listing: &SegmentListing,
     ) -> StoreResult<OwnLog> {
-        let profile = self
+        let own_id = self
             .with_read_conn(load_profile)?
-            .ok_or(SyncError::NotConfigured)?;
-        // A restored backup cannot rely on the target to show that its log went
-        // on: the newer files may not have been downloaded yet.
-        if let (Some(owner), Some(current)) = (&profile.database_file, self.file_identity())
-            && *owner != current
-        {
-            return Ok(OwnLog::Shared);
-        }
-        let own_id = &profile.device_id;
+            .ok_or(SyncError::NotConfigured)?
+            .device_id;
+        let applied = self.with_read_conn(applied_files)?;
         if listing
-            .get(own_id)
-            .and_then(|segments| segments.last())
-            .is_some_and(|last| *last >= profile.next_seq)
+            .get(&own_id)
+            .is_some_and(|files| files.iter().any(|(_, id)| !applied.contains(id)))
         {
             return Ok(OwnLog::Shared);
         }
-        // An upload can finish right before a crash. Settle that first, because
-        // other devices may already have read the file.
-        for seq in self.with_read_conn(pending_segments)? {
-            let (sealed, _) = self.outbox_entry(seq)?;
-            match inspect_slot(target, vault, own_id, seq, &sealed)? {
-                Slot::Sent => self.with_tx(|tx| mark_sent(tx, own_id, seq))?,
-                Slot::Taken => return Ok(OwnLog::Shared),
-                Slot::Free => break,
-            }
-        }
-        // Has to be known before the next capture, which would otherwise date the
-        // content of the backup as new.
-        if !profile.rereading && self.has_unknown_readers(target, vault, listing, own_id)? {
-            return Ok(OwnLog::Shared);
-        }
-        let last = self.with_read_conn(|conn| last_segment(conn, own_id))?;
-        if self.last_undisputed_segment(target, vault, own_id)? != last {
-            return Ok(OwnLog::Shared);
-        }
-        let Some(last) = last else {
-            return Ok(OwnLog::Intact);
-        };
-        let header = target.read_segment_header(own_id, last.seq)?;
-        let is_there = header.and_then(|header| blob_id(&header)) == Some(last.file_id);
-        Ok(if is_there {
-            OwnLog::Intact
-        } else {
-            OwnLog::Incomplete
-        })
-    }
-
-    /// Whether another device has read files under this device's id that this
-    /// database never wrote. Only files that were not applied yet can show it.
-    fn has_unknown_readers(
-        &self,
-        target: &dyn SyncTarget,
-        vault: &Vault,
-        listing: &SegmentListing,
-        own_id: &str,
-    ) -> StoreResult<bool> {
-        let sent = self
-            .with_read_conn(|conn| last_segment(conn, own_id))?
-            .map_or(0, |known| known.last_hlc);
-        for (device, segments) in listing.iter().filter(|(id, _)| *id != own_id) {
-            let known = self.with_read_conn(|conn| last_segment(conn, device))?;
-            let mut next = known.map_or(1, |known| known.seq + 1);
-            while segments.contains(&next) {
+        // Files of others can name files of this log that have not arrived yet.
+        for (device, files) in listing.iter().filter(|(id, _)| **id != own_id) {
+            let unread = files.iter().filter(|(_, id)| !applied.contains(id));
+            for (seq, file_id) in unread.take(LOOKAHEAD) {
                 // Problems with a file are reported when it is applied.
                 let segment = target
-                    .read_segment(device, next)
+                    .read_segment(device, *seq, file_id)
                     .ok()
                     .flatten()
-                    .and_then(|bytes| open_segment(vault, device, next, &bytes).ok());
-                let Some(segment) = segment else { break };
-                if segment.seen.get(own_id).is_some_and(|seen| *seen > sent) {
-                    return Ok(true);
+                    .and_then(|bytes| open_segment(vault, device, *seq, file_id, &bytes).ok());
+                let names_unknown_file = segment.is_some_and(|segment| {
+                    segment.causes.tips().any(|tip| {
+                        tip.device == own_id
+                            && tip
+                                .lineage
+                                .first()
+                                .is_some_and(|(_, id)| !applied.contains(id))
+                    })
+                });
+                if names_unknown_file {
+                    return Ok(OwnLog::Shared);
                 }
-                next += 1;
             }
         }
-        Ok(false)
-    }
-
-    /// Newest known segment of `device` before the first one that the target
-    /// contradicts. Looks at [`CHECKED_FILES`] files, and further back as long
-    /// as it finds replaced ones.
-    fn last_undisputed_segment(
-        &self,
-        target: &dyn SyncTarget,
-        vault: &Vault,
-        device: &str,
-    ) -> StoreResult<Option<KnownSegment>> {
-        let mut undisputed = self.with_read_conn(|conn| last_segment(conn, device))?;
-        let mut next = undisputed.clone();
-        let mut checked = 0;
-        while checked < CHECKED_FILES
-            && let Some(segment) = next
-        {
-            next = self.with_read_conn(|conn| segment_before(conn, device, segment.seq))?;
-            checked += 1;
-            if was_replaced(target, vault, device, &segment)? {
-                undisputed.clone_from(&next);
-                checked = 0;
-            }
-        }
-        Ok(undisputed)
-    }
-
-    /// Reads a pending segment and the number of changes in it.
-    fn outbox_entry(&self, seq: i64) -> StoreResult<(Vec<u8>, u32)> {
-        self.with_read_conn(|conn| {
-            Ok(conn.query_row(
-                "SELECT sealed, changes FROM sync_outbox WHERE seq = ?1",
-                params![seq],
-                |r| Ok((r.get(0)?, r.get(1)?)),
-            )?)
-        })
+        let Some((seq, file_id)) = self.with_read_conn(|conn| newest_sent_file(conn, &own_id))?
+        else {
+            return Ok(OwnLog::Intact);
+        };
+        let header = target.read_segment_header(&own_id, seq, &file_id)?;
+        Ok(
+            if header.and_then(|header| blob_id(&header)) == Some(file_id) {
+                OwnLog::Intact
+            } else {
+                OwnLog::Incomplete
+            },
+        )
     }
 
     /// Captures what the merge changed, if anything, and uploads the outbox.
@@ -578,25 +543,7 @@ impl Store {
         if merged {
             capture_changes(self, vault, cancelled)?;
         }
-        if !self.push_segments(target, vault, cancelled, report)? {
-            self.fork_sync_identity(target, vault)?;
-            capture_changes(self, vault, cancelled)?;
-            self.push_segments(target, vault, cancelled, report)?;
-        }
-        Ok(())
-    }
-
-    fn fork_sync_identity(&self, target: &dyn SyncTarget, vault: &Vault) -> StoreResult<()> {
-        tracing::warn!("this database is a restored or copied one; syncing under a new device id");
-        let own_id = self
-            .with_read_conn(load_profile)?
-            .ok_or(SyncError::NotConfigured)?
-            .device_id;
-        let last_good = self.last_undisputed_segment(target, vault, &own_id)?;
-        self.with_tx(|tx| {
-            let mut profile = load_profile(tx)?.ok_or(SyncError::NotConfigured)?;
-            fork_identity(tx, &mut profile, last_good.as_ref(), self.file_identity())
-        })
+        self.push_segments(target, cancelled, report)
     }
 
     /// Settles the losing values of this device, unless files that can still show
@@ -615,7 +562,7 @@ impl Store {
         })
     }
 
-    /// Applies everything that can be applied and records who is waiting.
+    /// Applies everything that can be applied and records what is missing.
     fn pull_segments(
         &self,
         target: &dyn SyncTarget,
@@ -625,243 +572,343 @@ impl Store {
         changes: &mut Changes,
         report: &mut SyncReport,
     ) -> StoreResult<PullProgress> {
-        let (own_id, ends, unread) = loop {
-            let own_id = self
-                .with_read_conn(load_profile)?
-                .ok_or(SyncError::NotConfigured)?
-                .device_id;
-            let mut issues = Vec::new();
-            let ends = self.pull_all(
-                target,
-                vault,
-                listing,
-                &own_id,
-                cancelled,
-                changes,
-                &mut issues,
-            )?;
+        let now = Utc::now().timestamp_micros();
+        let is_overdue = |file: &MissingFile| file.given_up || now - file.since > LONG_WAIT_MICROS;
+        let mut obstacles = loop {
+            let known_missing = self.with_read_conn(missing_files)?;
+            let overdue: BTreeSet<&String> = known_missing
+                .iter()
+                .filter(|(_, file)| is_overdue(file))
+                .map(|(id, _)| id)
+                .collect();
+            let (progress, obstacles) =
+                self.pull_once(target, vault, listing, &overdue, cancelled, changes)?;
             if cancelled() {
                 return Ok(PullProgress::Partial);
             }
-            if ends.values().any(|end| *end == PullEnd::OwnLogContinued) {
-                // The new id is in nobody's files, so this happens only once.
-                self.fork_sync_identity(target, vault)?;
-                capture_changes(self, vault, cancelled)?;
+            if progress {
                 continue;
             }
-            let unread = !issues.is_empty();
-            report.issues.extend(issues);
-            break (own_id, ends, unread);
+            let hopeless: Vec<&String> = obstacles
+                .blocking
+                .iter()
+                .filter(|id| overdue.contains(id) && !obstacles.waiting.contains(*id))
+                .collect();
+            if hopeless.is_empty() {
+                break obstacles;
+            }
+            // From here on others no longer wait for these files.
+            self.with_tx(|tx| hopeless.iter().try_for_each(|id| give_up(tx, id)))?;
         };
+        self.complete_content(target, vault, changes, &mut obstacles.missing)?;
 
-        let followed = self.with_read_conn(|conn| followed_devices(conn, &own_id))?;
-        let mut waiting = BTreeSet::new();
-        for device in listing.keys().chain(followed.keys()) {
-            if *device == own_id {
-                continue;
-            }
-            let is_waiting = match ends.get(device) {
-                // The log could not be read; that is reported as an issue instead.
-                None if listing.contains_key(device) => false,
-                Some(PullEnd::OtherVault | PullEnd::Superseded | PullEnd::Discontinued) => false,
-                Some(PullEnd::WaitingForPeers) => true,
-                _ => {
-                    let listed = listing.get(device).and_then(|segments| segments.last());
-                    let listed = listed.copied().unwrap_or(0);
-                    let known = followed.get(device).copied().unwrap_or(0);
-                    // Either a later file is announced but not readable yet, or
-                    // files that were read before are gone. The listing can also
-                    // be older than what was just read, which is fine.
-                    listed > known
-                        || (listed < known && target.read_segment_header(device, known)?.is_none())
-                }
-            };
-            if is_waiting {
-                waiting.insert(device.clone());
+        // Files that were read before should still be there. Without them, no
+        // other device can join.
+        let own_id = self
+            .with_read_conn(load_profile)?
+            .ok_or(SyncError::NotConfigured)?
+            .device_id;
+        let pending: BTreeSet<String> = self
+            .with_read_conn(pending_files)?
+            .into_iter()
+            .map(|file| file.file_id)
+            .collect();
+        for file in self.with_read_conn(newest_files)? {
+            // The listing can also be older than what was just read.
+            let is_listed = listing
+                .get(&file.device)
+                .is_some_and(|files| files.contains(&(file.seq, file.file_id.clone())));
+            if file.device != own_id
+                && !pending.contains(&file.file_id)
+                && !is_listed
+                && target
+                    .read_segment_header(&file.device, file.seq, &file.file_id)?
+                    .is_none()
+            {
+                obstacles.missing.insert(file);
             }
         }
+
+        let observed: BTreeSet<&String> = obstacles
+            .missing
+            .iter()
+            .chain(obstacles.damaged.keys())
+            .map(|file| &file.file_id)
+            .collect();
+        let mut missing = self.with_read_conn(missing_files)?;
+        if !observed.is_empty() || !missing.is_empty() {
+            missing = self.with_bookkeeping_tx(|tx| {
+                note_missing(
+                    tx,
+                    obstacles.missing.iter().chain(obstacles.damaged.keys()),
+                    now,
+                )?;
+                for id in missing.keys().filter(|id| !observed.contains(id)) {
+                    forget_missing(tx, id)?;
+                }
+                missing_files(tx)
+            })?;
+        }
+        let is_done = missing.is_empty() && obstacles.damaged.is_empty();
+        let all_overdue = missing.values().all(|file| is_overdue(file));
+        // Damaged files have a message of their own.
+        for file in obstacles.damaged.keys() {
+            missing.remove(&file.file_id);
+        }
+        report.issues.extend(obstacles.damaged.into_values());
+        let waiting: BTreeSet<&String> = missing.values().map(|file| &file.device).collect();
         report.waiting_devices = waiting.len();
-        let now = Utc::now().timestamp_micros();
-        let since = self.with_bookkeeping_tx(|tx| update_waiting(tx, &waiting, now))?;
-        if since.is_some_and(|since| now - since > LONG_WAIT_MICROS) {
+        if missing.values().any(|file| is_overdue(file)) {
             report
                 .issues
                 .push(SyncError::FilesOverdue(waiting.len()).to_string());
-            return Ok(PullProgress::Overdue);
         }
-        Ok(if unread || !waiting.is_empty() {
-            PullProgress::Partial
-        } else {
+        Ok(if is_done {
             PullProgress::Complete
+        } else if all_overdue {
+            PullProgress::Overdue
+        } else {
+            PullProgress::Partial
         })
     }
 
-    /// Applies remote segments until nothing more can be applied. Devices can
-    /// wait for each other, so the loop repeats as long as one makes progress.
-    ///
-    /// Returns how it ended for every device whose log could be read. Problems
-    /// of single files go to `issues`.
-    #[allow(clippy::too_many_arguments)]
-    fn pull_all(
+    /// Offers every file that was not applied yet once. Returns whether any was
+    /// applied, in which case another pass can get further.
+    fn pull_once(
         &self,
         target: &dyn SyncTarget,
         vault: &Vault,
         listing: &SegmentListing,
-        own_id: &str,
+        overdue: &BTreeSet<&String>,
         cancelled: &dyn Fn() -> bool,
         changes: &mut Changes,
-        issues: &mut Vec<String>,
-    ) -> StoreResult<BTreeMap<String, PullEnd>> {
-        let mut ends = BTreeMap::new();
-        let mut devices: Vec<&String> = listing.keys().filter(|id| *id != own_id).collect();
-        while !devices.is_empty() {
-            let mut progress = false;
-            let mut waiting = Vec::new();
-            for device in devices {
-                let first_listed = listing[device].first().copied();
-                match self.pull_device(target, vault, device, first_listed, cancelled, changes) {
-                    Ok((applied, end)) => {
-                        progress |= applied;
-                        ends.insert(device.clone(), end);
-                        match end {
-                            PullEnd::WaitingForPeers | PullEnd::Discontinued => {
-                                waiting.push(device);
-                            }
-                            PullEnd::OwnLogContinued => return Ok(ends),
-                            PullEnd::EndOfFiles | PullEnd::OtherVault | PullEnd::Superseded => {}
+    ) -> StoreResult<(bool, Obstacles)> {
+        let applied = self.with_read_conn(applied_files)?;
+        let mut obstacles = Obstacles::default();
+        let mut progress = false;
+        for (device, files) in listing {
+            let is_known = files.iter().any(|(_, id)| applied.contains(id));
+            let mut failures = 0;
+            for (seq, file_id) in files.iter().filter(|(_, id)| !applied.contains(id)) {
+                if cancelled() {
+                    return Ok((progress, obstacles));
+                }
+                if failures == LOOKAHEAD {
+                    break;
+                }
+                let file = FileRef {
+                    device: device.clone(),
+                    seq: *seq,
+                    file_id: file_id.clone(),
+                };
+                let outcome = match target.read_segment(device, *seq, file_id) {
+                    Ok(None) => {
+                        obstacles.missing.insert(file);
+                        failures += usize::from(!overdue.contains(file_id));
+                        continue;
+                    }
+                    // Two devices that were set up before the folder had synced
+                    // each created a vault, and only one of them remained.
+                    Ok(Some(bytes)) if !is_known && vault.is_foreign(&bytes) => break,
+                    Ok(Some(bytes)) => {
+                        open_segment(vault, device, *seq, file_id, &bytes).and_then(|segment| {
+                            self.offer_segment(vault, &segment, cancelled, changes)
+                        })
+                    }
+                    Err(err) => Err(err),
+                };
+                match outcome {
+                    Ok(ApplyOutcome::Applied) => progress = true,
+                    Ok(ApplyOutcome::Waiting(causes)) => {
+                        failures += 1;
+                        obstacles.waiting.insert(file.file_id);
+                        for cause in causes {
+                            obstacles.blocking.insert(cause.file_id.clone());
+                            obstacles.missing.insert(cause);
                         }
                     }
+                    // The next run continues here.
+                    Ok(ApplyOutcome::LocalEditsPending) => {
+                        obstacles.missing.insert(file);
+                        break;
+                    }
                     Err(err) if is_file_problem(&err) => {
-                        ends.remove(device);
-                        issues.push(err.to_string());
+                        obstacles.damaged.insert(file, err.to_string());
+                        failures += usize::from(!overdue.contains(file_id));
                     }
                     Err(err) => return Err(err),
                 }
-                if cancelled() {
-                    return Ok(ends);
-                }
-            }
-            devices = waiting;
-            if !progress {
-                break;
             }
         }
-        for (device, _) in ends
-            .iter()
-            .filter(|(_, end)| **end == PullEnd::Discontinued)
-        {
-            let known = self.with_read_conn(|conn| last_segment(conn, device))?;
-            let err = SyncError::CorruptFile {
-                file: segment_name(device, known.map_or(1, |known| known.seq + 1)),
-                reason: "it does not continue the file before it, which was replaced".to_owned(),
-            };
-            issues.push(err.to_string());
-        }
-        Ok(ends)
+        let damaged = &obstacles.damaged;
+        obstacles.missing.retain(|file| !damaged.contains_key(file));
+        Ok((progress, obstacles))
     }
 
-    /// Applies consecutive segments of one device. Returns whether any was
-    /// applied and why it stopped.
-    fn pull_device(
+    fn offer_segment(
+        &self,
+        vault: &Vault,
+        segment: &Segment,
+        cancelled: &dyn Fn() -> bool,
+        changes: &mut Changes,
+    ) -> StoreResult<ApplyOutcome> {
+        let mut retries = 0;
+        loop {
+            let mut segment_changes = Changes::default();
+            let outcome = self.with_tx(|tx| apply_segment(tx, segment, &mut segment_changes))?;
+            match outcome {
+                ApplyOutcome::Applied => changes.merge(segment_changes),
+                ApplyOutcome::LocalEditsPending if retries < MAX_CAPTURE_RETRIES => {
+                    retries += 1;
+                    capture_changes(self, vault, cancelled)?;
+                    continue;
+                }
+                _ => {}
+            }
+            return Ok(outcome);
+        }
+    }
+
+    /// Reads content from the log that is not stored here, for example because a
+    /// chat was deleted before a new message in it arrived, or because a rescued
+    /// database lost it.
+    fn complete_content(
         &self,
         target: &dyn SyncTarget,
         vault: &Vault,
-        device: &str,
-        first_listed: Option<i64>,
-        cancelled: &dyn Fn() -> bool,
         changes: &mut Changes,
-    ) -> StoreResult<(bool, PullEnd)> {
-        let last = self.with_read_conn(|conn| last_segment(conn, device))?;
-        match &last {
-            // Two devices that were set up before the folder had synced each
-            // created a vault, and only one of them remained.
-            None => {
-                if let Some(first) = first_listed
-                    && let Some(header) = target.read_segment_header(device, first)?
-                    && vault.is_foreign(&header)
-                {
-                    return Ok((false, PullEnd::OtherVault));
+        missing: &mut BTreeSet<FileRef>,
+    ) -> StoreResult<()> {
+        for conversation in self.with_read_conn(incomplete_conversations)? {
+            let mut found = HashMap::new();
+            loop {
+                let wanted =
+                    self.with_read_conn(|conn| wanted_content(conn, &conversation, &found))?;
+                let before = found.len();
+                self.read_wanted(target, vault, wanted, &mut found, missing)?;
+                if found.len() == before {
+                    break;
                 }
             }
-            // Two copies of one database wrote the same number and the provider
-            // kept the other file. Read on from where both agree.
-            Some(last) => {
-                let good = self.last_undisputed_segment(target, vault, device)?;
-                if good.as_ref() != Some(last) {
-                    let seq = good.map_or(0, |segment| segment.seq);
-                    self.with_tx(|tx| rewind_device(tx, device, seq))?;
-                }
-            }
+            let mut fetched = Changes::default();
+            self.with_tx(|tx| complete_conversation(tx, &conversation, found, &mut fetched))?;
+            changes.merge(fetched);
         }
 
-        let mut progress = false;
-        let mut retries = 0;
-        while !cancelled() {
-            let next = self
-                .with_read_conn(|conn| last_segment(conn, device))?
-                .map_or(1, |known| known.seq + 1);
-            let Some(bytes) = target.read_segment(device, next)? else {
-                return Ok((progress, PullEnd::EndOfFiles));
-            };
-            let segment = open_segment(vault, device, next, &bytes)?;
-            loop {
-                let mut segment_changes = Changes::default();
-                match self.with_tx(|tx| apply_segment(tx, &segment, &mut segment_changes))? {
-                    ApplyOutcome::Applied => {
-                        changes.merge(segment_changes);
-                        progress = true;
-                        break;
-                    }
-                    ApplyOutcome::WaitingForPeers => {
-                        return Ok((progress, PullEnd::WaitingForPeers));
-                    }
-                    ApplyOutcome::OwnLogContinued => {
-                        return Ok((progress, PullEnd::OwnLogContinued));
-                    }
-                    ApplyOutcome::Discontinued => {
-                        return Ok((progress, PullEnd::Discontinued));
-                    }
-                    ApplyOutcome::Superseded { newly } => {
-                        return Ok((progress || newly, PullEnd::Superseded));
-                    }
-                    ApplyOutcome::LocalEditsPending if retries < MAX_CAPTURE_RETRIES => {
-                        retries += 1;
-                        capture_changes(self, vault, cancelled)?;
-                    }
-                    ApplyOutcome::LocalEditsPending => {
-                        return Ok((progress, PullEnd::EndOfFiles));
-                    }
-                }
-            }
+        let wanted = self.with_read_conn(wanted_records)?;
+        if !wanted.is_empty() {
+            let mut found = HashMap::new();
+            self.read_wanted(target, vault, wanted, &mut found, missing)?;
+            let mut fetched = Changes::default();
+            self.with_tx(|tx| complete_records(tx, found, &mut fetched))?;
+            changes.merge(fetched);
         }
-        Ok((progress, PullEnd::EndOfFiles))
+        Ok(())
     }
 
-    /// Uploads the outbox in order. Returns `false` if another copy of this
-    /// database already used one of our segment numbers for something else.
+    /// Looks up content in the files that hold it.
+    fn read_wanted(
+        &self,
+        target: &dyn SyncTarget,
+        vault: &Vault,
+        wanted: Vec<Wanted>,
+        found: &mut HashMap<records::RecordKey, (state::Version, serde_json::Value)>,
+        missing: &mut BTreeSet<FileRef>,
+    ) -> StoreResult<()> {
+        let mut by_file: BTreeMap<String, Vec<Wanted>> = BTreeMap::new();
+        for wanted in wanted {
+            let file = wanted.version.file_id.clone();
+            by_file.entry(file).or_default().push(wanted);
+        }
+        for (file_id, wanted) in by_file {
+            let Some(segment) = self.read_again(target, vault, &file_id, missing)? else {
+                continue;
+            };
+            let mut ops: HashMap<i64, serde_json::Value> = segment
+                .ops
+                .into_iter()
+                .map(|op| (op.hlc, op.payload))
+                .collect();
+            for wanted in wanted {
+                if let Some(payload) = ops.remove(&wanted.version.hlc) {
+                    found.insert(wanted.key, (wanted.version, payload));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Reads a file that was written or applied before.
+    fn read_again(
+        &self,
+        target: &dyn SyncTarget,
+        vault: &Vault,
+        file_id: &str,
+        missing: &mut BTreeSet<FileRef>,
+    ) -> StoreResult<Option<Segment>> {
+        let (file, sealed) = self.with_read_conn(|conn| {
+            let file = conn.query_row(
+                "SELECT device_id, seq FROM sync_files WHERE file_id = ?1",
+                params![file_id],
+                |r| {
+                    Ok(FileRef {
+                        device: r.get(0)?,
+                        seq: r.get(1)?,
+                        file_id: file_id.to_owned(),
+                    })
+                },
+            )?;
+            Ok((file, sealed_file(conn, file_id)?))
+        })?;
+        let segment = match sealed {
+            Some(bytes) => Ok(Some(bytes)),
+            None => target.read_segment(&file.device, file.seq, file_id),
+        }
+        .and_then(|bytes| {
+            bytes
+                .map(|bytes| open_segment(vault, &file.device, file.seq, file_id, &bytes))
+                .transpose()
+        });
+        match segment {
+            Ok(Some(segment)) => Ok(Some(segment)),
+            Err(err) if !is_file_problem(&err) => Err(err),
+            _ => {
+                missing.insert(file);
+                Ok(None)
+            }
+        }
+    }
+
+    /// Uploads the outbox in order.
     fn push_segments(
         &self,
         target: &dyn SyncTarget,
-        vault: &Vault,
         cancelled: &dyn Fn() -> bool,
         report: &mut SyncReport,
-    ) -> StoreResult<bool> {
-        let profile = self
-            .with_read_conn(load_profile)?
-            .ok_or(SyncError::NotConfigured)?;
-        for seq in self.with_read_conn(pending_segments)? {
+    ) -> StoreResult<()> {
+        for file in self.with_read_conn(pending_files)? {
             if cancelled() {
                 break;
             }
-            let (sealed, count) = self.outbox_entry(seq)?;
-            match inspect_slot(target, vault, &profile.device_id, seq, &sealed)? {
-                Slot::Sent => {}
-                Slot::Taken => return Ok(false),
-                Slot::Free => target.write_segment(&profile.device_id, seq, &sealed)?,
+            let OutboxFile {
+                device_id,
+                seq,
+                file_id,
+                changes,
+            } = file;
+            let Some(sealed) = self.with_read_conn(|conn| sealed_file(conn, &file_id))? else {
+                continue;
+            };
+            // It can be there already after a crash, or half of it.
+            let is_there = target
+                .read_segment(&device_id, seq, &file_id)
+                .is_ok_and(|bytes| bytes.as_ref() == Some(&sealed));
+            if !is_there {
+                target.write_segment(&device_id, seq, &file_id, &sealed)?;
             }
-            self.with_tx(|tx| mark_sent(tx, &profile.device_id, seq))?;
-            report.changes_sent += count as usize;
+            self.with_tx(|tx| mark_sent(tx, &file_id))?;
+            report.changes_sent += changes as usize;
         }
-        Ok(true)
+        Ok(())
     }
 }

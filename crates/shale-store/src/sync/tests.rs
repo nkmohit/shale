@@ -2,7 +2,7 @@
 //! in-memory keychain, and all of them share one folder.
 
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use shale_core::{
     AppPreferences, Attachment, AttachmentId, AttachmentKind, Conversation, Folder,
@@ -43,9 +43,7 @@ impl Rig {
     }
 
     pub(super) fn enable(&self, store: &Store) {
-        store
-            .enable_sync(&self.shared(), &SecretKey::new(PASSPHRASE))
-            .unwrap();
+        enable(store, &self.shared());
     }
 
     pub(super) fn segment_files(&self, store: &Store) -> Vec<PathBuf> {
@@ -71,14 +69,39 @@ impl Rig {
             .unwrap();
         let mut log = String::new();
         for (device, segments) in target.list_segments().unwrap() {
-            for seq in segments {
-                let bytes = target.read_segment(&device, seq).unwrap().unwrap();
-                let plain = vault.unseal(&segment_name(&device, seq), &bytes).unwrap();
+            for (seq, id) in segments {
+                let bytes = target.read_segment(&device, seq, &id).unwrap().unwrap();
+                let name = segment_name(&device, seq, &id);
+                let plain = vault.unseal(&name, &bytes).unwrap();
                 log.push_str(&String::from_utf8(plain).unwrap());
             }
         }
         log
     }
+}
+
+/// Turns sync on like [`Store::enable_sync`]. The key is derived only once for
+/// all tests, because that takes long without compiler optimisations.
+pub(super) fn enable(store: &Store, folder: &Path) {
+    static VAULT: LazyLock<(Vec<u8>, SecretKey)> = LazyLock::new(|| {
+        let (manifest, key) = VaultManifest::create(&SecretKey::new(PASSPHRASE)).unwrap();
+        (serde_json::to_vec_pretty(&manifest).unwrap(), key)
+    });
+    let (manifest, key) = &*VAULT;
+    let target = FolderTarget::open(folder).unwrap();
+    let joining = match target.read_manifest().unwrap() {
+        Some(existing) => {
+            assert_eq!(existing, *manifest);
+            true
+        }
+        None => {
+            assert!(!target.is_in_use().unwrap());
+            target.write_manifest(manifest).unwrap();
+            false
+        }
+    };
+    let manifest = VaultManifest::parse(manifest, MANIFEST_NAME).unwrap();
+    store.use_vault(folder, manifest, key, joining).unwrap();
 }
 
 pub(super) fn profile(store: &Store) -> SyncProfile {
@@ -540,7 +563,7 @@ fn damaged_and_partial_files_change_nothing_and_recover() {
         assert!(!b.conversation_exists(second.id).unwrap());
     }
     // B's own changes still went out.
-    assert!(b.with_read_conn(pending_segments).unwrap().is_empty());
+    assert!(b.with_read_conn(pending_files).unwrap().is_empty());
     assert!(!rig.segment_files(&b).is_empty());
 
     // The file is missing altogether, as while a cloud folder downloads.
@@ -833,7 +856,7 @@ fn a_restored_backup_gets_a_new_identity_and_loses_nothing() {
         sync(&a);
 
         let restored = Store::open(&backup, Arc::clone(a.secrets())).unwrap();
-        let old_id = profile(&restored).device_id;
+        let old_id = profile(&a).device_id;
         let (on_restored, _) = chat(&restored, "On restored");
         if offline_first {
             // Changes were captured before the target could be checked.
@@ -868,10 +891,12 @@ fn an_interrupted_upload_is_resumed() {
     })
     .unwrap();
     assert!(rig.segment_files(&a).is_empty());
-    assert!(!a.with_read_conn(pending_segments).unwrap().is_empty());
+    assert!(!a.with_read_conn(pending_files).unwrap().is_empty());
     // A half-written file of our own is replaced, not treated as foreign.
     let id = profile(&a).device_id;
-    let partial = rig.shared().join("shale-sync").join(segment_name(&id, 1));
+    let file = a.with_read_conn(pending_files).unwrap().remove(0);
+    let name = segment_name(&id, file.seq, &file.file_id);
+    let partial = rig.shared().join("shale-sync").join(name);
     std::fs::create_dir_all(partial.parent().unwrap()).unwrap();
     std::fs::write(&partial, b"SHALESV1half").unwrap();
     sync(&a);

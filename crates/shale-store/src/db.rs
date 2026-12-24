@@ -720,6 +720,11 @@ impl Store {
             synced_state: Mutex::new(None),
         };
         store.seed_defaults()?;
+        // Has to happen before anything new is written. A problem with it must
+        // not keep the user from their chats: every sync run tries it again.
+        if let Err(err) = store.leave_log_of_copied_file() {
+            tracing::warn!(error = %err, "could not check whether this database was restored");
+        }
         Ok(store)
     }
 

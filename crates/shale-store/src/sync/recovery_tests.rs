@@ -10,13 +10,13 @@ use shale_core::{
 
 use super::capture::SCANS;
 use super::tests::{
-    PASSPHRASE, Rig, assert_converged, chat, insert, profile, reply, settle, snapshot, sync,
+    PASSPHRASE, Rig, assert_converged, chat, enable, insert, profile, reply, settle, snapshot, sync,
 };
 use super::*;
 use crate::{MemorySecretStore, migrations};
 
 /// Copies the database as a backup tool would. Open it later with [`restore`].
-fn back_up(rig: &Rig, store: &Store, name: &str) -> PathBuf {
+pub(super) fn back_up(rig: &Rig, store: &Store, name: &str) -> PathBuf {
     let copy = rig.root.path().join(name).join("shale.db");
     std::fs::create_dir(copy.parent().unwrap()).unwrap();
     store
@@ -28,7 +28,7 @@ fn back_up(rig: &Rig, store: &Store, name: &str) -> PathBuf {
     copy
 }
 
-fn restore(backup: &Path, original: &Store) -> Store {
+pub(super) fn restore(backup: &Path, original: &Store) -> Store {
     Store::open(backup, Arc::clone(original.secrets())).unwrap()
 }
 
@@ -156,52 +156,128 @@ fn save_from_window(store: &Store, shown: &AppPreferences, wanted: &AppPreferenc
         .unwrap();
 }
 
-/// Makes a restored database look like the original file, as if a backup tool
-/// had written into it in place. Only the sync folder can tell then.
-fn hide_that_it_is_a_copy(store: &Store) {
-    let current = store.file_identity();
+/// Restores a backup by writing it into the existing file, which then looks
+/// unchanged. Only the sync folder can tell that something is different.
+pub(super) fn restore_in_place(backup: &Path, original: Store) -> Store {
+    let path = original.path().unwrap().to_owned();
+    let secrets = Arc::clone(original.secrets());
+    let identity = original.file_identity();
+    drop(original);
+    for suffix in ["-wal", "-shm"] {
+        let sidecar = path.with_file_name(format!("shale.db{suffix}"));
+        if sidecar.exists() {
+            std::fs::remove_file(sidecar).unwrap();
+        }
+    }
+    let bytes = std::fs::read(backup).unwrap();
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .truncate(true)
+        .open(&path)
+        .unwrap();
+    std::io::Write::write_all(&mut file, &bytes).unwrap();
+    drop(file);
+    let store = Store::open(&path, secrets).unwrap();
+    assert_eq!(store.file_identity(), identity);
+    store
+}
+
+/// Takes the files after `known` out of the folder, as if they were late.
+fn hold_back(rig: &Rig, store: &Store, known: &[PathBuf]) -> Vec<(PathBuf, Vec<u8>)> {
+    let late: Vec<(PathBuf, Vec<u8>)> = rig
+        .segment_files(store)
+        .into_iter()
+        .filter(|file| !known.contains(file))
+        .map(|file| (file.clone(), std::fs::read(file).unwrap()))
+        .collect();
+    assert!(!late.is_empty());
+    for (file, _) in &late {
+        std::fs::remove_file(file).unwrap();
+    }
+    late
+}
+
+fn deliver(files: &[(PathBuf, Vec<u8>)]) {
+    for (file, bytes) in files {
+        std::fs::write(file, bytes).unwrap();
+    }
+}
+
+/// Pretends that everything that is missing now has been for a long time.
+pub(super) fn an_hour_passes(store: &Store) {
     store
         .with_conn(|c| {
-            c.execute("UPDATE sync_profile SET database_file = ?1", [current])?;
+            let long_ago = Utc::now().timestamp_micros() - LONG_WAIT_MICROS - 1_000_000;
+            c.execute("UPDATE sync_missing SET since = ?1", [long_ago])?;
             Ok(())
         })
         .unwrap();
 }
 
 #[test]
-fn a_replaced_change_file_is_noticed_by_its_author_and_by_its_readers() {
-    for read_before_replacement in [false, true] {
+fn a_number_that_is_used_twice_loses_nothing_on_either_side() {
+    // The computer writes one or two files, is rolled back unnoticed, and uses
+    // the same numbers again before the first files are back in the folder.
+    for (files, read_before, read_between) in [
+        (1, true, false),
+        (1, false, true),
+        (1, false, false),
+        (2, true, false),
+        (2, false, true),
+        (2, false, false),
+    ] {
         let rig = Rig::new();
         let (a, b) = (rig.device("a"), rig.device("b"));
-        chat(&a, "Base");
+        let (_, base) = chat(&a, "Base");
         settle(&[&a, &b]);
-        let backup = back_up(&rig, &a, "restored");
-        let (original, _) = chat(&a, "Original");
-        sync(&a);
-        let contested = rig.segment_files(&a).pop().unwrap();
-        let bytes = std::fs::read(&contested).unwrap();
-        std::fs::remove_file(&contested).unwrap();
-
-        let restored = restore(&backup, &a);
-        hide_that_it_is_a_copy(&restored);
-        let old_id = profile(&restored).device_id;
-        let (own, prompt) = chat(&restored, "On restored");
-        sync(&restored);
-        assert!(contested.exists(), "the same number was used twice");
-        if read_before_replacement {
-            sync(&b);
-            assert!(b.conversation_exists(own.id).unwrap());
+        let backup = back_up(&rig, &a, "backup");
+        let known = rig.segment_files(&a);
+        let old_id = profile(&a).device_id;
+        let mut prompts = Vec::new();
+        for number in 0..files {
+            prompts.push(chat(&a, &format!("Original {number}")).1);
+            a.update_message_content(base.id, &format!("original edit {number}"), None)
+                .unwrap();
+            sync(&a);
         }
-        // The provider settles on the file of the original.
-        std::fs::write(&contested, bytes).unwrap();
+        if read_before {
+            sync(&b);
+        }
+        let late = hold_back(&rig, &a, &known);
 
+        let restored = restore_in_place(&backup, a);
+        let own = chat(&restored, "On restored").1;
+        restored
+            .update_message_content(base.id, "restored edit", None)
+            .unwrap();
+        prompts.push(own);
+        restored.run_sync(&|| false).unwrap();
+        assert_eq!(profile(&restored).device_id, old_id);
+        if read_between {
+            sync(&b);
+        }
+        deliver(&late);
         assert_converged(&[&restored, &b]);
         assert_ne!(profile(&restored).device_id, old_id);
-        reply(&restored, &prompt, "one more reply");
+
+        for (number, prompt) in prompts.iter().enumerate() {
+            let store = if number % 2 == 0 { &b } else { &restored };
+            reply(store, prompt, "one more reply");
+        }
         assert_converged(&[&restored, &b]);
-        for store in [&restored, &b] {
-            assert!(store.conversation_exists(original.id).unwrap());
-            assert_eq!(store.load_tree(own.id).unwrap().len(), 2);
+        let joining = rig.device("joining");
+        assert_converged(&[&restored, &b, &joining]);
+        for store in [&restored, &b, &joining] {
+            for prompt in &prompts {
+                assert_eq!(store.load_tree(prompt.conversation_id).unwrap().len(), 2);
+            }
+            let conversation = store.get_conversation(base.conversation_id).unwrap();
+            let texts = contents(store, &conversation);
+            assert!(texts.contains(&"restored edit".to_owned()), "{texts:?}");
+            assert!(
+                texts.contains(&format!("original edit {}", files - 1)),
+                "{texts:?}"
+            );
         }
     }
 }
@@ -212,24 +288,23 @@ fn files_of_other_devices_reveal_that_a_log_went_on() {
     let (a, b) = (rig.device("a"), rig.device("b"));
     chat(&a, "Base");
     settle(&[&a, &b]);
-    let backup = back_up(&rig, &a, "restored");
+    let backup = back_up(&rig, &a, "backup");
+    let known = rig.segment_files(&a);
+    let old_id = profile(&a).device_id;
     let (original, prompt) = chat(&a, "Original");
     sync(&a);
     sync(&b);
     reply(&b, &prompt, "answer from b");
     sync(&b);
-    let late = rig.segment_files(&a).pop().unwrap();
-    let bytes = std::fs::read(&late).unwrap();
-    std::fs::remove_file(&late).unwrap();
+    let late = hold_back(&rig, &a, &known);
 
-    let restored = restore(&backup, &a);
-    hide_that_it_is_a_copy(&restored);
+    let restored = restore_in_place(&backup, a);
     let (own, _) = chat(&restored, "On restored");
     let report = sync(&restored);
     assert_eq!(report.waiting_devices, 1);
-    assert!(!late.exists(), "the number of the missing file was reused");
+    assert_ne!(profile(&restored).device_id, old_id);
 
-    std::fs::write(&late, bytes).unwrap();
+    deliver(&late);
     assert_converged(&[&restored, &b]);
     for store in [&restored, &b] {
         assert_eq!(store.load_tree(original.id).unwrap().len(), 2);
@@ -366,7 +441,7 @@ fn waiting_for_a_removed_device_becomes_a_problem() {
         store
             .with_conn(|c| {
                 let long_ago = Utc::now().timestamp_micros() - LONG_WAIT_MICROS - 1_000_000;
-                c.execute("UPDATE sync_waiting SET since = ?1", [long_ago])?;
+                c.execute("UPDATE sync_missing SET since = ?1", [long_ago])?;
                 Ok(())
             })
             .unwrap();
@@ -491,7 +566,7 @@ fn converge_after_restore(restored: &Store, other: &Store, other_first: bool) {
     }
 }
 
-fn contents(store: &Store, conversation: &Conversation) -> Vec<String> {
+pub(super) fn contents(store: &Store, conversation: &Conversation) -> Vec<String> {
     let tree = store.load_tree(conversation.id).unwrap();
     let mut out: Vec<String> = tree.all_messages().map(|m| m.content.clone()).collect();
     out.sort();
@@ -665,20 +740,18 @@ fn a_backup_written_in_place_counts_as_old_too() {
     settle(&[&a, &b]);
     a.rename_conversation(conversation.id, "In the backup")
         .unwrap();
-    let backup = back_up(&rig, &a, "restored");
+    let backup = back_up(&rig, &a, "backup");
+    let known = rig.segment_files(&a);
     a.rename_conversation(conversation.id, "Newest").unwrap();
     sync(&a);
     sync(&b);
     reply(&b, &prompt, "answer from b");
     sync(&b);
     // Only the file of B shows that this log went on.
-    let late = rig.segment_files(&a).pop().unwrap();
-    let bytes = std::fs::read(&late).unwrap();
-    std::fs::remove_file(&late).unwrap();
-    let restored = restore(&backup, &a);
-    hide_that_it_is_a_copy(&restored);
+    let late = hold_back(&rig, &a, &known);
+    let restored = restore_in_place(&backup, a);
     sync(&restored);
-    std::fs::write(&late, bytes).unwrap();
+    deliver(&late);
 
     assert_converged(&[&restored, &b]);
     for store in [&restored, &b] {
@@ -771,57 +844,370 @@ fn an_edit_made_while_sync_was_off_survives_a_deletion_elsewhere() {
 }
 
 #[test]
-fn several_replaced_files_under_a_newer_one_do_not_block_two_devices() {
+fn a_message_written_before_the_first_sync_survives_a_later_deletion() {
+    // The database is used after a restore, or on a second computer, while sync
+    // cannot run yet. Meanwhile the chat is deleted elsewhere, before or after
+    // the message is written, by a computer whose clock may be ahead.
+    for other_first in [false, true] {
+        for deleted_first in [false, true] {
+            for hours_ahead in [0, 5] {
+                let rig = Rig::new();
+                let (a, b) = (rig.device("a"), rig.device("b"));
+                let (conversation, prompt) = chat(&a, "Shared");
+                let (doomed, _) = chat(&a, "Doomed");
+                settle(&[&a, &b]);
+                run_clock_ahead(&b, hours_ahead);
+                let backup = back_up(&rig, &a, "restored");
+                chat(&a, "Sent after the backup");
+                sync(&a);
+                sync(&b);
+                let restored = restore(&backup, &a);
+                let delete = || {
+                    b.delete_conversation(conversation.id).unwrap();
+                    b.delete_conversation(doomed.id).unwrap();
+                    sync(&b);
+                };
+                if deleted_first {
+                    delete();
+                }
+                let written = reply(&restored, &prompt, "written before the first sync");
+                if !deleted_first {
+                    delete();
+                }
+                converge_after_restore(&restored, &b, other_first);
+                assert_converged(&[&a, &restored, &b]);
+                for store in [&a, &restored, &b] {
+                    assert_eq!(store.get_message(written.id).unwrap(), written);
+                    assert_eq!(store.get_message(prompt.id).unwrap(), prompt);
+                    assert_eq!(
+                        store.get_conversation(conversation.id).unwrap().title,
+                        "Shared"
+                    );
+                    assert!(!store.conversation_exists(doomed.id).unwrap());
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn an_edit_or_rename_after_a_restore_protects_the_chat() {
     let rig = Rig::new();
     let (a, b) = (rig.device("a"), rig.device("b"));
-    chat(&a, "Base");
+    let (edited, prompt) = chat(&a, "Edited");
+    let (renamed, _) = chat(&a, "Renamed");
+    settle(&[&a, &b]);
+    let backup = back_up(&rig, &a, "restored");
+    chat(&a, "Later");
+    // The other computer replaces the same text, so the restored edit loses.
+    a.update_message_content(prompt.id, "from a", None).unwrap();
+    sync(&a);
+    sync(&b);
+    for id in [edited.id, renamed.id] {
+        b.delete_conversation(id).unwrap();
+    }
+    sync(&b);
+    let restored = restore(&backup, &a);
+    restored
+        .update_message_content(prompt.id, "after the restore", None)
+        .unwrap();
+    restored
+        .rename_conversation(renamed.id, "After the restore")
+        .unwrap();
+    assert_converged(&[&restored, &b]);
+    for store in [&restored, &b] {
+        assert!(contents(store, &edited).contains(&"after the restore".to_owned()));
+        assert_eq!(
+            store.get_conversation(renamed.id).unwrap().title,
+            "After the restore"
+        );
+    }
+}
+
+/// Timestamps only move forward, so this has the effect of a fast clock.
+pub(super) fn run_clock_ahead(store: &Store, hours: i64) {
+    store
+        .with_conn(|c| {
+            let ahead = (Utc::now().timestamp_millis() + hours * 3_600_000) << 16;
+            c.execute(
+                "UPDATE sync_profile SET last_hlc = MAX(last_hlc, ?1)",
+                [ahead],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+#[test]
+fn a_rescued_database_deletes_nothing_elsewhere() {
+    for keeps_sync_state in [false, true] {
+        let rig = Rig::new();
+        let (a, b) = (rig.device("a"), rig.device("b"));
+        let (lost, _) = chat(&a, "Lost");
+        let (partial, prompt) = chat(&a, "Partial");
+        let answer = reply(&a, &prompt, "lost answer");
+        let mut preset = builtin_presets()[0].clone();
+        preset.id = shale_core::PresetId::new();
+        a.upsert_preset(&preset).unwrap();
+        a.upsert_prompt_template(&PromptTemplate::new("/mine", "Mine", "body"))
+            .unwrap();
+        let folder = shale_core::Folder::new("Folder", 0);
+        a.create_folder(&folder).unwrap();
+        settle(&[&a, &b]);
+        let before = snapshot(&b);
+
+        // Rows disappear without a trace, as when a damaged database is copied.
+        a.with_conn(|c| {
+            let mut statements = vec![
+                "PRAGMA foreign_keys = OFF".to_owned(),
+                format!("DELETE FROM messages WHERE conversation_id = '{}'", lost.id),
+                format!("DELETE FROM conversations WHERE id = '{}'", lost.id),
+                format!(
+                    "UPDATE conversations SET active_leaf = '{}' WHERE id = '{}'",
+                    prompt.id, partial.id
+                ),
+                format!("DELETE FROM messages WHERE id = '{}'", answer.id),
+                format!("DELETE FROM presets WHERE id = '{}'", preset.id),
+                format!("DELETE FROM folders WHERE id = '{}'", folder.id),
+                "DELETE FROM prompt_templates WHERE slug = 'mine'".to_owned(),
+            ];
+            if !keeps_sync_state {
+                // The copy has to leave out every table of sync.
+                let mut stmt = c.prepare(
+                    "SELECT name FROM sqlite_master WHERE type = 'table' AND name GLOB 'sync_*'",
+                )?;
+                for table in stmt.query_map([], |r| r.get::<_, String>(0))? {
+                    statements.push(format!("DELETE FROM {}", table?));
+                }
+            }
+            for statement in statements {
+                c.execute_batch(&statement)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        let backup = back_up(&rig, &a, "rescued");
+        let rescued = restore(&backup, &a);
+        drop(a);
+        assert!(!rescued.conversation_exists(lost.id).unwrap());
+        if !keeps_sync_state {
+            assert_eq!(rescued.sync_setup().unwrap(), None);
+            rig.enable(&rescued);
+        }
+        assert_converged(&[&rescued, &b]);
+        assert_eq!(snapshot(&b), before);
+        assert_eq!(rescued.load_tree(partial.id).unwrap().len(), 2);
+        assert!(!rig.decrypted_log(&b).contains("\"deleted\":true"));
+    }
+}
+
+#[test]
+fn deleting_a_folder_does_not_bring_back_a_chat_that_was_in_it() {
+    for order in [[0, 1, 2], [2, 1, 0], [1, 2, 0]] {
+        let rig = Rig::new();
+        let devices = [rig.device("a"), rig.device("b"), rig.device("c")];
+        let [a, b, _] = &devices;
+        let folder = shale_core::Folder::new("Folder", 0);
+        a.create_folder(&folder).unwrap();
+        let (conversation, _) = chat(a, "In the folder");
+        a.move_conversation_to_folder(conversation.id, Some(folder.id))
+            .unwrap();
+        settle(&[&devices[0], &devices[1], &devices[2]]);
+        a.delete_conversation(conversation.id).unwrap();
+        b.delete_folder(folder.id).unwrap();
+        assert_converged(&order.map(|device: usize| &devices[device]));
+        for store in &devices {
+            assert!(!store.conversation_exists(conversation.id).unwrap());
+        }
+    }
+}
+
+#[test]
+fn a_message_that_arrives_after_its_chat_was_deleted_brings_all_of_it_back() {
+    let rig = Rig::new();
+    let (a, b) = (rig.device("a"), rig.device("b"));
+    let (conversation, prompt) = chat(&a, "Rolled back");
+    a.set_conversation_pinned(conversation.id, true).unwrap();
     settle(&[&a, &b]);
     let backup = back_up(&rig, &a, "restored");
     let known = rig.segment_files(&a);
-    let mut chats = Vec::new();
-    for title in ["Original 1", "Original 2"] {
-        chats.push(chat(&a, title).0.id);
-        sync(&a);
-    }
-    let late: Vec<(PathBuf, Vec<u8>)> = rig
-        .segment_files(&a)
-        .into_iter()
-        .filter(|file| !known.contains(file))
-        .map(|file| (file.clone(), std::fs::read(file).unwrap()))
-        .collect();
-    assert_eq!(late.len(), 2);
-    for (file, _) in &late {
-        std::fs::remove_file(file).unwrap();
-    }
-
+    let written = reply(&a, &prompt, "sent just before the disk failed");
+    sync(&a);
+    let late = hold_back(&rig, &a, &known);
+    // The computer that wrote it is gone, and both others delete the chat.
     let restored = restore(&backup, &a);
-    hide_that_it_is_a_copy(&restored);
-    let mut prompt = None;
-    for title in ["Restored 1", "Restored 2", "Restored 3"] {
-        let (conversation, message) = chat(&restored, title);
-        chats.push(conversation.id);
-        prompt = Some(message);
-        sync(&restored);
-    }
-    sync(&b);
-    let answer = reply(&b, &prompt.unwrap(), "builds on the newest file");
-    sync(&b);
-    // The provider settles on the originals of the first two numbers.
-    for (file, bytes) in &late {
-        std::fs::write(file, bytes).unwrap();
-    }
+    drop(a);
+    sync(&restored);
+    b.delete_conversation(conversation.id).unwrap();
+    assert_converged(&[&b, &restored]);
+    assert!(!restored.conversation_exists(conversation.id).unwrap());
 
-    // B may notice before the other computer has explained it.
-    let report = b.run_sync(&|| false).unwrap();
-    assert_eq!(report.issues.len(), 1, "{:?}", report.issues);
-    assert_converged(&[&restored, &b]);
+    deliver(&late);
+    assert_converged(&[&b, &restored]);
     let joining = rig.device("joining");
-    assert_converged(&[&restored, &b, &joining]);
-    for store in [&restored, &b, &joining] {
-        for id in &chats {
-            assert!(store.conversation_exists(*id).unwrap());
+    assert_converged(&[&b, &restored, &joining]);
+    for store in [&b, &restored, &joining] {
+        assert_eq!(store.get_message(written.id).unwrap(), written);
+        assert_eq!(store.get_message(prompt.id).unwrap(), prompt);
+        assert!(store.get_conversation(conversation.id).unwrap().pinned);
+    }
+}
+
+#[test]
+fn a_damaged_or_missing_file_holds_up_the_others_only_for_a_while() {
+    for damaged in [false, true] {
+        let rig = Rig::new();
+        let (a, b) = (rig.device("a"), rig.device("b"));
+        let (shared, shared_prompt) = chat(&a, "Shared");
+        settle(&[&a, &b]);
+        let known = rig.segment_files(&a);
+        let (lost, lost_prompt) = chat(&a, "In the bad file");
+        let unseen = reply(&a, &shared_prompt, "also in the bad file");
+        sync(&a);
+        let bad = hold_back(&rig, &a, &known);
+        if damaged {
+            std::fs::write(&bad[0].0, b"not a change file").unwrap();
         }
-        assert_eq!(store.get_message(answer.id).unwrap(), answer);
+        // More bad files than are looked at in a row, then good ones.
+        let mut more = Vec::new();
+        for number in 0..LOOKAHEAD + 2 {
+            let known = rig.segment_files(&a);
+            a.rename_conversation(shared.id, &format!("Title {number}"))
+                .unwrap();
+            // The newest own file has to be there for the next run.
+            deliver(&bad);
+            deliver(&more);
+            sync(&a);
+            let new: Vec<PathBuf> = rig
+                .segment_files(&a)
+                .into_iter()
+                .filter(|file| !known.contains(file) && bad.iter().all(|(bad, _)| bad != file))
+                .filter(|file| more.iter().all(|(known, _)| known != file))
+                .collect();
+            more.extend(new.into_iter().map(|file| {
+                let bytes = std::fs::read(&file).unwrap();
+                (file, bytes)
+            }));
+        }
+        let (later, _) = chat(&a, "Later");
+        let below = reply(&a, &lost_prompt, "below a message in the bad file");
+        sync(&a);
+        for (file, _) in bad.iter().chain(&more) {
+            if damaged {
+                std::fs::write(file, b"not a change file").unwrap();
+            } else {
+                std::fs::remove_file(file).unwrap();
+            }
+        }
+
+        let report = b.run_sync(&|| false).unwrap();
+        assert_eq!(report.changes_received, 0);
+        // One more round per file whose damage is only found on the way.
+        for _ in 0..=more.len() {
+            an_hour_passes(&b);
+            assert_ne!(b.run_sync(&|| false).unwrap().issues, Vec::<String>::new());
+        }
+        assert!(b.conversation_exists(later.id).unwrap());
+        assert!(!b.conversation_exists(lost.id).unwrap());
+        // B does not claim to know the unread message, so this keeps it.
+        b.delete_conversation(shared.id).unwrap();
+        b.run_sync(&|| false).unwrap();
+        assert!(!b.conversation_exists(shared.id).unwrap());
+
+        deliver(&bad);
+        deliver(&more);
+        assert_converged(&[&a, &b]);
+        for store in [&a, &b] {
+            assert_eq!(store.get_message(below.id).unwrap(), below);
+            assert_eq!(store.get_message(unseen.id).unwrap(), unseen);
+            assert_eq!(store.load_tree(shared.id).unwrap().len(), 2);
+        }
+    }
+}
+
+#[test]
+fn a_restored_computer_makes_its_copies_although_a_file_stays_damaged() {
+    let rig = Rig::new();
+    let (a, b) = (rig.device("a"), rig.device("b"));
+    let (conversation, prompt) = chat(&a, "Copies");
+    settle(&[&a, &b]);
+    a.update_message_content(prompt.id, "in the backup", None)
+        .unwrap();
+    let backup = back_up(&rig, &a, "restored");
+    a.update_message_content(prompt.id, "newest", None).unwrap();
+    sync(&a);
+    chat(&b, "Unreadable");
+    sync(&b);
+    let bad = rig.segment_files(&b).pop().unwrap();
+    std::fs::write(&bad, b"not a change file").unwrap();
+    let restored = restore(&backup, &a);
+    restored.run_sync(&|| false).unwrap();
+    assert_eq!(contents(&restored, &conversation), ["newest"]);
+    an_hour_passes(&restored);
+    let report = restored.run_sync(&|| false).unwrap();
+    // Nothing was received, but the window has to be told about the copy.
+    assert_eq!(report.changes_received, 0);
+    assert!(report.changed_local_data());
+    assert_eq!(
+        contents(&restored, &conversation),
+        ["in the backup", "newest"]
+    );
+}
+
+#[test]
+fn a_reply_below_a_message_that_was_deleted_here_does_not_stop_the_log() {
+    let rig = Rig::new();
+    let (a, b) = (rig.device("a"), rig.device("b"));
+    let (conversation, prompt) = chat(&a, "Branches");
+    let answer = reply(&a, &prompt, "answer");
+    settle(&[&a, &b]);
+    // Deletes a single message, as #743 does.
+    a.with_conn(|c| {
+        c.execute(
+            "UPDATE conversations SET active_leaf = ?1",
+            [prompt.id.to_string()],
+        )?;
+        c.execute(
+            "DELETE FROM messages WHERE id = ?1",
+            [answer.id.to_string()],
+        )?;
+        Ok(())
+    })
+    .unwrap();
+    let below = reply(&b, &answer, "below the deleted message");
+    let (later, _) = chat(&b, "Later");
+    sync(&b);
+    sync(&a);
+    assert!(a.conversation_exists(later.id).unwrap());
+    assert_converged(&[&a, &b]);
+    assert_eq!(a.get_message(below.id).unwrap(), below);
+    assert_eq!(a.load_tree(conversation.id).unwrap().len(), 3);
+}
+
+#[test]
+fn decimals_of_a_preset_are_no_conflict() {
+    let rig = Rig::new();
+    let (a, b) = (rig.device("a"), rig.device("b"));
+    let mut presets = Vec::new();
+    for hundredths in [46_u8, 92] {
+        let mut preset = builtin_presets()[0].clone();
+        preset.id = shale_core::PresetId::new();
+        preset.name = format!("Temperature {hundredths}");
+        preset.default_params.temperature = Some(f32::from(hundredths) / 100.0);
+        a.upsert_preset(&preset).unwrap();
+        presets.push(preset);
+    }
+    settle(&[&a, &b]);
+    a.disable_sync().unwrap();
+    b.delete_preset(presets[1].id).unwrap();
+    sync(&b);
+    rig.enable(&a);
+    assert_converged(&[&a, &b]);
+    for store in [&a, &b] {
+        assert_eq!(
+            store.list_presets().unwrap().len(),
+            builtin_presets().len() + 1
+        );
     }
 }
 
@@ -872,10 +1258,10 @@ fn a_database_of_the_previous_version_can_turn_sync_on() {
 }
 
 /// Small deterministic generator, so a failing history can be repeated.
-struct Dice(u64);
+pub(super) struct Dice(pub(super) u64);
 
 impl Dice {
-    fn below(&mut self, limit: usize) -> usize {
+    pub(super) fn below(&mut self, limit: usize) -> usize {
         self.0 ^= self.0 << 13;
         self.0 ^= self.0 >> 7;
         self.0 ^= self.0 << 17;
@@ -952,9 +1338,7 @@ fn random_history(seed: u64) {
             )
             .unwrap();
         }
-        store
-            .enable_sync(&cloud.folder(device), &SecretKey::new(PASSPHRASE))
-            .unwrap();
+        enable(&store, &cloud.folder(device));
         sync(&store);
         // Timestamps only move forward, so this device's clock runs ahead.
         store
