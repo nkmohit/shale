@@ -5442,6 +5442,8 @@ impl ShaleRootView {
             }
             ImagePastePlan::ConvertToPng(source_format) => {
                 let id = AttachmentId::new();
+                let target = self.composer_target();
+                let into_edit = self.state.editing_message_id.is_some();
                 let source = image.bytes.clone();
                 let conversion = cx.background_executor().spawn(async move {
                     let png = transcode_to_png(&source, source_format)?;
@@ -5463,7 +5465,8 @@ impl ShaleRootView {
                         }
                         // The composer may hold another draft by now, so ask for the one that
                         // the image was pasted into.
-                        let Some(attachments) = this.state.finish_image_conversion(id) else {
+                        let waiting = this.state.finish_image_conversion(id);
+                        if waiting.is_none() && into_edit {
                             this.state.push_notification(
                                 NotificationLevel::Warning,
                                 "Pasted Image Not Attached",
@@ -5471,11 +5474,16 @@ impl ShaleRootView {
                             );
                             cx.notify();
                             return;
-                        };
-                        match converted {
-                            Ok(Some(attachment)) => attachments.push(attachment),
-                            Ok(None) => this.notify_pasted_image_too_large(),
-                            Err(error) => {
+                        }
+                        match (converted, waiting) {
+                            (Ok(Some(attachment)), Some(attachments)) => {
+                                attachments.push(attachment);
+                            }
+                            (Ok(Some(attachment)), None) => {
+                                this.attach_to_draft_of(target, attachment);
+                            }
+                            (Ok(None), _) => this.notify_pasted_image_too_large(),
+                            (Err(error), _) => {
                                 tracing::warn!(%error, "could not convert clipboard image to PNG");
                                 this.state.push_notification(
                                     NotificationLevel::Warning,

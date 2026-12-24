@@ -1417,13 +1417,14 @@ fn image_pasted_during_an_edit_stays_with_the_edit(cx: &mut TestAppContext) {
     .unwrap();
 }
 
-/// The draft follows the user to another chat, while an edit ends with the chat it belongs to.
+/// The draft stays with its chat, while an edit ends with a change of the chat.
 #[gpui_kit::test]
-fn pasted_image_that_is_not_ready_when_the_chat_changes_is_reported(cx: &mut TestAppContext) {
+fn pasted_image_follows_its_draft_when_the_chat_changes(cx: &mut TestAppContext) {
     for paste_into_edit in [false, true] {
         let (tree, _) = tree_with_image_prompt("describe this");
         let (other_tree, _) = tree_with_image_prompt("other chat");
-        let (handle, view, _) = mount_window(cx, state_with_draft_attachment(tree));
+        let chat = tree.conversation().id;
+        let (handle, view, commands) = mount_window(cx, state_with_draft_attachment(tree));
 
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
@@ -1443,10 +1444,51 @@ fn pasted_image_that_is_not_ready_when_the_chat_changes_is_reported(cx: &mut Tes
         cx.update_window(handle.into(), |_, _, cx| {
             // The draft went away with its chat, and the image must not reach the other one.
             assert!(composer_snapshot(&view, cx).1.is_empty());
-            assert_eq!(toast_titles(&view, cx), ["Pasted Image Not Attached"]);
+            let added: Vec<_> = commands
+                .lock()
+                .unwrap()
+                .iter()
+                .filter_map(|command| match command {
+                    AppCommand::AddDraftAttachment {
+                        conversation_id,
+                        attachment,
+                    } => Some((*conversation_id, attachment.name.clone())),
+                    _ => None,
+                })
+                .collect();
+            if paste_into_edit {
+                assert!(added.is_empty());
+                assert_eq!(toast_titles(&view, cx), ["Pasted Image Not Attached"]);
+            } else {
+                assert_eq!(added, [(Some(chat), PASTED_BITMAP.to_owned())]);
+                assert!(toast_titles(&view, cx).is_empty());
+            }
         })
         .unwrap();
     }
+}
+
+#[gpui_kit::test]
+fn pasted_image_is_attached_after_leaving_its_chat_and_coming_back(cx: &mut TestAppContext) {
+    let (tree, _) = tree_with_image_prompt("describe this");
+    let (other_tree, _) = tree_with_image_prompt("other chat");
+    let (handle, view, _) = mount_window(cx, state_with_draft_attachment(tree.clone()));
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        paste_bitmap(&view, window, cx);
+        for tree in [other_tree, tree] {
+            view.update(cx, |v, cx| {
+                let tree = Box::new(tree);
+                v.apply_core_event(CoreEvent::ConversationLoaded { tree }, window, cx);
+            });
+        }
+    })
+    .unwrap();
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, _, cx| {
+        assert_eq!(composer_snapshot(&view, cx).1, [PASTED_BITMAP]);
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]

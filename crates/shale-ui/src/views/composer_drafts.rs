@@ -350,15 +350,33 @@ impl ShaleRootView {
         if target.window_id != self.state.window_id {
             return true;
         }
-        let conversation_id = target.conversation_id.or(self.drafts.new_chat);
-        if conversation_id == self.drafts.slot {
+        if self.shows_draft_of(target) {
             return false;
         }
-        self.emit_command(AppCommand::AddDraftAttachment {
-            conversation_id,
-            attachment: attachment.clone(),
-        });
+        self.attach_to_draft_of(*target, attachment.clone());
         true
+    }
+
+    /// The chat of `target`, which may have been a new one that exists by now.
+    fn draft_slot_of(&self, target: &ComposerTarget) -> Option<ConversationId> {
+        target.conversation_id.or(self.drafts.new_chat)
+    }
+
+    fn shows_draft_of(&self, target: &ComposerTarget) -> bool {
+        self.draft_slot_of(target) == self.drafts.slot
+    }
+
+    /// Adds a file that was ready only after the window had left the draft it belongs to.
+    pub(super) fn attach_to_draft_of(&mut self, target: ComposerTarget, attachment: Attachment) {
+        if self.shows_draft_of(&target) {
+            // The window has come back to that chat.
+            self.state.draft_attachments_mut().push(attachment);
+            return;
+        }
+        self.emit_command(AppCommand::AddDraftAttachment {
+            conversation_id: self.draft_slot_of(&target),
+            attachment,
+        });
     }
 
     /// Handles the draft side of `event` before the state changes.
