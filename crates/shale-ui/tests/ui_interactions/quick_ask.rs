@@ -1912,8 +1912,8 @@ fn standalone_open_in_full_chat_keeps_unfinished_answers_with_their_status(
         ("stopped", PARTIAL, MessageStatus::Cancelled),
         ("mid-stream", PARTIAL, MessageStatus::Cancelled),
         ("thinking", "", MessageStatus::Cancelled),
-        ("failed", PARTIAL, error.clone()),
-        ("blocked", "", MessageStatus::EndedEarly(blocked.clone())),
+        ("failed", PARTIAL, error),
+        ("blocked", "", MessageStatus::EndedEarly(blocked)),
     ];
     for (label, text, expected) in cases {
         let (handle, view, commands) =
