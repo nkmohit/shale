@@ -335,24 +335,39 @@ fn rich_message_parts(
     parts
 }
 
+/// A message body and how to draw it.
+pub(crate) struct RichMessageBodyProps {
+    pub(crate) msg_id: MessageId,
+    pub(crate) row_ix: usize,
+    pub(crate) content: SharedString,
+    pub(crate) is_assistant: bool,
+    pub(crate) is_streaming: bool,
+    pub(crate) reduced_motion: bool,
+    pub(crate) workspace: Option<WeakEntity<ShaleRootView>>,
+    pub(crate) prose_size_px: f32,
+    pub(crate) line_height: f32,
+    pub(crate) available_width: Option<f32>,
+    pub(crate) p: ShalePalette,
+}
+
 /// Renders a message body, seamlessly mixing Markdown, native LaTeX math display cards,
 /// inline Unicode math, and native GPUI Mermaid vector diagrams.
 #[must_use]
-#[allow(clippy::too_many_arguments)]
-pub(crate) fn render_rich_message_body(
-    msg_id: MessageId,
-    row_ix: usize,
-    content: SharedString,
-    is_assistant: bool,
-    is_streaming: bool,
-    reduced_motion: bool,
-    workspace: Option<WeakEntity<ShaleRootView>>,
-    prose_size_px: f32,
-    line_height: f32,
-    available_width: Option<f32>,
-    p: ShalePalette,
-    cx: &App,
-) -> AnyElement {
+pub(crate) fn render_rich_message_body(props: RichMessageBodyProps, cx: &App) -> AnyElement {
+    let RichMessageBodyProps {
+        msg_id,
+        row_ix,
+        content,
+        is_assistant,
+        is_streaming,
+        reduced_motion,
+        workspace,
+        prose_size_px,
+        line_height,
+        available_width,
+        p,
+    } = props;
+
     let md_style = build_markdown_style_with_typography(
         p,
         prose_size_px,

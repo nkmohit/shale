@@ -40,7 +40,7 @@ use crate::views::{ArtifactCodeScrollKey, ShaleRootView};
 pub(crate) use code_layout::ArtifactCodeLayoutCache;
 use code_view::{ARTIFACT_CODE_KEY_SCROLL_STEP_PX, source_lines_text};
 pub(crate) use highlight::clear_highlight_cache;
-use toolbar::default_view_mode_for_revision;
+use toolbar::{ArtifactDropdownProps, ArtifactToolbarProps, default_view_mode_for_revision};
 
 /// Shown when another branch holds versions of the opened artifact.
 const OTHER_BRANCH_VERSIONS: &str =
@@ -492,11 +492,13 @@ impl ShaleRootView {
         // Optional Artifact selector dropdown list
         if dropdown_open {
             inner = inner.child(self.render_artifact_dropdown(
-                &branch_artifacts,
-                active_pair.as_ref().map(|(h, _)| h.id.as_str()),
-                &selector_focus,
-                p,
-                mono.clone(),
+                ArtifactDropdownProps {
+                    branch_artifacts: &branch_artifacts,
+                    active_id: active_pair.as_ref().map(|(h, _)| h.id.as_str()),
+                    selector_focus: &selector_focus,
+                    p,
+                    mono: mono.clone(),
+                },
                 window,
                 cx,
             ));
@@ -533,16 +535,17 @@ impl ShaleRootView {
             };
 
             inner = inner.child(self.render_artifact_toolbar(
-                &history,
-                &rev,
-                clamped_idx,
-                view_mode,
-                can_diff,
-                hunks.len(),
-                active_hunk_idx,
-                selected_range,
-                p,
-                mono.clone(),
+                ArtifactToolbarProps {
+                    rev: &rev,
+                    clamped_idx,
+                    view_mode,
+                    can_diff,
+                    hunk_count: hunks.len(),
+                    active_hunk_idx,
+                    selected_range,
+                    p,
+                    mono: mono.clone(),
+                },
                 cx,
             ));
 

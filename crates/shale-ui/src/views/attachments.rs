@@ -458,18 +458,30 @@ fn display_name(att: &Attachment) -> SharedString {
     }
 }
 
+/// The attachments of one sent message.
+pub(crate) struct AttachmentStripProps<'a> {
+    pub(crate) message_id: MessageId,
+    pub(crate) row_ix: usize,
+    pub(crate) strip: AttachmentStrip,
+    pub(crate) mono: &'a SharedString,
+    pub(crate) p: ShalePalette,
+}
+
 /// Renders the attachments under a sent message and starts a pending decode.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn render_attachment_strip(
     view: &Entity<ShaleRootView>,
-    message_id: MessageId,
-    row_ix: usize,
-    strip: AttachmentStrip,
-    mono: &SharedString,
-    p: ShalePalette,
+    props: AttachmentStripProps<'_>,
     window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
+    let AttachmentStripProps {
+        message_id,
+        row_ix,
+        strip,
+        mono,
+        p,
+    } = props;
+
     if let Some(job) = strip.job {
         start_decode(view, job, cx);
     }
