@@ -2773,6 +2773,7 @@ mod tests {
                 reasoning_effort,
                 system_prompt: None,
                 tools_enabled: true,
+                local_only: false,
             };
             let request = ChatRequest::new(model, Vec::new(), params.clone());
             let body = provider

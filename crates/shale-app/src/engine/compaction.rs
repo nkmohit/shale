@@ -589,7 +589,10 @@ async fn run_branch_compaction(
     };
 
     // An offline summary would hide that the chosen model was never asked.
-    let provider_id = match state.choose_provider(req.provider_id, req.provider).await {
+    let provider_id = match state
+        .choose_provider(req.provider_id, req.provider, req.params.local_only)
+        .await
+    {
         Ok(id) => id,
         Err(reason) => {
             run.fail(CompactionFailure::with_notice(
@@ -618,6 +621,7 @@ async fn run_branch_compaction(
     let summary_params = ModelParams {
         temperature: Some(0.2),
         max_tokens: Some(req.params.max_tokens.unwrap_or(1024).min(1024)),
+        local_only: req.params.local_only,
         ..ModelParams::default()
     };
 

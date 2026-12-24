@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use shale_core::{
-    Conversation, ConversationId, CoreEvent, Message, MessageStatus, ModelParams,
+    Conversation, ConversationId, CoreEvent, Message, MessageStatus, ModelBinding, ModelParams,
     NotificationLevel, PresetId, ProviderId, ProviderKind, ReplyPricing, ResponseLatency,
     TokenUsage, UsageRecord, UsageSource, WindowId,
 };
@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::assistant_stream::{AssistantStreamParams, spawn_assistant_stream};
 use super::local_runtime::local_prompt_tokens;
+use super::providers::complete_binding;
 use super::streaming::next_stream_event;
 use super::titles::derive_conversation_title;
 use super::tool_scope::PendingToolScope;
@@ -108,6 +109,31 @@ pub(super) fn dispatch_run_quick_ask(state: &Arc<EngineState>, req: QuickAskStre
     });
 }
 
+pub(super) fn resolve_active_preset_params(
+    store: &Store,
+) -> Result<Option<ModelParams>, shale_store::StoreError> {
+    let params = store
+        .get_setting(ACTIVE_PRESET_SETTING_KEY)?
+        .and_then(|raw| raw.parse::<PresetId>().ok())
+        .and_then(|pid| {
+            store
+                .list_presets()
+                .ok()?
+                .into_iter()
+                .find(|p| p.id == pid)
+                .map(|p| {
+                    let local_only = p.stays_local();
+                    let mut params = p.default_params;
+                    params.local_only = local_only;
+                    if params.system_prompt.is_none() && !p.system_prompt.trim().is_empty() {
+                        params.system_prompt = Some(p.system_prompt);
+                    }
+                    params
+                })
+        });
+    Ok(params)
+}
+
 pub(super) async fn run_quick_ask_stream(
     state: Arc<EngineState>,
     req: QuickAskStreamRequest,
@@ -133,7 +159,7 @@ pub(super) async fn run_quick_ask_stream(
     }
 
     let (resolved_cfg, client) = match state
-        .resolve_provider_client(req.provider_id, req.provider)
+        .resolve_provider_client(req.provider_id, req.provider, req.params.local_only)
         .await
     {
         Ok(pair) => pair,
@@ -182,27 +208,17 @@ pub(super) async fn run_quick_ask_stream(
         return;
     }
 
-    let store = Arc::clone(&state.store);
-    let resolved_params = tokio::task::spawn_blocking(move || resolve_active_preset_params(&store))
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .flatten()
-        .unwrap_or(req.params);
-
+    // The window sends the parameters it shows. The stored active preset is only the default for
+    // new chats and may differ from the open chat.
     let local_runtime = state
         .local_runtime(&resolved_cfg, &client, &req.model_id)
         .await;
     let synthetic_conv = ConversationId::new();
     let user_msg = Message::user(synthetic_conv, None, req.prompt);
-    let chat_req = ChatRequest::new(
-        req.model_id.clone(),
-        vec![user_msg],
-        resolved_params.clone(),
-    )
-    .with_prompt_reuse(PromptReuse::OneOff)
-    .with_local_runtime(local_runtime.num_ctx, local_runtime.keep_loaded)
-    .with_response_header_timeout(state.response_header_timeout());
+    let chat_req = ChatRequest::new(req.model_id.clone(), vec![user_msg], req.params.clone())
+        .with_prompt_reuse(PromptReuse::OneOff)
+        .with_local_runtime(local_runtime.num_ctx, local_runtime.keep_loaded)
+        .with_response_header_timeout(state.response_header_timeout());
     let sent_tokens = local_prompt_tokens(resolved_cfg.kind, &chat_req);
     let started = Instant::now();
 
@@ -241,7 +257,7 @@ pub(super) async fn run_quick_ask_stream(
     };
 
     let pricing = state.reply_pricing(&resolved_cfg, &req.model_id);
-    state.notify_ignored_params(&*client, &req.model_id, &resolved_params);
+    state.notify_ignored_params(&*client, &req.model_id, &req.params);
 
     let coalesce_cfg = CoalesceConfig::new(req.provider, &req.model_id)
         .with_window(state.config.coalesce_window)
@@ -356,10 +372,10 @@ pub(super) struct PromoteQuickAskRequest {
     pub(super) response: String,
     pub(super) response_status: Option<MessageStatus>,
     pub(super) unsent_draft: Option<String>,
-    pub(super) provider: ProviderKind,
-    pub(super) model_id: String,
-    /// Used only when there is no answer yet and one must be streamed.
-    pub(super) params: ModelParams,
+    pub(super) preset_id: Option<PresetId>,
+    pub(super) model: ModelBinding,
+    /// `None` means those of the active preset.
+    pub(super) params: Option<ModelParams>,
     pub(super) usage: Option<TokenUsage>,
     pub(super) latency: Option<ResponseLatency>,
     pub(super) pricing: Option<ReplyPricing>,
@@ -376,8 +392,8 @@ pub(super) async fn handle_promote_quick_ask(
         response,
         response_status,
         unsent_draft,
-        provider,
-        model_id,
+        preset_id,
+        model,
         params,
         usage,
         latency,
@@ -388,12 +404,22 @@ pub(super) async fn handle_promote_quick_ask(
     // kept as it is. Only a prompt without any reply is asked here.
     let answer_status = response_status
         .or_else(|| (!response.trim().is_empty()).then_some(MessageStatus::Complete));
-    let model_clone = model_id.clone();
 
     let res = tokio::task::spawn_blocking(move || {
         let title = derive_conversation_title(&prompt).unwrap_or_else(|| "Quick Ask".into());
         let mut conv = Conversation::new(title);
         conv.id = conversation_id;
+        // Follow-ups must go to the model that answered, not to whichever model is
+        // globally active.
+        let model = complete_binding(&store, model)?;
+        let (provider, model_clone) = (model.provider, model.model_id.clone());
+        let params = match params {
+            Some(params) => params,
+            None => resolve_active_preset_params(&store)?.unwrap_or_default(),
+        };
+        conv.preset_id = preset_id;
+        conv.model_binding = Some(model);
+        conv.model_params = Some(params.clone());
         let conv_id = conv.id;
         let mut tree = shale_core::ConversationTree::new(conv);
         let user_msg = Message::user(conv_id, None, prompt);
@@ -430,22 +456,24 @@ pub(super) async fn handle_promote_quick_ask(
     match res {
         Ok(Ok((tree, stream_payload))) => {
             let promoted_id = tree.conversation().id;
-            state.mark_conversation_shown(window_id, promoted_id);
+            let binding = tree.conversation().model_binding.clone();
             state.cache_tree(tree.clone());
             state.emit(CoreEvent::ConversationLoaded {
                 tree: Box::new(tree),
             });
             state.emit_conversation_summary_updated(promoted_id).await;
-            if let Some((conv_id, assistant_msg, history, params)) = stream_payload {
+            if let Some((conv_id, assistant_msg, history, params)) = stream_payload
+                && let Some(binding) = binding
+            {
                 spawn_assistant_stream(
                     Arc::clone(state),
                     AssistantStreamParams {
                         conversation_id: conv_id,
                         assistant_msg,
                         history,
-                        provider_id: None,
-                        provider_kind: provider,
-                        model_id,
+                        provider_id: binding.provider_id,
+                        provider_kind: binding.provider,
+                        model_id: binding.model_id,
                         params,
                         use_knowledge: false,
                         resumed: None,

@@ -18,10 +18,11 @@ use serde::{Deserialize, Serialize};
 use crate::branch_choice::{BranchChoices, before_active_leaf_moves, before_message_is_added};
 use crate::error::{CoreError, CoreResult};
 use crate::events::KnowledgeCitation;
-use crate::ids::{AttachmentId, ConversationId, FolderId, MessageId, PresetId};
+use crate::ids::{AttachmentId, ConversationId, FolderId, MessageId, PresetId, ProviderId};
 use crate::mcp::ToolCallRecord;
 use crate::outside_text::{EXTERNAL_PROMPT_LABEL, TextOrigin};
-use crate::provider::{ProviderKind, ResponseLatency, TokenUsage};
+use crate::provider::{ModelParams, ProviderConfig, ProviderKind, ResponseLatency, TokenUsage};
+use crate::provider_choice::{EndpointClass, endpoint_class};
 use crate::reply_pricing::{ReplyPricing, reply_cost_usd};
 
 /// Non-cryptographic per-map randomly-seeded hasher for 16-byte UUID keys (`MessageId`).
@@ -396,14 +397,73 @@ impl Folder {
     }
 }
 
-/// Metadata header for a conversation.
+/// Provider card and model that a conversation continues with.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ModelBinding {
+    /// The exact card. [`ProviderId::UNRESOLVED`] means that nobody knows it and the user has to
+    /// choose. `None` means the default address of a built-in kind that has no card.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub provider_id: Option<ProviderId>,
+    pub provider: ProviderKind,
+    pub model_id: String,
+    /// Where the card pointed when the model was chosen for this chat. Unlike the card, it is
+    /// still known after the card was removed or its address was edited. `None` if unknown.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub endpoint: Option<EndpointClass>,
+    /// Address of a scanned local server that has no card yet. The chat belongs to the card that
+    /// gets this address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub scanned_url: Option<String>,
+    /// `true` if the user picked this model for this chat. `false` if the chat only started with
+    /// the default model, or if that is unknown.
+    #[serde(default)]
+    pub chosen_by_user: bool,
+}
+
+impl ModelBinding {
+    /// Whether the binding names a card, which may since have been removed.
+    #[must_use]
+    pub fn names_a_card(&self) -> bool {
+        self.provider_id
+            .is_some_and(|id| id != ProviderId::UNRESOLVED)
+    }
+
+    /// Returns where a request would go now, or `None` if the card is unclear or gone.
+    #[must_use]
+    pub fn current_endpoint(&self, cards: &[ProviderConfig]) -> Option<EndpointClass> {
+        if self.names_a_card() {
+            return cards
+                .iter()
+                .find(|c| Some(c.id) == self.provider_id && c.kind == self.provider)
+                .map(ProviderConfig::endpoint_class);
+        }
+        if self.provider_id.is_some() {
+            return self.scanned_url.as_deref().map(endpoint_class);
+        }
+        let has_default = !cards.iter().any(|c| c.kind == self.provider)
+            && !self.provider.default_base_url().is_empty();
+        has_default.then(|| endpoint_class(self.provider.default_base_url()))
+    }
+}
+
+/// Metadata header for a conversation.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Conversation {
     pub id: ConversationId,
     pub title: String,
     pub folder_id: Option<FolderId>,
     pub pinned: bool,
     pub preset_id: Option<PresetId>,
+    /// Model this conversation is bound to; `None` until one is recorded (new,
+    /// imported, or pre-binding chats).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_binding: Option<ModelBinding>,
+    /// Sampling parameters and system prompt this conversation is bound to.
+    ///
+    /// This is a snapshot rather than a reference to the preset, so later preset
+    /// edits do not change how an existing conversation continues.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub model_params: Option<ModelParams>,
     pub created_at: DateTime<Utc>,
     pub updated_at: DateTime<Utc>,
     pub active_leaf: Option<MessageId>,
@@ -420,6 +480,8 @@ impl Conversation {
             folder_id: None,
             pinned: false,
             preset_id: None,
+            model_binding: None,
+            model_params: None,
             created_at: now,
             updated_at: now,
             active_leaf: None,
@@ -1320,6 +1382,12 @@ impl ConversationTree {
         }
         forked_conv.folder_id = self.conversation.folder_id;
         forked_conv.preset_id = self.conversation.preset_id;
+        forked_conv
+            .model_binding
+            .clone_from(&self.conversation.model_binding);
+        forked_conv
+            .model_params
+            .clone_from(&self.conversation.model_params);
 
         let path = self.active_path(pivot_id);
         let cap = path.len();

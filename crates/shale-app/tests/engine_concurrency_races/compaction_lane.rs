@@ -111,6 +111,7 @@ impl Fixture {
             provider_id: None,
             provider: ProviderKind::OpenAiCompatible,
             model_id: "gpt-4.1".into(),
+            local_only: false,
         });
     }
 

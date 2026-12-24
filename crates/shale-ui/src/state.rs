@@ -10,12 +10,8 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use crate::activity::{ActivityEvent, ActivitySource, ActivityTracker};
-use crate::status::{AnnouncedAction, AnnouncementQueue, NotificationLogEntry};
-use chrono::{
-    DateTime, Datelike as _, Duration, FixedOffset, Local, NaiveDate, NaiveTime, Offset as _,
-    TimeZone, Utc,
-};
+use crate::selection::{AnswerSource, ChatSelection};
+use chrono::{DateTime, Duration, FixedOffset, Local, TimeZone, Utc};
 use serde_json::json;
 use shale_core::late_keychain_note;
 use shale_core::local_runtime::{ModelHost, OllamaSettings, ServedContext};
@@ -33,20 +29,20 @@ use shale_core::{
     FolderId, GlobalHotkeyState, GlobalHotkeyStatus, HtmlExportOptions, HtmlExportReport,
     ImageSize, ImageTokenRule, ImageUsage, ImportSummary, IndexedFileEntry, InstalledLocalModel,
     KnowledgeFileStatus, KnowledgeIndexReport, KnowledgeIndexState, KnowledgePreviewHit,
-    MAX_ARENA_COLUMNS, McpCatalog, McpPromptSpec, McpRequestId, McpResourceSpec,
-    McpResourceTemplateSpec, McpServerConfig, McpServerStatus, McpToolSpec, McpTransport,
-    MentionCategory, MentionTrigger, Message, MessageId, MessageStatus, ModelCostBreakdown,
-    ModelInfo, ModelParams, NotificationLevel, PresetId, PresetInstance, PromptLibrary,
-    PromptTemplate, ProviderChoiceError, ProviderConfig, ProviderId, ProviderKind, ProviderPrice,
-    ReasoningEffort, ReplyPricing, RequestLimits, ResponseLatency, ReturnedPromptSource, Role,
-    SearchHit, SearchIndexStatus, ShaleThemeTokens, SpendGuardrail, SpendScope, SpendStatus,
-    StoredData, TokenEstimator, TokenMeasurement, TokenUsage, ToolCallId, ToolCallRecord,
-    ToolRefusal, UpdateCheckStatus, WindowId, builtin_model_catalog, builtin_presets,
-    estimate_cost_for_model, estimate_message_tokens, estimate_message_tokens_without_images,
-    estimate_tokens, estimate_tool_schema_tokens, estimate_turn_cost_usd, extract_tree_artifacts,
-    fold_for_match, inline_image_data, is_builtin_theme_name, is_image_generation_model,
-    move_text_to_reasoning, next_image_price_usd, normalize_lowercase_char, request_limits,
-    reserved_output_tokens, server_address,
+    LOCAL_PRIVATE_PRESET_ID, MAX_ARENA_COLUMNS, McpCatalog, McpPromptSpec, McpRequestId,
+    McpResourceSpec, McpResourceTemplateSpec, McpServerConfig, McpServerStatus, McpToolSpec,
+    McpTransport, MentionCategory, MentionTrigger, Message, MessageId, MessageStatus,
+    ModelCostBreakdown, ModelInfo, ModelParams, NotificationLevel, PresetId, PresetInstance,
+    PromptLibrary, PromptTemplate, ProviderChoiceError, ProviderConfig, ProviderId, ProviderKind,
+    ProviderPrice, ReasoningEffort, ReplyPricing, RequestLimits, ResponseLatency,
+    ReturnedPromptSource, Role, SearchHit, SearchIndexStatus, ShaleThemeTokens, SpendGuardrail,
+    SpendScope, SpendStatus, StoredData, TokenEstimator, TokenMeasurement, TokenUsage, ToolCallId,
+    ToolCallRecord, ToolRefusal, UpdateCheckStatus, WindowId, builtin_model_catalog,
+    builtin_presets, estimate_cost_for_model, estimate_message_tokens,
+    estimate_message_tokens_without_images, estimate_tokens, estimate_tool_schema_tokens,
+    estimate_turn_cost_usd, extract_tree_artifacts, fold_for_match, inline_image_data,
+    is_builtin_theme_name, is_image_generation_model, move_text_to_reasoning, next_image_price_usd,
+    normalize_lowercase_char, request_limits, reserved_output_tokens, server_address,
 };
 
 use crate::actions::global_shortcut_rules;
@@ -347,7 +343,7 @@ pub const BUILTIN_SLASH_ACTIONS: &[SlashCommand] = &[
     },
     SlashCommand {
         name: "/system",
-        description: "Edit the active thread's system prompt inline",
+        description: "Edit this chat's system prompt (or the default for new chats when none is open)",
         category: "COMMAND",
         is_action: true,
         template: "",
@@ -788,6 +784,11 @@ pub struct PendingSend {
     pub provider_id: Option<ProviderId>,
     pub provider: ProviderKind,
     pub model_id: String,
+    /// Whether the user chose the model, see [`shale_core::ModelBinding::chosen_by_user`].
+    pub model_chosen: bool,
+    /// The model is for this message only: `/image`, or a restored draft that was written for
+    /// another model. The chat goes on with the model of the window.
+    pub is_one_off: bool,
     pub params: ModelParams,
     pub use_knowledge: bool,
     /// Knowledge folder choices of the blank chat the message was sent from.
@@ -1200,6 +1201,8 @@ pub struct QuickAskState {
     pub prompt: String,
     /// Prompt text that `response` / `error` / `latency` / `usage` / `response_status` belong to.
     pub answered_prompt: Option<String>,
+    /// Card, model, preset and parameters that `response` was requested with.
+    pub answered_by: Option<Box<AnswerSource>>,
     pub response: String,
     pub provider_id: Option<ProviderId>,
     pub provider: ProviderKind,
@@ -1227,6 +1230,7 @@ impl QuickAskState {
     /// Clears the ephemeral in-place answer, error, latency, usage, and provenance.
     pub fn clear_answer(&mut self) {
         self.answered_prompt = None;
+        self.answered_by = None;
         self.response.clear();
         self.error = None;
         self.latency = None;
@@ -1274,6 +1278,7 @@ impl Default for QuickAskState {
         Self {
             prompt: String::new(),
             answered_prompt: None,
+            answered_by: None,
             response: String::new(),
             provider_id: None,
             provider: ProviderKind::Anthropic,
@@ -2757,6 +2762,9 @@ pub struct ShaleUiState {
     /// What `active_provider_id` was before `repair_active_provider_id` filled it in. `None`
     /// while it comes from the user, a preset or the stored preferences.
     pub(crate) provider_id_before_repair: Option<Option<ProviderId>>,
+    /// Whether `adopt_local_promise_of_default` marked the default as local only. Another preset
+    /// from a different window then takes that back, because its preferences came without a mark.
+    pub(crate) local_promise_was_adopted: bool,
     /// The preset with which the user has just named a provider, until
     /// `repair_active_provider_id` can use that answer.
     pub(crate) preset_with_open_answer: Option<PresetId>,
@@ -2772,6 +2780,19 @@ pub struct ShaleUiState {
     pub active_provider: ProviderKind,
     pub active_model_id: String,
     pub model_params: ModelParams,
+    /// Whether the user picked the active model for this chat, see
+    /// [`shale_core::ModelBinding::chosen_by_user`].
+    pub(crate) active_model_chosen: bool,
+    /// Where the active card pointed when its model was chosen for this chat.
+    pub(crate) active_endpoint: Option<EndpointClass>,
+    /// Workspace default parked while `active_*` holds the open conversation's selection.
+    pub(crate) workspace_selection: Option<ChatSelection>,
+    /// `true` while the active selection is the conversation's own, unchanged by the user.
+    pub(crate) selection_follows_conversation: bool,
+    /// The user typed in the system prompt of the open chat, and it is not saved yet.
+    pub(crate) system_prompt_edited: bool,
+    /// Selection this window saved on the open chat, until the engine confirms it.
+    pub(crate) unconfirmed_selection: Option<(ConversationId, ChatSelection)>,
     pub models: Vec<ModelInfo>,
     pub models_by_provider_id: HashMap<ProviderId, Vec<ModelInfo>>,
     /// Image support that providers reported in an earlier session, used until their model list
@@ -3099,6 +3120,7 @@ impl Default for ShaleUiState {
             active_provider_id_is_exact: false,
             active_model_was_picked: false,
             provider_id_before_repair: None,
+            local_promise_was_adopted: false,
             preset_with_open_answer: None,
             unsaved_answer: None,
             submitted_presets: Vec::new(),
@@ -3107,6 +3129,12 @@ impl Default for ShaleUiState {
             active_provider: ProviderKind::Anthropic,
             active_model_id: DEFAULT_MODEL_ID.into(),
             model_params: ModelParams::default(),
+            workspace_selection: None,
+            active_model_chosen: false,
+            active_endpoint: None,
+            selection_follows_conversation: false,
+            system_prompt_edited: false,
+            unconfirmed_selection: None,
             models: builtin_model_catalog(),
             models_by_provider_id: HashMap::new(),
             saved_model_vision: HashMap::new(),
@@ -4421,9 +4449,14 @@ impl ShaleUiState {
         if !self.is_everything_loaded() {
             return model.provider_id;
         }
-        self.request_provider_id(model.provider_id, model.provider, &model.model_id)
-            .ok()
-            .flatten()
+        self.card_for_request(
+            model.provider_id,
+            model.provider,
+            &model.model_id,
+            self.model_params.local_only,
+        )
+        .ok()
+        .flatten()
     }
 
     /// Returns `true` when prompts sent to this model produce images, according to
@@ -4454,7 +4487,7 @@ impl ShaleUiState {
             options.iter().filter(move |opt| {
                 opt.supports_image_output
                     && opt.is_configured
-                    && (!local_only || opt.provider.is_local())
+                    && (!local_only || self.is_local_card(opt.provider_id, opt.provider))
             })
         };
         usable()
@@ -4466,15 +4499,25 @@ impl ShaleUiState {
             .map(|opt| (opt.provider_id, opt.provider, opt.model_id.clone()))
     }
 
-    /// Returns `true` while a local model is used under a preset made for local models, such
-    /// as Local Private. `/image` must not pick a hosted model then.
+    /// Returns `true` while the chat may only be sent to this computer, or a local model is used
+    /// under a preset made for local models. `/image` must not pick a hosted model then.
     #[must_use]
     pub fn stays_on_this_computer(&self) -> bool {
-        self.active_provider.is_local()
-            && self
-                .active_preset()
-                .and_then(|preset| preset.default_provider)
-                .is_some_and(|kind| kind.is_local())
+        self.model_params.local_only
+            || (self.active_provider.is_local()
+                && self
+                    .active_preset()
+                    .and_then(|preset| preset.default_provider)
+                    .is_some_and(|kind| kind.is_local()))
+    }
+
+    /// Whether requests to this card stay on this computer or the local network.
+    fn is_local_card(&self, provider_id: Option<ProviderId>, kind: ProviderKind) -> bool {
+        provider_id
+            .and_then(|id| self.providers.iter().find(|card| card.id == id))
+            .map_or(kind.is_local(), |card| {
+                card.endpoint_class() == EndpointClass::Local
+            })
     }
 
     /// Returns `true` when sending `draft` asks for a picture: through `/image`, or because
@@ -4545,10 +4588,10 @@ impl ShaleUiState {
             && self.is_image_model(provider, model_id)
             && !self.is_image_model(self.active_provider, &self.active_model_id)
         {
-            if !provider.is_local() && self.stays_on_this_computer() {
+            let provider_id = self.provider_id_for_model(provider, model_id);
+            if self.stays_on_this_computer() && !self.is_local_card(provider_id, provider) {
                 return None;
             }
-            let provider_id = self.provider_id_for_model(provider, model_id);
             return Some((provider_id, provider, model_id.to_owned()));
         }
         Some((
@@ -4608,7 +4651,8 @@ impl ShaleUiState {
                         opt.is_configured
                             && opt.provider == provider
                             && opt.model_id == model_id
-                            && (provider.is_local() || !self.stays_on_this_computer())
+                            && (self.is_local_card(opt.provider_id, provider)
+                                || !self.stays_on_this_computer())
                     })
                     .map(|opt| (opt.provider_id, opt.provider, opt.model_id))
             })
@@ -4647,20 +4691,18 @@ impl ShaleUiState {
     pub(crate) fn composer_model(&self) -> ModelSelection {
         self.composer_draft_model
             .as_ref()
-            .filter(|model| self.local_preset_blocking(model).is_none())
+            .filter(|model| !self.is_kept_local_from(model))
             .cloned()
             .unwrap_or_else(|| self.window_model())
     }
 
-    /// The active preset, if it promises local models (such as "Local Private") and `model` is
-    /// hosted.
-    fn local_preset_blocking(&self, model: &ModelSelection) -> Option<&AssistantPreset> {
-        self.active_preset().filter(|preset| {
-            preset
-                .default_provider
-                .is_some_and(|provider| provider.is_local())
-                && !model.provider.is_local()
-        })
+    /// Whether the chat may only be sent to this computer and `model` is hosted.
+    fn is_kept_local_from(&self, model: &ModelSelection) -> bool {
+        self.model_params.local_only
+            && matches!(
+                self.card_for_request(model.provider_id, model.provider, &model.model_id, true),
+                Err(ProviderChoiceError::NotLocal(_))
+            )
     }
 
     /// Tells the user which model a restored draft goes to when that is not obvious: it differs
@@ -4684,14 +4726,13 @@ impl ShaleUiState {
         };
         let draft_label = describe(draft_model);
         let window_label = describe(&window_model);
-        Some(match self.local_preset_blocking(draft_model) {
-            Some(preset) => format!(
-                "{} is on, so this message goes to {window_label}, not to {draft_label}.",
-                preset.name
-            ),
-            None => format!(
-                "Only this message goes to {draft_label}. Later messages go to {window_label}."
-            ),
+        Some(if self.is_kept_local_from(draft_model) {
+            let name = self
+                .nameable_preset()
+                .map_or("Local only", |preset| preset.name.as_str());
+            format!("{name} is on, so this message goes to {window_label}, not to {draft_label}.")
+        } else {
+            format!("Only this message goes to {draft_label}. Later messages go to {window_label}.")
         })
     }
 
@@ -4821,10 +4862,7 @@ impl ShaleUiState {
         self.active_scanned_url = self.scanned_url_of_pick(id, provider, &model_id);
         self.active_provider = provider;
         self.active_model_id = model_id;
-        self.composer_draft_model = None;
-        self.pending_text_only_images_confirm = false;
-        // An explicit choice becomes the shared default, even if it changes nothing here.
-        self.saved_chat_settings = None;
+        self.commit_model_choice();
         self.sync_quick_ask_model();
     }
 
@@ -4851,46 +4889,13 @@ impl ShaleUiState {
         Some(preset.id)
     }
 
-    /// Applies an [`AssistantPreset`]'s model and parameters to active UI state. Changes nothing
-    /// until everything is loaded.
-    pub fn apply_preset(&mut self, preset: &AssistantPreset) {
-        if !self.is_everything_loaded() {
-            return;
-        }
-        self.active_preset_id = Some(preset.id);
-        if preset.default_provider.is_some() || preset.default_model.is_some() {
-            self.active_scanned_url = None;
-        }
-        self.composer_draft_model = None;
-        self.saved_chat_settings = None;
-        if let Some(provider) = preset.default_provider {
-            self.set_provider_of_applied_preset(preset, provider);
-            self.active_provider = provider;
-            // A model picked in Quick Ask before the switch may be hosted, so it must not
-            // outlive a switch to a preset that names a provider.
-            self.quick_ask.custom_model_selected = false;
-        }
-        if let Some(model) = &preset.default_model {
-            self.active_model_id = model.clone();
-        }
-        self.pending_text_only_images_confirm = false;
-        self.model_params = preset.applied_params();
-        // The preset replaces these, so an edit still waiting to be saved is void.
-        self.unconfirmed_preferences.retain(|pending| {
-            !matches!(
-                pending.change,
-                PreferenceChange::SystemPrompt(_)
-                    | PreferenceChange::MaxTokens(_)
-                    | PreferenceChange::Temperature(_)
-                    | PreferenceChange::TopP(_)
-            )
-        });
-        self.sync_quick_ask_model();
-    }
-
+    /// Shows `tree`. `created_here` and `pending` are for a new chat, see
+    /// [`Self::adopt_selection_of_new_chat`].
     fn apply_loaded_conversation_tree(
         &mut self,
         tree: ConversationTree,
+        created_here: bool,
+        pending: Option<&PendingSend>,
         effect: &mut CoreEventEffect,
     ) {
         let loaded_id = tree.conversation().id;
@@ -4929,11 +4934,17 @@ impl ShaleUiState {
         }
         self.touch_active_conversation_citations();
         if switched_conversation {
+            self.restore_conversation_selection();
+            self.adopt_selection_of_new_chat(created_here, pending);
+            effect.sync_model_params = true;
             let _ = self.enforce_message_citations_cap();
             self.artifact_pane.reset_for_conversation_change();
             self.clear_per_conversation_ephemeral_state();
             effect.conversation_changed = true;
         } else {
+            let previous_params = self.model_params.clone();
+            self.refresh_conversation_selection();
+            effect.sync_model_params = self.model_params != previous_params;
             self.reconcile_artifact_pane_for_active_branch();
         }
         let count = self.active_message_count();
@@ -5452,7 +5463,8 @@ impl ShaleUiState {
                 self.folders = folders;
                 self.bump_sidebar_generation();
             }
-            CoreEvent::ConversationLoaded { tree } => {
+            CoreEvent::ConversationLoaded { mut tree } => {
+                self.keep_unconfirmed_selection(tree.conversation_mut());
                 let loaded_id = tree.conversation().id;
                 self.submitted_chat_prompt
                     .take_if(|sent| holds_submitted_edit(&tree, sent));
@@ -5470,9 +5482,9 @@ impl ShaleUiState {
                         return effect;
                     }
                 }
-                // Keep `pending_sends` on a generic `ConversationLoaded`. Only the matching
-                // `ConversationCreated` or `ConversationCreateFailed` answers one.
-                self.apply_loaded_conversation_tree(*tree, &mut effect);
+                // Never flush `pending_sends` on generic `ConversationLoaded`; only the
+                // correlated `ConversationCreated` for this window's create request may dispatch it.
+                self.apply_loaded_conversation_tree(*tree, false, None, &mut effect);
             }
             CoreEvent::ConversationCreated { request_id, tree } => {
                 let accepts_uncorrelated = self.accepts_uncorrelated_create(request_id);
@@ -5499,10 +5511,23 @@ impl ShaleUiState {
                 if is_current_create {
                     self.pending_create_request_id = None;
                 }
-                // A superseded create still delivers its message, but leaves the window on
+                let parent_id = tree.conversation().active_leaf;
+                // A superseded create still delivers its message below, but leaves the window on
                 // whatever the user opened since.
                 if is_current_create || accepts_uncorrelated {
-                    self.apply_loaded_conversation_tree(*tree, &mut effect);
+                    self.apply_loaded_conversation_tree(
+                        *tree,
+                        is_current_create,
+                        pending.as_ref(),
+                        &mut effect,
+                    );
+                }
+                if let Some(pending) = pending {
+                    effect.flush_pending_send = Some(PendingSendDispatch {
+                        conversation_id: loaded_id,
+                        parent_id,
+                        pending,
+                    });
                 }
             }
             CoreEvent::ConversationCreateFailed { request_id, error } => {
@@ -5530,21 +5555,10 @@ impl ShaleUiState {
                 }
                 self.push_notification(NotificationLevel::Error, "Create Failed", error);
             }
-            CoreEvent::ConversationLoadFailed {
-                conversation_id, ..
-            } => {
-                // Stop waiting, so a later lag resync refreshes the chat on screen again.
-                if self.pending_conversation_id == Some(conversation_id) {
-                    self.pending_conversation_id = None;
-                }
-            }
-            // The root view owns the composer and handles these.
-            CoreEvent::ComposerDraftLoaded { .. }
-            | CoreEvent::SendRejected { .. }
-            | CoreEvent::EditRejected { .. }
-            | CoreEvent::QuickAskPromotionFailed { .. } => {}
-            CoreEvent::ConversationUpdated { conversation } => {
+            CoreEvent::ConversationUpdated { mut conversation } => {
+                self.keep_unconfirmed_selection(&mut conversation);
                 let mut leaf_changed = false;
+                let is_active = self.active_conversation_id() == Some(conversation.id);
                 if let Some(tree) = &mut self.active_tree
                     && tree.conversation().id == conversation.id
                 {
@@ -5581,6 +5595,20 @@ impl ShaleUiState {
                 if sidebar_changed {
                     self.bump_sidebar_generation();
                 }
+                if is_active {
+                    // Another window may have changed this chat's selection.
+                    let previous_params = self.model_params.clone();
+                    self.refresh_conversation_selection();
+                    effect.sync_model_params = self.model_params != previous_params;
+                }
+            }
+            CoreEvent::ConversationSelectionNotSaved {
+                conversation_id,
+                preset_id,
+                model,
+                params,
+            } => {
+                self.forget_unsaved_selection(conversation_id, preset_id, &model, &params);
             }
             CoreEvent::ConversationSummaryUpdated { summary } => {
                 if let Some(existing) = self.conversations.iter_mut().find(|c| c.id == summary.id) {
@@ -5653,6 +5681,10 @@ impl ShaleUiState {
                     self.in_chat_find_current = 0;
                     effect.conversation_changed = true;
                     effect.reset_scroller = Some(0);
+                }
+                if self.active_tree.is_none() && self.workspace_selection.is_some() {
+                    self.restore_workspace_selection();
+                    effect.sync_model_params = true;
                 }
                 self.sync_compaction_in_progress();
             }
@@ -6500,6 +6532,7 @@ impl ShaleUiState {
                     self.models.retain(|m| m.provider_kind != provider);
                     self.models.extend(models);
                 }
+                self.refresh_conversation_selection();
                 self.sync_quick_ask_model();
                 self.resolve_refresh_models_toast_on_update(provider_id, provider, model_count);
                 self.sync_default_arena_slots();
@@ -6559,7 +6592,10 @@ impl ShaleUiState {
                 self.configured_provider_ids = configured_provider_ids;
                 self.session_only_provider_ids = session_only_provider_ids;
                 self.link_scanned_selection();
-                effect.persist_preferences = self.repair_active_provider_id();
+                effect.persist_preferences =
+                    self.with_default_selection(Self::repair_active_provider_id);
+                self.adopt_local_promise_of_default();
+                self.refresh_conversation_selection();
                 self.sync_quick_ask_model();
                 self.sync_default_arena_slots();
                 effect.sync_provider_urls = true;
@@ -6580,15 +6616,30 @@ impl ShaleUiState {
                 // from the preset editor of another window.
                 let is_first_list = !std::mem::replace(&mut self.presets_loaded, true);
                 if !is_first_list {
-                    self.note_stored_presets(&presets);
+                    self.with_default_selection(|state| state.note_stored_presets(&presets));
                 }
                 self.submitted_presets.retain(|p| !presets.contains(p));
                 self.presets = presets;
-                if self.active_preset_id != active_preset_id {
-                    self.forget_choices_of_previous_preset(active_preset_id);
+                // The event carries the default for new chats, not the preset of an open chat.
+                effect.persist_preferences = self.with_default_selection(|state| {
+                    if state.active_preset_id != active_preset_id {
+                        if std::mem::take(&mut state.local_promise_was_adopted) {
+                            state.model_params.local_only = false;
+                        }
+                        state.forget_choices_of_previous_preset(active_preset_id);
+                    }
+                    state.active_preset_id = active_preset_id;
+                    state.repair_active_provider_id()
+                });
+                self.adopt_local_promise_of_default();
+                self.refresh_conversation_selection();
+                // The ID of "Local Private" stays, see `resolve_conversation_selection`.
+                if self.workspace_selection.is_some()
+                    && self.active_preset().is_none()
+                    && self.active_preset_id != Some(LOCAL_PRIVATE_PRESET_ID)
+                {
+                    self.active_preset_id = None;
                 }
-                self.active_preset_id = active_preset_id;
-                effect.persist_preferences = self.repair_active_provider_id();
                 self.sync_quick_ask_model();
                 self.sync_default_arena_slots();
                 effect.sync_model_params = true;
@@ -6608,7 +6659,7 @@ impl ShaleUiState {
             CoreEvent::PreferencesNotSaved => self.budget_awaiting_confirmation = None,
             CoreEvent::PreferencesLoaded { mut preferences } => {
                 preferences.sanitize();
-                self.restore_provider_id(&preferences);
+                let stored = preferences.clone();
                 self.send_mode = preferences.send_mode;
                 self.load_theme_choice(&preferences);
                 self.ui_font_scale = preferences.ui_font_scale;
@@ -6662,13 +6713,20 @@ impl ShaleUiState {
                     .into_iter()
                     .filter(|k| parse_scoped_tool_key(k).is_some())
                     .collect();
-                self.active_scanned_url = preferences.active_scanned_url;
-                self.active_provider = preferences.active_provider;
-                self.active_model_id = preferences.active_model_id;
-                self.link_scanned_selection();
-                self.model_params = preferences.model_params;
+                // Preferences hold the default for new chats. An open chat keeps its own.
+                effect.persist_preferences = self.with_default_selection(|state| {
+                    state.restore_provider_id(&stored);
+                    state.active_scanned_url = stored.active_scanned_url;
+                    state.active_provider = stored.active_provider;
+                    state.active_model_id = stored.active_model_id;
+                    state.link_scanned_selection();
+                    state.model_params = stored.model_params;
+                    state.local_promise_was_adopted = false;
+                    state.repair_active_provider_id()
+                });
+                self.adopt_local_promise_of_default();
+                self.refresh_conversation_selection();
                 effect.sync_model_params = true;
-                effect.persist_preferences = self.repair_active_provider_id();
                 self.sync_quick_ask_model();
                 self.sync_default_arena_slots();
                 effect.apply_preferences_theme = true;
@@ -8595,6 +8653,7 @@ impl ShaleUiState {
             .cloned()
             .collect();
         always_allow.sort();
+        let default_selection = self.default_selection();
 
         let chat_settings = self
             .default_chat_settings
@@ -8643,13 +8702,13 @@ impl ShaleUiState {
             always_allow_tools: always_allow,
             // Owned by the engine, which fills in its own copy when saving.
             always_allow_schema_fingerprints: BTreeMap::new(),
-            active_provider_id: self.active_provider_id,
-            active_provider_id_is_exact: self.active_provider_id_is_exact,
-            active_model_was_picked: self.active_model_was_picked,
-            active_scanned_url: self.active_scanned_url.clone(),
-            active_provider: self.active_provider,
-            active_model_id: self.active_model_id.clone(),
-            model_params: self.model_params.clone(),
+            active_provider_id: default_selection.provider_id,
+            active_provider_id_is_exact: default_selection.provider_id_is_exact,
+            active_model_was_picked: default_selection.model_was_picked,
+            active_scanned_url: default_selection.scanned_url,
+            active_provider: default_selection.provider,
+            active_model_id: default_selection.model_id,
+            model_params: default_selection.params,
         };
         prefs.sanitize();
         prefs
@@ -10703,7 +10762,7 @@ impl ShaleUiState {
             .as_deref()
             .unwrap_or("")
             .trim();
-        if let Some(preset) = self.active_preset() {
+        if let Some(preset) = self.nameable_preset() {
             let preset_prompt = preset.system_prompt.trim();
             if active_prompt.is_empty() || active_prompt == preset_prompt {
                 return (format!("Inherited from {}", preset.name), false);
@@ -11729,6 +11788,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
     let quick_ask = QuickAskState {
         prompt: "Fastest Rust link and release size flags on Linux?".into(),
         answered_prompt: Some("Fastest Rust link and release size flags on Linux?".into()),
+        answered_by: None,
         response: "Use `mold` with `clang` in `.cargo/config.toml` for sub-second incremental dev links, and combine `lto = \"thin\"`, `strip = true`, `codegen-units = 1`, and `opt-level = \"z\"` in `[profile.release]` to keep a full GPUI desktop binary well under **30 MB**.\n\n```toml\n[profile.release]\nlto = \"thin\"\nstrip = true\ncodegen-units = 1\nopt-level = \"z\"\n```".into(),
         provider_id: None,
         provider: ProviderKind::OpenAi,
@@ -11840,6 +11900,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
                     .into(),
             ),
             tools_enabled: true,
+            local_only: false,
         },
         configured_keys: vec![
             ProviderKind::Anthropic,
@@ -17049,6 +17110,8 @@ mod tests {
                     provider_id: None,
                     provider: ProviderKind::Anthropic,
                     model_id: DEFAULT_MODEL_ID.into(),
+                    model_chosen: false,
+                    is_one_off: false,
                     params: ModelParams::default(),
                     use_knowledge: false,
                     knowledge_overrides: HashMap::new(),
@@ -17066,6 +17129,8 @@ mod tests {
                     provider_id: None,
                     provider: ProviderKind::OpenAi,
                     model_id: DEFAULT_OPENAI_MODEL_ID.into(),
+                    model_chosen: false,
+                    is_one_off: false,
                     params: ModelParams::default(),
                     use_knowledge: true,
                     knowledge_overrides: HashMap::new(),
@@ -17150,6 +17215,8 @@ mod tests {
                 provider_id: None,
                 provider: ProviderKind::Anthropic,
                 model_id: DEFAULT_MODEL_ID.into(),
+                model_chosen: false,
+                is_one_off: false,
                 params: ModelParams::default(),
                 use_knowledge: false,
                 knowledge_overrides: HashMap::new(),

@@ -82,6 +82,22 @@ impl AssistantPreset {
     }
 }
 
+impl AssistantPreset {
+    /// Whether the preset promises that requests stay on this computer or the local network.
+    /// Copies of "Local Private" keep the promise in [`ModelParams::local_only`].
+    ///
+    /// The promise ends once the user edits the preset to a provider that is always hosted. No
+    /// card of such a provider could keep it, so every message would be refused.
+    #[must_use]
+    pub fn stays_local(&self) -> bool {
+        let promises_local = self.id == LOCAL_PRIVATE_PRESET_ID || self.default_params.local_only;
+        promises_local
+            && self
+                .default_provider
+                .is_none_or(|p| p.is_local() || p == ProviderKind::OpenAiCompatible)
+    }
+}
+
 /// Returns the deterministic built-in assistant presets shipped with Shale.
 #[must_use]
 pub fn builtin_presets() -> Vec<AssistantPreset> {
@@ -178,4 +194,35 @@ pub fn builtin_presets() -> Vec<AssistantPreset> {
             hotkey_slot: Some(5),
         },
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_private_and_its_copies_stay_local_until_they_get_a_hosted_provider() {
+        let builtin = builtin_presets()
+            .into_iter()
+            .find(|p| p.id == LOCAL_PRIVATE_PRESET_ID)
+            .expect("Local Private");
+        let mut copy = builtin.clone();
+        copy.id = PresetId::new();
+        assert!(!copy.stays_local(), "only the ID marks the built-in preset");
+        copy.default_params.local_only = true;
+
+        for mut preset in [builtin, copy] {
+            assert!(preset.stays_local());
+            preset.default_provider = None;
+            assert!(preset.stays_local());
+            for &kind in ProviderKind::ALL {
+                preset.default_provider = Some(kind);
+                let can_be_local = matches!(
+                    kind,
+                    ProviderKind::Ollama | ProviderKind::LmStudio | ProviderKind::OpenAiCompatible
+                );
+                assert_eq!(preset.stays_local(), can_be_local, "{kind:?}");
+            }
+        }
+    }
 }

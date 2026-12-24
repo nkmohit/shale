@@ -470,7 +470,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
         }
 
         let (resolved_cfg, client) = match state
-            .resolve_provider_client(provider_id, provider_kind)
+            .resolve_provider_client(provider_id, provider_kind, params.local_only)
             .await
         {
             Ok(pair) => pair,
@@ -512,6 +512,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             history.drain(..history.len().saturating_sub(1));
             params.system_prompt = None;
         }
+        let local_only = params.local_only;
         // Retrieved passages would become part of the picture, not grounding for an answer.
         let knowledge = if use_knowledge && !image_output {
             retrieve_knowledge_context(
@@ -519,6 +520,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                 &resolved_cfg,
                 &mut assistant_msg,
                 &history,
+                local_only,
                 &cancel,
                 &suppress_events,
             )
@@ -1360,6 +1362,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                             model_id.clone(),
                             (&prompt, &assistant_msg),
                             local_runtime.clone(),
+                            local_only,
                         );
                     }
                 }

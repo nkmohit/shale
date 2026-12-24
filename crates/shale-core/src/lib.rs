@@ -212,7 +212,7 @@ pub use tool_media::{
 };
 pub use tree::{
     Attachment, AttachmentKind, BranchMapRow, Conversation, ConversationTree, Folder, InChatMatch,
-    MCP_ATTACHMENT_PATH, Message, MessageStatus, Role, StopReason, SubtreeNode,
+    MCP_ATTACHMENT_PATH, Message, MessageStatus, ModelBinding, Role, StopReason, SubtreeNode,
     move_text_to_reasoning, turn_request_count,
 };
 pub use voice::{
@@ -272,9 +272,12 @@ mod tests {
             response: "Write-ahead logging.".into(),
             response_status: None,
             unsent_draft: None,
+            provider_id: None,
             provider: ProviderKind::OpenAi,
             model_id: "gpt-4.1".into(),
-            params: ModelParams::default(),
+            model_chosen: false,
+            preset_id: None,
+            params: None,
             usage: None,
             latency: None,
             pricing: None,
@@ -296,9 +299,12 @@ mod tests {
             response: "Hello".into(),
             response_status: None,
             unsent_draft: None,
+            provider_id: None,
             provider: ProviderKind::OpenAi,
             model_id: "gpt-4.1".into(),
-            params: ModelParams::default(),
+            model_chosen: false,
+            preset_id: None,
+            params: None,
             usage: None,
             latency: None,
             pricing: None,

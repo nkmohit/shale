@@ -613,6 +613,7 @@ async fn reasoning_without_an_answer_does_not_become_the_title() {
             provider_id: None,
             provider: ProviderKind::OpenAiCompatible,
             model_id: MODEL.into(),
+            local_only: false,
         })
         .unwrap();
     next_request(&mut session).await;

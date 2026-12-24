@@ -3278,7 +3278,6 @@ impl ShaleRootView {
     ) -> impl IntoElement {
         let p = ShalePalette::from_app(cx);
         let mono = cx.theme().mono_font_family.clone();
-        let active_id = self.state.active_preset_id;
         let builtin_ids: std::collections::HashSet<_> =
             builtin_presets().into_iter().map(|b| b.id).collect();
         let content_w = self.settings_content_width(window);
@@ -3290,7 +3289,7 @@ impl ShaleRootView {
         for (idx, preset) in self.state.presets.iter().enumerate() {
             let pid = preset.id;
             let preset_name_for_delete = preset.name.clone();
-            let selected = active_id == Some(pid);
+            let selected = self.state.is_preset_active(pid);
             let is_builtin = builtin_ids.contains(&pid);
             let preset_for_activate = preset.clone();
             let preset_for_edit = preset.clone();

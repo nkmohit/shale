@@ -4172,6 +4172,7 @@ async fn background_auto_title_keeps_user_titles_when_tree_is_not_cached() {
             "mock-model".into(),
             (&prompt, &answer),
             LocalRuntime::default(),
+            false,
         )
         .expect("prompt is long enough to refine")
         .await
@@ -4344,6 +4345,7 @@ async fn background_title_of_a_deleted_chat_does_not_rename_its_imported_copy() 
             "mock-model".into(),
             (prompt, answer),
             LocalRuntime::default(),
+            false,
         );
     };
     start_title_task(conversation_id, &prompt, &answer);

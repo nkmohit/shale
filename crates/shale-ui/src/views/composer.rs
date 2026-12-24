@@ -22,7 +22,6 @@ use shale_core::{Attachment, AttachmentId, AttachmentKind, MentionCategory, deco
 
 use crate::state::{
     ComposerMcpStatus, MentionEntry, PendingSend, SendMode, ShaleUiState, SlashMenuItem,
-    short_preset_label,
 };
 use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, focus_ring_shadow, format_bytes, format_number,
@@ -543,14 +542,11 @@ impl ShaleRootView {
         let composer_model = self.state.composer_model();
         let model_label = self.state.model_short_name(&composer_model);
         let provider = composer_model.provider;
-        let preset_name = self
-            .state
-            .active_preset()
-            .map(|pr| short_preset_label(&pr.name))
-            .unwrap_or_else(|| "General".into());
+        let preset_name = self.state.active_preset_label();
         let preset_slot = self
             .state
             .active_preset()
+            .filter(|_| self.state.is_active_preset_in_force())
             .and_then(|pr| pr.hotkey_slot)
             .map(|s| {
                 if cfg!(target_os = "macos") {

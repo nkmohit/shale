@@ -6,9 +6,8 @@
 //! until the user chooses.
 
 use shale_core::{
-    DiscoveredRuntimeSummary, EndpointClass, LOCAL_PRIVATE_PRESET_ID, ProviderChoiceError,
-    ProviderConfig, ProviderId, ProviderKind, ReplyPricing, only_card_of_kind,
-    resolve_provider_card,
+    DiscoveredRuntimeSummary, EndpointClass, ProviderChoiceError, ProviderConfig, ProviderId,
+    ProviderKind, ReplyPricing, endpoint_class, only_card_of_kind, resolve_provider_card,
 };
 
 use crate::provider_routing::CardSource;
@@ -184,35 +183,61 @@ impl ShaleUiState {
             .then(|| server.base_url.clone())
     }
 
-    /// Links a selection from a scanned server to the card that now has the saved address.
-    ///
-    /// Until there is such a card, the selection stays undecided and requests are refused.
-    pub(crate) fn link_scanned_selection(&mut self) {
-        let names_a_card = self
-            .active_provider_id
-            .is_some_and(|id| id != ProviderId::UNRESOLVED);
-        if !self.providers_loaded || names_a_card {
-            return;
-        }
-        let Some(url) = &self.active_scanned_url else {
-            return;
-        };
+    /// Returns the one local card that now has the address of a scanned server.
+    pub(crate) fn card_at_scanned_url(&self, kind: ProviderKind, url: &str) -> Option<ProviderId> {
         let mut cards = self.providers.iter().filter(|c| {
-            c.kind == self.active_provider
+            c.kind == kind
                 && c.endpoint_class() == EndpointClass::Local
                 && is_same_endpoint(url, c.effective_base_url())
         });
-        if let (Some(card), None) = (cards.next(), cards.next()) {
-            let id = card.id;
-            self.fill_in_card(Some(id), CardSource::ScannedServer);
-            self.active_scanned_url = None;
+        match (cards.next(), cards.next()) {
+            (Some(card), None) => Some(card.id),
+            _ => None,
         }
     }
 
-    /// Whether "Local Private" is active and `kind` is a local runtime, so that a hosted address
-    /// would break the promise of the preset.
+    /// Links a selection from a scanned server to the card that now has the saved address. This
+    /// covers the active selection and the default for new chats.
+    ///
+    /// Until there is such a card, the selection stays undecided and requests are refused.
+    pub(crate) fn link_scanned_selection(&mut self) {
+        if !self.providers_loaded {
+            return;
+        }
+        let linked = |id: Option<ProviderId>, kind: ProviderKind, url: Option<&str>| {
+            let names_a_card = id.is_some_and(|id| id != ProviderId::UNRESOLVED);
+            url.filter(|_| !names_a_card)
+                .and_then(|url| self.card_at_scanned_url(kind, url))
+        };
+        let active = linked(
+            self.active_provider_id,
+            self.active_provider,
+            self.active_scanned_url.as_deref(),
+        );
+        let workspace = self
+            .workspace_selection
+            .as_ref()
+            .and_then(|w| linked(w.provider_id, w.provider, w.scanned_url.as_deref()));
+        if active.is_some() {
+            self.fill_in_card(active, CardSource::ScannedServer);
+            self.active_scanned_url = None;
+        }
+        if let Some(selection) = &mut self.workspace_selection
+            && workspace.is_some()
+        {
+            selection.provider_id = workspace;
+            selection.scanned_url = None;
+            selection.provider_id_is_exact = true;
+            selection.model_was_picked = true;
+            selection.provider_id_before_repair = None;
+        }
+    }
+
+    /// Whether "Local Private" is in force and `kind` is a local runtime, so that a hosted address
+    /// would break the promise of the preset. For models that the user picked beside the chat: an
+    /// Arena column or a Quick Ask model. The chat itself must stay local with every kind.
     pub(crate) fn must_stay_local(&self, kind: ProviderKind) -> bool {
-        kind.is_local() && self.active_preset_id == Some(LOCAL_PRIVATE_PRESET_ID)
+        kind.is_local() && self.model_params.local_only
     }
 
     /// Returns the cards under which a picker offers a catalog model that no card lists.
@@ -237,7 +262,8 @@ impl ShaleUiState {
             .collect()
     }
 
-    /// Decides which card a request goes to. Chat, Quick Ask and every Arena column use this.
+    /// Decides which card the request of an Arena column goes to. Chat and Quick Ask use the same
+    /// rule.
     ///
     /// # Errors
     /// Returns [`ProviderChoiceError`] if the user has to choose. Nothing may be sent then.
@@ -247,17 +273,30 @@ impl ShaleUiState {
         kind: ProviderKind,
         model_id: &str,
     ) -> Result<Option<ProviderId>, ProviderChoiceError> {
+        self.card_for_request(provider_id, kind, model_id, self.must_stay_local(kind))
+    }
+
+    pub(crate) fn card_for_request(
+        &self,
+        provider_id: Option<ProviderId>,
+        kind: ProviderKind,
+        model_id: &str,
+        must_stay_local: bool,
+    ) -> Result<Option<ProviderId>, ProviderChoiceError> {
         if !self.is_everything_loaded() {
             return Err(ProviderChoiceError::StillLoading);
         }
         if provider_id == Some(ProviderId::UNRESOLVED) {
             return Err(ProviderChoiceError::NotSetUp(kind));
         }
-        let must_stay_local = self.must_stay_local(kind);
         if !self.providers.iter().any(|c| c.kind == kind) {
             // Built-in kinds have a default address, custom endpoints have none.
             return if kind == ProviderKind::OpenAiCompatible {
                 Err(ProviderChoiceError::NoCard(kind))
+            } else if must_stay_local
+                && endpoint_class(kind.default_base_url()) == EndpointClass::Hosted
+            {
+                Err(ProviderChoiceError::NotLocal(kind))
             } else {
                 Ok(provider_id)
             };
@@ -344,10 +383,11 @@ impl ShaleUiState {
     /// # Errors
     /// Returns [`ProviderChoiceError`] if the user has to choose.
     pub fn active_request_provider_id(&self) -> Result<Option<ProviderId>, ProviderChoiceError> {
-        self.request_provider_id(
+        self.card_for_request(
             self.active_provider_id,
             self.active_provider,
             &self.active_model_id,
+            self.model_params.local_only,
         )
     }
 
@@ -358,13 +398,19 @@ impl ShaleUiState {
     pub fn quick_ask_request_provider_id(&self) -> Result<Option<ProviderId>, ProviderChoiceError> {
         let quick_ask = &self.quick_ask;
         // The Chat selection helps only if it is the same model, not just the same kind.
-        let chat_id = self.active_provider_id.filter(|_| {
-            self.active_provider == quick_ask.provider && self.active_model_id == quick_ask.model_id
-        });
-        self.request_provider_id(
+        let chat_id = self
+            .active_provider_id
+            .filter(|_| self.quick_ask_uses_chat_model());
+        let must_stay_local = if self.quick_ask_uses_chat_model() {
+            self.model_params.local_only
+        } else {
+            self.must_stay_local(quick_ask.provider)
+        };
+        self.card_for_request(
             quick_ask.provider_id.or(chat_id),
             quick_ask.provider,
             &quick_ask.model_id,
+            must_stay_local,
         )
     }
 }
@@ -372,7 +418,8 @@ impl ShaleUiState {
 #[cfg(test)]
 mod tests {
     use shale_core::{
-        ArenaColumn, ArenaSession, CoreEvent, DiscoveredRuntimeSummary, ModelInfo, ModelParams,
+        ArenaColumn, ArenaSession, CoreEvent, DiscoveredRuntimeSummary, LOCAL_PRIVATE_PRESET_ID,
+        ModelInfo, ModelParams,
     };
 
     use super::*;

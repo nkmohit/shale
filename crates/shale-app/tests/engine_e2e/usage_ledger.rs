@@ -179,9 +179,12 @@ async fn quick_ask_is_counted_once_even_when_promoted() {
             response: "Pin prevents moves.".into(),
             response_status: None,
             unsent_draft: None,
+            provider_id: None,
             provider: ProviderKind::OpenAi,
             model_id: MODEL.into(),
-            params: ModelParams::default(),
+            model_chosen: false,
+            preset_id: None,
+            params: None,
             usage: Some(usage),
             latency: None,
             pricing: None,
@@ -208,6 +211,7 @@ async fn compaction_and_titles_increase_monthly_spend() {
             provider_id: None,
             provider: ProviderKind::OpenAi,
             model_id: MODEL.into(),
+            local_only: false,
         })
         .unwrap();
     let titled = h.monthly_with_requests(2).await;

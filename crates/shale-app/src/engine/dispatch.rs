@@ -2,7 +2,7 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use shale_core::{
-    AppCommand, ArenaContext, Conversation, ConversationId, MessageId, NoticeScope,
+    AppCommand, ArenaContext, Conversation, ConversationId, MessageId, ModelBinding,
     NotificationLevel,
 };
 
@@ -23,7 +23,8 @@ use super::conversations::{
     handle_delete_conversation, handle_delete_folder, handle_delete_message,
     handle_fork_conversation, handle_move_conversation_to_folder, handle_pin_conversation,
     handle_rename_conversation, handle_rename_folder, handle_reveal_message,
-    handle_select_branch_node, handle_select_conversation, handle_switch_branch,
+    handle_select_branch_node, handle_select_conversation, handle_set_conversation_selection,
+    handle_switch_branch,
 };
 use super::costs::handle_update_monthly_budget;
 use super::database_backup::{
@@ -362,8 +363,11 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
             response,
             response_status,
             unsent_draft,
+            provider_id,
             provider,
             model_id,
+            model_chosen,
+            preset_id,
             params,
             usage,
             latency,
@@ -387,8 +391,15 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
                         response,
                         response_status,
                         unsent_draft,
-                        provider,
-                        model_id,
+                        preset_id,
+                        model: ModelBinding {
+                            provider_id,
+                            provider,
+                            model_id,
+                            endpoint: None,
+                            scanned_url: None,
+                            chosen_by_user: model_chosen,
+                        },
                         params,
                         usage,
                         latency,
@@ -444,72 +455,17 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
                 handle_create_conversation(&s, window_id, conv, request_id).await;
             });
         }
-        AppCommand::StartConversation {
-            request_id,
+        AppCommand::SetConversationSelection {
             conversation_id,
-            title,
             preset_id,
-            content,
-            attachments,
-            provider_id,
-            provider,
-            model_id,
+            model,
             params,
-            use_knowledge,
-            knowledge_overrides,
         } => {
-            let mut conv = Conversation::new(
-                title
-                    .filter(|t| !t.trim().is_empty())
-                    .unwrap_or_else(|| "New Chat".into()),
-            );
-            conv.id = conversation_id;
-            conv.preset_id = preset_id.id();
-            let tool_scope = state.request_tool_scope(preset_id);
-            // A draft of a chat that does not exist yet would not be stored.
-            let send_id = state.begin_send(None, &content, &attachments);
             let s = Arc::clone(state);
-            let start = async move {
-                // After a failure the window gives the text back to the user, so a second try
-                // here could save a message that the user then sends again.
-                if !handle_create_conversation(&s, window_id, conv, request_id).await {
-                    // Not while quitting: the window is gone, so the draft keeps the message.
-                    if !s.shutdown.is_cancelled() {
-                        end_send(&s, send_id, conversation_id, SendOutcome::KeptByWindow).await;
-                    }
-                    return;
-                }
-                for (folder_id, enabled) in knowledge_overrides {
-                    handle_set_conversation_knowledge_folder(
-                        &s,
-                        conversation_id,
-                        folder_id,
-                        Some(enabled),
-                    )
+            state.enqueue_conversation_task(conversation_id, async move {
+                handle_set_conversation_selection(&s, conversation_id, preset_id, model, params)
                     .await;
-                }
-                handle_send_message(
-                    &s,
-                    SendMessageParams {
-                        send_id,
-                        conversation_id,
-                        parent_id: None,
-                        content,
-                        attachments,
-                        provider_id,
-                        provider,
-                        model_id,
-                        params,
-                        use_knowledge,
-                        tool_scope,
-                    },
-                )
-                .await;
-            };
-            state.enqueue_conversation_task(
-                conversation_id,
-                with_notice_scope(NoticeScope::Conversation(conversation_id), start),
-            );
+            });
         }
         AppCommand::RenameConversation {
             conversation_id,
@@ -1193,8 +1149,16 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, window_cmd: WindowComma
             provider_id,
             provider,
             model_id,
+            local_only,
         } => {
-            dispatch_regenerate_title(state, conversation_id, provider_id, provider, model_id);
+            dispatch_regenerate_title(
+                state,
+                conversation_id,
+                provider_id,
+                provider,
+                model_id,
+                local_only,
+            );
         }
         AppCommand::SetProviderPrice {
             provider_id,
