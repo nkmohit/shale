@@ -494,7 +494,8 @@ pub struct RefusedCommands {
     /// Request ids of refused new conversations that no window has heard about yet.
     creations: Vec<u64>,
     /// Refused messages, edits, Quick Ask answers, presets, folder settings and ratings.
-    /// Their text exists nowhere else, so it is given back.
+    /// Their text exists nowhere else, so it is given back. Also transfers of the library,
+    /// whose card waits for an answer.
     texts: Vec<WindowCommand>,
 }
 
@@ -521,7 +522,10 @@ impl RefusedCommands {
             | AppCommand::PromoteQuickAsk { .. }
             | AppCommand::SavePreset { .. }
             | AppCommand::SaveFolderSetup { .. }
-            | AppCommand::RateReply { .. } => self.texts.push(command.clone()),
+            | AppCommand::RateReply { .. }
+            | AppCommand::ExportLibrary { .. }
+            | AppCommand::PreviewLibraryImport { .. }
+            | AppCommand::ImportLibrary { .. } => self.texts.push(command.clone()),
             _ => {}
         }
     }

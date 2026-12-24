@@ -1,6 +1,7 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use shale_core::library::LibraryTransferUpdate;
 use shale_core::{
     CoreEvent, DiscoveredRuntimeSummary, FolderSaveOutcome, ModelInfo, NotificationLevel,
     ProviderId, ProviderKind, SearchIndexStatus,
@@ -180,6 +181,14 @@ fn give_back_refused_text(state: &Arc<EngineState>, refused: WindowCommand) {
             request_id,
             outcome: FolderSaveOutcome::Failed,
         }),
+        AppCommand::ExportLibrary { window_id, .. }
+        | AppCommand::PreviewLibraryImport { window_id, .. }
+        | AppCommand::ImportLibrary { window_id, .. } => state.answer_library_transfer(
+            window_id,
+            LibraryTransferUpdate::Failed {
+                reason: "Shale was too busy. Try again.".to_owned(),
+            },
+        ),
         _ => {}
     }
 }
