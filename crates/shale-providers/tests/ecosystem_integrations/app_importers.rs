@@ -283,10 +283,13 @@ fn vscode_import_parses_servers_map_nested_mcp_and_input_placeholders() {
 
     let gh = servers.iter().find(|s| s.id == "github").expect("github");
     assert_eq!(gh.source, ExternalAppKind::VsCode);
-    assert!(
-        gh.secret_env_vars
-            .contains_key("GITHUB_PERSONAL_ACCESS_TOKEN")
-    );
+    // An unresolved placeholder is never stored: the variable stays unset, with a warning.
+    assert!(gh.secret_env_vars.is_empty());
+    assert!(matches!(
+        &gh.transport,
+        ImportedMcpTransport::Stdio { env, .. }
+            if env.len() == 1 && env.get("DEBUG").map(String::as_str) == Some("0")
+    ));
     assert!(
         gh.warnings.iter().any(|w| w.contains("placeholder")),
         "expected placeholder warning"
@@ -296,7 +299,12 @@ fn vscode_import_parses_servers_map_nested_mcp_and_input_placeholders() {
         .iter()
         .find(|s| s.id == "cloud-mcp")
         .expect("cloud-mcp");
-    assert!(cloud.secret_headers.contains_key("Authorization"));
+    assert!(cloud.secret_headers.is_empty());
+    assert!(matches!(
+        &cloud.transport,
+        ImportedMcpTransport::Http { headers, .. }
+            if headers.len() == 1 && headers.get("X-Team").map(String::as_str) == Some("core")
+    ));
     assert!(cloud.warnings.iter().any(|w| w.contains("placeholder")));
 
     // Nested `mcp.servers` inside VS Code settings.json is also supported.
@@ -675,4 +683,580 @@ fn refused_mcp_url_skips_only_that_server_with_a_warning() {
             "{path}: {warning}"
         );
     }
+}
+
+// ===========================================================================
+// Per-entry isolation and legacy SSE (#454), unresolved placeholders (#455)
+// ===========================================================================
+
+#[test]
+fn zed_import_skips_extension_servers_and_keeps_custom_servers_and_providers() {
+    let raw = r#"{
+        "context_servers": {
+            "mcp-server-context7": { "enabled": true, "settings": { "api_key": "zed-ext-secret" } },
+            "custom": { "source": "custom", "command": "uvx", "args": ["mcp-server-git"] }
+        },
+        "language_models": {
+            "ollama": {
+                "api_url": "http://127.0.0.1:11434",
+                "available_models": [{ "name": "qwen2.5-coder:14b" }]
+            }
+        }
+    }"#;
+    let imported =
+        detect_and_import_external_config(Some("~/.config/zed/settings.json"), raw).expect("zed");
+
+    assert_eq!(imported.mcp_servers.len(), 1);
+    assert_eq!(imported.mcp_servers[0].id, "custom");
+    assert!(imported.mcp_servers[0].enabled);
+    assert_eq!(imported.provider_models.len(), 1);
+    assert_eq!(imported.warnings.len(), 1, "{:?}", imported.warnings);
+    assert!(imported.warnings[0].contains("mcp-server-context7"));
+    assert!(imported.warnings[0].contains("extension server, not importable"));
+    assert!(!imported.warnings[0].contains("zed-ext-secret"));
+}
+
+#[test]
+fn zed_import_isolates_an_invalid_language_model_provider() {
+    let raw = r#"{
+        "context_servers": { "custom": { "command": "uvx" } },
+        "language_models": {
+            "openai_compatible": {
+                "Remote Plain": {
+                    "api_url": "http://api.example.com/v1",
+                    "available_models": [{ "name": "m" }]
+                }
+            },
+            "ollama": {
+                "api_url": "http://127.0.0.1:11434",
+                "available_models": [{ "name": "qwen2.5-coder:14b" }]
+            }
+        }
+    }"#;
+    let imported = detect_and_import_external_config(None, raw).expect("zed");
+    assert_eq!(imported.mcp_servers.len(), 1);
+    assert_eq!(imported.provider_models.len(), 1);
+    assert_eq!(imported.warnings.len(), 1, "{:?}", imported.warnings);
+    assert!(imported.warnings[0].contains("Remote Plain"));
+}
+
+#[test]
+fn null_env_value_is_left_unset_with_one_warning() {
+    let raw = r#"{
+        "servers": {
+            "tool": { "command": "uvx", "env": { "OPTIONAL": null, "LOG_LEVEL": "info" } }
+        }
+    }"#;
+    let imported =
+        detect_and_import_external_config(Some("/w/.vscode/mcp.json"), raw).expect("vscode");
+    assert_eq!(imported.mcp_servers.len(), 1);
+    let tool = &imported.mcp_servers[0];
+    assert!(tool.enabled);
+    assert!(matches!(
+        &tool.transport,
+        ImportedMcpTransport::Stdio { env, .. } if env.len() == 1 && env.contains_key("LOG_LEVEL")
+    ));
+    assert_eq!(imported.warnings.len(), 1, "{:?}", imported.warnings);
+    assert!(imported.warnings[0].contains("`tool`"));
+    assert!(imported.warnings[0].contains("`OPTIONAL`"));
+}
+
+#[test]
+fn legacy_sse_servers_are_imported_disabled_with_one_warning_from_every_ide() {
+    let entry = r#"{ "legacy": { "type": "sse", "url": "https://mcp.example.com/sse" },
+                     "modern": { "type": "http", "url": "https://mcp.example.com/mcp" } }"#;
+    for (path, key) in [
+        (".cursor/mcp.json", "mcpServers"),
+        ("/w/.vscode/mcp.json", "servers"),
+        ("~/.config/zed/settings.json", "context_servers"),
+    ] {
+        let raw = format!(r#"{{ "{key}": {entry} }}"#);
+        let imported = detect_and_import_external_config(Some(path), &raw).expect(path);
+        assert_eq!(imported.mcp_servers.len(), 2, "{path}");
+        for server in &imported.mcp_servers {
+            assert_eq!(
+                server.to_mcp_server_config().enabled,
+                server.id == "modern",
+                "{path}"
+            );
+        }
+        assert_eq!(
+            imported.warnings.len(),
+            1,
+            "{path}: {:?}",
+            imported.warnings
+        );
+        assert!(imported.warnings[0].contains("`legacy`"));
+        assert!(imported.warnings[0].contains("legacy SSE transport not supported"));
+    }
+}
+
+#[test]
+fn one_invalid_entry_does_not_discard_its_siblings() {
+    for (path, key) in [
+        ("claude_desktop_config.json", "mcpServers"),
+        (".cursor/mcp.json", "mcpServers"),
+        ("/w/.vscode/mcp.json", "servers"),
+    ] {
+        let raw = format!(
+            r#"{{ "{key}": {{ "broken": {{ "args": ["-y"] }}, "good": {{ "command": "uvx" }} }} }}"#
+        );
+        let imported = detect_and_import_external_config(Some(path), &raw).expect(path);
+        assert_eq!(imported.mcp_servers.len(), 1, "{path}");
+        assert_eq!(imported.mcp_servers[0].id, "good");
+        assert_eq!(
+            imported.warnings.len(),
+            1,
+            "{path}: {:?}",
+            imported.warnings
+        );
+        assert!(imported.warnings[0].contains("`broken`"));
+    }
+}
+
+#[test]
+fn import_with_no_usable_entry_fails_with_the_reasons() {
+    let entries: Vec<String> = (0..7).map(|i| format!(r#""bad{i}": {{}}"#)).collect();
+    let raw = format!(r#"{{ "mcpServers": {{ {} }} }}"#, entries.join(","));
+    let err = import_cursor_mcp_json(&raw)
+        .expect_err("nothing importable")
+        .to_string();
+    assert!(err.contains("nothing could be imported"), "{err}");
+    assert!(err.contains("`bad0`"), "{err}");
+    assert!(err.contains("and 2 more"), "{err}");
+}
+
+#[test]
+fn unresolved_placeholders_are_never_stored_and_dropped_fields_are_reported() {
+    let raw = r#"{
+        "inputs": [{ "type": "promptString", "id": "pplx", "password": true }],
+        "servers": {
+            "perplexity": {
+                "command": "uvx",
+                "args": ["server-perplexity"],
+                "envFile": "${workspaceFolder}/.env",
+                "cwd": "${workspaceFolder}/tools",
+                "env": {
+                    "PERPLEXITY_API_KEY": "${input:pplx}",
+                    "CACHE_DIR": "prefix-${userHome}/cache",
+                    "LITERAL": "costs $5 {not a reference}"
+                }
+            },
+            "remote": {
+                "type": "http",
+                "url": "https://mcp.example.com/mcp",
+                "headers": { "Authorization": "Bearer ${input:tok}", "X-Team": "core" }
+            }
+        }
+    }"#;
+    let imported =
+        detect_and_import_external_config(Some("/w/.vscode/mcp.json"), raw).expect("vscode");
+    assert_eq!(imported.mcp_servers.len(), 2);
+    for server in &imported.mcp_servers {
+        assert!(server.enabled);
+        assert!(server.secret_env_vars.is_empty());
+        assert!(server.secret_headers.is_empty());
+        let config = serde_json::to_string(&server.to_mcp_server_config()).expect("json");
+        assert!(!config.contains("${"), "{config}");
+    }
+    let perplexity = &imported.mcp_servers[0];
+    assert!(matches!(
+        &perplexity.transport,
+        ImportedMcpTransport::Stdio { env, .. } if env.len() == 1 && env.contains_key("LITERAL")
+    ));
+
+    // The two env vars share one warning.
+    assert_eq!(imported.warnings.len(), 4, "{:?}", imported.warnings);
+    for expected in [
+        "`PERPLEXITY_API_KEY`",
+        "`CACHE_DIR`",
+        "`Authorization`",
+        "`envFile`",
+        "`cwd`",
+    ] {
+        assert!(
+            imported.warnings.iter().any(|w| w.contains(expected)),
+            "no warning names {expected}: {:?}",
+            imported.warnings
+        );
+    }
+
+    let cursor = import_cursor_mcp_json(
+        r#"{"mcpServers": {"gh": {"command": "gh-mcp", "env": {"GITHUB_TOKEN": "${env:GITHUB_TOKEN}"}}}}"#,
+    )
+    .expect("cursor");
+    assert!(cursor[0].secret_env_vars.is_empty());
+    assert!(cursor[0].warnings[0].contains("`GITHUB_TOKEN`"));
+}
+
+#[test]
+fn placeholders_in_launch_command_disable_and_in_url_skip_the_server() {
+    let raw = r#"{
+        "mcpServers": {
+            "args": { "command": "npx", "args": ["server-filesystem", "${workspaceFolder}"] },
+            "command": { "command": "${userHome}/bin/server" },
+            "url": { "url": "https://mcp.example.com/${input:tenant}/mcp" }
+        }
+    }"#;
+    let imported =
+        detect_and_import_external_config(Some(".cursor/mcp.json"), raw).expect("cursor");
+    let ids: Vec<&str> = imported.mcp_servers.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(ids, ["args", "command"]);
+    assert!(imported.mcp_servers.iter().all(|s| !s.enabled));
+    assert_eq!(imported.warnings.len(), 3, "{:?}", imported.warnings);
+
+    let zed = import_zed_settings_json(
+        r#"{"context_servers": {"nested": {"command": {"path": "srv", "args": ["${ZED_WORKTREE_ROOT}"]}}}}"#,
+    )
+    .expect("zed nested");
+    assert!(!zed.mcp_servers[0].enabled);
+    assert_eq!(zed.mcp_servers[0].warnings.len(), 1);
+}
+
+#[test]
+fn launch_references_to_the_servers_own_env_are_kept_and_stay_enabled() {
+    // `remote-example` is the custom header example of the mcp-remote README: the tool
+    // expands `${AUTH_TOKEN}` from its environment, so the secret stays out of `args`.
+    let raw = r#"{
+        "mcpServers": {
+            "remote-example": {
+                "command": "npx",
+                "args": [
+                    "mcp-remote", "https://remote.mcp.server/sse",
+                    "--header", "Authorization: Bearer ${AUTH_TOKEN}"
+                ],
+                "env": { "AUTH_TOKEN": "s3cret-value" }
+            },
+            "shell": {
+                "command": "sh",
+                "args": ["-c", "exec ${SERVER_BIN} --port ${PORT}"],
+                "env": { "SERVER_BIN": "/opt/server", "PORT": 8080 }
+            }
+        }
+    }"#;
+    for path in ["claude_desktop_config.json", ".cursor/mcp.json"] {
+        let imported = detect_and_import_external_config(Some(path), raw).expect(path);
+        assert_eq!(imported.mcp_servers.len(), 2);
+        assert!(imported.warnings.is_empty(), "{:?}", imported.warnings);
+        assert!(imported.mcp_servers.iter().all(|s| s.enabled));
+        let remote = &imported.mcp_servers[0];
+        assert_eq!(
+            remote.secret_env_vars["AUTH_TOKEN"].expose(),
+            "s3cret-value"
+        );
+        assert!(matches!(
+            &remote.transport,
+            ImportedMcpTransport::Stdio { args, .. }
+                if args[3] == "Authorization: Bearer ${AUTH_TOKEN}"
+        ));
+    }
+
+    let zed = import_zed_settings_json(
+        r#"{"context_servers": {"nested": {"command": {
+            "path": "npx", "args": ["--header", "X: ${TOKEN}"], "env": {"TOKEN": "t"}
+        }}}}"#,
+    )
+    .expect("zed nested");
+    assert!(zed.mcp_servers[0].enabled);
+    assert!(zed.mcp_servers[0].warnings.is_empty());
+}
+
+#[test]
+fn launch_reference_warnings_never_ask_for_a_secret_in_args() {
+    let raw = r#"{
+        "mcpServers": {
+            "unset": {
+                "command": "npx",
+                "args": ["--header", "Authorization: Bearer ${AUTH_TOKEN}"],
+                "env": { "AUTH_TOKEN": "${input:tok}" }
+            },
+            "undefined": {
+                "command": "npx",
+                "args": ["${AUTH_TOKEN}", "${OTHER_TOKEN}"],
+                "env": { "AUTH_TOKEN": "t" }
+            }
+        }
+    }"#;
+    let imported =
+        detect_and_import_external_config(Some(".cursor/mcp.json"), raw).expect("cursor");
+    let server = |id: &str| {
+        imported
+            .mcp_servers
+            .iter()
+            .find(|s| s.id == id)
+            .expect("id")
+    };
+
+    // Only the variable needs a value; the reference to it in `args` is correct.
+    let unset = server("unset");
+    assert!(unset.enabled);
+    assert!(unset.secret_env_vars.is_empty());
+    assert_eq!(unset.warnings.len(), 1, "{:?}", unset.warnings);
+    assert!(unset.warnings[0].starts_with("env `AUTH_TOKEN` left unset"));
+
+    let undefined = server("undefined");
+    assert!(!undefined.enabled);
+    assert_eq!(undefined.warnings.len(), 1, "{:?}", undefined.warnings);
+    assert!(undefined.warnings[0].contains("never in `args`"));
+}
+
+#[test]
+fn provider_key_placeholders_are_dropped_with_a_warning() {
+    let zed = r#"{
+        "language_models": {
+            "openai": {
+                "api_key": "${env:OPENAI_API_KEY}",
+                "available_models": [{ "name": "gpt-4o" }, { "name": "gpt-4o-mini" }]
+            }
+        }
+    }"#;
+    let continue_config = r#"{
+        "models": [
+            { "title": "A", "provider": "openai", "model": "gpt-4o", "apiKey": "${OPENAI_API_KEY}" },
+            { "title": "B", "provider": "openai", "model": "gpt-4o-mini", "apiKey": "${{ secrets.OPENAI_API_KEY }}" },
+            { "title": "C", "provider": "anthropic", "model": "claude", "apiKey": "real-key" }
+        ]
+    }"#;
+    for (path, raw, names) in [
+        ("~/.config/zed/settings.json", zed, "`openai`"),
+        ("~/.continue/config.json", continue_config, "`A`, `B`"),
+    ] {
+        let imported = detect_and_import_external_config(Some(path), raw).expect(path);
+        for model in &imported.provider_models {
+            assert_eq!(model.api_key.is_some(), model.title == "C", "{path}");
+        }
+        assert_eq!(
+            imported.warnings.len(),
+            1,
+            "{path}: {:?}",
+            imported.warnings
+        );
+        assert!(
+            imported.warnings[0].contains(names),
+            "{:?}",
+            imported.warnings
+        );
+        assert!(imported.warnings[0].contains("was not saved"));
+        assert!(!imported.warnings[0].contains("OPENAI_API_KEY"));
+    }
+}
+
+#[test]
+fn only_the_built_in_base_url_uses_a_built_in_key_slot() {
+    const CUSTOM: &str = "https://llm.example.com/v1";
+    // (Continue provider, Zed provider, URL): the URL is the built-in one, so a stored key fits.
+    let built_in = [
+        ("openai", "openai", "https://API.openai.com:443/v1/"),
+        ("anthropic", "anthropic", "https://api.anthropic.com/v1"),
+        ("anthropic", "anthropic", "https://api.anthropic.com"),
+        (
+            "gemini",
+            "google",
+            "https://generativelanguage.googleapis.com/v1beta",
+        ),
+        ("openrouter", "open_router", "https://openrouter.ai/api/v1"),
+        ("ollama", "ollama", "http://localhost:11434"),
+        ("ollama", "ollama", "http://127.0.0.1:11434"),
+    ];
+    let accounts = |continue_name: &str, zed_name: &str, url: &str| {
+        // Whether the key is readable must make no difference.
+        ["", r#", "apiKey": "${GATEWAY_KEY}""#, r#", "apiKey": "gateway-key""#]
+            .into_iter()
+            .flat_map(|key| {
+                let continue_json = format!(
+                    r#"{{"models": [{{"provider": "{continue_name}", "model": "m", "apiBase": "{url}"{key}}}]}}"#
+                );
+                let zed_json = format!(
+                    r#"{{"language_models": {{"{zed_name}": {{"api_url": "{url}", "available_models": [{{"name": "m"}}]{key}}}}}}}"#
+                );
+                let mut models = import_continue_config_json(&continue_json).expect("continue");
+                models.extend(import_zed_settings_json(&zed_json).expect("zed").provider_models);
+                models
+            })
+            .map(|model| model.keychain_account)
+            .collect::<Vec<_>>()
+    };
+
+    for (continue_name, zed_name, url) in built_in {
+        for account in accounts(continue_name, zed_name, url) {
+            assert!(account.starts_with("provider:"), "{url}: {account}");
+        }
+        let custom = accounts(continue_name, zed_name, CUSTOM);
+        assert_eq!(custom.len(), 6);
+        for account in &custom {
+            assert!(is_endpoint_keychain_account(account), "{account}");
+            // Importing again must find the key that was entered for this address.
+            assert_eq!(account, &custom[0]);
+        }
+    }
+
+    // Presets of local servers are written with `127.0.0.1`.
+    for host in ["localhost", "127.0.0.1"] {
+        let raw = format!(
+            r#"{{"models": [{{"provider": "vllm", "model": "m", "apiBase": "http://{host}:8000/v1"}}]}}"#
+        );
+        let models = import_continue_config_json(&raw).expect(host);
+        assert_eq!(models[0].keychain_account, "provider:vllm", "{host}");
+    }
+
+    // Lookalikes of a built-in address, and a preset host with another path or subdomain.
+    for (name, url) in [
+        ("openai", "https://api.openai.com.example.com/v1"),
+        ("openai", "https://api.openai.com:8443/v1"),
+        ("openai", "http://127.0.0.1:9999/v1"),
+        ("groq", CUSTOM),
+        ("groq", "https://api.groq.com/other"),
+        ("azure", "https://mine.openai.azure.com/openai/v1"),
+        ("acme", CUSTOM),
+    ] {
+        let raw = format!(
+            r#"{{"models": [{{"provider": "{name}", "model": "m", "apiBase": "{url}"}}]}}"#
+        );
+        let models = import_continue_config_json(&raw).expect(url);
+        assert!(
+            is_endpoint_keychain_account(&models[0].keychain_account),
+            "{url}: {}",
+            models[0].keychain_account
+        );
+    }
+
+    // A custom Zed provider named like a built-in one is still a different endpoint.
+    let zed = import_zed_settings_json(
+        r#"{"language_models": {"openai_compatible": {
+            "OpenAI": {"api_url": "https://one.example.com/v1", "api_key": "k1", "available_models": [{"name": "m"}]},
+            "Groq": {"api_url": "https://two.example.com/v1", "api_key": "k2", "available_models": [{"name": "m"}]}
+        }}}"#,
+    )
+    .expect("zed");
+    let accounts: Vec<&str> = zed
+        .provider_models
+        .iter()
+        .map(|model| model.keychain_account.as_str())
+        .collect();
+    assert!(accounts.iter().all(|a| is_endpoint_keychain_account(a)));
+    assert_ne!(accounts[0], accounts[1]);
+}
+
+#[test]
+fn custom_endpoint_without_a_usable_key_asks_for_one() {
+    let raw = r#"{"models": [
+        {"title": "Placeholder", "provider": "openai", "model": "m",
+         "apiBase": "https://a.example.com/v1", "apiKey": "${GATEWAY_KEY}"},
+        {"title": "Absent", "provider": "openai", "model": "m", "apiBase": "https://b.example.com/v1"},
+        {"title": "Present", "provider": "openai", "model": "m",
+         "apiBase": "https://c.example.com/v1", "apiKey": "real-key"},
+        {"title": "Local OpenAI", "provider": "openai", "model": "m", "apiBase": "http://127.0.0.1:9999/v1"},
+        {"title": "Local vLLM", "provider": "vllm", "model": "m", "apiBase": "http://127.0.0.1:9999/v1"}
+    ]}"#;
+    let imported = detect_and_import_external_config(None, raw).expect("continue");
+    assert_eq!(imported.provider_models.len(), 5);
+    assert_eq!(imported.warnings.len(), 2, "{:?}", imported.warnings);
+    for (warning, title) in imported
+        .warnings
+        .iter()
+        .zip(["`Placeholder`", "`Absent`, `Local OpenAI`:"])
+    {
+        assert!(warning.contains(title), "{warning}");
+        assert!(warning.contains("enter one in Shale settings"), "{warning}");
+        assert!(!warning.contains("GATEWAY_KEY"), "{warning}");
+    }
+}
+
+#[test]
+fn provider_entries_that_cannot_work_are_skipped_without_their_siblings() {
+    let continue_config = r#"{"models": [
+        {"provider": "openai", "model": "m", "apiBase": "https://gw.example.com/${ACCOUNT}/v1"},
+        {"provider": "acme", "model": "m"},
+        {"provider": "openai"},
+        "not-an-object",
+        {"title": "Good", "provider": "openai", "model": "gpt-4o"}
+    ]}"#;
+    let imported = detect_and_import_external_config(None, continue_config).expect("continue");
+    assert_eq!(imported.provider_models.len(), 1);
+    assert_eq!(imported.provider_models[0].title, "Good");
+    assert_eq!(imported.warnings.len(), 4, "{:?}", imported.warnings);
+    for (warning, expected) in imported.warnings.iter().zip([
+        "base URL contains an unresolved placeholder",
+        "`acme` has no `apiBase`",
+        "non-empty `model`",
+        "must be a JSON object",
+    ]) {
+        assert!(warning.starts_with("Skipped"), "{warning}");
+        assert!(warning.contains(expected), "{warning}");
+        assert!(!warning.contains("imported as"), "{warning}");
+    }
+
+    let zed = r#"{"language_models": {
+        "openai_compatible": {
+            "Gateway": {"api_url": "https://gw.example.com/${ACCOUNT}/v1", "available_models": [{"name": "m"}]},
+            "No URL": {"available_models": [{"name": "m"}]}
+        },
+        "openai": {"available_models": [{"name": "gpt-4o"}]}
+    }}"#;
+    let imported = detect_and_import_external_config(None, zed).expect("zed");
+    assert_eq!(imported.provider_models.len(), 1);
+    assert_eq!(imported.warnings.len(), 2, "{:?}", imported.warnings);
+    assert!(imported.warnings.iter().any(|w| w.contains("`Gateway`")));
+    assert!(imported.warnings.iter().any(|w| w.contains("`No URL`")));
+}
+
+#[test]
+fn presets_with_a_template_address_need_a_base_url() {
+    let raw = r#"{"models": [
+        {"provider": "azure", "model": "m", "apiKey": "real-key"},
+        {"provider": "cloudflare-ai-gateway", "model": "m", "apiKey": "real-key"},
+        {"title": "Good", "provider": "azure", "model": "m", "apiKey": "real-key",
+         "apiBase": "https://mine.openai.azure.com/openai/v1"}
+    ]}"#;
+    let imported = detect_and_import_external_config(None, raw).expect("continue");
+    assert_eq!(imported.provider_models.len(), 1);
+    assert_eq!(imported.provider_models[0].title, "Good");
+    assert_eq!(imported.warnings.len(), 2, "{:?}", imported.warnings);
+    for warning in &imported.warnings {
+        assert!(warning.contains("has no `apiBase`"), "{warning}");
+    }
+
+    let zed = r#"{"language_models": {"openai_compatible": {
+        "azure-openai": {"api_key": "real-key", "available_models": [{"name": "m"}]}
+    }}}"#;
+    let error = import_zed_settings_json(zed).expect_err("no address");
+    assert!(error.to_string().contains("has no `api_url`"), "{error}");
+}
+
+#[test]
+fn launch_reference_warnings_name_the_reference_but_not_its_default_value() {
+    let raw = r#"{"mcpServers": {
+        "shell": {
+            "command": "sh",
+            "args": ["-c", "exec srv --port ${PORT:-80} --key ${KEY-s3cret} ${HOME} ${PORT:-81}"],
+            "env": { "PORT": "8080" }
+        },
+        "command": { "command": "${SERVER_BIN}", "env": { "SERVER_BIN": "/opt/server" } }
+    }}"#;
+    let imported =
+        detect_and_import_external_config(Some(".cursor/mcp.json"), raw).expect("cursor");
+    let server = |id: &str| {
+        let found = imported.mcp_servers.iter().find(|s| s.id == id);
+        found.expect("server")
+    };
+    const SHELL_HINT: &str =
+        "If a shell in this command expands it, you can enable the server as it is.";
+
+    let shell = server("shell");
+    assert!(!shell.enabled);
+    assert_eq!(shell.warnings.len(), 1, "{:?}", shell.warnings);
+    assert!(
+        shell.warnings[0].contains("`${PORT…}`, `${KEY…}`, `${HOME}`, which"),
+        "{}",
+        shell.warnings[0]
+    );
+    assert!(shell.warnings[0].contains(SHELL_HINT));
+    assert!(!shell.warnings[0].contains("s3cret"));
+
+    // Nothing expands `command`, even when `env` defines the name.
+    let command = server("command");
+    assert!(!command.enabled);
+    assert_eq!(command.warnings.len(), 1, "{:?}", command.warnings);
+    assert!(command.warnings[0].contains("`${SERVER_BIN}`"));
+    assert!(!command.warnings[0].contains(SHELL_HINT));
 }

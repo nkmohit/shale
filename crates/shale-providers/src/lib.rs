@@ -15,6 +15,7 @@ mod convert;
 pub mod embeddings;
 pub mod error;
 pub mod gemini;
+mod html_text;
 mod http;
 pub mod local_detect;
 pub mod openai;
@@ -25,6 +26,7 @@ pub mod tool_names;
 pub mod traits;
 pub mod updater;
 pub mod url_context;
+pub mod web_search;
 
 use std::sync::Arc;
 
@@ -40,10 +42,11 @@ pub use config_import::{
     ExternalAppKind, ExternalConfigCandidate, ExternalConfigImport, ImportedMcpServer,
     ImportedMcpTransport, ImportedProviderModel, MAX_CONFIG_IMPORT_BYTES, TargetPlatform,
     ZedSettingsImport, current_target_platform, default_external_config_paths,
-    detect_and_import_external_config, external_config_paths_for_platform,
-    import_claude_desktop_mcp_json, import_continue_config_json, import_cursor_mcp_json,
-    import_vscode_mcp_json, import_zed_settings_json, is_secret_env_key, is_secret_header_name,
-    looks_like_secret_value,
+    detect_and_import_external_config, external_config_path_from_env,
+    external_config_paths_for_platform, import_claude_desktop_mcp_json,
+    import_continue_config_json, import_cursor_mcp_json, import_vscode_mcp_json,
+    import_zed_settings_json, is_endpoint_keychain_account, is_same_endpoint, is_secret_env_key,
+    is_secret_header_name, looks_like_secret_value, own_endpoint_keychain_account,
 };
 pub use convert::{
     ALLOWED_IMAGE_MIMES, MAX_IMAGE_BASE64_BYTES, MAX_IMAGE_BYTES, MAX_INLINE_TEXT_BYTES,
@@ -54,6 +57,7 @@ pub use error::{ProviderError, ProviderResult, redact};
 pub use gemini::{
     GeminiProvider, MAX_SCHEMA_DEPTH, format_fallback_tool_result, sanitize_openapi_schema,
 };
+pub use html_text::strip_html_to_text;
 pub use http::{HttpClientPool, ProxySettings, honors_proxy_settings};
 pub use local_detect::{
     LM_STUDIO_PROBE_BASE, LOCAL_PROBE_TIMEOUT, LocalDetectionReport, LocalServerProbe,
@@ -76,7 +80,9 @@ pub use sse::{
     MAX_EVENT_BYTES, MAX_LINE_BYTES, SseEvent, SseParser, ThinkSegment, ThinkTagSplitter,
 };
 pub use tool_names::{ToolNameMap, ToolRef, is_valid_wire_name, sanitize_tool_name};
-pub use traits::{ChatRequest, FinishReason, LlmProvider, PartStream, PromptReuse, StreamPart};
+pub use traits::{
+    ChatRequest, FinishReason, LlmProvider, PAUSED_TURN_REASON, PartStream, PromptReuse, StreamPart,
+};
 pub use updater::{
     DEFAULT_GITHUB_RELEASE_URL, MAX_UPDATE_RESPONSE_BYTES, ReleaseUpdateInfo, SemVer, Sha256,
     TARGET_LINUX_X86_64, TARGET_MACOS_ARM64, TARGET_WINDOWS_X86_64, UPDATE_CHECK_TIMEOUT,
@@ -84,9 +90,10 @@ pub use updater::{
     sha256, sha256_hex, verify_bytes_sha256, verify_file_sha256,
 };
 pub use url_context::{
-    FetchedUrlContext, MAX_URL_CONTEXT_BYTES, MAX_URL_REDIRECTS, URL_CONTEXT_TIMEOUT,
-    fetch_url_context, strip_html_to_text, validate_context_url,
+    FetchedUrlContext, MAX_URL_CONTEXT_BYTES, MAX_URL_DOWNLOAD_BYTES, MAX_URL_REDIRECTS,
+    URL_CONTEXT_TIMEOUT, fetch_url_context, validate_context_url,
 };
+pub use web_search::{DEFAULT_WEB_SEARCH_RESULTS, MAX_WEB_SEARCH_RESULTS, WebSearchClient};
 
 /// Builds a concrete [`LlmProvider`] for any [`ProviderKind`].
 ///

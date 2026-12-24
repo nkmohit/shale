@@ -36,6 +36,8 @@ crates/
 - Library crates (`shale-core`, `shale-net`, `shale-store`, `shale-providers`, `shale-mcp`) expose typed errors built with `thiserror`.
 - Use `anyhow` only in application binaries (`shale-app`, `shale-bench`) and tests.
 - Never silently swallow errors on I/O or protocol boundaries; surface actionable messages via `CoreEvent::StreamError` or `CoreEvent::Notification`.
+- Every profile builds with `panic = "unwind"`: a panicking engine task is reported and the engine keeps running. Do not pass `-C force-unwind-tables=no`.
+- Text fields in `tracing` events are withheld from `shale.log` unless listed in `crates/shale-app/src/diagnostics/log_file.rs`. Only list identifiers and fixed labels, and keep event messages literal.
 
 ## Secret Hygiene
 

@@ -22,6 +22,7 @@ This file provides Claude Code guidance for working in the **Shale** (`nkmohit/s
 - **Inspect vendored GPUI sources before editing UI code.** `vendor/` is git-ignored (`.gitignore`). Run `./scripts/setup-vendor.sh` to populate `vendor/gpui-kit` and `vendor/gpui` at the exact revisions pinned in `Cargo.toml` and `Cargo.lock`, then inspect those sources instead of guessing pre-1.0 GPUI APIs.
 - **Macro resolution:** Use `extern crate gpui_kit as gpui;` (or `gpui_kit::actions!`) when defining GPUI actions or derive macros.
 - **Error handling:** Use `thiserror` typed errors in library crates (`shale-core`, `shale-net`, `shale-store`, `shale-providers`, `shale-mcp`); restrict `anyhow` to binaries (`shale-app`, `shale-bench`) and tests.
+- **Panics & log files:** Every profile builds with `panic = "unwind"`; do not pass `-C force-unwind-tables=no`. Text fields in `tracing` events are withheld from `shale.log` unless listed in `crates/shale-app/src/diagnostics/log_file.rs`.
 
 ## Build, Lint & Test Commands
 

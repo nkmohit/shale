@@ -36,4 +36,6 @@ uuid.workspace = true
 axum.workspace = true
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 tempfile.workspace = true
+# Lets tests skip the minutes between background attempts.
+tokio = { workspace = true, features = ["test-util"] }
 tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }

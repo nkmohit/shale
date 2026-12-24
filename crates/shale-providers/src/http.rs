@@ -583,6 +583,9 @@ fn proxy_fingerprint(snapshot: &SystemProxySnapshot) -> [u8; 32] {
     crate::updater::sha256(&buf)
 }
 
+/// Which form of a base URL answered, keyed by its `(preferred, as typed)` pair.
+type UrlForms = std::collections::HashMap<(String, String), Arc<AtomicU8>>;
+
 /// Scoped pool of hardened `(stream, meta)` HTTP client pairs keyed by
 /// `(bypass_proxy, DnsPolicy, proxy fingerprint)`.
 ///
@@ -599,7 +602,7 @@ pub struct HttpClientPool {
     >,
     /// Which URL form answered, for each [`FallbackUrl`] whose client is rebuilt
     /// for every use and so cannot remember it itself.
-    url_forms: Arc<std::sync::Mutex<std::collections::HashMap<(String, String), Arc<AtomicU8>>>>,
+    url_forms: Arc<std::sync::Mutex<UrlForms>>,
     /// Settings every new client uses. `None` reads them on each lookup.
     proxy: Option<ProxySettings>,
 }
@@ -2721,7 +2724,7 @@ mod tests {
                 vec![("proxy.corp.example", ip), ("other.corp.example", ip)],
             );
             assert!(client.proxied_client.is_some());
-            client.guard.clone()
+            client.guard
         };
         let name = |host: &str| host.parse::<Name>().expect("name");
         let proxied = Url::parse("https://api.example.com/").expect("url");

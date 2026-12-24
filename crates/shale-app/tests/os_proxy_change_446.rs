@@ -10,6 +10,7 @@ use shale_net::{OsProxySettings, install_os_proxy_reader};
 use shale_store::{MemorySecretStore, Store};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::TcpListener;
+use tokio::sync::mpsc::UnboundedReceiver;
 
 /// Set in the re-executed test process, which has no proxy variables.
 const CHILD_ENV: &str = "SHALE_TEST_OS_PROXY_CHANGE";
@@ -53,25 +54,36 @@ impl RecordingProxy {
     fn requests(&self) -> usize {
         self.heads.lock().expect("heads").len()
     }
-
-    async fn wait_for_more_than(&self, requests: usize) {
-        tokio::time::timeout(WAIT, async {
-            while self.requests() <= requests {
-                tokio::time::sleep(Duration::from_millis(10)).await;
-            }
-        })
-        .await
-        .expect("the request did not reach the current OS proxy");
-    }
 }
 
-fn refresh_models(handle: &EngineHandle, config: &ProviderConfig) {
+/// Refreshes the model list and waits until that refresh has failed. The engine drops
+/// a refresh that is requested while the previous one is still running.
+async fn refresh_models(
+    handle: &EngineHandle,
+    events: &mut UnboundedReceiver<CoreEvent>,
+    config: &ProviderConfig,
+) {
     handle
         .send(AppCommand::RefreshModels {
             provider_id: Some(config.id),
             provider: config.kind,
         })
         .expect("send RefreshModels");
+    tokio::time::timeout(WAIT, async {
+        loop {
+            match events.recv().await {
+                Some(CoreEvent::Notification { title, .. })
+                    if title.ends_with("Model Refresh Failed") =>
+                {
+                    break;
+                }
+                Some(_) => {}
+                None => panic!("the engine stopped"),
+            }
+        }
+    })
+    .await
+    .expect("the refresh did not finish");
 }
 
 #[tokio::test]
@@ -137,18 +149,18 @@ async fn changed_os_proxy_child() {
     .await
     .expect("bootstrap");
 
-    refresh_models(&handle, &config);
-    first.wait_for_more_than(0).await;
+    refresh_models(&handle, &mut events, &config).await;
+    assert!(first.requests() > 0, "the OS proxy was not used");
     assert_eq!(second.requests(), 0);
 
     set_os_proxy(&second);
-    refresh_models(&handle, &config);
-    second.wait_for_more_than(0).await;
-
-    let (old, new) = (first.requests(), second.requests());
-    refresh_models(&handle, &config);
-    second.wait_for_more_than(new).await;
-    assert_eq!(first.requests(), old, "the old proxy is still in use");
+    let old = first.requests();
+    for _ in 0..2 {
+        let before = second.requests();
+        refresh_models(&handle, &mut events, &config).await;
+        assert!(second.requests() > before, "the new proxy was not used");
+        assert_eq!(first.requests(), old, "the old proxy is still in use");
+    }
 
     for proxy in [&first, &second] {
         for head in proxy.heads.lock().expect("heads").iter() {
