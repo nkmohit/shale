@@ -22,9 +22,9 @@ use gpui_kit::component::{
     ActiveTheme as _, Disableable as _, Icon, IconName, Sizable as _, h_flex, v_flex,
 };
 use gpui_kit::{
-    AnyElement, App, ClipboardItem, Context, FontWeight, HighlightStyle, Hsla, IntoElement,
-    MouseButton, MouseDownEvent, ParentElement as _, SharedString, Styled as _, StyledText, Window,
-    div, prelude::*, px,
+    AnyElement, App, ClickEvent, ClipboardItem, Context, FontWeight, HighlightStyle, Hsla,
+    IntoElement, MouseButton, MouseDownEvent, ParentElement as _, SharedString, Styled as _,
+    StyledText, Window, div, prelude::*, px,
 };
 use shale_core::{
     AppCommand, ArtifactHistory, ArtifactKind, ArtifactRevision, DEFAULT_DIFF_CONTEXT_LINES,
@@ -33,7 +33,7 @@ use shale_core::{
 };
 
 use crate::state::{ArtifactPaneState, ArtifactViewMode};
-use crate::theme::{ShalePalette, tabular_mono_features};
+use crate::theme::{ShalePalette, TintedRowColors, tabular_mono_features};
 use crate::views::ShaleRootView;
 use crate::views::rich_blocks::{
     BlockProgress, BoundedGenCache, render_mermaid_diagram_card_with_id_suffix,
@@ -420,7 +420,7 @@ impl ShaleRootView {
                 }
                 ArtifactViewMode::Preview => (
                     "artifact-preview-view",
-                    self.render_preview_body(&rev, p, mono, cx),
+                    self.render_preview_body(&rev, effective_w, p, mono, cx),
                 ),
             };
 
@@ -910,7 +910,12 @@ impl ShaleRootView {
                             .icon(IconName::ExternalLink)
                             .label("Save…")
                             .tooltip("Save artifact to disk")
-                            .on_click(cx.listener(|this, _, _, cx| {
+                            .on_click(cx.listener(|this, event: &ClickEvent, _, cx| {
+                                // The second click of a double click would save a second,
+                                // numbered copy.
+                                if event.click_count() > 1 {
+                                    return;
+                                }
                                 this.save_active_artifact(cx);
                             })),
                     ),
@@ -1062,6 +1067,11 @@ impl ShaleRootView {
                 .into_any_element();
         }
 
+        // The pane paints `p.surface` behind the diff, so tinted rows composite over it.
+        let active_hunk_colors = p.active_hunk_colors(p.surface);
+        let added_colors = p.diff_row_colors(p.success, p.surface);
+        let removed_colors = p.diff_row_colors(p.danger, p.surface);
+
         let mut rendered_lines = 0usize;
         for (hunk_idx, hunk) in hunks.iter().enumerate() {
             let is_active_hunk = hunk_idx == active_hunk_idx.min(hunks.len().saturating_sub(1));
@@ -1076,7 +1086,7 @@ impl ShaleRootView {
                     .py(px(4.))
                     .mt(if hunk_idx == 0 { px(0.) } else { px(6.) })
                     .bg(if is_active_hunk {
-                        p.primary.opacity(0.16)
+                        active_hunk_colors.tint
                     } else {
                         p.muted
                     })
@@ -1089,7 +1099,7 @@ impl ShaleRootView {
                     .font_family(mono.clone())
                     .text_size(px(11.))
                     .text_color(if is_active_hunk {
-                        p.primary
+                        active_hunk_colors.accent_text
                     } else {
                         p.muted_foreground
                     })
@@ -1102,11 +1112,16 @@ impl ShaleRootView {
                 }
                 rendered_lines += 1;
 
-                let (row_bg, marker_color, text_color) = match line {
-                    DiffLine::Added { .. } => (p.success.opacity(0.14), p.success, p.foreground),
-                    DiffLine::Removed { .. } => (p.danger.opacity(0.14), p.danger, p.foreground),
-                    DiffLine::Equal { .. } => (
+                let tinted = match line {
+                    DiffLine::Added { .. } => Some(added_colors),
+                    DiffLine::Removed { .. } => Some(removed_colors),
+                    DiffLine::Equal { .. } => None,
+                };
+                let (row_bg, line_no_color, marker_color, text_color) = match tinted {
+                    Some(c) => (c.tint, c.muted_text, c.accent_text, p.foreground),
+                    None => (
                         gpui_kit::transparent_black(),
+                        p.tertiary,
                         p.tertiary,
                         p.muted_foreground,
                     ),
@@ -1132,7 +1147,7 @@ impl ShaleRootView {
                                 .flex_shrink_0()
                                 .text_right()
                                 .font_features(tabular_mono_features())
-                                .text_color(p.tertiary)
+                                .text_color(line_no_color)
                                 .child(old_str),
                         )
                         .child(
@@ -1141,7 +1156,7 @@ impl ShaleRootView {
                                 .flex_shrink_0()
                                 .text_right()
                                 .font_features(tabular_mono_features())
-                                .text_color(p.tertiary)
+                                .text_color(line_no_color)
                                 .child(new_str),
                         )
                         .child(
@@ -1196,6 +1211,11 @@ impl ShaleRootView {
                 .into_any_element();
         }
 
+        // The pane paints `p.surface` behind the diff, so tinted rows composite over it.
+        let active_hunk_colors = p.active_hunk_colors(p.surface);
+        let added_colors = p.diff_row_colors(p.success, p.surface);
+        let removed_colors = p.diff_row_colors(p.danger, p.surface);
+
         let mut rendered_rows = 0usize;
         for (hunk_idx, hunk) in hunks.iter().enumerate() {
             let is_active_hunk = hunk_idx == active_hunk_idx.min(hunks.len().saturating_sub(1));
@@ -1206,7 +1226,7 @@ impl ShaleRootView {
                     .py(px(4.))
                     .mt(if hunk_idx == 0 { px(0.) } else { px(6.) })
                     .bg(if is_active_hunk {
-                        p.primary.opacity(0.16)
+                        active_hunk_colors.tint
                     } else {
                         p.muted
                     })
@@ -1219,7 +1239,7 @@ impl ShaleRootView {
                     .font_family(mono.clone())
                     .text_size(px(11.))
                     .text_color(if is_active_hunk {
-                        p.primary
+                        active_hunk_colors.accent_text
                     } else {
                         p.muted_foreground
                     })
@@ -1237,10 +1257,19 @@ impl ShaleRootView {
                         .w_full()
                         .min_w_0()
                         .items_stretch()
-                        .child(render_split_cell(row.left.as_ref(), true, p, mono.clone()))
+                        .child(render_split_cell(
+                            row.left.as_ref(),
+                            true,
+                            added_colors,
+                            removed_colors,
+                            p,
+                            mono.clone(),
+                        ))
                         .child(render_split_cell(
                             row.right.as_ref(),
                             false,
+                            added_colors,
+                            removed_colors,
                             p,
                             mono.clone(),
                         )),
@@ -1254,6 +1283,7 @@ impl ShaleRootView {
     fn render_preview_body(
         &self,
         rev: &ArtifactRevision,
+        pane_width: f32,
         p: ShalePalette,
         mono: SharedString,
         cx: &mut Context<Self>,
@@ -1292,10 +1322,13 @@ impl ShaleRootView {
                 rev.version,
                 rev.block_index
             );
+            // Account for container padding (`p(14)` -> 28px) and card border (2px).
+            let available_card_width = (pane_width - 30.0).max(180.0);
             container = container.child(render_mermaid_diagram_card_with_id_suffix(
                 &id_suffix,
                 &rev.content,
                 self.artifact_progress(rev),
+                Some(available_card_width),
                 p,
                 cx,
             ));
@@ -1369,17 +1402,23 @@ impl ShaleRootView {
 fn render_split_cell(
     cell: Option<&SideCell>,
     is_left: bool,
+    added_colors: TintedRowColors,
+    removed_colors: TintedRowColors,
     p: ShalePalette,
     mono: SharedString,
 ) -> impl IntoElement {
-    let (bg, marker, marker_color, line_no, text, text_color) = match cell {
+    let (bg, marker, marker_color, line_no, line_no_color, text, text_color) = match cell {
         Some(c) => {
-            let (bg, marker, marker_color, text_color) = match c.kind {
-                SideCellKind::Added => (p.success.opacity(0.14), "+", p.success, p.foreground),
-                SideCellKind::Removed => (p.danger.opacity(0.14), "-", p.danger, p.foreground),
-                SideCellKind::Equal => (
+            let (marker, tinted) = match c.kind {
+                SideCellKind::Added => ("+", Some(added_colors)),
+                SideCellKind::Removed => ("-", Some(removed_colors)),
+                SideCellKind::Equal => (" ", None),
+            };
+            let (bg, line_no_color, marker_color, text_color) = match tinted {
+                Some(t) => (t.tint, t.muted_text, t.accent_text, p.foreground),
+                None => (
                     gpui_kit::transparent_black(),
-                    " ",
+                    p.tertiary,
                     p.tertiary,
                     p.muted_foreground,
                 ),
@@ -1389,6 +1428,7 @@ fn render_split_cell(
                 marker,
                 marker_color,
                 c.line_number.to_string(),
+                line_no_color,
                 c.content.clone(),
                 text_color,
             )
@@ -1398,6 +1438,7 @@ fn render_split_cell(
             " ",
             p.tertiary,
             String::new(),
+            p.tertiary,
             String::new(),
             p.tertiary,
         ),
@@ -1424,7 +1465,7 @@ fn render_split_cell(
             .flex_shrink_0()
             .text_right()
             .font_features(tabular_mono_features())
-            .text_color(p.tertiary)
+            .text_color(line_no_color)
             .child(line_no),
     )
     .child(
@@ -2087,6 +2128,7 @@ mod tests {
             selection: c,
             success: gpui_kit::hsla(0.35, 0.7, 0.5, 1.0),
             warning: gpui_kit::hsla(0.12, 0.8, 0.55, 1.0),
+            warning_on_tint: c,
             danger: gpui_kit::hsla(0.0, 0.8, 0.55, 1.0),
             info: c,
             syntax_key: c,

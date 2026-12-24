@@ -8,7 +8,7 @@ use rusqlite::{Connection, params};
 use shale_core::{
     ArenaColumn, ArenaSession, Conversation, Message, MessageStatus, ModelParams, ProviderKind,
 };
-use shale_store::{MemorySecretStore, Store};
+use shale_store::{MemorySecretStore, Store, migrations};
 use tempfile::tempdir;
 
 fn mem_store() -> Store {
@@ -87,7 +87,10 @@ fn legacy_streaming_status_row_reloads_after_reopen() {
     };
 
     {
-        let conn = Connection::open(&db_path).unwrap();
+        let mut conn = Connection::open(&db_path).unwrap();
+        // Writes to `messages` fire triggers that call an application-defined SQL
+        // function, which `migrations::run` registers on the connection.
+        migrations::run(&mut conn).unwrap();
         let changed = conn
             .execute(
                 "UPDATE messages SET status_json = ?2 WHERE id = ?1",
