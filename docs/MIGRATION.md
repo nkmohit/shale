@@ -264,7 +264,7 @@ After moving your keys, history, MCP servers, and folders into Shale, run throug
 - Almost all arguments of MCP servers. Shale keeps only the package that a launcher such as `npx`, `uvx` or `docker run` runs, and a few options without a value such as `-y`. Everything else becomes `[REDACTED]`, because a token looks like any other word. A program path is reduced to its file name, and unknown parts of an address are replaced.
 - "Always allow" permissions.
 - The instructions and the preset of a folder. A chat that already uses them keeps its own copy, which Shale uses here only after you choose **Use them** in that chat.
-- The model, system prompt and other parameters of each chat, including the choice to keep it on this computer, its unsent draft, and which knowledge folders it uses. An imported chat starts with your current model and settings, so check them before you send. A chat with the built-in **Local Private** preset keeps it.
+- The model, system prompt and other parameters of each chat, its unsent draft, and which knowledge folders it uses. An imported chat starts with your current model and settings, so check them before you send. A chat with the built-in **Local Private** preset keeps it. The file does say which chats must stay on your computer or local network, whether through a preset or their own parameters, and Shale does not send those to a hosted service here either. An Arena run keeps this for each column.
 - The system prompts of Arena runs. The other parameters of each column are in the file. A retry of an imported run is sent without a system prompt.
 - Which branch you last viewed at places that are not on the visible path of a chat.
 - Your ratings of replies and the notes with them.
@@ -280,6 +280,7 @@ An item whose data is damaged is left out as well. The export names it and goes 
 
 **Importing** first shows what will be added, what is here already and what differs. Nothing changes until you click **Import**.
 
+- A chat that is here already never loses the choice to stay local. If the file says that it must stay local and adds messages to it, it stays local from then on, and the report names it.
 - Chats return to their folders. A folder of the same name is used if there is one. Chats that are here already gain only the messages they lack, and importing the same file again adds nothing. Messages that you deleted here since come back.
 - Everything in the file counts as [text from outside](../SECURITY.md#text-from-outside), so tools with **Always allow** ask again in these chats.
 - A preset that is limited to MCP servers which are not in the file gets no tools until you choose servers for it.

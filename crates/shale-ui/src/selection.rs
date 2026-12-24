@@ -1281,6 +1281,24 @@ mod tests {
         assert!(state.model_params.local_only);
     }
 
+    /// An import and a sync keep only the promise of a chat, not its model or preset.
+    #[test]
+    fn a_chat_that_only_knows_that_it_stays_local_is_not_sent_to_a_hosted_default() {
+        let mut state = state_with_local_private_default();
+        state.select_model(ProviderKind::OpenAi, "hosted-default");
+        let answered = unbound_chat(ProviderKind::OpenAi, "gpt-old");
+        let empty = ConversationTree::new(Conversation::new("Empty"));
+        for mut tree in [answered, empty] {
+            tree.conversation_mut().model_params = Some(ModelParams {
+                local_only: true,
+                ..ModelParams::default()
+            });
+            open(&mut state, &tree);
+            assert!(state.model_params.local_only);
+            assert!(is_refused(&state));
+        }
+    }
+
     #[test]
     fn an_older_local_private_chat_without_an_answer_uses_the_model_of_the_preset() {
         let mut state = state_with_local_private_default();

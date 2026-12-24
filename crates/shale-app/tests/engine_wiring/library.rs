@@ -262,3 +262,93 @@ async fn library_import_answers_every_failure_565() {
     assert_eq!(report.added, Default::default());
     app.handle.shutdown();
 }
+
+/// A chat that is local only through its parameters is refused by a hosted model after an
+/// import, both for a message and for an Arena run, for which the engine reads the mark itself.
+#[tokio::test]
+async fn an_imported_local_chat_never_goes_to_a_hosted_default() {
+    let files = tempdir().unwrap();
+    let path = files.path().join("mine.shalelibrary");
+    let mut source = App::start().await;
+    let mut conversation = Conversation::new("Private");
+    conversation.model_params = Some(ModelParams {
+        local_only: true,
+        ..ModelParams::default()
+    });
+    let message = Message::user(conversation.id, None, "secret");
+    let (chat, leaf_id) = (conversation.id.to_foreign(), message.id.to_foreign());
+    let tree = ConversationTree::from_messages(conversation, vec![message]).unwrap();
+    source.store.save_tree(&tree).unwrap();
+    let update = source
+        .export(path.clone(), SavePermission::CreateOnly)
+        .await;
+    assert!(matches!(update, LibraryTransferUpdate::Exported(_)));
+    source.handle.shutdown();
+
+    let mut target = App::start().await;
+    let mut card = ProviderConfig::for_kind(ProviderKind::OpenAiCompatible);
+    card.display_name = "Hosted".into();
+    card.base_url = "https://api.example.invalid/v1".into();
+    target
+        .handle
+        .send(AppCommand::SaveProviderConfig {
+            config: card.clone(),
+        })
+        .unwrap();
+    recv_until(&mut target.events, Duration::from_secs(20), |event| {
+        matches!(event, CoreEvent::ProvidersUpdated { providers, .. }
+            if providers.iter().any(|p| p.id == card.id))
+        .then_some(())
+    })
+    .await;
+    let update = target.import(path, LibraryImportChoices::default()).await;
+    assert!(matches!(update, LibraryTransferUpdate::Imported(_)));
+
+    // The window sends the parameters of the chat, and its own where the chat has none.
+    let stored = target.store.get_conversation(chat).unwrap().model_params;
+    let send = AppCommand::SendMessage {
+        preset_id: shale_core::ActivePreset::None,
+        conversation_id: chat,
+        parent_id: Some(leaf_id),
+        content: "go on".into(),
+        attachments: Vec::new(),
+        provider_id: Some(card.id),
+        provider: card.kind,
+        model_id: "hosted-default".into(),
+        params: stored.unwrap_or_default(),
+        use_knowledge: false,
+    };
+    let arena = AppCommand::RunArenaFromConversation {
+        window_id: target.window_id,
+        conversation_id: chat,
+        leaf_id,
+        prompt: "go on".into(),
+        targets: vec![shale_core::ArenaTarget {
+            provider_id: Some(card.id),
+            provider_kind: card.kind,
+            model_id: "hosted-default".into(),
+            params: ModelParams::default(),
+        }],
+        use_knowledge: false,
+        may_leave_device: vec![0],
+    };
+    for command in [send, arena] {
+        target.handle.send(command).unwrap();
+        recv_until(
+            &mut target.events,
+            Duration::from_secs(20),
+            |event| match event {
+                CoreEvent::Notification { title, .. } if title == "Choose a Provider" => Some(()),
+                CoreEvent::ArenaStarted { .. }
+                | CoreEvent::StreamFinished { .. }
+                | CoreEvent::StreamError { .. } => {
+                    panic!("the private chat was sent")
+                }
+                _ => None,
+            },
+        )
+        .await;
+    }
+    assert_eq!(target.store.load_tree(chat).unwrap().len(), 1);
+    target.handle.shutdown();
+}

@@ -6,7 +6,8 @@ use rusqlite::{Connection, OptionalExtension, Row, params};
 use shale_core::branch_choice::{BranchChoices, before_active_leaf_moves, before_message_is_added};
 use shale_core::{
     Conversation, ConversationId, ConversationSummary, ConversationTree, FolderId,
-    ImportedSetupOffer, Message, MessageId, ModelBinding, ModelParams, PresetId,
+    ImportedSetupOffer, LOCAL_PRIVATE_PRESET_ID, Message, MessageId, ModelBinding, ModelParams,
+    PresetId,
 };
 
 use crate::db::Store;
@@ -22,8 +23,9 @@ use super::presets::find_preset;
 use super::ratings::conversation_ratings;
 use super::settings::set_setting_tx;
 use super::{
-    enum_from_string, enum_to_string, expect_one, from_micros, opt_to_json, parse_id, parse_opt_id,
-    parse_opt_json, to_micros, validate_message_in_conversation, validate_parent_in_conversation,
+    enum_from_string, enum_to_string, expect_one, from_micros, is_damaged_row, opt_to_json,
+    parse_id, parse_opt_id, parse_opt_json, to_micros, validate_message_in_conversation,
+    validate_parent_in_conversation,
 };
 
 pub(super) const CONVERSATION_COLUMNS: &str =
@@ -474,11 +476,81 @@ pub(crate) fn load_conversation(
     conn: &Connection,
     id: ConversationId,
 ) -> StoreResult<Conversation> {
+    conversation_row(conn, id)?.into_conversation()
+}
+
+/// Like [`load_conversation`], but leaves out the parameters. They can then be unreadable.
+pub(crate) fn load_conversation_without_params(
+    conn: &Connection,
+    id: ConversationId,
+) -> StoreResult<Conversation> {
+    let mut row = conversation_row(conn, id)?;
+    row.params_json = None;
+    row.into_conversation()
+}
+
+fn conversation_row(conn: &Connection, id: ConversationId) -> StoreResult<ConversationRow> {
     let sql = format!("SELECT {CONVERSATION_COLUMNS} FROM conversations WHERE id = ?1");
     conn.query_row(&sql, params![id.to_string()], ConversationRow::read)
         .optional()?
-        .ok_or_else(|| StoreError::not_found("conversation", id))?
-        .into_conversation()
+        .ok_or_else(|| StoreError::not_found("conversation", id))
+}
+
+/// Whether the stored parameters of a chat keep it on the computer or the local network.
+/// Parameters that this version cannot use can still say so. If they do not even show that,
+/// the chat counts as local wherever else it can be read.
+pub(crate) fn keeps_chat_local(params: &str) -> bool {
+    match serde_json::from_str(params) {
+        Ok(serde_json::Value::Object(params)) => params
+            .get("local_only")
+            .is_some_and(|mark| mark.as_bool().unwrap_or(true)),
+        _ => true,
+    }
+}
+
+/// Whether a chat must stay local because of its parameters or, while it has none, of its
+/// preset. The built-in "Local Private" does not count: every copy of a chat keeps its ID, and
+/// an older chat with it can have moved on to a hosted model.
+pub(crate) fn is_local_chat_tx(conn: &Connection, id: ConversationId) -> StoreResult<bool> {
+    let row = conversation_row(conn, id)?;
+    if let Some(params) = row.params_json {
+        return Ok(keeps_chat_local(&params));
+    }
+    let preset_id = parse_opt_id::<PresetId>("conversation preset", row.preset_id)?;
+    let Some(preset_id) = preset_id.filter(|id| *id != LOCAL_PRIVATE_PRESET_ID) else {
+        return Ok(false);
+    };
+    match find_preset(conn, preset_id) {
+        Ok(preset) => Ok(preset.is_some_and(|preset| preset.stays_local())),
+        Err(error) if is_damaged_row(&error) => Ok(true),
+        Err(error) => Err(error),
+    }
+}
+
+/// Sets whether a chat must stay local and nothing else. A chat without parameters gets those
+/// that it would start with here. Parameters that cannot be read stay as they are.
+pub(crate) fn set_local_only_tx(
+    conn: &Connection,
+    id: ConversationId,
+    local_only: bool,
+) -> StoreResult<()> {
+    let conversation = match load_conversation(conn, id) {
+        Ok(conversation) => conversation,
+        Err(error) if is_damaged_row(&error) => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    let mut params = match (conversation.model_params, conversation.preset_id) {
+        (Some(params), _) => params,
+        (None, Some(preset)) => find_preset(conn, preset)?
+            .map_or_else(ModelParams::default, |preset| preset.applied_params()),
+        (None, None) => ModelParams::default(),
+    };
+    params.local_only = local_only;
+    conn.execute(
+        "UPDATE conversations SET params_json = ?2 WHERE id = ?1",
+        params![id.to_string(), serde_json::to_string(&params)?],
+    )?;
+    Ok(())
 }
 
 /// Conversations.
