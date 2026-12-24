@@ -1,6 +1,10 @@
 use super::helpers::*;
 use super::*;
 
+use std::time::Duration;
+
+use shale_core::PreferenceChange;
+
 #[gpui_kit::test]
 fn issue_47_slash_prompt_library_filters_expands_variables_and_records_use(
     cx: &mut TestAppContext,
@@ -1448,4 +1452,331 @@ fn a_held_send_key_does_not_send_the_draft_that_returns_after_an_edit(cx: &mut T
         assert!(sent_messages(&commands).is_empty(), "{mode:?}");
         send_key_event(cx, handle, "enter", false);
     }
+}
+
+fn preference_changes(commands: &Mutex<Vec<AppCommand>>) -> Vec<PreferenceChange> {
+    commands
+        .lock()
+        .unwrap()
+        .iter()
+        .filter_map(|command| match command {
+            AppCommand::ChangePreference { change } => Some(change.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+fn inspector_state() -> shale_ui::ShaleUiState {
+    let mut state = demo_showcase_state();
+    state.inspector_collapsed = false;
+    state.inspector_user_pinned_open = true;
+    state.model_params = shale_core::ModelParams::default();
+    state
+}
+
+#[gpui_kit::test]
+fn system_prompt_edits_are_saved_and_survive_loads_573(cx: &mut TestAppContext) {
+    let (handle, view, commands) = mount_window(cx, inspector_state());
+    let prompt = |text: &str| PreferenceChange::SystemPrompt(Some(text.into()));
+    let load = |change: PreferenceChange, compact_density: bool| {
+        let mut preferences = shale_core::AppPreferences {
+            compact_density,
+            inspector_collapsed: false,
+            ..Default::default()
+        };
+        change.apply_to(&mut preferences);
+        CoreEvent::PreferencesLoaded { preferences }
+    };
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("inspector-system-prompt-toggle", cx);
+        window.render_frame(cx);
+        let input = view.read(cx).inspector_system_prompt_input().clone();
+        input.update(cx, |s, cx| s.replace_all("Answer in French.", window, cx));
+        window.render_frame(cx);
+        assert!(preference_changes(&commands).is_empty(), "still typing");
+
+        // Another window saves an unrelated setting while the edit waits.
+        view.update(cx, |v, cx| {
+            v.apply_core_event(load(prompt("Old prompt"), true), window, cx);
+        });
+        window.render_frame(cx);
+        assert_eq!(input.read(cx).value().as_ref(), "Answer in French.");
+        assert!(view.read(cx).state().compact_density);
+    })
+    .unwrap();
+
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert_eq!(preference_changes(&commands), [prompt("Answer in French.")]);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let input = view.read(cx).inspector_system_prompt_input().clone();
+        view.update(cx, |v, cx| {
+            v.apply_core_event(load(prompt("Answer in French."), true), window, cx);
+        });
+        window.render_frame(cx);
+        assert_eq!(input.read(cx).value().as_ref(), "Answer in French.");
+
+        // Closing the editor saves at once.
+        input.update(cx, |s, cx| s.replace_all("Answer in German.", window, cx));
+        window.click("inspector-system-prompt-toggle", cx);
+        assert_eq!(
+            preference_changes(&commands).last(),
+            Some(&prompt("Answer in German."))
+        );
+
+        // After this window's save came back, another window's newer prompt is shown.
+        for text in ["Answer in German.", "Answer in Dutch."] {
+            view.update(cx, |v, cx| {
+                v.apply_core_event(load(prompt(text), true), window, cx);
+            });
+        }
+        window.render_frame(cx);
+        assert_eq!(input.read(cx).value().as_ref(), "Answer in Dutch.");
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn opening_the_prompt_editor_saves_nothing_and_clearing_it_stays_clear_573(
+    cx: &mut TestAppContext,
+) {
+    let (handle, view, commands) = mount_window(cx, inspector_state());
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("inspector-system-prompt-toggle", cx);
+        window.render_frame(cx);
+    })
+    .unwrap();
+    cx.executor().advance_clock(Duration::from_secs(1));
+    cx.run_until_parked();
+    assert!(preference_changes(&commands).is_empty());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let input = view.read(cx).inspector_system_prompt_input().clone();
+        assert!(
+            !input.read(cx).value().is_empty(),
+            "shows the preset prompt"
+        );
+        input.update(cx, |s, cx| {
+            s.focus(window, cx);
+            s.replace_all("", window, cx);
+        });
+        window.render_frame(cx);
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::PreferencesLoaded {
+                    preferences: shale_core::AppPreferences {
+                        inspector_collapsed: false,
+                        ..Default::default()
+                    },
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert_eq!(input.read(cx).value().as_ref(), "");
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn unset_max_tokens_and_top_p_are_shown_as_unset_and_can_be_cleared_574(cx: &mut TestAppContext) {
+    let (handle, view, commands) = mount_window(cx, inspector_state());
+    let input = cx.read(|cx| view.read(cx).max_tokens_input().clone());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(input.read(cx).value().as_ref(), "");
+        // Not set: also after the widgets are synchronized with loaded preferences.
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::PreferencesLoaded {
+                    preferences: Default::default(),
+                },
+                window,
+                cx,
+            );
+            // The loaded layout has the inspector closed.
+            v.state_mut().inspector_collapsed = false;
+        });
+        window.render_frame(cx);
+        assert_eq!(input.read(cx).value().as_ref(), "");
+        assert!(window.try_find("inspector-top-p-off").is_none());
+
+        view.update(cx, |v, cx| {
+            v.state_mut().model_params.top_p = Some(0.4);
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.click("inspector-top-p-off", cx);
+        window.render_frame(cx);
+        assert_eq!(view.read(cx).state().model_params.top_p, None);
+        assert!(window.try_find("inspector-top-p-off").is_none());
+    })
+    .unwrap();
+
+    // 0 is refused and the field goes back to the stored value; blank means not set.
+    for (typed, stored, shown) in [
+        ("4096", Some(4096), "4096"),
+        ("0", Some(4096), "4096"),
+        ("", None, ""),
+    ] {
+        cx.update_window(handle.into(), |_, window, cx| {
+            input.update(cx, |s, cx| {
+                s.focus(window, cx);
+                s.replace_all(typed, window, cx);
+            });
+            window.render_frame(cx);
+        })
+        .unwrap();
+        // Input events reach the view between window updates.
+        cx.update_window(handle.into(), |_, window, cx| window.press("enter", cx))
+            .unwrap();
+        cx.read(|cx| {
+            let state = view.read(cx).state();
+            assert_eq!(state.model_params.max_tokens, stored, "typed {typed:?}");
+            assert_eq!(input.read(cx).value().as_ref(), shown, "typed {typed:?}");
+            let warned = state
+                .notifications
+                .iter()
+                .any(|toast| toast.title == "Invalid max tokens");
+            assert_eq!(warned, typed != "4096", "typed {typed:?}");
+        });
+    }
+    assert_eq!(
+        preference_changes(&commands),
+        [
+            PreferenceChange::TopP(None),
+            PreferenceChange::MaxTokens(Some(4096)),
+            PreferenceChange::MaxTokens(None),
+        ]
+    );
+}
+
+/// The beginning of "16,000" is a valid number, but it must not stay behind as the limit.
+#[gpui_kit::test]
+fn invalid_max_tokens_typed_key_by_key_bring_the_stored_value_back_574(cx: &mut TestAppContext) {
+    let limit = |limit| PreferenceChange::MaxTokens(Some(limit));
+    for (steps, pause_after, sent) in [
+        (&["1", "16", "16,", "16,000"][..], None, vec![limit(8192)]),
+        (&["4", "4k"][..], None, vec![limit(8192)]),
+        (&["1", "1.", "1.5"][..], None, vec![limit(8192)]),
+        // The pause saves 16 before the text becomes invalid.
+        (
+            &["1", "16", "16,", "16,000"][..],
+            Some("16"),
+            vec![limit(16), limit(8192)],
+        ),
+        // Going on from invalid to valid text is an ordinary edit.
+        (&["16", "16,", "16", "160"][..], None, vec![limit(160)]),
+    ] {
+        let mut state = inspector_state();
+        state.model_params.max_tokens = Some(8192);
+        let (handle, view, commands) = mount_window(cx, state);
+        let input = cx.read(|cx| view.read(cx).max_tokens_input().clone());
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            input.update(cx, |s, cx| s.focus(window, cx));
+        })
+        .unwrap();
+        // Input events reach the view between window updates.
+        for &text in steps {
+            cx.update_window(handle.into(), |_, window, cx| {
+                input.update(cx, |s, cx| s.replace_all(text, window, cx));
+                window.render_frame(cx);
+            })
+            .unwrap();
+            if pause_after == Some(text) {
+                cx.executor().advance_clock(Duration::from_secs(1));
+                cx.run_until_parked();
+            }
+        }
+        cx.update_window(handle.into(), |_, window, cx| window.press("enter", cx))
+            .unwrap();
+        cx.run_until_parked();
+
+        let PreferenceChange::MaxTokens(expected) = sent.last().unwrap() else {
+            unreachable!("only token limits are listed");
+        };
+        cx.read(|cx| {
+            assert_eq!(
+                view.read(cx).state().model_params.max_tokens,
+                *expected,
+                "typed {steps:?}"
+            );
+            assert_eq!(
+                input.read(cx).value().as_ref(),
+                expected.unwrap().to_string(),
+                "typed {steps:?}"
+            );
+        });
+        assert_eq!(preference_changes(&commands), sent, "typed {steps:?}");
+    }
+}
+
+#[gpui_kit::test]
+fn message_timestamps_switch_is_saved_575(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::General;
+    let (handle, view, commands) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("general-show-timestamps", cx);
+        assert!(!view.read(cx).state().show_timestamps);
+    })
+    .unwrap();
+    assert_eq!(
+        preference_changes(&commands),
+        [PreferenceChange::ShowTimestamps(false)]
+    );
+}
+
+/// Leaving the prompt editor to press the Temperature track saves the prompt first. The
+/// answer still carries the stored temperature and must not move the slider back.
+#[gpui_kit::test]
+fn temperature_press_survives_the_answer_to_an_earlier_prompt_save_573(cx: &mut TestAppContext) {
+    use gpui_kit::component::slider::SliderEvent;
+
+    let (handle, view, commands) = mount_window(cx, inspector_state());
+    let prompt = PreferenceChange::SystemPrompt(Some("Answer in French.".into()));
+    let slider = cx.read(|cx| view.read(cx).temp_slider().clone());
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let input = view.read(cx).inspector_system_prompt_input().clone();
+        input.update(cx, |s, cx| s.replace_all("Answer in French.", window, cx));
+    })
+    .unwrap();
+    // The slider reports a press as a change, and a release only when the button goes up.
+    cx.update_window(handle.into(), |_, window, cx| {
+        slider.update(cx, |slider, cx| {
+            slider.set_value(1.4, window, cx);
+            let pressed = slider.value();
+            cx.emit(SliderEvent::Change(pressed));
+        });
+    })
+    .unwrap();
+    cx.update_window(handle.into(), |_, window, cx| {
+        let mut preferences = shale_core::AppPreferences::default();
+        preferences.model_params.temperature = Some(0.7);
+        prompt.apply_to(&mut preferences);
+        view.update(cx, |v, cx| {
+            v.apply_core_event(CoreEvent::PreferencesLoaded { preferences }, window, cx);
+        });
+        let released = slider.read(cx).value();
+        assert!((released.end() - 1.4).abs() < 0.01, "slider moved back");
+        slider.update(cx, |_, cx| cx.emit(SliderEvent::Release(released)));
+    })
+    .unwrap();
+
+    let state_temperature = cx.read(|cx| view.read(cx).state().model_params.temperature);
+    assert!(state_temperature.is_some_and(|value| (value - 1.4).abs() < 0.01));
+    assert_eq!(
+        preference_changes(&commands).last(),
+        Some(&PreferenceChange::Temperature(state_temperature))
+    );
 }

@@ -50,6 +50,8 @@ use crate::distinct_names::distinct_names;
 
 pub use shale_core::SendMode;
 
+use shale_core::PreferenceChange;
+
 use crate::theme::{format_bytes, format_number};
 
 /// Item that a [`PendingDelete`] removes once the user confirms it.
@@ -681,6 +683,27 @@ pub struct ArenaColumnBadges {
     pub fastest_ttft: bool,
     pub lowest_cost: bool,
     pub highest_tps: bool,
+}
+
+/// A [`PreferenceChange`] made in this window that no `PreferencesLoaded` has confirmed yet.
+#[derive(Debug, Clone)]
+pub struct UnconfirmedPreference {
+    pub change: PreferenceChange,
+    pub progress: PreferenceSaveProgress,
+    /// When the user made the change, to order the changes of several windows.
+    pub changed_at: std::time::Instant,
+}
+
+/// How far an [`UnconfirmedPreference`] got on its way to the store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PreferenceSaveProgress {
+    /// Waits for a pause in typing.
+    Waiting,
+    /// Sent to the engine, which has not answered yet.
+    Sent,
+    /// The engine could not save it. The window keeps showing it and sends it again with the
+    /// next change, but a value stored later by another window is newer and replaces it.
+    Failed,
 }
 
 static NEXT_CREATE_CONVERSATION_REQUEST_ID: AtomicU64 = AtomicU64::new(1);
@@ -2519,6 +2542,11 @@ pub struct ShaleUiState {
     /// Tracks whether this window has already hydrated persisted preferences at least once,
     /// so subsequent `PreferencesLoaded` broadcasts do not clobber window-local pane collapse state.
     pub preferences_hydrated: bool,
+    /// Changes made here that win over `PreferencesLoaded` until one of them carries the
+    /// new value. Another window's save would otherwise undo text still being typed.
+    pub unconfirmed_preferences: Vec<UnconfirmedPreference>,
+    /// The stored preferences as last received, without this window's unconfirmed changes.
+    pub last_loaded_preferences: Option<Box<AppPreferences>>,
     /// The defaults and the preferences after each change made before this window was
     /// hydrated. All are sent again with the next change, because the engine may have refused
     /// them. Empty while nothing was changed, and after hydration.
@@ -2546,6 +2574,7 @@ pub struct ShaleUiState {
     pub update_check_status: Option<String>,
     pub update_check_result: Option<UpdateCheckStatus>,
     pub global_quick_ask_shortcut: String,
+    /// Carried through saves unchanged; see [`AppPreferences::keep_in_tray`].
     pub keep_in_tray: bool,
     pub global_hotkey_status: GlobalHotkeyStatus,
     pub recording_global_shortcut: bool,
@@ -2811,6 +2840,8 @@ impl Default for ShaleUiState {
             preferences_hydrated: false,
             preference_states_before_hydration: Vec::new(),
             budget_awaiting_confirmation: None,
+            unconfirmed_preferences: Vec::new(),
+            last_loaded_preferences: None,
             pending_conversation_id: None,
             unrefreshed_conversation_id: None,
             pending_create_request_id: None,
@@ -4194,6 +4225,16 @@ impl ShaleUiState {
         }
         self.pending_text_only_images_confirm = false;
         self.model_params = preset.default_params.clone();
+        // The preset replaces these, so an edit still waiting to be saved is void.
+        self.unconfirmed_preferences.retain(|pending| {
+            !matches!(
+                pending.change,
+                PreferenceChange::SystemPrompt(_)
+                    | PreferenceChange::MaxTokens(_)
+                    | PreferenceChange::Temperature(_)
+                    | PreferenceChange::TopP(_)
+            )
+        });
         if self.model_params.system_prompt.is_none() && !preset.system_prompt.is_empty() {
             self.model_params.system_prompt = Some(preset.system_prompt.clone());
         }
@@ -4312,6 +4353,42 @@ impl ShaleUiState {
             && !self.multi_window_scoped
             && self.pending_create_request_id.is_none()
             && self.pending_sends.is_empty()
+    }
+
+    /// Applies a preference change in this window and queues it to be saved.
+    pub fn change_preference(&mut self, change: PreferenceChange) {
+        match &change {
+            PreferenceChange::SystemPrompt(prompt) => {
+                self.model_params.system_prompt.clone_from(prompt);
+            }
+            PreferenceChange::MaxTokens(limit) => self.model_params.max_tokens = *limit,
+            PreferenceChange::Temperature(temperature) => {
+                self.model_params.temperature = *temperature;
+            }
+            PreferenceChange::TopP(top_p) => self.model_params.top_p = *top_p,
+            PreferenceChange::ShowTimestamps(show) => self.show_timestamps = *show,
+        }
+        let setting = std::mem::discriminant(&change);
+        self.unconfirmed_preferences
+            .retain(|pending| std::mem::discriminant(&pending.change) != setting);
+        self.unconfirmed_preferences.push(UnconfirmedPreference {
+            change,
+            progress: PreferenceSaveProgress::Waiting,
+            changed_at: std::time::Instant::now(),
+        });
+    }
+
+    /// Returns the preference changes to send now and marks them as sent. Includes changes
+    /// that could not be saved before, so that they are saved with the next one that can.
+    pub fn take_unsent_preference_changes(&mut self) -> Vec<PreferenceChange> {
+        self.unconfirmed_preferences
+            .iter_mut()
+            .filter(|pending| pending.progress != PreferenceSaveProgress::Sent)
+            .map(|pending| {
+                pending.progress = PreferenceSaveProgress::Sent;
+                pending.change.clone()
+            })
+            .collect()
     }
 
     /// Returns `true` when a Quick Ask event answers the request this window is waiting on.
@@ -5438,6 +5515,26 @@ impl ShaleUiState {
             CoreEvent::PreferencesNotSaved => self.budget_awaiting_confirmation = None,
             CoreEvent::PreferencesLoaded { mut preferences } => {
                 preferences.sanitize();
+                let previously_loaded = self
+                    .last_loaded_preferences
+                    .replace(Box::new(preferences.clone()));
+                self.unconfirmed_preferences.retain(|pending| {
+                    let change = &pending.change;
+                    match pending.progress {
+                        PreferenceSaveProgress::Waiting => true,
+                        PreferenceSaveProgress::Sent => !change.is_applied_in(&preferences),
+                        // Only an unchanged stored value leaves the unsaved one in place.
+                        PreferenceSaveProgress::Failed => {
+                            !change.is_applied_in(&preferences)
+                                && previously_loaded.as_deref().is_some_and(|previous| {
+                                    change.value_in(previous).is_applied_in(&preferences)
+                                })
+                        }
+                    }
+                });
+                for pending in &self.unconfirmed_preferences {
+                    pending.change.apply_to(&mut preferences);
+                }
                 self.send_mode = preferences.send_mode;
                 self.active_theme_name = preferences.active_theme_name.clone();
                 self.is_dark = preferences.is_dark;
@@ -5447,6 +5544,7 @@ impl ShaleUiState {
                 self.line_height = preferences.line_height;
                 self.compact_density = preferences.compact_density;
                 self.show_perf_chip = preferences.show_perf_chip;
+                self.show_timestamps = preferences.show_timestamps;
                 if !self.multi_window_scoped || !self.preferences_hydrated {
                     self.sidebar_collapsed = preferences.sidebar_collapsed;
                     self.inspector_collapsed = preferences.inspector_collapsed;
@@ -5502,6 +5600,15 @@ impl ShaleUiState {
                 effect.sync_knowledge_embeddings = true;
                 effect.sync_web_search = true;
                 effect.sync_model_params = true;
+            }
+            CoreEvent::PreferenceChangeFailed { change } => {
+                // Every window hears this, and an edit made since then has its own answer.
+                for pending in &mut self.unconfirmed_preferences {
+                    if pending.progress == PreferenceSaveProgress::Sent && pending.change == change
+                    {
+                        pending.progress = PreferenceSaveProgress::Failed;
+                    }
+                }
             }
             CoreEvent::WebSearchKeysUpdated {
                 configured,
@@ -7143,6 +7250,7 @@ impl ShaleUiState {
             line_height: self.line_height,
             compact_density: self.compact_density,
             show_perf_chip: self.show_perf_chip,
+            show_timestamps: self.show_timestamps,
             sidebar_collapsed: self.sidebar_collapsed,
             inspector_collapsed: self.inspector_collapsed,
             reduced_motion: self.reduced_motion,
@@ -13270,14 +13378,106 @@ mod tests {
 
         state.global_quick_ask_shortcut = "Alt+Space".into();
         state.keep_in_tray = true;
+        state.show_timestamps = false;
         let prefs = state.to_preferences();
         assert_eq!(prefs.global_quick_ask_shortcut, "Alt+Space");
         assert!(prefs.keep_in_tray);
+        assert!(!prefs.show_timestamps);
 
         let mut restored = ShaleUiState::default();
         restored.apply_core_event(CoreEvent::PreferencesLoaded { preferences: prefs });
         assert_eq!(restored.global_quick_ask_shortcut, "Alt+Space");
         assert!(restored.keep_in_tray);
+        assert!(!restored.show_timestamps);
+    }
+
+    #[test]
+    fn unconfirmed_preference_change_survives_loads_until_its_value_comes_back() {
+        let prompt = |text: &str| PreferenceChange::SystemPrompt(Some(text.into()));
+        let loaded = |text: &str, compact_density: bool| {
+            let mut preferences = AppPreferences {
+                compact_density,
+                ..AppPreferences::default()
+            };
+            prompt(text).apply_to(&mut preferences);
+            CoreEvent::PreferencesLoaded { preferences }
+        };
+        let shown = |state: &ShaleUiState| state.model_params.system_prompt.clone().unwrap();
+
+        let mut state = ShaleUiState::default();
+        state.change_preference(prompt("Fre"));
+        assert_eq!(state.take_unsent_preference_changes(), [prompt("Fre")]);
+        assert!(state.take_unsent_preference_changes().is_empty());
+        state.change_preference(prompt("French"));
+
+        // Another window changes something else, then the first save comes back late.
+        state.apply_core_event(loaded("old", true));
+        assert_eq!(shown(&state), "French");
+        assert!(state.compact_density);
+        state.apply_core_event(loaded("Fre", true));
+        assert_eq!(shown(&state), "French");
+
+        // Once this window's own save is back, a newer prompt from another window applies.
+        assert_eq!(state.take_unsent_preference_changes(), [prompt("French")]);
+        state.apply_core_event(loaded("French", true));
+        state.apply_core_event(loaded("German", true));
+        assert_eq!(shown(&state), "German");
+    }
+
+    #[test]
+    fn change_that_could_not_be_saved_gives_way_to_a_newer_stored_value() {
+        let prompt = |text: &str| PreferenceChange::SystemPrompt(Some(text.into()));
+        let loaded = |text: &str, compact_density: bool| {
+            let mut preferences = AppPreferences {
+                compact_density,
+                ..AppPreferences::default()
+            };
+            prompt(text).apply_to(&mut preferences);
+            CoreEvent::PreferencesLoaded { preferences }
+        };
+        let saved_prompt = |state: &ShaleUiState| state.to_preferences().model_params.system_prompt;
+
+        let mut state = ShaleUiState::default();
+        state.apply_core_event(loaded("old", false));
+        state.change_preference(prompt("French"));
+        assert_eq!(state.take_unsent_preference_changes(), [prompt("French")]);
+        state.apply_core_event(CoreEvent::PreferenceChangeFailed {
+            change: prompt("French"),
+        });
+
+        // Another window changes something else: the stored prompt is still the old one.
+        state.apply_core_event(loaded("old", true));
+        assert_eq!(saved_prompt(&state).as_deref(), Some("French"));
+
+        // Another window saves a newer prompt, which this window's next save must not undo.
+        state.apply_core_event(loaded("German", true));
+        assert_eq!(saved_prompt(&state).as_deref(), Some("German"));
+
+        // Without a newer value, the refused change is sent again with the next one.
+        let failed = CoreEvent::PreferenceChangeFailed {
+            change: prompt("Greek"),
+        };
+        state.change_preference(prompt("Greek"));
+        state.take_unsent_preference_changes();
+        state.apply_core_event(failed);
+        assert_eq!(state.take_unsent_preference_changes(), [prompt("Greek")]);
+
+        // A late failure does not touch an edit made since.
+        state.change_preference(prompt("Dutch"));
+        assert_eq!(state.take_unsent_preference_changes(), [prompt("Dutch")]);
+        state.apply_core_event(CoreEvent::PreferenceChangeFailed {
+            change: prompt("French"),
+        });
+        assert!(state.take_unsent_preference_changes().is_empty());
+    }
+
+    #[test]
+    fn applying_a_preset_drops_an_unsaved_prompt_edit() {
+        let mut state = ShaleUiState::default();
+        state.change_preference(PreferenceChange::SystemPrompt(Some("Draft".into())));
+        let preset = state.presets[0].clone();
+        state.apply_preset(&preset);
+        assert!(state.take_unsent_preference_changes().is_empty());
     }
 
     #[test]

@@ -48,6 +48,7 @@ mod tests;
 
 pub use diagnostics::EngineRegistrySnapshot;
 pub use mcp::{clear_pause_after_tool_persist, pause_after_tool_persist};
+pub use preferences::save_preference_changes_after_shutdown;
 pub use settings::persisted_quick_ask_shortcut;
 
 use std::collections::{HashMap, HashSet};

@@ -42,7 +42,7 @@ pub use engine::{
     CommandSender, DEFAULT_MAX_TOOL_ROUNDS, DEFAULT_RSS_POLL_INTERVAL,
     DEFAULT_STREAM_PERSIST_INTERVAL, EngineConfig, EngineHandle, EngineRegistrySnapshot,
     LazyEventBroadcaster, MAX_CACHED_TREES, MAX_TERMINAL_SNAPSHOTS, ShaleEngine,
-    persisted_quick_ask_shortcut, resolve_secret_store,
+    persisted_quick_ask_shortcut, resolve_secret_store, save_preference_changes_after_shutdown,
 };
 pub use hotkey::{
     BackendAvailability, BackendKind, ConflictReport, DaemonStartOutcome, DaemonState,

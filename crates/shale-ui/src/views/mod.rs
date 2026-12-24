@@ -118,6 +118,21 @@ pub(crate) const REASONING_LEVEL_HINT: &str = "How much a model that can reason 
 /// bridge the gaps between the updates of a streaming reply on a 120 Hz display.
 const FRAME_SAMPLER_SETTLE_FRAMES: u32 = 12;
 
+/// Pause in typing after which an edited system prompt or token limit is saved.
+const PREFERENCE_SAVE_DELAY: Duration = Duration::from_millis(400);
+
+/// Where the Top-p slider rests while no top-p is sent. A top-p of 1 filters nothing either.
+const TOP_P_SLIDER_WHEN_OFF: f32 = 1.0;
+
+/// Reads a max tokens field: `Some(None)` when blank, `None` unless it is a positive integer.
+fn parse_max_tokens(text: &str) -> Option<Option<u32>> {
+    let text = text.trim();
+    if text.is_empty() {
+        return Some(None);
+    }
+    text.parse().ok().filter(|limit| *limit > 0).map(Some)
+}
+
 /// Returns a persistent, keyed [`FocusHandle`] for custom interactive controls so they participate
 /// in Tab focus traversal and keyboard activation (`Enter` / `Space`).
 ///
@@ -396,6 +411,11 @@ pub struct ShaleRootView {
     frame_sampler_generation: u64,
     /// Active GPUI timer driving toast auto-dismiss countdowns (idle when no toasts expire).
     toast_timer_task: Option<Task<()>>,
+    /// Sends edited preferences after a pause in typing; replaced by each further edit.
+    preference_save_task: Option<Task<()>>,
+    /// Stored token limit from before the Max tokens edit in progress, from its first valid
+    /// change until the text becomes invalid or the edit ends.
+    max_tokens_before_edit: Option<Option<u32>>,
     /// Pending refresh at the next local midnight. Replacing it cancels the previous one.
     sidebar_day_timer: Option<Task<()>>,
     /// Running background parse of a pasted Zed theme.
@@ -423,6 +443,9 @@ impl Drop for ShaleRootView {
                 cb(false);
             }
         }
+        // Reaches the engine only while another window keeps it running. When Shale quits,
+        // the app collects `unconfirmed_preferences` before it stops the engine.
+        self.send_preference_changes();
         if self.state.quick_ask.is_streaming || self.state.quick_ask.active_request_id.is_some() {
             let request_id = self.state.quick_ask.active_request_id.take();
             self.state.quick_ask.is_streaming = false;
@@ -513,7 +536,7 @@ impl ShaleRootView {
                 .default_value(temp_default)
         });
 
-        let top_p_default = state.model_params.top_p.unwrap_or(0.95);
+        let top_p_default = state.model_params.top_p.unwrap_or(TOP_P_SLIDER_WHEN_OFF);
         let top_p_slider = cx.new(|_| {
             SliderState::new()
                 .min(0.0)
@@ -612,13 +635,17 @@ impl ShaleRootView {
             &temp_slider,
             |this, _, event: &SliderEvent, cx| match event {
                 SliderEvent::Change(val) => {
-                    this.state.model_params.temperature = Some(val.end());
+                    this.state
+                        .change_preference(shale_core::PreferenceChange::Temperature(Some(
+                            val.end(),
+                        )));
                     cx.notify();
                 }
                 SliderEvent::Release(val) => {
-                    this.state.model_params.temperature = Some(val.end());
-                    this.persist_preferences();
-                    cx.notify();
+                    this.change_preference(
+                        shale_core::PreferenceChange::Temperature(Some(val.end())),
+                        cx,
+                    );
                 }
             },
         ));
@@ -629,13 +656,15 @@ impl ShaleRootView {
                 &top_p_slider,
                 |this, _, event: &SliderEvent, cx| match event {
                     SliderEvent::Change(val) => {
-                        this.state.model_params.top_p = Some(val.end());
+                        this.state
+                            .change_preference(shale_core::PreferenceChange::TopP(Some(val.end())));
                         cx.notify();
                     }
                     SliderEvent::Release(val) => {
-                        this.state.model_params.top_p = Some(val.end());
-                        this.persist_preferences();
-                        cx.notify();
+                        this.change_preference(
+                            shale_core::PreferenceChange::TopP(Some(val.end())),
+                            cx,
+                        );
                     }
                 },
             ),
@@ -958,6 +987,8 @@ impl ShaleRootView {
             latency_probe: None,
             zed_theme_import_task: None,
             sidebar_day_timer: None,
+            preference_save_task: None,
+            max_tokens_before_edit: None,
             _subscriptions: subscriptions,
         };
         view.sync_live_rss_visibility(window);
@@ -1687,6 +1718,83 @@ impl ShaleRootView {
         });
     }
 
+    /// Changes one preference and saves it at once, without touching what other windows saved.
+    pub(crate) fn change_preference(
+        &mut self,
+        change: shale_core::PreferenceChange,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.change_preference(change);
+        self.send_preference_changes();
+        cx.notify();
+    }
+
+    /// Changes one preference and saves it once the user stops typing.
+    fn change_preference_after_pause(
+        &mut self,
+        change: shale_core::PreferenceChange,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.change_preference(change);
+        self.preference_save_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(PREFERENCE_SAVE_DELAY).await;
+            // An error means the view is gone, and it sent its changes when it was dropped.
+            let _ = this.update(cx, |view, _| view.send_preference_changes());
+        }));
+    }
+
+    /// Emits [`AppCommand::ChangePreference`] for every change that still waits to be saved.
+    fn send_preference_changes(&mut self) {
+        for change in self.state.take_unsent_preference_changes() {
+            self.emit_command(AppCommand::ChangePreference { change });
+        }
+    }
+
+    /// Copies the inspector's system prompt editor into the state and saves a real edit.
+    fn sync_system_prompt_from_editor(&mut self, cx: &mut Context<Self>) {
+        let Some(input) = &self.inspector_system_prompt_input else {
+            return;
+        };
+        let text = input.read(cx).value();
+        let prompt = (!text.trim().is_empty()).then(|| text.to_string());
+        if self.state.model_params.system_prompt == prompt {
+            return;
+        }
+        // With no prompt of its own, the editor shows the active preset's. Opening it must
+        // not store that text as if the user had typed it.
+        let shows_inherited_prompt = self.state.model_params.system_prompt.is_none()
+            && self
+                .state
+                .active_preset()
+                .is_some_and(|preset| preset.system_prompt == text.as_ref());
+        if shows_inherited_prompt {
+            self.state.model_params.system_prompt = prompt;
+        } else {
+            self.change_preference_after_pause(
+                shale_core::PreferenceChange::SystemPrompt(prompt),
+                cx,
+            );
+        }
+    }
+
+    /// Text of the inspector's Max tokens field for the stored value.
+    fn max_tokens_text(&self) -> String {
+        self.state
+            .model_params
+            .max_tokens
+            .map(|limit| limit.to_string())
+            .unwrap_or_default()
+    }
+
+    fn warn_invalid_max_tokens(&mut self, cx: &mut Context<Self>) {
+        self.state.push_notification(
+            NotificationLevel::Warning,
+            "Invalid max tokens",
+            "Max tokens must be a positive integer (or leave blank).",
+        );
+        cx.notify();
+    }
+
     /// Validates a new global Quick Ask shortcut and requests it with
     /// [`AppCommand::RebindGlobalShortcut`], or surfaces a conflict banner.
     ///
@@ -1706,13 +1814,6 @@ impl ShaleRootView {
                 self.state.global_shortcut_conflict = Some(conflict);
             }
         }
-        cx.notify();
-    }
-
-    /// Toggles system tray / menu bar residency and persists preferences.
-    pub(crate) fn set_keep_in_tray(&mut self, enabled: bool, cx: &mut Context<Self>) {
-        self.state.keep_in_tray = enabled;
-        self.persist_preferences();
         cx.notify();
     }
 
@@ -2166,22 +2267,43 @@ impl ShaleRootView {
     /// Synchronizes `temp_slider`, `top_p_slider`, and any materialized Inspector inputs with `state.model_params`.
     pub(crate) fn sync_model_param_widgets(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let temp = self.state.model_params.temperature.unwrap_or(0.7);
-        let top_p = self.state.model_params.top_p.unwrap_or(0.95);
-        let max_tok = self
+        let top_p = self
             .state
             .model_params
-            .max_tokens
-            .map(|v| v.to_string())
-            .unwrap_or_else(|| "8192".into());
+            .top_p
+            .unwrap_or(TOP_P_SLIDER_WHEN_OFF);
 
         self.temp_slider
             .update(cx, |slider, cx| slider.set_value(temp, window, cx));
         self.top_p_slider
             .update(cx, |slider, cx| slider.set_value(top_p, window, cx));
         if let Some(max_tokens_input) = &self.max_tokens_input {
-            max_tokens_input.update(cx, |input, cx| input.set_value(max_tok, window, cx));
+            let max_tokens_input = max_tokens_input.clone();
+            let shown_max_tokens = parse_max_tokens(&max_tokens_input.read(cx).value());
+            // Unfinished text such as "0" is judged when the edit ends, not by a save elsewhere.
+            let max_tokens_unfinished = shown_max_tokens.is_none()
+                && max_tokens_input
+                    .read(cx)
+                    .focus_handle(cx)
+                    .is_focused(window);
+            if shown_max_tokens != Some(self.state.model_params.max_tokens)
+                && !max_tokens_unfinished
+            {
+                // The value came from elsewhere and replaces the text, which ends the edit.
+                self.max_tokens_before_edit = None;
+                let max_tokens = self.max_tokens_text();
+                max_tokens_input.update(cx, |input, cx| input.set_value(max_tokens, window, cx));
+            }
         }
         if let Some(sys_input) = &self.inspector_system_prompt_input {
+            // Someone who has just emptied the editor to write a new prompt must not get the
+            // preset's text back under the cursor.
+            if self.state.model_params.system_prompt.is_none()
+                && sys_input.read(cx).value().trim().is_empty()
+                && sys_input.read(cx).focus_handle(cx).is_focused(window)
+            {
+                return;
+            }
             let sys_prompt = self
                 .state
                 .model_params
@@ -2813,21 +2935,9 @@ impl ShaleRootView {
             }
         };
         let max_tokens_raw = inputs.max_tokens.read(cx).value().trim().to_owned();
-        let max_tokens = if max_tokens_raw.is_empty() {
-            None
-        } else {
-            match max_tokens_raw.parse::<u32>().ok().filter(|v| *v > 0) {
-                Some(v) => Some(v),
-                None => {
-                    self.state.push_notification(
-                        NotificationLevel::Warning,
-                        "Invalid max tokens",
-                        "Max tokens must be a positive integer (or leave blank).",
-                    );
-                    cx.notify();
-                    return;
-                }
-            }
+        let Some(max_tokens) = parse_max_tokens(&max_tokens_raw) else {
+            self.warn_invalid_max_tokens(cx);
+            return;
         };
         let prompt = inputs.prompt.read(cx).value().trim().to_owned();
 
@@ -2897,6 +3007,8 @@ impl ShaleRootView {
             self.sync_model_param_widgets(window, cx);
             sys_input.update(cx, |s, cx| s.focus(window, cx));
         } else {
+            self.sync_system_prompt_from_editor(cx);
+            self.send_preference_changes();
             self.state.inspector_system_prompt_open = false;
         }
         cx.notify();
@@ -2913,9 +3025,11 @@ impl ShaleRootView {
             .active_preset()
             .map(|p| p.system_prompt.clone())
             .filter(|s| !s.trim().is_empty());
-        self.state.model_params.system_prompt = preset_prompt;
+        self.change_preference(
+            shale_core::PreferenceChange::SystemPrompt(preset_prompt),
+            cx,
+        );
         self.sync_model_param_widgets(window, cx);
-        self.persist_preferences();
         self.state.push_notification(
             NotificationLevel::Info,
             "System prompt reset",
@@ -5793,18 +5907,8 @@ impl ShaleRootView {
                 self.apply_quick_ask_edit(live);
             }
         }
-        if self.state.inspector_system_prompt_open
-            && let Some(sys_input) = &self.inspector_system_prompt_input
-        {
-            let live_sys = sys_input.read(cx).value();
-            let desired = if live_sys.trim().is_empty() {
-                None
-            } else {
-                Some(live_sys.to_string())
-            };
-            if self.state.model_params.system_prompt != desired {
-                self.state.model_params.system_prompt = desired;
-            }
+        if self.state.inspector_system_prompt_open {
+            self.sync_system_prompt_from_editor(cx);
         }
         // Sync slash menu visibility when composer value changes programmatically (e.g. tests)
         if self.state.mode == AppMode::Chat {

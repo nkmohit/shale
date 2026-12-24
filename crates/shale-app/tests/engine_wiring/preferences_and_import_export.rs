@@ -1,5 +1,7 @@
 use super::*;
 
+use shale_core::PreferenceChange;
+
 #[tokio::test]
 async fn preferences_roundtrip_across_restart_and_full_folder_preset_crud() {
     let dir = tempdir().unwrap();
@@ -1711,4 +1713,134 @@ async fn database_backup_and_prepared_restore_from_settings_305() {
     notification(&mut rx, "Restore Cancelled").await;
     assert!(!shale_store::cancel_pending_restore(&db_path).unwrap());
     assert!(store.conversation_exists(later.id).unwrap());
+}
+
+/// Two windows save from what each of them last saw. A change to one setting must keep what
+/// the other window saved in the meantime, reach both windows, and survive a restart.
+#[tokio::test]
+async fn one_changed_preference_keeps_newer_settings_of_another_window_573_575() {
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let runtime = tokio::runtime::Handle::current();
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &runtime,
+        Arc::clone(&store),
+        secrets.clone(),
+        base_test_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+    let mut other_window = handle.subscribe();
+
+    handle
+        .send(AppCommand::SavePreferences {
+            preferences: AppPreferences {
+                active_theme_name: "Tokyo Night".into(),
+                keep_in_tray: true,
+                ..AppPreferences::default()
+            },
+        })
+        .unwrap();
+    let prompt = Some("Answer in French.".to_owned());
+    for change in [
+        PreferenceChange::SystemPrompt(prompt.clone()),
+        PreferenceChange::MaxTokens(Some(2048)),
+        PreferenceChange::ShowTimestamps(false),
+    ] {
+        handle
+            .send(AppCommand::ChangePreference { change })
+            .unwrap();
+    }
+
+    let is_final = |prefs: &AppPreferences| !prefs.show_timestamps;
+    let shown = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::PreferencesLoaded { preferences } if is_final(&preferences) => Some(preferences),
+        _ => None,
+    })
+    .await;
+    assert_eq!(shown.active_theme_name, "Tokyo Night");
+    assert_eq!(shown.model_params.system_prompt, prompt);
+    assert_eq!(shown.model_params.max_tokens, Some(2048));
+    assert!(shown.keep_in_tray);
+
+    let shown_in_other_window = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let CoreEvent::PreferencesLoaded { preferences } = other_window.recv().await.unwrap()
+                && is_final(&preferences)
+            {
+                break preferences;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(shown_in_other_window, shown);
+    handle.shutdown_and_wait().await;
+
+    let (_handle, mut rx) = ShaleEngine::spawn_on(&runtime, store, secrets, base_test_config());
+    assert_eq!(wait_bootstrap(&mut rx).await, shown);
+}
+
+/// The window that sent a change has to learn that it was not saved. Otherwise it would hold
+/// on to its value and write it over a newer one from another window.
+#[tokio::test]
+async fn preference_change_that_cannot_be_saved_is_reported_and_changes_nothing() {
+    let dir = tempdir().unwrap();
+    let db_path = dir.path().join("settings.db");
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open(&db_path, secrets.clone()).unwrap());
+    let stored = AppPreferences {
+        active_theme_name: "Tokyo Night".into(),
+        ..AppPreferences::default()
+    };
+    store
+        .set_setting_json("ui.preferences.v1", &stored)
+        .unwrap();
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        Arc::clone(&store),
+        secrets,
+        base_test_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+
+    let database = rusqlite::Connection::open(&db_path).unwrap();
+    database
+        .execute_batch(
+            "CREATE TRIGGER refuse_insert BEFORE INSERT ON app_settings
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END;
+             CREATE TRIGGER refuse_update BEFORE UPDATE ON app_settings
+             BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+        )
+        .unwrap();
+    let change = PreferenceChange::Temperature(Some(1.5));
+    handle
+        .send(AppCommand::ChangePreference {
+            change: change.clone(),
+        })
+        .unwrap();
+    let failed = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::PreferenceChangeFailed { change } => Some(change),
+        _ => None,
+    })
+    .await;
+    assert_eq!(failed, change);
+    handle.shutdown_and_wait().await;
+
+    // The last write during shutdown must not replace settings that it cannot read.
+    database
+        .execute_batch(
+            "DROP TRIGGER refuse_insert; DROP TRIGGER refuse_update;
+             ALTER TABLE app_settings RENAME TO hidden_settings;",
+        )
+        .unwrap();
+    assert!(shale_app::save_preference_changes_after_shutdown(&store, &[change]).is_err());
+    database
+        .execute_batch("ALTER TABLE hidden_settings RENAME TO app_settings;")
+        .unwrap();
+    assert_eq!(
+        store
+            .get_setting_json::<AppPreferences>("ui.preferences.v1")
+            .unwrap(),
+        Some(stored)
+    );
 }

@@ -387,11 +387,11 @@ impl PreparedApp {
         #[cfg(target_os = "macos")]
         shale_ui::register_app_menus(cx);
 
-        install_quit_hooks(cx, &self.shutdown);
-        #[cfg(unix)]
-        quit_on_termination_signal(cx, &self.shutdown, self.termination_signal);
-
         let hotkey_router = HotkeyWindowRouter::default();
+
+        install_quit_hooks(cx, &self.shutdown, &hotkey_router);
+        #[cfg(unix)]
+        quit_on_termination_signal(cx, &self.shutdown, &hotkey_router, self.termination_signal);
 
         // Open the primary window before queueing the other tasks, so that they never delay
         // the first rendered frame.

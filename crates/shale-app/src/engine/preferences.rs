@@ -122,12 +122,13 @@ fn unreadable_fields_message(fields: &[String]) -> String {
 /// Starts from the stored row, so that no outdated copy can bring back an older value or a
 /// withdrawn tool grant. When the row cannot be read, nothing is saved and the user is told.
 /// After a failed edit, the windows are shown the stored preferences again.
+/// Returns whether the edit was saved.
 /// Must run on [`LaneKey::Preferences`], which keeps other writers out between the read and
 /// the write.
 pub(super) async fn edit_stored_preferences(
     state: &Arc<EngineState>,
     edit: impl FnOnce(&mut AppPreferences),
-) {
+) -> bool {
     let stored = if ensure_preferences_loaded(state).await {
         read_preferences_or_report(state).await
     } else {
@@ -140,13 +141,15 @@ pub(super) async fn edit_stored_preferences(
         state.emit(CoreEvent::PreferencesNotSaved);
         notify_not_saved_after_failed_read(state);
         state.show_last_known_preferences();
-        return;
+        return false;
     };
     state.use_saved_always_allow(&mut preferences);
     edit(&mut preferences);
-    if !handle_save_preferences(state, preferences).await {
+    let saved = handle_save_preferences(state, preferences).await;
+    if !saved {
         state.show_last_known_preferences();
     }
+    saved
 }
 
 /// Saves what the user changed in a window that has not received the stored preferences yet:
@@ -161,6 +164,28 @@ pub(super) async fn handle_save_preference_changes(
         }
     })
     .await;
+}
+
+/// Applies `changes`, oldest first, to the stored preferences once the engine has stopped.
+///
+/// For edits made so shortly before quitting that the engine could not save them any more.
+/// Every other setting keeps its stored value. When the stored preferences cannot be read,
+/// nothing is saved, because the rest would be replaced by defaults.
+pub fn save_preference_changes_after_shutdown(
+    store: &Store,
+    changes: &[shale_core::PreferenceChange],
+) -> StoreResult<()> {
+    if changes.is_empty() {
+        return Ok(());
+    }
+    let mut preferences = read_preferences(store)?
+        .map(|decoded| decoded.preferences)
+        .unwrap_or_default();
+    for change in changes {
+        change.apply_to(&mut preferences);
+    }
+    preferences.sanitize();
+    write_preferences(store, &preferences)
 }
 
 /// Answers a full snapshot that was sent before the stored preferences were loaded. It holds

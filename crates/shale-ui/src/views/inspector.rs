@@ -94,7 +94,7 @@ impl ShaleRootView {
         let sec_gap = if compact { px(4.) } else { px(6.) };
 
         let temp = self.state.model_params.temperature.unwrap_or(0.7);
-        let top_p = self.state.model_params.top_p.unwrap_or(0.95);
+        let top_p = self.state.model_params.top_p;
         let effort = self.state.model_params.reasoning_effort;
         let system_prompt = self
             .state
@@ -238,14 +238,40 @@ impl ShaleRootView {
                                     .child("Top-p"),
                             )
                             .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .font_family(mono.clone())
-                                    .font_features(tabular_mono_features())
-                                    .text_color(p.foreground)
-                                    .whitespace_nowrap()
-                                    .child(format!("{top_p:.2}")),
+                                h_flex()
+                                    .items_center()
+                                    .gap(px(6.))
+                                    .when(top_p.is_some(), |this| {
+                                        this.child(
+                                            Button::new("inspector-top-p-off")
+                                                .ghost()
+                                                .xsmall()
+                                                .label("Turn off")
+                                                .accessibility_label("Turn off top-p")
+                                                .on_click(cx.listener(|this, _, window, cx| {
+                                                    this.change_preference(
+                                                        shale_core::PreferenceChange::TopP(None),
+                                                        cx,
+                                                    );
+                                                    this.sync_model_param_widgets(window, cx);
+                                                })),
+                                        )
+                                    })
+                                    .child(
+                                        div()
+                                            .id("inspector-top-p-value")
+                                            .test_support()
+                                            .text_size(px(11.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .font_family(mono.clone())
+                                            .font_features(tabular_mono_features())
+                                            .text_color(p.foreground)
+                                            .whitespace_nowrap()
+                                            .child(top_p.map_or_else(
+                                                || "Off".to_owned(),
+                                                |value| format!("{value:.2}"),
+                                            )),
+                                    ),
                             ),
                     )
                     .child(
@@ -265,7 +291,7 @@ impl ShaleRootView {
                             .child("Max tokens"),
                     )
                     .child(
-                        div().w(px(90.)).child(
+                        div().w(px(150.)).child(
                             Input::new(self.max_tokens_input())
                                 .id("inspector-max-tokens")
                                 .small()

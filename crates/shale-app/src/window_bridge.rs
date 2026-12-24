@@ -685,7 +685,7 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
                 res = done_rx.recv() => res.is_some(),
             };
             if completed {
-                bench_shutdown.begin_shutdown();
+                bench_shutdown.begin_shutdown(Vec::new());
                 cx.update(|cx| cx.quit());
             }
         })
@@ -702,7 +702,7 @@ pub(crate) fn spawn_primary_window_bridge(cx: &mut gpui::App, cfg: PrimaryWindow
                     rss_coordinator.remove_slots(&[slot]);
                 }
                 tracing::error!(error = %err, "failed to open Shale window");
-                shutdown.begin_shutdown();
+                shutdown.begin_shutdown(Vec::new());
                 cx.update(|cx| cx.quit());
                 return;
             }
