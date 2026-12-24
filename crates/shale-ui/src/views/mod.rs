@@ -8225,8 +8225,7 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let may_cost_money = self.state.may_cost_money(&command);
-        if !self.state.requires_over_budget_confirm(may_cost_money) {
+        if !self.state.command_requires_over_budget_confirm(&command) {
             self.state.pending_paid_command = None;
             self.dispatch_paid_command(command, cx);
             return;
