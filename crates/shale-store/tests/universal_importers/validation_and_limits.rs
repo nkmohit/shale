@@ -1,6 +1,7 @@
 use std::sync::atomic::AtomicBool;
 
 use shale_store::MAX_IMPORT_BYTES;
+use shale_store::import_chatgpt::{MAX_CONVERSATION_JSON_VALUES, MAX_CONVERSATION_TEXT_BYTES};
 
 use super::*;
 
@@ -487,7 +488,17 @@ fn chatgpt_path_keeps_conversations_committed_before_a_truncated_tail() {
             |report| last_progress = Some(report.conversations_imported),
         )
         .unwrap_err();
-    assert!(matches!(err, StoreError::Import(msg) if msg.contains("invalid conversations JSON")));
+    assert!(
+        err.to_string()
+            .contains("30 conversations imported before the error were kept")
+    );
+    let StoreError::ImportInterrupted { source, report } = err else {
+        panic!("the error must say what was kept: {err}");
+    };
+    assert!(
+        matches!(*source, StoreError::Import(msg) if msg.contains("invalid conversations JSON"))
+    );
+    assert_eq!(report.conversations_imported, 30);
     assert_eq!(last_progress, Some(30));
     assert_eq!(store.list_conversations().unwrap().len(), 30);
 }
@@ -549,4 +560,103 @@ fn chatgpt_path_with_tightened_limits_stays_bounded_and_atomic() {
     });
     assert!(matches!(err, StoreError::Import(msg) if msg.contains("exceeds maximum")));
     assert!(store.list_conversations().unwrap().is_empty());
+}
+
+#[test]
+fn chatgpt_path_skips_oversized_conversations_by_name_and_imports_the_rest() {
+    let store = mem_store();
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("conversations.json");
+    let entry = |index: usize| chatgpt_conversation(index).to_string();
+    // More text than the limit, more values than the limit, and more JSON than is ever
+    // kept in memory.
+    let mut too_much_text = chatgpt_conversation(1);
+    too_much_text["padding"] = json!("x".repeat(MAX_CONVERSATION_TEXT_BYTES + 1));
+    let mut too_many_values = chatgpt_conversation(2);
+    too_many_values["padding"] = json!(vec![0; MAX_CONVERSATION_JSON_VALUES]);
+    let too_long = format!(
+        "{{\"title\": \"]}}\\\"\", \"padding\": \"{}\"}}",
+        "x".repeat(MAX_IMPORT_BYTES)
+    );
+    let body = format!(
+        "[{},\n{too_much_text},{too_many_values},{too_long} , {}]",
+        entry(0),
+        entry(4)
+    );
+    std::fs::write(&path, body).unwrap();
+
+    let import = || {
+        store
+            .import_auto_path(&path, ImportOptions::default())
+            .unwrap()
+    };
+    let report = import();
+    assert_eq!((report.conversations_imported, report.skipped), (2, 3));
+    assert_eq!(report.warnings.len(), 3, "{:?}", report.warnings);
+    assert!(report.warnings[0].starts_with("skipped entry 2 of the file (\"Streamed #1\")"));
+    assert!(report.warnings[1].starts_with("skipped entry 3 of the file (\"Streamed #2\")"));
+    assert!(report.warnings[2].starts_with("skipped entry 4 of the file: "));
+
+    // Running it again reaches the end as well, and adds nothing.
+    let again = import();
+    assert_eq!((again.conversations_imported, again.skipped), (0, 5));
+    assert_eq!(again.warnings[0], "skipped 2 chats already in Shale");
+    assert_eq!(store.count_messages().unwrap(), 2);
+}
+
+#[test]
+fn crafted_chatgpt_conversation_cannot_multiply_its_text_or_take_quadratic_time() {
+    let node = |parent: &str, role: &str, content: serde_json::Value| {
+        json!({ "parent": parent, "children": [], "message": {
+            "author": { "role": role }, "create_time": 1_700_000_000.0, "content": content
+        }})
+    };
+    let text = |text: &str| json!({ "content_type": "text", "parts": [text] });
+    let conversation = |id: &str, mapping: serde_json::Map<String, serde_json::Value>| {
+        json!({
+            "conversation_id": id,
+            "default_model_slug": "m".repeat(1 << 20),
+            "mapping": mapping
+        })
+    };
+
+    // 1,000 replies below 1 MiB of thoughts would store 1 GiB of reasoning.
+    let mut repeated = serde_json::Map::new();
+    let thoughts = json!({
+        "content_type": "thoughts", "thoughts": [{ "content": "t".repeat(1 << 20) }]
+    });
+    repeated.insert("thoughts".into(), node("", "assistant", thoughts));
+    for i in 0..1000 {
+        repeated.insert(
+            format!("reply{i}"),
+            node("thoughts", "assistant", text("a")),
+        );
+    }
+    // Searching the rest again for each of these markers would take many minutes.
+    let mut unclosed = serde_json::Map::new();
+    let markers = format!("a{}", "\u{E200}".repeat(2 << 20));
+    unclosed.insert("reply".into(), node("", "assistant", text(&markers)));
+
+    let store = mem_store();
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("conversations.json");
+    let body = json!([
+        chatgpt_conversation(0),
+        conversation("repeated", repeated),
+        conversation("unclosed", unclosed)
+    ]);
+    std::fs::write(&path, body.to_string()).unwrap();
+    let report = store
+        .import_auto_path(&path, ImportOptions::default())
+        .unwrap();
+    assert_eq!((report.conversations_imported, report.skipped), (2, 1));
+    assert!(report.warnings[0].contains("bytes of reasoning"));
+    let conversations = store.list_conversations().unwrap();
+    let unclosed = conversations
+        .iter()
+        .find(|c| c.title == "Untitled")
+        .unwrap();
+    let tree = store.load_tree(unclosed.id).unwrap();
+    let reply = tree.all_messages().next().unwrap();
+    assert_eq!((reply.content.as_str(), &reply.model_id), ("a", &None));
 }

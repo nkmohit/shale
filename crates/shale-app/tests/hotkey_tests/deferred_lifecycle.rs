@@ -293,3 +293,186 @@ fn deferred_hotkey_daemon_pending_inline_startup_runs_on_caller_thread_and_cance
     assert_eq!(*stop_tid.lock().unwrap(), Some(caller_tid));
     assert!(pending_live.is_stopped());
 }
+
+fn portal_missing() -> BackendAvailability {
+    BackendAvailability::Unavailable {
+        reason: "portal is not running".to_owned(),
+        fallback_instructions: "start the portal".to_owned(),
+    }
+}
+
+/// Sends `command` through the request channel and serves it on this thread.
+fn serve_request(daemon: &DeferredHotkeyDaemon, command: HotkeyCommand) -> HotkeyReply {
+    let (requests, mut rx) = HotkeyRequestSender::channel();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .build()
+        .expect("test runtime");
+    let (reply, ()) = runtime.block_on(async {
+        tokio::join!(requests.request(command), async {
+            daemon.handle_request(rx.recv().await.expect("queued request"));
+        })
+    });
+    reply.expect("daemon must reply")
+}
+
+fn serve_command(
+    daemon: &DeferredHotkeyDaemon,
+    command: HotkeyCommand,
+) -> shale_core::GlobalHotkeyStatus {
+    serve_request(daemon, command).status
+}
+
+fn rebind_command(shortcut: &str) -> HotkeyCommand {
+    HotkeyCommand::RebindQuickAsk {
+        shortcut: shortcut.to_owned(),
+    }
+}
+
+#[test]
+fn deferred_hotkey_refresh_retries_configured_shortcut_after_conflict_clears() {
+    let shortcut = parse_shortcut("Ctrl+Alt+K").expect("shortcut");
+    let (backend, controller) = MockHotkeyBackend::new(Platform::Linux);
+    controller.inject_external_conflict(shortcut, "other-app");
+
+    let (daemon, _rx) = DeferredHotkeyDaemon::pending_with_shortcut("Ctrl+Alt+K");
+    // Before startup a request is answered immediately instead of deadlocking.
+    let status = serve_command(&daemon, HotkeyCommand::RefreshStatus);
+    assert_eq!(status.state, shale_core::GlobalHotkeyState::Inactive);
+
+    daemon.start_inline_with_factory(move || Box::new(backend));
+    assert!(controller.active_bindings().is_empty());
+    let status = serve_command(&daemon, HotkeyCommand::RefreshStatus);
+    assert_eq!(status.state, shale_core::GlobalHotkeyState::Error);
+
+    controller.clear_external_conflict(shortcut);
+    let status = serve_command(&daemon, HotkeyCommand::RefreshStatus);
+    assert_eq!(status.state, shale_core::GlobalHotkeyState::Active);
+    assert_eq!(status.shortcut, "Ctrl+Alt+K");
+
+    // A rebind that fails keeps the previous working shortcut registered.
+    let taken = parse_shortcut("Ctrl+Alt+J").expect("shortcut");
+    controller.inject_external_conflict(taken, "other-app");
+    let status = serve_command(&daemon, rebind_command("Ctrl+Alt+J"));
+    assert_eq!(status.state, shale_core::GlobalHotkeyState::Error);
+    assert!(controller.simulate_shortcut_press(shortcut, None));
+
+    assert_eq!(daemon.shutdown_and_wait(Duration::from_secs(2)), Ok(true));
+    let status = serve_command(&daemon, HotkeyCommand::RefreshStatus);
+    assert_eq!(status.state, shale_core::GlobalHotkeyState::Inactive);
+}
+
+#[test]
+fn deferred_hotkey_invalid_saved_shortcut_falls_back_to_default() {
+    let (backend, controller) = MockHotkeyBackend::new(Platform::Linux);
+    let (daemon, _rx) = DeferredHotkeyDaemon::pending_with_shortcut("not a shortcut");
+    daemon.start_inline_with_factory(move || Box::new(backend));
+    assert!(controller.simulate_shortcut_press(GlobalShortcut::default_quick_ask(), None));
+}
+
+#[test]
+fn deferred_hotkey_shutdown_during_slow_rebind_does_not_block_and_unregisters() {
+    let (backend, controller, entered_rx, release_tx) = GatedRegisterBackend::new(Platform::Linux);
+    // The backend is unavailable at startup and nothing registers, so the rebind below is
+    // the first (gated) backend registration.
+    controller.set_availability(portal_missing());
+    let (daemon, _rx) = DeferredHotkeyDaemon::pending();
+    daemon.start_inline_with_factory(move || Box::new(backend));
+    assert!(daemon.is_ready());
+    controller.set_availability(BackendAvailability::Available);
+
+    let worker_daemon = Arc::clone(&daemon);
+    let worker = std::thread::spawn(move || {
+        serve_command(
+            &worker_daemon,
+            HotkeyCommand::RebindQuickAsk {
+                shortcut: "Ctrl+Alt+K".to_owned(),
+            },
+        )
+    });
+    entered_rx
+        .recv_timeout(Duration::from_secs(5))
+        .expect("rebind should reach backend.register()");
+
+    // Returns although the backend is still stalled inside the rebind.
+    assert_eq!(daemon.request_shutdown(), Ok(()));
+    assert!(!daemon.is_stopped());
+
+    release_tx.send(()).expect("release slow register");
+    worker.join().expect("rebind worker");
+    assert!(daemon.wait_shutdown(Duration::from_secs(5)));
+    assert!(controller.active_bindings().is_empty());
+    // One stop resets the degraded backend before the new probe, one is the shutdown.
+    assert_eq!(controller.stopped_count(), 2);
+}
+
+#[test]
+fn deferred_hotkey_rejected_rebind_is_not_accepted_or_retried() {
+    let previous = parse_shortcut("Ctrl+Alt+K").expect("shortcut");
+    let taken = parse_shortcut("Ctrl+Alt+J").expect("shortcut");
+    let (backend, controller) = MockHotkeyBackend::new(Platform::Linux);
+    controller.inject_external_conflict(taken, "other-app");
+    let (daemon, _rx) = DeferredHotkeyDaemon::pending();
+    daemon.start_inline_with_factory(move || Box::new(backend));
+
+    assert!(serve_request(&daemon, rebind_command("Ctrl+Alt+K")).accepted_rebind);
+
+    // Held by another application, and reserved by Linux.
+    for rejected in ["Ctrl+Alt+J", "Ctrl+Alt+F5"] {
+        let reply = serve_request(&daemon, rebind_command(rejected));
+        assert!(!reply.accepted_rebind, "{rejected}");
+        assert_eq!(reply.status.state, shale_core::GlobalHotkeyState::Error);
+        assert!(controller.simulate_shortcut_press(previous, None));
+    }
+
+    // A refresh keeps the accepted shortcut, even once the rejected one is free.
+    controller.clear_external_conflict(taken);
+    let reply = serve_request(&daemon, HotkeyCommand::RefreshStatus);
+    assert_eq!(reply.status.state, shale_core::GlobalHotkeyState::Active);
+    assert_eq!(reply.status.shortcut, "Ctrl+Alt+K");
+    assert!(!reply.accepted_rebind);
+    assert!(controller.simulate_shortcut_press(previous, None));
+}
+
+#[test]
+fn deferred_hotkey_unregistrable_saved_shortcut_falls_back_to_default() {
+    let (backend, controller) = MockHotkeyBackend::new(Platform::Linux);
+    let (daemon, mut rx) = DeferredHotkeyDaemon::pending_with_shortcut("Ctrl+Alt+F5");
+    daemon.start_inline_with_factory(move || Box::new(backend));
+
+    // The user is told, and the default works.
+    assert!(matches!(
+        rx.try_recv(),
+        Ok(HotkeyEvent::RegistrationFailed { .. })
+    ));
+    assert!(controller.simulate_shortcut_press(GlobalShortcut::default_quick_ask(), None));
+    let status = serve_command(&daemon, HotkeyCommand::RefreshStatus);
+    assert_eq!(status.state, shale_core::GlobalHotkeyState::Active);
+}
+
+#[test]
+fn deferred_hotkey_refresh_probes_a_degraded_backend_again() {
+    let (backend, controller) = MockHotkeyBackend::new(Platform::Linux);
+    controller.set_availability(portal_missing());
+    let (daemon, _rx) = DeferredHotkeyDaemon::pending_with_shortcut("Ctrl+Alt+K");
+    daemon.start_inline_with_factory(move || Box::new(backend));
+
+    let status = serve_command(&daemon, HotkeyCommand::RefreshStatus);
+    assert_eq!(status.state, shale_core::GlobalHotkeyState::Degraded);
+
+    // Nothing can be bound yet, so a valid choice is kept for later and a reserved one is not.
+    let reply = serve_request(&daemon, rebind_command("Ctrl+Alt+J"));
+    assert!(reply.accepted_rebind);
+    assert_eq!(reply.status.state, shale_core::GlobalHotkeyState::Degraded);
+    assert!(!serve_request(&daemon, rebind_command("Ctrl+Alt+F5")).accepted_rebind);
+
+    // The portal starts after Shale.
+    controller.set_availability(BackendAvailability::Available);
+    let status = serve_command(&daemon, HotkeyCommand::RefreshStatus);
+    assert_eq!(status.state, shale_core::GlobalHotkeyState::Active);
+    assert_eq!(status.shortcut, "Ctrl+Alt+J");
+    assert!(controller.simulate_shortcut_press(parse_shortcut("Ctrl+Alt+J").unwrap(), None));
+    assert!(matches!(
+        daemon.try_outcome(),
+        Some(DaemonStartOutcome::Active { .. })
+    ));
+}

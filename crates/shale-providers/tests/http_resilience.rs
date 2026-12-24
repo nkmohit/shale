@@ -630,3 +630,119 @@ async fn stream_chat_propagates_sse_eof_max_event_bytes_error() {
         "expected Protocol SSE size-limit error, got {err:?}"
     );
 }
+
+/// Accepts connections and reads requests, but never writes a byte back.
+/// Counts connections so tests can prove that an expired deadline is not retried.
+async fn spawn_silent_server() -> (String, Arc<AtomicUsize>) {
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind loopback listener");
+    let addr = listener.local_addr().expect("local_addr");
+    let accepted = Arc::new(AtomicUsize::new(0));
+    let counter = Arc::clone(&accepted);
+    tokio::spawn(async move {
+        while let Ok((mut sock, _)) = listener.accept().await {
+            counter.fetch_add(1, Ordering::SeqCst);
+            tokio::spawn(async move {
+                let mut buf = [0u8; 2048];
+                while matches!(sock.read(&mut buf).await, Ok(n) if n > 0) {}
+            });
+        }
+    });
+    (format!("http://{addr}"), accepted)
+}
+
+#[tokio::test]
+async fn server_that_never_sends_headers_fails_at_the_header_deadline() {
+    for kind in [
+        ProviderKind::OpenAi,
+        ProviderKind::LmStudio,
+        ProviderKind::Anthropic,
+        ProviderKind::Google,
+    ] {
+        let (base_url, accepted) = spawn_silent_server().await;
+        let mut cfg = ProviderConfig::for_kind(kind);
+        cfg.base_url = base_url;
+        let provider =
+            build_provider(&cfg, Some(SecretKey::new("sk-test-silent"))).expect("build provider");
+        let req = sample_chat_req().with_response_header_timeout(Duration::from_secs(1));
+
+        let result = tokio::time::timeout(
+            Duration::from_secs(20),
+            provider.stream_chat(req, CancellationToken::new()),
+        )
+        .await
+        .unwrap_or_else(|_| panic!("{kind:?}: request ignored its header deadline"));
+
+        let Err(ProviderError::Network(message)) = result else {
+            panic!("{kind:?}: a silent server must fail with a network error");
+        };
+        assert!(
+            message.contains("no response headers within 1s"),
+            "{kind:?}: {message}"
+        );
+        assert!(
+            message.contains("\"Wait for a model server to respond\" in Settings → General"),
+            "{kind:?}: the error must say where to raise the limit: {message}"
+        );
+        assert_eq!(accepted.load(Ordering::SeqCst), 1, "{kind:?}: retried");
+    }
+}
+
+#[tokio::test]
+async fn cancel_while_waiting_for_headers_wins_over_the_deadline() {
+    let (base_url, _accepted) = spawn_silent_server().await;
+    let provider = build_provider(
+        &provider_cfg(base_url),
+        Some(SecretKey::new("sk-test-silent")),
+    )
+    .expect("build provider");
+    let cancel = CancellationToken::new();
+    let trigger = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        trigger.cancel();
+    });
+
+    let result = tokio::time::timeout(
+        Duration::from_secs(20),
+        provider.stream_chat(sample_chat_req(), cancel),
+    )
+    .await
+    .expect("cancel must end the wait for headers");
+    assert!(matches!(result, Err(ProviderError::Cancelled)));
+}
+
+#[tokio::test]
+async fn header_deadline_does_not_limit_the_response_body() {
+    // Headers arrive at once; the body takes longer than the header deadline.
+    let app = Router::new().route(
+        "/chat/completions",
+        post(|| async {
+            let body = futures::stream::once(async {
+                tokio::time::sleep(Duration::from_millis(1500)).await;
+                Ok::<Bytes, std::io::Error>(Bytes::from_static(
+                    b"data: {\"choices\":[{\"delta\":{\"content\":\"slow\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                ))
+            });
+            Response::builder()
+                .header("content-type", "text/event-stream")
+                .body(Body::from_stream(body))
+                .expect("sse response")
+        }),
+    );
+    let provider = build_provider(
+        &provider_cfg(spawn_mock(app).await),
+        Some(SecretKey::new("sk-test-slow-body")),
+    )
+    .expect("build provider");
+
+    let stream = provider
+        .stream_chat(
+            sample_chat_req().with_response_header_timeout(Duration::from_secs(1)),
+            CancellationToken::new(),
+        )
+        .await
+        .expect("headers arrive before the deadline");
+    assert_eq!(drain_text(stream).await.expect("stream text"), "slow");
+}
