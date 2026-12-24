@@ -1385,6 +1385,13 @@ pub fn format_number(n: u64) -> String {
     out
 }
 
+/// Formats a count with its noun, such as `1 request` or `1,500 tokens`.
+#[must_use]
+pub(crate) fn format_count(n: u64, noun: &str) -> String {
+    let plural = if n == 1 { "" } else { "s" };
+    format!("{} {noun}{plural}", format_number(n))
+}
+
 /// Formats USD currency concisely (`$4.82`, `$0.0041`, `$0.00`).
 #[must_use]
 pub fn format_usd(cost: f64) -> String {

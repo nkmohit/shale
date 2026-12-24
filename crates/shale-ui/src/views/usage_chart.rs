@@ -14,7 +14,7 @@ use gpui_kit::{
 use shale_core::usage_by_day::{ChartStep, CostKnowledge, UsageBucket, UsageChart, UsageTotals};
 use shale_core::{AppCommand, CostPeriod};
 
-use crate::theme::{ShalePalette, format_cost, format_number, tabular_mono_features};
+use crate::theme::{ShalePalette, format_cost, format_count, format_number, tabular_mono_features};
 use crate::views::ShaleRootView;
 
 /// One bar, with its texts made once per frame because the chart reads them several times.
@@ -30,8 +30,8 @@ struct UsageBar {
 impl UsageBar {
     fn new(step: ChartStep, bucket: &UsageBucket) -> Self {
         Self {
-            label: step.axis_label(bucket.start).into(),
-            title: step.full_label(bucket.start).into(),
+            label: bucket.axis_label(step).into(),
+            title: bucket.full_label(step).into(),
             cost_text: cost_text(&bucket.totals).into(),
             cost_usd: bucket.totals.cost_usd,
             has_usage: bucket.totals.request_count > 0,
@@ -54,10 +54,10 @@ fn spoken_cost(totals: &UsageTotals) -> String {
         CostKnowledge::Known => cost_text(totals),
         CostKnowledge::Unknown => "unknown cost".to_owned(),
         CostKnowledge::AtLeast => format!(
-            "at least {}, with unknown cost for {} of {} requests",
+            "at least {}, with unknown cost for {} of {}",
             crate::theme::format_usd(totals.cost_usd),
             format_number(totals.unpriced_requests),
-            format_number(totals.request_count),
+            format_count(totals.request_count, "request"),
         ),
     }
 }
@@ -69,12 +69,12 @@ fn chart_summary(chart: &UsageChart) -> String {
         total.add(&bucket.totals);
     }
     let step = chart.step;
-    let range = match (chart.buckets.first(), chart.buckets.last()) {
-        (Some(first), Some(last)) => format!(
-            ", {} to {}",
-            step.full_label(first.start),
-            step.full_label(last.start)
-        ),
+    let mut dated = chart.buckets.iter().filter(|b| !b.later_than_today);
+    let range = match (dated.next(), dated.next_back()) {
+        (Some(first), Some(last)) => {
+            format!(", {} to {}", first.full_label(step), last.full_label(step))
+        }
+        (Some(only), None) => format!(", {}", only.full_label(step)),
         _ => String::new(),
     };
     let highest = chart
@@ -85,7 +85,7 @@ fn chart_summary(chart: &UsageChart) -> String {
         .map(|bucket| {
             format!(
                 " Highest: {}, {}.",
-                step.full_label(bucket.start),
+                bucket.full_label(step),
                 spoken_cost(&bucket.totals)
             )
         })
@@ -105,12 +105,31 @@ fn bucket_sentence(step: ChartStep, bucket: &UsageBucket) -> String {
         .map(|(kind, totals)| format!("{} {}", kind.display_name(), spoken_cost(totals)))
         .collect();
     format!(
-        "{}: {}, {} requests, {} tokens. {}.",
-        step.full_label(bucket.start),
+        "{}: {}, {}, {}. {}.",
+        bucket.full_label(step),
         spoken_cost(&bucket.totals),
-        format_number(bucket.totals.request_count),
-        format_number(bucket.totals.usage.total_tokens()),
+        format_count(bucket.totals.request_count, "request"),
+        format_count(bucket.totals.usage.total_tokens(), "token"),
         providers.join("; "),
+    )
+}
+
+/// Says how many requests are missing from the amounts, and how the chart marks them if it
+/// `has_bars`.
+fn unknown_cost_note(unpriced: u64, has_bars: bool) -> String {
+    let (verb, be, their) = if unpriced == 1 {
+        ("has", "is", "Its bar is")
+    } else {
+        ("have", "are", "Their bars are")
+    };
+    let marks = if has_bars {
+        format!(" {their} striped and marked with a question mark.")
+    } else {
+        String::new()
+    };
+    format!(
+        "{} {verb} no known price and {be} missing from the amounts.{marks}",
+        format_count(unpriced, "request")
     )
 }
 
@@ -128,6 +147,13 @@ const fn range_note(period: CostPeriod) -> &'static str {
 }
 
 impl ShaleRootView {
+    /// Shows `period` on the Usage & Cost page and asks the engine for its figures.
+    pub(super) fn request_cost_period(&mut self, period: CostPeriod, cx: &mut Context<Self>) {
+        self.state.select_cost_period(period);
+        self.emit_command(AppCommand::RequestCostSummary { period });
+        cx.notify();
+    }
+
     pub(super) fn render_usage_over_time(
         &self,
         p: ShalePalette,
@@ -150,9 +176,44 @@ impl ShaleRootView {
             .border_1()
             .border_color(p.border);
 
+        let failure = self.state.usage_failures.contains(&period).then(|| {
+            let message = "The usage of this period could not be read. The log says why.";
+            h_flex()
+                .id("usage-failure")
+                .test_support()
+                .role(gpui_kit::Role::Alert)
+                .aria_label(message)
+                .items_center()
+                .justify_between()
+                .gap(px(10.))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(11.5))
+                        .text_color(p.danger)
+                        .child(message),
+                )
+                .child(
+                    Button::new("usage-retry")
+                        .xsmall()
+                        .outline()
+                        .flex_shrink_0()
+                        .label("Try again")
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.request_cost_period(period, cx);
+                        })),
+                )
+        });
+        let has_failed = failure.is_some();
+        // An older chart stays visible below the message.
+        let card = card.children(failure);
+
         let Some(chart) = self.state.usage_charts.get(&period).map(Arc::clone) else {
             return card
-                .child(note("Adding up daily usage…".into()))
+                .when(!has_failed, |this| {
+                    this.child(note("Adding up daily usage…".into()))
+                })
                 .into_any_element();
         };
         if chart.buckets.iter().all(|b| b.totals.request_count == 0) {
@@ -166,6 +227,7 @@ impl ShaleRootView {
             sum.saturating_add(b.totals.unpriced_requests)
         });
         let summary = chart_summary(&chart);
+        let has_later_usage = chart.buckets.iter().any(|b| b.later_than_today);
         let has_known_spend = chart.buckets.iter().any(|b| b.totals.cost_usd > 0.0);
 
         card.child(
@@ -222,11 +284,14 @@ impl ShaleRootView {
                     .id("usage-unknown-cost-note")
                     .test_support()
                     .aria_label("Requests with unknown cost")
-                    .child(note(format!(
-                        "{} requests have no known price and are missing from the amounts. Their bars are striped and marked with a question mark.",
-                        format_number(unpriced)
-                    ))),
+                    .child(note(unknown_cost_note(unpriced, has_known_spend))),
             )
+        })
+        .when(has_later_usage, |this| {
+            this.child(note(
+                "“Later than today” holds requests made while the clock of this computer was ahead. They count in the totals."
+                    .into(),
+            ))
         })
         .child(note(range_note(period).into()))
         .when(table_open, |this| this.child(render_table(&chart, p, cx)))
@@ -314,46 +379,46 @@ fn render_table(
                             format!("{} {}", kind.display_name(), cost_text(totals))
                         })
                         .collect();
-                    h_flex()
-                        .id(SharedString::from(format!("usage-row-{}", bucket.start)))
+                    let details = format!(
+                        "{}, {} · {}",
+                        format_count(bucket.totals.request_count, "request"),
+                        format_count(bucket.totals.usage.total_tokens(), "token"),
+                        providers.join(", ")
+                    );
+                    let id = if bucket.later_than_today {
+                        "usage-row-later".into()
+                    } else {
+                        SharedString::from(format!("usage-row-{}", bucket.start))
+                    };
+                    // Two lines, because one does not fit in the smallest window.
+                    v_flex()
+                        .id(id)
                         .test_support()
                         .role(gpui_kit::Role::ListItem)
                         .aria_label(bucket_sentence(step, bucket))
+                        .w_full()
                         .py(px(6.))
-                        .gap(px(10.))
+                        .gap(px(2.))
                         .border_t_1()
                         .border_color(p.border_subtle)
                         .text_size(px(12.))
                         .text_color(p.muted_foreground)
                         .child(
-                            div()
-                                .w(px(150.))
-                                .flex_shrink_0()
+                            h_flex()
+                                .w_full()
+                                .justify_between()
+                                .gap(px(10.))
                                 .text_color(p.foreground)
-                                .child(step.full_label(bucket.start)),
+                                .child(div().flex_1().min_w_0().child(bucket.full_label(step)))
+                                .child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .font_family(mono.clone())
+                                        .font_features(tabular_mono_features())
+                                        .child(cost_text(&bucket.totals)),
+                                ),
                         )
-                        .child(
-                            div()
-                                .w(px(80.))
-                                .flex_shrink_0()
-                                .text_right()
-                                .font_family(mono.clone())
-                                .font_features(tabular_mono_features())
-                                .text_color(p.foreground)
-                                .child(cost_text(&bucket.totals)),
-                        )
-                        .child(
-                            div()
-                                .w(px(190.))
-                                .flex_shrink_0()
-                                .text_right()
-                                .child(format!(
-                                    "{} requests, {} tokens",
-                                    format_number(bucket.totals.request_count),
-                                    format_number(bucket.totals.usage.total_tokens())
-                                )),
-                        )
-                        .child(div().flex_1().min_w_0().child(providers.join(", ")))
+                        .child(div().w_full().child(details))
                 }),
         )
 }
@@ -377,6 +442,7 @@ mod tests {
         mixed.add(&totals(2, None));
         let bucket = |day: &str, totals: UsageTotals| UsageBucket {
             start: day.parse().unwrap(),
+            later_than_today: false,
             totals,
             by_provider: vec![(ProviderKind::OpenAi, totals)],
         };
@@ -404,6 +470,28 @@ mod tests {
         assert_eq!(
             UsageBar::new(chart.step, &chart.buckets[1]).cost_text,
             "≥ $2.50"
+        );
+    }
+    #[test]
+    fn notes_and_sentences_use_the_singular_and_mention_bars_only_if_there_are_any() {
+        assert_eq!(
+            unknown_cost_note(1, true),
+            "1 request has no known price and is missing from the amounts. \
+             Its bar is striped and marked with a question mark."
+        );
+        assert_eq!(
+            unknown_cost_note(1_200, false),
+            "1,200 requests have no known price and are missing from the amounts."
+        );
+        let later = UsageBucket {
+            start: "2027-12-24".parse().unwrap(),
+            later_than_today: true,
+            totals: totals(1, Some(2.0)),
+            by_provider: vec![(ProviderKind::OpenAi, totals(1, Some(2.0)))],
+        };
+        assert_eq!(
+            bucket_sentence(ChartStep::Day, &later),
+            "Later than today: $2.00, 1 request, 1,500 tokens. OpenAI $2.00."
         );
     }
 }

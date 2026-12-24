@@ -462,26 +462,6 @@ fn usage_by_day_shows_chart_table_subtotals_and_unknown_cost(cx: &mut TestAppCon
         window.render_frame(cx);
         assert!(window.try_find("usage-model-OpenAI-gpt-4o").is_none());
         assert!(window.try_find("usage-model-Anthropic-unlisted").is_some());
-
-        // An update of the month without its days drops the old chart of the month.
-        view.update(cx, |v, cx| {
-            for event in [
-                CoreEvent::UsageByDayUpdated {
-                    period: CostPeriod::ThisMonth,
-                    usage: usage.clone(),
-                },
-                CoreEvent::CostSummaryUpdated {
-                    period: CostPeriod::Last30Days,
-                    summary: CostSummary::from_daily_rows(&rows),
-                    monthly_summary: Some(CostSummary::default()),
-                },
-            ] {
-                v.apply_core_event(event, window, cx);
-            }
-            let charts = &v.state().usage_charts;
-            assert!(!charts.contains_key(&CostPeriod::ThisMonth));
-            assert!(charts.contains_key(&CostPeriod::Last30Days));
-        });
     })
     .unwrap();
 
@@ -491,4 +471,119 @@ fn usage_by_day_shows_chart_table_subtotals_and_unknown_cost(cx: &mut TestAppCon
             period: CostPeriod::Last30Days
         }
     )));
+}
+
+/// Review of #881: every window has its own period, so one that has no chart must ask for it,
+/// and a failed query must end in a message with a way to try again.
+#[gpui_kit::test]
+fn usage_page_asks_for_a_missing_chart_and_offers_a_retry_after_a_failure(cx: &mut TestAppContext) {
+    use shale_core::usage_by_day::UsageByDay;
+
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Chat;
+    state.settings_tab = SettingsTab::UsageCost;
+    state.usage_charts.clear();
+    let (handle, view, commands) = mount_window(cx, state);
+    let requested = || -> Vec<CostPeriod> {
+        let commands = commands.lock().unwrap();
+        let periods = commands.iter().filter_map(|command| match command {
+            AppCommand::RequestCostSummary { period } => Some(*period),
+            _ => None,
+        });
+        periods.collect()
+    };
+    let days = |period| CoreEvent::UsageByDayUpdated {
+        period,
+        usage: UsageByDay::from_rows(&[], None, "2026-12-24".parse().unwrap()),
+    };
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        macro_rules! apply {
+            ($event:expr) => {
+                view.update(cx, |v, cx| v.apply_core_event($event, window, cx));
+                window.render_frame(cx);
+            };
+        }
+        window.render_frame(cx);
+        assert!(requested().is_empty(), "the page is not open");
+
+        // Opening the page asks once, not on every frame.
+        view.update(cx, |v, cx| {
+            v.state_mut().mode = AppMode::Settings;
+            cx.notify();
+        });
+        window.render_frame(cx);
+        window.render_frame(cx);
+        assert_eq!(requested(), [CostPeriod::Last30Days]);
+
+        // The answer for another window is not the one this window waits for.
+        apply!(days(CostPeriod::Last7Days));
+        assert_eq!(requested().len(), 2);
+
+        apply!(CoreEvent::UsageByDayFailed {
+            period: CostPeriod::Last30Days
+        });
+        assert!(window.try_find("usage-failure").is_some());
+        apply!(days(CostPeriod::Last7Days));
+        assert_eq!(requested().len(), 2, "a failure must not repeat by itself");
+
+        window.click("usage-retry", cx);
+        window.render_frame(cx);
+        assert_eq!(requested().len(), 3);
+        assert!(window.try_find("usage-failure").is_none());
+
+        // The page stays quiet once its chart is there, whatever other windows ask for.
+        apply!(days(CostPeriod::Last30Days));
+        apply!(days(CostPeriod::AllTime));
+        assert_eq!(requested(), [CostPeriod::Last30Days; 3]);
+
+        // Totals of another window's period leave the chart of the month alone.
+        apply!(days(CostPeriod::ThisMonth));
+        apply!(CoreEvent::CostSummaryUpdated {
+            period: CostPeriod::Last7Days,
+            summary: CostSummary::default(),
+            monthly_summary: Some(CostSummary::default()),
+        });
+        let charts = &view.read(cx).state().usage_charts;
+        assert!(charts.contains_key(&CostPeriod::ThisMonth));
+    })
+    .unwrap();
+}
+
+/// Review of #881: in the smallest window, one line had no room for the providers, so their
+/// text broke after every character.
+#[gpui_kit::test]
+fn usage_table_rows_stay_short_in_the_smallest_window(cx: &mut TestAppContext) {
+    use shale_core::usage_by_day::{DailyUsageRow, UsageByDay, UsageTotals};
+
+    let rows: Vec<DailyUsageRow> = [ProviderKind::OpenAi, ProviderKind::Anthropic]
+        .into_iter()
+        .map(|provider_kind| DailyUsageRow {
+            date: "2026-12-24".parse().unwrap(),
+            provider_kind,
+            model_id: "model".into(),
+            totals: UsageTotals::of_requests(2, TokenUsage::default(), Some(2.5)),
+        })
+        .collect();
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::UsageCost;
+    state.sidebar_collapsed = false;
+    state.usage_table_open = true;
+    state.apply_core_event(CoreEvent::UsageByDayUpdated {
+        period: CostPeriod::Last30Days,
+        usage: UsageByDay::from_rows(&rows, None, "2026-12-24".parse().unwrap()),
+    });
+    let (handle, _view, _commands) = mount_window_with_size(
+        cx,
+        state,
+        gpui_kit::size(gpui_kit::px(900.), gpui_kit::px(600.)),
+    );
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let row = window.find("usage-row-2026-12-24").bounds();
+        // Two lines of text, or three if the second one wraps.
+        assert!(row.size.height < gpui_kit::px(80.), "{row:?}");
+    })
+    .unwrap();
 }

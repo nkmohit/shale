@@ -1950,6 +1950,10 @@ pub struct ShaleUiState {
     pub cost_period: CostPeriod,
     /// Spend over time per period, made once per update so that drawing it is cheap.
     pub usage_charts: HashMap<CostPeriod, Arc<UsageChart>>,
+    /// Periods whose latest request failed.
+    pub usage_failures: HashSet<CostPeriod>,
+    /// Period this window asked for and has no answer to yet.
+    awaited_usage_period: Option<CostPeriod>,
     /// Whether the chart's figures are also listed as text.
     pub usage_table_open: bool,
     /// Providers whose model rows are hidden in the Usage & Cost table.
@@ -2122,6 +2126,8 @@ impl Default for ShaleUiState {
             monthly_cost_summary: CostSummary::default(),
             cost_period: CostPeriod::Last30Days,
             usage_charts: HashMap::new(),
+            usage_failures: HashSet::new(),
+            awaited_usage_period: None,
             usage_table_open: false,
             collapsed_usage_providers: HashSet::new(),
             monthly_budget_usd: 25.0,
@@ -3779,11 +3785,6 @@ impl ShaleUiState {
                 if let Some(monthly) = monthly_summary {
                     self.monthly_cost_summary = monthly.clone();
                     self.cost_summaries.insert(CostPeriod::ThisMonth, monthly);
-                    if period != CostPeriod::ThisMonth {
-                        // Its days are not part of this update and would disagree with the
-                        // new total. Selecting the period asks for them again.
-                        self.usage_charts.remove(&CostPeriod::ThisMonth);
-                    }
                 } else if period == CostPeriod::ThisMonth {
                     self.monthly_cost_summary = summary.clone();
                 }
@@ -3794,6 +3795,14 @@ impl ShaleUiState {
             }
             CoreEvent::UsageByDayUpdated { period, usage } => {
                 self.usage_charts.insert(period, Arc::new(usage.chart()));
+                self.usage_failures.remove(&period);
+                // An answer for another window can mean that this window's own was lost
+                // with other skipped events, so it may ask again if its chart is missing.
+                self.awaited_usage_period = None;
+            }
+            CoreEvent::UsageByDayFailed { period } => {
+                self.usage_failures.insert(period);
+                self.awaited_usage_period = None;
             }
             CoreEvent::ThemesImported { themes } => {
                 for theme in themes {
@@ -4677,14 +4686,32 @@ impl ShaleUiState {
 
     /// Selects a Usage & Cost reporting period and switches `cost_summary` to
     /// the latest real database summary cached for that period (or empty until
-    /// the backend responds).
+    /// the backend responds). The caller requests the period from the engine.
     pub fn select_cost_period(&mut self, period: CostPeriod) {
         self.cost_period = period;
+        self.usage_failures.remove(&period);
+        self.awaited_usage_period = Some(period);
         self.cost_summary = self
             .cost_summaries
             .get(&period)
             .cloned()
             .unwrap_or_default();
+    }
+
+    /// Returns the selected period if the Usage & Cost page is open without its chart and
+    /// nobody has asked for it yet, and marks it as requested. Every window has its own
+    /// period, and the engine sends only those that were asked for.
+    pub(crate) fn take_missing_usage_period(&mut self) -> Option<CostPeriod> {
+        let period = self.cost_period;
+        let is_missing = self.mode == AppMode::Settings
+            && self.settings_tab == SettingsTab::UsageCost
+            && !self.usage_charts.contains_key(&period)
+            && !self.usage_failures.contains(&period)
+            && self.awaited_usage_period != Some(period);
+        is_missing.then(|| {
+            self.awaited_usage_period = Some(period);
+            period
+        })
     }
 
     /// Returns the real database cost summary for the currently selected period

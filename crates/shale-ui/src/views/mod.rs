@@ -5856,6 +5856,11 @@ impl Render for ShaleRootView {
                 .into_any_element();
         }
 
+        // Checked here because many paths lead to the page, and an answer can get lost.
+        if let Some(period) = self.state.take_missing_usage_period() {
+            self.emit_command(AppCommand::RequestCostSummary { period });
+        }
+
         let center = match self.state.mode {
             AppMode::Chat => self.render_thread(window, cx).into_any_element(),
             AppMode::Arena => self.render_arena(window, cx).into_any_element(),

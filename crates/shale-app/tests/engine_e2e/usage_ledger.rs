@@ -151,6 +151,7 @@ async fn quick_ask_is_counted_once_even_when_promoted() {
     let mut h = spawn(400.0, 8).await;
     h.handle
         .send(AppCommand::RunQuickAsk {
+            window_id: WindowId::new(),
             request_id: 1,
             prompt: "Explain Pin".into(),
             provider_id: None,
@@ -172,6 +173,7 @@ async fn quick_ask_is_counted_once_even_when_promoted() {
 
     h.handle
         .send(AppCommand::PromoteQuickAsk {
+            window_id: WindowId::new(),
             conversation_id: None,
             prompt: "Explain Pin".into(),
             response: "Pin prevents moves.".into(),
@@ -415,6 +417,7 @@ async fn daily_usage_agrees_with_the_total_and_follows_new_requests() {
 
     h.handle
         .send(AppCommand::RunQuickAsk {
+            window_id: WindowId::new(),
             request_id: 1,
             prompt: "Explain Pin".into(),
             provider_id: None,
@@ -482,4 +485,76 @@ async fn usage_csv_is_private_and_never_replaces_a_file() {
         }
     }
     h.finish().await;
+}
+
+/// Review of #881: windows can wait for different periods at the same time, so no request may
+/// be dropped, and the days of the month come with every total of the month.
+#[tokio::test]
+async fn every_requested_period_gets_its_days() {
+    let mut h = spawn(400.0, 8).await;
+    seed_chat(&h.store);
+    let periods = [
+        CostPeriod::Last7Days,
+        CostPeriod::Last30Days,
+        CostPeriod::AllTime,
+    ];
+    for period in periods {
+        h.handle
+            .send(AppCommand::RequestCostSummary { period })
+            .unwrap();
+    }
+    for expected in periods {
+        for part in [expected, CostPeriod::ThisMonth] {
+            recv_until(&mut h.rx, Duration::from_secs(5), |ev| match ev {
+                CoreEvent::UsageByDayUpdated { period, .. } if period == part => Some(()),
+                _ => None,
+            })
+            .await;
+        }
+    }
+    h.finish().await;
+}
+
+/// Review of #881: a failed query was only logged, so the page waited for its chart forever.
+#[tokio::test]
+async fn failed_usage_query_is_reported_and_a_retry_succeeds() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("usage.db");
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open(&path, secrets.clone()).unwrap());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store,
+        secrets,
+        test_engine_config(),
+    );
+    wait_bootstrap(&mut rx).await;
+
+    let rename = |from: &str, to: &str| {
+        let conn = rusqlite::Connection::open(&path).unwrap();
+        conn.busy_timeout(Duration::from_secs(5)).unwrap();
+        conn.execute_batch(&format!("ALTER TABLE {from} RENAME TO {to}"))
+            .unwrap();
+    };
+    let period = CostPeriod::Last7Days;
+    rename("usage_ledger", "hidden_ledger");
+    handle
+        .send(AppCommand::RequestCostSummary { period })
+        .unwrap();
+    recv_until(&mut rx, Duration::from_secs(10), |ev| match ev {
+        CoreEvent::UsageByDayFailed { period: failed } if failed == period => Some(()),
+        _ => None,
+    })
+    .await;
+
+    rename("hidden_ledger", "usage_ledger");
+    handle
+        .send(AppCommand::RequestCostSummary { period })
+        .unwrap();
+    recv_until(&mut rx, Duration::from_secs(10), |ev| match ev {
+        CoreEvent::UsageByDayUpdated { period: ready, .. } if ready == period => Some(()),
+        _ => None,
+    })
+    .await;
+    handle.shutdown();
 }

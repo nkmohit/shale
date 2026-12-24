@@ -93,14 +93,15 @@ pub struct DailyProviderUsage {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct UsageByDay {
     first_day: NaiveDate,
-    last_day: NaiveDate,
+    /// End of the range. Entries can be dated later if the computer's clock was ahead.
+    today: NaiveDate,
     /// Sorted by day, then provider. Days without usage have no entry.
     entries: Vec<DailyProviderUsage>,
 }
 
 impl UsageByDay {
     /// Folds `rows` into days and providers. The range runs from `range_start`, or the first
-    /// day with usage if `None`, to `today`, and grows if a row lies outside it.
+    /// day with usage if `None`, to `today`, and starts earlier if a row lies before it.
     #[must_use]
     pub fn from_rows(
         rows: &[DailyUsageRow],
@@ -110,7 +111,7 @@ impl UsageByDay {
         let first_used = rows.iter().map(|row| row.date).min();
         let mut by_day = Self {
             first_day: range_start.or(first_used).unwrap_or(today).min(today),
-            last_day: today,
+            today,
             entries: Vec::new(),
         };
         for row in rows {
@@ -119,10 +120,16 @@ impl UsageByDay {
         by_day
     }
 
-    /// Adds usage to a day, extending the range if the day lies outside it.
+    /// Ends the range at `today`. The date can also move back, when a wrong clock is corrected.
+    pub fn set_today(&mut self, today: NaiveDate) {
+        self.today = today;
+        self.first_day = self.first_day.min(today);
+    }
+
+    /// Adds usage to a day. The range starts earlier if the day lies before it, but a day
+    /// after today never makes it longer.
     pub fn add(&mut self, date: NaiveDate, provider_kind: ProviderKind, totals: &UsageTotals) {
         self.first_day = self.first_day.min(date);
-        self.last_day = self.last_day.max(date);
         match self
             .entries
             .binary_search_by_key(&(date, provider_kind), |e| (e.date, e.provider_kind))
@@ -145,8 +152,8 @@ impl UsageByDay {
     }
 
     #[must_use]
-    pub const fn last_day(&self) -> NaiveDate {
-        self.last_day
+    pub const fn today(&self) -> NaiveDate {
+        self.today
     }
 
     #[must_use]
@@ -155,31 +162,37 @@ impl UsageByDay {
     }
 
     /// Splits the range into the bars of a chart, oldest first. Steps without usage are
-    /// included, so the time axis is even.
+    /// included, so the time axis is even. All usage dated after today shares one last bar,
+    /// so one wrong date cannot change the axis and the bars still add up to the total.
     #[must_use]
     pub fn chart(&self) -> UsageChart {
         /// Longest range whose empty steps are filled in. Only a badly wrong clock can produce
         /// a longer one, and filling it could take hundreds of thousands of bars.
         const MAX_FILLED_YEARS: i64 = 100;
 
-        let days = self
-            .last_day
-            .signed_duration_since(self.first_day)
-            .num_days();
+        let days = self.today.signed_duration_since(self.first_day).num_days();
         let step = ChartStep::for_range(days);
         let mut buckets: BTreeMap<NaiveDate, UsageBucket> = BTreeMap::new();
         if days <= MAX_FILLED_YEARS * 366 {
             let mut start = Some(step.start_of(self.first_day));
-            while let Some(date) = start.filter(|date| *date <= self.last_day) {
+            while let Some(date) = start.filter(|date| *date <= self.today) {
                 buckets.insert(date, UsageBucket::empty(date));
                 start = step.next(date);
             }
         }
+        let mut later: Option<UsageBucket> = None;
         for entry in &self.entries {
-            let start = step.start_of(entry.date);
-            let bucket = buckets
-                .entry(start)
-                .or_insert_with(|| UsageBucket::empty(start));
+            let bucket = if entry.date > self.today {
+                later.get_or_insert_with(|| UsageBucket {
+                    later_than_today: true,
+                    ..UsageBucket::empty(entry.date)
+                })
+            } else {
+                let start = step.start_of(entry.date);
+                buckets
+                    .entry(start)
+                    .or_insert_with(|| UsageBucket::empty(start))
+            };
             bucket.totals.add(&entry.totals);
             match bucket
                 .by_provider
@@ -192,7 +205,7 @@ impl UsageByDay {
         }
         UsageChart {
             step,
-            buckets: buckets.into_values().collect(),
+            buckets: buckets.into_values().chain(later).collect(),
         }
     }
 }
@@ -252,8 +265,7 @@ impl ChartStep {
     }
 
     /// Short axis label for the bar that starts at `start`. Unique within one chart.
-    #[must_use]
-    pub fn axis_label(self, start: NaiveDate) -> String {
+    fn axis_label(self, start: NaiveDate) -> String {
         match self {
             Self::Day => start.format("%b %-d").to_string(),
             // Two years of weeks can hold the same day and month twice.
@@ -264,8 +276,7 @@ impl ChartStep {
     }
 
     /// Full name of the bar that starts at `start`, such as "Week of Dec 21, 2026".
-    #[must_use]
-    pub fn full_label(self, start: NaiveDate) -> String {
+    fn full_label(self, start: NaiveDate) -> String {
         match self {
             Self::Day => start.format("%a, %b %-d, %Y").to_string(),
             Self::Week => start.format("Week of %b %-d, %Y").to_string(),
@@ -277,8 +288,11 @@ impl ChartStep {
 /// Usage in one chart bar.
 #[derive(Debug, Clone, PartialEq)]
 pub struct UsageBucket {
-    /// First day of the bar's day, week, month, or year.
+    /// First day of the bar's day, week, month, or year, or the first day with usage if
+    /// `later_than_today` is set.
     pub start: NaiveDate,
+    /// Whether the bar holds all usage dated after today, which a wrong clock can cause.
+    pub later_than_today: bool,
     pub totals: UsageTotals,
     pub by_provider: Vec<(ProviderKind, UsageTotals)>,
 }
@@ -287,8 +301,29 @@ impl UsageBucket {
     fn empty(start: NaiveDate) -> Self {
         Self {
             start,
+            later_than_today: false,
             totals: UsageTotals::default(),
             by_provider: Vec::new(),
+        }
+    }
+
+    /// Short axis label in a chart with this `step`. Unique within one chart.
+    #[must_use]
+    pub fn axis_label(&self, step: ChartStep) -> String {
+        if self.later_than_today {
+            "Later".to_owned()
+        } else {
+            step.axis_label(self.start)
+        }
+    }
+
+    /// Full name in a chart with this `step`, such as "Week of Dec 21, 2026".
+    #[must_use]
+    pub fn full_label(&self, step: ChartStep) -> String {
+        if self.later_than_today {
+            "Later than today".to_owned()
+        } else {
+            step.full_label(self.start)
         }
     }
 }
@@ -297,7 +332,7 @@ impl UsageBucket {
 #[derive(Debug, Clone, PartialEq)]
 pub struct UsageChart {
     pub step: ChartStep,
-    /// Oldest first.
+    /// Oldest first. A bar for usage dated after today comes last.
     pub buckets: Vec<UsageBucket>,
 }
 
@@ -631,10 +666,63 @@ mod tests {
             let labels: std::collections::HashSet<_> = chart
                 .buckets
                 .iter()
-                .map(|bucket| step.axis_label(bucket.start))
+                .map(|bucket| bucket.axis_label(step))
                 .collect();
             assert_eq!(labels.len(), chart.buckets.len());
         }
+    }
+
+    /// The clock was a year ahead for one reply, whose entry stays in the ledger.
+    #[test]
+    fn usage_dated_after_today_never_stretches_the_axis() {
+        let today = day("2026-12-24");
+        let rows = [
+            row(
+                "2026-12-20",
+                ProviderKind::OpenAi,
+                "a",
+                totals(1, 1, Some(1.0)),
+            ),
+            row(
+                "2027-12-24",
+                ProviderKind::OpenAi,
+                "a",
+                totals(2, 1, Some(2.0)),
+            ),
+            row("2099-12-24", ProviderKind::Google, "b", totals(1, 1, None)),
+        ];
+        // The last 7 days start on the 17th, at the current time of day.
+        for (range_start, bars) in [(Some(day("2026-12-17")), 8), (None, 5)] {
+            let chart = UsageByDay::from_rows(&rows, range_start, today).chart();
+            assert_eq!(chart.step, ChartStep::Day);
+            assert_eq!(chart.buckets.len(), bars + 1);
+            assert_eq!(chart.buckets[bars - 1].start, today);
+            assert!(chart.buckets[..bars].iter().all(|b| !b.later_than_today));
+
+            let later = &chart.buckets[bars];
+            assert!(later.later_than_today);
+            assert_eq!(later.full_label(chart.step), "Later than today");
+            assert_eq!(later.totals.request_count, 3);
+            assert_eq!(later.by_provider.len(), 2);
+            let sum: f64 = chart.buckets.iter().map(|b| b.totals.cost_usd).sum();
+            assert_eq!(sum, CostSummary::from_daily_rows(&rows).total_cost_usd);
+        }
+    }
+
+    #[test]
+    fn today_moves_on_at_midnight_and_back_when_the_clock_is_corrected() {
+        let mut by_day = UsageByDay::from_rows(&[], Some(day("2026-12-22")), day("2026-12-24"));
+        by_day.set_today(day("2026-12-25"));
+        by_day.add(day("2026-12-25"), ProviderKind::OpenAi, &totals(1, 1, None));
+        let chart = by_day.chart();
+        assert_eq!(chart.buckets.len(), 4);
+        assert!(!chart.buckets[3].later_than_today);
+
+        by_day.set_today(day("2026-12-20"));
+        let chart = by_day.chart();
+        assert_eq!(chart.buckets.len(), 2);
+        assert_eq!(chart.buckets[0].start, day("2026-12-20"));
+        assert!(chart.buckets[1].later_than_today);
     }
 
     #[test]

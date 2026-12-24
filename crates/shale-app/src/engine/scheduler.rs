@@ -263,7 +263,8 @@ pub(super) struct BackgroundTaskRegistry {
     pub(super) shutting_down: bool,
     pub(super) tasks: HashMap<BackgroundTaskKey, TrackedBackgroundTask>,
     pub(super) inflight_cost_period: Option<CostPeriod>,
-    pub(super) pending_cost_period: Option<CostPeriod>,
+    /// Requested while another period is computed, oldest first and without repeats.
+    pub(super) pending_cost_periods: Vec<CostPeriod>,
 }
 
 impl BackgroundTaskRegistry {
@@ -273,7 +274,7 @@ impl BackgroundTaskRegistry {
             shutting_down: false,
             tasks: HashMap::new(),
             inflight_cost_period: None,
-            pending_cost_period: None,
+            pending_cost_periods: Vec::new(),
         }
     }
 }
@@ -439,7 +440,7 @@ impl EngineState {
             };
             reg.shutting_down = true;
             reg.inflight_cost_period = None;
-            reg.pending_cost_period = None;
+            reg.pending_cost_periods.clear();
             let drained: Vec<_> = reg
                 .tasks
                 .drain()

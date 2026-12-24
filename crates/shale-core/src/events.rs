@@ -1088,6 +1088,9 @@ pub enum CoreEvent {
         period: CostPeriod,
         usage: UsageByDay,
     },
+    /// The usage of `period` could not be read, so no [`CoreEvent::CostSummaryUpdated`] or
+    /// [`CoreEvent::UsageByDayUpdated`] follows for this request.
+    UsageByDayFailed { period: CostPeriod },
     /// Successfully parsed Zed themes ready to apply in the UI.
     ThemesImported { themes: Vec<ShaleThemeTokens> },
     /// Resolved secret store backend mode (OS keychain vs volatile session-only fallback).

@@ -24,12 +24,12 @@ use shale_core::{
 
 use crate::state::{
     BUILTIN_PROVIDER_PRESETS, SendMode, SettingsTab, ShaleUiState, TOAST_PROGRESS_DURATION_MS,
-    format_global_shortcut_display, sanitized_export_filename,
+    format_global_shortcut_display, format_model_count, sanitized_export_filename,
 };
 use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, apply_zed_theme_json, builtin_all_themes,
-    core_rgba_to_hsla, format_cost, format_number, format_usd, kbd_chip, platform_shortcut,
-    provider_dot, provider_dot_color, tabular_mono_features,
+    core_rgba_to_hsla, format_cost, format_count, format_number, format_usd, kbd_chip,
+    platform_shortcut, provider_dot, provider_dot_color, tabular_mono_features,
 };
 use crate::views::{McpFormTransport, REASONING_LEVEL_HINT, ShaleRootView, keyed_focus_handle};
 
@@ -2233,11 +2233,7 @@ impl ShaleRootView {
                     .items_center()
                     .text_size(px(11.5))
                     .on_click(cx.listener(move |this, _, _, cx| {
-                        this.state.select_cost_period(target_period);
-                        this.emit_command(AppCommand::RequestCostSummary {
-                            period: target_period,
-                        });
-                        cx.notify();
+                        this.request_cost_period(target_period, cx);
                     }))
                     .child(label)
             };
@@ -2503,15 +2499,15 @@ impl ShaleRootView {
                     .role(gpui_kit::Role::Button)
                     .aria_expanded(!collapsed)
                     .aria_label(format!(
-                        "{} subtotal: {}, {} requests, {} models",
+                        "{} subtotal: {}, {}, {}",
                         kind.display_name(),
                         format_cost(
                             totals.cost_usd,
                             totals.request_count,
                             totals.unpriced_requests
                         ),
-                        format_number(totals.request_count),
-                        provider.models.len(),
+                        format_count(totals.request_count, "request"),
+                        format_model_count(provider.models.len()),
                     ))
                     .track_focus(&focus)
                     .tab_index(0)
@@ -2672,7 +2668,7 @@ impl ShaleRootView {
                         "cost-tokens-value",
                         "Total tokens",
                         format_number(total_tokens),
-                        format!("{} requests", format_number(summary.total_requests)),
+                        format_count(summary.total_requests, "request"),
                     ))
                     .child(stat_tile(
                         "cost-avg-value",
