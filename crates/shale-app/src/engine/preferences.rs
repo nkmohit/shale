@@ -102,6 +102,35 @@ pub(super) async fn load_preferences(state: &Arc<EngineState>) -> bool {
     true
 }
 
+/// Takes over preferences that a sync or an import has written, and tells every window if they
+/// differ. Must run on [`LaneKey::Preferences`], behind any save that is under way, so that an
+/// older value is never announced after a newer one.
+pub(super) async fn reload_preferences(state: &Arc<EngineState>) {
+    if !state.preferences_loaded.load(Ordering::SeqCst) {
+        load_preferences(state).await;
+        return;
+    }
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || read_preferences(&store)).await {
+        Ok(Ok(Some(DecodedPreferences {
+            mut preferences, ..
+        }))) => {
+            // Neither of the two changes grants or web search, and what the user withdrew or
+            // turned off can still be on disk.
+            state.use_saved_always_allow(&mut preferences);
+            state.keep_latest_web_search(&mut preferences);
+            if preferences != state.preferences_with_saved_always_allow() {
+                state.cache_saved_preferences(&mut preferences);
+                state.emit_preferences(preferences);
+                state.reevaluate_monthly_spend_guardrail_from_cache();
+            }
+        }
+        Ok(Ok(None)) => {}
+        Ok(Err(err)) => state.report_persistence_error("Failed to reload preferences", err),
+        Err(err) => tracing::error!(error = %err, "reload preferences panicked"),
+    }
+}
+
 fn unreadable_fields_message(fields: &[String]) -> String {
     let listed = fields
         .iter()
