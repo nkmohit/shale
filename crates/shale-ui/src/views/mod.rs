@@ -86,8 +86,8 @@ use shale_core::{
     ModelParams, NotificationLevel, PresetId, PresetInstance, PromptBuiltinContext, PromptCategory,
     PromptImportMode, PromptTemplate, PromptVariable, ProviderChoiceError, ProviderConfig,
     ProviderId, ProviderKind, ProviderPrice, ReasoningEffort, RenderedPrompt, SavePermission,
-    SecretKey, ShaleThemeTokens, ThemeAppearance, ToolApprovalState, ToolCallId, builtin_presets,
-    decode_base64_utf8, encode_base64, is_portal_document, parse_mention_trigger,
+    SecretKey, ShaleThemeTokens, ThemeAppearance, ToolApprovalState, ToolCallId, UiLocale,
+    builtin_presets, decode_base64_utf8, encode_base64, is_portal_document, parse_mention_trigger,
     parse_slash_invocation, strip_mention_trigger,
 };
 
@@ -113,6 +113,7 @@ use crate::actions::{
 use crate::bench_probe::{
     NativeLatencyBenchConfig, NativeLatencyCompleteCallback, NativeLatencyProbe,
 };
+use crate::i18n::Translate as _;
 use crate::model_picker::ModelPickerMatches;
 use crate::provider_routing::{NOTHING_CHANGED, NOTHING_SAVED, NOTHING_SENT};
 use crate::selection::AnswerSource;
@@ -595,6 +596,12 @@ impl ShaleRootView {
             .reported_system_is_dark
             .unwrap_or_else(|| system_appearance_is_dark(window.appearance()));
         state.sync_theme_with_system();
+        // The language is app-wide. A new window takes over the active one before its
+        // preferences arrive, and never sets it.
+        if let Some(language) = crate::i18n::active_language(cx) {
+            state.language = language;
+            state.language_at_start = language;
+        }
 
         // Theme, typography and focus rings are app-wide, so a secondary window built from
         // default state must not touch them before its preferences arrive.
@@ -640,14 +647,14 @@ impl ShaleRootView {
 
         let sidebar_search_input = cx.new(|cx| {
             InputState::new(window, cx)
-                .placeholder("Search")
+                .placeholder(state.language.t("placeholder-search"))
                 .clean_on_escape()
         });
 
         let enter_sends = state.send_mode == SendMode::EnterSends;
         let composer_input = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder("Ask anything")
+                .placeholder(state.language.t("placeholder-composer"))
                 .auto_grow(1, composer::COMPOSER_FIELD_MAX_ROWS)
                 .soft_wrap(true)
                 .submit_on_enter(enter_sends)
@@ -1499,7 +1506,19 @@ impl ShaleRootView {
             .is_some()
             .then(|| self.model_picker_matches(cx));
         let had_rating_note = self.state.rating_note_editor.is_some();
+        let previous_language = self.state.language;
+        let stored_language = match &event {
+            CoreEvent::PreferencesLoaded { preferences } => Some(preferences.language),
+            _ => None,
+        };
         let mut effect = self.state.apply_engine_event(event);
+        if let Some(stored) = stored_language {
+            // The stored language is an old one if the chosen one could not be saved.
+            self.state.language = crate::i18n::language_after_load(stored, cx);
+        }
+        if self.state.language != previous_language {
+            self.apply_language(window, cx);
+        }
         if had_rating_note {
             if self.state.rating_note_editor.is_none() {
                 self.release_rating_note_focus(window, cx);
@@ -2572,6 +2591,56 @@ impl ShaleRootView {
         };
         self.persist_preferences();
         cx.notify();
+    }
+
+    /// Switches the interface language live and persists preferences.
+    pub fn set_language(
+        &mut self,
+        language: UiLocale,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.language = language;
+        self.apply_language(window, cx);
+        self.persist_preferences();
+        cx.notify();
+    }
+
+    /// Applies the chosen language to everything that does not read it while
+    /// rendering: the labels of the `gpui-kit` components, windows opened later, and
+    /// the placeholders of inputs that already exist.
+    fn apply_language(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let l = self.state.language;
+        crate::i18n::set_active_language(l, cx);
+
+        for (input, key) in [
+            (Some(&self.sidebar_search_input), "placeholder-search"),
+            (self.quick_ask_input.as_ref(), "placeholder-quick-ask"),
+            (self.palette_input.as_ref(), "placeholder-palette"),
+            (self.model_picker_input.as_ref(), "placeholder-model-filter"),
+            (
+                self.global_search_input.as_ref(),
+                "placeholder-global-search",
+            ),
+            (self.in_chat_find_input.as_ref(), "placeholder-find"),
+            (self.new_folder_input.as_ref(), "placeholder-folder-name"),
+            (self.rename_input.as_ref(), "placeholder-rename"),
+        ] {
+            if let Some(input) = input {
+                input.update(cx, |s, cx| s.set_placeholder(l.t(key), window, cx));
+            }
+        }
+        for (input, key) in [
+            (Some(&self.composer_input), "placeholder-composer"),
+            (
+                self.arena_composer_input.as_ref(),
+                "placeholder-arena-composer",
+            ),
+        ] {
+            if let Some(input) = input {
+                input.update(cx, |s, cx| s.set_placeholder(l.t(key), window, cx));
+            }
+        }
     }
 
     /// Toggles Reduced Motion mode live and persists preferences.

@@ -46,7 +46,7 @@ use shale_core::{
     RatedReply, ReadAloudStatus, ReasoningEffort, ReplyPricing, ReplyRating, RequestLimits,
     ResponseLatency, Role, SearchHit, SearchIndexStatus, ShaleThemeTokens, SpendGuardrail,
     SpendScope, SpendStatus, StoredData, SyncStatus, Thumb, TokenEstimator, TokenMeasurement,
-    TokenUsage, ToolApprovalState, ToolCallId, ToolCallRecord, ToolRefusal, UnsentDraft,
+    TokenUsage, ToolApprovalState, ToolCallId, ToolCallRecord, ToolRefusal, UiLocale, UnsentDraft,
     UpdateCheckStatus, VoiceConfig, VoiceSessionId, WindowId, builtin_model_catalog,
     builtin_presets, estimate_cost_for_model, estimate_message_tokens,
     estimate_message_tokens_without_images, estimate_tokens, estimate_tool_schema_tokens,
@@ -927,6 +927,16 @@ impl AppMode {
             Self::Settings => "Settings",
         }
     }
+
+    /// Key of the translated label in the message catalogs.
+    #[must_use]
+    pub const fn message_key(self) -> &'static str {
+        match self {
+            Self::Chat => "mode-chat",
+            Self::Arena => "mode-arena",
+            Self::Settings => "mode-settings",
+        }
+    }
 }
 
 /// What the MCP button in the composer shows and does.
@@ -1003,6 +1013,22 @@ impl SettingsTab {
             Self::Keybindings => "Keybindings",
             Self::UsageCost => "Usage & Cost",
             Self::Data => "Data",
+        }
+    }
+
+    /// Key of the translated navigation label in the message catalogs.
+    #[must_use]
+    pub const fn message_key(self) -> &'static str {
+        match self {
+            Self::General => "settings-tab-general",
+            Self::Providers => "settings-tab-providers",
+            Self::Mcp => "settings-tab-mcp",
+            Self::Appearance => "settings-tab-appearance",
+            Self::Presets => "settings-tab-presets",
+            Self::Prompts => "settings-tab-prompts",
+            Self::Keybindings => "settings-tab-keybindings",
+            Self::UsageCost => "settings-tab-usage",
+            Self::Data => "settings-tab-data",
         }
     }
 }
@@ -2638,6 +2664,10 @@ pub struct ShaleUiState {
     pub inspector_system_prompt_open: bool,
     pub reduced_motion: bool,
     pub always_visible_focus_rings: bool,
+    /// Interface language chosen in Settings.
+    pub language: UiLocale,
+    /// Language that this window was opened with.
+    pub(crate) language_at_start: UiLocale,
     pub show_perf_chip: bool,
     pub command_palette_open: bool,
     pub command_palette_query: String,
@@ -3085,6 +3115,8 @@ impl Default for ShaleUiState {
             inspector_system_prompt_open: false,
             reduced_motion: false,
             always_visible_focus_rings: false,
+            language: UiLocale::En,
+            language_at_start: UiLocale::En,
             show_perf_chip: false,
             command_palette_open: false,
             command_palette_query: String::new(),
@@ -6977,6 +7009,7 @@ impl ShaleUiState {
                     pending.change.apply_to(&mut preferences);
                 }
                 let keeps_stand_in = self.keeps_stand_in_over(&preferences);
+                self.language = preferences.language;
                 self.send_mode = preferences.send_mode;
                 self.load_theme_choice(&preferences);
                 self.ui_font_scale = preferences.ui_font_scale;
@@ -9095,6 +9128,7 @@ impl ShaleUiState {
             .filter(|_| self.saved_chat_settings.as_ref() == Some(&self.chat_settings()))
             .unwrap_or_else(|| self.chat_settings());
         let mut prefs = AppPreferences {
+            language: self.language,
             send_mode: self.send_mode,
             active_theme_name: self.active_theme_name.clone(),
             is_dark: self.is_dark,
@@ -9237,7 +9271,11 @@ impl ShaleUiState {
         let preferences = self.to_preferences();
         let states = &mut self.preference_states_before_hydration;
         if states.is_empty() {
-            states.push(Self::default().to_preferences());
+            // A new window starts with the language of the app instead of the default one.
+            states.push(AppPreferences {
+                language: self.language_at_start,
+                ..Self::default().to_preferences()
+            });
         }
         // The same change made again adds no step, but the earlier steps are sent again.
         if states.last() != Some(&preferences) {

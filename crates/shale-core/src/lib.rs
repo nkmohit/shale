@@ -24,6 +24,7 @@ pub mod jsonc;
 pub mod library;
 pub mod local_models;
 pub mod local_runtime;
+pub mod locale;
 pub mod markdown;
 pub mod math;
 pub mod mcp;
@@ -137,6 +138,7 @@ pub use local_runtime::{
     ServedContext, is_hosted_ollama, is_ollama_cloud_model, ollama_model_key, same_ollama_model,
     server_address,
 };
+pub use locale::UiLocale;
 pub use markdown::{
     ListTextDedenter, MarkdownBlock, MarkdownBlockKind, RichBlock, escape_math_fences,
     split_finished_rich_blocks, split_frozen_and_tail, split_markdown_blocks, split_rich_blocks,

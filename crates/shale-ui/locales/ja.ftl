@@ -1,0 +1,204 @@
+# Machine-written translation. It needs review by a native speaker.
+
+## Shared
+
+online = オンライン
+name-with-hint = { $name } ({ $hint })
+new-chat = 新しいチャット
+new-folder = 新しいフォルダー
+delete = 削除
+rename = 名前を変更
+appearance-dark = ダーク
+appearance-light = ライト
+reset = リセット
+
+## Relative time
+
+time-now = 今
+time-minutes = { $count }分
+time-hours = { $count }時間
+time-days = { $count }日
+
+## Workspace modes
+
+mode-chat = チャット
+mode-arena = アリーナ
+mode-settings = 設定
+
+## Title bar
+
+titlebar-toggle-sidebar = サイドバーの表示切り替え
+titlebar-mode-switcher = ワークスペースモードの切り替え
+titlebar-open-quick-ask = クイック質問を開く
+titlebar-quick-ask = クイック質問
+titlebar-shortcuts = キーボードショートカット
+titlebar-toggle-theme = カラーテーマを切り替え
+titlebar-toggle-theme-tip = ダーク/ライトテーマを切り替え
+titlebar-toggle-inspector = インスペクターの表示切り替え
+titlebar-open-settings = 設定を開く
+
+## Sidebar
+
+sidebar-collapsed = 折りたたまれたサイドバー
+sidebar-label = 会話サイドバー
+sidebar-new-chat = 新しいチャット
+sidebar-search-all = すべてのチャットを検索
+sidebar-arena-mode = アリーナモード
+sidebar-filter = 会話を絞り込む
+sidebar-this-month = 今月
+sidebar-spend = 今月の支出: { $spent } / { $budget }（{ $percent }、{ $status }）
+sidebar-spend-ok = 正常
+sidebar-spend-warning = 警告
+sidebar-spend-over = 予算超過
+sidebar-pinned = ピン留め
+sidebar-folders = フォルダー
+sidebar-today = 今日
+sidebar-yesterday = 昨日
+sidebar-create-folder = 新しいフォルダーを作成
+sidebar-folder-name = 新しいフォルダーの名前
+sidebar-create-folder-confirm = フォルダーの作成を確定
+sidebar-create-folder-cancel = フォルダーの作成をキャンセル
+sidebar-add-folder = フォルダーを追加
+sidebar-rename-folder = フォルダー名を変更
+sidebar-rename-folder-confirm = フォルダー名の変更を確定
+sidebar-rename-folder-index = フォルダー { $name } の名前を変更
+sidebar-delete-folder-index = フォルダー { $name } を削除
+sidebar-rename-chat = 会話の名前を変更
+sidebar-rename-chat-save = 名前を保存
+sidebar-rename-chat-cancel = 名前の変更をキャンセル
+sidebar-thread-actions = スレッド { $name } の操作
+sidebar-pin = ピン留め
+sidebar-unpin = ピン留めを外す
+sidebar-fork = 分岐
+sidebar-open-window = 新しいウィンドウで開く
+sidebar-unfile = フォルダーから出す
+sidebar-empty = 会話はまだありません
+sidebar-empty-hint = 「新しいチャット」から始めてください。会話はここに表示されます。
+sidebar-no-matches = 「{ $query }」に一致する会話はありません
+sidebar-no-matches-hint = この欄はタイトルを絞り込みます。メッセージの本文を検索するには、コマンドパレット（Command Palette）で「Search conversations」を選びます。
+sidebar-clear-search = 検索をクリア
+
+## Input placeholders
+
+placeholder-search = 検索
+placeholder-composer = 何でも聞いてください
+placeholder-arena-composer = 1つのプロンプトをアリーナの全列に送信…
+placeholder-quick-ask = Shale に質問…
+placeholder-palette = コマンド、モデル、プリセット、テーマを入力…
+placeholder-model-filter = モデルまたはプロバイダーを絞り込む…
+placeholder-global-search = すべての会話を検索…
+placeholder-find = 会話内を検索…
+placeholder-folder-name = フォルダー名…
+placeholder-rename = 新しいタイトル…
+
+## Empty state
+
+empty-label = 新しいチャットのスタート画面
+empty-title = 何を作りましょうか？
+empty-subtitle = ローカルファースト。どのモデルでも。キーは OS のキーチェーンに保存されます。
+empty-import = チャットをインポート
+empty-import-desc = ChatGPT、Claude、Cherry Studio、Chatbox、Open WebUI
+empty-local = ローカルモデルに接続
+empty-local-online = { $count } 件のローカルランタイムがオンラインです。すぐにチャットできます
+empty-local-ollama = :11434 で Ollama を検出しました。ほかのランタイムもスキャンできます
+empty-local-discover = Ollama、LM Studio、vLLM、llama.cpp を自動検出
+empty-local-online-hint = オンライン
+empty-arena = 4モデルのアリーナを開始
+empty-arena-desc = Claude、GPT、Gemini、ローカルの Llama を並べて比較
+
+## Settings navigation
+
+settings-label = 設定ワークスペース
+settings-content = 設定の内容
+settings-nav-heading = 設定
+settings-tab-general = 一般
+settings-tab-providers = プロバイダー
+settings-tab-mcp = MCP サーバー
+settings-tab-appearance = 外観
+settings-tab-presets = プリセット
+settings-tab-prompts = プロンプト
+settings-tab-keybindings = キー割り当て
+settings-tab-usage = 使用量と費用
+settings-tab-data = データ
+
+## Settings: General
+
+general-subtitle = 入力欄の送信方法、表示密度、文字サイズ、プライバシーに配慮した更新。
+general-language = 言語
+general-language-desc = 画面の表示言語です。未翻訳の部分は英語で表示されます。
+general-language-unreviewed = { $language }（ネイティブ話者による確認なし）
+general-send = 送信ショートカット
+general-send-desc = Enter キーですぐに送信するか、改行するかを選びます。
+general-send-with = { $shortcut } で送信
+general-font-size = 画面の文字サイズ
+general-font-size-desc = 本文とコードの文字サイズをその場で変更します（{ $increase } / { $decrease } / { $reset }）。
+general-font-size-option = 文字サイズ { $size }px
+general-density = 行間を詰める
+general-density-desc = サイドバー、チャット、インスペクターの余白を狭くします。
+general-perf = タイトルバーに動作状況を表示
+general-perf-desc = メモリ使用量とフレームレートをタイトルバーにリアルタイムで表示します。
+general-timestamps = メッセージの時刻を表示
+general-timestamps-desc = 各メッセージの見出しの横に送信時刻を表示します。
+general-auto-title = 新しい会話に自動で題名を付ける
+general-auto-title-desc = 最初のメッセージを要約し、サイドバー用の短い題名にします。
+general-auto-title-off = オフ
+general-auto-title-active = 使用中のモデル
+general-auto-title-fast = 高速な補助モデル
+general-response-wait = モデルサーバーの応答を待つ時間
+general-response-wait-desc = この時間内にサーバーが応答を開始しない場合、リクエストを停止します。低速なローカルモデルでは、より長い時間が必要なことがあります。応答の開始後は、これまでどおりデータが 60 秒間届かないと停止します。
+general-updates-label = ソフトウェアの更新
+general-updates = 更新
+general-updates-local = 更新の確認はまだ行っていません
+general-updates-local-desc = バックグラウンドのテレメトリも、更新の自動確認も行いません。
+general-updates-check = 更新を確認
+general-updates-checking = GitHub のリリースを確認しています（SHA-256 検証済み）…
+general-updates-current = 最新の状態です（Shale v{ $version } · SHA-256 検証済みのリリースチャネル）。
+general-updates-found = 更新があります: Shale v{ $version }（{ $tag }）。
+general-updates-failed = 更新の確認に失敗しました: { $message }
+general-updates-available = 更新があります { $tag }
+general-updates-release = リリース { $tag }
+
+## Settings: Appearance
+
+appearance-label = 外観とテーマ
+appearance-subtitle = ダーク、ライト、WCAG AAA 高コントラストの内蔵配色、文字組みの調整、Zed テーマ JSON の読み込み。
+appearance-theme-tile = テーマ { $name }
+appearance-builtin = 内蔵テーマ（{ $count }）
+appearance-imported = 読み込んだ ZED テーマ
+appearance-import = Zed テーマ JSON を読み込む
+appearance-import-desc = 標準的な Zed テーマ JSON を貼り付けると、その場でプレビューして適用できます。
+appearance-import-input = Zed テーマ JSON
+appearance-import-apply = Zed テーマを適用
+appearance-applied = テーマを適用しました
+appearance-applied-body = 使用中のテーマ: { $name }
+appearance-invalid = 無効な Zed テーマ
+appearance-typography-label = 文字組みと読みやすさ
+appearance-typography = 文字組みと読みやすさ
+appearance-typography-desc = 本文とコードの文字サイズ、行の高さ、画面の拡大率をその場で調整します。
+appearance-prose = 本文の文字サイズ（12–20 px）
+appearance-prose-dec = 本文の文字サイズを小さくする
+appearance-prose-inc = 本文の文字サイズを大きくする
+appearance-prose-value = 本文の文字サイズ { $size }px
+appearance-code = コードの文字サイズ（11–18 px）
+appearance-code-dec = コードの文字サイズを小さくする
+appearance-code-inc = コードの文字サイズを大きくする
+appearance-code-value = コードの文字サイズ { $size }px
+appearance-line-height = 行の高さ（{ $min }–{ $max }）
+appearance-line-height-dec = 行の高さを小さくする
+appearance-line-height-inc = 行の高さを大きくする
+appearance-line-height-value = 行の高さ { $value }
+appearance-zoom = 画面の拡大率（{ $increase } / { $decrease } / { $reset }）
+appearance-zoom-out = 縮小
+appearance-zoom-in = 拡大
+appearance-zoom-value = 画面の拡大率 { $percent }
+appearance-zoom-reset = 拡大率をリセット
+appearance-preview-label = 文字組みのライブプレビュー
+appearance-preview = ライブプレビュー
+appearance-preview-text = 本文、見出し、行内コードの文字が、ネイティブ表示でなめらかに拡大縮小します。
+appearance-a11y-label = アクセシビリティ設定
+appearance-a11y = アクセシビリティ
+appearance-a11y-desc = 動きの軽減と、見やすいキーボードフォーカス表示。
+appearance-motion = 動きを減らす
+appearance-motion-desc = ストリーミング文字のフェード、スパークライン、パネルのばねアニメーションを無効にします。
+appearance-focus = フォーカス枠を常に表示
+appearance-focus-desc = キーボードで操作するコントロールに、くっきりした 2px の高コントラスト枠を表示します。

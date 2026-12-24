@@ -55,6 +55,7 @@ mod layout_and_chrome;
 mod lazy_settings_inputs;
 mod library;
 mod local_models;
+mod localization;
 mod mcp_context;
 mod menus;
 mod message_attachments;

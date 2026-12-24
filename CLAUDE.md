@@ -24,6 +24,11 @@ This file provides Claude Code guidance for working in the **Shale** (`nkmohit/s
 - **Error handling:** Use `thiserror` typed errors in library crates (`shale-core`, `shale-net`, `shale-store`, `shale-providers`, `shale-mcp`); restrict `anyhow` to binaries (`shale-app`, `shale-bench`) and tests.
 - **Panics & log files:** Every profile builds with `panic = "unwind"`; do not pass `-C force-unwind-tables=no`. Text fields in `tracing` events are withheld from `shale.log` unless listed in `crates/shale-app/src/diagnostics/log_file.rs`.
 
+## Localization
+
+- Translated text in `crates/shale-ui/src/views/` comes from the Fluent catalogs in `crates/shale-ui/locales/`: `self.state.language.t("key")`, or `t_with` for placeholders. Other text is a plain English literal, and new text may start as one.
+- A key needs an entry in every catalog, with the same placeholders. `cargo test -p shale-ui --lib i18n` checks this, and rejects unknown and unused keys. Keep a text about money, privacy, deleting, or permissions in English unless its translation is complete and unambiguous. See [`docs/LOCALIZATION.md`](docs/LOCALIZATION.md).
+
 ## Build, Lint & Test Commands
 
 ```bash

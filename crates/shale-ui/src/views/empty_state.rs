@@ -10,10 +10,11 @@ use gpui_kit::component::empty::{EmptyDescription, EmptyHeader, EmptyMedia, Empt
 use gpui_kit::component::scroll::ScrollableElement as _;
 use gpui_kit::component::{Icon, IconName, Sizable as _, h_flex, v_flex};
 use gpui_kit::{
-    Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _,
-    Window, div, prelude::*, px, relative,
+    Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, SharedString,
+    Styled as _, Window, div, prelude::*, px, relative,
 };
 
+use crate::i18n::Translate as _;
 use crate::state::{AppMode, SettingsTab, short_preset_label};
 use crate::theme::{ShalePalette, UiFontScale, platform_shortcut, shale_strata_mark, text_tooltip};
 use crate::views::ShaleRootView;
@@ -29,6 +30,7 @@ impl ShaleRootView {
     ) -> impl IntoElement {
         let p = ShalePalette::from_app(cx);
         let ui = UiFontScale::from_app(cx);
+        let l = self.state.language;
         let ollama_detected = self.state.local_ollama_detected;
         let online_local_count = self
             .state
@@ -37,15 +39,15 @@ impl ShaleRootView {
             .filter(|r| r.online)
             .count();
         let any_local_online = ollama_detected || online_local_count > 0;
-        let local_desc: String = if online_local_count > 0 {
-            format!(
-                "{online_local_count} local runtime{} online — ready to chat",
-                if online_local_count == 1 { "" } else { "s" }
+        let local_desc = if online_local_count > 0 {
+            l.t_with(
+                "empty-local-online",
+                &[("count", online_local_count.into())],
             )
         } else if ollama_detected {
-            "Ollama detected on :11434 — scan for more runtimes".into()
+            l.t("empty-local-ollama")
         } else {
-            "Auto-discover Ollama, LM Studio, vLLM & llama.cpp".into()
+            l.t("empty-local-discover")
         };
 
         let presets = self.state.presets.clone();
@@ -54,24 +56,31 @@ impl ShaleRootView {
 
         let quick_card = |id: &'static str,
                           icon: IconName,
-                          title: &'static str,
-                          desc: String,
+                          title: SharedString,
+                          desc: SharedString,
                           shortcut: Option<&'static str>,
                           status_dot: bool,
                           on_click: CardClickHandler,
                           cx: &mut Context<Self>| {
-            let tip = if let Some(sc) = shortcut {
-                format!("{title} ({sc})")
-            } else if status_dot {
-                format!("{title} (online)")
-            } else {
-                title.to_string()
+            let hint = match shortcut {
+                Some(shortcut) => Some(shortcut.into()),
+                None => status_dot.then(|| l.t("empty-local-online-hint")),
+            };
+            let tip = match hint {
+                Some(hint) => l.t_with(
+                    "name-with-hint",
+                    &[
+                        ("name", title.as_ref().into()),
+                        ("hint", hint.as_ref().into()),
+                    ],
+                ),
+                None => title.clone(),
             };
             h_flex()
                 .id(id)
                 .role(AccessRole::Button)
                 .test_support()
-                .aria_label(title)
+                .aria_label(title.clone())
                 .cursor_pointer()
                 .tab_index(0)
                 .flex_1()
@@ -117,15 +126,16 @@ impl ShaleRootView {
                                         .text_sm()
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(p.foreground)
-                                        .truncate()
+                                        // Translated titles can be longer than the card, so wrap.
+                                        .min_w_0()
                                         .child(title),
                                 )
                                 .when(status_dot, |this| {
                                     this.child(
                                         div()
-                                            .id(gpui_kit::SharedString::from(format!("{id}-dot")))
+                                            .id(SharedString::from(format!("{id}-dot")))
                                             .test_support()
-                                            .a11y_static_text("Online")
+                                            .a11y_static_text(l.t("online"))
                                             .size(px(6.))
                                             .rounded_full()
                                             .bg(p.success)
@@ -135,7 +145,7 @@ impl ShaleRootView {
                         )
                         .child(
                             div()
-                                .id(gpui_kit::SharedString::from(format!("{id}-desc")))
+                                .id(SharedString::from(format!("{id}-desc")))
                                 .test_support()
                                 .a11y_static_text(desc.clone())
                                 .text_size(ui.px(12.))
@@ -149,8 +159,8 @@ impl ShaleRootView {
         let card_import = quick_card(
             "empty-card-import",
             IconName::Inbox,
-            "Import chats",
-            "ChatGPT, Claude, Cherry Studio, Chatbox & Open WebUI".into(),
+            l.t("empty-import"),
+            l.t("empty-import-desc"),
             None,
             false,
             Box::new(|this, window, cx| {
@@ -163,7 +173,7 @@ impl ShaleRootView {
         let card_local = quick_card(
             "empty-card-local",
             IconName::Cpu,
-            "Connect local models",
+            l.t("empty-local"),
             local_desc,
             None,
             any_local_online,
@@ -178,8 +188,8 @@ impl ShaleRootView {
         let card_arena = quick_card(
             "empty-card-arena",
             IconName::LayoutDashboard,
-            "Launch 4-Model Arena",
-            "Compare Claude, GPT, Gemini & local Llama side-by-side".into(),
+            l.t("empty-arena"),
+            l.t("empty-arena-desc"),
             Some(platform_shortcut("⌘⇧A", "Ctrl+Shift+A")),
             false,
             Box::new(|this, window, cx| {
@@ -275,7 +285,7 @@ impl ShaleRootView {
             .id("shale-empty-state")
             .role(AccessRole::Region)
             .test_support()
-            .aria_label("New chat welcome")
+            .aria_label(l.t("empty-label"))
             .flex_1()
             .h_full()
             .min_h_0()
@@ -344,11 +354,19 @@ impl ShaleRootView {
                                                                     .font_weight(
                                                                         FontWeight::SEMIBOLD,
                                                                     )
-                                                                    .child("What are we building?"),
+                                                                    .child(l.t("empty-title")),
                                                             )
                                                             .description({
+                                                                // The warning that keys are not saved
+                                                                // stays in English: its exact meaning
+                                                                // matters, and no speaker of the other
+                                                                // languages has checked them.
                                                                 let empty_desc =
-                                                                    self.state.empty_state_description();
+                                                                    if self.state.secret_store_volatile {
+                                                                        self.state.empty_state_description().into()
+                                                                    } else {
+                                                                        l.t("empty-subtitle")
+                                                                    };
                                                                 EmptyDescription::new()
                                                                     .text_center()
                                                                     .when(
@@ -368,7 +386,7 @@ impl ShaleRootView {
                                                                         div()
                                                                             .id("empty-state-description")
                                                                             .test_support()
-                                                                            .a11y_static_text(empty_desc)
+                                                                            .a11y_static_text(empty_desc.clone())
                                                                             .child(empty_desc),
                                                                     )
                                                             }),

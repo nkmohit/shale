@@ -1,0 +1,209 @@
+# English is the source language. Every key used in the code must exist here, and
+# any key that another catalog lacks falls back to this file. See docs/LOCALIZATION.md.
+
+## Shared
+
+online = Online
+name-with-hint = { $name } ({ $hint })
+new-chat = New chat
+new-folder = New folder
+delete = Delete
+rename = Rename
+appearance-dark = Dark
+appearance-light = Light
+reset = Reset
+
+## Relative time in the narrow sidebar column. Keep these as short as possible.
+
+time-now = now
+time-minutes = { $count }m
+time-hours = { $count }h
+time-days = { $count }d
+
+## Workspace modes
+
+mode-chat = Chat
+mode-arena = Arena
+mode-settings = Settings
+
+## Title bar
+
+titlebar-toggle-sidebar = Toggle sidebar
+titlebar-mode-switcher = Workspace mode switcher
+titlebar-open-quick-ask = Open Quick Ask
+titlebar-quick-ask = Quick Ask
+titlebar-shortcuts = Keyboard shortcuts
+titlebar-toggle-theme = Toggle color theme
+titlebar-toggle-theme-tip = Toggle Dark / Light theme
+titlebar-toggle-inspector = Toggle inspector
+titlebar-open-settings = Open Settings
+
+## Sidebar
+
+sidebar-collapsed = Sidebar collapsed
+sidebar-label = Conversation sidebar
+sidebar-new-chat = New Chat
+sidebar-search-all = Search all chats
+sidebar-arena-mode = Arena mode
+sidebar-filter = Filter conversations
+sidebar-this-month = This month
+sidebar-spend = Monthly spend: { $spent } / { $budget } ({ $percent }, { $status })
+sidebar-spend-ok = ok
+sidebar-spend-warning = warning
+sidebar-spend-over = over-budget
+sidebar-pinned = PINNED
+sidebar-folders = FOLDERS
+sidebar-today = TODAY
+sidebar-yesterday = YESTERDAY
+sidebar-create-folder = Create new folder
+sidebar-folder-name = New folder name
+sidebar-create-folder-confirm = Confirm create folder
+sidebar-create-folder-cancel = Cancel create folder
+sidebar-add-folder = Add folder
+sidebar-rename-folder = Rename folder
+sidebar-rename-folder-confirm = Confirm folder rename
+sidebar-rename-folder-index = Rename folder { $name }
+sidebar-delete-folder-index = Delete folder { $name }
+sidebar-rename-chat = Rename conversation
+sidebar-rename-chat-save = Save rename
+sidebar-rename-chat-cancel = Cancel rename
+sidebar-thread-actions = Actions for { $name }
+sidebar-pin = Pin
+sidebar-unpin = Unpin
+sidebar-fork = Fork
+sidebar-open-window = Open in New Window
+sidebar-unfile = Unfile
+sidebar-empty = No conversations yet
+sidebar-empty-hint = Start one with New Chat. Your conversations will be listed here.
+sidebar-no-matches = No conversations match “{ $query }”
+sidebar-no-matches-hint = This field filters titles. To search message text, choose “Search conversations” in the Command Palette.
+sidebar-clear-search = Clear search
+
+## Input placeholders
+
+placeholder-search = Search
+placeholder-composer = Ask anything
+placeholder-arena-composer = Send one prompt to all Arena columns...
+placeholder-quick-ask = Ask Shale...
+placeholder-palette = Type a command, model, preset, or theme...
+placeholder-model-filter = Filter models or providers...
+placeholder-global-search = Search all conversations...
+placeholder-find = Find in conversation...
+placeholder-folder-name = Folder name...
+placeholder-rename = New title...
+
+## Empty state
+
+empty-label = New chat welcome
+empty-title = What are we building?
+empty-subtitle = Local-first. Any model. Your keys stay in the OS keychain.
+empty-import = Import chats
+empty-import-desc = ChatGPT, Claude, Cherry Studio, Chatbox & Open WebUI
+empty-local = Connect local models
+empty-local-online =
+    { $count ->
+        [one] { $count } local runtime online — ready to chat
+       *[other] { $count } local runtimes online — ready to chat
+    }
+empty-local-ollama = Ollama detected on :11434 — scan for more runtimes
+empty-local-discover = Auto-discover Ollama, LM Studio, vLLM & llama.cpp
+empty-local-online-hint = online
+empty-arena = Launch 4-Model Arena
+empty-arena-desc = Compare Claude, GPT, Gemini & local Llama side-by-side
+
+## Settings navigation
+
+settings-label = Settings workspace
+settings-content = Settings content pane
+settings-nav-heading = SETTINGS
+settings-tab-general = General
+settings-tab-providers = Providers
+settings-tab-mcp = MCP Servers
+settings-tab-appearance = Appearance
+settings-tab-presets = Presets
+settings-tab-prompts = Prompts
+settings-tab-keybindings = Keybindings
+settings-tab-usage = Usage & Cost
+settings-tab-data = Data
+
+## Settings: General
+
+general-subtitle = Composer send behavior, density, typography scale, and privacy-first updates.
+general-language = Language
+general-language-desc = Language of the interface. Parts that are not translated yet stay in English.
+general-language-unreviewed = { $language } (not checked by a native speaker)
+general-send = Composer send shortcut
+general-send-desc = Choose whether Enter sends immediately or inserts a newline.
+general-send-with = { $shortcut } sends
+general-font-size = Interface font size
+general-font-size-desc = Same zoom as UI Zoom in Appearance: title bar, sidebar, Settings navigation, messages, composer, and buttons ({ $increase } / { $decrease } / { $reset }).
+general-font-size-option = Font size { $size }px
+general-density = Compact row density
+general-density-desc = Tighter padding across sidebar threads, chat turns, and inspector panels.
+general-perf = Show live performance chip in title bar
+general-perf-desc = Show live memory usage and frame rate in the title bar.
+general-timestamps = Show message timestamps
+general-timestamps-desc = Display time sent beside each message header.
+general-auto-title = Auto-title new conversations
+general-auto-title-desc = Automatically summarize your first message into a short sidebar title.
+general-auto-title-off = Off
+general-auto-title-active = Active model
+general-auto-title-fast = Fast utility model
+general-response-wait = Wait for a model server to respond
+general-response-wait-desc = Stop a request if the server has not started its response in this time. Slow local models may need longer. Once a response has started, 60 seconds without data still stops it.
+general-updates-label = Software updates
+general-updates = Updates
+general-updates-local = No update check run
+general-updates-local-desc = No background telemetry or automatic update checks.
+general-updates-check = Check for updates
+general-updates-checking = Checking GitHub releases (SHA-256 verified)...
+general-updates-current = You are up to date (Shale v{ $version } · SHA-256 verified release channel).
+general-updates-found = Update available: Shale v{ $version } ({ $tag }).
+general-updates-failed = Update check failed: { $message }
+general-updates-available = Update available { $tag }
+general-updates-release = Release { $tag }
+
+## Settings: Appearance
+
+appearance-label = Appearance and themes
+appearance-subtitle = Built-in dark, light, and WCAG AAA high-contrast palettes, typography controls, and live Zed theme JSON import.
+appearance-theme-tile = Theme { $name }
+appearance-builtin = BUILT-IN THEMES ({ $count })
+appearance-imported = IMPORTED ZED THEMES
+appearance-import = Import Zed Theme JSON
+appearance-import-desc = Paste any standard Zed theme JSON document to preview and apply it live.
+appearance-import-input = Zed theme JSON
+appearance-import-apply = Apply Zed Theme
+appearance-applied = Theme applied
+appearance-applied-body = Active theme: { $name }
+appearance-invalid = Invalid Zed theme
+appearance-typography-label = Typography and reading
+appearance-typography = Typography & Reading
+appearance-typography-desc = Fine-tune prose size, code block size, line height, and interface zoom live.
+appearance-prose = Prose size (12–20 px)
+appearance-prose-dec = Decrease prose size
+appearance-prose-inc = Increase prose size
+appearance-prose-value = Prose size { $size }px
+appearance-code = Code size (11–18 px)
+appearance-code-dec = Decrease code size
+appearance-code-inc = Increase code size
+appearance-code-value = Code size { $size }px
+appearance-line-height = Line height ({ $min }–{ $max })
+appearance-line-height-dec = Decrease line height
+appearance-line-height-inc = Increase line height
+appearance-line-height-value = Line height { $value }
+appearance-zoom = UI Zoom ({ $increase } / { $decrease } / { $reset })
+appearance-zoom-out = Zoom out
+appearance-zoom-in = Zoom in
+appearance-zoom-value = UI zoom { $percent }
+appearance-zoom-reset = Reset zoom
+appearance-preview-label = Live typography preview
+appearance-preview = LIVE PREVIEW
+appearance-preview-text = Native desktop typography scales smoothly across prose, headings, and inline code.
+appearance-a11y-label = Accessibility settings
+appearance-a11y = Accessibility
+appearance-a11y-desc = Motion comfort and high-visibility keyboard focus indicators.
+appearance-motion = Reduced Motion
+appearance-motion-desc = Disable streaming text fade, sparkline animation, and panel spring travel.
+appearance-focus = Always-Visible Focus Rings
+appearance-focus-desc = Render crisp 2px high-contrast focus outlines across keyboard-navigated controls.

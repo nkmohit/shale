@@ -1,5 +1,8 @@
-//! Offscreen Vulkan/Metal screenshot harness rendering 14 deterministic Shale PNGs
-//! (13 at 1440x900 plus 1 responsive 1024x700 compact layout proof).
+//! Offscreen Vulkan/Metal screenshot harness rendering 18 deterministic Shale PNGs
+//! (14 at 1440x900 plus 4 responsive 1024x700 compact layout proofs, 3 of them localized).
+//!
+//! The localized captures need a font with Chinese and Japanese glyphs. macOS has one;
+//! on Debian and Ubuntu install `fonts-noto-cjk`.
 //!
 //! Run with:
 //! `SHALE_SCREENSHOT_DIR=/tmp/shale-screenshots-v5 cargo test -p shale-ui --test render_screenshots`
@@ -18,12 +21,16 @@ use std::sync::Arc;
 use gpui_kit::assets::Assets;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use gpui_kit::base::Root;
+use gpui_kit::component::ActiveTheme as _;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use gpui_kit::test::TestWindowExt as _;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use gpui_kit::{AppContext as _, HeadlessAppContext, px, size};
+use shale_core::{
+    DiscoveredRuntimeSummary, ModelInfo, ProviderConfig, ProviderId, ProviderKind, UiLocale,
+};
 #[cfg(any(target_os = "macos", target_os = "linux"))]
-use shale_core::{DiscoveredRuntimeSummary, ModelInfo, ProviderConfig, ProviderId, ProviderKind};
+use shale_ui::i18n::Translate as _;
 #[cfg(any(target_os = "macos", target_os = "linux"))]
 use shale_ui::{
     AppMode, SettingsTab, ShaleRootView, ShaleUiState, demo_math_mermaid_state,
@@ -390,8 +397,42 @@ fn run_screenshots() {
         |_, _, _| {},
     );
 
+    // 16-18. Localized compact layouts: CJK glyph fallback and the longest labels (German)
+    assert_cjk_fonts_available(&mut cx);
+    let mut zh_state = demo_showcase_state();
+    zh_state.language = UiLocale::ZhCn;
+    zh_state.active_tree = None;
+    zh_state.composer_attachments.clear();
+    capture_state(
+        &mut cx,
+        &out_dir,
+        "16_empty_zh_cn_1024x700.png",
+        1024,
+        700,
+        zh_state,
+        |_, _, _| {},
+    );
+    for (locale, tab, filename) in [
+        (
+            UiLocale::De,
+            SettingsTab::General,
+            "17_settings_general_de_1024x700.png",
+        ),
+        (
+            UiLocale::Ja,
+            SettingsTab::Appearance,
+            "18_settings_appearance_ja_1024x700.png",
+        ),
+    ] {
+        let mut state = demo_showcase_state();
+        state.language = locale;
+        state.mode = AppMode::Settings;
+        state.settings_tab = tab;
+        capture_state(&mut cx, &out_dir, filename, 1024, 700, state, |_, _, _| {});
+    }
+
     println!(
-        "All 15 Shale screenshots rendered cleanly into {}",
+        "All 18 Shale screenshots rendered cleanly into {}",
         out_dir.display()
     );
 
@@ -502,6 +543,34 @@ fn assert_focus_ring_pixels(
             "{label}: focus ring {ring} is {ratio:.2}:1 against {neighbor} on the {side}"
         );
     }
+}
+
+/// Shapes translated text with the interface font, which has no CJK glyphs itself, and
+/// checks that the platform substitutes a font that does instead of drawing empty boxes.
+#[cfg(any(target_os = "macos", target_os = "linux"))]
+fn assert_cjk_fonts_available(cx: &mut HeadlessAppContext) {
+    let handle = cx
+        .open_window(size(px(200.), px(100.)), |_, cx| cx.new(|_| gpui::Empty))
+        .expect("open headless window")
+        .into();
+    cx.update_window(handle, |_, window, cx| {
+        for locale in [UiLocale::ZhCn, UiLocale::Ja] {
+            let text = locale.t("empty-title");
+            let mut style = window.text_style();
+            style.font_family = cx.theme().font_family.clone();
+            let run = style.to_run(text.len());
+            let line = window
+                .text_system()
+                .shape_line(text.clone(), px(14.), &[run], None);
+            let mut glyphs = line.runs.iter().flat_map(|run| run.glyphs.iter());
+            assert!(
+                line.runs.iter().any(|run| !run.glyphs.is_empty())
+                    && glyphs.all(|glyph| glyph.id.0 != 0),
+                "no installed font covers {text:?}; on Linux install fonts-noto-cjk"
+            );
+        }
+    })
+    .unwrap();
 }
 
 #[cfg(any(target_os = "macos", target_os = "linux"))]

@@ -31,6 +31,11 @@ crates/
 - Keep views reactive to `CoreEvent` updates and coalesce streaming text deltas cleanly to stay well within frame budgets.
 - Prefer virtualized scrolling (`gpui_kit::component::list` / virtual list APIs) for message histories so 10,000+ messages render smoothly.
 
+## Localization
+
+- Translated text in `crates/shale-ui/src/views/` comes from the Fluent catalogs in `crates/shale-ui/locales/`: `self.state.language.t("key")`, or `t_with` for placeholders. Other text is a plain English literal, and new text may start as one.
+- A key needs an entry in every catalog, with the same placeholders. `cargo test -p shale-ui --lib i18n` checks this, and rejects unknown and unused keys. Keep a text about money, privacy, deleting, or permissions in English unless its translation is complete and unambiguous. See [`docs/LOCALIZATION.md`](docs/LOCALIZATION.md).
+
 ## Error Handling
 
 - Library crates (`shale-core`, `shale-net`, `shale-store`, `shale-providers`, `shale-mcp`) expose typed errors built with `thiserror`.
