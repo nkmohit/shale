@@ -6,10 +6,12 @@ use shale_core::{
     Attachment, AttachmentId, AttachmentKind, Conversation, ConversationTree, Message,
     MessageStatus, ToolCallOutput, ToolCallRecord,
 };
+use tokio::sync::Mutex as AsyncMutex;
 
 use super::conversations::{handle_create_conversation, handle_select_conversation};
 use super::terminal_snapshots::run_terminal_snapshot_expiry;
 use super::tests::test_engine_state;
+use super::unsaved_replies::save_finished_reply;
 use super::*;
 
 const MIB: usize = 1024 * 1024;
@@ -246,14 +248,13 @@ fn finished_replies_stay_within_their_byte_budget() {
     );
 }
 
-/// Finishes a reply, ends its retention time and waits until its copy is gone.
-async fn expire_finished_reply(state: &Arc<EngineState>, reply: &Message) {
-    finish(state, reply);
-    assert!(
-        state
-            .terminal_message(reply.conversation_id, reply.id)
-            .is_some()
-    );
+/// Ends the retention time of a finished reply and waits until its copy is gone.
+async fn expire_snapshot(state: &Arc<EngineState>, conversation_id: ConversationId) {
+    let has_snapshot = || {
+        let streams = state.streams.lock().expect("lock streams");
+        streams.last_terminal.get(&conversation_id).is_some()
+    };
+    assert!(has_snapshot());
     state
         .streams
         .lock()
@@ -262,10 +263,7 @@ async fn expire_finished_reply(state: &Arc<EngineState>, reply: &Message) {
         .make_all_due();
     let expiry = tokio::spawn(run_terminal_snapshot_expiry(Arc::clone(state)));
     tokio::time::timeout(Duration::from_secs(20), async {
-        while state
-            .terminal_message(reply.conversation_id, reply.id)
-            .is_some()
-        {
+        while has_snapshot() {
             tokio::time::sleep(Duration::from_millis(5)).await;
         }
     })
@@ -284,7 +282,8 @@ async fn finished_reply_is_released_after_its_retention_time() {
     reply.content = "Saved by the stream".into();
     state.store.update_message(&reply).expect("save reply");
 
-    expire_finished_reply(&state, &reply).await;
+    finish(&state, &reply);
+    expire_snapshot(&state, reply.conversation_id).await;
     let stored = state.store.get_message(reply.id).expect("load reply");
     assert_eq!(stored.content, "Saved by the stream");
 }
@@ -298,10 +297,80 @@ async fn unsaved_finished_reply_is_written_before_its_copy_is_released() {
     reply.status = MessageStatus::Complete;
     reply.content = "Never saved by the stream".into();
 
-    expire_finished_reply(&state, &reply).await;
+    finish(&state, &reply);
+    expire_snapshot(&state, reply.conversation_id).await;
     let stored = state.store.get_message(reply.id).expect("load reply");
     assert_eq!(stored.status, MessageStatus::Complete);
     assert_eq!(stored.content, "Never saved by the stream");
+}
+
+/// SQLite refused the final write, so its row has only the text of the last checkpoint. The
+/// limits and the retention time apply to the copy here, but never to the reply itself.
+#[tokio::test]
+async fn unsaved_reply_outlives_every_limit_and_is_not_written_twice() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let path = dir.path().join("test.db");
+    let (mut state, _event_rx) = test_engine_state();
+    let store = Store::open(&path, Arc::clone(&state.secrets)).expect("open file store");
+    Arc::get_mut(&mut state)
+        .expect("state not shared yet")
+        .store = Arc::new(store);
+    let sql = |sql: &str| {
+        rusqlite::Connection::open(&path)
+            .and_then(|conn| conn.execute_batch(sql))
+            .expect("run test SQL");
+    };
+
+    let (tree, mut unsaved) = streaming_tree_with_picture(16);
+    let conversation_id = tree.conversation().id;
+    state.store.save_tree(&tree).expect("save tree");
+    unsaved.status = MessageStatus::Complete;
+    unsaved.content = "Refused by storage".into();
+    sql("CREATE TRIGGER refuse BEFORE UPDATE OF status ON messages
+         BEGIN SELECT RAISE(FAIL, 'database or disk is full'); END;");
+    let kept = save_finished_reply(
+        &state,
+        &unsaved,
+        &AtomicBool::new(false),
+        &AsyncMutex::new(()),
+    )
+    .await;
+    assert!(kept);
+    sql("DROP TRIGGER refuse;");
+    let assert_whole_reply_is_loaded = || {
+        let loaded = state
+            .load_tree_blocking(conversation_id)
+            .expect("load tree");
+        let reply = loaded.get(unsaved.id).expect("reply");
+        assert_eq!(reply.status, MessageStatus::Complete);
+        assert_eq!(reply.content, "Refused by storage");
+    };
+
+    // Storage works again, but only the retries of the unsaved list may write the reply.
+    // They also take away its "Not saved" mark.
+    finish(&state, &unsaved);
+    expire_snapshot(&state, conversation_id).await;
+    let stored = state.store.get_message(unsaved.id).expect("load reply");
+    assert!(stored.status.is_in_progress());
+    assert_whole_reply_is_loaded();
+
+    // Later replies push the copy out by size and by count.
+    finish(&state, &unsaved);
+    for output_bytes in [MAX_TERMINAL_SNAPSHOT_BYTES; 2]
+        .into_iter()
+        .chain([16; MAX_TERMINAL_SNAPSHOTS])
+    {
+        let (_, mut reply) = streaming_tree_with_picture(0);
+        reply.status = MessageStatus::Complete;
+        reply.tool_calls = vec![tool_call_with_output(output_bytes)];
+        finish(&state, &reply);
+    }
+    let has_snapshot = {
+        let streams = state.streams.lock().expect("lock streams");
+        streams.last_terminal.get(&conversation_id).is_some()
+    };
+    assert!(!has_snapshot);
+    assert_whole_reply_is_loaded();
 }
 
 /// The steps of the issue, through the command handlers and SQLite.

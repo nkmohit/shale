@@ -3,8 +3,8 @@ use std::sync::Arc;
 
 use serde_json::Value;
 use shale_core::{
-    Conversation, ConversationId, ConversationTree, CoreEvent, FolderId, Message, MessageId,
-    MessageStatus, PresetId, ToolCallRecord,
+    AttachmentKind, Conversation, ConversationId, ConversationTree, CoreEvent, FolderId, Message,
+    MessageId, MessageStatus, PresetId, ToolCallRecord,
 };
 
 use super::*;
@@ -125,7 +125,8 @@ pub(super) struct TreeCacheStamp {
 ///
 /// Three kinds of tree stay even when they exceed the limits: the `shown` one, any with a
 /// message in progress, and the one the current call is changing. Dropping another tree is
-/// always safe, because SQLite holds everything the cache does.
+/// safe: what SQLite does not have is a finished reply that it refused, and
+/// `load_tree_blocking` adds that one from [`StreamRegistry::unsaved`].
 pub(super) struct TreeCache {
     entries: HashMap<ConversationId, CachedTreeEntry>,
     versions: HashMap<ConversationId, u64>,
@@ -367,6 +368,30 @@ impl TreeCache {
         });
     }
 
+    /// Replaces cached image data with the cleaned images in `history`, so that the next turn
+    /// does not have to rotate and encode them again.
+    ///
+    /// SQLite is not changed, so trees read earlier stay valid and the version is not bumped.
+    /// Images missing from `history` could not be cleaned and are left as they are.
+    fn update_cleaned_images(&mut self, conversation_id: ConversationId, history: &[Message]) {
+        let Some(entry) = self.entries.get_mut(&conversation_id) else {
+            return;
+        };
+        for message in history.iter().filter(|msg| !msg.attachments.is_empty()) {
+            let Some(slot) = entry.tree.get_mut(message.id) else {
+                continue;
+            };
+            for cached in &mut slot.attachments {
+                if cached.kind == AttachmentKind::Image
+                    && let Some(cleaned) = message.attachments.iter().find(|a| a.id == cached.id)
+                    && cached.data_base64 != cleaned.data_base64
+                {
+                    *cached = cleaned.clone();
+                }
+            }
+        }
+    }
+
     fn append_message_content(
         &mut self,
         conversation_id: ConversationId,
@@ -553,7 +578,10 @@ impl EngineState {
         &self,
         conversation_id: ConversationId,
     ) -> shale_store::StoreResult<ConversationTree> {
-        let tree = self.store.load_tree(conversation_id)?;
+        let mut tree = self.store.load_tree(conversation_id)?;
+        if let Ok(reg) = self.streams.lock() {
+            reg.overlay_unsaved(conversation_id, &mut tree);
+        }
         #[cfg(test)]
         self.run_after_tree_load_hook();
         Ok(tree)
@@ -666,6 +694,16 @@ impl EngineState {
     pub(super) fn update_cached_message(&self, conversation_id: ConversationId, message: &Message) {
         if let Ok(mut cache) = self.tree_cache.lock() {
             cache.update_message(conversation_id, message);
+        }
+    }
+
+    pub(super) fn cache_cleaned_images(
+        &self,
+        conversation_id: ConversationId,
+        history: &[Message],
+    ) {
+        if let Ok(mut cache) = self.tree_cache.lock() {
+            cache.update_cleaned_images(conversation_id, history);
         }
     }
 

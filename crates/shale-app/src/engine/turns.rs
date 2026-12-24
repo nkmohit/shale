@@ -10,8 +10,10 @@ use shale_core::{
 use tokio::sync::Mutex as AsyncMutex;
 
 use super::assistant_stream::{AssistantStreamParams, spawn_assistant_stream};
+use super::image_metadata::clean_message_images;
 use super::titles::derive_conversation_title;
 use super::tree_cache::reconcile_tree_in_progress_messages;
+use super::unsaved_replies::save_finished_reply;
 use super::*;
 
 pub(super) struct SendMessageParams {
@@ -53,7 +55,7 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
         conversation_id,
         parent_id,
         content,
-        attachments,
+        mut attachments,
         provider_id,
         provider,
         model_id,
@@ -78,6 +80,9 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
         && !state.is_manually_renamed(conversation_id);
 
     let prep = tokio::task::spawn_blocking(move || {
+        // The title is made from what the user wrote, without notes about images.
+        let mut stored_content = content_clone.clone();
+        let omitted_images = clean_message_images(&mut stored_content, &mut attachments);
         let (mut tree, created_conversation) = match cached {
             Some(tree) => (tree, false),
             None => match store.load_tree(conversation_id) {
@@ -106,7 +111,7 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
             parent_id.or(tree.conversation().active_leaf)
         };
 
-        let mut user_msg = Message::user(conversation_id, effective_parent, content_clone);
+        let mut user_msg = Message::user(conversation_id, effective_parent, stored_content);
         user_msg.attachments = attachments;
         let user_id = tree.insert_message(user_msg.clone())?;
         store.insert_message(&user_msg)?;
@@ -118,7 +123,7 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
             && (existing_title.is_empty()
                 || existing_title.eq_ignore_ascii_case("new chat")
                 || existing_title.eq_ignore_ascii_case(FALLBACK_CONVERSATION_TITLE))
-            && let Some(derived) = derive_conversation_title(&user_msg.content)
+            && let Some(derived) = derive_conversation_title(&content_clone)
         {
             tree.conversation_mut().title = derived.clone();
             store.rename_conversation(conversation_id, &derived)?;
@@ -146,11 +151,13 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
             assistant_msg,
             history,
             conversations_changed,
+            omitted_images,
         ))
     })
     .await;
 
-    let (tree, user_msg, assistant_msg, history, conversations_changed) = match prep {
+    let (tree, user_msg, assistant_msg, history, conversations_changed, omitted_images) = match prep
+    {
         Ok(Ok(tuple)) => tuple,
         Ok(Err(err)) => {
             state.notify(
@@ -178,6 +185,7 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
         message: Box::new(assistant_msg.clone()),
     });
     state.emit(CoreEvent::ConversationUpdated { conversation: conv });
+    state.notify_images_not_sent(&omitted_images);
 
     spawn_assistant_stream(
         Arc::clone(state),
@@ -204,8 +212,8 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
     let EditAndBranchParams {
         conversation_id,
         target_message_id,
-        new_content,
-        attachments,
+        mut new_content,
+        mut attachments,
         provider_id,
         provider,
         model_id,
@@ -227,6 +235,7 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
     let model_clone = model_id.clone();
 
     let prep = tokio::task::spawn_blocking(move || {
+        let omitted_images = clean_message_images(&mut new_content, &mut attachments);
         let mut tree = match cached {
             Some(tree) => tree,
             None => store.load_tree(conversation_id)?,
@@ -252,11 +261,11 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
         store.insert_message(&assistant_msg)?;
         store.set_active_leaf(conversation_id, Some(assistant_id))?;
 
-        Ok::<_, shale_store::StoreError>((tree, assistant_msg, history))
+        Ok::<_, shale_store::StoreError>((tree, assistant_msg, history, omitted_images))
     })
     .await;
 
-    let (tree, assistant_msg, history) = match prep {
+    let (tree, assistant_msg, history, omitted_images) = match prep {
         Ok(Ok(tuple)) => tuple,
         Ok(Err(err)) => {
             state.notify(
@@ -279,6 +288,7 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
     state.emit(CoreEvent::ConversationLoaded {
         tree: Box::new(tree),
     });
+    state.notify_images_not_sent(&omitted_images);
 
     spawn_assistant_stream(
         Arc::clone(state),
@@ -472,29 +482,8 @@ pub(super) async fn finalize_cancelled(
     assistant_msg.usage = resolved_usage;
     assistant_msg.latency = latency;
 
-    {
-        let _persist_guard = persist_lock.lock().await;
-        if suppress_events.load(Ordering::SeqCst) || state.is_conversation_deleted(conversation_id)
-        {
-            return;
-        }
-        let store = Arc::clone(&state.store);
-        let snap = assistant_msg.clone();
-        match tokio::task::spawn_blocking(move || store.update_message(&snap)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(shale_store::StoreError::NotFound { .. }))
-                if suppress_events.load(Ordering::SeqCst)
-                    || state.is_conversation_deleted(conversation_id) =>
-            {
-                return;
-            }
-            Ok(Err(err)) => {
-                state.report_persistence_error("Failed to persist cancelled message", err);
-            }
-            Err(err) => {
-                state.report_persistence_error("Cancelled message persistence task failed", err);
-            }
-        }
+    if !save_finished_reply(state, assistant_msg, suppress_events, persist_lock).await {
+        return;
     }
 
     let emitted = state.finalize_stream_and_emit(
@@ -516,8 +505,11 @@ pub(super) async fn finalize_cancelled(
             .emit_conversation_summary_updated(conversation_id)
             .await;
     }
+    state.retry_unsaved_reply(message_id);
 }
 
+/// Finishes a failed turn. The caller sets `assistant_msg.usage` to what the provider already
+/// reported, such as earlier tool rounds, and this function counts its cost.
 pub(super) async fn persist_and_emit_stream_error(
     state: &Arc<EngineState>,
     assistant_msg: &mut Message,
@@ -532,32 +524,11 @@ pub(super) async fn persist_and_emit_stream_error(
     }
 
     assistant_msg.status = MessageStatus::Error(error.clone());
-    {
-        let _persist_guard = persist_lock.lock().await;
-        if suppress_events.load(Ordering::SeqCst) || state.is_conversation_deleted(conversation_id)
-        {
-            return false;
-        }
-        let store = Arc::clone(&state.store);
-        let snap = assistant_msg.clone();
-        match tokio::task::spawn_blocking(move || store.update_message(&snap)).await {
-            Ok(Ok(())) => {}
-            Ok(Err(shale_store::StoreError::NotFound { .. }))
-                if suppress_events.load(Ordering::SeqCst)
-                    || state.is_conversation_deleted(conversation_id) =>
-            {
-                return false;
-            }
-            Ok(Err(err)) => {
-                state.report_persistence_error("Failed to persist stream error state", err);
-            }
-            Err(err) => {
-                state.report_persistence_error("Stream error persistence task failed", err);
-            }
-        }
+    if !save_finished_reply(state, assistant_msg, suppress_events, persist_lock).await {
+        return false;
     }
 
-    state.finalize_stream_and_emit(
+    let emitted = state.finalize_stream_and_emit(
         conversation_id,
         message_id,
         suppress_events,
@@ -566,8 +537,14 @@ pub(super) async fn persist_and_emit_stream_error(
             conversation_id,
             message_id,
             error,
+            usage: assistant_msg.usage,
         },
-    )
+    );
+    if emitted {
+        state.record_message_cost(assistant_msg).await;
+    }
+    state.retry_unsaved_reply(message_id);
+    emitted
 }
 
 pub(super) fn combine_usage(a: Option<TokenUsage>, b: Option<TokenUsage>) -> Option<TokenUsage> {

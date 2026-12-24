@@ -5,12 +5,14 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use shale_core::{
     ConversationId, ConversationTree, CoreEvent, Message, MessageId, MessageStatus, ToolCallRecord,
 };
-use tokio::sync::{Mutex as AsyncMutex, watch};
+use tokio::sync::{Mutex as AsyncMutex, Notify, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::mcp::upsert_tool_call_record;
+use super::stream_recovery::recover_panicked_stream;
 use super::terminal_snapshots::TerminalSnapshots;
 use super::tree_cache::reconcile_orphaned_streaming_messages;
+use super::unsaved_replies::UnsavedReply;
 use super::*;
 
 /// Live in-memory state for an actively streaming assistant message.
@@ -32,6 +34,11 @@ pub(super) struct StreamRegistry {
     pub(super) active: HashMap<ConversationId, ActiveStream>,
     pub(super) last_terminal: TerminalSnapshots,
     pub(super) deleted_conversations: HashSet<ConversationId>,
+    /// Finished replies that could not be written to SQLite yet.
+    pub(super) unsaved: HashMap<MessageId, UnsavedReply>,
+    pub(super) unsaved_retry_running: bool,
+    /// Makes the retry task try before its pause ends.
+    pub(super) unsaved_retry: Arc<Notify>,
 }
 
 impl StreamRegistry {
@@ -40,6 +47,9 @@ impl StreamRegistry {
             active: HashMap::new(),
             last_terminal: TerminalSnapshots::default(),
             deleted_conversations: HashSet::new(),
+            unsaved: HashMap::new(),
+            unsaved_retry_running: false,
+            unsaved_retry: Arc::new(Notify::new()),
         }
     }
 
@@ -63,6 +73,7 @@ impl StreamRegistry {
             msg.latency = term.message.latency;
             msg.status = term.message.status.clone();
         }
+        self.overlay_unsaved(conversation_id, tree);
     }
 }
 
@@ -73,10 +84,50 @@ pub(super) struct ActiveStreamGuard {
     pub(super) conversation_id: ConversationId,
     pub(super) message_id: MessageId,
     pub(super) done_tx: watch::Sender<bool>,
+    /// The message as it was when streaming began, used to rebuild it after a panic.
+    pub(super) initial_message: Message,
+    pub(super) suppress_events: Arc<AtomicBool>,
+    pub(super) persist_lock: Arc<AsyncMutex<()>>,
+}
+
+impl ActiveStreamGuard {
+    /// Settles the message after a panic, unless it was already finished.
+    ///
+    /// Without this the message would stay in its streaming state until restart.
+    /// The registry entry is kept until then so that a follow-up command still
+    /// waits for this message to settle.
+    fn finish_after_panic(&self, runtime: &tokio::runtime::Handle) {
+        let state = Arc::clone(&self.state);
+        let mut message = self.initial_message.clone();
+        let was_live = state.copy_active_stream_into(&mut message);
+        let suppress_events = Arc::clone(&self.suppress_events);
+        let persist_lock = Arc::clone(&self.persist_lock);
+        let done_tx = self.done_tx.clone();
+        runtime.spawn(async move {
+            recover_panicked_stream(
+                &state,
+                &mut message,
+                was_live,
+                &suppress_events,
+                &persist_lock,
+            )
+            .await;
+            state.remove_active_stream(message.conversation_id, message.id);
+            // The panic may have hit after a failed save, before the turn asked for retries.
+            state.retry_unsaved_reply(message.id);
+            let _ = done_tx.send(true);
+        });
+    }
 }
 
 impl Drop for ActiveStreamGuard {
     fn drop(&mut self) {
+        if std::thread::panicking()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            self.finish_after_panic(&runtime);
+            return;
+        }
         self.state
             .remove_active_stream(self.conversation_id, self.message_id);
         let _ = self.done_tx.send(true);
@@ -119,6 +170,9 @@ impl EngineState {
         message_id: MessageId,
     ) -> Option<Message> {
         let reg = self.streams.lock().ok()?;
+        if let Some(unsaved) = reg.unsaved_in(conversation_id).find(|m| m.id == message_id) {
+            return Some(unsaved.clone());
+        }
         let message = &reg.last_terminal.get(&conversation_id)?.message;
         (message.id == message_id && !message.status.is_in_progress()).then(|| message.clone())
     }
@@ -209,6 +263,23 @@ impl EngineState {
                 prev.cancel.cancel();
             }
         }
+    }
+
+    /// Overwrites `message` with the content streamed for it so far.
+    ///
+    /// Returns `false` and leaves `message` alone if its stream is not registered
+    /// any more, so the caller cannot mistake an outdated copy for the live text.
+    fn copy_active_stream_into(&self, message: &mut Message) -> bool {
+        if let Ok(reg) = self.streams.lock()
+            && let Some(active) = reg.active.get(&message.conversation_id)
+            && active.message_id == message.id
+        {
+            message.content.clone_from(&active.content);
+            message.reasoning.clone_from(&active.reasoning);
+            message.tool_calls.clone_from(&active.tool_calls);
+            return true;
+        }
+        false
     }
 
     pub(super) fn remove_active_stream(
@@ -500,12 +571,21 @@ impl EngineState {
             msg.latency = term.message.latency;
             msg.status = term.message.status.clone();
         }
+        reg.overlay_unsaved(conversation_id, &mut tree);
 
         // Emit while holding the stream registry lock so no StreamDelta or StreamFinished
         // can interleave out-of-order with the overlaid snapshot.
         self.emit(CoreEvent::ConversationLoaded {
             tree: Box::new(tree),
         });
+        // A window opened after the failed save has not heard of it yet.
+        for unsaved in reg.unsaved_in(conversation_id) {
+            self.emit(CoreEvent::ReplySaveStateChanged {
+                conversation_id,
+                message_id: unsaved.id,
+                saved: false,
+            });
+        }
     }
 
     pub(super) fn finalize_stream_and_emit(
@@ -540,6 +620,13 @@ impl EngineState {
         reg.last_terminal
             .record(conversation_id, terminal_snapshot.clone());
         self.emit(event);
+        if reg.unsaved.contains_key(&message_id) {
+            self.emit(CoreEvent::ReplySaveStateChanged {
+                conversation_id,
+                message_id,
+                saved: false,
+            });
+        }
         true
     }
 }

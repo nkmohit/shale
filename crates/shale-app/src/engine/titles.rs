@@ -116,6 +116,59 @@ pub(super) async fn collect_provider_completion(
     tokio::time::timeout(timeout, fut).await.ok().flatten()
 }
 
+/// Whether `title` is still the default or the immediate heuristic title, so that a refined
+/// one may replace it. Pre-named and forked conversations keep their title.
+fn is_automatic_title(title: &str, first_user_content: &str) -> bool {
+    let title = title.trim();
+    title.is_empty()
+        || title.eq_ignore_ascii_case("new chat")
+        || title.eq_ignore_ascii_case(FALLBACK_CONVERSATION_TITLE)
+        || derive_conversation_title(first_user_content).as_deref() == Some(title)
+        || title == shale_core::generate_auto_title(first_user_content)
+}
+
+/// Stores a title refined by a model if the title is still `replaced_title`. A name the user
+/// gave while the model was answering always wins.
+pub(super) async fn store_refined_title(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+    replaced_title: String,
+    refined_title: String,
+) {
+    if state.is_conversation_deleted(conversation_id) || state.is_manually_renamed(conversation_id)
+    {
+        return;
+    }
+    let store = Arc::clone(&state.store);
+    match tokio::task::spawn_blocking(move || {
+        if !store.replace_conversation_title(conversation_id, &replaced_title, &refined_title)? {
+            return Ok(None);
+        }
+        store.get_conversation(conversation_id).map(Some)
+    })
+    .await
+    {
+        Ok(Ok(Some(conversation))) => {
+            if !state.is_conversation_deleted(conversation_id) {
+                state.update_cached_conversation(&conversation);
+                state.emit(CoreEvent::ConversationUpdated { conversation });
+                state
+                    .emit_conversation_summary_updated(conversation_id)
+                    .await;
+            }
+        }
+        Ok(Ok(None)) => {
+            tracing::debug!("background auto-title dropped: the title changed meanwhile");
+        }
+        Ok(Err(err)) => {
+            tracing::debug!(error = %err, "background auto-title persistence skipped");
+        }
+        Err(err) => {
+            tracing::debug!(error = %err, "background auto-title blocking task failed");
+        }
+    }
+}
+
 /// Spawns a fire-and-forget background task to refine a new conversation's title
 /// after its first completed assistant turn. Never blocks streaming and never
 /// overwrites titles manually set via [`AppCommand::RenameConversation`].
@@ -140,20 +193,14 @@ pub(super) fn maybe_spawn_background_auto_title(
         return;
     }
 
-    // Only refine conversations whose current title is still default or matches the
-    // immediate heuristic title; never overwrite pre-named or forked conversations.
-    if let Some(tree) = state.cached_tree_clone(conversation_id) {
-        let current = tree.conversation().title.trim();
-        let heuristic = derive_conversation_title(&first_user_content);
-        let core_auto_title = shale_core::generate_auto_title(&first_user_content);
-        let is_auto_eligible = current.is_empty()
-            || current.eq_ignore_ascii_case("new chat")
-            || current.eq_ignore_ascii_case(FALLBACK_CONVERSATION_TITLE)
-            || heuristic.as_deref() == Some(current)
-            || current == core_auto_title;
-        if !is_auto_eligible {
-            return;
-        }
+    let cached_title = state
+        .cached_tree_clone(conversation_id)
+        .map(|tree| tree.conversation().title.clone());
+    if cached_title
+        .as_deref()
+        .is_some_and(|title| !is_automatic_title(title, &first_user_content))
+    {
+        return;
     }
 
     let target_model = match mode {
@@ -175,6 +222,22 @@ pub(super) fn maybe_spawn_background_auto_title(
         {
             return;
         }
+
+        // The title that the refined one may replace, as it was before the model was asked.
+        let replaced_title = match cached_title {
+            Some(title) => title,
+            None => {
+                let store = Arc::clone(&state.store);
+                match tokio::task::spawn_blocking(move || store.get_conversation(conversation_id))
+                    .await
+                {
+                    Ok(Ok(conv)) if is_automatic_title(&conv.title, &first_user_content) => {
+                        conv.title
+                    }
+                    _ => return,
+                }
+            }
+        };
 
         let user_snippet: String = first_user_content.chars().take(600).collect();
         let assistant_snippet: String = first_assistant_content.chars().take(400).collect();
@@ -207,39 +270,12 @@ pub(super) fn maybe_spawn_background_auto_title(
             return;
         };
 
-        if state.shutdown.is_cancelled()
-            || state.is_conversation_deleted(conversation_id)
-            || state.is_manually_renamed(conversation_id)
-        {
-            return;
-        }
-
-        let store = Arc::clone(&state.store);
-        let title_for_db = refined_title.clone();
-        match tokio::task::spawn_blocking(move || {
-            store.rename_conversation(conversation_id, &title_for_db)?;
-            store.get_conversation(conversation_id)
-        })
-        .await
-        {
-            Ok(Ok(conversation)) => {
-                if !state.is_manually_renamed(conversation_id)
-                    && !state.is_conversation_deleted(conversation_id)
-                {
-                    state.update_cached_conversation(&conversation);
-                    state.emit(CoreEvent::ConversationUpdated { conversation });
-                    state
-                        .emit_conversation_summary_updated(conversation_id)
-                        .await;
-                }
-            }
-            Ok(Err(err)) => {
-                tracing::debug!(error = %err, "background auto-title persistence skipped");
-            }
-            Err(err) => {
-                tracing::debug!(error = %err, "background auto-title blocking task failed");
-            }
-        }
+        // Renames run on the same lane, so one is either finished here or comes later and wins.
+        // The conditional write also covers changes made outside the lane.
+        let lane_state = Arc::clone(&state);
+        state.enqueue_conversation_task(conversation_id, async move {
+            store_refined_title(&lane_state, conversation_id, replaced_title, refined_title).await;
+        });
     });
 }
 

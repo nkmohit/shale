@@ -675,6 +675,38 @@ fn mermaid_subgraphs_and_composite_states_render_titled_containers(cx: &mut Test
 }
 
 #[gpui_kit::test]
+fn reply_badge_counts_unspaced_scripts_when_usage_is_missing(cx: &mut TestAppContext) {
+    let mut state = shale_ui::ShaleUiState::default();
+    state.mode = AppMode::Chat;
+    let conv = Conversation::new("Japanese reply without usage");
+    let user = Message::user(conv.id, None, "Say something in Japanese.");
+    let reply_text = "日本語のテキストを入力してください。これはテストです。";
+    let reply = Message::assistant(
+        conv.id,
+        Some(user.id),
+        ProviderKind::OpenAiCompatible,
+        "local-model",
+        reply_text,
+        MessageStatus::Complete,
+    );
+    state.active_tree =
+        Some(ConversationTree::from_messages(conv, vec![user, reply]).expect("valid tree"));
+    let (handle, _view, _) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        // 27 characters, two of them full stops.
+        let tokens = shale_core::estimate_tokens(reply_text);
+        assert_eq!(tokens, 27);
+        assert_eq!(
+            window.find("msg-word-token-badge-1").label(),
+            Some(format!("25 words · {tokens} tok").as_str())
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn stopped_message_renders_badge_partial_usage_continue_action_and_never_zero_tps(
     cx: &mut TestAppContext,
 ) {
@@ -1273,7 +1305,7 @@ fn active_citation_eviction_remeasures_both_evicted_and_incoming_scroller_rows(
                 excerpt: format!(
                     "Detailed retrieved excerpt #{c_ix} for turn {ix} covering virtual list row invalidation."
                 ),
-                score: 0.94,
+                score: 0.94, url: None,
             })
             .collect();
         state.apply_core_event(CoreEvent::KnowledgeCitationsLoaded {
@@ -1358,6 +1390,7 @@ fn active_citation_eviction_remeasures_both_evicted_and_incoming_scroller_rows(
                                 "Incoming 257th citation that evicts the oldest active citation."
                                     .into(),
                             score: 0.96,
+                            url: None,
                         }],
                     },
                     window,
@@ -1655,4 +1688,70 @@ fn sibling_counter_marks_reply_generating_on_another_branch(cx: &mut TestAppCont
         AppCommand::StopGeneration { conversation_id, message_id }
             if *conversation_id == conv_id && *message_id == Some(live_id)
     )));
+}
+
+#[gpui_kit::test]
+fn unsaved_reply_is_marked_until_saved_and_failed_turn_shows_its_usage_703_710(
+    cx: &mut TestAppContext,
+) {
+    let mut state = shale_ui::ShaleUiState::default();
+    state.mode = AppMode::Chat;
+    let conv = Conversation::new("Unsaved Reply");
+    let conversation_id = conv.id;
+    let user = Message::user(conversation_id, None, "Question");
+    let reply = Message::assistant(
+        conversation_id,
+        Some(user.id),
+        ProviderKind::OpenAiCompatible,
+        "gpt-4o",
+        "Kept **answer**",
+        MessageStatus::Streaming,
+    );
+    let message_id = reply.id;
+    state.active_tree =
+        Some(ConversationTree::from_messages(conv, vec![user, reply]).expect("valid tree"));
+    let (handle, view, _cmds) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        let usage = TokenUsage {
+            input_tokens: 300,
+            output_tokens: 30,
+            ..TokenUsage::default()
+        };
+        let save_state = |saved| CoreEvent::ReplySaveStateChanged {
+            conversation_id,
+            message_id,
+            saved,
+        };
+        view.update(cx, |v, cx| {
+            let failed = CoreEvent::StreamError {
+                conversation_id,
+                message_id,
+                error: "overloaded".into(),
+                usage: Some(usage),
+            };
+            v.apply_core_event(failed, window, cx);
+            v.apply_core_event(save_state(false), window, cx);
+        });
+        window.render_frame(cx);
+        let (session_usage, _) = view.read(cx).state().active_path_usage_and_cost();
+        assert_eq!(session_usage, usage);
+
+        let label = window
+            .find(("msg-unsaved", 1_usize))
+            .label()
+            .expect("banner label")
+            .to_owned();
+        assert!(label.starts_with("Not saved."), "{label}");
+        window.click(("msg-unsaved-copy", 1_usize), cx);
+        assert_eq!(
+            cx.read_from_clipboard().and_then(|item| item.text()),
+            Some("Kept **answer**".to_owned())
+        );
+
+        view.update(cx, |v, cx| v.apply_core_event(save_state(true), window, cx));
+        window.render_frame(cx);
+        assert!(window.try_find(("msg-unsaved", 1_usize)).is_none());
+    })
+    .unwrap();
 }

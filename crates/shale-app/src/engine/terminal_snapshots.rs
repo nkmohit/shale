@@ -19,6 +19,10 @@ pub(super) struct TerminalStreamSnapshot {
 }
 
 /// The last finished reply of each conversation, limited by count, bytes and age.
+///
+/// These copies only bridge tree reads that began before the reply was saved, so any of them
+/// may be dropped. Replies that SQLite refused are kept in [`StreamRegistry::unsaved`], which
+/// has no limit.
 #[derive(Default)]
 pub(super) struct TerminalSnapshots {
     entries: HashMap<ConversationId, TerminalStreamSnapshot>,
@@ -152,13 +156,14 @@ pub(super) async fn run_terminal_snapshot_expiry(state: Arc<EngineState>) {
 }
 
 impl EngineState {
-    /// Drops snapshot `seq` after making sure that SQLite has the finished reply.
+    /// Drops snapshot `seq` after making sure that the finished reply is kept elsewhere.
     ///
-    /// If the stream's own final write failed, the snapshot is the only complete copy, and
-    /// without it the next command would mark the reply as cancelled.
+    /// A reply in [`StreamRegistry::unsaved`] has its own retries, so nothing is written for it
+    /// here. A crashed stream whose save failed is not in that list. Its snapshot is written
+    /// first, or the next command would mark the reply as cancelled.
     async fn release_terminal_snapshot(&self, conversation_id: ConversationId, seq: u64) {
         let finished = {
-            let Ok(reg) = self.streams.lock() else {
+            let Ok(mut reg) = self.streams.lock() else {
                 return;
             };
             match reg.last_terminal.get(&conversation_id) {
@@ -167,6 +172,10 @@ impl EngineState {
                 Some(snapshot)
                     if snapshot.seq == seq && !reg.active.contains_key(&conversation_id) =>
                 {
+                    if reg.unsaved.contains_key(&snapshot.message.id) {
+                        reg.last_terminal.remove(&conversation_id);
+                        return;
+                    }
                     snapshot.message.clone()
                 }
                 _ => return,

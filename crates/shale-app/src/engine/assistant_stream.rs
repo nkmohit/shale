@@ -11,11 +11,12 @@ use shale_core::{
 };
 use shale_mcp::{ToolOutputBudget, apply_tool_output_budget};
 use shale_providers::{
-    ChatRequest, CoalesceConfig, CoalescedEvent, FinishReason, PromptReuse, ProviderError,
-    coalesce_stream,
+    ChatRequest, CoalesceConfig, CoalescedEvent, FinishReason, PAUSED_TURN_REASON, PromptReuse,
+    ProviderError, coalesce_stream,
 };
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
+use super::image_metadata::clean_history_images;
 use super::knowledge::inject_knowledge_context;
 use super::mcp::{
     PendingWireToolCall, RefusedToolCallParams, ToolRoundContext, execute_round_tool_calls,
@@ -24,6 +25,8 @@ use super::mcp::{
 use super::streaming::ActiveStreamGuard;
 use super::titles::maybe_spawn_background_auto_title;
 use super::turns::{combine_usage, finalize_cancelled, persist_and_emit_stream_error};
+use super::unsaved_replies::save_finished_reply;
+use super::web_tools::{NATIVE_SEARCH_REFUSED_HINT, WebTurn, is_native_search_refusal};
 use super::{EngineState, FILTERED_TOOL_CALL_REASON, TRUNCATED_TOOL_CALL_REASON};
 
 pub(super) struct AssistantStreamParams {
@@ -150,6 +153,9 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             conversation_id,
             message_id,
             done_tx,
+            initial_message: assistant_msg.clone(),
+            suppress_events: Arc::clone(&suppress_events),
+            persist_lock: Arc::clone(&persist_lock),
         };
 
         let overall_started = Instant::now();
@@ -203,8 +209,8 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
         };
 
         let own_system_prompt = params.system_prompt.clone();
-        if use_knowledge
-            && !inject_knowledge_context(
+        let knowledge_citations = if use_knowledge {
+            inject_knowledge_context(
                 &state,
                 conversation_id,
                 message_id,
@@ -214,7 +220,10 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                 &suppress_events,
             )
             .await
-        {
+        } else {
+            Some(Vec::new())
+        };
+        let Some(knowledge_citations) = knowledge_citations else {
             finalize_cancelled(
                 &state,
                 &mut assistant_msg,
@@ -226,6 +235,38 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             )
             .await;
             return;
+        };
+
+        // Images are replayed on every turn, and those stored by older versions or imported
+        // still hold their metadata. The request and the cached tree get the cleaned image, the
+        // stored message does not change. An image that cannot be cleaned is replaced by a note.
+        if history.iter().any(|msg| !msg.attachments.is_empty()) {
+            let task_state = Arc::clone(&state);
+            let cleaned = tokio::task::spawn_blocking(move || {
+                let omitted = clean_history_images(&mut history);
+                task_state.cache_cleaned_images(conversation_id, &history);
+                (history, omitted)
+            })
+            .await;
+            match cleaned {
+                Ok((cleaned_history, omitted)) => {
+                    history = cleaned_history;
+                    if !suppress_events.load(Ordering::SeqCst) {
+                        state.notify_images_not_sent(&omitted);
+                    }
+                }
+                Err(err) => {
+                    persist_and_emit_stream_error(
+                        &state,
+                        &mut assistant_msg,
+                        format!("Could not remove image metadata: {err}"),
+                        &suppress_events,
+                        &persist_lock,
+                    )
+                    .await;
+                    return;
+                }
+            }
         }
 
         // Retrieved passages are appended to the system prompt for this turn only.
@@ -235,6 +276,17 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             .map_or(0, |prompt| prompt.len());
 
         let effective_provider_id = Some(resolved_cfg.id);
+        let web = WebTurn::prepare(
+            &state,
+            client.as_ref(),
+            &model_id,
+            state.cached_supports_tools(effective_provider_id, provider_kind, &model_id),
+            &assistant_msg,
+            &history,
+            knowledge_citations,
+        )
+        .await;
+
         let mut replay_state: HashMap<String, Value> = HashMap::new();
         let mut last_persist = Instant::now();
         let max_rounds = state.config.max_tool_rounds.max(1);
@@ -277,7 +329,10 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                 );
             }
 
-            let tools = state.mcp.tools();
+            let mut tools = state.mcp.tools();
+            if let Some(web) = &web {
+                tools.extend(web.tool_specs());
+            }
             let prompt_reuse = if has_turn_only_context {
                 PromptReuse::Turn {
                     stable_system_bytes,
@@ -290,6 +345,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             };
             let chat_req = ChatRequest::new(model_id.clone(), req_history, params.clone())
                 .with_tools(tools)
+                .with_native_web_search(web.as_ref().is_some_and(|w| w.native_search))
                 .with_replay_state(replay_state.clone())
                 .with_prompt_reuse(prompt_reuse)
                 .with_response_header_timeout(state.response_header_timeout())
@@ -328,10 +384,16 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                         )
                         .await;
                     } else {
+                        // Earlier tool rounds of this turn were already billed.
+                        assistant_msg.usage = total_usage;
+                        let mut message = err.to_string();
+                        if chat_req.native_web_search && is_native_search_refusal(&err) {
+                            message.push_str(NATIVE_SEARCH_REFUSED_HINT);
+                        }
                         persist_and_emit_stream_error(
                             &state,
                             &mut assistant_msg,
-                            err.to_string(),
+                            message,
                             &suppress_events,
                             &persist_lock,
                         )
@@ -440,6 +502,19 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                             provider_state,
                         });
                     }
+                    Ok(CoalescedEvent::WebCitation(page)) => {
+                        if let Some(web) = &web {
+                            web.add_native_citation(&state, &page, &suppress_events);
+                        }
+                    }
+                    Ok(CoalescedEvent::ReplayState {
+                        provider_call_id,
+                        state,
+                    }) => {
+                        // In memory only: search results are large, and later
+                        // messages do not send them back.
+                        replay_state.insert(provider_call_id, state);
+                    }
                     Ok(CoalescedEvent::Usage(u)) => {
                         round_usage = Some(u);
                     }
@@ -475,6 +550,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                             )
                             .await;
                         } else {
+                            assistant_msg.usage = combine_usage(total_usage, round_usage);
                             persist_and_emit_stream_error(
                                 &state,
                                 &mut assistant_msg,
@@ -543,7 +619,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                     .await;
                 }
                 assistant_msg.usage = total_usage;
-                let emitted = persist_and_emit_stream_error(
+                persist_and_emit_stream_error(
                     &state,
                     &mut assistant_msg,
                     reason.to_owned(),
@@ -551,9 +627,6 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                     &persist_lock,
                 )
                 .await;
-                if emitted {
-                    state.record_message_cost(&assistant_msg).await;
-                }
                 return;
             }
 
@@ -574,36 +647,10 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                 assistant_msg.usage = total_usage;
                 assistant_msg.latency = Some(latency);
 
+                if !save_finished_reply(&state, &assistant_msg, &suppress_events, &persist_lock)
+                    .await
                 {
-                    let _persist_guard = persist_lock.lock().await;
-                    if suppress_events.load(Ordering::SeqCst)
-                        || state.is_conversation_deleted(conversation_id)
-                    {
-                        return;
-                    }
-                    let store = Arc::clone(&state.store);
-                    let snap = assistant_msg.clone();
-                    match tokio::task::spawn_blocking(move || store.update_message(&snap)).await {
-                        Ok(Ok(())) => {}
-                        Ok(Err(shale_store::StoreError::NotFound { .. }))
-                            if suppress_events.load(Ordering::SeqCst)
-                                || state.is_conversation_deleted(conversation_id) =>
-                        {
-                            return;
-                        }
-                        Ok(Err(err)) => {
-                            state.report_persistence_error(
-                                "Failed to persist completed message",
-                                err,
-                            );
-                        }
-                        Err(err) => {
-                            state.report_persistence_error(
-                                "Completed message persistence task failed",
-                                err,
-                            );
-                        }
-                    }
+                    return;
                 }
 
                 let emitted = state.finalize_stream_and_emit(
@@ -620,6 +667,14 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                     },
                 );
                 if emitted {
+                    if matches!(&round_finish, Some(FinishReason::Other(r)) if r == PAUSED_TURN_REASON)
+                    {
+                        state.notify(
+                            NotificationLevel::Warning,
+                            "Answer May Be Incomplete",
+                            "The provider paused this turn during a long web search. Send a follow-up message to continue.",
+                        );
+                    }
                     state.record_message_cost(&assistant_msg).await;
                     state
                         .emit_conversation_summary_updated(conversation_id)
@@ -639,6 +694,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                         );
                     }
                 }
+                state.retry_unsaved_reply(message_id);
                 return;
             }
 
@@ -707,7 +763,6 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                         "Tool Round Limit Reached",
                         error_msg,
                     );
-                    state.record_message_cost(&assistant_msg).await;
                     state
                         .emit_conversation_summary_updated(conversation_id)
                         .await;
@@ -720,6 +775,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                 message_id,
                 round_span,
                 chat_req: &chat_req,
+                web: web.as_ref(),
                 cancel: &cancel,
                 suppress_events: &suppress_events,
                 persist_lock: &persist_lock,
