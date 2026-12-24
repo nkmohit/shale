@@ -50,7 +50,7 @@ pub(super) async fn handle_refresh_models(
                 res = async {
                     let mut models = client.list_models().await?;
                     state
-                        .load_local_contexts(cfg.id, cfg.kind, client.as_ref(), &mut models)
+                        .load_local_contexts(&cfg, client.as_ref(), &mut models)
                         .await;
                     Ok::<_, ProviderError>(models)
                 } => res,
@@ -67,7 +67,7 @@ pub(super) async fn handle_refresh_models(
                         && let Ok(mut cat) = state.model_catalog.lock()
                     {
                         cat.insert(cfg.kind, models.clone());
-                        state.set_shared_list_card(cfg.kind, cfg.id);
+                        state.set_shared_list_card(cfg.kind, Some(cfg.id));
                     }
                     state.emit(CoreEvent::ModelsUpdated {
                         provider_id: Some(cfg.id),

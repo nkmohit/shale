@@ -10,7 +10,7 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Duration, FixedOffset, Local, TimeZone, Utc};
 use serde_json::json;
-use shale_core::local_runtime::{OllamaSettings, ServedContext};
+use shale_core::local_runtime::{ModelHost, OllamaSettings, ServedContext};
 use shale_core::mcp::parse_scoped_tool_key;
 use shale_core::{
     AppCommand, AppPreferences, ArenaColumn, ArenaSession, ArenaSessionId, ArenaTarget,
@@ -4619,10 +4619,37 @@ impl ShaleUiState {
         prefs
     }
 
+    /// The Ollama card that the active model runs on, if Ollama is active.
+    #[must_use]
+    pub fn active_ollama_card(&self) -> Option<&ProviderConfig> {
+        if self.active_provider != ProviderKind::Ollama {
+            return None;
+        }
+        match self.active_provider_id {
+            Some(id) => self.providers.iter().find(|card| card.id == id),
+            None => self
+                .providers
+                .iter()
+                .rev()
+                .find(|card| card.kind == ProviderKind::Ollama && card.enabled),
+        }
+    }
+
+    /// Whether the active model runs on an Ollama server of the user, where its context
+    /// size and residency can be chosen.
+    #[must_use]
+    pub fn active_model_host(&self) -> ModelHost {
+        let base_url = self
+            .active_ollama_card()
+            .map_or("", |card| card.base_url.as_str());
+        ModelHost::of(self.active_provider, base_url, &self.active_model_id)
+    }
+
     /// Context window of the active model, in tokens.
     ///
-    /// For Ollama this is the `num_ctx` that the next request sends: the engine puts it
-    /// into the model list, and a model that is in no list gets the size the user chose.
+    /// For Ollama, the list of the card itself holds the best known size. A card without
+    /// one shows the size that the user chose, because that is what the next request
+    /// sends. The shared list may describe a model of the same name on another server.
     #[must_use]
     pub fn active_context_window(&self) -> usize {
         if self.active_provider != ProviderKind::Ollama {
@@ -4630,28 +4657,24 @@ impl ShaleUiState {
                 .active_model_info()
                 .map_or(200_000, |m| m.context_window as usize);
         }
-        let card = self.active_provider_id.or_else(|| {
-            self.providers
+        let listed_window = |models: &[ModelInfo]| {
+            models
                 .iter()
-                .rev()
-                .find(|c| c.kind == ProviderKind::Ollama && c.enabled)
-                .map(|c| c.id)
-        });
-        let listed = card
-            .and_then(|id| self.models_by_provider_id.get(&id))
-            .into_iter()
-            .chain([&self.models])
-            .flatten()
-            .find(|m| m.provider_kind == ProviderKind::Ollama && m.id == self.active_model_id)
-            .map(|m| m.context_window);
-        let window = listed.unwrap_or_else(|| {
-            let settings = card.and_then(|id| self.ollama.get(&id)).copied();
-            ServedContext::default().window(
-                ProviderKind::Ollama,
-                &self.active_model_id,
-                settings.unwrap_or_default(),
-            )
-        });
+                .find(|m| m.provider_kind == ProviderKind::Ollama && m.id == self.active_model_id)
+                .map(|m| m.context_window)
+        };
+        let card = self.active_ollama_card().map(|card| card.id);
+        let settings = card
+            .and_then(|id| self.ollama.get(&id))
+            .copied()
+            .unwrap_or_default();
+        let host = self.active_model_host();
+        let unlisted = ServedContext::default();
+        let window = card
+            .and_then(|id| listed_window(self.models_by_provider_id.get(&id)?))
+            .or_else(|| unlisted.requested(host, settings))
+            .or_else(|| listed_window(&self.models))
+            .unwrap_or_else(|| unlisted.window(host, settings));
         window as usize
     }
 

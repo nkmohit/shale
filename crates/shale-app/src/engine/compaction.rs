@@ -175,8 +175,9 @@ pub(super) async fn handle_compact_branch(
     )
     .await
     .map(|s| s.trim().to_owned())
-    .filter(|s| !s.is_empty())
-    .unwrap_or_else(|| build_offline_compaction_summary(&snapshot));
+    .filter(|s| !s.is_empty());
+    let made_offline = summary_text.is_none();
+    let summary_text = summary_text.unwrap_or_else(|| build_offline_compaction_summary(&snapshot));
 
     // Guard against conversation deletion or app shutdown while the provider summary was in flight.
     if state.shutdown.is_cancelled() || state.is_conversation_deleted(conversation_id) {
@@ -237,11 +238,21 @@ pub(super) async fn handle_compact_branch(
             state
                 .emit_conversation_summary_updated(conversation_id)
                 .await;
+            // A chat can be too long for the model that should summarize it, and the
+            // outline that replaces the summary holds much less.
+            let (level, note) = if made_offline {
+                (
+                    NotificationLevel::Warning,
+                    " The model could not summarize the whole chat, so the summary is only a short outline.",
+                )
+            } else {
+                (NotificationLevel::Success, "")
+            };
             state.notify(
-                NotificationLevel::Success,
+                level,
                 "Branch Compacted",
                 format!(
-                    "Summarized {compacted_count} messages ({tokens_before} -> {tokens_after} est. tokens). Original branch preserved in Branch Map."
+                    "Summarized {compacted_count} messages ({tokens_before} -> {tokens_after} est. tokens). Original branch preserved in Branch Map.{note}"
                 ),
             );
         }

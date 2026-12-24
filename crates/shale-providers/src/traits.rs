@@ -9,7 +9,7 @@ use futures::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use shale_core::events::DEFAULT_RESPONSE_HEADER_TIMEOUT_SECS;
-use shale_core::local_runtime::{KeepLoaded, ServedContext};
+use shale_core::local_runtime::{KeepLoaded, LoadedModel, ServedContext};
 use shale_core::mcp::McpToolSpec;
 use shale_core::provider::{ModelInfo, ModelParams, ProviderKind, TokenUsage};
 use shale_core::tree::Message;
@@ -154,7 +154,8 @@ pub struct ChatRequest {
     /// Longest wait for response headers on each HTTP attempt. Separate from
     /// the per-chunk idle timeout, which only starts once headers arrive.
     pub response_header_timeout: Duration,
-    /// Context size to run the model with. Only Ollama accepts one per request.
+    /// Context size to run the model with, or `None` to let the server choose. Only
+    /// Ollama accepts one per request.
     pub num_ctx: Option<u32>,
     /// How long the server keeps the model in memory afterwards. Ollama only.
     pub keep_loaded: KeepLoaded,
@@ -272,6 +273,23 @@ pub trait LlmProvider: Send + Sync {
     /// Models without an answer are left out. Hosted providers return nothing.
     async fn model_contexts(&self, _models: &[String]) -> HashMap<String, ServedContext> {
         HashMap::new()
+    }
+
+    /// Models that a local server holds in memory. Asking does not load one.
+    async fn loaded_models(&self) -> Result<Vec<LoadedModel>, ProviderError> {
+        Ok(Vec::new())
+    }
+
+    /// Whether the server answers a prompt that is too long with an error. Others may
+    /// drop the start of the prompt without saying so.
+    async fn refuses_long_prompts(&self) -> bool {
+        false
+    }
+
+    /// Whether the last chat had to use an API that takes neither a context size nor a
+    /// residency from [`ChatRequest::with_local_runtime`].
+    fn ignores_local_settings(&self) -> bool {
+        false
     }
 
     /// Frees the memory of `model`, or of every loaded model if it is `None`.

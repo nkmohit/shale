@@ -67,7 +67,9 @@ pub use ids::{
     ToolCallId, WindowId,
 };
 pub use local_runtime::{
-    DEFAULT_LOCAL_CONTEXT_TOKENS, KeepLoaded, OllamaSettings, ServedContext, is_ollama_cloud_model,
+    DEFAULT_LOCAL_CONTEXT_TOKENS, KeepLoaded, LoadedModel, ModelHost, OllamaSettings,
+    ServedContext, is_hosted_ollama, is_ollama_cloud_model, ollama_model_key, same_ollama_model,
+    server_address,
 };
 pub use markdown::{
     MarkdownBlock, MarkdownBlockKind, RichBlock, split_frozen_and_tail, split_markdown_blocks,

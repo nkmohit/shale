@@ -158,13 +158,16 @@ pub(super) async fn handle_save_provider_config(
         store.upsert_provider_config(&config)?;
         // The form keeps an existing key without showing it. If the keychain
         // rejected that key earlier, it must be written now or reported.
-        Ok::<_, shale_store::StoreError>(secrets.persist_session_change(&config.keychain_account))
+        let kept_key = secrets.persist_session_change(&config.keychain_account);
+        Ok::<_, shale_store::StoreError>((config, kept_key))
     })
     .await
     {
-        Ok(Ok(kept_key)) => {
+        Ok(Ok((saved, kept_key))) => {
             state.invalidate_provider_cache();
+            state.forget_sizes_of_other_server(&saved);
             state.emit_providers_updated().await;
+            state.resize_ollama_catalogs();
             match kept_key {
                 Ok(()) => state.notify(
                     NotificationLevel::Success,

@@ -8,7 +8,7 @@ use shale_core::{
 };
 use shale_providers::{ChatRequest, PromptReuse};
 
-use super::local_runtime::LocalRuntime;
+use super::local_runtime::{LocalRuntime, local_prompt_tokens};
 use super::*;
 
 pub(super) fn derive_conversation_title(content: &str) -> Option<String> {
@@ -95,26 +95,34 @@ pub(super) async fn collect_provider_completion(
         .await
         .ok()?;
     // The same context size as the chat, or the server would load the model again.
-    let local_runtime = state.local_runtime(&cfg, &client, model_id);
+    let local_runtime = state.local_runtime(&cfg, &client, model_id).await;
     let cancel = state.shutdown.child_token();
     let synthetic_conv = ConversationId::new();
     let user_msg = Message::user(synthetic_conv, None, prompt);
     let chat_req = ChatRequest::new(model_id.to_owned(), vec![user_msg], params)
         .with_prompt_reuse(PromptReuse::OneOff)
         .with_local_runtime(local_runtime.num_ctx, local_runtime.keep_loaded);
+    let sent_tokens = local_prompt_tokens(cfg.kind, &chat_req);
 
     let fut = async {
         let mut part_stream = client.stream_chat(chat_req, cancel.clone()).await.ok()?;
         let mut collected = String::new();
+        let mut usage = None;
         while let Some(item) = part_stream.next().await {
             if cancel.is_cancelled() {
                 return None;
             }
-            if let Ok(shale_providers::StreamPart::Text(delta)) = item {
-                collected.push_str(&delta);
+            match item {
+                Ok(shale_providers::StreamPart::Text(delta)) => collected.push_str(&delta),
+                Ok(shale_providers::StreamPart::Usage(reported)) => usage = Some(reported),
+                _ => {}
             }
         }
-        Some(collected)
+        // A summary of half a chat would replace all of it without a sign.
+        let lost = state
+            .prompt_was_lost(&cfg, client.as_ref(), model_id, sent_tokens, usage)
+            .await;
+        (!lost).then_some(collected)
     };
 
     tokio::time::timeout(timeout, fut).await.ok().flatten()

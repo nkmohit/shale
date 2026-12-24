@@ -16,9 +16,10 @@ use gpui_kit::{
 };
 use shale_core::{
     AppCommand, CostPeriod, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, ExportFormat, GlobalHotkeyState,
-    KeepLoaded, McpServerStatus, McpTransport, NotificationLevel, OllamaSettings, PromptCategory,
-    PromptImportMode, ProviderId, ProviderKind, ReasoningEffort, SecretKey, ShaleThemeTokens,
-    ThemeAppearance, UpdateCheckStatus, builtin_presets, discover_template_variables,
+    KeepLoaded, McpServerStatus, McpTransport, ModelHost, NotificationLevel, OllamaSettings,
+    PromptCategory, PromptImportMode, ProviderId, ProviderKind, ReasoningEffort, SecretKey,
+    ShaleThemeTokens, ThemeAppearance, UpdateCheckStatus, builtin_presets,
+    discover_template_variables,
 };
 
 use crate::state::{
@@ -631,9 +632,17 @@ impl ShaleRootView {
                             )
                         },
                     )
-                    .when(kind == ProviderKind::Ollama, |this| {
-                        this.child(self.render_ollama_runtime_settings(provider_id, &id_slug, cx))
-                    })
+                    // The hosted service decides both by itself.
+                    .when(
+                        ModelHost::of(kind, &cfg.base_url, "") == ModelHost::Ollama,
+                        |this| {
+                            this.child(self.render_ollama_runtime_settings(
+                                provider_id,
+                                &id_slug,
+                                cx,
+                            ))
+                        },
+                    )
                     .child(
                         h_flex()
                             .items_center()
@@ -910,31 +919,41 @@ impl ShaleRootView {
             .child(
                 group(
                     "Context size",
-                    "Tokens the model can see at once, up to its own limit. Larger sizes need more memory. Default uses the size set on the server, or 8k.",
+                    "Tokens the model can see at once, up to its own limit. Larger sizes need more memory. Default lets Ollama or your server's configuration choose. Another choice reloads a model that is loaded with a different size, also for other programs.",
                 )
                 .child(h_flex().gap(px(4.)).flex_wrap().children(sizes)),
             )
             .child(
                 group(
                     "Keep model loaded",
-                    "How long a model stays in memory after a reply. Default is the server's own time, normally 5 minutes.",
+                    "How long a model stays in memory after a reply. Default is the server's own time, normally 5 minutes. Unload after reply leaves models alone that were already loaded before Shale used them.",
                 )
                 .child(h_flex().gap(px(4.)).flex_wrap().children(residency)),
             )
             .child(
-                h_flex().child(
-                    Button::new(SharedString::from(format!("provider-unload-{id_slug}")))
-                        .outline()
-                        .xsmall()
-                        .label("Unload all models now")
-                        .on_click(cx.listener(move |this, _, _, _| {
-                            this.emit_command(AppCommand::UnloadLocalModels {
-                                provider_id: Some(provider_id),
-                                provider: ProviderKind::Ollama,
-                                model_id: None,
-                            });
-                        })),
-                ),
+                h_flex()
+                    .items_center()
+                    .gap(px(8.))
+                    .flex_wrap()
+                    .child(
+                        Button::new(SharedString::from(format!("provider-unload-{id_slug}")))
+                            .outline()
+                            .xsmall()
+                            .label("Unload all models now")
+                            .on_click(cx.listener(move |this, _, _, _| {
+                                this.emit_command(AppCommand::UnloadLocalModels {
+                                    provider_id: Some(provider_id),
+                                    provider: ProviderKind::Ollama,
+                                    model_id: None,
+                                });
+                            })),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(11.))
+                            .text_color(p.tertiary)
+                            .child("Also closes models that other programs use on this server."),
+                    ),
             )
     }
 

@@ -13,6 +13,7 @@ use shale_store::Store;
 use tokio_util::sync::CancellationToken;
 
 use super::assistant_stream::{AssistantStreamParams, spawn_assistant_stream};
+use super::local_runtime::local_prompt_tokens;
 use super::titles::derive_conversation_title;
 use super::*;
 
@@ -186,13 +187,16 @@ pub(super) async fn run_quick_ask_stream(
         .flatten()
         .unwrap_or(req.params);
 
-    let local_runtime = state.local_runtime(&resolved_cfg, &client, &req.model_id);
+    let local_runtime = state
+        .local_runtime(&resolved_cfg, &client, &req.model_id)
+        .await;
     let synthetic_conv = ConversationId::new();
     let user_msg = Message::user(synthetic_conv, None, req.prompt);
     let chat_req = ChatRequest::new(req.model_id.clone(), vec![user_msg], resolved_params)
         .with_prompt_reuse(PromptReuse::OneOff)
         .with_local_runtime(local_runtime.num_ctx, local_runtime.keep_loaded)
         .with_response_header_timeout(state.response_header_timeout());
+    let sent_tokens = local_prompt_tokens(resolved_cfg.kind, &chat_req);
     let started = Instant::now();
 
     let part_stream = match client.stream_chat(chat_req, cancel.clone()).await {
@@ -289,6 +293,17 @@ pub(super) async fn run_quick_ask_stream(
             }
         }
     }
+
+    state
+        .warn_about_lost_prompt(
+            synthetic_conv,
+            &resolved_cfg,
+            client.as_ref(),
+            &req.model_id,
+            sent_tokens,
+            final_usage,
+        )
+        .await;
 
     let status = if cancel.is_cancelled() {
         MessageStatus::Cancelled

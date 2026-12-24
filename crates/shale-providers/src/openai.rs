@@ -8,6 +8,7 @@ mod local_runtime;
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use async_trait::async_trait;
@@ -15,7 +16,7 @@ use reqwest::dns::Resolve;
 use reqwest::header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use shale_core::local_runtime::ServedContext;
+use shale_core::local_runtime::{LoadedModel, ServedContext};
 use shale_core::provider::{
     ModelInfo, ModelPricing, ProviderConfig, ProviderKind, SecretKey, TokenUsage,
     default_model_pricing,
@@ -54,6 +55,8 @@ pub struct OpenAiProvider {
     stream_client: HardenedClient,
     meta_client: HardenedClient,
     idle_timeout: Duration,
+    /// The last Ollama chat was only possible through `/v1`.
+    native_chat_refused: AtomicBool,
 }
 
 impl fmt::Debug for OpenAiProvider {
@@ -161,6 +164,7 @@ impl OpenAiProvider {
             stream_client,
             meta_client,
             idle_timeout: DEFAULT_IDLE_TIMEOUT,
+            native_chat_refused: AtomicBool::new(false),
         })
     }
 
@@ -475,12 +479,21 @@ impl LlmProvider for OpenAiProvider {
         self.require_key_if_needed(false)?;
         if self.kind == ProviderKind::Ollama {
             match self.stream_ollama_chat(&req, &cancel).await {
-                // Some proxies in front of Ollama only offer `/v1`. A missing model is
-                // also a 404, and `/v1` then reports it again.
-                Err(ProviderError::Http {
-                    status: 404 | 405, ..
-                }) => tracing::debug!("no answer from Ollama's native chat API, trying /v1"),
-                other => return other,
+                // Some proxies in front of Ollama only offer `/v1` and answer 404, 405, 401
+                // or 403 elsewhere. A missing model or a wrong key gives the same codes,
+                // and `/v1` then reports it again.
+                Err(
+                    ProviderError::Http {
+                        status: 404 | 405, ..
+                    }
+                    | ProviderError::Auth { .. },
+                ) => tracing::debug!("no answer from Ollama's native chat API, trying /v1"),
+                other => {
+                    if other.is_ok() {
+                        self.native_chat_refused.store(false, Ordering::Relaxed);
+                    }
+                    return other;
+                }
             }
         }
         let url = join_url(&self.api_base(), "chat/completions");
@@ -571,6 +584,9 @@ impl LlmProvider for OpenAiProvider {
             }
         };
 
+        if self.kind == ProviderKind::Ollama {
+            self.native_chat_refused.store(true, Ordering::Relaxed);
+        }
         let bytes = byte_stream(resp, self.label(), self.api_key.clone());
         // A level that the server rejected above says nothing about this response.
         let reasoning_requested =
@@ -588,6 +604,21 @@ impl LlmProvider for OpenAiProvider {
 
     async fn model_contexts(&self, models: &[String]) -> HashMap<String, ServedContext> {
         self.local_model_contexts(models).await
+    }
+
+    async fn loaded_models(&self) -> Result<Vec<LoadedModel>, ProviderError> {
+        if self.kind == ProviderKind::Ollama {
+            return self.ollama_loaded_models().await;
+        }
+        Ok(Vec::new())
+    }
+
+    async fn refuses_long_prompts(&self) -> bool {
+        self.kind == ProviderKind::Ollama && self.ollama_refuses_long_prompts().await
+    }
+
+    fn ignores_local_settings(&self) -> bool {
+        self.native_chat_refused.load(Ordering::Relaxed)
     }
 
     async fn unload_models(&self, model: Option<&str>) -> Result<Vec<String>, ProviderError> {

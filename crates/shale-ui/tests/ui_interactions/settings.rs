@@ -1258,7 +1258,46 @@ fn ollama_card_sets_context_size_and_residency_and_unloads(cx: &mut TestAppConte
             state.active_provider_id = Some(card);
             state.active_model_id = "typed-by-hand".into();
             assert_eq!(state.next_turn_context_budget("").limit_tokens, 32_768);
+
+            // The shared list may describe a model of the same name on another server.
+            let listed = |tokens| shale_core::ModelInfo {
+                id: "typed-by-hand".into(),
+                provider_kind: ProviderKind::Ollama,
+                context_window: tokens,
+                ..state.models[0].clone()
+            };
+            let (shared, own) = (listed(8_192), listed(16_384));
+            state.models.push(shared);
+            assert_eq!(state.active_context_window(), 32_768);
+            // The card's own list knows the limit of its model.
+            state.models_by_provider_id.insert(card, vec![own]);
+            assert_eq!(state.active_context_window(), 16_384);
         });
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn hosted_ollama_card_offers_no_memory_settings(cx: &mut TestAppContext) {
+    let mut state = shale_ui::ShaleUiState::default();
+    let card = state
+        .providers
+        .iter_mut()
+        .find(|c| c.kind == ProviderKind::Ollama)
+        .expect("ollama card");
+    card.base_url = "https://ollama.com".into();
+    let (handle, _view, _commands) = mount_window_with_size(
+        cx,
+        state,
+        gpui_kit::size(gpui_kit::px(1440.), gpui_kit::px(2400.)),
+    );
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("sidebar-settings", cx);
+        window.click("settings-nav-Providers", cx);
+        assert!(window.try_find("provider-refresh-Ollama").is_some());
+        assert!(window.try_find("provider-unload-Ollama").is_none());
+        assert!(window.try_find("provider-context-32k-Ollama").is_none());
     })
     .unwrap();
 }

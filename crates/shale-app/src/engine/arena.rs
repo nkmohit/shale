@@ -14,6 +14,7 @@ use shale_providers::{
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
+use super::local_runtime::local_prompt_tokens;
 use super::turns::resolve_partial_usage;
 use super::*;
 
@@ -202,7 +203,9 @@ pub(super) async fn run_arena_column(
         return;
     }
 
-    let local_runtime = state.local_runtime(&resolved_cfg, &client, &target.model_id);
+    let local_runtime = state
+        .local_runtime(&resolved_cfg, &client, &target.model_id)
+        .await;
     let synthetic_conv = ConversationId::new();
     let user_msg = Message::user(synthetic_conv, None, prompt);
     let req = ChatRequest::new(target.model_id.clone(), vec![user_msg], target.params)
@@ -214,6 +217,7 @@ pub(super) async fn run_arena_column(
             target.provider_kind,
             &target.model_id,
         ));
+    let sent_tokens = local_prompt_tokens(resolved_cfg.kind, &req);
     let started = Instant::now();
 
     let part_stream = match client.stream_chat(req, cancel.clone()).await {
@@ -322,6 +326,19 @@ pub(super) async fn run_arena_column(
             Err(err) => break MessageStatus::Error(err.to_string()),
         }
     };
+
+    if matches!(status, MessageStatus::Complete) {
+        state
+            .warn_about_lost_prompt(
+                synthetic_conv,
+                &resolved_cfg,
+                client.as_ref(),
+                &target.model_id,
+                sent_tokens,
+                final_usage,
+            )
+            .await;
+    }
 
     // A lane that failed before its first token has no latency worth showing.
     let failed_without_output =

@@ -4,7 +4,7 @@ use super::*;
 
 use axum::extract::State;
 use shale_core::ids::AttachmentId;
-use shale_core::local_runtime::{KeepLoaded, ServedContext};
+use shale_core::local_runtime::{KeepLoaded, LoadedModel, ServedContext};
 use shale_core::tree::{Attachment, AttachmentKind};
 
 type Calls = Arc<Mutex<Vec<(String, Value)>>>;
@@ -48,21 +48,27 @@ async fn collect(base: String, req: ChatRequest) -> Vec<StreamPart> {
 #[tokio::test]
 async fn ollama_chat_sends_the_context_size_and_residency() {
     let (base, calls) = spawn_recorder(|_, _| done_answer()).await;
-    let request = |model: &str, keep| {
+    let request = |model: &str, num_ctx, keep| {
         ChatRequest::new(model, vec![sample_user_msg("hi")], ModelParams::default())
-            .with_local_runtime(Some(16_384), keep)
+            .with_local_runtime(num_ctx, keep)
     };
-    for (model, keep) in [
-        ("llama3.2", KeepLoaded::Minutes(10)),
-        ("llama3.2", KeepLoaded::Forever),
-        ("llama3.2", KeepLoaded::ServerDefault),
-        ("llama3.2", KeepLoaded::UnloadAfterReply),
-        ("gpt-oss:120b-cloud", KeepLoaded::Forever),
+    let chosen = Some(16_384);
+    for (model, num_ctx, keep) in [
+        ("llama3.2", chosen, KeepLoaded::Minutes(10)),
+        ("llama3.2", chosen, KeepLoaded::Forever),
+        ("llama3.2", chosen, KeepLoaded::ServerDefault),
+        ("llama3.2", chosen, KeepLoaded::UnloadAfterReply),
+        ("llama3.2", None, KeepLoaded::ServerDefault),
+        ("gpt-oss:120b-cloud", chosen, KeepLoaded::Forever),
     ] {
-        collect(base.clone(), request(model, keep)).await;
+        collect(base.clone(), request(model, num_ctx, keep)).await;
     }
     let calls = calls.lock().await;
     assert!(calls.iter().all(|(path, _)| path == "/api/chat"));
+    assert!(
+        calls.iter().all(|(_, body)| body["truncate"] == false),
+        "Ollama must never shorten a chat without saying so"
+    );
     let sent: Vec<_> = calls
         .iter()
         .map(|(_, body)| {
@@ -80,6 +86,8 @@ async fn ollama_chat_sends_the_context_size_and_residency() {
             (json!(16_384), Value::Null),
             // Unloading is a separate request after the whole reply.
             (json!(16_384), Value::Null),
+            // Without a choice the server decides.
+            (Value::Null, Value::Null),
             // Cloud models do not run on this computer.
             (Value::Null, Value::Null),
         ]
@@ -304,4 +312,112 @@ async fn unload_asks_only_for_models_that_are_in_memory() {
         unloads[0],
         json!({ "model": "llama3.2:latest", "keep_alive": 0, "stream": false })
     );
+}
+
+#[tokio::test]
+async fn a_refused_prompt_names_the_size_in_use_and_the_setting() {
+    // Ollama has worded this differently over time and between its engines.
+    let (base, _) = spawn_recorder(|path, body| {
+        let refusal = match body["model"].as_str() {
+            _ if path == "/api/ps" => {
+                return json_answer(&json!({ "models": [
+                    { "model": "a:latest", "context_length": 32_768 },
+                    { "model": "b:latest", "context_length": 32_768 },
+                    { "model": "c:latest", "context_length": 32_768 },
+                ] }));
+            }
+            Some("a") => "the input length exceeds the context length",
+            Some("b") => {
+                "the prompt is longer than the context length currently available to the model"
+            }
+            _ => "request (9000 tokens) exceeds the available context size (8192 tokens)",
+        };
+        let body = json!({ "error": refusal }).to_string();
+        (StatusCode::BAD_REQUEST, body).into_response()
+    })
+    .await;
+    let provider =
+        build_provider(&provider_cfg(ProviderKind::Ollama, base), None).expect("build ollama");
+    for model in ["a", "b", "c"] {
+        let req = ChatRequest::new(model, vec![sample_user_msg("hi")], ModelParams::default());
+        let error = provider
+            .stream_chat(req, CancellationToken::new())
+            .await
+            .err()
+            .expect("refused")
+            .to_string();
+        assert!(
+            error.contains("32768 tokens") && error.contains("Raise Context size"),
+            "{model}: {error}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_proxy_that_only_allows_v1_still_works() {
+    for refused in [403, 401, 404, 405] {
+        let app = Router::new()
+            .route(
+                "/v1/chat/completions",
+                post(|| async {
+                    sse_response(vec![Bytes::from(
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\n",
+                    )])
+                }),
+            )
+            .fallback(move || async move { StatusCode::from_u16(refused).expect("status") });
+        let base = spawn_mock(app).await;
+        let provider =
+            build_provider(&provider_cfg(ProviderKind::Ollama, base), None).expect("build ollama");
+        assert!(!provider.ignores_local_settings());
+        let req = ChatRequest::new("m", vec![sample_user_msg("hi")], ModelParams::default());
+        let parts: Vec<_> = provider
+            .stream_chat(req, CancellationToken::new())
+            .await
+            .unwrap_or_else(|err| panic!("{refused}: {err}"))
+            .collect()
+            .await;
+        assert!(parts.contains(&Ok(StreamPart::Text("ok".into()))));
+        assert!(provider.ignores_local_settings(), "{refused}");
+        assert!(!provider.refuses_long_prompts().await, "{refused}");
+    }
+}
+
+#[tokio::test]
+async fn a_wrong_key_is_reported_and_does_not_count_as_a_v1_proxy() {
+    let (base, calls) = spawn_recorder(|_, _| StatusCode::UNAUTHORIZED.into_response()).await;
+    let provider =
+        build_provider(&provider_cfg(ProviderKind::Ollama, base), None).expect("build ollama");
+    let req = ChatRequest::new("m", vec![sample_user_msg("hi")], ModelParams::default());
+    let result = provider.stream_chat(req, CancellationToken::new()).await;
+    assert!(matches!(result.err(), Some(ProviderError::Auth { .. })));
+    assert!(!provider.ignores_local_settings());
+    assert_eq!(calls.lock().await.len(), 2);
+}
+
+#[tokio::test]
+async fn loaded_models_and_version_are_read_from_the_server() {
+    let (base, _) = spawn_recorder(|path, _| match path {
+        "/api/version" => json_answer(&json!({ "version": "0.12.6" })),
+        "/api/ps" => json_answer(&json!({ "models": [{
+            "model": "llama3.2:latest", "context_length": 65_536,
+            "size": 10_000_000_000_u64, "size_vram": 6_000_000_000_u64,
+        }] })),
+        _ => StatusCode::NOT_FOUND.into_response(),
+    })
+    .await;
+    let provider =
+        build_provider(&provider_cfg(ProviderKind::Ollama, base), None).expect("build ollama");
+    let loaded = provider.loaded_models().await.expect("loaded models");
+    assert_eq!(
+        loaded,
+        [LoadedModel {
+            name: "llama3.2:latest".into(),
+            context_length: Some(65_536),
+            size: 10_000_000_000,
+            size_vram: 6_000_000_000,
+        }]
+    );
+    assert!(loaded[0].is_partly_on_cpu());
+    assert!(provider.refuses_long_prompts().await);
 }

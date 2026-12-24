@@ -355,7 +355,7 @@ impl ShaleRootView {
             }
         }
 
-        if self.state.active_provider == shale_core::ProviderKind::Ollama {
+        if self.state.active_model_host() == shale_core::ModelHost::Ollama {
             let label = "Unload Model";
             let subtitle = format!("Free the memory of {}", self.state.active_model_id);
             let terms = ["ollama", "vram", "keep alive"];

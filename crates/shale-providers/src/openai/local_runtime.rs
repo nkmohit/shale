@@ -5,13 +5,16 @@
 //! Studio's `/api/v0/models`. None of these loads a model.
 
 use std::collections::{HashMap, VecDeque};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use bytes::{Bytes, BytesMut};
 use futures::StreamExt as _;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
-use shale_core::local_runtime::{KeepLoaded, ServedContext, is_ollama_cloud_model};
+use shale_core::local_runtime::{
+    KeepLoaded, LoadedModel, ModelHost, ServedContext, same_ollama_model,
+};
 use shale_core::provider::ProviderKind;
 use shale_core::tokens::{MESSAGE_OVERHEAD_TOKENS, estimate_tokens};
 use shale_core::tree::{Message, Role};
@@ -33,6 +36,8 @@ use crate::traits::{ChatRequest, PartStream, StreamPart};
 const CONTEXT_LOOKUP_TIMEOUT: Duration = Duration::from_secs(3);
 /// `/api/show` requests in flight at once.
 const CONTEXT_LOOKUP_CONCURRENCY: usize = 8;
+/// First Ollama version whose `/api/chat` knows `truncate`.
+const REFUSES_LONG_PROMPTS_SINCE: (u32, u32, u32) = (0, 12, 6);
 
 impl OpenAiProvider {
     /// Streams a chat through Ollama's `POST /api/chat`.
@@ -47,7 +52,8 @@ impl OpenAiProvider {
             label: self.label(),
             secret: self.api_key.as_ref(),
         };
-        let mut body = ollama_chat_body(req)?;
+        let host = ModelHost::of(self.kind, &self.base_url.url, &req.model);
+        let mut body = ollama_chat_body(req, host)?;
         let resp = loop {
             let sent = send_request(
                 || {
@@ -75,6 +81,9 @@ impl OpenAiProvider {
                         fields.remove("think");
                     }
                 }
+                Err(ProviderError::Http { ref message, .. }) if is_prompt_too_long(message) => {
+                    return Err(self.prompt_too_long(req, host).await);
+                }
                 Err(err) => return Err(err),
             }
         };
@@ -91,6 +100,51 @@ impl OpenAiProvider {
             self.idle_timeout,
             self.label(),
         ))
+    }
+
+    /// Explains a refused prompt with the size in use and what the user can change.
+    async fn prompt_too_long(&self, req: &ChatRequest, host: ModelHost) -> ProviderError {
+        // The model is loaded at this point, so the server knows its size.
+        let in_use = tokio::time::timeout(CONTEXT_LOOKUP_TIMEOUT, self.ollama_loaded_models())
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .and_then(|loaded| {
+                loaded
+                    .into_iter()
+                    .find(|model| same_ollama_model(&model.name, &req.model))?
+                    .context_length
+            })
+            .or(req.num_ctx);
+        let size = in_use.map_or_else(String::new, |size| format!(" of {size} tokens"));
+        let advice = if host == ModelHost::Ollama {
+            "Raise Context size on the Ollama card in Settings → Providers (it uses more memory), or send less text."
+        } else {
+            "Send less text, or choose a model with a larger context."
+        };
+        ProviderError::Http {
+            status: 400,
+            message: format!(
+                "{}: this chat does not fit in the context{size} that {} runs with, so it was not answered. {advice}",
+                self.label(),
+                req.model
+            ),
+        }
+    }
+
+    /// Whether chats go to `/api/chat` on a server that knows `truncate: false`. Older
+    /// versions ignore the field and still drop the oldest messages without an error.
+    pub(super) async fn ollama_refuses_long_prompts(&self) -> bool {
+        if self.native_chat_refused.load(Ordering::Relaxed) {
+            return false;
+        }
+        let url = join_url(&self.ollama_root(), "api/version");
+        tokio::time::timeout(CONTEXT_LOOKUP_TIMEOUT, self.local_json(&url, None))
+            .await
+            .ok()
+            .and_then(Result::ok)
+            .and_then(|json| parse_version(json.get("version")?.as_str()?))
+            .is_some_and(|version| version >= REFUSES_LONG_PROMPTS_SINCE)
     }
 
     /// Reads the context sizes of `models` without loading any of them.
@@ -145,22 +199,24 @@ impl OpenAiProvider {
             }
         }
         for model in models {
-            if let Some((_, Some(size))) = loaded
+            if let Some(size) = loaded
                 .iter()
-                .find(|(name, _)| same_ollama_model(name, model))
+                .find(|copy| same_ollama_model(&copy.name, model))
+                .and_then(|copy| copy.context_length)
             {
                 let context = contexts.entry(model.clone()).or_default();
                 // A size from the configuration outlives the loaded copy.
-                context.server_size.get_or_insert(*size);
+                context.server_size.get_or_insert(size);
             }
         }
         contexts
     }
 
-    /// Names and context sizes of the models that Ollama holds in memory.
-    async fn ollama_loaded_models(&self) -> Result<Vec<(String, Option<u32>)>, ProviderError> {
+    /// The models that Ollama holds in memory, from `/api/ps`.
+    pub(super) async fn ollama_loaded_models(&self) -> Result<Vec<LoadedModel>, ProviderError> {
         let url = join_url(&self.ollama_root(), "api/ps");
         let json = self.local_json(&url, None).await?;
+        let bytes = |item: &Value, field| item.get(field).and_then(Value::as_u64).unwrap_or(0);
         Ok(json
             .get("models")
             .and_then(Value::as_array)
@@ -168,10 +224,12 @@ impl OpenAiProvider {
             .flatten()
             .filter_map(|item| {
                 let name = item.get("model").or_else(|| item.get("name"))?.as_str()?;
-                Some((
-                    name.to_owned(),
-                    positive_u32_field(item, &["context_length"]),
-                ))
+                Some(LoadedModel {
+                    name: name.to_owned(),
+                    context_length: positive_u32_field(item, &["context_length"]),
+                    size: bytes(item, "size"),
+                    size_vram: bytes(item, "size_vram"),
+                })
             })
             .collect())
     }
@@ -186,7 +244,7 @@ impl OpenAiProvider {
     ) -> Result<Vec<String>, ProviderError> {
         let url = join_url(&self.ollama_root(), "api/generate");
         let mut unloaded = Vec::new();
-        for (name, _) in self.ollama_loaded_models().await? {
+        for LoadedModel { name, .. } in self.ollama_loaded_models().await? {
             if model.is_some_and(|wanted| !same_ollama_model(&name, wanted)) {
                 continue;
             }
@@ -219,14 +277,28 @@ impl OpenAiProvider {
     }
 }
 
-/// Whether two Ollama names mean the same model. A missing tag means `latest`.
-fn same_ollama_model(a: &str, b: &str) -> bool {
-    let without_default_tag = |name: &str| {
-        let name = name.trim().to_ascii_lowercase();
-        name.strip_suffix(":latest")
-            .map_or_else(|| name.clone(), str::to_owned)
-    };
-    without_default_tag(a) == without_default_tag(b)
+/// Ollama has three wordings for a prompt that it did not shorten, depending on its
+/// version and on the engine that runs the model.
+fn is_prompt_too_long(message: &str) -> bool {
+    let message = message.to_ascii_lowercase();
+    [
+        "exceeds the context length",
+        "longer than the context length",
+        "exceeds the available context",
+    ]
+    .iter()
+    .any(|wording| message.contains(wording))
+}
+
+/// Parses `0.12.6` and `0.12.6-rc1`. Unnumbered development builds report `0.0.0`.
+fn parse_version(version: &str) -> Option<(u32, u32, u32)> {
+    let mut numbers = version
+        .trim()
+        .trim_start_matches('v')
+        .split(['.', '-', '+'])
+        .map(str::parse);
+    let mut next = || numbers.next()?.ok();
+    Some((next()?, next()?, next()?))
 }
 
 fn parse_ollama_show(json: &Value) -> ServedContext {
@@ -269,11 +341,14 @@ fn parse_lm_studio_contexts(json: &Value) -> HashMap<String, ServedContext> {
         .collect()
 }
 
-fn ollama_chat_body(req: &ChatRequest) -> Result<Value, ProviderError> {
+fn ollama_chat_body(req: &ChatRequest, host: ModelHost) -> Result<Value, ProviderError> {
     let mut body = Map::new();
     body.insert("model".into(), Value::String(req.model.clone()));
     body.insert("stream".into(), Value::Bool(true));
     body.insert("messages".into(), Value::Array(ollama_messages(req)?));
+    // Without this, Ollama drops the oldest messages of a chat that does not fit and says
+    // nothing. Versions before 0.12.6 ignore the field, see `ollama_refuses_long_prompts`.
+    body.insert("truncate".into(), Value::Bool(false));
 
     let mut options = Map::new();
     if let Some(temperature) = req.params.temperature {
@@ -285,7 +360,7 @@ fn ollama_chat_body(req: &ChatRequest) -> Result<Value, ProviderError> {
     if let Some(max_tokens) = req.params.max_tokens {
         options.insert("num_predict".into(), json!(max_tokens.max(1)));
     }
-    if !is_ollama_cloud_model(&req.model) {
+    if host == ModelHost::Ollama {
         if let Some(num_ctx) = req.num_ctx {
             options.insert("num_ctx".into(), json!(num_ctx));
         }
@@ -627,8 +702,18 @@ mod tests {
     }
 
     #[test]
-    fn a_missing_tag_means_latest() {
-        assert!(same_ollama_model("llama3.2:latest", "llama3.2"));
-        assert!(!same_ollama_model("llama3.2:1b", "llama3.2"));
+    fn versions_are_compared_by_number() {
+        for (version, refuses) in [
+            ("0.12.5", false),
+            ("0.12.6", true),
+            ("0.12.6-rc1", true),
+            ("v0.40.25", true),
+            ("0.9.10", false),
+            ("0.0.0", false),
+        ] {
+            let parsed = parse_version(version).expect(version);
+            assert_eq!(parsed >= REFUSES_LONG_PROMPTS_SINCE, refuses, "{version}");
+        }
+        assert_eq!(parse_version("main"), None);
     }
 }
