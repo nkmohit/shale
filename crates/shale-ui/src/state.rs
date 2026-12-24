@@ -5395,19 +5395,19 @@ impl ShaleUiState {
                     );
                 }
             }
-            if cfg.kind.is_local() {
-                if let Some(runtime) = self.online_runtime_of_card(cfg) {
-                    for model in &runtime.models {
-                        push_option(
-                            Some(cfg.id),
-                            cfg.kind,
-                            cfg.display_name.clone(),
-                            model.id.clone(),
-                            model.display_name.clone(),
-                            false,
-                            Some((true, "Local · Online")),
-                        );
-                    }
+            if cfg.kind.is_local()
+                && let Some(runtime) = self.online_runtime_of_card(cfg)
+            {
+                for model in &runtime.models {
+                    push_option(
+                        Some(cfg.id),
+                        cfg.kind,
+                        cfg.display_name.clone(),
+                        model.id.clone(),
+                        model.display_name.clone(),
+                        false,
+                        Some((true, "Local · Online")),
+                    );
                 }
             }
             if cfg.kind != ProviderKind::OpenAiCompatible {
