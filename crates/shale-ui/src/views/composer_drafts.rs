@@ -13,8 +13,10 @@ use shale_core::{
     MentionCategory, MessageId, UnsentDraft,
 };
 
-use super::{ActivePromptVarFill, ShaleRootView};
+use super::ShaleRootView;
 use crate::state::{AppMode, ModelSelection};
+
+use super::mcp_context::ActivePromptVarFill;
 
 /// Pause in typing after which the draft is stored.
 const DRAFT_SAVE_DELAY: Duration = Duration::from_millis(500);

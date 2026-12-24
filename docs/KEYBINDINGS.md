@@ -253,7 +253,7 @@ If a saved shortcut is no longer allowed, Shale tells you, keeps showing it in S
 
 ## Keybinding Architecture
 
-Actions are declared with `gpui_kit::actions!` in `crates/shale-ui/src/actions.rs`. The `SHORTCUTS` table in the same file gives each action its keys, label, and context, and `register_keybindings` binds them. Input and overlay key handlers in `crates/shale-ui/src/views/mod.rs` cover the rest:
+Actions are declared with `gpui_kit::actions!` in `crates/shale-ui/src/actions.rs`. The `SHORTCUTS` table in the same file gives each action its keys, label, and context, and `register_keybindings` binds them. Input and overlay key handlers in `crates/shale-ui/src/views/root_keyboard.rs` cover the rest:
 
 - **`"Shale"`**: root workspace context that every shortcut is scoped to.
 - **`"Shale && PendingApproval"`**: added while a tool approval is waiting in Chat and no overlay is open. The approve and deny keys take precedence over `SendPrompt` here. Their handler answers the call only while the composer is empty and focus is in the composer or outside text inputs. Otherwise it passes the key on.

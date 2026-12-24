@@ -24,10 +24,9 @@ use crate::theme::{
     text_tooltip,
 };
 use crate::views::a11y::{AccessRole, AccessibleElementExt as _};
-use crate::views::{
-    MIN_POINTER_TARGET, REASONING_LEVEL_HINT, ShaleRootView, arrow_key_step, keyed_focus_handle,
-    wrapping_step,
-};
+use crate::views::{MIN_POINTER_TARGET, REASONING_LEVEL_HINT, ShaleRootView, keyed_focus_handle};
+
+use super::root_keyboard::{arrow_key_step, wrapping_step};
 
 /// Segments of the reasoning-effort control, in display order.
 const EFFORT_OPTIONS: [(&str, Option<ReasoningEffort>); 4] = [

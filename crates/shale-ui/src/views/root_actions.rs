@@ -1,0 +1,644 @@
+//! Sends a message, asks before paid requests, stops replies, and edits, branches and deletes
+//! messages.
+
+use gpui_kit::{Context, Window};
+use shale_core::{AppCommand, ConversationId, MessageId, NotificationLevel};
+
+use super::approval_keys::ApprovalKeyGuard;
+use crate::state::{AppMode, PaidAction, PendingSend};
+use crate::theme::platform_shortcut;
+
+use super::{ShaleRootView, SlashSubmission};
+
+impl ShaleRootView {
+    pub(crate) fn cancel_edit_and_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(draft) = self.state.end_message_edit() {
+            self.replace_composer_text(draft, window, cx);
+        }
+    }
+
+    /// Loads `message_id` into the composer for Edit & Branch, setting any unsent draft aside.
+    pub(crate) fn start_edit_and_branch(
+        &mut self,
+        message_id: MessageId,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let current_text = self.composer_input.read(cx).value();
+        if let Some(content) = self.state.begin_message_edit(message_id, &current_text) {
+            self.replace_composer_text(content, window, cx);
+            self.composer_input.update(cx, |s, cx| s.focus(window, cx));
+        }
+    }
+
+    /// Shows `text` in the composer after its draft was swapped, with the caret at the end so that
+    /// typing continues it. Focus does not move, because background events also swap drafts.
+    pub(crate) fn replace_composer_text(
+        &mut self,
+        text: String,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Ok(mut cache) = self.composer_attachment_preview_cache.try_borrow_mut() {
+            cache.clear();
+        }
+        self.composer_input.update(cx, |s, cx| {
+            let end = text.len();
+            s.set_value(text, window, cx);
+            // `set_value` leaves a multi-line caret at 0; `set_cursor_position` would take focus.
+            s.set_selected_range(end..end, cx);
+        });
+        cx.notify();
+    }
+
+    pub(crate) fn submit_composer(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.submit_composer_inner(false, window, cx);
+    }
+
+    /// Confirms the composer banner: replays the held command, or sends the draft.
+    pub(crate) fn confirm_over_budget_send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.state.pending_paid_command.is_some() {
+            self.confirm_paid_command(window, cx);
+        } else if std::mem::take(&mut self.state.pending_over_budget_confirm) {
+            self.submit_composer_inner(true, window, cx);
+        }
+    }
+
+    /// Replays the held command, unless what it was built from changed since it was held.
+    pub(crate) fn confirm_paid_command(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        self.state.drop_stale_over_budget_confirms();
+        // The preset may have been deleted while the command waited.
+        if self.state.pending_paid_command.is_some() && self.refuse_missing_preset(cx) {
+            self.state.pending_paid_command = None;
+            return;
+        }
+        if let Some(pending) = self.state.pending_paid_command.take() {
+            self.dispatch_paid_command(pending.command, cx);
+        }
+        cx.notify();
+    }
+
+    /// Emits a command that calls a model on the open conversation, or holds it
+    /// behind the over-budget banner until the user confirms.
+    pub(crate) fn request_paid_command(
+        &mut self,
+        action: PaidAction,
+        conversation_id: ConversationId,
+        command: AppCommand,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.state.command_requires_over_budget_confirm(&command) {
+            self.state.pending_paid_command = None;
+            self.dispatch_paid_command(command, cx);
+            return;
+        }
+        // Shortcuts and the command palette also work outside Chat, where the composer
+        // (and so its banner) is not visible. An open Quick Ask card shows the banner itself:
+        // changing the mode would close the card and stop an answer that is still streaming.
+        if self.state.mode != AppMode::Chat && !self.state.quick_ask_open {
+            self.set_mode(AppMode::Chat, window, cx);
+        }
+        self.state.context_budget_popover_open = false;
+        self.state
+            .hold_paid_command(action, conversation_id, command);
+        cx.notify();
+    }
+
+    fn dispatch_paid_command(&mut self, command: AppCommand, cx: &mut Context<Self>) {
+        // Compaction progress starts only when the command is really sent, never while held.
+        if let AppCommand::CompactBranch {
+            conversation_id, ..
+        } = &command
+        {
+            self.state.begin_compaction(*conversation_id);
+            self.state.context_budget_popover_open = false;
+        }
+        if matches!(command, AppCommand::Regenerate { .. }) {
+            self.emit_navigation(command);
+        } else {
+            self.emit_command(command);
+        }
+        cx.notify();
+    }
+
+    /// Drops the staged images the active text-only model cannot read, then sends the rest.
+    /// With nothing else to send, only the images are removed.
+    pub(crate) fn send_without_unsupported_images(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.state.pending_text_only_images_confirm = false;
+        self.state
+            .composer_attachments
+            .retain(|a| !a.has_image_data());
+        self.state.preview_attachment_id = None;
+        self.submit_composer_inner(false, window, cx);
+        cx.notify();
+    }
+
+    fn submit_composer_inner(
+        &mut self,
+        bypass_budget_confirm: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if !self.state.pending_image_conversions.is_empty() {
+            self.state.push_notification(
+                NotificationLevel::Info,
+                "Image Still Processing",
+                "The pasted image is being converted. Send again once it is attached.",
+            );
+            cx.notify();
+            return;
+        }
+        let mut content = self.composer_input.read(cx).value().trim().to_owned();
+        if content.is_empty() {
+            if self.state.composer_attachments.is_empty() {
+                return;
+            }
+            // The attachments belong to the prompt that is still being filled in.
+            if let Some(active) = &self.active_prompt_vars {
+                let command = active.source.label();
+                self.state.push_notification(
+                    NotificationLevel::Warning,
+                    "Message not sent",
+                    format!("Insert or cancel {command} before you send the attachments."),
+                );
+                cx.notify();
+                return;
+            }
+        }
+        if self.refuse_missing_preset(cx) {
+            return;
+        }
+        // An edit of a message that is about to go would fail after the composer was cleared, so
+        // stop before that. An ordinary message waits behind the deletion in the engine.
+        if self.state.editing_message_id.is_some() && self.state.hold_send_during_deletion() {
+            self.ensure_toast_timer(cx);
+            cx.notify();
+            return;
+        }
+        // Before the budget check, which must not ask about a line that only opens the strip.
+        let used_template = match self.resolve_slash_submission(&content, window, cx) {
+            SlashSubmission::AsTyped => None,
+            SlashSubmission::Expanded { command, text } => {
+                content = text;
+                Some(command)
+            }
+            SlashSubmission::Handled => return,
+        };
+        // The draft supersedes any held Regenerate / Continue / compaction / retitle command.
+        self.state.pending_paid_command = None;
+        let mut model = self.state.composer_model();
+        // `/image <description>` sends one prompt to an image model and leaves the
+        // selected chat model as it is.
+        let image_prompt = shale_core::parse_slash_invocation(&content)
+            .filter(|(command, _)| command == "/image")
+            .map(|(_, prompt)| prompt.to_owned());
+        // Checked before the budget so that confirming the budget cannot skip it.
+        // `/image` goes to another model, which refuses an image itself if it takes none.
+        if image_prompt.is_none() && self.state.staged_images_unsupported() {
+            self.state.pending_text_only_images_confirm = true;
+            cx.notify();
+            return;
+        }
+        self.state.pending_text_only_images_confirm = false;
+        let makes_image = self.state.draft_makes_image(&content);
+        // The number that the composer shows for this picture. An unknown price adds nothing.
+        let image_cost = makes_image
+            .then(|| self.state.draft_cost_usd(&content, 0))
+            .flatten()
+            .unwrap_or(0.0);
+        if let Some(prompt) = image_prompt {
+            if prompt.is_empty() {
+                self.state.push_notification(
+                    NotificationLevel::Info,
+                    "Describe the Image",
+                    "Type what to draw after /image, for example: /image a paper boat at sunset",
+                );
+                cx.notify();
+                return;
+            }
+            let Some(image_target) = self.state.composer_image_target() else {
+                if self.state.stays_on_this_computer() {
+                    self.state.notify_no_local_image_model();
+                } else {
+                    self.state.push_notification(
+                        NotificationLevel::Warning,
+                        "No Image Model",
+                        "Add a key for a provider with image models in Settings → Providers, then refresh its models.",
+                    );
+                }
+                cx.notify();
+                return;
+            };
+            content = prompt;
+            (model.provider_id, model.provider, model.model_id) = image_target;
+        }
+        let is_one_off = model != self.state.window_model();
+        // A first message creates the chat, which can get a preset from its folder.
+        let folder_id = self.state.folder_ui.new_chat_folder;
+        let new_chat = match self.state.selection_of_new_chat(folder_id) {
+            _ if self.state.active_tree.is_some() => None,
+            Ok(selection) => Some(selection),
+            Err(reason) => {
+                self.state.push_notification(
+                    NotificationLevel::Warning,
+                    "Message Not Sent",
+                    reason,
+                );
+                cx.notify();
+                return;
+            }
+        };
+        let from_folder = new_chat
+            .as_ref()
+            .filter(|chat| **chat != self.state.active_selection());
+        // Checked before the budget, or the user would confirm it for a message that is refused.
+        let provider_id = if let Some(chat) = from_folder {
+            // A picture, or a draft written for another model, keeps the model it names.
+            if !is_one_off {
+                model.provider_id = chat.provider_id;
+                model.provider = chat.provider;
+                model.model_id.clone_from(&chat.model_id);
+            }
+            let card = self.state.card_for_request(
+                model.provider_id,
+                model.provider,
+                &model.model_id,
+                chat.params.local_only,
+            );
+            card.map_err(|err| self.ask_for_provider(format!("{}: {err}", model.model_id), cx))
+                .ok()
+        } else {
+            self.request_provider_for(&model, cx).ok()
+        };
+        let Some(provider_id) = provider_id else {
+            return;
+        };
+        model.provider_id = provider_id;
+        let may_cost_money =
+            !self
+                .state
+                .is_free_request(model.provider_id, model.provider, &model.model_id);
+        if !bypass_budget_confirm
+            && self
+                .state
+                .requires_over_budget_confirm_for(may_cost_money, image_cost)
+        {
+            self.state.held_draft_cost_usd = image_cost;
+            self.state.pending_over_budget_confirm = true;
+            cx.notify();
+            return;
+        }
+        self.state.pending_over_budget_confirm = false;
+        if let Some(command) = self.state.bind_conversation_for_turn() {
+            self.emit_command(command);
+        }
+        if self.state.take_unsaved_stand_in() {
+            self.persist_preferences();
+        }
+        if let Some(command) = used_template {
+            self.record_prompt_use(command);
+        }
+        self.plain_text_draft = None;
+        self.state.slash_menu_open = false;
+        self.state.mention_menu_open = false;
+        self.state.mention_trigger = None;
+        self.state.mention_selected = 0;
+        self.state.preview_attachment_id = None;
+        self.state.context_budget_popover_open = false;
+        if let Ok(mut cache) = self.composer_attachment_preview_cache.try_borrow_mut() {
+            cache.clear();
+        }
+        let attachments = std::mem::take(&mut self.state.composer_attachments);
+        self.state.composer_draft_model = None;
+        self.replace_composer_text_undoably(String::new(), window, cx);
+        self.focus_composer(window, cx);
+        self.composer_had_draft_since_modifier_change = true;
+
+        let use_knowledge = self.state.uses_knowledge();
+
+        // The edit is consumed by this send, so hand the composer back to the draft it replaced.
+        let editing_target = self.state.editing_message_id;
+        self.cancel_edit_and_branch(window, cx);
+        // Holding the key must not send that draft as well.
+        ApprovalKeyGuard::update(cx, ApprovalKeyGuard::ignore_enter_until_release);
+
+        if let Some(target_id) = editing_target
+            && let Some(conv_id) = self.state.active_tree.as_mut().map(|tree| {
+                let conv_id = tree.conversation().id;
+                let _ = tree.edit_and_branch(target_id, content.clone(), attachments.clone());
+                conv_id
+            })
+        {
+            self.state.rebuild_active_path_cache();
+            let count = self.state.active_message_count();
+            self.scroller.update(cx, |s, cx| {
+                s.reset(count, cx);
+                s.scroll_to_end(cx);
+            });
+            self.emit_navigation(AppCommand::EditAndBranch {
+                conversation_id: conv_id,
+                target_message_id: target_id,
+                new_content: content,
+                attachments,
+                provider_id: model.provider_id,
+                provider: model.provider,
+                model_id: model.model_id,
+                params: self.state.model_params.clone(),
+                use_knowledge,
+                preset_id: self.state.active_preset_for_command(),
+            });
+            self.composer_edit_sent(conv_id);
+            cx.notify();
+            return;
+        }
+
+        // #26: Never send to a conversation that was not created when active_tree is None.
+        // StartConversation creates it and sends the message in one step, so the message is not
+        // held here, where quitting would lose it.
+        if let Some(tree) = &self.state.active_tree {
+            let conv_id = tree.conversation().id;
+            self.emit_command(AppCommand::SendMessage {
+                conversation_id: conv_id,
+                // Resolve ordinary follow-ups against the engine's current active leaf at
+                // execution time so queued CompactBranch / SwitchBranch commands take effect first.
+                parent_id: None,
+                content,
+                attachments,
+                provider_id: model.provider_id,
+                provider: model.provider,
+                model_id: model.model_id,
+                params: self.state.model_params.clone(),
+                use_knowledge,
+                preset_id: self.state.active_preset_for_command(),
+            });
+            if is_one_off && !makes_image {
+                self.rebind_after_one_off_turn();
+            }
+            self.composer_message_sent(conv_id, cx);
+        } else if let Some(chat) = new_chat {
+            let request_id = self.state.begin_create_conversation();
+            let title = if self.state.auto_title_mode != shale_core::AutoTitleMode::Off {
+                Some(shale_core::generate_auto_title(&content))
+            } else {
+                None
+            };
+            self.state.pending_sends.push(PendingSend {
+                request_id,
+                content: content.clone(),
+                attachments: attachments.clone(),
+                provider_id: model.provider_id,
+                provider: model.provider,
+                model_id: model.model_id.clone(),
+                params: chat.params.clone(),
+                use_knowledge,
+                knowledge_overrides: self.state.draft_knowledge_overrides.clone(),
+            });
+            let conversation_id = ConversationId::new();
+            self.emit_command(AppCommand::StartConversation {
+                request_id: Some(request_id),
+                conversation_id,
+                title,
+                folder_id,
+                selection: Some((chat.binding(), chat.params.clone())),
+                preset_id: self.state.preset_for_command(chat.preset_id),
+                content,
+                attachments,
+                provider_id: model.provider_id,
+                provider: model.provider,
+                model_id: model.model_id,
+                params: chat.params,
+                use_knowledge,
+                knowledge_overrides: self.state.draft_knowledge_overrides.clone(),
+            });
+            self.composer_message_sent(conversation_id, cx);
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn toggle_context_budget_popover(&mut self, cx: &mut Context<Self>) {
+        self.state.context_budget_popover_open = !self.state.context_budget_popover_open;
+        if self.state.context_budget_popover_open {
+            self.state.slash_menu_open = false;
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn compact_active_branch(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tree) = &self.state.active_tree else {
+            self.state.push_notification(
+                NotificationLevel::Info,
+                "Nothing to Compact",
+                "Open a conversation with messages before compacting.",
+            );
+            cx.notify();
+            return;
+        };
+        let Some(pivot_message_id) = tree.conversation().active_leaf else {
+            self.state.push_notification(
+                NotificationLevel::Info,
+                "Nothing to Compact",
+                "The active branch has no messages to summarize.",
+            );
+            cx.notify();
+            return;
+        };
+        let conversation_id = tree.conversation().id;
+        if self.refuse_missing_preset(cx) {
+            return;
+        }
+        // The palette and the shortcut reach this even while the compact buttons are disabled.
+        if self.state.compaction_in_progress {
+            self.state.push_notification(
+                NotificationLevel::Info,
+                "Compaction In Progress",
+                format!(
+                    "This conversation is already being compacted. Press {} to stop.",
+                    platform_shortcut("⌘.", "Ctrl+.")
+                ),
+            );
+            cx.notify();
+            return;
+        }
+        if self.state.is_streaming() {
+            self.state.push_notification(
+                NotificationLevel::Info,
+                "Reply In Progress",
+                "Wait for the reply to finish or stop it, then compact.",
+            );
+            cx.notify();
+            return;
+        }
+        let Ok(provider_id) = self.chat_request_provider(cx) else {
+            return;
+        };
+        let command = AppCommand::CompactBranch {
+            conversation_id,
+            pivot_message_id: Some(pivot_message_id),
+            provider_id,
+            provider: self.state.active_provider,
+            model_id: self.state.active_model_id.clone(),
+            params: self.state.model_params.clone(),
+        };
+        self.request_paid_command(
+            PaidAction::CompactBranch,
+            conversation_id,
+            command,
+            window,
+            cx,
+        );
+    }
+
+    pub(crate) fn regenerate_active_title(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(tree) = &self.state.active_tree else {
+            self.state.push_notification(
+                NotificationLevel::Info,
+                "Nothing to Title",
+                "Open a conversation before regenerating its title.",
+            );
+            cx.notify();
+            return;
+        };
+        let conversation_id = tree.conversation().id;
+        if self.refuse_missing_preset(cx) {
+            return;
+        }
+        let Ok(provider_id) = self.chat_request_provider(cx) else {
+            return;
+        };
+        let command = AppCommand::RegenerateTitle {
+            conversation_id,
+            provider_id,
+            provider: self.state.active_provider,
+            model_id: self.state.active_model_id.clone(),
+            local_only: self.state.model_params.local_only,
+        };
+        self.request_paid_command(
+            PaidAction::RegenerateTitle,
+            conversation_id,
+            command,
+            window,
+            cx,
+        );
+    }
+
+    /// Whether [`Self::stop_generation`] has a response, a paused tool call or a compaction to cancel.
+    pub(crate) fn can_stop_generation(&self) -> bool {
+        if self.state.quick_ask_open {
+            return self.state.quick_ask.is_streaming
+                || self.state.quick_ask.active_request_id.is_some();
+        }
+        match self.state.mode {
+            AppMode::Chat => {
+                self.state.is_streaming()
+                    || self.state.first_pending_tool_call().is_some()
+                    || self.state.compaction_in_progress
+            }
+            AppMode::Arena => self.state.is_arena_streaming(),
+            AppMode::Settings => false,
+        }
+    }
+
+    pub(crate) fn stop_generation(&mut self, cx: &mut Context<Self>) {
+        if self.state.quick_ask_open {
+            self.cancel_quick_ask(cx);
+            cx.notify();
+            return;
+        }
+        match self.state.mode {
+            AppMode::Chat => {
+                if let Some(tree) = &self.state.active_tree {
+                    let conv_id = tree.conversation().id;
+                    let msg_id = self.state.streaming_message_id();
+                    self.emit_command(AppCommand::StopGeneration {
+                        conversation_id: conv_id,
+                        message_id: msg_id,
+                    });
+                }
+            }
+            AppMode::Arena => {
+                if let Some(session_id) = self.streaming_arena_session_id() {
+                    self.emit_command(AppCommand::StopArena { session_id });
+                }
+            }
+            AppMode::Settings => {}
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn switch_branch(
+        &mut self,
+        conversation_id: ConversationId,
+        message_id: MessageId,
+        delta: isize,
+        cx: &mut Context<Self>,
+    ) {
+        let switched = self.state.active_tree.as_mut().is_some_and(|tree| {
+            tree.conversation().id == conversation_id
+                && tree.switch_sibling(message_id, delta).is_ok()
+        });
+        if switched {
+            // The message in question may not be on the branch shown now.
+            self.state.pending_delete_message_id = None;
+            self.state.rebuild_active_path_cache();
+            let count = self.state.active_message_count();
+            self.scroller.update(cx, |s, cx| s.reset(count, cx));
+        }
+        self.emit_navigation(AppCommand::SwitchBranch {
+            conversation_id,
+            message_id,
+            delta,
+        });
+        cx.notify();
+    }
+
+    /// Emits the deletion the user just confirmed. The row stays until the engine answers with
+    /// `CoreEvent::MessageDeleted`, because it refuses while the subtree is streaming.
+    /// Edits and "Continue" in the conversation are held back until then.
+    pub(crate) fn confirm_delete_message(&mut self, cx: &mut Context<Self>) {
+        if let Some(message_id) = self.state.pending_delete_message_id.take()
+            && let Some(tree) = self.state.active_tree.as_ref()
+            && tree.get(message_id).is_some()
+        {
+            let conversation_id = tree.conversation().id;
+            if self
+                .state
+                .deleting_messages
+                .insert((conversation_id, message_id))
+            {
+                self.emit_command(AppCommand::DeleteMessage {
+                    conversation_id,
+                    message_id,
+                });
+            }
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn select_branch_node(
+        &mut self,
+        conversation_id: ConversationId,
+        message_id: MessageId,
+        cx: &mut Context<Self>,
+    ) {
+        let switched = self.state.active_tree.as_mut().is_some_and(|tree| {
+            tree.conversation().id == conversation_id && tree.switch_to_branch(message_id).is_ok()
+        });
+        if switched {
+            // The message in question may not be on the branch shown now.
+            self.state.pending_delete_message_id = None;
+            self.state.rebuild_active_path_cache();
+            let count = self.state.active_message_count();
+            self.scroller.update(cx, |s, cx| s.reset(count, cx));
+        }
+        self.emit_navigation(AppCommand::SelectBranchNode {
+            conversation_id,
+            message_id,
+        });
+        cx.notify();
+    }
+}
