@@ -27,6 +27,7 @@ use crate::image_tokens::ImageSize;
 use crate::library::{LibraryImportChoices, LibraryTransferUpdate};
 use crate::local_models::{InstalledLocalModel, LocalModelPullOutcome, LocalModelPullProgress};
 use crate::local_runtime::OllamaSettings;
+use crate::locale::UiLocale;
 use crate::mcp::{
     McpServerAuth, McpServerConfig, McpServerStatus, McpToolSpec, ToolCallRecord,
     parse_scoped_tool_key,
@@ -341,6 +342,8 @@ impl KnowledgeEmbeddingConfig {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppPreferences {
+    /// Interface language. English until the user chooses another one.
+    pub language: UiLocale,
     pub send_mode: SendMode,
     pub active_theme_name: String,
     pub is_dark: bool,
@@ -442,6 +445,7 @@ pub struct AppPreferences {
 impl Default for AppPreferences {
     fn default() -> Self {
         Self {
+            language: UiLocale::En,
             send_mode: SendMode::EnterSends,
             active_theme_name: "Shale Dark".into(),
             is_dark: true,

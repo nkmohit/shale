@@ -9,6 +9,7 @@
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::{AppContext as _, Context, Entity, Window};
 
+use crate::i18n::Translate as _;
 use crate::state::{AppMode, McpBlankValue, SendMode, SettingsTab};
 use crate::views::voice::VoiceInputs;
 use crate::views::{ShaleRootView, mcp_target_placeholder, parse_max_tokens};
@@ -183,7 +184,10 @@ impl ShaleRootView {
         if let Some(input) = &self.new_folder_input {
             return input.clone();
         }
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Folder name..."));
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(self.state.language.t("placeholder-folder-name"))
+        });
         self._subscriptions.push(cx.subscribe_in(
             &input,
             window,
@@ -205,7 +209,9 @@ impl ShaleRootView {
         if let Some(input) = &self.rename_input {
             return input.clone();
         }
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("New title..."));
+        let input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(self.state.language.t("placeholder-rename"))
+        });
         self._subscriptions.push(cx.subscribe_in(
             &input,
             window,
@@ -230,7 +236,7 @@ impl ShaleRootView {
         let enter_sends = self.state.send_mode == SendMode::EnterSends;
         let input = cx.new(|cx| {
             TextareaState::new(window, cx)
-                .placeholder("Send one prompt to all Arena columns...")
+                .placeholder(self.state.language.t("placeholder-arena-composer"))
                 .auto_grow(1, 4)
                 .soft_wrap(true)
                 .submit_on_enter(enter_sends)
@@ -264,7 +270,8 @@ impl ShaleRootView {
         }
         let qa_default = self.state.quick_ask.prompt.clone();
         let input = cx.new(|cx| {
-            let mut s = InputState::new(window, cx).placeholder("Ask Shale...");
+            let mut s = InputState::new(window, cx)
+                .placeholder(self.state.language.t("placeholder-quick-ask"));
             if !qa_default.is_empty() {
                 s = s.default_value(qa_default);
             }
@@ -326,7 +333,7 @@ impl ShaleRootView {
             return input.clone();
         }
         let input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("Type a command, model, preset, or theme...")
+            InputState::new(window, cx).placeholder(self.state.language.t("placeholder-palette"))
         });
         self._subscriptions.push(cx.subscribe_in(
             &input,
@@ -359,8 +366,10 @@ impl ShaleRootView {
         if let Some(input) = &self.model_picker_input {
             return input.clone();
         }
-        let input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("Filter models or providers..."));
+        let input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(self.state.language.t("placeholder-model-filter"))
+        });
         self._subscriptions.push(cx.subscribe_in(
             &input,
             window,
@@ -394,7 +403,8 @@ impl ShaleRootView {
         }
         let search_default = self.state.search_query.clone();
         let input = cx.new(|cx| {
-            let mut s = InputState::new(window, cx).placeholder("Search all conversations...");
+            let mut s = InputState::new(window, cx)
+                .placeholder(self.state.language.t("placeholder-global-search"));
             if !search_default.is_empty() {
                 s = s.default_value(search_default);
             }
@@ -438,7 +448,9 @@ impl ShaleRootView {
         if let Some(input) = &self.in_chat_find_input {
             return input.clone();
         }
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("Find in conversation..."));
+        let input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(self.state.language.t("placeholder-find"))
+        });
         self._subscriptions.push(cx.subscribe_in(
             &input,
             window,

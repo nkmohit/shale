@@ -20,16 +20,17 @@ use gpui_kit::{
 use shale_core::mcp::scoped_tool_key;
 use shale_core::usage_by_day::{CostKnowledge, UsageTotals};
 use shale_core::{
-    AppCommand, CostPeriod, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, ExportFormat, ExternalAppKind,
-    GlobalHotkeyState, KeepLoaded, McpAuthStatus, McpServerConfig, McpServerStatus, McpTransport,
-    ModelCostBreakdown, ModelHost, NotificationDuration, NotificationLevel, OllamaSettings,
-    PresetInstance, PromptCategory, PromptImportMode, ProviderConfig, ProviderId, ProviderKind,
-    ProviderPrice, ReasoningEffort, ReplyPricing, SecretKey, ShaleThemeTokens, ThemeAppearance,
-    TokenUsage, UpdateCheckStatus, builtin_presets, discover_template_variables,
-    import_zed_theme_json,
+    AppCommand, AutoTitleMode, CostPeriod, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, ExportFormat,
+    ExternalAppKind, GlobalHotkeyState, KeepLoaded, McpAuthStatus, McpServerConfig,
+    McpServerStatus, McpTransport, ModelCostBreakdown, ModelHost, NotificationDuration,
+    NotificationLevel, OllamaSettings, PresetInstance, PromptCategory, PromptImportMode,
+    ProviderConfig, ProviderId, ProviderKind, ProviderPrice, ReasoningEffort, ReplyPricing,
+    SecretKey, ShaleThemeTokens, ThemeAppearance, TokenUsage, UiLocale, UpdateCheckStatus,
+    builtin_presets, discover_template_variables, import_zed_theme_json,
 };
 
 use crate::actions::ShortcutSection;
+use crate::i18n::{LocaleFormat as _, Translate as _};
 use crate::state::{
     BUILTIN_PROVIDER_PRESETS, DeleteTarget, McpToolPermission, SendMode, SettingsTab, ShaleUiState,
     TOAST_PROGRESS_DURATION_MS, format_global_shortcut_display, format_model_count,
@@ -108,6 +109,7 @@ impl ShaleRootView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let p = ShalePalette::from_app(cx);
+        let l = self.state.language;
         let active_tab = self.state.settings_tab;
         let vw: f32 = window.viewport_size().width.into();
         let compact_nav = vw < 1100.0;
@@ -135,7 +137,7 @@ impl ShaleRootView {
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(p.tertiary)
                     .whitespace_nowrap()
-                    .child("SETTINGS"),
+                    .child(l.t("settings-nav-heading")),
             );
 
         let nav_focus: Vec<FocusHandle> = SettingsTab::ALL
@@ -157,7 +159,7 @@ impl ShaleRootView {
                     .role(AccessRole::Tab)
                     .aria_selected(selected)
                     .test_support()
-                    .aria_label(tab.label())
+                    .aria_label(l.t(tab.message_key()))
                     .track_focus(&nav_focus[tab_idx])
                     .tab_index(0)
                     .tab_stop(true)
@@ -219,7 +221,7 @@ impl ShaleRootView {
                             .text_size(ui.px(13.))
                             .whitespace_nowrap()
                             .truncate()
-                            .child(tab.label()),
+                            .child(l.t(tab.message_key())),
                     ),
             );
         }
@@ -248,7 +250,7 @@ impl ShaleRootView {
             .id("shale-settings-view")
             .role(AccessRole::Region)
             .test_support()
-            .aria_label("Settings workspace")
+            .aria_label(l.t("settings-label"))
             .flex()
             .flex_row()
             .items_stretch()
@@ -263,7 +265,7 @@ impl ShaleRootView {
                     .id("settings-content-pane")
                     .role(AccessRole::Group)
                     .test_support()
-                    .aria_label("Settings content pane")
+                    .aria_label(l.t("settings-content"))
                     .flex_1()
                     .min_w_0()
                     .min_h_0()
@@ -2367,7 +2369,7 @@ impl ShaleRootView {
                     Ok(themes) => this.adopt_imported_themes(themes, json, cx),
                     Err(err) => this.state.push_notification(
                         NotificationLevel::Error,
-                        "Invalid Zed theme",
+                        this.state.language.t("appearance-invalid"),
                         err.to_string(),
                     ),
                 }
@@ -2397,13 +2399,17 @@ impl ShaleRootView {
             }
         }
         self.emit_command(AppCommand::ImportZedTheme { json });
+        let l = self.state.language;
         if let Some(first) = first {
             self.apply_named_theme(first, cx);
         }
         self.state.push_notification(
             NotificationLevel::Success,
-            "Theme applied",
-            format!("Active theme: {}", self.state.active_theme_name),
+            l.t("appearance-applied"),
+            l.t_with(
+                "appearance-applied-body",
+                &[("name", self.state.active_theme_name.as_str().into())],
+            ),
         );
     }
 
@@ -2413,6 +2419,7 @@ impl ShaleRootView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let p = ShalePalette::from_app(cx);
+        let l = self.state.language;
         // Mark the theme on screen, which is a built-in one if the saved theme is unavailable.
         let active_name = self.state.effective_theme().name;
         let custom_themes = self.state.custom_themes.clone();
@@ -2432,9 +2439,12 @@ impl ShaleRootView {
                 let tile_id = theme_tile_id(&tokens.name);
                 let selected = self.is_theme_chosen(&tokens.name, &active_name);
                 let tokens_clone = tokens.clone();
-                let tile_label = format!("Theme {}", tokens.name);
+                let tile_label = l.t_with(
+                    "appearance-theme-tile",
+                    &[("name", tokens.name.as_str().into())],
+                );
                 row = row.child(
-                    theme_preview_tile(tile_id, tokens, selected, p)
+                    theme_preview_tile(tile_id, tokens, selected, l, p)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.choose_theme(tokens_clone.clone(), cx);
                         }))
@@ -2503,7 +2513,7 @@ impl ShaleRootView {
             .id("settings-typography-card")
             .role(AccessRole::Group)
             .test_support()
-            .aria_label("Typography and reading")
+            .aria_label(l.t("appearance-typography-label"))
             .rounded(px(8.))
             .bg(p.surface)
             .border_1()
@@ -2517,13 +2527,13 @@ impl ShaleRootView {
                             .text_size(px(13.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.foreground)
-                            .child("Typography & Reading"),
+                            .child(l.t("appearance-typography")),
                     )
                     .child(
                         div()
                             .text_size(px(12.))
                             .text_color(p.muted_foreground)
-                            .child("Fine-tune prose size, code block size, line height, and interface zoom live."),
+                            .child(l.t("appearance-typography-desc")),
                     ),
             )
             .child(
@@ -2540,7 +2550,7 @@ impl ShaleRootView {
                             .text_size(px(12.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.foreground)
-                            .child("Prose size (12–20 px)"),
+                            .child(l.t("appearance-prose")),
                     )
                     .child(
                         h_flex()
@@ -2551,7 +2561,7 @@ impl ShaleRootView {
                                     .outline()
                                     .xsmall()
                                     .label("-")
-                                    .accessibility_label("Decrease prose size")
+                                    .accessibility_label(l.t("appearance-prose-dec"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.set_prose_size_px(this.state.prose_size_px - 1.0, cx);
                                     })),
@@ -2560,7 +2570,10 @@ impl ShaleRootView {
                                 div()
                                     .id("prose-size-val")
                                     .test_support()
-                                    .a11y_static_text(format!("Prose size {:.0}px", prose_px))
+                                    .a11y_static_text(l.t_with(
+                                        "appearance-prose-value",
+                                        &[("size", format!("{prose_px:.0}").into())],
+                                    ))
                                     .w(px(44.))
                                     .text_center()
                                     .text_size(px(11.5))
@@ -2574,7 +2587,7 @@ impl ShaleRootView {
                                     .outline()
                                     .xsmall()
                                     .label("+")
-                                    .accessibility_label("Increase prose size")
+                                    .accessibility_label(l.t("appearance-prose-inc"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.set_prose_size_px(this.state.prose_size_px + 1.0, cx);
                                     })),
@@ -2595,7 +2608,7 @@ impl ShaleRootView {
                             .text_size(px(12.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.foreground)
-                            .child("Code size (11–18 px)"),
+                            .child(l.t("appearance-code")),
                     )
                     .child(
                         h_flex()
@@ -2606,7 +2619,7 @@ impl ShaleRootView {
                                     .outline()
                                     .xsmall()
                                     .label("-")
-                                    .accessibility_label("Decrease code size")
+                                    .accessibility_label(l.t("appearance-code-dec"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.set_code_size_px(this.state.code_size_px - 1.0, cx);
                                     })),
@@ -2615,7 +2628,10 @@ impl ShaleRootView {
                                 div()
                                     .id("code-size-val")
                                     .test_support()
-                                    .a11y_static_text(format!("Code size {:.0}px", code_px))
+                                    .a11y_static_text(l.t_with(
+                                        "appearance-code-value",
+                                        &[("size", format!("{code_px:.0}").into())],
+                                    ))
                                     .w(px(44.))
                                     .text_center()
                                     .text_size(px(11.5))
@@ -2629,7 +2645,7 @@ impl ShaleRootView {
                                     .outline()
                                     .xsmall()
                                     .label("+")
-                                    .accessibility_label("Increase code size")
+                                    .accessibility_label(l.t("appearance-code-inc"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.set_code_size_px(this.state.code_size_px + 1.0, cx);
                                     })),
@@ -2650,7 +2666,13 @@ impl ShaleRootView {
                             .text_size(px(12.5))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(p.foreground)
-                            .child("Line height (1.30–1.90)"),
+                            .child(l.t_with(
+                                "appearance-line-height",
+                                &[
+                                    ("min", l.decimal(1.3, 2).into()),
+                                    ("max", l.decimal(1.9, 2).into()),
+                                ],
+                            )),
                     )
                     .child(
                         h_flex()
@@ -2661,7 +2683,7 @@ impl ShaleRootView {
                                     .outline()
                                     .xsmall()
                                     .label("-")
-                                    .accessibility_label("Decrease line height")
+                                    .accessibility_label(l.t("appearance-line-height-dec"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.set_line_height(this.state.line_height - 0.05, cx);
                                     })),
@@ -2670,21 +2692,24 @@ impl ShaleRootView {
                                 div()
                                     .id("line-height-val")
                                     .test_support()
-                                    .a11y_static_text(format!("Line height {:.2}", line_height))
+                                    .a11y_static_text(l.t_with(
+                                        "appearance-line-height-value",
+                                        &[("value", l.decimal(line_height.into(), 2).into())],
+                                    ))
                                     .w(px(44.))
                                     .text_center()
                                     .text_size(px(11.5))
                                     .font_family(mono.clone())
                                     .font_features(tabular_mono_features())
                                     .text_color(p.foreground)
-                                    .child(format!("{:.2}", line_height)),
+                                    .child(l.decimal(line_height.into(), 2)),
                             )
                             .child(
                                 Button::new("line-height-inc")
                                     .outline()
                                     .xsmall()
                                     .label("+")
-                                    .accessibility_label("Increase line height")
+                                    .accessibility_label(l.t("appearance-line-height-inc"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.set_line_height(this.state.line_height + 0.05, cx);
                                     })),
@@ -2701,27 +2726,7 @@ impl ShaleRootView {
                     .justify_between()
                     .gap(px(12.))
                     .child(
-                        v_flex()
-                            .gap(px(2.))
-                            .min_w_0()
-                            .child(
-                                div()
-                                    .text_size(px(12.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(p.foreground)
-                                    .child(format!(
-                                        "UI Zoom ({} / {} / {})",
-                                        platform_shortcut("⌘=", "Ctrl+="),
-                                        platform_shortcut("⌘-", "Ctrl+-"),
-                                        platform_shortcut("⌘0", "Ctrl+0"),
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(11.5))
-                                    .text_color(p.muted_foreground)
-                                    .child("Scales the title bar, sidebar, Settings navigation, messages, tool calls, composer, and buttons (85%–140%). Diagrams keep their drawn size."),
-                            ),
+v_flex() .gap(px(2.)) .min_w_0() .child( div() .text_size(px(12.5)) .font_weight(FontWeight::MEDIUM) .text_color(p.foreground) .child(l.t_with( "appearance-zoom", &[ ("increase", platform_shortcut("⌘=", "Ctrl+=").into()), ("decrease", platform_shortcut("⌘-", "Ctrl+-").into()), ("reset", platform_shortcut("⌘0", "Ctrl+0").into()), ], )), ) .child( div() .text_size(px(11.5)) .text_color(p.muted_foreground) .child("Scales the title bar, sidebar, Settings navigation, messages, tool calls, composer, and buttons (85%–140%). Diagrams keep their drawn size."), ),
                     )
                     .child(
                         h_flex()
@@ -2732,7 +2737,7 @@ impl ShaleRootView {
                                     .outline()
                                     .xsmall()
                                     .label("-")
-                                    .accessibility_label("Zoom out")
+                                    .accessibility_label(l.t("appearance-zoom-out"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.step_ui_font_scale(-0.05, cx);
                                     })),
@@ -2741,21 +2746,24 @@ impl ShaleRootView {
                                 div()
                                     .id("ui-zoom-val")
                                     .test_support()
-                                    .a11y_static_text(format!("UI zoom {zoom_pct}%"))
+                                    .a11y_static_text(l.t_with(
+                                        "appearance-zoom-value",
+                                        &[("percent", l.percent(zoom_pct.into()).into())],
+                                    ))
                                     .w(px(46.))
                                     .text_center()
                                     .text_size(px(11.5))
                                     .font_family(mono.clone())
                                     .font_features(tabular_mono_features())
                                     .text_color(p.foreground)
-                                    .child(format!("{zoom_pct}%")),
+                                    .child(l.percent(zoom_pct.into())),
                             )
                             .child(
                                 Button::new("ui-zoom-inc")
                                     .outline()
                                     .xsmall()
                                     .label("+")
-                                    .accessibility_label("Zoom in")
+                                    .accessibility_label(l.t("appearance-zoom-in"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.step_ui_font_scale(0.05, cx);
                                     })),
@@ -2764,8 +2772,8 @@ impl ShaleRootView {
                                 Button::new("ui-zoom-reset")
                                     .ghost()
                                     .xsmall()
-                                    .label("Reset")
-                                    .accessibility_label("Reset zoom")
+                                    .label(l.t("reset"))
+                                    .accessibility_label(l.t("appearance-zoom-reset"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.set_ui_font_scale(1.0, cx);
                                     })),
@@ -2778,7 +2786,7 @@ impl ShaleRootView {
                     .id("settings-typography-preview")
                     .role(AccessRole::Group)
                     .test_support()
-                    .aria_label("Live typography preview")
+                    .aria_label(l.t("appearance-preview-label"))
                     .m(px(14.))
                     .p(px(12.))
                     .gap(px(6.))
@@ -2791,14 +2799,14 @@ impl ShaleRootView {
                             .text_size(px(10.5))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.tertiary)
-                            .child("LIVE PREVIEW"),
+                            .child(l.t("appearance-preview")),
                     )
                     .child(
                         div()
                             .text_size(px((prose_px * self.state.ui_font_scale).clamp(11.0, 24.0)))
                             .line_height(gpui_kit::relative(line_height))
                             .text_color(p.foreground)
-                            .child("Native desktop typography scales smoothly across prose, headings, and inline code."),
+                            .child(l.t("appearance-preview-text")),
                     )
                     .child(
                         div()
@@ -2811,6 +2819,7 @@ impl ShaleRootView {
                             .text_size(px((code_px * self.state.ui_font_scale).clamp(10.0, 22.0)))
                             .font_family(mono)
                             .text_color(p.foreground)
+                            // Sample code reads the same in every language.
                             .child("let contrast = fg.contrast_ratio(bg); // >= 7.0 WCAG AAA"),
                     ),
             );
@@ -2819,7 +2828,7 @@ impl ShaleRootView {
             .id("settings-accessibility-card")
             .role(AccessRole::Group)
             .test_support()
-            .aria_label("Accessibility settings")
+            .aria_label(l.t("appearance-a11y-label"))
             .rounded(px(8.))
             .bg(p.surface)
             .border_1()
@@ -2833,13 +2842,13 @@ impl ShaleRootView {
                             .text_size(px(13.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.foreground)
-                            .child("Accessibility"),
+                            .child(l.t("appearance-a11y")),
                     )
                     .child(
                         div()
                             .text_size(px(12.))
                             .text_color(p.muted_foreground)
-                            .child("Motion comfort and high-visibility keyboard focus indicators."),
+                            .child(l.t("appearance-a11y-desc")),
                     ),
             )
             .child(
@@ -2859,20 +2868,20 @@ impl ShaleRootView {
                                     .text_size(px(13.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(p.foreground)
-                                    .child("Reduced Motion"),
+                                    .child(l.t("appearance-motion")),
                             )
                             .child(
                                 div()
                                     .text_size(px(12.))
                                     .text_color(p.muted_foreground)
-                                    .child("Disable streaming text fade, sparkline animation, and panel spring travel."),
+                                    .child(l.t("appearance-motion-desc")),
                             ),
                     )
                     .child(
                         Switch::new("settings-reduced-motion-switch")
                             .small()
                             .checked(reduced_motion)
-                            .accessibility_label("Reduced Motion")
+                            .accessibility_label(l.t("appearance-motion"))
                             .on_change(cx.listener(|this, checked, _, cx| {
                                 this.set_reduced_motion(*checked, cx);
                             })),
@@ -2895,20 +2904,20 @@ impl ShaleRootView {
                                     .text_size(px(13.))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(p.foreground)
-                                    .child("Always-Visible Focus Rings"),
+                                    .child(l.t("appearance-focus")),
                             )
                             .child(
                                 div()
                                     .text_size(px(12.))
                                     .text_color(p.muted_foreground)
-                                    .child("Render crisp 2px high-contrast focus outlines across keyboard-navigated controls."),
+                                    .child(l.t("appearance-focus-desc")),
                             ),
                     )
                     .child(
                         Switch::new("settings-focus-rings-switch")
                             .small()
                             .checked(focus_rings)
-                            .accessibility_label("Always-Visible Focus Rings")
+                            .accessibility_label(l.t("appearance-focus"))
                             .on_change(cx.listener(|this, checked, _, cx| {
                                 this.set_always_visible_focus_rings(*checked, cx);
                             })),
@@ -2919,12 +2928,12 @@ impl ShaleRootView {
             .id("settings-appearance-view")
             .role(AccessRole::Group)
             .test_support()
-            .aria_label("Appearance and themes")
+            .aria_label(l.t("appearance-label"))
             .w_full()
             .gap(px(20.))
             .child(settings_page_heading(
-                "Appearance",
-                "Built-in dark, light, and WCAG AAA high-contrast palettes, typography controls, and live Zed theme JSON import.",
+                l.t("settings-tab-appearance"),
+                l.t("appearance-subtitle"),
                 p,
             ))
             .child(self.render_match_system_card(p, cx))
@@ -2937,7 +2946,9 @@ impl ShaleRootView {
                             .text_size(px(11.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.tertiary)
-                            .child(format!("BUILT-IN THEMES ({theme_count})")),
+                            .child(
+                                l.t_with("appearance-builtin", &[("count", theme_count.into())]),
+                            ),
                     )
                     .child(grid),
             )
@@ -2950,7 +2961,7 @@ impl ShaleRootView {
                                 .text_size(px(11.))
                                 .font_weight(FontWeight::SEMIBOLD)
                                 .text_color(p.tertiary)
-                                .child("IMPORTED ZED THEMES"),
+                                .child(l.t("appearance-imported")),
                         )
                         .child(custom_row),
                 )
@@ -2968,19 +2979,17 @@ impl ShaleRootView {
                             .text_size(px(13.))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(p.foreground)
-                            .child("Import Zed Theme JSON"),
+                            .child(l.t("appearance-import")),
                     )
                     .child(
                         div()
                             .text_size(px(12.))
                             .text_color(p.muted_foreground)
-                            .child(
-                                "Paste any standard Zed theme JSON document to preview and apply it live.",
-                            ),
+                            .child(l.t("appearance-import-desc")),
                     )
                     .child(
                         Textarea::new(self.zed_theme_input())
-                            .aria_label("Zed theme JSON"),
+                            .aria_label(l.t("appearance-import-input")),
                     )
                     .child(
                         h_flex().justify_end().child(
@@ -2988,7 +2997,7 @@ impl ShaleRootView {
                                 .primary()
                                 .small()
                                 .icon(IconName::Palette)
-                                .label("Apply Zed Theme")
+                                .label(l.t("appearance-import-apply"))
                                 .disabled(self.zed_theme_import_task.is_some())
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.import_pasted_zed_theme(cx);
@@ -5464,24 +5473,111 @@ impl ShaleRootView {
             .child(card)
     }
 
+    /// Language picker row. Each language is listed by its own name, on a wrapping
+    /// row of its own so that every option stays reachable at compact widths.
+    fn render_language_setting(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let p = ShalePalette::from_app(cx);
+        let l = self.state.language;
+
+        let mut picker = h_flex()
+            .id("settings-language")
+            .role(AccessRole::Group)
+            .test_support()
+            .aria_label(l.t("general-language"))
+            .flex_wrap()
+            .gap(px(4.));
+        for &option in UiLocale::ALL {
+            let name = option.native_name();
+            let label: SharedString = if option.is_reviewed() {
+                name.into()
+            } else {
+                l.t_with("general-language-unreviewed", &[("language", name.into())])
+            };
+            let button = Button::new(SharedString::from(format!("language-{}", option.tag())))
+                .xsmall()
+                .label(label.clone())
+                .accessibility_label(label)
+                .selected(option == l);
+            let button = if option == l {
+                button.primary()
+            } else {
+                button.outline()
+            };
+            picker = picker.child(button.on_click(cx.listener(move |this, _, window, cx| {
+                this.set_language(option, window, cx);
+            })));
+        }
+
+        v_flex()
+            .p(px(14.))
+            .gap(px(8.))
+            .child(
+                v_flex()
+                    .gap(px(2.))
+                    .child(
+                        div()
+                            .text_size(px(13.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(p.foreground)
+                            .child(l.t("general-language")),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(12.))
+                            .text_color(p.muted_foreground)
+                            .child(l.t("general-language-desc")),
+                    ),
+            )
+            .child(picker)
+    }
+
     fn render_settings_general(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let p = ShalePalette::from_app(cx);
+        let l = self.state.language;
         let mono = cx.theme().mono_font_family.clone();
         let show_perf = self.state.show_perf_chip;
         let compact = self.state.compact_density;
         let send_mode = self.state.send_mode;
         let show_timestamps = self.state.show_timestamps;
         let active_font_px = self.state.ui_font_size_px().round() as u32;
-        let update_status = self.state.update_check_status.clone();
+        // The reducer also keeps an English summary; its presence without a result
+        // means that a check is still running.
+        let update_status = match &self.state.update_check_result {
+            Some(UpdateCheckStatus::UpToDate { current_version }) => Some(l.t_with(
+                "general-updates-current",
+                &[("version", current_version.as_str().into())],
+            )),
+            Some(UpdateCheckStatus::UpdateAvailable {
+                latest_version,
+                tag,
+                ..
+            }) => Some(l.t_with(
+                "general-updates-found",
+                &[
+                    ("version", latest_version.as_str().into()),
+                    ("tag", tag.as_str().into()),
+                ],
+            )),
+            Some(UpdateCheckStatus::Error { message }) => Some(l.t_with(
+                "general-updates-failed",
+                &[("message", message.as_str().into())],
+            )),
+            None => self
+                .state
+                .update_check_status
+                .as_ref()
+                .map(|_| l.t("general-updates-checking")),
+        };
 
         let send_mode_btn =
-            |id: &'static str, label: &'static str, mode: SendMode, cx: &mut Context<Self>| {
+            |id: &'static str, shortcut: &'static str, mode: SendMode, cx: &mut Context<Self>| {
                 let active = send_mode == mode;
+                let label = l.t_with("general-send-with", &[("shortcut", shortcut.into())]);
                 div()
                     .id(id)
                     .a11y_radio(active)
                     .test_support()
-                    .aria_label(label)
+                    .aria_label(label.clone())
                     .cursor_pointer()
                     .tab_index(0)
                     .shale_focus_ring(p)
@@ -5516,7 +5612,7 @@ impl ShaleRootView {
                 .id(SharedString::from(format!("font-size-{px_val}")))
                 .a11y_radio(active)
                 .test_support()
-                .aria_label(format!("Font size {px_val}px"))
+                .aria_label(l.t_with("general-font-size-option", &[("size", px_val.into())]))
                 .cursor_pointer()
                 .tab_index(0)
                 .shale_focus_ring(p)
@@ -5551,8 +5647,8 @@ impl ShaleRootView {
             .w_full()
             .gap(px(16.))
             .child(settings_page_heading(
-                "General",
-                "Composer send behavior, density, typography scale, and privacy-first updates.",
+                l.t("settings-tab-general"),
+                l.t("general-subtitle"),
                 p,
             ))
             .child(
@@ -5561,10 +5657,13 @@ impl ShaleRootView {
                     .bg(p.surface)
                     .border_1()
                     .border_color(p.border)
+                    .child(self.render_language_setting(cx))
                     .child(
                         // Send Mode segmented toggle
                         h_flex()
                             .p(px(14.))
+                            .border_t_1()
+                            .border_color(p.border_subtle)
                             .items_center()
                             .justify_between()
                             .gap(px(12.))
@@ -5577,22 +5676,20 @@ impl ShaleRootView {
                                             .text_size(px(13.))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(p.foreground)
-                                            .child("Composer send shortcut"),
+                                            .child(l.t("general-send")),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(12.))
                                             .text_color(p.muted_foreground)
-                                            .child(
-                                                "Choose whether Enter sends immediately or inserts a newline.",
-                                            ),
+                                            .child(l.t("general-send-desc")),
                                     ),
                             )
                             .child(
                                 h_flex()
                                     .id("settings-send-mode")
                                     .role(AccessRole::RadioGroup)
-                                    .aria_label("Send mode")
+                                    .aria_label(l.t("general-send"))
                                     .h(px(28.))
                                     .p(px(2.))
                                     .gap(px(2.))
@@ -5601,13 +5698,13 @@ impl ShaleRootView {
                                     .flex_shrink_0()
                                     .child(send_mode_btn(
                                         "send-mode-enter",
-                                        "Enter sends",
+                                        "Enter",
                                         SendMode::EnterSends,
                                         cx,
                                     ))
                                     .child(send_mode_btn(
                                         "send-mode-mod-enter",
-                                        platform_shortcut("⌘↵ sends", "Ctrl+↵ sends"),
+                                        platform_shortcut("⌘↵", "Ctrl+↵"),
                                         SendMode::ModEnterSends,
                                         cx,
                                     )),
@@ -5631,17 +5728,28 @@ impl ShaleRootView {
                                             .text_size(px(13.))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(p.foreground)
-                                            .child("Interface font size"),
+                                            .child(l.t("general-font-size")),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(12.))
                                             .text_color(p.muted_foreground)
-                                            .child(format!(
-                                                "Same zoom as UI Zoom in Appearance: title bar, sidebar, Settings navigation, messages, composer, and buttons ({} / {} / {}).",
-                                                platform_shortcut("⌘+", "Ctrl++"),
-                                                platform_shortcut("⌘-", "Ctrl+-"),
-                                                platform_shortcut("⌘0", "Ctrl+0"),
+                                            .child(l.t_with(
+                                                "general-font-size-desc",
+                                                &[
+                                                    (
+                                                        "increase",
+                                                        platform_shortcut("⌘+", "Ctrl++").into(),
+                                                    ),
+                                                    (
+                                                        "decrease",
+                                                        platform_shortcut("⌘-", "Ctrl+-").into(),
+                                                    ),
+                                                    (
+                                                        "reset",
+                                                        platform_shortcut("⌘0", "Ctrl+0").into(),
+                                                    ),
+                                                ],
                                             )),
                                     ),
                             )
@@ -5649,7 +5757,7 @@ impl ShaleRootView {
                                 h_flex()
                                     .id("settings-font-size")
                                     .role(AccessRole::RadioGroup)
-                                    .aria_label("UI font size")
+                                    .aria_label(l.t("general-font-size"))
                                     .h(px(28.))
                                     .p(px(2.))
                                     .gap(px(2.))
@@ -5680,22 +5788,20 @@ impl ShaleRootView {
                                             .text_size(px(13.))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(p.foreground)
-                                            .child("Compact row density"),
+                                            .child(l.t("general-density")),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(12.))
                                             .text_color(p.muted_foreground)
-                                            .child(
-                                                "Tighter padding across sidebar threads, chat turns, and inspector panels.",
-                                            ),
+                                            .child(l.t("general-density-desc")),
                                     ),
                             )
                             .child(
                                 Switch::new("general-compact-density")
                                     .small()
                                     .checked(compact)
-                                    .accessibility_label("Compact row density")
+                                    .accessibility_label(l.t("general-density"))
                                     .on_change(cx.listener(|this, checked, _, cx| {
                                         this.state.compact_density = *checked;
                                         this.persist_preferences();
@@ -5720,22 +5826,20 @@ impl ShaleRootView {
                                             .text_size(px(13.))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(p.foreground)
-                                            .child("Show live performance chip in title bar"),
+                                            .child(l.t("general-perf")),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(12.))
                                             .text_color(p.muted_foreground)
-                                            .child(
-                                                "Show live memory usage and frame rate in the title bar.",
-                                            ),
+                                            .child(l.t("general-perf-desc")),
                                     ),
                             )
                             .child(
                                 Switch::new("general-perf-chip")
                                     .small()
                                     .checked(show_perf)
-                                    .accessibility_label("Show live performance chip in title bar")
+                                    .accessibility_label(l.t("general-perf"))
                                     .on_change(cx.listener(|this, checked, window, cx| {
                                         this.set_show_perf_chip(*checked, window, cx);
                                     })),
@@ -5758,20 +5862,20 @@ impl ShaleRootView {
                                             .text_size(px(13.))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(p.foreground)
-                                            .child("Show message timestamps"),
+                                            .child(l.t("general-timestamps")),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(12.))
                                             .text_color(p.muted_foreground)
-                                            .child("Display time sent beside each message header."),
+                                            .child(l.t("general-timestamps-desc")),
                                     ),
                             )
                             .child(
                                 Switch::new("general-show-timestamps")
                                     .small()
                                     .checked(show_timestamps)
-                                    .accessibility_label("Show message timestamps")
+                                    .accessibility_label(l.t("general-timestamps"))
                                     .on_change(cx.listener(|this, checked, _, cx| {
                                         this.change_preference(
                                             shale_core::PreferenceChange::ShowTimestamps(*checked),
@@ -5833,39 +5937,41 @@ impl ShaleRootView {
                                             .text_size(px(13.))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(p.foreground)
-                                            .child("Auto-title new conversations"),
+                                            .child(l.t("general-auto-title")),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(12.))
                                             .text_color(p.muted_foreground)
-                                            .child(
-                                                "Automatically summarize your first message into a short sidebar title.",
-                                            ),
+                                            .child(l.t("general-auto-title-desc")),
                                     ),
                             )
                             .child({
                                 let mode = self.state.auto_title_mode;
-                                let mode_btn = |target: shale_core::AutoTitleMode,
-                                                id: &'static str,
-                                                cx: &mut Context<Self>| {
-                                    let active = mode == target;
-                                    let btn = Button::new(id).xsmall().label(target.label());
-                                    let btn = if active { btn.primary() } else { btn.outline() }
+                                let mode_btn =
+                                    |target: shale_core::AutoTitleMode,
+                                     id: &'static str,
+                                     cx: &mut Context<Self>| {
+                                        let active = mode == target;
+                                        let btn = Button::new(id)
+                                            .xsmall()
+                                            .label(l.t(auto_title_message_key(target)));
+                                        let btn =
+                                            if active { btn.primary() } else { btn.outline() }
                                         .role(AccessRole::RadioButton)
                                         .toggled(active);
-                                    btn.on_click(cx.listener(move |this, _, _, cx| {
-                                        this.state.auto_title_mode = target;
-                                        this.state.auto_title_conversations =
-                                            target != shale_core::AutoTitleMode::Off;
-                                        this.persist_preferences();
-                                        cx.notify();
-                                    }))
-                                };
+                                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                                            this.state.auto_title_mode = target;
+                                            this.state.auto_title_conversations =
+                                                target != shale_core::AutoTitleMode::Off;
+                                            this.persist_preferences();
+                                            cx.notify();
+                                        }))
+                                    };
                                 h_flex()
                                     .id("settings-auto-title-mode")
                                     .role(AccessRole::RadioGroup)
-                                    .aria_label("Automatic titles")
+                                    .aria_label(l.t("general-auto-title"))
                                     .gap(px(4.))
                                     .items_center()
                                     .flex_shrink_0()
@@ -5903,42 +6009,40 @@ impl ShaleRootView {
                                             .text_size(px(13.))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(p.foreground)
-                                            .child("Wait for a model server to respond"),
+                                            .child(l.t("general-response-wait")),
                                     )
                                     .child(
                                         div()
                                             .text_size(px(12.))
                                             .text_color(p.muted_foreground)
-                                            .child(
-                                                "Stop a request if the server has not started its response in this time. Slow local models may need longer. Once a response has started, 60 seconds without data still stops it.",
-                                            ),
+                                            .child(l.t("general-response-wait-desc")),
                                     ),
                             )
                             .child({
                                 let current = self.state.response_header_timeout_secs;
-                                let wait_btn = |minutes: u32,
-                                                id: &'static str,
-                                                cx: &mut Context<Self>| {
-                                    let secs = minutes * 60;
-                                    let btn =
-                                        Button::new(id).xsmall().label(format!("{minutes} min"));
-                                    let btn = if current == secs {
-                                        btn.primary()
-                                    } else {
-                                        btn.outline()
-                                    }
+                                let wait_btn =
+                                    |minutes: u32, id: &'static str, cx: &mut Context<Self>| {
+                                        let secs = minutes * 60;
+                                        let btn = Button::new(id)
+                                            .xsmall()
+                                            .label(format!("{minutes} min"));
+                                        let btn = if current == secs {
+                                            btn.primary()
+                                        } else {
+                                            btn.outline()
+                                        }
                                     .role(AccessRole::RadioButton)
                                     .toggled(current == secs);
-                                    btn.on_click(cx.listener(move |this, _, _, cx| {
-                                        this.state.response_header_timeout_secs = secs;
-                                        this.persist_preferences();
-                                        cx.notify();
-                                    }))
-                                };
+                                        btn.on_click(cx.listener(move |this, _, _, cx| {
+                                            this.state.response_header_timeout_secs = secs;
+                                            this.persist_preferences();
+                                            cx.notify();
+                                        }))
+                                    };
                                 h_flex()
                                     .id("general-response-wait")
                                     .role(AccessRole::RadioGroup)
-                                    .aria_label("Wait for a model server to respond")
+                                    .aria_label(l.t("general-response-wait"))
                                     .gap(px(4.))
                                     .items_center()
                                     .flex_shrink_0()
@@ -6081,7 +6185,7 @@ impl ShaleRootView {
                     .id("settings-update-card")
                     .role(AccessRole::Group)
                     .test_support()
-                    .aria_label("Software updates")
+                    .aria_label(l.t("general-updates-label"))
                     .p(px(14.))
                     .gap(px(10.))
                     .rounded(px(8.))
@@ -6107,7 +6211,7 @@ impl ShaleRootView {
                                                     .text_size(px(13.))
                                                     .font_weight(FontWeight::SEMIBOLD)
                                                     .text_color(p.foreground)
-                                                    .child("Updates"),
+                                                    .child(l.t("general-updates")),
                                             )
                                             .child(
                                                 div()
@@ -6125,14 +6229,13 @@ impl ShaleRootView {
                                             .test_support()
                                             .a11y_static_text(
                                                 update_status.clone().unwrap_or_else(|| {
-                                                    "No update check run".into()
+                                                    l.t("general-updates-local")
                                                 }),
                                             )
                                             .text_size(px(12.))
                                             .text_color(status_color)
                                             .child(update_status.unwrap_or_else(|| {
-                                                "No background telemetry or automatic update checks."
-                                                    .into()
+                                                l.t("general-updates-local-desc")
                                             })),
                                     ),
                             )
@@ -6141,12 +6244,11 @@ impl ShaleRootView {
                                     .outline()
                                     .small()
                                     .icon(IconName::RefreshCw)
-                                    .label("Check for updates")
+                                    .label(l.t("general-updates-check"))
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.state.update_check_result = None;
                                         this.state.update_check_status = Some(
-                                            "Checking GitHub releases (SHA-256 verified)..."
-                                                .into(),
+                                            "Checking GitHub releases (SHA-256 verified)...".into(),
                                         );
                                         this.emit_command(AppCommand::CheckForUpdates);
                                         cx.notify();
@@ -6159,7 +6261,10 @@ impl ShaleRootView {
                                 .id("settings-update-available-banner")
                                 .role(AccessRole::Group)
                                 .test_support()
-                                .aria_label(format!("Update available {tag}"))
+                                .aria_label(l.t_with(
+                                    "general-updates-available",
+                                    &[("tag", tag.as_str().into())],
+                                ))
                                 .p(px(10.))
                                 .gap(px(4.))
                                 .rounded(px(6.))
@@ -6176,7 +6281,10 @@ impl ShaleRootView {
                                                 .font_weight(FontWeight::SEMIBOLD)
                                                 .font_family(mono.clone())
                                                 .text_color(p.primary_on_tint)
-                                                .child(format!("Release {tag}")),
+                                                .child(l.t_with(
+                                                    "general-updates-release",
+                                                    &[("tag", tag.as_str().into())],
+                                                )),
                                         )
                                         .child(
                                             div()
@@ -7530,8 +7638,8 @@ fn secret_visibility_toggle(input: &gpui_kit::Entity<InputState>, cx: &gpui_kit:
 }
 
 fn settings_page_heading(
-    title: &'static str,
-    subtitle: &'static str,
+    title: impl Into<SharedString>,
+    subtitle: impl Into<SharedString>,
     p: ShalePalette,
 ) -> impl IntoElement {
     v_flex()
@@ -7544,15 +7652,23 @@ fn settings_page_heading(
                 .text_size(px(18.))
                 .font_weight(FontWeight::SEMIBOLD)
                 .text_color(p.foreground)
-                .child(title),
+                .child(title.into()),
         )
         .child(
             div()
                 .min_w_0()
                 .text_size(px(12.5))
                 .text_color(p.muted_foreground)
-                .child(subtitle),
+                .child(subtitle.into()),
         )
+}
+
+fn auto_title_message_key(mode: AutoTitleMode) -> &'static str {
+    match mode {
+        AutoTitleMode::Off => "general-auto-title-off",
+        AutoTitleMode::ActiveModel => "general-auto-title-active",
+        AutoTitleMode::FastModel => "general-auto-title-fast",
+    }
 }
 
 fn settings_labeled_field(
@@ -7583,6 +7699,7 @@ fn theme_preview_tile(
     id: &'static str,
     tokens: &ShaleThemeTokens,
     selected: bool,
+    l: UiLocale,
     p: ShalePalette,
 ) -> gpui_kit::Stateful<gpui_kit::Div> {
     let bg = core_rgba_to_hsla(tokens.background);
@@ -7593,8 +7710,8 @@ fn theme_preview_tile(
     let syn_kw = core_rgba_to_hsla(tokens.syntax.keyword);
     let syn_str = core_rgba_to_hsla(tokens.syntax.string);
     let appearance_badge = match tokens.appearance {
-        ThemeAppearance::Dark => "Dark",
-        ThemeAppearance::Light => "Light",
+        ThemeAppearance::Dark => l.t("appearance-dark"),
+        ThemeAppearance::Light => l.t("appearance-light"),
     };
 
     div()

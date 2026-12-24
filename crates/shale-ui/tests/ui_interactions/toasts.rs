@@ -921,6 +921,8 @@ fn notification_duration_setting_applies_and_persists(cx: &mut TestAppContext) {
     let (handle, view, commands) = mount_window(cx, state);
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
+        // The language setting above moves it below the visible part.
+        scroll_settings_until_visible(window, "general-notification-duration-until-dismissed", cx);
         window.click("general-notification-duration-until-dismissed", cx);
         assert!(commands.lock().unwrap().iter().any(|c| matches!(
             c,

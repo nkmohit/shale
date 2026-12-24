@@ -8,6 +8,7 @@ use gpui_kit::{
     Window, div, prelude::*, px,
 };
 
+use crate::i18n::Translate as _;
 use crate::state::AppMode;
 use crate::theme::{
     ShaleFocusRingExt as _, ShalePalette, UiFontScale, platform_shortcut, shale_strata_mark,
@@ -95,6 +96,7 @@ impl ShaleRootView {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let p = ShalePalette::from_app(cx);
+        let l = self.state.language;
         let mono = cx.theme().mono_font_family.clone();
         let ui = UiFontScale::from_app(cx);
         let vw = ui.effective_width(window.viewport_size().width.into());
@@ -107,69 +109,74 @@ impl ShaleRootView {
 
         let active_mode = self.state.mode;
         let arena_mark = self.state.arena_mark();
-        let title = self.state.active_conversation_title().to_owned();
+        let title = match &self.state.active_tree {
+            Some(_) => self.state.active_conversation_title().to_owned().into(),
+            None => l.t("new-chat"),
+        };
         let sidebar_collapsed = self.state.sidebar_collapsed;
         let inspector_collapsed = self.effective_inspector_collapsed(window);
         let show_perf = self.state.show_perf_chip && !ultra_compact;
         let perf = self.state.perf;
         let is_dark = self.state.is_dark;
 
-        let mode_btn =
-            |mode: AppMode, id: &'static str, window: &mut Window, cx: &mut Context<Self>| {
-                let selected = active_mode == mode;
-                let mark = arena_mark.filter(|_| mode == AppMode::Arena);
-                let mark_id = "titlebar-arena-activity";
-                let btn_focus = keyed_focus_handle(
-                    gpui_kit::SharedString::from(format!("focus-titlebar-{id}")),
-                    window,
-                    cx,
-                );
-                div()
-                    .id(id)
-                    .role(AccessRole::Tab)
-                    .aria_selected(selected)
-                    .test_support()
-                    .aria_label(match mark {
-                        Some(mark) => format!("{}, {}", mode.label(), mark.arena_label()),
-                        None => mode.label().to_owned(),
-                    })
-                    .track_focus(&btn_focus)
-                    .tab_index(0)
-                    .tab_stop(true)
-                    .cursor_pointer()
-                    .h(segment_h)
-                    .min_w(ui.px(if compact_bar { 56. } else { 72. }))
-                    .px(px(if compact_bar { 8. } else { 10. }))
-                    .rounded(px(5.))
-                    .border_1()
-                    .border_color(if selected {
-                        p.input_border
-                    } else {
-                        gpui_kit::transparent_black()
-                    })
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .flex_shrink_0()
-                    .whitespace_nowrap()
-                    .text_size(ui.px(12.))
-                    .when(selected, |this| {
-                        this.bg(p.background)
-                            .text_color(p.foreground)
-                            .font_weight(FontWeight::MEDIUM)
-                    })
-                    .when(!selected, |this| {
-                        this.text_color(p.muted_foreground)
-                            .hover(|s| s.text_color(p.foreground))
-                    })
-                    .shale_focus_ring(p)
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.set_mode(mode, window, cx);
-                    }))
-                    .gap(px(4.))
-                    .child(mode.label())
-                    .children(mark.map(|m| m.render(mark_id, m.arena_label(), p)))
-            };
+        let mode_btn = |mode: AppMode,
+                        id: &'static str,
+                        window: &mut Window,
+                        cx: &mut Context<Self>| {
+            let selected = active_mode == mode;
+            let mark = arena_mark.filter(|_| mode == AppMode::Arena);
+            let mark_id = "titlebar-arena-activity";
+            let btn_focus = keyed_focus_handle(
+                gpui_kit::SharedString::from(format!("focus-titlebar-{id}")),
+                window,
+                cx,
+            );
+            div()
+                .id(id)
+                .role(AccessRole::Tab)
+                .aria_selected(selected)
+                .test_support()
+                .aria_label(match mark {
+                    Some(mark) => format!("{}, {}", l.t(mode.message_key()), mark.arena_label()),
+                    None => l.t(mode.message_key()).to_string(),
+                })
+                .track_focus(&btn_focus)
+                .tab_index(0)
+                .tab_stop(true)
+                .cursor_pointer()
+                .h(segment_h)
+                .min_w(ui.px(if compact_bar { 56. } else { 72. }))
+                .px(px(if compact_bar { 8. } else { 10. }))
+                .rounded(px(5.))
+                .border_1()
+                .border_color(if selected {
+                    p.input_border
+                } else {
+                    gpui_kit::transparent_black()
+                })
+                .flex()
+                .items_center()
+                .justify_center()
+                .flex_shrink_0()
+                .whitespace_nowrap()
+                .text_size(ui.px(12.))
+                .when(selected, |this| {
+                    this.bg(p.background)
+                        .text_color(p.foreground)
+                        .font_weight(FontWeight::MEDIUM)
+                })
+                .when(!selected, |this| {
+                    this.text_color(p.muted_foreground)
+                        .hover(|s| s.text_color(p.foreground))
+                })
+                .shale_focus_ring(p)
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.set_mode(mode, window, cx);
+                }))
+                .gap(px(4.))
+                .child(l.t(mode.message_key()))
+                .children(mark.map(|m| m.render(mark_id, m.arena_label(), p)))
+        };
 
         let left_cluster = h_flex()
             .flex_1()
@@ -188,8 +195,8 @@ impl ShaleRootView {
                     } else {
                         IconName::PanelLeft
                     })
-                    .accessibility_label("Toggle sidebar")
-                    .tooltip("Toggle sidebar")
+                    .accessibility_label(l.t("titlebar-toggle-sidebar"))
+                    .tooltip(l.t("titlebar-toggle-sidebar"))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.state.sidebar_collapsed = !this.state.sidebar_collapsed;
                         this.persist_preferences();
@@ -238,7 +245,7 @@ impl ShaleRootView {
             .role(AccessRole::TabList)
             .aria_orientation(Orientation::Horizontal)
             .test_support()
-            .aria_label("Workspace mode switcher")
+            .aria_label(l.t("titlebar-mode-switcher"))
             .h(switcher_h)
             .p(px(2.))
             .gap(px(2.))
@@ -293,10 +300,13 @@ impl ShaleRootView {
                     .min_w(MIN_POINTER_TARGET)
                     .min_h(MIN_POINTER_TARGET)
                     .icon(IconName::SquareTerminal)
-                    .accessibility_label("Open Quick Ask")
-                    .tooltip(format!(
-                        "Quick Ask ({})",
-                        self.state.quick_ask_shortcut_label()
+                    .accessibility_label(l.t("titlebar-open-quick-ask"))
+                    .tooltip(l.t_with(
+                        "name-with-hint",
+                        &[
+                            ("name", l.t("titlebar-quick-ask").as_ref().into()),
+                            ("hint", self.state.quick_ask_shortcut_label().into()),
+                        ],
                     ))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.toggle_quick_ask(window, cx);
@@ -310,8 +320,8 @@ impl ShaleRootView {
                         .min_w(MIN_POINTER_TARGET)
                         .min_h(MIN_POINTER_TARGET)
                         .icon(IconName::Info)
-                        .accessibility_label("Keyboard shortcuts")
-                        .tooltip("Keyboard shortcuts")
+                        .accessibility_label(l.t("titlebar-shortcuts"))
+                        .tooltip(l.t("titlebar-shortcuts"))
                         .on_click(cx.listener(|this, _, window, cx| {
                             this.toggle_keyboard_cheatsheet(window, cx);
                         })),
@@ -328,10 +338,13 @@ impl ShaleRootView {
                     } else {
                         IconName::Moon
                     })
-                    .accessibility_label("Toggle color theme")
-                    .tooltip(format!(
-                        "Toggle Dark / Light theme ({})",
-                        platform_shortcut("⌘⇧T", "Ctrl+Shift+T")
+                    .accessibility_label(l.t("titlebar-toggle-theme"))
+                    .tooltip(l.t_with(
+                        "name-with-hint",
+                        &[
+                            ("name", l.t("titlebar-toggle-theme-tip").as_ref().into()),
+                            ("hint", platform_shortcut("⌘⇧T", "Ctrl+Shift+T").into()),
+                        ],
                     ))
                     .on_click(cx.listener(|this, _, _, cx| {
                         let next_dark = !this.state.is_dark;
@@ -349,8 +362,8 @@ impl ShaleRootView {
                     } else {
                         IconName::PanelRight
                     })
-                    .accessibility_label("Toggle inspector")
-                    .tooltip("Toggle inspector")
+                    .accessibility_label(l.t("titlebar-toggle-inspector"))
+                    .tooltip(l.t("titlebar-toggle-inspector"))
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.toggle_inspector(window, cx);
                     })),
@@ -362,10 +375,13 @@ impl ShaleRootView {
                     .min_w(MIN_POINTER_TARGET)
                     .min_h(MIN_POINTER_TARGET)
                     .icon(IconName::Settings)
-                    .accessibility_label("Open Settings")
-                    .tooltip(format!(
-                        "Settings ({})",
-                        crate::theme::platform_shortcut("⌘,", "Ctrl+,")
+                    .accessibility_label(l.t("titlebar-open-settings"))
+                    .tooltip(l.t_with(
+                        "name-with-hint",
+                        &[
+                            ("name", l.t("mode-settings").as_ref().into()),
+                            ("hint", platform_shortcut("⌘,", "Ctrl+,").into()),
+                        ],
                     ))
                     .on_click(cx.listener(|this, _, window, cx| {
                         let next = if this.state.mode == AppMode::Settings {
