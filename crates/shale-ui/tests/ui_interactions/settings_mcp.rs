@@ -1188,7 +1188,7 @@ fn settings_mcp_hints_and_placeholders_reflect_secret_store_backend(cx: &mut Tes
         window.render_frame(cx);
         assert!(view.read(cx).state().notifications.is_empty());
 
-        // 6. Changing the target warns that saved secrets follow, also ones that cannot be read now.
+        // 6. Another command does not get saved secrets, also not ones that cannot be read now.
         window.click("settings-mcp-edit-0", cx);
         window.render_frame(cx);
         let cmd_in = view.read(cx).new_mcp_cmd_input().clone();
@@ -1196,17 +1196,22 @@ fn settings_mcp_hints_and_placeholders_reflect_secret_store_backend(cx: &mut Tes
         window.render_frame(cx);
         window.click("settings-add-mcp-btn", cx);
         window.render_frame(cx);
-        let target_toast = view
-            .read(cx)
-            .state()
-            .notifications
-            .last()
-            .expect("MCP target change toast");
-        assert_eq!(target_toast.title, "MCP server target changed");
-        assert!(target_toast.message.contains("are kept for the new target"));
+        let toast = view.read(cx).state().notifications.last().unwrap().clone();
+        assert_eq!(toast.title, "Enter the credentials again");
+        assert!(toast.message.contains("SYNTH_TOKEN"), "{}", toast.message);
+        assert_eq!(
+            window.find("settings-mcp-secret-val-0").placeholder(),
+            Some("Enter this value again")
+        );
+        let help = window
+            .find("settings-mcp-secrets-help")
+            .label()
+            .unwrap()
+            .to_owned();
+        assert!(help.contains("are not used for another one"), "{help}");
 
-        window.click("settings-mcp-edit-0", cx);
-        window.render_frame(cx);
+        // With the old command, a blank value keeps the secret again.
+        cmd_in.update(cx, |s, cx| s.set_value("npx", window, cx));
 
         // 7. Restoring OS keychain while still editing updates Edit help, import desc, and
         //    existing-secret placeholder back to OS keychain wording.
@@ -1242,7 +1247,7 @@ fn settings_mcp_hints_and_placeholders_reflect_secret_store_backend(cx: &mut Tes
 }
 
 /// Switching between Stdio and HTTP keeps no saved secret, so neither the form nor
-/// the toast may say so. A saved query in the URL does follow to a new host.
+/// the toast may say so. A saved query in the URL does not follow to a new host.
 #[gpui_kit::test]
 fn settings_mcp_form_tells_which_saved_secrets_are_kept(cx: &mut TestAppContext) {
     let mut state = shale_ui::ShaleUiState::default();
@@ -1336,7 +1341,10 @@ fn settings_mcp_form_tells_which_saved_secrets_are_kept(cx: &mut TestAppContext)
         window.click("settings-add-mcp-btn", cx);
         window.render_frame(cx);
         let toast = view.read(cx).state().notifications.last().unwrap().clone();
-        assert_eq!(toast.title, "MCP server target changed");
+        assert_eq!(toast.title, "Enter the credentials again");
+        assert_eq!(target.read(cx).value(), "https://two.example/mcp");
+        window.click("settings-add-mcp-btn", cx);
+        window.render_frame(cx);
 
         // A server that a rejected save removed again has nothing to keep.
         window.click("settings-mcp-edit-0", cx);
@@ -1527,6 +1535,121 @@ fn settings_mcp_masks_argument_credentials_and_requires_reentry_when_edited(
                 .iter()
                 .any(|c| matches!(c, AppCommand::SaveMcpServer { .. }))
         );
+    })
+    .unwrap();
+}
+
+/// The engine connects right after saving, so a saved credential must be out of
+/// the form before a new address is sent to it.
+#[gpui_kit::test]
+fn settings_mcp_never_sends_saved_credentials_to_another_server(cx: &mut TestAppContext) {
+    let server = |id: &str, transport| {
+        (
+            shale_core::McpServerConfig {
+                id: id.into(),
+                name: id.into(),
+                transport,
+                enabled: true,
+                tool_timeout_secs: None,
+            },
+            shale_core::McpServerStatus::Disconnected,
+        )
+    };
+    let blank = |name: &str| std::collections::BTreeMap::from([(name.to_owned(), String::new())]);
+    let mut state = shale_ui::ShaleUiState::default();
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Mcp;
+    state.mcp_servers = vec![
+        server(
+            "remote",
+            shale_core::McpTransport::Http {
+                url: "https://old.example/mcp?[REDACTED]".into(),
+                headers: blank("Authorization"),
+            },
+        ),
+        server(
+            "local",
+            shale_core::McpTransport::Stdio {
+                command: "npx".into(),
+                args: vec![
+                    "mcp-remote".into(),
+                    "https://old.example/mcp".into(),
+                    "--token".into(),
+                    "[REDACTED:3]".into(),
+                ],
+                env: blank("API_KEY"),
+            },
+        ),
+    ];
+    let (handle, view, commands) = mount_window(cx, state);
+    let saved = || {
+        let commands = commands.lock().unwrap();
+        commands
+            .iter()
+            .filter_map(|command| match command {
+                AppCommand::SaveMcpServer { config } => Some(config.transport.clone()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let target = view.read(cx).new_mcp_cmd_input().clone();
+        let args = view.read(cx).new_mcp_args_input().clone();
+
+        window.click("settings-mcp-edit-0", cx);
+        target.update(cx, |s, cx| {
+            s.set_value("https://new.example/mcp?[REDACTED]", window, cx);
+        });
+        // The header stays blank, so a second attempt is refused as well.
+        for _ in 0..2 {
+            window.render_frame(cx);
+            window.click("settings-add-mcp-btn", cx);
+            window.render_frame(cx);
+            assert!(saved().is_empty());
+            let toast = view.read(cx).state().notifications.last().unwrap().clone();
+            assert_eq!(toast.title, "Enter the credentials again");
+            assert!(toast.message.contains("Authorization"), "{}", toast.message);
+            assert_eq!(target.read(cx).value(), "https://new.example/mcp");
+        }
+        let value = view.read(cx).mcp_secret_value_input(0).unwrap().clone();
+        value.update(cx, |s, cx| s.set_value("synthetic", window, cx));
+        window.click("settings-add-mcp-btn", cx);
+        window.render_frame(cx);
+        assert!(matches!(
+            saved().as_slice(),
+            [shale_core::McpTransport::Http { url, headers }]
+                if url == "https://new.example/mcp" && headers["Authorization"] == "synthetic"
+        ));
+
+        for changed in [
+            "mcp-remote https://new.example/mcp --token [REDACTED:3]",
+            "mcp-other https://old.example/mcp --token [REDACTED:3]",
+        ] {
+            window.click("settings-mcp-edit-1", cx);
+            args.update(cx, |s, cx| s.set_value(changed, window, cx));
+            window.render_frame(cx);
+            window.click("settings-add-mcp-btn", cx);
+            window.render_frame(cx);
+            assert_eq!(saved().len(), 1, "{changed}");
+            let toast = view.read(cx).state().notifications.last().unwrap().clone();
+            assert_eq!(toast.title, "Enter the credentials again");
+            for kept in ["API_KEY", "the credential in argument 4"] {
+                assert!(toast.message.contains(kept), "{}", toast.message);
+            }
+        }
+
+        // An edit that leaves package and address alone keeps them.
+        args.update(cx, |s, cx| {
+            s.set_value(
+                "-y mcp-remote https://old.example/mcp --token [REDACTED:3]",
+                window,
+                cx,
+            );
+        });
+        window.click("settings-add-mcp-btn", cx);
+        assert_eq!(saved().len(), 2);
     })
     .unwrap();
 }

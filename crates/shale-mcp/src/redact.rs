@@ -74,7 +74,7 @@ pub(crate) fn scrubbed_json_preview(
     scrubbed_preview(&text, max_bytes, scrub)
 }
 
-fn scrub_strings(value: &Value, scrub: &impl Fn(&str) -> String) -> Value {
+pub(crate) fn scrub_strings(value: &Value, scrub: &impl Fn(&str) -> String) -> Value {
     match value {
         Value::String(text) => Value::String(scrub(text)),
         Value::Array(items) => items.iter().map(|v| scrub_strings(v, scrub)).collect(),
@@ -82,6 +82,15 @@ fn scrub_strings(value: &Value, scrub: &impl Fn(&str) -> String) -> Value {
             .iter()
             .map(|(key, v)| (scrub(key), scrub_strings(v, scrub)))
             .collect(),
+        Value::Number(number) => {
+            let text = number.to_string();
+            let scrubbed = scrub(&text);
+            if scrubbed == text {
+                value.clone()
+            } else {
+                Value::String(scrubbed)
+            }
+        }
         other => other.clone(),
     }
 }

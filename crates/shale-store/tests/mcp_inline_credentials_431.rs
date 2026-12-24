@@ -271,6 +271,7 @@ fn migration_moves_legacy_credentials_and_scrubs_database_files() {
     let outcome = store.migrate_inline_mcp_credentials().unwrap();
     assert_eq!(outcome.migrated, ["pg", "hook"]);
     assert!(outcome.deferred.is_empty());
+    assert!(!outcome.old_rows_in_wal);
     assert_eq!(store.list_mcp_servers().unwrap(), servers);
     assert_eq!(secrets.values("mcp:hook:url:path:"), [URL]);
     assert_files_do_not_contain(dir.path(), &["fake-dsn-pw", "fake-path-secret"]);
@@ -429,6 +430,78 @@ fn credentials_of_the_old_host_are_not_used_for_a_host_entered_without_the_keych
         store.get_mcp_server("hook").unwrap().transport,
         new.transport
     );
+}
+
+/// The edit form asks before it saves. The store does not rely on that.
+#[test]
+fn saved_credentials_are_refused_for_another_server() {
+    let secrets = Arc::new(FakeKeychain::default());
+    let store = Store::open_in_memory(secrets).unwrap();
+    let remote = |url: &str, header: &str| {
+        server(
+            "hook",
+            McpTransport::Http {
+                url: url.into(),
+                headers: BTreeMap::from([("Authorization".into(), header.into())]),
+            },
+        )
+    };
+    let local = |package: &str, key: &str| {
+        server(
+            "pg",
+            McpTransport::Stdio {
+                command: "npx".into(),
+                args: vec![package.into()],
+                env: BTreeMap::from([("API_KEY".into(), key.into())]),
+            },
+        )
+    };
+    let original = remote("https://old.example/mcp?key=fake-query", "fake-header");
+    store.upsert_mcp_server(&original).unwrap();
+    store.upsert_mcp_server(&local("one", "fake-key")).unwrap();
+
+    for kept in [
+        remote("https://new.example/mcp?[REDACTED]", "new-header"),
+        remote("https://new.example/mcp?key=new", ""),
+        remote("http://old.example/mcp", ""),
+        remote("https://old.example:8443/mcp", ""),
+        local("two", ""),
+    ] {
+        let err = store.upsert_mcp_server(&kept).unwrap_err();
+        assert!(matches!(
+            err,
+            StoreError::Core(CoreError::InvalidMcpConfig(_))
+        ));
+    }
+    assert_eq!(store.get_mcp_server("hook").unwrap(), original);
+    assert_eq!(
+        store.get_mcp_server("pg").unwrap(),
+        local("one", "fake-key")
+    );
+
+    let entered = remote("https://new.example/mcp", "new-header");
+    store.upsert_mcp_server(&entered).unwrap();
+    assert_eq!(store.get_mcp_server("hook").unwrap(), entered);
+}
+
+/// A reader that keeps an older snapshot open blocks the checkpoint without an
+/// error, so SQLite's answer has to be looked at.
+#[test]
+fn a_blocked_checkpoint_after_the_migration_is_reported() {
+    let dir = tempdir().unwrap();
+    let db = dir.path().join("shale.db");
+    let store = Store::open(&db, Arc::new(FakeKeychain::default())).unwrap();
+    insert_legacy_rows(&db);
+    let reader = Connection::open(&db).unwrap();
+    reader.execute_batch("BEGIN").unwrap();
+    let rows: i64 = reader
+        .query_row("SELECT count(*) FROM mcp_servers", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(rows, 2);
+
+    let outcome = store.migrate_inline_mcp_credentials().unwrap();
+    assert_eq!(outcome.migrated, ["pg", "hook"]);
+    assert!(outcome.old_rows_in_wal);
 }
 
 #[test]

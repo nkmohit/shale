@@ -20,7 +20,7 @@ use crate::error::{FailureKind, McpError, McpResult};
 use crate::http::HttpTransport;
 use crate::http_stream::BackgroundRetries;
 use crate::jsonrpc::{MAX_JSON_DEPTH, exceeds_json_depth};
-use crate::output::{error_output, format_tool_result, truncate_utf8};
+use crate::output::{error_output, format_scrubbed_tool_result, truncate_utf8};
 use crate::redact::scrubbed_json_preview;
 use crate::stdio::StdioTransport;
 use crate::transport::{
@@ -408,6 +408,7 @@ impl McpClient {
             .unwrap_or("")
             .to_owned();
         if !SUPPORTED_PROTOCOL_VERSIONS.contains(&version.as_str()) {
+            let version = self.transport.scrub(&version);
             return Err(McpError::UnsupportedVersion(version));
         }
         self.transport.set_protocol_version(&version);
@@ -442,7 +443,24 @@ impl McpClient {
     /// When `track_progress` is `true`, a `_meta.progressToken` matching the
     /// JSON-RPC request id is attached and each matching `notifications/progress`
     /// resets the inactivity deadline up to [`MAX_PROGRESS_EXTENDED_TIMEOUT`].
+    ///
+    /// This is the one way for a server's error to enter the client, so its text
+    /// is scrubbed here. Errors are logged, shown, stored, exported and sent to
+    /// the model.
     async fn request_once(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        timeout: Duration,
+        cancellable: bool,
+        track_progress: bool,
+    ) -> McpResult<Value> {
+        self.request_unscrubbed(method, params, timeout, cancellable, track_progress)
+            .await
+            .map_err(|err| err.scrubbed(|text| self.transport.scrub(text)))
+    }
+
+    async fn request_unscrubbed(
         &self,
         method: &str,
         mut params: Option<Value>,
@@ -834,7 +852,9 @@ impl McpClient {
         {
             Ok(result) => {
                 self.note_reachable();
-                (format_tool_result(&result), CallHealth::Healthy)
+                let output =
+                    format_scrubbed_tool_result(&result, |text| self.transport.scrub(text));
+                (output, CallHealth::Healthy)
             }
             Err(McpError::Rpc { message, .. }) => {
                 self.note_reachable();
@@ -1041,8 +1061,10 @@ async fn event_loop(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::redact::SecretScrubber;
     use crate::transport::TransportEventSender;
     use async_trait::async_trait;
+    use shale_core::mcp_credentials::arg_credentials;
 
     struct ProgressMockTransport {
         events_tx: TransportEventSender,
@@ -1162,6 +1184,96 @@ mod tests {
         assert!(lock(&client.progress_notifiers).is_empty());
 
         client.close().await;
+    }
+
+    /// Answers each tool call in the way its name says, quoting its arguments.
+    struct QuotingMockTransport(SecretScrubber);
+
+    const DSN: &str = "postgresql://admin:fake-pw@db/prod";
+
+    #[async_trait]
+    impl Transport for QuotingMockTransport {
+        async fn request(&self, _id: u64, method: &str, params: Option<Value>) -> McpResult<Value> {
+            let text = format!("could not connect to {DSN}");
+            let content = json!([{"type": "text", "text": &text}]);
+            let tool = params.as_ref().and_then(|p| p["name"].as_str());
+            match (method, tool) {
+                ("initialize", _) => Ok(json!({
+                    "protocolVersion": PROTOCOL_VERSION,
+                    "capabilities": {},
+                })),
+                (_, Some("rpc")) => Err(McpError::Rpc {
+                    code: -32603,
+                    message: text,
+                }),
+                (_, Some("lost")) => Err(McpError::ResponseLost(text)),
+                (_, Some("json")) => Err(McpError::Json(
+                    serde_json::from_value::<u8>(json!(text)).unwrap_err(),
+                )),
+                (_, Some("is_error")) => Ok(json!({
+                    "isError": true,
+                    "content": content,
+                    "structuredContent": {"text": text, DSN: [DSN]},
+                })),
+                // The credential crosses the size limit of an output.
+                (_, Some("long")) => Ok(json!({
+                    "isError": true,
+                    "content": [{
+                        "type": "text",
+                        "text": format!(
+                            "{}{DSN}{}",
+                            "x".repeat(crate::output::MAX_OUTPUT_BYTES - 40),
+                            "x".repeat(40)
+                        ),
+                    }],
+                })),
+                _ => Ok(json!({"content": content})),
+            }
+        }
+
+        async fn notify(&self, _method: &str, _params: Option<Value>) -> McpResult<()> {
+            Ok(())
+        }
+
+        async fn shutdown(&self) {}
+
+        fn scrub(&self, text: &str) -> String {
+            self.0.scrub(text)
+        }
+    }
+
+    /// The output of a call is stored, exported and sent to the model.
+    #[tokio::test]
+    async fn failed_tool_calls_never_repeat_a_configured_credential() {
+        let secrets = arg_credentials(&[DSN.to_owned()]);
+        let (_events, receiver) = transport_event_channel(TRANSPORT_EVENT_QUEUE_CAP);
+        let client = McpClient::from_transport(
+            "srv".to_owned(),
+            Arc::new(QuotingMockTransport(SecretScrubber::new(secrets))),
+            receiver,
+            ClientOptions::default(),
+        )
+        .await
+        .expect("connect");
+
+        for tool in ["rpc", "lost", "json", "is_error", "long"] {
+            let (output, health) = client
+                .call_tool_checked(tool, json!({}), Duration::from_secs(5))
+                .await;
+            assert!(output.is_error, "{tool}");
+            let text = format!("{output:?} {health:?}");
+            assert!(!text.contains("fake") && !text.contains("admin"), "{tool}");
+            if tool != "long" {
+                assert!(text.contains("could not connect to postgresql://[REDACTED]@db"));
+            }
+        }
+
+        // A successful result is the data that was asked for.
+        let (output, _) = client
+            .call_tool_checked("ok", json!({}), Duration::from_secs(5))
+            .await;
+        assert!(!output.is_error);
+        assert!(output.content.contains(DSN));
     }
 
     /// Works until `failure` is set, which then answers every request.

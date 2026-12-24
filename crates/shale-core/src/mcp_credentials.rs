@@ -11,9 +11,10 @@
 //! came from. An edited configuration can therefore be matched to the stored
 //! credentials even after arguments were added, removed, or reordered.
 
+use std::collections::BTreeMap;
 use std::ops::Range;
 
-use crate::mcp::REDACTED_PLACEHOLDER;
+use crate::mcp::{McpTransport, REDACTED_PLACEHOLDER, strip_redacted_query};
 
 const ARG_PLACEHOLDER_PREFIX: &str = "[REDACTED:";
 
@@ -22,6 +23,9 @@ const ARG_PLACEHOLDER_PREFIX: &str = "[REDACTED:";
 const MIN_PREFIXED_TOKEN_LEN: usize = 16;
 /// Shortest URL path segment that can be classified as an opaque token.
 const MIN_OPAQUE_SEGMENT_LEN: usize = 16;
+/// How deep `name=name=...` and JSON inside JSON are followed. An imported file
+/// is untrusted, and each level uses stack space.
+const MAX_SCAN_DEPTH: usize = 16;
 
 const TOKEN_PREFIXES: &[&str] = &[
     "sk-",
@@ -160,6 +164,230 @@ pub fn url_path_is_masked(url: &str) -> bool {
     url[url_path_range(url)].contains(REDACTED_PLACEHOLDER)
 }
 
+/// Scheme, host and port of `url` in a form that can be compared. A default port
+/// is the same as none.
+#[must_use]
+pub fn url_origin(url: &str) -> String {
+    let url = url.trim();
+    let authority_start = url.find("://").map_or(0, |pos| pos + 3);
+    let end = url[authority_start..]
+        .find(|c: char| c.is_whitespace() || matches!(c, '/' | '?' | '#' | '\\' | '"' | '\''))
+        .map_or(url.len(), |len| authority_start + len);
+    let origin = url[..end].to_ascii_lowercase();
+    let is_scheme = |schemes: [&str; 2]| schemes.contains(&&origin[..authority_start]);
+    let default_port = if is_scheme(["https://", "wss://"]) {
+        ":443"
+    } else if is_scheme(["http://", "ws://"]) {
+        ":80"
+    } else {
+        return origin;
+    };
+    match origin.strip_suffix(default_port) {
+        Some(without_port) => without_port.to_owned(),
+        None => origin,
+    }
+}
+
+/// Whether `next` reaches another recipient than `previous`: another scheme,
+/// host or port, or for a local server another command, package or address.
+///
+/// Everything in the arguments that may name one of these counts, because only
+/// the server knows what its arguments mean. This asks too often rather than too
+/// rarely. Credentials, flags and package versions do not count.
+#[must_use]
+pub fn is_other_server(previous: &McpTransport, next: &McpTransport) -> bool {
+    match (previous, next) {
+        (McpTransport::Http { url: old, .. }, McpTransport::Http { url: new, .. }) => {
+            url_origin(old) != url_origin(new)
+        }
+        (
+            McpTransport::Stdio {
+                command: old,
+                args: old_args,
+                ..
+            },
+            McpTransport::Stdio {
+                command: new,
+                args: new_args,
+                ..
+            },
+        ) => old != new || launch_targets(old, old_args) != launch_targets(new, new_args),
+        _ => true,
+    }
+}
+
+/// Describes the saved credentials of `previous` that saving `next` would hand to
+/// [another server](is_other_server). They have to be entered again.
+///
+/// Empty if the server stays the same, and for a change between stdio and HTTP,
+/// which keeps no saved value.
+#[must_use]
+pub fn credentials_kept_for_other_server(
+    previous: &McpTransport,
+    next: &McpTransport,
+) -> Vec<String> {
+    if !is_other_server(previous, next) {
+        return Vec::new();
+    }
+    match (previous, next) {
+        (McpTransport::Http { headers: saved, .. }, McpTransport::Http { url, headers }) => {
+            let mut kept = blank_saved_names(saved, headers);
+            if url_path_is_masked(url) {
+                kept.push("the credential in the path of the URL".to_owned());
+            }
+            if strip_redacted_query(url.split('#').next().unwrap_or(url)).is_some() {
+                kept.push("the query of the URL".to_owned());
+            }
+            kept
+        }
+        (McpTransport::Stdio { env: saved, .. }, McpTransport::Stdio { args, env, .. }) => {
+            let mut kept = blank_saved_names(saved, env);
+            kept.extend(
+                (args.iter().enumerate())
+                    .filter(|(_, arg)| placeholder_arg_index(arg).is_some())
+                    .map(|(index, _)| format!("the credential in argument {}", index + 1)),
+            );
+            kept
+        }
+        _ => Vec::new(),
+    }
+}
+
+/// Names whose value is left blank in `next`, which keeps the saved one.
+fn blank_saved_names(
+    saved: &BTreeMap<String, String>,
+    next: &BTreeMap<String, String>,
+) -> Vec<String> {
+    next.iter()
+        .filter(|(name, value)| value.is_empty() && saved.contains_key(*name))
+        .map(|(name, _)| name.clone())
+        .collect()
+}
+
+/// The parts of a command line that may name the program, package or address.
+fn launch_targets(command: &str, args: &[String]) -> Vec<String> {
+    let program = command.rsplit(['/', '\\']).next().unwrap_or(command);
+    let program = program.split('.').next().unwrap_or(program);
+    // Here the first plain argument names what runs, so later paths are data.
+    // Elsewhere a path can be the script itself.
+    let runs_packages = ["npx", "uvx", "bunx", "pnpx", "docker", "podman"]
+        .iter()
+        .any(|name| program.eq_ignore_ascii_case(name));
+    let mut has_plain = false;
+    let mut targets = Vec::new();
+    for arg in mask_args(args) {
+        // Moving an argument renumbers its placeholder and changes nothing else.
+        let arg = match placeholder_arg_index(&arg) {
+            Some(index) => arg.replace(&arg_placeholder(index), REDACTED_PLACEHOLDER),
+            None => arg,
+        };
+        let is_flag = arg.starts_with('-');
+        if arg.contains("://") {
+            if arg.contains(char::is_whitespace) {
+                targets.push(arg);
+            } else {
+                push_addresses(&arg, &mut targets);
+            }
+        } else if let Some((name, value)) = arg.split_once('=')
+            && is_name(name)
+        {
+            let is_connection_string = !is_flag && value.contains([' ', ';']);
+            if is_connection_string || is_target_name(name) {
+                targets.push(arg);
+            }
+        } else if !is_flag && !arg.contains(REDACTED_PLACEHOLDER) {
+            if !(runs_packages && has_plain && is_local_path(&arg)) {
+                targets.push(without_version(&arg).to_owned());
+            }
+            has_plain = true;
+        }
+    }
+    targets
+}
+
+/// Adds where each URL in `arg` points. A package is named by its path as well.
+fn push_addresses(arg: &str, targets: &mut Vec<String>) {
+    let mut cursor = 0;
+    while let Some(found) = arg[cursor..].find("://") {
+        let start = cursor + found + 3;
+        let end = arg[start..]
+            .find("://")
+            .map_or(arg.len(), |len| start + len);
+        let rest = &arg[start..end];
+        let scheme = scheme_before(&arg[..start - 3]);
+        let authority_len = rest.find(['/', '?', '#', '\\']).unwrap_or(rest.len());
+        let host_start = rest[..authority_len].rfind('@').map_or(0, |pos| pos + 1);
+        let is_package = scheme.starts_with("git+") || is_package_url(rest);
+        let len = if is_package {
+            rest.find(['?', '#']).unwrap_or(rest.len())
+        } else {
+            authority_len
+        };
+        let address = format!("{scheme}://{}", &rest[host_start..len]);
+        targets.push(if is_package {
+            address
+        } else {
+            url_origin(&address)
+        });
+        cursor = end;
+    }
+}
+
+/// `true` for an option or variable whose value says what runs or where it
+/// connects.
+fn is_target_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    [
+        "host",
+        "hostname",
+        "server",
+        "url",
+        "uri",
+        "endpoint",
+        "address",
+        "addr",
+        "port",
+        "proxy",
+        "registry",
+        "index",
+        "from",
+        "with",
+        "package",
+        "image",
+        "module",
+        "directory",
+        "project",
+        "prefix",
+    ]
+    .iter()
+    .any(|suffix| lower.ends_with(suffix))
+}
+
+fn is_local_path(arg: &str) -> bool {
+    arg.starts_with(['/', '~', '.', '\\']) || arg.get(1..3) == Some(":\\")
+}
+
+/// `package@1.2.3` and `package==1.2.3` without the version, which does not
+/// change whose package it is. `user@host` stays as it is.
+fn without_version(arg: &str) -> &str {
+    if let Some((name, _)) = arg.split_once("==") {
+        return name;
+    }
+    match arg.rsplit_once('@') {
+        Some((name, version))
+            if !name.is_empty()
+                && (version == "latest"
+                    || (version.split('.').count() == 3
+                        && version
+                            .split('.')
+                            .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))) =>
+        {
+            name
+        }
+        _ => arg,
+    }
+}
+
 fn replace_spans(text: &str, spans: &[Range<usize>], placeholder: &str) -> String {
     let mut out = String::with_capacity(text.len());
     let mut cursor = 0;
@@ -235,7 +463,7 @@ fn credential_spans(args: &[String]) -> Vec<Vec<Range<usize>>> {
             if is_secret_value {
                 push_span(arg, 0..arg.len(), &mut spans);
             } else {
-                scan_text(arg, 0..arg.len(), &mut spans);
+                scan_text(arg, 0..arg.len(), 0, &mut spans);
             }
             merge_spans(spans)
         })
@@ -363,10 +591,16 @@ fn auth_scheme_len(value: &str) -> Option<usize> {
 
 /// Finds credentials in free-form argument text: `name=value`, `Header: value`,
 /// URLs, key/value connection strings, JSON, and bare vendor tokens.
-fn scan_text(text: &str, range: Range<usize>, out: &mut Vec<Range<usize>>) {
+///
+/// Text nested deeper than [`MAX_SCAN_DEPTH`] is masked as a whole.
+fn scan_text(text: &str, range: Range<usize>, depth: usize, out: &mut Vec<Range<usize>>) {
+    if depth >= MAX_SCAN_DEPTH {
+        push_span(text, range, out);
+        return;
+    }
     let part = &text[range.clone()];
     if part.trim_start().starts_with(['{', '[']) {
-        scan_json(text, range.clone(), out);
+        scan_json(text, range.clone(), depth, out);
         // Also finds a URL outside quotes, if this is not really JSON.
         scan_urls(text, range, out);
         return;
@@ -385,7 +619,7 @@ fn scan_text(text: &str, range: Range<usize>, out: &mut Vec<Range<usize>>) {
             push_span(text, value, out);
         } else {
             // `--env=API_KEY=...`, `--url=postgresql://...`, `host=db password=...`
-            scan_text(text, value, out);
+            scan_text(text, value, depth + 1, out);
         }
         return;
     }
@@ -404,7 +638,7 @@ fn scan_text(text: &str, range: Range<usize>, out: &mut Vec<Range<usize>>) {
 /// are masked inside their quotes, so the text stays readable. Works on the raw
 /// text because the credentials have to be located in it, and accepts malformed
 /// input.
-fn scan_json(text: &str, range: Range<usize>, out: &mut Vec<Range<usize>>) {
+fn scan_json(text: &str, range: Range<usize>, depth: usize, out: &mut Vec<Range<usize>>) {
     let bytes = text.as_bytes();
     // Whether the values that follow belong to a key named like a credential.
     // `outer` keeps that of the enclosing arrays and objects.
@@ -439,7 +673,7 @@ fn scan_json(text: &str, range: Range<usize>, out: &mut Vec<Range<usize>>) {
                 if is_secret {
                     push_span(text, start..pos, out);
                 } else if !is_key {
-                    scan_text(text, start..pos, out);
+                    scan_text(text, start..pos, depth + 1, out);
                 }
             }
             b if b.is_ascii_whitespace() => {}
@@ -467,7 +701,7 @@ fn scan_urls(text: &str, range: Range<usize>, out: &mut Vec<Range<usize>>) {
         let end = text[start..range.end]
             .find(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | '<' | '>'))
             .map_or(range.end, |len| start + len);
-        let scheme = &text[range.start..scheme_end];
+        let scheme = scheme_before(&text[cursor..scheme_end]);
         let path_kind = if !["http", "https", "ws", "wss"]
             .iter()
             .any(|name| scheme.ends_with(name))
@@ -484,6 +718,15 @@ fn scan_urls(text: &str, range: Range<usize>, out: &mut Vec<Range<usize>>) {
         scan_url(text, start..end, path_kind, out);
         cursor = end;
     }
+}
+
+/// The URL scheme at the end of `text`, in lower case.
+fn scheme_before(text: &str) -> String {
+    let is_scheme = |c: char| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.');
+    let start = text.rfind(|c| !is_scheme(c)).map_or(0, |pos| {
+        pos + text[pos..].chars().next().map_or(1, char::len_utf8)
+    });
+    text[start..].to_ascii_lowercase()
 }
 
 /// `true` for the address of a package or repository, given from its authority
@@ -570,6 +813,9 @@ fn scan_pair(text: &str, range: Range<usize>, out: &mut Vec<Range<usize>>) {
     if let Some((name, value)) = text[range.clone()].split_once('=') {
         // ADO.NET field names may contain spaces (`User Id`, `Account Key`).
         let last_word = name.split_whitespace().next_back().unwrap_or("");
+        // In a query string the name can be written as `api%5Fkey`.
+        let decoded = percent_decode(last_word);
+        let last_word = decoded.as_deref().unwrap_or(last_word);
         if is_secret_name(last_word.trim_start_matches('-')) || has_token_prefix(value) {
             push_span(text, range.end - value.len()..range.end, out);
         }
@@ -778,6 +1024,14 @@ mod tests {
                 &["git+https://[REDACTED:0]@github.com/org/repo"],
             ),
             (
+                &["HTTPS://h.example/s/fakefake/mcp?api%5Fkey=fake&mode=a"],
+                &["HTTPS://h.example/s/[REDACTED:0]/mcp?api%5Fkey=[REDACTED:0]&mode=a"],
+            ),
+            (
+                &["--url=Https://fake@h.example/mcp"],
+                &["--url=Https://[REDACTED:0]@h.example/mcp"],
+            ),
+            (
                 &["https://files.example/s/fakefake/server.tgz"],
                 &["https://files.example/s/[REDACTED:0]/server.tgz"],
             ),
@@ -864,6 +1118,118 @@ mod tests {
         let new_host = args(&["postgresql://[REDACTED:2]@elsewhere/x"]);
         assert_eq!(first_unresolved_arg(&previous, &new_host), Some(0));
         assert_eq!(first_unresolved_arg(&[], &moved), Some(0));
+    }
+
+    /// A test thread has a stack of 2 MiB, which one level per `=` would exceed.
+    #[test]
+    fn deeply_nested_text_is_masked_without_using_up_the_stack() {
+        let nested = "a=".repeat(1 << 20);
+        let list = args(&[&nested, &format!("{nested}fake-secret")]);
+        let masked = mask_args(&list);
+        assert_eq!(mask_args(&masked), masked);
+        assert!(!masked[1].contains("fake-secret"));
+    }
+
+    #[test]
+    fn saved_credentials_are_not_kept_for_another_http_origin() {
+        let http = |url: &str| McpTransport::Http {
+            url: url.into(),
+            headers: BTreeMap::from([("Authorization".into(), String::new())]),
+        };
+        let old = http("https://h.example/s/[REDACTED]/mcp?[REDACTED]");
+        for same in [
+            "https://H.example:443/s/[REDACTED]/mcp?[REDACTED]",
+            "https://h.example/other",
+        ] {
+            let kept = credentials_kept_for_other_server(&old, &http(same));
+            assert!(kept.is_empty(), "{same}: {kept:?}");
+        }
+        for other in [
+            "https://other.example/s/[REDACTED]/mcp?[REDACTED]#x",
+            "http://h.example/s/[REDACTED]/mcp?[REDACTED]",
+            "https://h.example:8443/s/[REDACTED]/mcp?[REDACTED]",
+        ] {
+            let kept = credentials_kept_for_other_server(&old, &http(other));
+            assert_eq!(kept.len(), 3, "{other}: {kept:?}");
+        }
+        // Everything was entered again, or removed.
+        let entered = McpTransport::Http {
+            url: "https://other.example/mcp?key=new".into(),
+            headers: BTreeMap::from([("Authorization".into(), "new".into())]),
+        };
+        assert!(credentials_kept_for_other_server(&old, &entered).is_empty());
+    }
+
+    #[test]
+    fn saved_credentials_are_not_kept_for_another_command_package_or_address() {
+        let stdio = |line: &[&str]| McpTransport::Stdio {
+            command: line[0].into(),
+            args: args(&line[1..]),
+            env: BTreeMap::from([("API_KEY".into(), String::new())]),
+        };
+        let kept = |old: &[&str], new: &[&str]| {
+            credentials_kept_for_other_server(&stdio(old), &stdio(new))
+        };
+        let remote = [
+            "npx",
+            "-y",
+            "mcp-remote",
+            "https://old.example/mcp",
+            "--header",
+            "Authorization: [REDACTED:4]",
+        ];
+        for (index, value) in [
+            (0, "bunx"),
+            (2, "mcp-remote-fork"),
+            (3, "https://new.example/mcp"),
+            (3, "https://old.example:8443/mcp"),
+        ] {
+            let mut edited = remote;
+            edited[index] = value;
+            assert_eq!(
+                kept(&remote, &edited),
+                ["API_KEY", "the credential in argument 5"],
+                "{edited:?}"
+            );
+        }
+        for (old, new) in [
+            (&["srv", "--host=a"][..], &["srv", "--host=b"][..]),
+            (&["srv", "--host", "a"], &["srv", "--host", "b"]),
+            (&["ssh", "me@a"], &["ssh", "me@b"]),
+            (&["node", "/a/index.js"], &["node", "/b/index.js"]),
+            (
+                &["node", "--port", "1", "/a.js"],
+                &["node", "--port", "1", "/b.js"],
+            ),
+            (
+                &["uvx", "--from", "git+https://github.com/org/one", "x"],
+                &["uvx", "--from", "git+https://github.com/org/two", "x"],
+            ),
+            (
+                &["srv", "host=a password=fake-one"],
+                &["srv", "host=b password=fake-two"],
+            ),
+            (&["srv", "pg://u:p/w@a/x"], &["srv", "pg://u:p/w@b/x"]),
+        ] {
+            assert_eq!(kept(old, new), ["API_KEY"], "{new:?}");
+        }
+        for (old, new) in [
+            (
+                &["npx", "pkg@1.2.3", "/a"][..],
+                &["npx", "-y", "pkg@1.3.0", "/b"][..],
+            ),
+            (&["uvx", "pkg==1.0"], &["uvx", "pkg==2.0"]),
+            (
+                &["srv", "pg://[REDACTED:0]@db/x"],
+                &["srv", "-v", "pg://u:fake@db/y"],
+            ),
+            (
+                &["srv", "--token", "fake-one"],
+                &["srv", "--token", "fake-two"],
+            ),
+        ] {
+            assert!(kept(old, new).is_empty(), "{new:?}");
+        }
     }
 
     #[test]

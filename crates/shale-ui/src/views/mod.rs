@@ -35,7 +35,8 @@ use gpui_kit::{
 };
 use shale_core::mcp::strip_redacted_query;
 use shale_core::mcp_credentials::{
-    first_unresolved_arg, placeholder_arg_index, renumber_arg_placeholders, url_path_is_masked,
+    credentials_kept_for_other_server, first_unresolved_arg, is_other_server,
+    renumber_arg_placeholders, url_path_is_masked,
 };
 use shale_core::{
     AppCommand, ArenaTarget, AssistantPreset, Attachment, AttachmentId, AttachmentKind,
@@ -529,6 +530,20 @@ impl ShaleRootView {
         )];
 
         let mut subscriptions = Vec::new();
+
+        // Whether a blank value keeps the saved secret depends on the target.
+        for target_input in [&new_mcp_cmd_input, &new_mcp_args_input] {
+            subscriptions.push(cx.subscribe_in(
+                target_input,
+                window,
+                |this, _, event: &InputEvent, window, cx| {
+                    if matches!(event, InputEvent::Change) {
+                        this.sync_mcp_secret_value_placeholders(window, cx);
+                        cx.notify();
+                    }
+                },
+            ));
+        }
 
         // Sidebar filter sync
         subscriptions.push(cx.subscribe_in(
@@ -1894,18 +1909,54 @@ impl ShaleRootView {
     }
 
     /// What the MCP form currently does with saved secrets.
-    pub(crate) fn mcp_secrets_form(&self) -> McpSecretsForm {
-        match (self.edited_mcp_transport(), self.mcp_form_transport) {
-            (None, _) => McpSecretsForm::Add,
-            (Some(McpTransport::Stdio { .. }), McpFormTransport::Stdio)
-            | (Some(McpTransport::Http { .. }), McpFormTransport::Http) => McpSecretsForm::Edit,
+    pub(crate) fn mcp_secrets_form(&self, cx: &Context<Self>) -> McpSecretsForm {
+        let Some(saved) = self.edited_mcp_transport() else {
+            return McpSecretsForm::Add;
+        };
+        match (saved, self.mcp_form_transport) {
+            (McpTransport::Stdio { .. }, McpFormTransport::Stdio)
+            | (McpTransport::Http { .. }, McpFormTransport::Http) => {
+                let is_other = self
+                    .mcp_transport_in_form(cx)
+                    .is_some_and(|entered| is_other_server(saved, &entered));
+                if is_other {
+                    McpSecretsForm::EditOtherServer
+                } else {
+                    McpSecretsForm::Edit
+                }
+            }
             _ => McpSecretsForm::EditOtherTransport,
         }
     }
 
+    /// The transport as entered in the MCP form, or `None` without a command.
+    fn mcp_transport_in_form(&self, cx: &Context<Self>) -> Option<McpTransport> {
+        let target = self.new_mcp_cmd_input.read(cx).value();
+        let secrets = self.collect_mcp_secret_rows(cx);
+        if self.mcp_form_transport == McpFormTransport::Http {
+            return Some(McpTransport::Http {
+                url: target.trim().to_owned(),
+                headers: secrets,
+            });
+        }
+        let mut parts = split_mcp_args(target.trim());
+        if parts.is_empty() {
+            return None;
+        }
+        let command = parts.remove(0);
+        parts.extend(split_mcp_args(
+            self.new_mcp_args_input.read(cx).value().trim(),
+        ));
+        Some(McpTransport::Stdio {
+            command,
+            args: parts,
+            env: secrets,
+        })
+    }
+
     /// Updates what each MCP secret row says about leaving its value blank.
     fn sync_mcp_secret_value_placeholders(&self, window: &mut Window, cx: &mut Context<Self>) {
-        let saved_secrets = match (self.mcp_secrets_form(), self.edited_mcp_transport()) {
+        let saved_secrets = match (self.mcp_secrets_form(cx), self.edited_mcp_transport()) {
             (McpSecretsForm::Edit, Some(transport)) => Some(mcp_transport_secrets(transport)),
             _ => None,
         };
@@ -1930,7 +1981,10 @@ impl ShaleRootView {
     /// Names of saved MCP secrets that saving the form would delete because their
     /// row has another name now and no value to store under it.
     fn renamed_mcp_secrets_without_value(&self, cx: &Context<Self>) -> Vec<String> {
-        if self.mcp_secrets_form() != McpSecretsForm::Edit {
+        if !matches!(
+            self.mcp_secrets_form(cx),
+            McpSecretsForm::Edit | McpSecretsForm::EditOtherServer
+        ) {
             return Vec::new();
         }
         let Some(saved_secrets) = self.edited_mcp_transport().map(mcp_transport_secrets) else {
@@ -3057,14 +3111,12 @@ impl ShaleRootView {
     pub(crate) fn submit_add_mcp_server(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.new_mcp_name_input.read(cx).value().trim().to_owned();
         let raw_target = self.new_mcp_cmd_input.read(cx).value().trim().to_owned();
-        let raw_args = self.new_mcp_args_input.read(cx).value().trim().to_owned();
         let raw_timeout = self
             .new_mcp_timeout_input
             .read(cx)
             .value()
             .trim()
             .to_owned();
-        let secrets = self.collect_mcp_secret_rows(cx);
 
         if name.is_empty() || raw_target.is_empty() {
             self.state.push_notification(
@@ -3110,42 +3162,54 @@ impl ShaleRootView {
             return;
         }
 
-        let transport = if use_http {
-            if !(raw_target.starts_with("http://") || raw_target.starts_with("https://")) {
-                self.state.push_notification(
-                    NotificationLevel::Warning,
-                    "Invalid MCP HTTP URL",
-                    "HTTP MCP server URLs must start with http:// or https://.",
-                );
-                cx.notify();
-                return;
-            }
-            McpTransport::Http {
-                url: raw_target,
-                headers: secrets,
-            }
-        } else {
-            let mut parts = split_mcp_args(&raw_target);
-            if parts.is_empty() {
-                self.state.push_notification(
-                    NotificationLevel::Warning,
-                    "MCP command required",
-                    "Enter an executable command for this stdio MCP server.",
-                );
-                cx.notify();
-                return;
-            }
-            let command = parts.remove(0);
-            parts.extend(split_mcp_args(&raw_args));
-            McpTransport::Stdio {
-                command,
-                args: parts,
-                env: secrets,
-            }
+        if use_http && !(raw_target.starts_with("http://") || raw_target.starts_with("https://")) {
+            self.state.push_notification(
+                NotificationLevel::Warning,
+                "Invalid MCP HTTP URL",
+                "HTTP MCP server URLs must start with http:// or https://.",
+            );
+            cx.notify();
+            return;
+        }
+        let Some(transport) = self.mcp_transport_in_form(cx) else {
+            self.state.push_notification(
+                NotificationLevel::Warning,
+                "MCP command required",
+                "Enter an executable command for this stdio MCP server.",
+            );
+            cx.notify();
+            return;
         };
 
         // The form never sees saved values, so it cannot move one to another name.
         let renamed_secrets = self.renamed_mcp_secrets_without_value(cx);
+        // Checked before anything is sent: the engine connects right after saving.
+        let mut kept = self.edited_mcp_transport().map_or_else(Vec::new, |saved| {
+            credentials_kept_for_other_server(saved, &transport)
+        });
+        if self.mcp_secrets_form(cx) == McpSecretsForm::EditOtherServer {
+            kept.extend(renamed_secrets.iter().cloned());
+        }
+        if !kept.is_empty() {
+            if let McpTransport::Http { url, .. } = &transport
+                && let Some(base) = strip_redacted_query(url.split('#').next().unwrap_or(url))
+            {
+                let base = base.to_owned();
+                self.new_mcp_cmd_input
+                    .update(cx, |input, cx| input.set_value(base, window, cx));
+            }
+            self.sync_mcp_secret_value_placeholders(window, cx);
+            self.state.push_notification(
+                NotificationLevel::Warning,
+                "Enter the credentials again",
+                format!(
+                    "Nothing was saved. Credentials saved for one server are not used for another, because that would hand them to a different recipient. Enter these again if the new server needs them, or remove them: {}. Cancel to keep the server as it was.",
+                    kept.join(", ")
+                ),
+            );
+            cx.notify();
+            return;
+        }
         if !renamed_secrets.is_empty() {
             self.state.push_notification(
                 NotificationLevel::Warning,
@@ -3186,7 +3250,6 @@ impl ShaleRootView {
             return;
         }
 
-        let mut target_changed_with_kept_secrets = false;
         let mut keys_without_value: Vec<String> = Vec::new();
         let (id, enabled) = if let Some(edit_id) = self.editing_mcp_server_id.take() {
             let existing = self
@@ -3195,36 +3258,16 @@ impl ShaleRootView {
                 .iter()
                 .find(|(c, _)| c.id == edit_id)
                 .map(|(c, _)| c);
-            if let Some(prev) = existing {
-                let new_secrets = mcp_transport_secrets(&transport);
-                let keeps_secret = mcp_transport_secrets(&prev.transport)
-                    .keys()
-                    .any(|key| new_secrets.get(key).is_some_and(String::is_empty))
-                    || matches!(&transport, McpTransport::Stdio { args, .. }
-                        if args.iter().any(|arg| placeholder_arg_index(arg).is_some()));
-                match (&prev.transport, &transport) {
-                    (
-                        McpTransport::Stdio { command: old_c, .. },
-                        McpTransport::Stdio { command: new_c, .. },
-                    ) => target_changed_with_kept_secrets = keeps_secret && old_c != new_c,
-                    (
-                        McpTransport::Http { url: old_u, .. },
-                        McpTransport::Http { url: new_u, .. },
-                    ) => {
-                        let keeps_query = has_redacted_query(old_u) && has_redacted_query(new_u);
-                        target_changed_with_kept_secrets = (keeps_secret || keeps_query)
-                            && !mcp_http_origin(old_u).eq_ignore_ascii_case(mcp_http_origin(new_u));
-                    }
-                    // Environment variables and headers are stored separately, so
-                    // the store keeps no value across this change.
-                    _ => {
-                        keys_without_value = new_secrets
-                            .iter()
-                            .filter(|(_, value)| value.is_empty())
-                            .map(|(key, _)| key.clone())
-                            .collect();
-                    }
-                }
+            // Environment variables and headers are stored separately, so the store
+            // keeps no value across a change of the transport.
+            if let Some(prev) = existing
+                && std::mem::discriminant(&prev.transport) != std::mem::discriminant(&transport)
+            {
+                keys_without_value = mcp_transport_secrets(&transport)
+                    .iter()
+                    .filter(|(_, value)| value.is_empty())
+                    .map(|(key, _)| key.clone())
+                    .collect();
             }
             let existing_enabled = existing.is_none_or(|c| c.enabled);
             (edit_id, existing_enabled)
@@ -3258,15 +3301,6 @@ impl ShaleRootView {
         }
 
         self.emit_command(AppCommand::SaveMcpServer { config });
-        if target_changed_with_kept_secrets {
-            self.state.push_notification(
-                NotificationLevel::Warning,
-                "MCP server target changed",
-                format!(
-                    "Existing secrets of \"{name}\" are kept for the new target. Remove or rotate them if they should not be shared."
-                ),
-            );
-        }
         if !keys_without_value.is_empty() {
             self.state.push_notification(
                 NotificationLevel::Warning,
@@ -6337,26 +6371,6 @@ fn mcp_transport_secrets(transport: &McpTransport) -> &BTreeMap<String, String> 
     }
 }
 
-/// Whether `url` stands for one with a saved query, which saving it again keeps.
-/// The store ignores a fragment, so this does too.
-fn has_redacted_query(url: &str) -> bool {
-    let without_fragment = url.split_once('#').map_or(url, |(before, _)| before);
-    strip_redacted_query(without_fragment).is_some()
-}
-
-/// Extracts the `scheme://authority` prefix from an HTTP(S) URL for target-change comparison.
-fn mcp_http_origin(url: &str) -> &str {
-    if let Some(scheme_end) = url.find("://") {
-        let after_scheme = &url[scheme_end + 3..];
-        let host_end = after_scheme
-            .find(['/', '?', '#'])
-            .map_or(url.len(), |idx| scheme_end + 3 + idx);
-        &url[..host_end]
-    } else {
-        url
-    }
-}
-
 /// Quotes a single stdio command or argument token so [`split_mcp_args`] reconstructs it
 /// losslessly.
 ///
@@ -6582,18 +6596,6 @@ mod mcp_form_tests {
         // Command with spaces & backslashes also round-trips cleanly via quote_mcp_arg.
         let win_cmd = r"C:\Program Files\nodejs\npx.cmd";
         assert_eq!(split_mcp_args(&quote_mcp_arg(win_cmd)), vec![win_cmd]);
-    }
-
-    #[test]
-    fn mcp_http_origin_extracts_scheme_and_authority() {
-        assert_eq!(
-            mcp_http_origin("https://api.example.com:8443/v1/mcp?token=abc"),
-            "https://api.example.com:8443"
-        );
-        assert_eq!(
-            mcp_http_origin("http://localhost:3000"),
-            "http://localhost:3000"
-        );
     }
 
     #[test]

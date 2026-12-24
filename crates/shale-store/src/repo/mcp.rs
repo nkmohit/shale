@@ -6,8 +6,8 @@ use std::sync::PoisonError;
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use shale_core::mcp::{MAX_MCP_TOOL_TIMEOUT_SECS, MIN_MCP_TOOL_TIMEOUT_SECS, REDACTED_PLACEHOLDER};
 use shale_core::mcp_credentials::{
-    arg_placeholder, first_unresolved_arg, mask_args, mask_url_path, placeholder_arg_index,
-    url_path_is_masked,
+    arg_placeholder, credentials_kept_for_other_server, first_unresolved_arg, mask_args,
+    mask_url_path, placeholder_arg_index, url_origin, url_path_is_masked,
 };
 use shale_core::{
     CoreError, McpServerConfig, McpTransport, SecretKey, SecretStore, SecretTransaction,
@@ -184,15 +184,6 @@ fn split_query(url: &str) -> (&str, Option<&str>) {
         Some((base, query)) => (base, Some(query)),
         None => (url, None),
     }
-}
-
-/// Scheme, host and port of an endpoint URL, for comparison.
-fn url_origin(url: &str) -> String {
-    let authority = url.find("://").map_or(0, |pos| pos + 3);
-    let end = url[authority..]
-        .find(['/', '?'])
-        .map_or(url.len(), |len| authority + len);
-    url[..end].to_ascii_lowercase()
 }
 
 /// A transport as it is written to SQLite, and what the secret store gets.
@@ -511,6 +502,23 @@ pub struct McpCredentialMigration {
     /// Servers left unchanged, with credentials still in SQLite, because the
     /// secret store is volatile or rejected the write.
     pub deferred: Vec<String>,
+    /// The write-ahead log could not be emptied, so it can still contain the old
+    /// rows of `migrated` until a later checkpoint.
+    pub old_rows_in_wal: bool,
+}
+
+/// Fails if an entry that the user saved for one server would be handed to
+/// another. The edit form asks for it again before it saves; this holds for every
+/// other caller too.
+fn reject_kept_credentials(previous: &McpTransport, next: &McpTransport) -> StoreResult<()> {
+    let kept = credentials_kept_for_other_server(&shown_transport(previous), next);
+    if kept.is_empty() {
+        return Ok(());
+    }
+    Err(StoreError::Core(CoreError::InvalidMcpConfig(format!(
+        "credentials saved for one server are not used for another; enter these again or remove them: {}",
+        kept.join(", ")
+    ))))
 }
 
 enum SecretOp {
@@ -909,11 +917,21 @@ impl Store {
                 }
             }
         }
-        if !outcome.migrated.is_empty()
-            && let Err(err) = checkpoint_store_wal(self)
-        {
-            // The old rows remain in the WAL until the next checkpoint.
-            tracing::warn!(error = %err, "WAL checkpoint after MCP credential migration failed");
+        if !outcome.migrated.is_empty() {
+            // Until the next checkpoint, the old rows remain in the WAL.
+            match checkpoint_store_wal(self) {
+                Ok(report) if report.busy == 0 => {}
+                Ok(_) => {
+                    outcome.old_rows_in_wal = true;
+                    tracing::warn!(
+                        "WAL checkpoint after MCP credential migration was blocked by another reader or writer"
+                    );
+                }
+                Err(err) => {
+                    outcome.old_rows_in_wal = true;
+                    tracing::warn!(error = %err, "WAL checkpoint after MCP credential migration failed");
+                }
+            }
         }
         Ok(outcome)
     }
@@ -954,7 +972,9 @@ impl Store {
     /// Existing keychain secrets are preserved when an update carries the empty
     /// values and placeholders of [`McpServerConfig::redacted_for_ui`]. A masked
     /// argument may move, but editing its flag or the text around its placeholder
-    /// is an error because the stored value no longer applies. Removing a key or
+    /// is an error because the stored value no longer applies. So is keeping any
+    /// secret while the server becomes another one, see
+    /// [`shale_core::mcp_credentials::is_other_server`]. Removing a key or
     /// deleting the server deletes its corresponding secret-store entry.
     ///
     /// A preserved secret that the OS keychain rejected earlier in this session
@@ -1037,6 +1057,9 @@ impl Store {
         let plan = |previous: Option<&McpTransport>| {
             if previous.is_some() && !replace_existing {
                 return Ok(None);
+            }
+            if let Some(previous) = previous {
+                reject_kept_credentials(previous, &server.transport)?;
             }
             // Without a previous row, as for every import, a placeholder is an
             // error: it must not resolve to a credential of another server.
