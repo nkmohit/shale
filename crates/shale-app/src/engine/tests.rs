@@ -745,7 +745,7 @@ async fn create_and_fork_conversation_respect_tree_cache_epoch_guards() {
 
     // 3. Stale epoch (concurrent DeletePreset): cache_tree_if_fresh refuses stale fork insert.
     let epoch_before_preset_delete = state.tree_cache_epoch();
-    state.clear_cached_preset(preset_id);
+    state.note_deleted_preset();
     let mut stale_forked = Conversation::new("Stale Fork");
     stale_forked.preset_id = Some(preset_id);
     let stale_forked_id = stale_forked.id;

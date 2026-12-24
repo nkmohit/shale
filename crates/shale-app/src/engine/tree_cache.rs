@@ -5,8 +5,7 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use shale_core::{
     AttachmentKind, Conversation, ConversationId, ConversationTree, CoreEvent, FolderId,
-    KnowledgeCitation, LOCAL_PRIVATE_PRESET_ID, Message, MessageId, MessageStatus, ModelBinding,
-    PresetId, TextOrigin, ToolCallRecord,
+    KnowledgeCitation, Message, MessageId, MessageStatus, ModelBinding, TextOrigin, ToolCallRecord,
 };
 
 use super::*;
@@ -552,18 +551,10 @@ impl TreeCache {
         }
     }
 
-    fn clear_preset(&mut self, preset_id: PresetId) {
+    /// Cached chats keep the ID of a deleted preset, as the stored ones do. By it they know that
+    /// they must stay local, and which servers the preset was limited to.
+    fn note_deleted_preset(&mut self) {
         self.global_epoch = self.global_epoch.saturating_add(1);
-        // A chat without stored parameters knows only by this ID that it must stay local. The
-        // next turn would store the cleared ID.
-        if preset_id == LOCAL_PRIVATE_PRESET_ID {
-            return;
-        }
-        for entry in self.entries.values_mut() {
-            if entry.tree.conversation().preset_id == Some(preset_id) {
-                entry.tree.conversation_mut().preset_id = None;
-            }
-        }
     }
 }
 
@@ -934,9 +925,9 @@ impl EngineState {
         }
     }
 
-    pub(super) fn clear_cached_preset(&self, preset_id: PresetId) {
+    pub(super) fn note_deleted_preset(&self) {
         if let Ok(mut cache) = self.tree_cache.lock() {
-            cache.clear_preset(preset_id);
+            cache.note_deleted_preset();
         }
     }
 }

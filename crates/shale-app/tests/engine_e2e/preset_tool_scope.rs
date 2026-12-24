@@ -350,3 +350,108 @@ async fn unreadable_presets_do_not_lift_the_limit_of_the_active_one() {
     handle.shutdown();
     mock.abort();
 }
+
+/// A chat keeps the prompt of a deleted preset, and so it keeps the limit on servers too.
+#[tokio::test]
+async fn deleting_a_preset_keeps_its_limit_for_the_chats_that_use_it() {
+    let tmp = tempfile::tempdir().unwrap();
+    let never_crash = tmp.path().join("never");
+    let (base_url, mock) = spawn_tool_call_mock_server(4).await;
+    let (handle, mut rx, store) = start_engine();
+    wait_bootstrap(&mut rx).await;
+    configure_openai_compat_provider(&handle, &mut rx, base_url, ProviderKind::OpenAiCompatible)
+        .await;
+    for server_id in ["files", "fetch"] {
+        let tools = connect_server(
+            &handle,
+            &mut rx,
+            mock_stdio_mcp_config(server_id, &never_crash),
+        )
+        .await;
+        for tool in tools {
+            handle
+                .send(AppCommand::SetToolAlwaysAllow {
+                    server_id: server_id.into(),
+                    shown_definition: Some(tool.approval_binding()),
+                    tool_name: tool.name,
+                    allowed: true,
+                })
+                .unwrap();
+        }
+    }
+    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::PreferencesLoaded { preferences } => {
+            (preferences.always_allow_tools.len() == 4).then_some(())
+        }
+        _ => None,
+    })
+    .await;
+    let preset = preset_bound_to(&["fetch"]);
+    let preset_id = preset.id;
+    store.upsert_preset(&preset).unwrap();
+    let mut conversation = shale_core::Conversation::new("Limited");
+    conversation.preset_id = Some(preset_id);
+    let conversation_id = conversation.id;
+    store.create_conversation(&conversation).unwrap();
+
+    let open = AppCommand::SelectConversation { conversation_id };
+    async fn opened(rx: &mut Events) -> shale_core::ConversationTree {
+        recv_until(rx, Duration::from_secs(5), |ev| match ev {
+            CoreEvent::ConversationLoaded { tree } => Some(*tree),
+            _ => None,
+        })
+        .await
+    }
+    // The engine holds the chat in memory when the preset is deleted.
+    handle.send(open.clone()).unwrap();
+    opened(&mut rx).await;
+    handle.send(AppCommand::DeletePreset { preset_id }).unwrap();
+    recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::PresetsUpdated { presets, .. } => {
+            presets.iter().all(|p| p.id != preset_id).then_some(())
+        }
+        _ => None,
+    })
+    .await;
+
+    for _ in 0..2 {
+        handle.send(open.clone()).unwrap();
+        let tree = opened(&mut rx).await;
+        // A window sends the preset that the chat names.
+        let named = tree.conversation().preset_id;
+        let preset_id = named.map_or(ActivePreset::None, ActivePreset::Id);
+        let first_message = tree.current_active_path().first().map(|m| m.id);
+        let command = match first_message {
+            None => AppCommand::SendMessage {
+                conversation_id,
+                parent_id: None,
+                content: "Use every tool.".into(),
+                attachments: Vec::new(),
+                provider_id: None,
+                provider: ProviderKind::OpenAiCompatible,
+                model_id: "gpt-4.1".into(),
+                params: ModelParams::default(),
+                use_knowledge: false,
+                preset_id,
+            },
+            // An edit, because the mock calls no tools once the history has results of tools.
+            Some(target_message_id) => AppCommand::EditAndBranch {
+                conversation_id,
+                target_message_id,
+                new_content: "Use every tool again.".into(),
+                attachments: Vec::new(),
+                provider_id: None,
+                provider: ProviderKind::OpenAiCompatible,
+                model_id: "gpt-4.1".into(),
+                params: ModelParams::default(),
+                use_knowledge: false,
+                preset_id,
+            },
+        };
+        handle.send(command).unwrap();
+        let calls = finished_tool_calls(&mut rx, &store, conversation_id).await;
+        assert_eq!(called_servers(&calls), ["fetch"]);
+    }
+    handle.shutdown();
+    mock.abort();
+}
