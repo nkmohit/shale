@@ -4,9 +4,16 @@
 //! Only session records are read. Settings, which may hold API keys, are ignored.
 //!
 //! Chatbox's public documentation describes V3 only in outline: a head row, thread rows
-//! and message rows, with the orders called `siblingOrder` and `threadOrder`. Rows are
-//! therefore told apart by their fields, the head row alone names the chat, and whatever
-//! cannot be placed is counted in the warnings of the chat instead of being guessed.
+//! and message rows, with the orders called `siblingOrder` and `threadOrder`. All
+//! other names are assumed, because no real V3 file was available:
+//!
+//! - the type of a row: `type`, `recordType`, `kind`, and the values in [`RowKind::named`]
+//! - the object that holds the content of a row: [`WRAPPER_KEYS`]
+//! - the links of a message: `threadId`, `parentId`, `parentMessageId`
+//!
+//! A row is therefore used only if it is recognized as a message, a thread, or the one
+//! head row, which alone names the chat. Every other row is counted in the warnings of
+//! the chat, so that a wrong assumption is visible instead of losing messages silently.
 
 use std::collections::{HashMap, HashSet, VecDeque};
 
@@ -190,11 +197,8 @@ pub(super) fn parse_chatbox_session_file(
     let mut session = SessionRecords::default();
     let mut notes = SessionNotes::default();
     let mut limits = *limits;
-    for (line_index, line) in text.lines().enumerate() {
-        let line = line.trim();
-        if line.is_empty() {
-            continue;
-        }
+    let lines = text.lines().map(str::trim).enumerate();
+    for (row_index, (line_index, line)) in lines.filter(|(_, line)| !line.is_empty()).enumerate() {
         let record = parse_limited(line, &limits).and_then(|(value, structure)| {
             limits.max_structure = limits.max_structure.saturating_sub(structure);
             match value {
@@ -203,7 +207,7 @@ pub(super) fn parse_chatbox_session_file(
             }
         });
         match record {
-            Ok(record) => session.add(record, None, &mut notes),
+            Ok(record) => session.add(record, None, row_index == 0, &mut notes),
             Err(reason) => notes.add_unreadable_line(line_index + 1, reason),
         }
     }
@@ -231,8 +235,9 @@ struct SessionNotes {
     /// Line number and reason of the first one.
     first_unreadable_line: Option<(usize, String)>,
     unreadable_messages: usize,
+    messages_without_content: usize,
     unknown_records: usize,
-    /// Type of the first unknown record.
+    /// Type of the first unknown record that has one.
     unknown_record_type: Option<String>,
     unmatched_forks: usize,
     repeated_ids: usize,
@@ -247,10 +252,11 @@ impl SessionNotes {
         self.first_unreadable_line.get_or_insert((number, reason));
     }
 
-    fn add_unknown_record(&mut self, kind: &str) {
+    fn add_unknown_record(&mut self, kind: Option<&str>) {
         self.unknown_records += 1;
-        self.unknown_record_type
-            .get_or_insert_with(|| shortened(kind));
+        if self.unknown_record_type.is_none() {
+            self.unknown_record_type = kind.map(shortened);
+        }
     }
 
     fn warnings(&self) -> Vec<String> {
@@ -261,9 +267,14 @@ impl SessionNotes {
                 self.unreadable_lines
             ));
         }
-        if let Some(kind) = &self.unknown_record_type {
+        if self.unknown_records > 0 {
+            let example = self
+                .unknown_record_type
+                .as_ref()
+                .map(|kind| format!(", such as {kind:?}"))
+                .unwrap_or_default();
             warnings.push(format!(
-                "{} record(s) of an unknown type not imported, such as {kind:?}",
+                "{} record(s) of an unknown type not imported{example}",
                 self.unknown_records
             ));
         }
@@ -271,6 +282,10 @@ impl SessionNotes {
             (
                 self.unreadable_messages,
                 "message(s) without a known role skipped",
+            ),
+            (
+                self.messages_without_content,
+                "message(s) skipped, because their text is not in a known field",
             ),
             (
                 self.unmatched_forks,
@@ -323,10 +338,59 @@ const LINK_KEYS: [&str; 6] = [
 /// Names under which a row can carry the ID of the message before it.
 const PARENT_KEYS: [&str; 2] = ["parentId", "parentMessageId"];
 
+/// Names under which a row can state its type.
+const KIND_KEYS: [&str; 3] = ["type", "recordType", "kind"];
+/// Names under which a row can hold its content in an object of its own.
+const WRAPPER_KEYS: [&str; 6] = ["message", "session", "thread", "data", "payload", "value"];
+/// Fields that hold the text of a message. A row with one of them is no head or thread.
+const TEXT_KEYS: [&str; 5] = ["content", "contentParts", "message", "parts", "text"];
+/// Fields that only a message has, besides its text.
+const MESSAGE_LINK_KEYS: [&str; 4] = ["siblingOrder", "messageId", PARENT_KEYS[0], PARENT_KEYS[1]];
+/// Fields that any row can have.
+const PLAIN_KEYS: [&str; 9] = [
+    "id",
+    "threadId",
+    "sessionId",
+    "name",
+    "title",
+    "createdAt",
+    "created_at",
+    "updatedAt",
+    "updated_at",
+];
+
+/// The rows of a V3 session that Shale knows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RowKind {
+    Head,
+    Thread,
+    Message,
+}
+
+impl RowKind {
+    /// Recognizes the type that a row states. Case and separators do not matter.
+    fn named(kind: &str) -> Option<Self> {
+        let kind: String = kind
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .map(|c| c.to_ascii_lowercase())
+            .collect();
+        match kind.as_str() {
+            // Sessions themselves have the type `chat` or `picture`.
+            "chat" | "conversation" | "head" | "header" | "picture" | "session" | "sessionhead"
+            | "sessionheader" => Some(Self::Head),
+            "thread" | "sessionthread" => Some(Self::Thread),
+            "message" | "chatmessage" | "sessionmessage" | "threadmessage" => Some(Self::Message),
+            _ => None,
+        }
+    }
+}
+
 /// Accumulates the JSONL records of one session into a single session object.
 #[derive(Default)]
 struct SessionRecords {
     fields: Map<String, Value>,
+    has_head: bool,
     messages: Vec<Value>,
     threads: Vec<Value>,
     thread_rows: Vec<ThreadRow>,
@@ -334,73 +398,85 @@ struct SessionRecords {
 }
 
 impl SessionRecords {
-    /// Adds one record. `outer_kind` is the type of the record that wrapped it.
+    /// Adds one record if it is a message, a thread, or the head row, and counts it as
+    /// unknown otherwise.
+    ///
+    /// `outer_kind` is the type of the record that wrapped it, and `is_first` says
+    /// whether it is the first one of the file.
     fn add(
         &mut self,
         mut record: Map<String, Value>,
         outer_kind: Option<String>,
+        is_first: bool,
         notes: &mut SessionNotes,
     ) {
         if record.get("role").is_some_and(Value::is_string) {
+            let has_known_content = ["content", "contentParts", "files", "pictures"]
+                .iter()
+                .any(|key| record.contains_key(*key));
+            notes.messages_without_content += usize::from(!has_known_content);
             self.messages.push(Value::Object(record));
             return;
         }
-        let kind = outer_kind.or_else(|| {
-            extract_str(&record, &["type", "recordType", "kind"]).map(|k| k.to_ascii_lowercase())
-        });
-        for wrapper in ["message", "session", "thread", "data", "payload", "value"] {
-            if let Some(Value::Object(inner)) = record.get_mut(wrapper)
-                && ["role", "messages", "name", "id"]
-                    .iter()
-                    .any(|key| inner.contains_key(*key))
-            {
-                let mut inner = std::mem::take(inner);
-                for key in LINK_KEYS {
-                    if !inner.contains_key(key)
-                        && let Some(value) = record.remove(key)
-                    {
-                        inner.insert(key.to_owned(), value);
-                    }
+        let stated_kind = outer_kind.or_else(|| extract_str(&record, &KIND_KEYS));
+        let has_messages = record.get("messages").is_some_and(Value::is_array);
+        let holds_session = has_messages
+            || record.get("threads").is_some_and(Value::is_array)
+            || record.get("messageForksHash").is_some_and(Value::is_object);
+
+        if !holds_session
+            && let Some(wrapper) = wrapper_of(&record)
+            && let Some(Value::Object(mut inner)) = record.remove(wrapper)
+        {
+            for key in LINK_KEYS {
+                if !inner.contains_key(key)
+                    && let Some(value) = record.remove(key)
+                {
+                    inner.insert(key.to_owned(), value);
                 }
-                // The inner object is one level shallower, so this recursion is
-                // bounded by the JSON depth limit checked before parsing.
-                let names_its_kind = matches!(wrapper, "message" | "session" | "thread");
-                let kind = kind.or_else(|| names_its_kind.then(|| wrapper.to_owned()));
-                self.add(inner, kind, notes);
-                return;
             }
+            // The inner object is one level shallower, so this recursion is
+            // bounded by the JSON depth limit checked before parsing.
+            let names_its_kind = matches!(wrapper, "message" | "session" | "thread");
+            let kind = stated_kind.or_else(|| names_its_kind.then(|| wrapper.to_owned()));
+            self.add(inner, kind, is_first, notes);
+            return;
         }
 
-        let kind = kind.unwrap_or_default();
-        if kind.contains("message") {
-            // Has no role, so it is counted as unreadable when the messages are parsed.
-            self.messages.push(Value::Object(record));
-            return;
-        }
-        let holds_session = ["messages", "threads", "messageForksHash"]
+        let has_text = TEXT_KEYS.iter().any(|key| record.contains_key(*key));
+        let has_message_link = MESSAGE_LINK_KEYS
             .iter()
             .any(|key| record.contains_key(*key));
-        if kind.contains("thread")
-            || (!holds_session
-                && (record.contains_key("threadOrder") || record.contains_key("threadId")))
-        {
-            if record.contains_key("messages") {
-                self.threads.push(Value::Object(record));
-            } else if let Some(id) = extract_str(&record, &["threadId", "id"]) {
-                let order = order_of(&record, "threadOrder");
-                self.thread_rows.push(ThreadRow { id, order });
-            }
-            return;
+        let is_plain = record
+            .iter()
+            .all(|(key, value)| is_plain_field(key, value, stated_kind.is_some()));
+        let has_name = extract_str(&record, &["name", "title"]).is_some();
+        let kind = match &stated_kind {
+            Some(stated) => RowKind::named(stated),
+            None if record.contains_key("threadOrder") => Some(RowKind::Thread),
+            None => (is_first && has_name && !has_message_link && !record.contains_key("threadId"))
+                .then_some(RowKind::Head),
+        };
+        match kind {
+            // Has no role, so it is counted as unreadable when the messages are parsed.
+            Some(RowKind::Message) if !holds_session => self.messages.push(Value::Object(record)),
+            Some(RowKind::Thread) if has_messages => self.threads.push(Value::Object(record)),
+            Some(RowKind::Thread) if is_plain => match extract_str(&record, &["threadId", "id"]) {
+                Some(id) => {
+                    let order = order_of(&record, "threadOrder");
+                    self.thread_rows.push(ThreadRow { id, order });
+                }
+                None => notes.add_unknown_record(stated_kind.as_deref()),
+            },
+            // Lists of messages are used wherever they are.
+            _ if holds_session => self.add_session_fields(record),
+            Some(RowKind::Head) if !self.has_head && !has_text => self.add_session_fields(record),
+            _ => notes.add_unknown_record(stated_kind.as_deref()),
         }
-        let is_session = kind.is_empty()
-            || holds_session
-            || ["session", "header", "chat", "picture", "conversation"]
-                .iter()
-                .any(|known| kind.contains(known));
-        if !is_session {
-            notes.add_unknown_record(&kind);
-            return;
-        }
+    }
+
+    fn add_session_fields(&mut self, record: Map<String, Value>) {
+        self.has_head |= extract_str(&record, &["id", "name", "title"]).is_some();
         for (key, value) in record {
             match (key.as_str(), value) {
                 ("messages", Value::Array(messages)) => self.messages.extend(messages),
@@ -425,6 +501,46 @@ impl SessionRecords {
         self.fields
             .insert("messageForksHash".to_owned(), Value::Object(self.forks));
         Value::Object(self.fields)
+    }
+}
+
+/// Finds the object that holds the content of `record`, a message before anything else.
+///
+/// An object without a message is used only if nothing next to it would be lost.
+fn wrapper_of(record: &Map<String, Value>) -> Option<&'static str> {
+    let states_kind = extract_str(record, &KIND_KEYS).is_some();
+    let inner = |key: &str| record.get(key).and_then(Value::as_object);
+    let holds_message =
+        |key: &str| inner(key).is_some_and(|inner| inner.get("role").is_some_and(Value::is_string));
+    let holds_other = |key: &str| {
+        inner(key).is_some_and(|inner| {
+            ["messages", "name", "id"]
+                .iter()
+                .any(|field| inner.contains_key(*field))
+        }) && record.iter().all(|(other, value)| {
+            other == key || other == "settings" || is_plain_field(other, value, states_kind)
+        })
+    };
+    WRAPPER_KEYS
+        .into_iter()
+        .find(|key| holds_message(key))
+        .or_else(|| WRAPPER_KEYS.into_iter().find(|key| holds_other(key)))
+}
+
+/// Whether a field cannot belong to a message, so that a row can be used as a thread.
+/// Links and unknown texts are allowed only in a row that states its type.
+fn is_plain_field(key: &str, value: &Value, states_kind: bool) -> bool {
+    if TEXT_KEYS.contains(&key) {
+        return false;
+    }
+    if PLAIN_KEYS.contains(&key) || KIND_KEYS.contains(&key) {
+        return true;
+    }
+    match value {
+        Value::Array(_) | Value::Object(_) => false,
+        _ if MESSAGE_LINK_KEYS.contains(&key) => states_kind,
+        Value::String(_) => states_kind,
+        Value::Null | Value::Bool(_) | Value::Number(_) => true,
     }
 }
 

@@ -68,7 +68,7 @@ use openwebui::parse_open_webui;
 pub(crate) use persist::quoted_title;
 use persist::{PersistNotes, persist_tree_tx, shortened};
 use shale::parse_shale_json;
-use zip::{ZipReader, has_zip_signature};
+use zip::{EntryError, ZipReader, has_zip_signature};
 
 pub use detect::detect_import_format;
 pub use types::{
@@ -217,7 +217,10 @@ fn import_path(
             return import_chatbox_sessions(
                 store,
                 sessions,
-                |path, remaining| read_bounded(File::open(path)?, remaining),
+                |path, remaining| {
+                    let file = File::open(path).map_err(StoreError::from)?;
+                    Ok(read_bounded(file, remaining)?)
+                },
                 &options,
                 cancel,
             );
@@ -763,24 +766,42 @@ fn import_zip<R: Read + Seek>(
         }
 
         let mut remaining = options.effective_max_bytes();
+        let mut damaged = Vec::new();
         for entry in entries
             .iter()
             .filter(|entry| is_chatbox_json_candidate(&entry.name))
         {
-            let bytes = zip.read_entry(entry, remaining)?;
+            let bytes = match zip.read_entry(entry, remaining) {
+                Ok(bytes) => bytes,
+                Err(EntryError::Fatal(err)) => return Err(err),
+                Err(EntryError::Damaged { reason, bytes_read }) => {
+                    remaining = remaining.saturating_sub(bytes_read);
+                    damaged.push(format!("{:?}: {reason}", shortened(&entry.name)));
+                    continue;
+                }
+            };
             remaining -= bytes.len();
             if matches!(
                 detect_import_format(&bytes),
                 Ok(ImportSourceFormat::Chatbox)
             ) {
-                return import_bytes(
+                let mut report = import_bytes(
                     store,
                     Cow::Owned(bytes),
                     options,
                     options.effective_max_depth(),
                     options.effective_max_messages(),
-                );
+                )?;
+                for file in damaged {
+                    report.push_warning(format!("skipped file {file}"));
+                }
+                return Ok(report);
             }
+        }
+        if let Some(file) = damaged.first() {
+            return Err(StoreError::Import(format!(
+                "cannot read zip archive: file {file}"
+            )));
         }
     }
     Err(StoreError::Import(
@@ -792,12 +813,13 @@ fn import_zip<R: Read + Seek>(
 
 /// Imports the session files of a Chatbox backup.
 ///
-/// `read` loads one source and must fail when it exceeds the given number of bytes.
+/// `read` loads one source and must fail when it exceeds the given number of bytes. A
+/// source that it reports as damaged is skipped and named.
 /// Nothing is saved when `cancel` is set before all files are read.
 fn import_chatbox_sessions<S>(
     store: &Store,
     sessions: Vec<(ChatboxSession, S)>,
-    mut read: impl FnMut(S, usize) -> StoreResult<Vec<u8>>,
+    mut read: impl FnMut(S, usize) -> Result<Vec<u8>, EntryError>,
     options: &ImportOptions,
     cancel: &AtomicBool,
 ) -> StoreResult<ImportReport> {
@@ -818,9 +840,21 @@ fn import_chatbox_sessions<S>(
             report.cancelled = true;
             return Ok(report);
         }
-        let bytes = read(source, remaining)?;
-        remaining = remaining.saturating_sub(bytes.len());
         // One damaged session must not block the others.
+        let bytes = match read(source, remaining) {
+            Ok(bytes) => bytes,
+            Err(EntryError::Fatal(err)) => return Err(err),
+            Err(EntryError::Damaged { reason, bytes_read }) => {
+                remaining = remaining.saturating_sub(bytes_read);
+                report.skipped += 1;
+                report.push_warning(format!(
+                    "skipped Chatbox session {:?}: {reason}",
+                    shortened(&session.name)
+                ));
+                continue;
+            }
+        };
+        remaining = remaining.saturating_sub(bytes.len());
         let Ok(text) = std::str::from_utf8(strip_utf8_bom(&bytes)) else {
             report.skipped += 1;
             report.push_warning(format!(
@@ -861,7 +895,7 @@ fn persist_parsed_conversations(
             quoted_title(parsed.title.as_deref().unwrap_or("Untitled")),
             shortened(parsed.source_id.as_deref().unwrap_or("unknown"))
         );
-        let tree = match materialize_conversation(format, parsed, &mut report) {
+        let tree = match materialize_conversation(format, parsed, &exported_name, &mut report) {
             Some(tree) => tree,
             None => {
                 report.skipped += 1;

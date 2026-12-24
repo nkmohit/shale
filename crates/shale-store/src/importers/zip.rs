@@ -1,11 +1,11 @@
 //! Minimal reader for untrusted ZIP archives.
 //!
 //! Entries are only ever decompressed into memory, never written to disk. The reader
-//! covers what chat exports use (stored and deflated entries) and refuses encrypted
-//! and ZIP64 archives. Entry count, directory size, and decompressed size are capped,
+//! covers what chat exports use (stored and deflated entries). It refuses ZIP64 archives,
+//! and reports an encrypted or damaged entry on its own, so that others can still be read. Entry count, directory size, and decompressed size are capped,
 //! and an archive holding an unsafe entry path is rejected as a whole.
 
-use std::io::{Read, Seek, SeekFrom};
+use std::io::{ErrorKind, Read, Seek, SeekFrom};
 
 use flate2::Crc;
 use flate2::read::DeflateDecoder;
@@ -39,6 +39,47 @@ pub(super) struct ZipEntry {
     compressed_size: u32,
     uncompressed_size: u32,
     local_header_offset: u32,
+}
+
+/// Why one entry could not be read.
+pub(super) enum EntryError {
+    /// Only this entry is affected, so the others can still be imported.
+    Damaged {
+        reason: String,
+        /// Decompressed bytes until the damage was found. They count towards the byte
+        /// limit, so that many damaged entries cannot keep the reader busy.
+        bytes_read: usize,
+    },
+    /// A limit was reached or the archive itself cannot be read.
+    Fatal(StoreError),
+}
+
+impl EntryError {
+    fn damaged(reason: &str) -> Self {
+        Self::Damaged {
+            reason: reason.to_owned(),
+            bytes_read: 0,
+        }
+    }
+
+    /// Tells invalid data in the archive from a failure of the disk.
+    fn from_read(err: std::io::Error, reason: &str, bytes_read: usize) -> Self {
+        match err.kind() {
+            ErrorKind::InvalidData | ErrorKind::InvalidInput | ErrorKind::UnexpectedEof => {
+                Self::Damaged {
+                    reason: reason.to_owned(),
+                    bytes_read,
+                }
+            }
+            _ => Self::Fatal(err.into()),
+        }
+    }
+}
+
+impl From<StoreError> for EntryError {
+    fn from(err: StoreError) -> Self {
+        Self::Fatal(err)
+    }
 }
 
 pub(super) struct ZipReader<R> {
@@ -81,6 +122,18 @@ impl<R: Read + Seek> ZipReader<R> {
             });
             rest = &rest[record_len..];
         }
+        // ZIP64 marks sizes that it stores elsewhere with the highest value, so this check
+        // has to come before anything that adds the sizes up.
+        if entries.iter().any(|entry| {
+            [
+                entry.compressed_size,
+                entry.uncompressed_size,
+                entry.local_header_offset,
+            ]
+            .contains(&u32::MAX)
+        }) {
+            return Err(zip64_unsupported());
+        }
         // Entries never share data in a real archive. In a crafted one, thousands of them
         // can point at the same data and keep the reader busy without producing output.
         let compressed: u64 = entries.iter().map(|e| u64::from(e.compressed_size)).sum();
@@ -95,38 +148,32 @@ impl<R: Read + Seek> ZipReader<R> {
         &mut self,
         entry: &ZipEntry,
         max_bytes: usize,
-    ) -> StoreResult<Vec<u8>> {
+    ) -> Result<Vec<u8>, EntryError> {
         if entry.flags & FLAG_ENCRYPTED != 0 {
-            return Err(malformed("encrypted entries are not supported"));
-        }
-        if [
-            entry.compressed_size,
-            entry.uncompressed_size,
-            entry.local_header_offset,
-        ]
-        .contains(&u32::MAX)
-        {
-            return Err(zip64_unsupported());
+            return Err(EntryError::damaged("encrypted entries are not supported"));
         }
         let expected_len = entry.uncompressed_size as usize;
         if expected_len > max_bytes {
-            return Err(StoreError::Import(format!(
+            return Err(EntryError::Fatal(StoreError::Import(format!(
                 "decompressed zip content exceeds maximum allowed limit ({max_bytes} bytes left)"
-            )));
+            ))));
         }
 
         self.reader
-            .seek(SeekFrom::Start(u64::from(entry.local_header_offset)))?;
+            .seek(SeekFrom::Start(u64::from(entry.local_header_offset)))
+            .map_err(StoreError::from)?;
         let mut header = [0u8; LOCAL_HEADER_BYTES];
         self.reader
             .read_exact(&mut header)
-            .map_err(|_| malformed("truncated entry header"))?;
+            .map_err(|err| EntryError::from_read(err, "truncated entry header", 0))?;
         if !header.starts_with(LOCAL_HEADER_SIGNATURE) {
-            return Err(malformed("invalid entry header"));
+            return Err(EntryError::damaged("invalid entry header"));
         }
         // Name and extra field lengths can differ from the central directory copy.
         let skip = i64::from(u16_at(&header, 26)) + i64::from(u16_at(&header, 28));
-        self.reader.seek(SeekFrom::Current(skip))?;
+        self.reader
+            .seek(SeekFrom::Current(skip))
+            .map_err(StoreError::from)?;
 
         let compressed = self.reader.by_ref().take(u64::from(entry.compressed_size));
         // The declared size is untrusted, so stop one byte past it instead of
@@ -139,17 +186,20 @@ impl<R: Read + Seek> ZipReader<R> {
                 .take(read_limit)
                 .read_to_end(&mut out),
             other => {
-                return Err(malformed(&format!(
+                return Err(EntryError::damaged(&format!(
                     "unsupported compression method {other}"
                 )));
             }
         };
-        result.map_err(|_| malformed("corrupt entry data"))?;
+        result.map_err(|err| EntryError::from_read(err, "corrupt entry data", out.len()))?;
 
         let mut crc = Crc::new();
         crc.update(&out);
         if out.len() != expected_len || crc.sum() != entry.crc32 {
-            return Err(malformed("entry data does not match its size or checksum"));
+            return Err(EntryError::Damaged {
+                reason: "its data does not match its size or checksum".to_owned(),
+                bytes_read: out.len(),
+            });
         }
         Ok(out)
     }

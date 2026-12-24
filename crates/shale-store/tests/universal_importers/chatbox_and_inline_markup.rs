@@ -476,7 +476,17 @@ fn zip_import_caps_entry_count_and_decompressed_size() {
         declared_size: Some(10),
         ..Member::new("sessions/s1.jsonl", bomb)
     }]);
-    assert!(zip_error(&lying, limited()).contains("does not match its size"));
+    let report = mem_store().import_auto(&lying, limited()).unwrap();
+    assert_eq!((report.conversations_imported, report.skipped), (0, 1));
+    assert!(report.warnings[0].contains("does not match its size"));
+
+    // Damaged entries count towards the limit too.
+    let damaged = |name: &str| Member {
+        corrupt_crc: true,
+        ..Member::new(name, vec![b' '; 40 * 1024])
+    };
+    let several = build_zip(&[damaged("sessions/a.jsonl"), damaged("sessions/b.jsonl")]);
+    assert!(zip_error(&several, limited()).contains("maximum allowed limit"));
 
     // The limit covers all sessions together, not each one.
     let half = vec![b' '; 40 * 1024];
@@ -495,9 +505,10 @@ fn zip_import_rejects_damaged_and_unrelated_archives() {
     }
     let corrupt = build_zip(&[Member {
         corrupt_crc: true,
-        ..Member::new("sessions/s1.jsonl", v3_session_jsonl())
+        ..Member::new("backup-v1.json", v1_export().to_string())
     }]);
-    assert!(zip_error(&corrupt, ImportOptions::default()).contains("checksum"));
+    let error = zip_error(&corrupt, ImportOptions::default());
+    assert!(error.contains("\"backup-v1.json\": its data"), "{error}");
 
     let unrelated = build_zip(&[Member::new("conversations.json", "[]")]);
     let error = zip_error(&unrelated, ImportOptions::default());
@@ -899,4 +910,133 @@ fn many_messages_below_a_long_chain_of_empty_ones_import_quickly() {
     }]);
     let report = import(&mem_store(), &payload);
     assert_eq!(report.messages_imported, COUNT as u64);
+}
+
+/// Offsets of the central directory headers.
+fn directory_headers(archive: &[u8]) -> Vec<usize> {
+    (0..archive.len() - 4)
+        .filter(|&at| archive[at..].starts_with(b"PK\x01\x02"))
+        .collect()
+}
+
+#[test]
+fn zip64_archives_are_refused_with_a_clear_message() {
+    let archive = build_zip(&[Member::new("sessions/s1.jsonl", v3_session_jsonl())]);
+    let header = directory_headers(&archive)[0];
+    // Compressed size, uncompressed size, and offset of the entry.
+    for field in [20, 24, 42] {
+        let mut zip64 = archive.clone();
+        zip64[header + field..header + field + 4].fill(0xFF);
+        let error = zip_error(&zip64, ImportOptions::default());
+        assert!(error.contains("ZIP64 is not supported"), "{field}: {error}");
+    }
+}
+
+#[test]
+fn damaged_zip_entries_are_named_and_the_others_imported() {
+    let session = |name: &str| Member::new(name, v3_session_jsonl());
+    let mut archive = build_zip(&[
+        Member {
+            corrupt_crc: true,
+            ..session("sessions/checksum.jsonl")
+        },
+        session("sessions/encrypted.jsonl"),
+        session("sessions/method.jsonl"),
+        session("sessions/s1.jsonl"),
+    ]);
+    let headers = directory_headers(&archive);
+    archive[headers[1] + 8] |= 1;
+    archive[headers[2] + 10] = 99;
+
+    let store = mem_store();
+    let report = store
+        .import_auto(&archive, ImportOptions::default())
+        .unwrap();
+    assert_forked_chat(&store, &report);
+    assert_eq!(report.skipped, 3);
+    assert_eq!(report.warnings.len(), 3, "{:?}", report.warnings);
+    for expected in [
+        "\"checksum\": its data does not match its size or checksum",
+        "\"encrypted\": encrypted entries are not supported",
+        "\"method\": unsupported compression method 99",
+    ] {
+        assert!(
+            report.warnings.iter().any(|w| w.contains(expected)),
+            "{expected}: {:?}",
+            report.warnings
+        );
+    }
+}
+
+#[test]
+fn chatbox_v3_rows_that_are_not_recognized_are_counted() {
+    let unknown = [
+        json!({ "id": "m9", "threadId": "t", "parentId": "m8", "siblingOrder": 0, "content": "hello" }),
+        json!({ "rowType": "summary", "threadId": "t", "text": "short" }),
+        json!({ "id": "m9", "parentId": "m8", "content": "hello" }),
+        json!({ "id": "m9", "threadId": "t", "body": { "role": "user", "content": "hello" } }),
+        // The same in other places: a thread order, a known type, a second head row.
+        json!({ "id": "m9", "threadId": "t", "threadOrder": 0, "body": { "role": "user" } }),
+        json!({ "id": "m9", "threadId": "t", "threadOrder": 0, "words": "hello" }),
+        json!({ "type": "thread", "name": "Thread without an ID" }),
+        json!({ "type": "thread", "id": "t", "items": [message("m9", "user", "hello")] }),
+        json!({ "id": "m9", "thread": { "id": "t" }, "content": "hello" }),
+        json!({ "id": "m9", "parentId": "m8", "thread": { "id": "t" } }),
+        json!({ "type": "session", "id": "other", "name": "Second head" }),
+        json!({ "id": "other", "name": "Second head" }),
+        json!({ "id": "m9", "message": "hello" }),
+    ];
+    let head = json!({ "id": "s1", "name": "Trip plan" });
+    for record in &unknown {
+        let text = rows(&[head.clone(), message("u1", "user", "Hi"), record.clone()]);
+        let (store, report) = import_sessions(&[("sessions/s1.jsonl", text)]);
+        let tree = only_tree(&store);
+        assert_eq!(tree.conversation().title, "Trip plan", "{record}");
+        assert_eq!(active_texts(&tree), ["Hi"], "{record}");
+        assert_eq!(report.warnings.len(), 1, "{record}: {:?}", report.warnings);
+        assert!(
+            report.warnings[0].contains("\"Trip plan\": 1 record(s) of an unknown type"),
+            "{record}: {:?}",
+            report.warnings
+        );
+    }
+
+    // A chat without any known message is skipped, and the warnings say which one.
+    let mut records = vec![head.clone()];
+    records.extend(unknown.clone());
+    for (records, counted) in [(records, Some(unknown.len())), (vec![head], None)] {
+        let (store, report) = import_sessions(&[("sessions/s1.jsonl", rows(&records))]);
+        assert!(store.list_conversations().unwrap().is_empty());
+        assert_eq!(report.skipped, 1);
+        let name = "skipped Chatbox conversation \"Trip plan\" (id s1): ";
+        assert!(
+            report.warnings.iter().all(|w| w.starts_with(name)),
+            "{:?}",
+            report.warnings
+        );
+        let mut expected = vec!["it has no visible messages".to_owned()];
+        expected.extend(counted.map(|n| format!("{n} record(s) of an unknown type")));
+        for expected in expected {
+            assert!(
+                report.warnings.iter().any(|w| w.contains(&expected)),
+                "{expected}: {:?}",
+                report.warnings
+            );
+        }
+    }
+}
+
+#[test]
+fn chatbox_v3_messages_with_their_text_in_an_unknown_field_are_counted() {
+    let (store, report) = import_sessions(&[(
+        "sessions/s1.jsonl",
+        rows(&[
+            json!({ "id": "s1", "name": "Trip plan" }),
+            message("u1", "user", "Hi"),
+            json!({ "id": "a1", "role": "assistant", "body": { "text": "Hello" } }),
+        ]),
+    )]);
+    assert_eq!(active_texts(&only_tree(&store)), ["Hi"]);
+    assert_eq!(report.warnings.len(), 1, "{:?}", report.warnings);
+    assert!(report.warnings[0].contains("1 message(s) skipped, because their text"));
 }

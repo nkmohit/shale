@@ -23,6 +23,7 @@ struct GraphConversationInput {
 pub(super) fn materialize_conversation(
     format: ImportSourceFormat,
     parsed: ParsedConversation,
+    exported_name: &str,
     report: &mut ImportReport,
 ) -> Option<ConversationTree> {
     let keep_blank = matches!(parsed.body, ParsedBody::DelimitedLinear(_));
@@ -40,7 +41,7 @@ pub(super) fn materialize_conversation(
                 .filter(|m| keep_blank || !m.content.trim().is_empty())
                 .collect();
             if visible.is_empty() {
-                report.push_warning("skipped conversation with no visible messages");
+                report.push_warning(no_visible_messages(format, exported_name));
                 return None;
             }
 
@@ -144,14 +145,20 @@ pub(super) fn materialize_conversation(
                 nodes,
                 active_leaf_source_id,
             },
+            exported_name,
             report,
         ),
     }
 }
 
+fn no_visible_messages(format: ImportSourceFormat, exported_name: &str) -> String {
+    format!("skipped {format} conversation {exported_name}: it has no visible messages")
+}
+
 fn materialize_graph_conversation(
     format: ImportSourceFormat,
     input: GraphConversationInput,
+    exported_name: &str,
     report: &mut ImportReport,
 ) -> Option<ConversationTree> {
     let GraphConversationInput {
@@ -188,7 +195,7 @@ fn materialize_graph_conversation(
         .collect();
 
     if kept_keys.is_empty() {
-        report.push_warning("skipped conversation with no visible messages");
+        report.push_warning(no_visible_messages(format, exported_name));
         return None;
     }
 
