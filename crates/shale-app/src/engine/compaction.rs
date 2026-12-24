@@ -590,10 +590,15 @@ async fn run_branch_compaction(
 
     // An offline summary would hide that the chosen model was never asked.
     let provider_id = match state
-        .choose_provider(req.provider_id, req.provider, req.params.local_only)
+        .choose_chat_provider(
+            conversation_id,
+            req.provider_id,
+            req.provider,
+            req.params.local_only,
+        )
         .await
     {
-        Ok(id) => id,
+        Ok((id, _)) => id,
         Err(reason) => {
             run.fail(CompactionFailure::with_notice(
                 NotificationLevel::Warning,
@@ -631,6 +636,7 @@ async fn run_branch_compaction(
         CompletionRequest {
             source: UsageSource::Compaction,
             provider_id,
+            client: None,
             provider: req.provider,
             model_id: req.model_id,
             prompt: compaction_prompt,

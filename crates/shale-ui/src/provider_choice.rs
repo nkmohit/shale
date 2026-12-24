@@ -16,7 +16,7 @@ use crate::state::ShaleUiState;
 /// Returns whether two endpoint URLs reach the same server.
 ///
 /// `localhost` and `127.0.0.1` are the same machine, and a trailing `/v1` names the same server.
-fn is_same_endpoint(a: &str, b: &str) -> bool {
+pub(crate) fn is_same_endpoint(a: &str, b: &str) -> bool {
     normalize_endpoint_url(a) == normalize_endpoint_url(b)
 }
 
@@ -380,15 +380,26 @@ impl ShaleUiState {
 
     /// [`Self::request_provider_id`] for the model selected in Chat.
     ///
+    /// Like the engine, also holds back an open chat that ran locally if its card is hosted now
+    /// and the user has not picked it for this chat.
+    ///
     /// # Errors
     /// Returns [`ProviderChoiceError`] if the user has to choose.
     pub fn active_request_provider_id(&self) -> Result<Option<ProviderId>, ProviderChoiceError> {
-        self.card_for_request(
+        let provider_id = self.card_for_request(
             self.active_provider_id,
             self.active_provider,
             &self.active_model_id,
             self.model_params.local_only,
-        )
+        )?;
+        let card = self.providers.iter().find(|c| Some(c.id) == provider_id);
+        if self.active_tree.is_some()
+            && let Some(card) = card
+            && !self.active_binding().may_continue_on(card)
+        {
+            return Err(ProviderChoiceError::WouldLeaveDevice(card.kind));
+        }
+        Ok(provider_id)
     }
 
     /// [`Self::request_provider_id`] for the model selected in Quick Ask.

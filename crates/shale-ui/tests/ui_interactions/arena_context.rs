@@ -36,6 +36,8 @@ fn chat_state() -> shale_ui::ShaleUiState {
         arena_target(ProviderKind::OpenAi, "gpt-4o"),
     ];
     state.arena_slots_customized = true;
+    // Both slots need a key, or Run is disabled.
+    state.configured_keys = vec![ProviderKind::Anthropic, ProviderKind::OpenAi];
     state
 }
 

@@ -4164,10 +4164,14 @@ async fn background_auto_title_keeps_user_titles_when_tree_is_not_cached() {
             }
         })
         .await;
+        let answered_by = state
+            .resolve_provider_client(None, ProviderKind::OpenAiCompatible, false)
+            .await
+            .expect("client");
         maybe_spawn_background_auto_title(
             Arc::clone(&state),
             conversation_id,
-            None,
+            answered_by,
             ProviderKind::OpenAiCompatible,
             "mock-model".into(),
             (&prompt, &answer),
@@ -4336,11 +4340,15 @@ async fn background_title_of_a_deleted_chat_does_not_rename_its_imported_copy() 
     state.store.save_tree(&tree).expect("save");
 
     let title_request = capture_next_chat_request(&state).await;
+    let answered_by = state
+        .resolve_provider_client(None, ProviderKind::OpenAiCompatible, false)
+        .await
+        .expect("client");
     let start_title_task = |id: ConversationId, prompt: &Message, answer: &Message| {
         maybe_spawn_background_auto_title(
             Arc::clone(&state),
             id,
-            None,
+            answered_by.clone(),
             ProviderKind::OpenAiCompatible,
             "mock-model".into(),
             (prompt, answer),

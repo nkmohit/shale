@@ -59,6 +59,7 @@ mod over_budget;
 mod overlays;
 mod preset_routing;
 mod provider_choice;
+mod provider_setup;
 mod quick_ask;
 mod quick_ask_models;
 mod settings;

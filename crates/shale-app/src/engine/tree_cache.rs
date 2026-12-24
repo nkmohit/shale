@@ -5,8 +5,8 @@ use chrono::{DateTime, Utc};
 use serde_json::Value;
 use shale_core::{
     AttachmentKind, Conversation, ConversationId, ConversationTree, CoreEvent, FolderId,
-    KnowledgeCitation, LOCAL_PRIVATE_PRESET_ID, Message, MessageId, MessageStatus, PresetId,
-    TextOrigin, ToolCallRecord,
+    KnowledgeCitation, LOCAL_PRIVATE_PRESET_ID, Message, MessageId, MessageStatus, ModelBinding,
+    PresetId, TextOrigin, ToolCallRecord,
 };
 
 use super::*;
@@ -724,6 +724,16 @@ impl EngineState {
         if let Some(hook) = hook {
             hook();
         }
+    }
+
+    /// Returns the model that a cached chat continues with, or `None` if it is not cached.
+    pub(super) fn cached_bound_model(
+        &self,
+        conversation_id: ConversationId,
+    ) -> Option<Option<ModelBinding>> {
+        let cache = self.tree_cache.lock().ok()?;
+        let entry = cache.entries.get(&conversation_id)?;
+        Some(entry.tree.bound_model())
     }
 
     pub(super) fn cached_tree_clone(

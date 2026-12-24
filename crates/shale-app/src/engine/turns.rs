@@ -3,8 +3,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use shale_core::{
     Attachment, AutoTitleMode, Conversation, ConversationId, ConversationTree, CoreEvent,
-    FALLBACK_CONVERSATION_TITLE, Message, MessageId, MessageStatus, ModelBinding, ModelParams,
-    NotificationLevel, ProviderId, ProviderKind, ReturnedPromptSource, StopReason, TokenUsage,
+    EndpointClass, FALLBACK_CONVERSATION_TITLE, Message, MessageId, MessageStatus, ModelBinding,
+    ModelParams, NotificationLevel, ProviderId, ProviderKind, ReturnedPromptSource, StopReason,
+    TokenUsage,
 };
 use shale_providers::FinishReason;
 use tokio::sync::Mutex as AsyncMutex;
@@ -13,7 +14,6 @@ use super::assistant_stream::{AssistantStreamParams, spawn_assistant_stream};
 use super::conversations::handle_select_conversation;
 use super::image_metadata::clean_message_images;
 use super::images::fit_new_attachments;
-use super::providers::complete_binding;
 use super::resume::{RunUsage, TurnProgress};
 use super::titles::derive_conversation_title;
 use super::tool_scope::PendingToolScope;
@@ -60,48 +60,70 @@ pub(super) struct RegenerateParams {
     pub(super) tool_scope: PendingToolScope,
 }
 
+impl EngineState {
+    /// Returns the card of a turn and the class of its address, for the record on the chat.
+    ///
+    /// The class is missing for a picture. That is one turn with another model, which gets only
+    /// the prompt, so the chat goes on with its own model and may have run locally.
+    async fn choose_turn_provider(
+        &self,
+        conversation_id: ConversationId,
+        provider_id: Option<ProviderId>,
+        provider: ProviderKind,
+        model_id: &str,
+        local_only: bool,
+    ) -> Result<(Option<ProviderId>, Option<EndpointClass>), String> {
+        if self.is_image_output_model(provider_id, provider, model_id) {
+            let id = self
+                .choose_provider(provider_id, provider, local_only)
+                .await?;
+            return Ok((id, None));
+        }
+        let (id, endpoint) = self
+            .choose_chat_provider(conversation_id, provider_id, provider, local_only)
+            .await?;
+        Ok((id, Some(endpoint)))
+    }
+}
+
 /// Records the model and parameters of a turn on its conversation, so reopening the chat
 /// continues with them. Writes only when they changed.
 ///
-/// `provider_id` is the card that [`EngineState::choose_provider`] accepted for this turn. For
-/// the model the chat already has, the stored endpoint class stays, even if the address of the
-/// card was edited since: only a new choice by the user may turn a local chat into a hosted one.
+/// `provider_id` and `endpoint` are the card that [`EngineState::choose_chat_provider`] accepted
+/// for this turn and the class of its address. A turn on a local address marks the chat as local,
+/// also if the model stays the same and only the address of its card was edited. A turn never
+/// takes that mark away: only a new choice by the user may turn a local chat into a hosted one.
 fn bind_turn_selection(
     store: &Store,
     tree: &mut ConversationTree,
     provider_id: Option<ProviderId>,
+    endpoint: EndpointClass,
     provider: ProviderKind,
     model_id: &str,
     params: ModelParams,
 ) -> shale_store::StoreResult<()> {
     let conversation = tree.conversation_mut();
-    let previous = conversation
-        .model_binding
-        .as_ref()
-        .filter(|bound| bound.provider == provider && bound.model_id == model_id);
-    let model = match previous {
-        Some(bound) if bound.provider_id == provider_id && bound.endpoint.is_some() => {
-            bound.clone()
-        }
-        _ => complete_binding(
-            store,
-            ModelBinding {
-                provider_id,
-                provider,
-                model_id: model_id.to_owned(),
-                endpoint: None,
-                scanned_url: None,
-                // The same choice, now linked to its card.
-                chosen_by_user: previous.is_some_and(|bound| {
-                    bound.chosen_by_user
-                        && (bound.provider_id == provider_id || !bound.names_a_card())
-                }),
-            },
-        )?,
+    let bound = conversation.model_binding.as_ref();
+    let was_local = bound.is_some_and(|bound| bound.endpoint == Some(EndpointClass::Local));
+    let model = ModelBinding {
+        provider_id,
+        provider,
+        model_id: model_id.to_owned(),
+        endpoint: Some(if was_local {
+            EndpointClass::Local
+        } else {
+            endpoint
+        }),
+        scanned_url: None,
+        // Still the choice of the user if it is the same model, now linked to its card.
+        chosen_by_user: bound.is_some_and(|bound| {
+            bound.chosen_by_user
+                && bound.provider == provider
+                && bound.model_id == model_id
+                && (bound.provider_id == provider_id || !bound.names_a_card())
+        }),
     };
-    if conversation.model_binding.as_ref() == Some(&model)
-        && conversation.model_params.as_ref() == Some(&params)
-    {
+    if bound == Some(&model) && conversation.model_params.as_ref() == Some(&params) {
         return Ok(());
     }
     store.set_conversation_selection(conversation.id, conversation.preset_id, &model, &params)?;
@@ -124,11 +146,17 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
         use_knowledge,
         tool_scope,
     } = req;
-    let provider_id = match state
-        .choose_provider(provider_id, provider, params.local_only)
+    let (provider_id, endpoint) = match state
+        .choose_turn_provider(
+            conversation_id,
+            provider_id,
+            provider,
+            &model_id,
+            params.local_only,
+        )
         .await
     {
-        Ok(id) => id,
+        Ok(chosen) => chosen,
         Err(reason) => {
             state.emit(CoreEvent::PromptReturned {
                 source: ReturnedPromptSource::Chat {
@@ -158,8 +186,6 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
     let model_clone = model_id.clone();
     let bound_model_id = model_id.clone();
     let params_clone = params.clone();
-    // A picture is one turn with another model. The chat goes on with its own.
-    let binds_model = !state.is_image_output_model(provider_id, provider, &model_id);
     let auto_title_enabled = state.current_preferences().auto_title_mode != AutoTitleMode::Off
         && !state.is_manually_renamed(conversation_id);
 
@@ -209,11 +235,12 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
         let assistant_msg = tree.insert_new_message(assistant_msg)?;
         tree.conversation_mut().updated_at = store.insert_message(&assistant_msg)?;
         store.set_active_leaf(conversation_id, Some(assistant_msg.id))?;
-        if binds_model {
+        if let Some(endpoint) = endpoint {
             bind_turn_selection(
                 &store,
                 &mut tree,
                 provider_id,
+                endpoint,
                 provider,
                 &bound_model_id,
                 params_clone,
@@ -314,11 +341,17 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
         use_knowledge,
         tool_scope,
     } = req;
-    let provider_id = match state
-        .choose_provider(provider_id, provider, params.local_only)
+    let (provider_id, endpoint) = match state
+        .choose_turn_provider(
+            conversation_id,
+            provider_id,
+            provider,
+            &model_id,
+            params.local_only,
+        )
         .await
     {
-        Ok(id) => id,
+        Ok(chosen) => chosen,
         Err(reason) => {
             // The window already shows the edited branch. Show the stored chat again before
             // the returned prompt resumes the edit in it.
@@ -350,8 +383,6 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
     let model_clone = model_id.clone();
     let bound_model_id = model_id.clone();
     let params_clone = params.clone();
-    // A picture is one turn with another model. The chat goes on with its own.
-    let binds_model = !state.is_image_output_model(provider_id, provider, &model_id);
 
     let prep = tokio::task::spawn_blocking(move || {
         let omitted_images = clean_message_images(&mut new_content, &mut attachments);
@@ -379,11 +410,12 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
         let assistant_msg = tree.insert_new_message(assistant_msg)?;
         tree.conversation_mut().updated_at = store.insert_message(&assistant_msg)?;
         store.set_active_leaf(conversation_id, Some(assistant_msg.id))?;
-        if binds_model {
+        if let Some(endpoint) = endpoint {
             bind_turn_selection(
                 &store,
                 &mut tree,
                 provider_id,
+                endpoint,
                 provider,
                 &bound_model_id,
                 params_clone,
@@ -478,11 +510,17 @@ pub(super) async fn handle_regenerate(state: &Arc<EngineState>, req: RegenerateP
         );
         return;
     }
-    let provider_id = match state
-        .choose_provider(provider_id, provider, params.local_only)
+    let (provider_id, endpoint) = match state
+        .choose_turn_provider(
+            conversation_id,
+            provider_id,
+            provider,
+            &model_id,
+            params.local_only,
+        )
         .await
     {
-        Ok(id) => id,
+        Ok(chosen) => chosen,
         Err(reason) => {
             state.ask_for_provider(format!("{model_id}: {reason}"));
             return;
@@ -503,8 +541,6 @@ pub(super) async fn handle_regenerate(state: &Arc<EngineState>, req: RegenerateP
     let model_clone = model_id.clone();
     let bound_model_id = model_id.clone();
     let params_clone = params.clone();
-    // A picture is one turn with another model. The chat goes on with its own.
-    let binds_model = !state.is_image_output_model(provider_id, provider, &model_id);
 
     let prep = tokio::task::spawn_blocking(move || {
         let mut tree = match cached {
@@ -535,11 +571,12 @@ pub(super) async fn handle_regenerate(state: &Arc<EngineState>, req: RegenerateP
         let assistant_msg = tree.insert_new_message(assistant_msg)?;
         tree.conversation_mut().updated_at = store.insert_message(&assistant_msg)?;
         store.set_active_leaf(conversation_id, Some(assistant_msg.id))?;
-        if binds_model {
+        if let Some(endpoint) = endpoint {
             bind_turn_selection(
                 &store,
                 &mut tree,
                 provider_id,
+                endpoint,
                 provider,
                 &bound_model_id,
                 params_clone,

@@ -52,7 +52,7 @@ pub(super) fn mount_loading_window(
     mount_state(cx, state, size(px(1440.), px(900.)))
 }
 
-fn mount_state(
+pub(super) fn mount_state(
     cx: &mut TestAppContext,
     state: shale_ui::ShaleUiState,
     window_size: gpui_kit::Size<gpui_kit::Pixels>,

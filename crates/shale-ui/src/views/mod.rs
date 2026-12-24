@@ -26,8 +26,7 @@ mod local_models;
 mod mcp_context;
 pub(crate) mod model_markdown;
 pub mod overlays;
-#[cfg(any(target_os = "linux", target_os = "freebsd", test))]
-mod primary_selection;
+mod provider_setup;
 pub(crate) mod quick_ask;
 #[cfg(test)]
 mod redraw_tests;
@@ -354,6 +353,9 @@ pub struct ShaleRootView {
     pub(crate) artifact_code_layout_cache: RefCell<artifact_pane::ArtifactCodeLayoutCache>,
     pub(crate) scroller: Entity<MessageScrollerState>,
     pub(crate) arena_scroll_handles: Vec<ScrollHandle>,
+    pub(crate) settings_scroll_handle: ScrollHandle,
+    /// Provider card that Settings should scroll to once it has been laid out.
+    pub(crate) pending_provider_reveal: Option<ProviderId>,
     pub(crate) arena_track_scroll_handle: ScrollHandle,
     arena_last_offsets: Vec<f32>,
     /// Focus seen by the last Arena render, used to notice when the keyboard moves it.
@@ -1024,6 +1026,8 @@ impl ShaleRootView {
             artifact_code_layout_cache: RefCell::default(),
             scroller,
             arena_scroll_handles,
+            settings_scroll_handle: ScrollHandle::new(),
+            pending_provider_reveal: None,
             arena_track_scroll_handle,
             arena_last_offsets,
             arena_last_focused: RefCell::default(),
@@ -2128,6 +2132,11 @@ impl ShaleRootView {
     /// Switches the active workspace mode (`Chat`, `Arena`, `Settings`).
     pub fn set_mode(&mut self, mode: AppMode, window: &mut Window, cx: &mut Context<Self>) {
         let was_arena = self.state.mode == AppMode::Arena;
+        // Settings always opens at the top; a provider deep link scrolls on from there.
+        if mode == AppMode::Settings && self.state.mode != AppMode::Settings {
+            self.settings_scroll_handle.set_offset(Default::default());
+        }
+        self.pending_provider_reveal = None;
         self.close_quick_ask_state(cx);
         self.state.mode = mode;
         self.state.recording_global_shortcut = false;
@@ -5886,12 +5895,16 @@ impl ShaleRootView {
             self.ask_for_provider(message, cx);
             return Err(ProviderChoiceError::StillLoading);
         }
-        let choice = self.state.card_for_request(
-            model.provider_id,
-            model.provider,
-            &model.model_id,
-            self.state.model_params.local_only,
-        );
+        let choice = if *model == self.state.window_model() {
+            self.state.active_request_provider_id()
+        } else {
+            self.state.card_for_request(
+                model.provider_id,
+                model.provider,
+                &model.model_id,
+                self.state.model_params.local_only,
+            )
+        };
         if let Err(err) = choice {
             self.ask_for_provider(format!("{}: {err}", model.model_id), cx);
         }
@@ -8280,6 +8293,9 @@ impl ShaleRootView {
         if let Some(command) = self.state.bind_conversation_for_turn() {
             self.emit_command(command);
         }
+        if self.state.take_unsaved_stand_in() {
+            self.persist_preferences();
+        }
         self.state.submitted_chat_prompt = Some(SubmittedPrompt {
             conversation_id: self.state.active_tree.as_ref().map(|t| t.conversation().id),
             editing_message_id: self.state.editing_message_id,
@@ -8676,7 +8692,9 @@ impl ShaleRootView {
             return;
         }
         let mut targets: Vec<ArenaTarget> = self.state.resolved_arena_targets();
-        if targets.is_empty() {
+        // Keyboard submits bypass the disabled Run button. Keep the prompt: the notice above it
+        // already says which provider needs attention.
+        if targets.is_empty() || !self.state.unready_arena_targets().is_empty() {
             return;
         }
         // An unclear column holds back only itself. The engine shows the reason in that column.

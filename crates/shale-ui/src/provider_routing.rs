@@ -42,6 +42,9 @@ pub(crate) enum CardSource {
     MismatchedId,
     /// The card is gone, but another one of Ollama or LM Studio at a local address fits.
     LocalRuntime,
+    /// The untouched default of a new installation gave way to a provider that can answer, see
+    /// [`crate::fallback`]. Nobody has chosen a card before.
+    StandIn,
 }
 
 /// Returns whether a preset that names only the kind may use `config`. A preset for a local
@@ -177,6 +180,11 @@ impl ShaleUiState {
                 self.active_model_was_picked = source != CardSource::AppliedPreset;
                 self.provider_id_before_repair = None;
                 self.preset_with_open_answer = None;
+            }
+            CardSource::StandIn => {
+                self.active_provider_id_is_exact = true;
+                self.active_model_was_picked = false;
+                self.provider_id_before_repair = None;
             }
             CardSource::AnsweredInPreset | CardSource::MismatchedId | CardSource::LocalRuntime => {
                 self.provider_id_before_repair.get_or_insert(previous_id);
@@ -1287,15 +1295,15 @@ mod tests {
             }
         }
 
-        // Saved without an ID by an earlier version. A server on this computer is kept, and the
-        // default of a new installation gives way to the provider that has a key.
+        // Saved without an ID by an earlier version. That was a choice too. Only the untouched
+        // default of a new installation gives way, see `crate::fallback`.
         let mut state = state_with(&[]);
         state.active_provider = ProviderKind::OpenAi;
         state.active_model_id = "qwen".into();
         load(&mut state, &on_this_computer);
         assert_eq!(state.quick_ask.provider, ProviderKind::OpenAi);
         load(&mut state, &openai);
-        assert_eq!(state.quick_ask.provider_id, Some(claude.id));
+        assert_eq!(state.quick_ask.provider, ProviderKind::OpenAi);
     }
 
     /// The built-in OpenAI provider and a server on this computer imported as "OpenAI".
@@ -1435,6 +1443,7 @@ mod tests {
             CardSource::ScannedServer,
             CardSource::MismatchedId,
             CardSource::LocalRuntime,
+            CardSource::StandIn,
         ] {
             let mut state = state_with(&[&hosted, &local, &claude]);
             state.presets = vec![preset.clone()];
@@ -1477,6 +1486,12 @@ mod tests {
                 }
                 CardSource::MismatchedId => {
                     assert!(!update_preset(&mut state, &preset));
+                    None
+                }
+                CardSource::StandIn => {
+                    // Only the untouched default gives way, and a removed card was a choice.
+                    state.configured_provider_ids = vec![claude.id];
+                    state.sync_active_model();
                     None
                 }
                 CardSource::LocalRuntime => {

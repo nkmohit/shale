@@ -10,6 +10,7 @@ use std::ops::Range;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use crate::fallback::{StandIn, is_missing_key_error};
 use crate::selection::{AnswerSource, ChatSelection};
 use chrono::{DateTime, Duration, FixedOffset, Local, TimeZone, Utc};
 use serde_json::json;
@@ -2779,6 +2780,10 @@ pub struct ShaleUiState {
     pub active_scanned_url: Option<String>,
     pub active_provider: ProviderKind,
     pub active_model_id: String,
+    /// Whether Shale chose the default for new chats, see [`crate::fallback`].
+    pub(crate) default_stand_in: StandIn,
+    /// Whether a scan for local servers has reported at least once.
+    pub(crate) local_runtimes_probed: bool,
     pub model_params: ModelParams,
     /// Whether the user picked the active model for this chat, see
     /// [`shale_core::ModelBinding::chosen_by_user`].
@@ -2811,6 +2816,8 @@ pub struct ShaleUiState {
     pub configured_provider_ids: Vec<ProviderId>,
     /// Providers whose key is held in memory only.
     pub session_only_provider_ids: Vec<ProviderId>,
+    /// See [`CoreEvent::ProviderKeysUnreadable`].
+    pub(crate) unreadable_key_provider_ids: Vec<ProviderId>,
     pub discovered_runtimes: Vec<DiscoveredRuntimeSummary>,
     pub local_discovery_in_progress: bool,
     /// Model management on the Ollama and LM Studio cards in Settings.
@@ -3133,6 +3140,8 @@ impl Default for ShaleUiState {
             active_model_chosen: false,
             active_endpoint: None,
             selection_follows_conversation: false,
+            default_stand_in: StandIn::No,
+            local_runtimes_probed: false,
             system_prompt_edited: false,
             unconfirmed_selection: None,
             models: builtin_model_catalog(),
@@ -3144,6 +3153,7 @@ impl Default for ShaleUiState {
             submitted_chat_prompt: None,
             submitted_arena_prompt: None,
             configured_keys: Vec::new(),
+            unreadable_key_provider_ids: Vec::new(),
             configured_provider_ids: Vec::new(),
             session_only_provider_ids: Vec::new(),
             discovered_runtimes: Vec::new(),
@@ -4936,6 +4946,7 @@ impl ShaleUiState {
         if switched_conversation {
             self.restore_conversation_selection();
             self.adopt_selection_of_new_chat(created_here, pending);
+            self.sync_active_model();
             effect.sync_model_params = true;
             let _ = self.enforce_message_citations_cap();
             self.artifact_pane.reset_for_conversation_change();
@@ -6533,7 +6544,7 @@ impl ShaleUiState {
                     self.models.extend(models);
                 }
                 self.refresh_conversation_selection();
-                self.sync_quick_ask_model();
+                self.sync_active_model();
                 self.resolve_refresh_models_toast_on_update(provider_id, provider, model_count);
                 self.sync_default_arena_slots();
             }
@@ -6587,7 +6598,7 @@ impl ShaleUiState {
                     .collect();
                 self.providers = providers;
                 self.close_outdated_model_delete();
-                self.providers_loaded = true;
+                let first_report = !std::mem::replace(&mut self.providers_loaded, true);
                 self.configured_keys = configured_keys;
                 self.configured_provider_ids = configured_provider_ids;
                 self.session_only_provider_ids = session_only_provider_ids;
@@ -6596,8 +6607,12 @@ impl ShaleUiState {
                     self.with_default_selection(Self::repair_active_provider_id);
                 self.adopt_local_promise_of_default();
                 self.refresh_conversation_selection();
-                self.sync_quick_ask_model();
-                self.sync_default_arena_slots();
+                self.sync_active_model();
+                if first_report {
+                    self.reset_default_arena_slots();
+                } else {
+                    self.sync_default_arena_slots();
+                }
                 effect.sync_provider_urls = true;
                 // A price belongs to an address, so a new address can show or hide it. The
                 // preferences often arrive before the real cards. Without a change, the fields
@@ -6607,6 +6622,10 @@ impl ShaleUiState {
                         .get(&card.id)
                         .is_some_and(|shown| *shown != self.provider_price_texts(card))
                 });
+            }
+            CoreEvent::ProviderKeysUnreadable { provider_ids } => {
+                // `ProvidersUpdated` follows and applies it.
+                self.unreadable_key_provider_ids = provider_ids;
             }
             CoreEvent::PresetsUpdated {
                 presets,
@@ -6640,7 +6659,7 @@ impl ShaleUiState {
                 {
                     self.active_preset_id = None;
                 }
-                self.sync_quick_ask_model();
+                self.sync_active_model();
                 self.sync_default_arena_slots();
                 effect.sync_model_params = true;
             }
@@ -6659,6 +6678,7 @@ impl ShaleUiState {
             CoreEvent::PreferencesNotSaved => self.budget_awaiting_confirmation = None,
             CoreEvent::PreferencesLoaded { mut preferences } => {
                 preferences.sanitize();
+                let keeps_stand_in = self.keeps_stand_in_over(&preferences);
                 let stored = preferences.clone();
                 self.send_mode = preferences.send_mode;
                 self.load_theme_choice(&preferences);
@@ -6715,11 +6735,16 @@ impl ShaleUiState {
                     .collect();
                 // Preferences hold the default for new chats. An open chat keeps its own.
                 effect.persist_preferences = self.with_default_selection(|state| {
-                    state.restore_provider_id(&stored);
-                    state.active_scanned_url = stored.active_scanned_url;
-                    state.active_provider = stored.active_provider;
-                    state.active_model_id = stored.active_model_id;
-                    state.link_scanned_selection();
+                    // If a stand-in stays, the stored default is the one that it replaces, and
+                    // only the parameters are news.
+                    if !keeps_stand_in {
+                        state.default_stand_in = StandIn::saved(stored.active_model_is_stand_in);
+                        state.restore_provider_id(&stored);
+                        state.active_scanned_url = stored.active_scanned_url;
+                        state.active_provider = stored.active_provider;
+                        state.active_model_id = stored.active_model_id;
+                        state.link_scanned_selection();
+                    }
                     state.model_params = stored.model_params;
                     state.local_promise_was_adopted = false;
                     state.repair_active_provider_id()
@@ -6727,7 +6752,7 @@ impl ShaleUiState {
                 self.adopt_local_promise_of_default();
                 self.refresh_conversation_selection();
                 effect.sync_model_params = true;
-                self.sync_quick_ask_model();
+                self.sync_active_model();
                 self.sync_default_arena_slots();
                 effect.apply_preferences_theme = true;
                 effect.sync_send_mode = Some(self.send_mode);
@@ -7013,7 +7038,8 @@ impl ShaleUiState {
                     .iter()
                     .any(|r| r.online && r.kind == ProviderKind::Ollama);
                 self.discovered_runtimes = runtimes;
-                self.sync_quick_ask_model();
+                self.local_runtimes_probed = true;
+                self.sync_active_model();
                 self.sync_default_arena_slots();
             }
             CoreEvent::ExternalConfigImported {
@@ -8708,6 +8734,7 @@ impl ShaleUiState {
             active_scanned_url: default_selection.scanned_url,
             active_provider: default_selection.provider,
             active_model_id: default_selection.model_id,
+            active_model_is_stand_in: self.default_stand_in != StandIn::No,
             model_params: default_selection.params,
         };
         prefs.sanitize();
@@ -9163,7 +9190,7 @@ impl ShaleUiState {
                 .quick_ask
                 .error
                 .as_deref()
-                .is_some_and(|e| e.contains("API key is not configured"))
+                .is_some_and(is_missing_key_error)
         {
             self.quick_ask.error = None;
         }
@@ -9272,32 +9299,8 @@ impl ShaleUiState {
     pub fn first_configured_model_selection(
         &self,
     ) -> Option<(Option<ProviderId>, ProviderKind, String)> {
-        for cfg in &self.providers {
-            if !self.is_provider_ready(Some(cfg.id), cfg.kind) {
-                continue;
-            }
-            if let Some(model) = self
-                .models_by_provider_id
-                .get(&cfg.id)
-                .and_then(|list| list.iter().find(|m| !m.supports_image_output))
-            {
-                return Some((Some(cfg.id), cfg.kind, model.id.clone()));
-            }
-            if cfg.kind.is_local()
-                && let Some(model) = self
-                    .online_runtime_of_card(cfg)
-                    .and_then(|r| r.models.iter().find(|m| !m.supports_image_output))
-            {
-                return Some((Some(cfg.id), cfg.kind, model.id.clone()));
-            }
-            if cfg.kind != ProviderKind::OpenAiCompatible
-                && let Some(model) = self
-                    .models
-                    .iter()
-                    .find(|m| m.provider_kind == cfg.kind && !m.supports_image_output)
-            {
-                return Some((Some(cfg.id), cfg.kind, model.id.clone()));
-            }
+        if let Some(selection) = self.first_ready_selection(|_| true) {
+            return Some(selection);
         }
         for &kind in &self.configured_keys {
             if let Some(model) = self
@@ -9313,15 +9316,28 @@ impl ShaleUiState {
     }
 
     /// Resolves the default `(provider_id, provider, model_id)` for Quick Ask:
-    /// prefers the active model when ready, otherwise the first configured/reachable provider,
-    /// and finally falls back to the active model (never hardcoding OpenAI `gpt-4.1-mini`).
+    /// the active model, or the first configured provider if the active model is the untouched
+    /// default of a new installation and its provider is not ready.
     ///
-    /// Another provider stands in only while nobody has chosen one yet, see
-    /// [`Self::must_keep_chat_provider`].
+    /// Quick Ask never replaces a chosen provider with another one, with or without a key. Without
+    /// a key, it says so.
     #[must_use]
     pub fn resolve_quick_ask_default_model(&self) -> (Option<ProviderId>, ProviderKind, String) {
         let active_pid = self.matching_active_provider_id();
-        if self.must_keep_chat_provider() {
+        if self.active_model_id.trim().is_empty() {
+            return self.first_configured_model_selection().unwrap_or((
+                None,
+                self.active_provider,
+                DEFAULT_MODEL_ID.into(),
+            ));
+        }
+        // A provider that was chosen or may be private never gives way, see there.
+        let stand_in = if self.must_keep_chat_provider() {
+            None
+        } else {
+            self.quick_ask_stand_in()
+        };
+        stand_in.unwrap_or_else(|| {
             // Quick Ask shows text only, so an image model gives way to a text model of the same
             // provider, never to another provider.
             let is_text_model = |m: &&ModelInfo| {
@@ -9341,35 +9357,12 @@ impl ShaleUiState {
                 })
                 .flatten()
                 .map(|model| model.id.clone());
-            return (
-                active_pid,
-                self.active_provider,
-                text_model.unwrap_or_else(|| self.active_model_id.clone()),
-            );
-        }
-        if !self.active_model_id.trim().is_empty()
-            // Quick Ask shows text only.
-            && !self.is_image_model(self.active_provider, &self.active_model_id)
-            && self.is_provider_ready(active_pid, self.active_provider)
-        {
-            return (
-                active_pid,
-                self.active_provider,
-                self.active_model_id.clone(),
-            );
-        }
-        if let Some(configured) = self.first_configured_model_selection() {
-            return configured;
-        }
-        if !self.active_model_id.trim().is_empty() {
             (
                 active_pid,
                 self.active_provider,
-                self.active_model_id.clone(),
+                text_model.unwrap_or_else(|| self.active_model_id.clone()),
             )
-        } else {
-            (None, self.active_provider, DEFAULT_MODEL_ID.into())
-        }
+        })
     }
 
     /// Synchronizes Quick Ask's target model to the resolved default unless the user
@@ -9857,6 +9850,22 @@ impl ShaleUiState {
     /// Synchronizes default pre-session Arena slots from configured providers and online local
     /// runtimes unless the user has explicitly customized Arena slots.
     pub fn sync_default_arena_slots(&mut self) {
+        if self.arena_slots_customized || self.arena_session.is_some() {
+            return;
+        }
+        let targets = self.default_arena_targets();
+        // An all-local comparison keeps its prompt private. Do not add a hosted column to it
+        // because a key was added or a server stopped. The user can add one.
+        let gains_hosted_column = !self.arena_slots.is_empty()
+            && self.arena_slots.iter().all(|t| self.is_local_target(t))
+            && !targets.iter().all(|t| self.is_local_target(t));
+        if !(self.providers_loaded && gains_hosted_column) {
+            self.arena_slots = targets;
+        }
+    }
+
+    /// Picks the default Arena slots afresh, for the first time provider keys are known.
+    fn reset_default_arena_slots(&mut self) {
         if !self.arena_slots_customized && self.arena_session.is_none() {
             self.arena_slots = self.default_arena_targets();
         }

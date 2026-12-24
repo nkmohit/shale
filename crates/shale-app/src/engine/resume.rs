@@ -337,10 +337,10 @@ pub(super) async fn handle_continue_reply(state: &Arc<EngineState>, req: Continu
     })) = stored
     {
         provider_id = match state
-            .choose_provider(provider_id, provider, params.local_only)
+            .choose_chat_provider(conversation_id, provider_id, provider, params.local_only)
             .await
         {
-            Ok(id) => id,
+            Ok((id, _)) => id,
             Err(reason) => {
                 state.ask_for_provider(format!("{model_id}: {reason}"));
                 return;

@@ -735,12 +735,21 @@ impl EngineState {
             let mut configured_provider_ids = Vec::new();
             let mut vision = HashMap::new();
             let mut session_only_provider_ids = Vec::new();
+            let mut unreadable_provider_ids = Vec::new();
             for cfg in &providers {
                 let saved = load_saved_vision(&store, cfg);
                 if !saved.is_empty() {
                     vision.insert(cfg.id, saved);
                 }
-                let has_keychain = secrets.has(&cfg.keychain_account).unwrap_or(false);
+                // Asked first: if the keychain answers in between, the key counts as unreadable
+                // until the engine reports the providers again, and never as missing.
+                let may_miss_key = secrets.may_miss_saved_secret(&cfg.keychain_account);
+                let stored_key = secrets.has(&cfg.keychain_account);
+                if let Err(err) = &stored_key {
+                    tracing::warn!(provider_id = %cfg.id, error = %err, "could not read a saved API key");
+                }
+                let is_unreadable = may_miss_key || stored_key.is_err();
+                let has_keychain = stored_key.unwrap_or(false);
                 if secrets.is_session_only(&cfg.keychain_account) {
                     session_only_provider_ids.push(cfg.id);
                 }
@@ -750,6 +759,8 @@ impl EngineState {
                     if !configured_keys.contains(&cfg.kind) {
                         configured_keys.push(cfg.kind);
                     }
+                } else if is_unreadable && cfg.kind.requires_api_key() {
+                    unreadable_provider_ids.push(cfg.id);
                 }
             }
             Ok::<_, shale_store::StoreError>((
@@ -757,6 +768,7 @@ impl EngineState {
                 configured_keys,
                 configured_provider_ids,
                 session_only_provider_ids,
+                unreadable_provider_ids,
                 vision,
             ))
         })
@@ -767,6 +779,7 @@ impl EngineState {
                 configured_keys,
                 configured_provider_ids,
                 session_only_provider_ids,
+                unreadable_provider_ids,
                 vision,
             ))) => {
                 self.session_only_keys_shown
@@ -782,6 +795,9 @@ impl EngineState {
                 }
                 // First, so that a provider is never selectable without its known answers.
                 self.emit(CoreEvent::ModelVisionSupportLoaded { support: vision });
+                self.emit(CoreEvent::ProviderKeysUnreadable {
+                    provider_ids: unreadable_provider_ids,
+                });
                 self.emit(CoreEvent::ProvidersUpdated {
                     providers,
                     configured_keys,
