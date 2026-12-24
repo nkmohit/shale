@@ -5621,6 +5621,128 @@ impl ShaleRootView {
             .child(knowledge_card)
             .child(migration_cards)
             .child(export_card)
+            .child(self.render_database_backup_card(p, cx))
+    }
+
+    /// Backup and restore of the whole database. A restore is confirmed here and happens at
+    /// the next start.
+    fn render_database_backup_card(
+        &self,
+        p: ShalePalette,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        let note = |text: String| {
+            div()
+                .min_w_0()
+                .text_size(px(12.))
+                .text_color(p.muted_foreground)
+                .child(text)
+        };
+        let card = v_flex()
+            .id("settings-database-backup-card")
+            .test_support()
+            .aria_label("Database backup")
+            .w_full()
+            .p(px(16.))
+            .gap(px(10.))
+            .rounded(px(8.))
+            .bg(p.surface)
+            .border_1()
+            .border_color(p.border)
+            .child(
+                div()
+                    .text_size(px(13.5))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(p.foreground)
+                    .child("Database Backup"),
+            )
+            .child(note(
+                "Writes one file with all chats, settings and indexed documents into Downloads. The file is not encrypted: anyone who can open it can read your chats. API keys are not in it."
+                    .to_owned(),
+            ))
+            .child(
+                h_flex()
+                    .gap(px(8.))
+                    .flex_wrap()
+                    .child(
+                        Button::new("database-backup-btn")
+                            .outline()
+                            .small()
+                            .label("Back Up Database")
+                            .on_click(cx.listener(|this, event: &ClickEvent, _, _| {
+                                // The second click of a double click would write a second file.
+                                if event.click_count() <= 1 {
+                                    this.emit_command(AppCommand::BackupDatabase);
+                                }
+                            })),
+                    )
+                    .child(
+                        Button::new("database-restore-btn")
+                            .outline()
+                            .small()
+                            .label("Restore Backup…")
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.prompt_database_restore(cx);
+                            })),
+                    ),
+            );
+
+        if let Some(path) = &self.state.database_restore_candidate {
+            return card
+                .child(note(format!(
+                    "Replace all current chats and settings with {path}? This happens when you quit Shale and start it again. Everything up to then is kept in a file next to the database. Restore only backups that you made yourself: a backup also decides which MCP programs start with Shale and where API keys are sent."
+                )))
+                .child(
+                    h_flex()
+                        .gap(px(8.))
+                        .flex_wrap()
+                        .child(
+                            Button::new("database-restore-confirm-btn")
+                                .danger()
+                                .small()
+                                .label("Restore at Next Start")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(source_path) =
+                                        this.state.database_restore_candidate.take()
+                                    {
+                                        this.emit_command(AppCommand::PrepareDatabaseRestore {
+                                            source_path,
+                                        });
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                        .child(
+                            Button::new("database-restore-dismiss-btn")
+                                .outline()
+                                .small()
+                                .label("Cancel")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.state.database_restore_candidate = None;
+                                    cx.notify();
+                                })),
+                        ),
+                );
+        }
+        if self.state.database_restore_prepared {
+            return card
+                .child(note(
+                    "A backup is ready to be restored. Quit Shale and start it again to finish."
+                        .to_owned(),
+                ))
+                .child(
+                    h_flex().child(
+                        Button::new("database-restore-cancel-btn")
+                            .outline()
+                            .small()
+                            .label("Cancel Restore")
+                            .on_click(cx.listener(|this, _, _, _| {
+                                this.emit_command(AppCommand::CancelDatabaseRestore);
+                            })),
+                    ),
+                );
+        }
+        card
     }
 }
 

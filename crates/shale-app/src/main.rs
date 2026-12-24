@@ -24,15 +24,17 @@ use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 use shale_app::cli::{
-    DatabaseLocationNotice, StartupNotice, database_location_notices, shared_folder_warning,
+    DatabaseLocationNotice, RestoreNotice, StartupNotice, database_location_notices,
+    shared_folder_warning,
 };
 use shale_app::diagnostics::{self, Diagnostics};
 use shale_app::startup::{StartupFailed, StartupResources, prepare_startup, report_startup_error};
 use shale_app::windows_console::attach_parent_console;
 use shale_app::{
     APP_ID, APP_NAME, CliAction, CliConfig, DeferredHotkeyDaemon, EngineConfig, HotkeyEvent,
-    HotkeyRequest, HotkeyRequestSender, ShaleEngine, help_text, parse_args,
-    persisted_quick_ask_shortcut, version_text,
+    HotkeyRequest, HotkeyRequestSender, ShaleEngine, backup_summary, execute_backup_db,
+    execute_restore_db, help_text, parse_args, persisted_quick_ask_shortcut, restore_summary,
+    version_text,
 };
 use shale_core::{AppCommand, ConversationId, CoreEvent, SecretStore};
 use shale_store::Store;
@@ -73,11 +75,43 @@ fn main() -> ExitCode {
             println!("{}", version_text());
             return ExitCode::SUCCESS;
         }
+        // The console is attached only after the work. Closing the terminal would
+        // otherwise end Shale in the middle of a restore.
+        CliAction::BackupDb {
+            db_path,
+            dest_path,
+            existing,
+        } => {
+            let result = execute_backup_db(db_path.as_deref(), &dest_path, existing);
+            return report_command("backup", result.map(|report| backup_summary(&report)));
+        }
+        CliAction::RestoreDb {
+            db_path,
+            source_path,
+        } => {
+            let result = execute_restore_db(db_path.as_deref(), &source_path);
+            return report_command("restore", result.map(|report| restore_summary(&report)));
+        }
         CliAction::Run(cfg) => cfg,
     };
 
     let diagnostics = diagnostics::init();
     run_app(config, &diagnostics)
+}
+
+/// Prints the result of a command that runs without a window.
+fn report_command(name: &str, result: anyhow::Result<String>) -> ExitCode {
+    attach_parent_console();
+    match result {
+        Ok(summary) => {
+            println!("{summary}");
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            eprintln!("{name} failed: {err}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 fn run_app(config: CliConfig, diagnostics: &Diagnostics) -> ExitCode {
@@ -161,6 +195,7 @@ fn init_ui(cx: &mut gpui::App) {
 struct PreparedApp {
     quick_ask: bool,
     startup_notices: Vec<StartupNotice>,
+    restore_notice: Option<RestoreNotice>,
     location_notices: Vec<DatabaseLocationNotice>,
     folder_warning: Option<String>,
     bench_ready_file: Option<PathBuf>,
@@ -197,6 +232,7 @@ impl PreparedApp {
         } = resources;
         let store = opened.store;
         let startup_notices = opened.notices;
+        let restore_notice = opened.restore_notice;
         let location_notices = database_location_notices(&store, &database);
         let folder_warning = shared_folder_warning(&database.path);
 
@@ -274,6 +310,7 @@ impl PreparedApp {
         Ok(Self {
             quick_ask,
             startup_notices,
+            restore_notice,
             location_notices,
             folder_warning,
             bench_ready_file,
@@ -334,6 +371,7 @@ impl PreparedApp {
             PrimaryWindowBridgeConfig {
                 quick_ask: self.quick_ask,
                 startup_notices: self.startup_notices,
+                restore_notice: self.restore_notice,
                 location_notices: self.location_notices,
                 folder_warning: self.folder_warning,
                 bench_ready_file: self.bench_ready_file,

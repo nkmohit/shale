@@ -116,7 +116,7 @@ impl fmt::Display for DamagedDatabaseError {
         if let Some(report) = self.readable_part() {
             return write!(
                 f,
-                "the database at `{path}` is damaged ({}). Shale can recover {} conversations and {} messages, but not everything. {} Nothing was moved or changed. If you continue, Shale starts with the recovered chats and keeps the damaged file in the same folder as `{path}.corrupt.<time>`. Otherwise restore a backup of this file, or launch with `--db <other-path>`",
+                "the database at `{path}` is damaged ({}). Shale can recover {} conversations and {} messages, but not everything. {} Nothing was moved or changed. If you continue, Shale starts with the recovered chats and keeps the damaged file in the same folder as `{path}.corrupt.<time>`. Otherwise restore a backup with `--restore-db <backup>`, or launch with `--db <other-path>`",
                 self.reason,
                 report.conversations,
                 report.messages,
@@ -126,7 +126,7 @@ impl fmt::Display for DamagedDatabaseError {
         }
         write!(
             f,
-            "database at `{}` is damaged ({}) and its chat history could not be recovered. Nothing was moved or changed. Restore a backup of this file, or launch with `--db <other-path>`",
+            "database at `{}` is damaged ({}) and its chat history could not be recovered. Nothing was moved or changed. Restore a backup with `--restore-db <backup>`, or launch with `--db <other-path>`",
             self.path.display(),
             self.reason
         )

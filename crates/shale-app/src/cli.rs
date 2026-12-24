@@ -12,8 +12,10 @@ use shale_store::secrets::{
     IntegrityCheckOutcome, SecretBackendStatus, is_corrupt_store_error, is_locked_store_error,
 };
 use shale_store::{
-    DefaultDatabase, DefaultDatabaseStatus, PreparedDatabase, Store, StoreError, StoreResult,
-    is_windows_network_path, record_former_location_check,
+    BackupReport, DefaultDatabase, DefaultDatabaseStatus, ExistingFile, PendingRestore,
+    PreparedDatabase, RestoreReport, Store, StoreError, StoreResult, backup_database_file,
+    finish_pending_restore, is_windows_network_path, record_former_location_check,
+    restore_database_from_backup,
 };
 
 pub use crate::recovery::{DamagedDatabaseError, DbRecoveryNotice, StartupNotice};
@@ -52,6 +54,20 @@ impl CliConfig {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CliAction {
     Run(CliConfig),
+    BackupDb {
+        /// Optional `--db` override; `None` resolves to [`default_db_path`].
+        db_path: Option<PathBuf>,
+        /// Destination file path for the quiescent SQLite backup.
+        dest_path: PathBuf,
+        /// Whether `--overwrite` allows replacing a file at `dest_path`.
+        existing: ExistingFile,
+    },
+    RestoreDb {
+        /// Optional `--db` override; `None` resolves to [`default_db_path`].
+        db_path: Option<PathBuf>,
+        /// Source backup file path to verify and restore.
+        source_path: PathBuf,
+    },
     PrintHelp,
     PrintVersion,
 }
@@ -253,11 +269,16 @@ pub fn help_text() -> String {
              shale [OPTIONS]\n\
          \n\
          OPTIONS:\n\
-             --db <PATH>     Use a custom SQLite database file (or :memory:)\n\
-             --quick-ask     Launch the centered 680px Quick-Ask floating window\n\
-             --demo-seed     Seed showcase conversations if the database is empty\n\
-             -h, --help      Print this help message and exit\n\
-             -V, --version   Print version information and exit\n"
+             --db <PATH>          Use a custom SQLite database file (or :memory:)\n\
+             --backup-db <PATH>   Write a checked copy of the database to a new file and exit.\n\
+                                  It holds all chats unencrypted, but no API keys\n\
+             --overwrite          Let --backup-db replace an existing file\n\
+             --restore-db <PATH>  Replace the database with a backup and exit. Quit Shale first.\n\
+                                  The previous database is kept next to it\n\
+             --quick-ask          Launch the centered 680px Quick-Ask floating window\n\
+             --demo-seed          Seed showcase conversations if the database is empty\n\
+             -h, --help           Print this help message and exit\n\
+             -V, --version        Print version information and exit\n"
     )
 }
 
@@ -267,38 +288,49 @@ pub fn version_text() -> String {
     format!("shale {APP_VERSION}")
 }
 
-/// Validates a raw `--db` argument string before turning it into a [`PathBuf`].
-///
-/// Rejects empty or whitespace-only values, embedded NUL bytes, flag-like tokens
-/// (`--quick-ask`, `-h`, etc.), trailing directory separators, and existing
-/// directories. The special SQLite in-memory marker `:memory:` is permitted.
-pub fn validate_db_path_arg(raw: &str) -> Result<PathBuf, String> {
+fn validate_path_arg(flag: &str, raw: &str, allow_memory: bool) -> Result<PathBuf, String> {
     if raw.is_empty() {
-        return Err("empty path provided to --db".to_owned());
+        return Err(format!("empty path provided to {flag}"));
     }
     if raw.trim().is_empty() {
-        return Err("whitespace-only path provided to --db".to_owned());
+        return Err(format!("whitespace-only path provided to {flag}"));
     }
     if raw.contains('\0') {
-        return Err("invalid path provided to --db: contains NUL byte".to_owned());
+        return Err(format!(
+            "invalid path provided to {flag}: contains NUL byte"
+        ));
     }
     if raw == ":memory:" {
-        return Ok(PathBuf::from(raw));
+        if allow_memory {
+            return Ok(PathBuf::from(raw));
+        }
+        return Err(format!(
+            "invalid path `:memory:` provided to {flag}: expected a filesystem path"
+        ));
     }
     if raw.starts_with('-') {
         return Err(format!(
-            "invalid path `{raw}` provided to --db: looks like a CLI flag (prefix relative filenames with `./`)"
+            "invalid path `{raw}` provided to {flag}: looks like a CLI flag (prefix relative filenames with `./`)"
         ));
     }
     if raw == "." || raw == ".." || raw.ends_with('/') || raw.ends_with('\\') {
         return Err(format!(
-            "invalid path `{raw}` provided to --db: expected a SQLite file path, not a directory"
+            "invalid path `{raw}` provided to {flag}: expected a SQLite file path, not a directory"
         ));
     }
 
     let path = PathBuf::from(raw);
     validate_db_path(&path)?;
     Ok(path)
+}
+
+/// Validates a raw `--db` argument string before turning it into a [`PathBuf`].
+///
+/// Rejects empty or whitespace-only values, embedded NUL bytes, flag-like tokens
+/// (`--quick-ask`, `-h`, etc.), trailing directory separators, and existing
+/// directories. The special SQLite in-memory marker `:memory:` is permitted.
+pub fn validate_db_path_arg(raw: &str) -> Result<PathBuf, String> {
+    validate_path_arg("--db", raw, true)
 }
 
 /// Validates a resolved database [`Path`] prior to opening SQLite.
@@ -349,6 +381,9 @@ where
     S: AsRef<str>,
 {
     let mut cfg = CliConfig::default();
+    let mut backup_dest: Option<PathBuf> = None;
+    let mut restore_source: Option<PathBuf> = None;
+    let mut existing = ExistingFile::Keep;
     let mut iter = args.into_iter();
 
     while let Some(raw) = iter.next() {
@@ -370,6 +405,31 @@ where
                 let validated = validate_db_path_arg(path)?;
                 cfg.db_path = Some(validated);
             }
+            "--overwrite" => existing = ExistingFile::Replace,
+            "--backup-db" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "missing path value after --backup-db".to_owned())?;
+                let validated = validate_path_arg("--backup-db", value.as_ref(), false)?;
+                backup_dest = Some(validated);
+            }
+            other if other.starts_with("--backup-db=") => {
+                let path = &other["--backup-db=".len()..];
+                let validated = validate_path_arg("--backup-db", path, false)?;
+                backup_dest = Some(validated);
+            }
+            "--restore-db" => {
+                let value = iter
+                    .next()
+                    .ok_or_else(|| "missing path value after --restore-db".to_owned())?;
+                let validated = validate_path_arg("--restore-db", value.as_ref(), false)?;
+                restore_source = Some(validated);
+            }
+            other if other.starts_with("--restore-db=") => {
+                let path = &other["--restore-db=".len()..];
+                let validated = validate_path_arg("--restore-db", path, false)?;
+                restore_source = Some(validated);
+            }
             unknown => {
                 return Err(format!(
                     "unknown argument `{unknown}` (run `shale --help` for usage)"
@@ -378,7 +438,194 @@ where
         }
     }
 
-    Ok(CliAction::Run(cfg))
+    if existing == ExistingFile::Replace && backup_dest.is_none() {
+        return Err("--overwrite can only be used with --backup-db".to_owned());
+    }
+
+    match (backup_dest, restore_source) {
+        (Some(_), Some(_)) => {
+            Err("cannot combine --backup-db and --restore-db in the same invocation".to_owned())
+        }
+        (Some(dest_path), None) => {
+            if cfg.db_path.as_deref() == Some(Path::new(":memory:")) {
+                return Err("cannot use --backup-db with `--db :memory:`".to_owned());
+            }
+            if cfg.quick_ask || cfg.demo_seed {
+                return Err(
+                    "cannot combine --backup-db with GUI launch flags (--quick-ask / --demo-seed)"
+                        .to_owned(),
+                );
+            }
+            Ok(CliAction::BackupDb {
+                db_path: cfg.db_path,
+                dest_path,
+                existing,
+            })
+        }
+        (None, Some(source_path)) => {
+            if cfg.db_path.as_deref() == Some(Path::new(":memory:")) {
+                return Err("cannot use --restore-db with `--db :memory:`".to_owned());
+            }
+            if cfg.quick_ask || cfg.demo_seed {
+                return Err(
+                    "cannot combine --restore-db with GUI launch flags (--quick-ask / --demo-seed)"
+                        .to_owned(),
+                );
+            }
+            Ok(CliAction::RestoreDb {
+                db_path: cfg.db_path,
+                source_path,
+            })
+        }
+        (None, None) => Ok(CliAction::Run(cfg)),
+    }
+}
+
+/// Finds the database for a command that runs without a window.
+///
+/// `prepare` is [`prepare_startup_database`] outside of tests. Commands must use the
+/// same function as the app: on Windows the chats can still be at the old default
+/// location, where [`CliConfig::resolved_db_path`] does not look. Keep the result
+/// until the command is done.
+fn prepare_command_database(
+    db_path: Option<&Path>,
+    prepare: impl FnOnce(&CliConfig) -> StoreResult<PreparedDatabase>,
+) -> anyhow::Result<PreparedDatabase> {
+    let config = CliConfig {
+        db_path: db_path.map(Path::to_path_buf),
+        ..CliConfig::default()
+    };
+    let prepared =
+        prepare(&config).map_err(|err| anyhow::anyhow!(database_location_error_message(&err)))?;
+    validate_db_path(&prepared.database.path).map_err(|msg| anyhow::anyhow!("{msg}"))?;
+    Ok(prepared)
+}
+
+/// Executes a quiescent, integrity-verified SQLite backup (`VACUUM INTO`) for
+/// the CLI `--backup-db` command.
+///
+/// Opens the source database strictly read-only without running migrations,
+/// seeding defaults, or touching the OS keychain, and refuses to back up
+/// nonexistent, empty, non-SQLite, or unrelated SQLite files without modifying
+/// them. An existing file at `dest_path` is only replaced with [`ExistingFile::Replace`].
+pub fn execute_backup_db(
+    db_path: Option<&Path>,
+    dest_path: &Path,
+    existing: ExistingFile,
+) -> anyhow::Result<BackupReport> {
+    let prepared = prepare_command_database(db_path, prepare_startup_database)?;
+    backup_prepared_database(&prepared, dest_path, existing)
+}
+
+fn backup_prepared_database(
+    prepared: &PreparedDatabase,
+    dest_path: &Path,
+    existing: ExistingFile,
+) -> anyhow::Result<BackupReport> {
+    let source_db = &prepared.database.path;
+    if source_db.as_os_str() == ":memory:" {
+        anyhow::bail!("cannot back up `:memory:` database from CLI");
+    }
+    // An interrupted recovery can have the newest chats set aside, so finish it first.
+    let lock = lock_database_files(source_db, STARTUP_LOCK_TIMEOUT)?;
+    finish_interrupted_recovery(source_db, &lock)?;
+
+    let meta = std::fs::symlink_metadata(source_db).map_err(|err| {
+        if err.kind() == std::io::ErrorKind::NotFound {
+            anyhow::anyhow!(
+                "source database `{}` does not exist (pass `--db <PATH>` to select a database)",
+                source_db.display()
+            )
+        } else {
+            anyhow::anyhow!(
+                "cannot inspect source database `{}`: {err}",
+                source_db.display()
+            )
+        }
+    })?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        anyhow::bail!(
+            "refusing to back up symlink or non-regular database path `{}`",
+            source_db.display()
+        );
+    }
+
+    let report = backup_database_file(source_db, dest_path, existing).map_err(|err| {
+        if let StoreError::Io(io_err) = &err
+            && io_err.kind() == std::io::ErrorKind::AlreadyExists
+        {
+            return anyhow::anyhow!("{err}. Choose another name, or add --overwrite to replace it");
+        }
+        anyhow::anyhow!(
+            "failed to create verified backup from `{}` to `{}`: {err}",
+            source_db.display(),
+            dest_path.display()
+        )
+    })?;
+    Ok(report)
+}
+
+/// Output of a successful `--backup-db`.
+#[must_use]
+pub fn backup_summary(report: &BackupReport) -> String {
+    format!(
+        "Backup written to {} ({} bytes, schema v{}).\nIt holds all your chats without encryption, so keep it in a safe place. API keys are not in it.",
+        report.destination.display(),
+        report.bytes,
+        report.schema_version
+    )
+}
+
+/// Output of a successful `--restore-db`.
+#[must_use]
+pub fn restore_summary(report: &RestoreReport) -> String {
+    let previous = report
+        .previous_db_backup
+        .as_ref()
+        .map_or_else(String::new, |path| {
+            format!(
+                "\nThe previous database is kept at {}. Delete it when you no longer need it.",
+                path.display()
+            )
+        });
+    format!(
+        "Restored {} to {} ({} bytes, schema v{}).{previous}",
+        report.source_backup.display(),
+        report.target_db.display(),
+        report.bytes,
+        report.schema_version
+    )
+}
+
+/// Verifies `source_path` and atomically restores it into the resolved database
+/// path for the CLI `--restore-db` command. Refuses while Shale uses that database.
+pub fn execute_restore_db(
+    db_path: Option<&Path>,
+    source_path: &Path,
+) -> anyhow::Result<RestoreReport> {
+    let prepared = prepare_command_database(db_path, prepare_startup_database)?;
+    restore_prepared_database(&prepared, source_path)
+}
+
+fn restore_prepared_database(
+    prepared: &PreparedDatabase,
+    source_path: &Path,
+) -> anyhow::Result<RestoreReport> {
+    let target_db = &prepared.database.path;
+    if target_db.as_os_str() == ":memory:" {
+        anyhow::bail!("cannot restore into `:memory:` database");
+    }
+    let lock = lock_database_files(target_db, STARTUP_LOCK_TIMEOUT)?;
+    finish_interrupted_recovery(target_db, &lock)?;
+
+    let report = restore_database_from_backup(source_path, target_db).map_err(|err| {
+        anyhow::anyhow!(
+            "failed to restore backup `{}` into `{}`: {err}",
+            source_path.display(),
+            target_db.display()
+        )
+    })?;
+    Ok(report)
 }
 
 /// Result of opening the application SQLite [`Store`] with startup validation
@@ -389,6 +636,8 @@ pub struct OpenedStore {
     pub recovery_notice: Option<DbRecoveryNotice>,
     /// What the user has to be told, from this start or an earlier one.
     pub notices: Vec<StartupNotice>,
+    /// Set if a restore was waiting for this start.
+    pub restore_notice: Option<RestoreNotice>,
 }
 
 impl OpenedStore {
@@ -397,6 +646,7 @@ impl OpenedStore {
             notices: pending_recovery_notices(&store),
             store: Arc::new(store),
             recovery_notice,
+            restore_notice: None,
         }
     }
 }
@@ -404,6 +654,68 @@ impl OpenedStore {
 /// How long a start waits for another one that is opening or recovering the same
 /// database. No window is visible yet, so a longer wait would look like a hang.
 const STARTUP_LOCK_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// What happened to a database restore that was waiting for this start.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RestoreNotice {
+    pub level: NotificationLevel,
+    pub title: &'static str,
+    pub message: String,
+    /// The restore still waits, because another program uses the database.
+    pub still_pending: bool,
+}
+
+impl RestoreNotice {
+    fn new(outcome: PendingRestore) -> Option<Self> {
+        let (level, title, message, still_pending) = match outcome {
+            PendingRestore::None => return None,
+            PendingRestore::Finished(report) => (
+                NotificationLevel::Success,
+                "Backup Restored",
+                restore_summary(&report),
+                false,
+            ),
+            PendingRestore::InUse => (
+                NotificationLevel::Warning,
+                "Restore Is Waiting",
+                "Another Shale process uses this database. Quit all of them, then start Shale again to finish the restore.".to_owned(),
+                true,
+            ),
+            PendingRestore::Abandoned { reason } => (
+                NotificationLevel::Error,
+                "Restore Failed",
+                format!("Your chats were not changed. {reason}"),
+                false,
+            ),
+        };
+        Some(Self {
+            level,
+            title,
+            message,
+            still_pending,
+        })
+    }
+}
+
+/// Takes the lock for looking at and moving the database files. The inner error means
+/// that locking does not work there. Fails if another process keeps the lock.
+fn lock_database_files(
+    db_path: &Path,
+    timeout: Duration,
+) -> anyhow::Result<Result<StartupLock, io::Error>> {
+    match StartupLock::acquire(db_path, timeout) {
+        Ok(lock) => Ok(Ok(lock)),
+        Err(StartupLockError::Busy) => anyhow::bail!(
+            "Another Shale is opening or recovering the database at `{}`. Recovering a large database can take minutes. Wait until its window appears, then try again, or launch with `--db <other-path>`",
+            db_path.display()
+        ),
+        // A healthy database still opens, but no file is moved without the lock.
+        Err(StartupLockError::Unavailable(err)) => {
+            tracing::debug!(error = %err, "cannot lock the database for startup");
+            Ok(Err(err))
+        }
+    }
+}
 
 pub(crate) fn append_path_suffix(path: &Path, suffix: &str) -> PathBuf {
     let mut os = OsString::from(path.as_os_str());
@@ -529,23 +841,49 @@ pub(crate) fn open_store_within(
     // Held until the database is open. Without it, a second start could create an
     // empty database while the first one is exchanging the files, or replace the
     // database that the first one has just recovered.
-    let lock = match StartupLock::acquire(db_path, lock_timeout) {
-        Ok(lock) => Ok(lock),
-        Err(StartupLockError::Busy) => anyhow::bail!(
-            "Another Shale is opening or recovering the database at `{}`. Recovering a large database can take minutes. Wait until its window appears, then try again, or launch with `--db <other-path>`",
+    let lock = lock_database_files(db_path, lock_timeout)?;
+    finish_interrupted_recovery(db_path, &lock)?;
+    // Only after that: undoing an interrupted recovery could otherwise put the old `-wal` next
+    // to the restored database.
+    let restore = finish_pending_restore(db_path).map_err(|err| {
+        anyhow::anyhow!(
+            "a restore of the database at `{}` was started but could not be finished: {err}",
             db_path.display()
-        ),
-        // A healthy database still opens, but no file is moved without the lock.
-        Err(StartupLockError::Unavailable(err)) => {
-            tracing::debug!(error = %err, "cannot lock the database for startup");
+        )
+    })?;
+    let restore_notice = RestoreNotice::new(restore);
+    let opened = open_locked_store(db_path, secrets, history_loss, &lock);
+    match (opened, restore_notice) {
+        (Ok(opened), restore_notice) => Ok(OpenedStore {
+            restore_notice,
+            ..opened
+        }),
+        // The question window finds this error by its type, so it must stay as it is.
+        (Err(err), Some(notice)) if err.is::<DamagedDatabaseError>() => {
+            tracing::warn!(title = notice.title, "{}", notice.message);
             Err(err)
         }
-    };
-    finish_interrupted_recovery(db_path, &lock)?;
+        // Nothing else would tell where a finished restore put the previous database.
+        (Err(err), Some(notice)) => Err(anyhow::anyhow!(
+            "{err}\n\n{}: {}",
+            notice.title,
+            notice.message
+        )),
+        (Err(err), None) => Err(err),
+    }
+}
+
+/// Opens the database once interrupted recoveries and restores are finished.
+fn open_locked_store(
+    db_path: &Path,
+    secrets: Arc<dyn SecretStore>,
+    history_loss: HistoryLoss,
+    lock: &Result<StartupLock, io::Error>,
+) -> anyhow::Result<OpenedStore> {
     if history_loss == HistoryLoss::AskFirst {
         refuse_to_hide_kept_original(db_path)?;
     }
-    open_database_files(db_path, secrets, history_loss, &lock)
+    open_database_files(db_path, secrets, history_loss, lock)
 }
 
 /// Opens the database, and recovers it first if it is damaged.
@@ -891,5 +1229,334 @@ mod tests {
         write_bench_ready_file(&ready).expect("write ready sentinel");
         let content = std::fs::read_to_string(&ready).expect("read ready sentinel");
         assert_eq!(content, "ready\n");
+    }
+
+    #[test]
+    fn parses_backup_and_restore_flags_and_help_text() {
+        let help = help_text();
+        assert!(help.contains("--backup-db <PATH>"));
+        assert!(help.contains("--restore-db <PATH>"));
+
+        assert_eq!(
+            parse_args(["--backup-db", "/tmp/shale-backup.db"]),
+            Ok(CliAction::BackupDb {
+                db_path: None,
+                dest_path: PathBuf::from("/tmp/shale-backup.db"),
+                existing: ExistingFile::Keep,
+            })
+        );
+        assert_eq!(
+            parse_args(["--db", "/tmp/source.db", "--backup-db=/tmp/shale-backup.db"]),
+            Ok(CliAction::BackupDb {
+                db_path: Some(PathBuf::from("/tmp/source.db")),
+                dest_path: PathBuf::from("/tmp/shale-backup.db"),
+                existing: ExistingFile::Keep,
+            })
+        );
+        assert_eq!(
+            parse_args(["--restore-db", "/tmp/shale-backup.db"]),
+            Ok(CliAction::RestoreDb {
+                db_path: None,
+                source_path: PathBuf::from("/tmp/shale-backup.db"),
+            })
+        );
+        assert_eq!(
+            parse_args(["--restore-db=/tmp/shale-backup.db", "--db=/tmp/target.db"]),
+            Ok(CliAction::RestoreDb {
+                db_path: Some(PathBuf::from("/tmp/target.db")),
+                source_path: PathBuf::from("/tmp/shale-backup.db"),
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_backup_and_restore_combinations() {
+        assert!(parse_args(["--backup-db"]).is_err());
+        assert!(parse_args(["--backup-db="]).is_err());
+        assert!(parse_args(["--backup-db", ":memory:"]).is_err());
+        assert!(parse_args(["--backup-db", "--quick-ask"]).is_err());
+        assert!(parse_args(["--backup-db", "/tmp/dir/"]).is_err());
+
+        assert!(parse_args(["--restore-db"]).is_err());
+        assert!(parse_args(["--restore-db="]).is_err());
+        assert!(parse_args(["--restore-db", ":memory:"]).is_err());
+        assert!(parse_args(["--restore-db", "-h"]).is_err());
+        assert!(parse_args(["--restore-db", ".."]).is_err());
+
+        assert!(parse_args(["--overwrite"]).is_err());
+        assert!(parse_args(["--restore-db", "/tmp/b.db", "--overwrite"]).is_err());
+        assert!(matches!(
+            parse_args(["--overwrite", "--backup-db", "/tmp/a.db"]),
+            Ok(CliAction::BackupDb {
+                existing: ExistingFile::Replace,
+                ..
+            })
+        ));
+
+        // Mutual exclusion and incompatible flags.
+        assert!(parse_args(["--backup-db", "/tmp/a.db", "--restore-db", "/tmp/b.db"]).is_err());
+        assert!(parse_args(["--db", ":memory:", "--backup-db", "/tmp/a.db"]).is_err());
+        assert!(parse_args(["--db", ":memory:", "--restore-db", "/tmp/a.db"]).is_err());
+        assert!(parse_args(["--backup-db", "/tmp/a.db", "--quick-ask"]).is_err());
+        assert!(parse_args(["--restore-db", "/tmp/a.db", "--demo-seed"]).is_err());
+    }
+
+    #[test]
+    fn execute_backup_and_restore_roundtrip_and_missing_source_rejection() {
+        use shale_store::MemorySecretStore;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let source_db = dir.path().join("live.db");
+        let backup_file = dir.path().join("backup.db");
+        let restored_db = dir.path().join("restored.db");
+
+        // Backing up a nonexistent database must fail without creating it.
+        assert!(execute_backup_db(Some(&source_db), &backup_file, ExistingFile::Keep).is_err());
+        assert!(!source_db.exists());
+
+        // Populate source DB.
+        let conv = shale_core::Conversation::new("CLI Backup Roundtrip");
+        let msg = shale_core::Message::user(conv.id, None, "cli roundtrip payload");
+        {
+            let store =
+                Store::open(&source_db, Arc::new(MemorySecretStore::new())).expect("open source");
+            store.create_conversation(&conv).expect("create conv");
+            store.insert_message(&msg).expect("insert msg");
+        }
+
+        let backup_report = execute_backup_db(Some(&source_db), &backup_file, ExistingFile::Keep)
+            .expect("execute backup");
+        assert_eq!(backup_report.destination, backup_file);
+        assert!(backup_report.bytes > 0);
+
+        assert!(backup_summary(&backup_report).contains("without encryption"));
+
+        // A second backup to the same name must not replace the first one.
+        let first = std::fs::read(&backup_file).expect("read backup");
+        let refused = execute_backup_db(Some(&source_db), &backup_file, ExistingFile::Keep)
+            .expect_err("existing file must be kept");
+        assert!(refused.to_string().contains("--overwrite"), "{refused}");
+        assert_eq!(std::fs::read(&backup_file).expect("read backup"), first);
+        execute_backup_db(Some(&source_db), &backup_file, ExistingFile::Replace)
+            .expect("replace when asked to");
+
+        let restore_report =
+            execute_restore_db(Some(&restored_db), &backup_file).expect("execute restore");
+        assert_eq!(restore_report.target_db, restored_db);
+        assert!(restore_report.previous_db_backup.is_none());
+
+        let reopened =
+            Store::open(&restored_db, Arc::new(MemorySecretStore::new())).expect("open restored");
+        assert_eq!(
+            reopened
+                .get_message(msg.id)
+                .expect("read restored msg")
+                .content,
+            "cli roundtrip payload"
+        );
+    }
+
+    #[test]
+    fn execute_backup_db_rejects_empty_and_unrelated_sqlite_without_modifying_source() {
+        use shale_store::MemorySecretStore;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+
+        // 1. Existing 0-byte empty file must be rejected without turning it into a Shale DB.
+        let empty_file = dir.path().join("empty.db");
+        std::fs::write(&empty_file, b"").expect("write empty file");
+        let empty_backup = dir.path().join("empty_backup.db");
+        assert!(
+            execute_backup_db(Some(&empty_file), &empty_backup, ExistingFile::Keep).is_err(),
+            "empty file must be rejected by --backup-db"
+        );
+        assert_eq!(
+            std::fs::read(&empty_file).expect("read empty file"),
+            b"",
+            "empty source file must remain completely unchanged"
+        );
+        assert!(!empty_backup.exists());
+
+        // 2. Valid unrelated SQLite 3 database (1-page empty schema) must be rejected without
+        //    migrating, seeding, or modifying a single byte.
+        let mut unrelated_sqlite = vec![0u8; 4096];
+        unrelated_sqlite[0..16].copy_from_slice(b"SQLite format 3\0");
+        unrelated_sqlite[16..18].copy_from_slice(&4096u16.to_be_bytes());
+        unrelated_sqlite[18] = 1;
+        unrelated_sqlite[19] = 1;
+        unrelated_sqlite[21] = 64;
+        unrelated_sqlite[22] = 32;
+        unrelated_sqlite[23] = 32;
+        unrelated_sqlite[24..28].copy_from_slice(&1u32.to_be_bytes());
+        unrelated_sqlite[28..32].copy_from_slice(&1u32.to_be_bytes());
+        unrelated_sqlite[44..48].copy_from_slice(&4u32.to_be_bytes());
+        unrelated_sqlite[56..60].copy_from_slice(&1u32.to_be_bytes());
+        unrelated_sqlite[92..96].copy_from_slice(&1u32.to_be_bytes());
+        unrelated_sqlite[96..100].copy_from_slice(&3_046_000u32.to_be_bytes());
+        unrelated_sqlite[100] = 0x0d; // empty leaf table B-tree page (sqlite_master)
+
+        let unrelated_db = dir.path().join("unrelated.db");
+        std::fs::write(&unrelated_db, &unrelated_sqlite).expect("write unrelated sqlite");
+        let unrelated_backup = dir.path().join("unrelated_backup.db");
+        assert!(
+            execute_backup_db(Some(&unrelated_db), &unrelated_backup, ExistingFile::Keep).is_err(),
+            "unrelated SQLite file must be rejected by --backup-db"
+        );
+        assert_eq!(
+            std::fs::read(&unrelated_db).expect("read unrelated db"),
+            unrelated_sqlite,
+            "unrelated SQLite file must remain byte-for-byte unchanged"
+        );
+        assert!(!unrelated_backup.exists());
+
+        // 3. Reject `--backup-db` targeting a live SQLite sidecar path (`shale.db-wal` / `-journal`).
+        let live_db = dir.path().join("shale.db");
+        let store =
+            Store::open(&live_db, Arc::new(MemorySecretStore::new())).expect("open live db");
+        let conv = shale_core::Conversation::new("CLI Sidecar Protection");
+        let msg = shale_core::Message::user(conv.id, None, "live_cli_wal_message");
+        store.create_conversation(&conv).expect("create conv");
+        store.insert_message(&msg).expect("insert msg");
+
+        let live_wal = append_path_suffix(&live_db, "-wal");
+        let live_journal = append_path_suffix(&live_db, "-journal");
+        let wal_before = std::fs::read(&live_wal).ok();
+        assert!(
+            execute_backup_db(Some(&live_db), &live_wal, ExistingFile::Keep).is_err(),
+            "--backup-db targeting live -wal sidecar path must be rejected"
+        );
+        assert_eq!(
+            std::fs::read(&live_wal).ok(),
+            wal_before,
+            "rejected backup to live -wal must not modify live WAL"
+        );
+        assert!(
+            execute_backup_db(Some(&live_db), &live_journal, ExistingFile::Keep).is_err(),
+            "--backup-db targeting live -journal sidecar path must be rejected"
+        );
+        assert!(!live_journal.exists());
+
+        // Valid backup of live WAL-mode DB via CLI helper captures all committed rows.
+        let valid_backup = dir.path().join("live_backup.db");
+        let report = execute_backup_db(Some(&live_db), &valid_backup, ExistingFile::Keep)
+            .expect("live CLI backup");
+        assert_eq!(report.destination, valid_backup);
+        let reopened = Store::open(&valid_backup, Arc::new(MemorySecretStore::new()))
+            .expect("open CLI backup");
+        assert_eq!(
+            reopened.get_message(msg.id).expect("read msg").content,
+            "live_cli_wal_message"
+        );
+        drop(store);
+    }
+
+    #[test]
+    fn a_prepared_restore_is_finished_at_the_next_start_305() {
+        use shale_store::MemorySecretStore;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("shale.db");
+        let backup = dir.path().join("backup.db");
+        let start = || {
+            open_store_with_recovery(&db, Arc::new(MemorySecretStore::new())).expect("open store")
+        };
+        let old = shale_core::Conversation::new("In the backup");
+        let new = shale_core::Conversation::new("After the backup");
+
+        let running = start();
+        assert_eq!(running.restore_notice, None);
+        running.store.create_conversation(&old).expect("chat");
+        running.store.backup_to_path(&backup).expect("backup");
+        running.store.create_conversation(&new).expect("chat");
+        shale_store::prepare_restore(&backup, &db).expect("prepare");
+
+        // The command line refuses and leaves the prepared restore alone, and a second
+        // process does not replace the open file.
+        let refused = execute_restore_db(Some(&db), &backup).expect_err("in use");
+        assert!(refused.to_string().contains("quit Shale"), "{refused}");
+        let second = start();
+        assert!(second.restore_notice.expect("notice").still_pending);
+        assert!(second.store.conversation_exists(new.id).expect("read"));
+        drop(second.store);
+        drop(running);
+
+        let restarted = start();
+        let notice = restarted.restore_notice.clone().expect("notice");
+        assert_eq!(notice.level, NotificationLevel::Success, "{notice:?}");
+        assert!(notice.message.contains(".pre-restore."), "{notice:?}");
+        assert!(restarted.store.conversation_exists(old.id).expect("read"));
+        assert!(!restarted.store.conversation_exists(new.id).expect("read"));
+        drop(restarted);
+        assert_eq!(start().restore_notice, None);
+    }
+
+    /// Windows keeps the chats at the old default location until the first start after
+    /// an update, or longer if they cannot be moved.
+    #[test]
+    fn backup_and_restore_find_a_database_at_the_former_location_305() {
+        use shale_store::{MemorySecretStore, db::FormerLocation, relocate::prepare_database_at};
+
+        let open = |path: &Path| {
+            Store::open(path, Arc::new(MemorySecretStore::new())).expect("open store")
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        for base in ["Roaming", "Local"] {
+            std::fs::create_dir(dir.path().join(base)).expect("base folder");
+        }
+        let former = dir.path().join("Roaming").join("shale").join("shale.db");
+        let current = dir.path().join("Local").join("shale").join("shale.db");
+        let prepare = || {
+            prepare_command_database(None, |config| {
+                assert_eq!(config.db_path, None);
+                prepare_database_at(&current, &FormerLocation::At(former.clone()))
+            })
+            .expect("prepare")
+        };
+
+        let chat = shale_core::Conversation::new("Before the update");
+        let message = shale_core::Message::user(chat.id, None, "hello");
+        let running = open(&former);
+        running.create_conversation(&chat).expect("chat");
+        running.insert_message(&message).expect("message");
+
+        // A running Shale keeps the database where it is.
+        let first = dir.path().join("first.db");
+        backup_prepared_database(&prepare(), &first, ExistingFile::Keep).expect("backup");
+        assert!(open(&first).conversation_exists(chat.id).expect("read"));
+        restore_prepared_database(&prepare(), &first).expect_err("in use");
+        assert!(!current.exists(), "a second database would hide the chats");
+        drop(running);
+
+        // Otherwise the command moves it first, so nothing is left behind.
+        let second = dir.path().join("second.db");
+        backup_prepared_database(&prepare(), &second, ExistingFile::Keep).expect("backup");
+        assert!(open(&second).conversation_exists(chat.id).expect("read"));
+        let report = restore_prepared_database(&prepare(), &second).expect("restore");
+        assert_eq!(report.target_db, current);
+        let previous = report.previous_db_backup.expect("previous database");
+        assert!(open(&previous).conversation_exists(chat.id).expect("read"));
+        assert!(!former.exists());
+    }
+
+    #[test]
+    fn a_failed_start_still_reports_the_restore_305() {
+        use shale_store::MemorySecretStore;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("shale.db");
+        let backup = dir.path().join("backup.db");
+        let secrets = || Arc::new(MemorySecretStore::new());
+        let store = Store::open_in_memory(secrets()).expect("open store");
+        store.backup_to_path(&backup).expect("backup");
+        // A copy has no `-wal`, so its name is free.
+        std::fs::copy(&backup, &db).expect("database");
+        shale_store::prepare_restore(&backup, &db).expect("prepare");
+
+        // A folder in place of the `-wal` stops both the restore and SQLite.
+        std::fs::create_dir(append_path_suffix(&db, "-wal")).expect("folder");
+        let Err(err) = open_store_with_recovery(&db, secrets()) else {
+            panic!("the database must not open");
+        };
+        assert!(err.to_string().contains("Restore Failed"), "{err}");
     }
 }

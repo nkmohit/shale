@@ -35,6 +35,8 @@ The `shale` desktop binary includes a zero-dependency command-line parser (`shal
 | Flag | Syntax | Behavior |
 | --- | --- | --- |
 | Custom database | `--db <PATH>` or `--db=<PATH>` | Opens a custom SQLite database file (or `:memory:` for ephemeral sessions). Defaults to `<data_local_dir>/shale/shale.db` on most systems via `default_db_path()` (see [Database Location](#database-location)). |
+| Database backup | `--backup-db <PATH>` [`--overwrite`] | Writes a checked copy of the database to a new file and exits. An existing file is kept unless `--overwrite` is given. The copy holds all chats unencrypted, but no API keys. Works while Shale runs. |
+| Database restore | `--restore-db <PATH>` | Replaces the database with a checked copy of a backup and exits. Refuses while any program has the database open. The previous database is kept as `<database>.pre-restore.<UTC time>`. |
 | Quick Ask window | `--quick-ask` | Launches directly into the borderless, centered 680 px Quick Ask floating window. |
 | Showcase seeding | `--demo-seed` | Seeds showcase conversations on startup when the database is empty. |
 | Usage help | `-h`, `--help` | Prints CLI usage text and exits cleanly (`CliAction::PrintHelp`). |
@@ -52,7 +54,7 @@ All build profiles use `panic = "unwind"`. A panic in an engine task ends only t
 
 When the database, demo data, or Tokio runtime cannot be set up, `prepare_startup` writes the error to stderr and `shale.log` and passes it to a `StartupErrorPresenter`, which opens a small window with an **Open data folder** button. The process then exits with status 1.
 
-On Windows, release builds are GUI-subsystem executables, so launching Shale opens no console window. `--help`, `--version`, argument errors and startup failures attach to the launching terminal just before they print. The shell does not wait for a GUI program, so this text can appear after the next prompt. A running app stays detached from the terminal, so that closing it cannot skip the clean shutdown. To read the logs of a release build, open `shale.log` in the folder described above. Debug builds keep the console.
+On Windows, release builds are GUI-subsystem executables, so launching Shale opens no console window. `--help`, `--version`, `--backup-db`, `--restore-db`, argument errors and startup failures attach to the launching terminal just before they print. The shell does not wait for a GUI program, so this text can appear after the next prompt. Scripts that need the result of a backup or restore can wait for it with `start /wait shale.exe --backup-db <PATH>`. A running app stays detached from the terminal, so that closing it cannot skip the clean shutdown. To read the logs of a release build, open `shale.log` in the folder described above. Debug builds keep the console.
 
 ### Database Location
 
@@ -200,6 +202,16 @@ When `Store::open` finds on-disk corruption at startup (`crates/shale-app/src/re
 - `<database>.recovery-pending` names all renames, and the size and modification time of the damaged main file, before the first one happens. If a start finds it, it finishes or undoes them before it opens anything (`crates/shale-app/src/recovery/exchange.rs`). If the files are in any other state, or if the database is missing while a `.corrupt` original exists, Shale changes nothing and tells the user.
 - The recovered database stores the notice before it is put in place. The notice is shown at every start until the user closes it.
 - The recovered database replaces the damaged one without a question only if every conversation and every message was read. Otherwise nothing is moved. A window says what is missing and where the damaged file is, and asks whether to quit or to continue without the missing part.
+
+### Database Backup and Restore
+
+`crates/shale-store/src/backup.rs` implements both, for the command line and for **Settings → Data → Database Backup**:
+
+- A backup is made with `VACUUM INTO` on a read-only connection, so it includes what is only in the `-wal`, and chats can be saved meanwhile. It gets its name only after `PRAGMA quick_check(1)` and a schema check.
+- A restore first copies and checks the backup in a private folder next to the database and writes a marker, `<database>.restore-pending`. It then folds the `-wal` into the old database, gives that file its second name `.pre-restore.<UTC time>`, and renames the new file over the database in one step. A stop at any point leaves a complete database and the old one, and the next start finishes the restore before it opens the database.
+- Both commands find the database with `prepare_startup_database`, like the app. On Windows they can therefore move it from the old default location first (see [Database Location](#database-location)). A database with a prepared restore is moved only after that restore is finished.
+- Folding needs sole access. SQLite refuses it while another connection is open, which is how a restore notices a running Shale.
+- A running app must not replace its own database. Settings only prepares the restore, and the next start finishes it. If another process still uses the database then, the restore keeps waiting.
 
 ### OS Keychain Secret Isolation
 

@@ -337,7 +337,7 @@ pub fn write_private_file_unique(path: impl AsRef<Path>, contents: &[u8]) -> Sto
 ///
 /// Windows reports a folder with that name as "access denied", not as "already exists".
 /// Without anything at `path`, "access denied" is a real permission problem.
-fn is_name_taken(error: &std::io::Error, path: &Path) -> bool {
+pub(crate) fn is_name_taken(error: &std::io::Error, path: &Path) -> bool {
     match error.kind() {
         std::io::ErrorKind::AlreadyExists => true,
         std::io::ErrorKind::PermissionDenied => std::fs::symlink_metadata(path).is_ok(),
@@ -360,14 +360,18 @@ fn numbered_path(path: &Path, number: u32) -> PathBuf {
 }
 
 /// Deletes the file at `path` on drop while armed.
-struct TempFileGuard {
+pub(crate) struct TempFileGuard {
     path: PathBuf,
     armed: bool,
 }
 
 impl TempFileGuard {
+    pub(crate) fn new(path: PathBuf) -> Self {
+        Self { path, armed: true }
+    }
+
     /// Moves the file to `destination`, replacing a regular file there.
-    fn persist(mut self, destination: &Path) -> StoreResult<()> {
+    pub(crate) fn persist(mut self, destination: &Path) -> StoreResult<()> {
         std::fs::rename(&self.path, destination)?;
         self.armed = false;
         Ok(())
@@ -377,7 +381,7 @@ impl TempFileGuard {
     ///
     /// Uses a no-replace rename. On Linux, `tempfile` tries a hard link where that is not
     /// supported. On macOS it does not, because macOS reports that with another error.
-    fn persist_new(&mut self, destination: &Path) -> std::io::Result<()> {
+    pub(crate) fn persist_new(&mut self, destination: &Path) -> std::io::Result<()> {
         let mut tmp = tempfile::TempPath::try_from_path(&self.path)?;
         // This guard deletes the file. It must survive a taken name for the next attempt.
         tmp.disable_cleanup(true);
@@ -397,7 +401,7 @@ impl TempFileGuard {
     /// Claims the name with an exclusive create, so parallel exports cannot pick the same
     /// one, and then replaces that empty placeholder. Between these two steps a crash leaves
     /// the empty file behind, and a file that another program puts there is replaced.
-    fn persist_over_placeholder(&mut self, destination: &Path) -> std::io::Result<bool> {
+    pub(crate) fn persist_over_placeholder(&mut self, destination: &Path) -> std::io::Result<bool> {
         let mut reserve = std::fs::OpenOptions::new();
         reserve.write(true).create_new(true);
         #[cfg(unix)]

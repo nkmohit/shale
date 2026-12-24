@@ -1600,3 +1600,74 @@ async fn exports_and_artifact_saves_never_replace_unconfirmed_files_491() {
 
     handle.shutdown();
 }
+
+#[tokio::test]
+async fn database_backup_and_prepared_restore_from_settings_305() {
+    async fn notification(
+        rx: &mut tokio::sync::mpsc::UnboundedReceiver<CoreEvent>,
+        expected: &str,
+    ) -> String {
+        recv_until(rx, Duration::from_secs(10), |ev| match ev {
+            CoreEvent::Notification { title, message, .. } if title == expected => Some(message),
+            CoreEvent::Notification {
+                level: NotificationLevel::Error,
+                message,
+                ..
+            } => panic!("waiting for {expected}: {message}"),
+            _ => None,
+        })
+        .await
+    }
+
+    let dir = tempdir().unwrap();
+    let export_dir = tempdir().unwrap();
+    let db_path = dir.path().join("shale.db");
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open(&db_path, secrets.clone()).unwrap());
+    let chat = shale_core::Conversation::new("In the backup");
+    store.create_conversation(&chat).unwrap();
+    let cfg = base_test_config().with_export_dir(export_dir.path());
+    let (handle, mut rx) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        Arc::clone(&store),
+        secrets,
+        cfg,
+    );
+    wait_bootstrap(&mut rx).await;
+
+    handle.send(AppCommand::BackupDatabase).unwrap();
+    let message = notification(&mut rx, "Backup Complete").await;
+    assert!(message.contains("without encryption"), "{message}");
+    let files: Vec<_> = std::fs::read_dir(export_dir.path())
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect();
+    assert_eq!(files.len(), 1, "{files:?}");
+    shale_store::verify_backup_file(&files[0]).unwrap();
+
+    let prepare = AppCommand::PrepareDatabaseRestore {
+        source_path: files[0].to_string_lossy().into_owned(),
+    };
+    handle.send(prepare).unwrap();
+    notification(&mut rx, "Backup Checked").await;
+    // A window that opens now must be able to cancel the restore too.
+    handle.send(AppCommand::SyncWindowState).unwrap();
+    recv_until(&mut rx, Duration::from_secs(10), |event| {
+        matches!(event, CoreEvent::DatabaseRestoreChanged { prepared: true }).then_some(())
+    })
+    .await;
+    // The database in use is untouched and still works.
+    let later = shale_core::Conversation::new("After the backup");
+    store.create_conversation(&later).unwrap();
+    assert_eq!(
+        shale_store::finish_pending_restore(&db_path).unwrap(),
+        shale_store::PendingRestore::InUse
+    );
+
+    // The task that prepared the restore may still be ending.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    handle.send(AppCommand::CancelDatabaseRestore).unwrap();
+    notification(&mut rx, "Restore Cancelled").await;
+    assert!(!shale_store::cancel_pending_restore(&db_path).unwrap());
+    assert!(store.conversation_exists(later.id).unwrap());
+}
