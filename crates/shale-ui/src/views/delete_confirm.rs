@@ -50,7 +50,7 @@ fn delete_copy(pending: &PendingDelete) -> (&'static str, String, &'static str) 
                 "Delete",
             )
         }
-        DeleteTarget::ApiKey { .. } => (
+        DeleteTarget::ApiKey { .. } | DeleteTarget::WebSearchKey { .. } => (
             "Delete API key?",
             format!(
                 "The API key for “{name}” will be removed from the OS keychain. This cannot be undone."
@@ -193,6 +193,9 @@ impl ShaleRootView {
                     provider,
                     account,
                 });
+            }
+            DeleteTarget::WebSearchKey { backend } => {
+                self.emit_command(AppCommand::DeleteWebSearchKey { backend });
             }
             DeleteTarget::ProviderConfig { provider_id } => {
                 self.state.providers.retain(|c| c.id != provider_id);

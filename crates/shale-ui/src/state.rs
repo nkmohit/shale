@@ -52,6 +52,9 @@ pub enum DeleteTarget {
         provider: ProviderKind,
         account: String,
     },
+    WebSearchKey {
+        backend: shale_core::WebSearchBackend,
+    },
     ProviderConfig {
         provider_id: ProviderId,
     },
