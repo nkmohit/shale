@@ -1,5 +1,7 @@
 //! Typed errors for the storage layer.
 
+use std::path::PathBuf;
+
 use thiserror::Error;
 
 /// Storage layer errors.
@@ -42,11 +44,21 @@ pub enum StoreError {
     #[error("the database {} is in use; quit Shale and every other program that has it open, then try again", .0.display())]
     InUse(std::path::PathBuf),
 
+    /// It is unknown whether a database exists at `location`, so no new one was
+    /// created that would hide it.
+    #[error("cannot tell whether a database exists at {location}: {reason}")]
+    DatabaseUnreachable { location: String, reason: String },
+
+    /// Another process is moving or opening the default database.
+    #[error("another Shale is still preparing the database at {}", target.display())]
+    DatabaseMoveInProgress { target: PathBuf },
+
     /// An import source could not be read or parsed.
     #[error("import error: {0}")]
     Import(String),
 
-    /// The internal connection lock was poisoned by a panicking thread.
+    /// A thread panicked while using the connection and its transaction could not
+    /// be rolled back.
     #[error("database connection lock poisoned")]
     LockPoisoned,
 }

@@ -1,6 +1,11 @@
 //! Desktop runtime, CLI, process RSS telemetry, demo seeder, and async
 //! background engine for Shale.
 
+// The engine reports failures from panicking tasks and keeps running, which only
+// works when panics unwind. `panic = "abort"` would silently disable all of it.
+#[cfg(not(panic = "unwind"))]
+compile_error!("shale-app requires `panic = \"unwind\"` in every build profile");
+
 /// Reverse-DNS application identifier shared by every Shale window.
 ///
 /// Linux shells match a running window to its launcher by this id: GPUI writes it
@@ -14,14 +19,18 @@ pub const APP_NAME: &str = "Shale";
 
 pub mod cli;
 pub mod demo;
+pub mod diagnostics;
 pub mod engine;
 pub mod hotkey;
 pub mod rss;
+pub mod startup;
+pub mod windows_console;
+mod windows_dialog;
 
 pub use cli::{
     APP_VERSION, BENCH_READY_FILE_ENV, CliAction, CliConfig, backup_summary,
     bench_ready_file_from_env, default_db_path, execute_backup_db, execute_restore_db, help_text,
-    parse_args, resolve_db_path, restore_summary, version_text, write_bench_ready_file,
+    parse_args, restore_summary, version_text, write_bench_ready_file,
 };
 pub use demo::seed_demo_data;
 pub use engine::{

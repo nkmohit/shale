@@ -302,6 +302,12 @@ fn restore_with(
         return Err(StoreError::InUse(target_db.to_path_buf()));
     }
 
+    // Preparing replaces a restore that waits for the next start. A running Shale still
+    // announces that one, so find out first whether this one will be refused.
+    if is_restore_prepared(target_db) && main_file_has_data(target_db)? {
+        drop(fold_into_single_file(target_db)?);
+    }
+
     prepare_with(backup_path, target_db, on_step)?;
     let Some(marker) = LockedMarker::open(target_db)? else {
         return Err(StoreError::Io(std::io::Error::other(
@@ -367,6 +373,12 @@ fn prepare_with(backup_path: &Path, target_db: &Path, on_step: OnStep<'_>) -> St
         cancel_pending_restore(target_db)?;
     }
     stopped
+}
+
+/// Returns `true` if a restore of the database at `target_db_path` waits for the next start.
+#[must_use]
+pub fn is_restore_prepared(target_db_path: &Path) -> bool {
+    std::fs::symlink_metadata(Marker::path(target_db_path)).is_ok()
 }
 
 /// Gives up a restore that was prepared but not started. Returns `false` if there is none.

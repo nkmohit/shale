@@ -11,8 +11,8 @@
 
 Shale separates high-sensitivity credentials from local workspace data:
 
-- **Credentials (API keys, MCP secret env/header values)** are stored exclusively in the OS keychain (`keyring` v3: macOS Keychain, Windows Credential Manager, Linux D-Bus Secret Service) with a volatile in-memory fallback (`MemorySecretStore`) when no Secret Service daemon is reachable. Secrets are wrapped in `SecretKey` (redacted `Debug`/`Display`, zeroized on drop) and are never persisted to SQLite, FTS5 indexes, logs, or exports.
-- **Workspace content** (conversations, branching message trees, assistant presets, provider metadata, MCP server definitions, cost telemetry, and Local Knowledge Base FTS5/vector indexes) is stored in a single local SQLite 3 database (`shale.db`, WAL mode, `foreign_keys = ON`) inside a private user data directory (`0o700` dir, `0o600` DB and `-wal`/`-shm` sidecars on Unix, symlink paths rejected).
+- **Credentials (API keys, and the environment values, header values and URL query of MCP servers)** are stored exclusively in the OS keychain (`keyring` v3: macOS Keychain, Windows Credential Manager, Linux D-Bus Secret Service) with a volatile in-memory fallback (`MemorySecretStore`) when no Secret Service daemon is reachable. Secrets are wrapped in `SecretKey` (redacted `Debug`/`Display`, zeroized on drop) and are never persisted to SQLite, FTS5 indexes, logs, or exports. A token in the arguments or the URL path of an MCP server is not recognized as a secret and is stored in SQLite.
+- **Workspace content** (conversations, branching message trees, assistant presets, provider metadata, MCP server definitions, cost telemetry, and Local Knowledge Base FTS5/vector indexes) is stored in a single local SQLite 3 database (`shale.db`, WAL mode, `foreign_keys = ON`) inside the user data directory (on Unix `0o600` DB and `-wal`/`-shm` sidecars, `0o700` for the default folder, symlink paths rejected).
 
 Because `shale.db` is currently stored as plaintext SQLite pages on disk, users on shared workstations, corporate compliance environments, or devices whose backups sync unencrypted files frequently ask whether Shale should add **opt-in database-level at-rest encryption** (e.g., SQLCipher keyed from the OS keychain).
 
@@ -119,7 +119,7 @@ Under page-level encryption (Option A or Option C):
 1. **`mmap_size` must be disabled (`0`)**: SQLCipher cannot use OS mmap directly on encrypted pages; all page reads copy through `read(2)` + page decrypt + HMAC-SHA512 verification into SQLite's user-space pager cache.
 2. **FTS5 (`messages_fts`, `knowledge_chunks_fts`) & 100k-message search:** Cold-cache full-text queries and Local Knowledge Base indexing read more B-tree leaf pages; expect **~5–15% higher CPU time** and **~10–25% higher cold-read latency** without mmap (warm-cache queries hitting the 64 MiB SQLite page cache show minimal impact, `< 5%`).
 3. **WAL streaming checkpoints & `ReadPool`:** Every WAL frame written during streaming checkpoints and read by `ReadPool` incurs per-page encrypt/HMAC (~10–20 µs per 4 KiB page on AES-NI, ~40–80 µs without hardware AES). Under Shale's coalesced streaming checkpoint cadence, write overhead remains well under 1 ms per checkpoint, but `ReadPool` connections and `quick_check_readonly_path` must all receive the raw DEK immediately after open.
-4. **Database size overhead:** SQLCipher reserves 48 bytes per 4 KiB page (16-byte IV + 32-byte HMAC-SHA512) by default, increasing on-disk `shale.db` size by **~1.2%** (plus `PRAGMA cipher_page_size = 4096` alignment).
+4. **Database size overhead:** SQLCipher reserves 80 bytes of each 4 KiB page by default (16-byte IV + 64-byte HMAC-SHA512), which leaves 4,016 usable bytes. That alone makes `shale.db` about **2.0%** larger. The measured increase in section 4.4 is 3.8%.
 
 ### 4.4 Measurements
 

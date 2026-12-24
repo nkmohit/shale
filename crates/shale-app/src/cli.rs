@@ -6,13 +6,15 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use chrono::Utc;
-use shale_core::{CoreEvent, NotificationLevel, SecretStore};
+use shale_core::{CoreEvent, NotificationLevel, SecretStore, late_keychain_note};
 use shale_store::secrets::{
     IntegrityCheckOutcome, SecretBackendStatus, is_corrupt_store_error, is_locked_store_error,
 };
 use shale_store::{
-    BackupReport, ExistingFile, PendingRestore, RestoreReport, Store, StoreError,
-    backup_database_file, finish_pending_restore, restore_database_from_backup,
+    BackupReport, DefaultDatabase, DefaultDatabaseStatus, ExistingFile, PendingRestore,
+    PreparedDatabase, RestoreReport, Store, StoreError, StoreResult, backup_database_file,
+    finish_pending_restore, is_windows_network_path, record_former_location_check,
+    restore_database_from_backup,
 };
 
 /// Application version string reported by `--version`.
@@ -34,17 +36,11 @@ impl CliConfig {
     /// Resolves the effective database path (`--db` override or OS user data directory).
     #[must_use]
     pub fn resolved_db_path(&self) -> PathBuf {
-        resolve_db_path(self.db_path.as_deref())
+        self.db_path
+            .clone()
+            .or_else(default_db_path)
+            .unwrap_or_else(|| PathBuf::from("shale.db"))
     }
-}
-
-/// Resolves an optional `--db` override to a concrete database path.
-#[must_use]
-pub fn resolve_db_path(db_path: Option<&Path>) -> PathBuf {
-    db_path
-        .map(Path::to_path_buf)
-        .or_else(default_db_path)
-        .unwrap_or_else(|| PathBuf::from("shale.db"))
 }
 
 /// Top-level action produced by parsing CLI arguments.
@@ -69,13 +65,184 @@ pub enum CliAction {
     PrintVersion,
 }
 
-/// Returns the default OS database path (`<data_dir>/shale/shale.db`), matching
+/// Returns the default OS database path (`<data_local_dir>/shale/shale.db`), matching
 /// [`shale_store::db::default_db_path`] consistently across Linux, macOS, and
-/// Windows (`%APPDATA%\shale\shale.db`).
+/// Windows (`%LOCALAPPDATA%\shale\shale.db`, or `%APPDATA%\shale\shale.db` for a
+/// profile whose local files Windows can delete at sign-out).
 #[must_use]
 pub fn default_db_path() -> Option<PathBuf> {
     shale_store::db::default_db_path()
-        .or_else(|| dirs::data_local_dir().map(|dir| dir.join("shale").join("shale.db")))
+}
+
+/// Resolves the database to open at startup, first moving one left at the other
+/// Windows default location (normally `%APPDATA%\shale\shale.db`).
+///
+/// Unlike [`CliConfig::resolved_db_path`] this touches the disk. A `--db` path
+/// is returned as given and never triggers a move. Keep the result until the
+/// database is open.
+///
+/// # Errors
+///
+/// Fails instead of returning the path of a new database that could hide an
+/// existing one. See [`database_location_error_message`].
+pub fn prepare_startup_database(config: &CliConfig) -> StoreResult<PreparedDatabase> {
+    if config.db_path.is_none()
+        && let Some(prepared) = shale_store::prepare_default_database()?
+    {
+        return Ok(prepared);
+    }
+    Ok(PreparedDatabase::unchecked(config.resolved_db_path()))
+}
+
+/// Explains why [`prepare_startup_database`] refused to choose a database.
+#[must_use]
+pub fn database_location_error_message(err: &StoreError) -> String {
+    match err {
+        StoreError::DatabaseUnreachable { location, reason } => format!(
+            "Shale cannot tell whether your chats are at {location} ({reason}).\n\nNo new database was created, so nothing is hidden or lost. If this folder is on a server, connect to your network or VPN and try again.\n\nIf the folder is gone for good, start Shale with `--db <path>` to choose another database file."
+        ),
+        StoreError::DatabaseMoveInProgress { target } => format!(
+            "Another Shale is still moving or opening the database at {}. Wait until its window appears, then try again.",
+            target.display()
+        ),
+        other => format!("cannot choose a database: {other}"),
+    }
+}
+
+/// A message about the database location shown when the first window opens. It
+/// stays until the user dismisses it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DatabaseLocationNotice {
+    /// Set for a lasting condition, which is shown at every start until the user
+    /// has dismissed it once (see [`acknowledge_startup_notice`]).
+    pub acknowledge_id: Option<String>,
+    pub level: NotificationLevel,
+    pub title: &'static str,
+    pub message: String,
+}
+
+/// Prefix of the settings that record dismissed startup notices.
+const ACKNOWLEDGED_NOTICE_SETTING_PREFIX: &str = "startup.acknowledged_notice.";
+
+/// Builds the startup notices for where the database was found, and records in
+/// `store` that the old location was examined.
+#[must_use]
+pub fn database_location_notices(
+    store: &Store,
+    database: &DefaultDatabase,
+) -> Vec<DatabaseLocationNotice> {
+    if let Err(err) = record_former_location_check(store, &database.status) {
+        tracing::warn!(error = %err, "could not record the check of the old database location");
+    }
+    // The network check follows Windows path rules, where `//a/b` is a share.
+    let on_network = cfg!(windows) && is_windows_network_path(&database.path);
+    build_database_location_notices(store, database, on_network)
+}
+
+fn build_database_location_notices(
+    store: &Store,
+    database: &DefaultDatabase,
+    on_network: bool,
+) -> Vec<DatabaseLocationNotice> {
+    let path = database.path.display();
+    let mut notices = Vec::new();
+    match &database.status {
+        DefaultDatabaseStatus::NotChecked | DefaultDatabaseStatus::Current => {}
+        DefaultDatabaseStatus::Moved {
+            from,
+            kept_copy,
+            set_aside,
+        } => {
+            let mut message = format!("Your database was moved from {} to {path}.", from.display());
+            if let Some(kept_copy) = kept_copy {
+                message.push_str(&format!(
+                    " The original is still at {}. Shale does not update it. You can delete it once you no longer need it.",
+                    kept_copy.display()
+                ));
+            }
+            if let Some(set_aside) = set_aside {
+                message.push_str(&format!(
+                    " A database without chats was in its place and is now at {}.",
+                    set_aside.display()
+                ));
+            }
+            notices.push(DatabaseLocationNotice {
+                acknowledge_id: None,
+                level: NotificationLevel::Info,
+                title: "Database Moved",
+                message,
+            });
+        }
+        DefaultDatabaseStatus::Restored { from } => notices.push(DatabaseLocationNotice {
+            acknowledge_id: None,
+            level: NotificationLevel::Warning,
+            title: "Older Chats Restored",
+            message: format!(
+                "There was no database at {path}, so Shale copied an earlier one from {}. Newer chats may be on another computer. If you see this again on this computer, its local files are being deleted: start Shale with `--db <path>` and a folder that is kept.",
+                from.display()
+            ),
+        }),
+        DefaultDatabaseStatus::LegacyKept { legacy } => notices.push(DatabaseLocationNotice {
+            acknowledge_id: Some(format!("legacy-database:{}", legacy.display())),
+            level: NotificationLevel::Warning,
+            title: "Older Database Found",
+            message: format!(
+                "Shale is using {path}. A different database also exists at {} and was not changed. To see its chats, launch with `--db` and that path.",
+                legacy.display()
+            ),
+        }),
+        DefaultDatabaseStatus::LegacyUnreachable { location, reason } => {
+            notices.push(DatabaseLocationNotice {
+                acknowledge_id: Some(format!("unreachable-database:{location}")),
+                level: NotificationLevel::Warning,
+                title: "Older Database Not Checked",
+                message: format!(
+                    "Shale is using {path}. It could not check whether older chats are at {location} ({reason}). If chats are missing, connect to your network or VPN and restart Shale."
+                ),
+            });
+        }
+        DefaultDatabaseStatus::MoveFailed { reason } => notices.push(DatabaseLocationNotice {
+            acknowledge_id: None,
+            level: NotificationLevel::Warning,
+            title: "Database Not Moved",
+            message: format!(
+                "Shale could not move your database to its new default folder ({reason}) and is still using {path}. Close other Shale windows and restart to try again."
+            ),
+        }),
+    }
+    if on_network {
+        tracing::warn!(path = %path, "database is on a network share, where SQLite WAL mode is unsafe");
+        notices.push(DatabaseLocationNotice {
+            acknowledge_id: Some(format!("network-database:{path}")),
+            level: NotificationLevel::Warning,
+            title: "Database on a Network Share",
+            message: format!(
+                "{path} is on a network share, where SQLite can fail or corrupt data. Never open it on two computers at once. To avoid the share, launch with `--db <path>` on a local drive whose files are kept when you sign out."
+            ),
+        });
+    }
+    notices.retain(|notice| {
+        let Some(id) = &notice.acknowledge_id else {
+            return true;
+        };
+        match store.get_setting(&format!("{ACKNOWLEDGED_NOTICE_SETTING_PREFIX}{id}")) {
+            Ok(acknowledged) => acknowledged.is_none(),
+            Err(err) => {
+                tracing::warn!(id, error = %err, "could not read notice state");
+                true
+            }
+        }
+    });
+    notices
+}
+
+/// Records that the user dismissed the startup notice `id`.
+///
+/// # Errors
+///
+/// Fails when the setting cannot be written.
+pub fn acknowledge_startup_notice(store: &Store, id: &str) -> StoreResult<()> {
+    store.set_setting(&format!("{ACKNOWLEDGED_NOTICE_SETTING_PREFIX}{id}"), "1")
 }
 
 /// Formatted CLI usage help text.
@@ -300,6 +467,26 @@ where
     }
 }
 
+/// Finds the database for a command that runs without a window.
+///
+/// `prepare` is [`prepare_startup_database`] outside of tests. Commands must use the
+/// same function as the app: on Windows the chats can still be at the old default
+/// location, where [`CliConfig::resolved_db_path`] does not look. Keep the result
+/// until the command is done.
+fn prepare_command_database(
+    db_path: Option<&Path>,
+    prepare: impl FnOnce(&CliConfig) -> StoreResult<PreparedDatabase>,
+) -> anyhow::Result<PreparedDatabase> {
+    let config = CliConfig {
+        db_path: db_path.map(Path::to_path_buf),
+        ..CliConfig::default()
+    };
+    let prepared =
+        prepare(&config).map_err(|err| anyhow::anyhow!(database_location_error_message(&err)))?;
+    validate_db_path(&prepared.database.path).map_err(|msg| anyhow::anyhow!("{msg}"))?;
+    Ok(prepared)
+}
+
 /// Executes a quiescent, integrity-verified SQLite backup (`VACUUM INTO`) for
 /// the CLI `--backup-db` command.
 ///
@@ -312,13 +499,21 @@ pub fn execute_backup_db(
     dest_path: &Path,
     existing: ExistingFile,
 ) -> anyhow::Result<BackupReport> {
-    let source_db = resolve_db_path(db_path);
-    validate_db_path(&source_db).map_err(|msg| anyhow::anyhow!("{msg}"))?;
+    let prepared = prepare_command_database(db_path, prepare_startup_database)?;
+    backup_prepared_database(&prepared, dest_path, existing)
+}
+
+fn backup_prepared_database(
+    prepared: &PreparedDatabase,
+    dest_path: &Path,
+    existing: ExistingFile,
+) -> anyhow::Result<BackupReport> {
+    let source_db = &prepared.database.path;
     if source_db.as_os_str() == ":memory:" {
         anyhow::bail!("cannot back up `:memory:` database from CLI");
     }
 
-    let meta = std::fs::symlink_metadata(&source_db).map_err(|err| {
+    let meta = std::fs::symlink_metadata(source_db).map_err(|err| {
         if err.kind() == std::io::ErrorKind::NotFound {
             anyhow::anyhow!(
                 "source database `{}` does not exist (pass `--db <PATH>` to select a database)",
@@ -338,7 +533,7 @@ pub fn execute_backup_db(
         );
     }
 
-    let report = backup_database_file(&source_db, dest_path, existing).map_err(|err| {
+    let report = backup_database_file(source_db, dest_path, existing).map_err(|err| {
         if let StoreError::Io(io_err) = &err
             && io_err.kind() == std::io::ErrorKind::AlreadyExists
         {
@@ -391,13 +586,20 @@ pub fn execute_restore_db(
     db_path: Option<&Path>,
     source_path: &Path,
 ) -> anyhow::Result<RestoreReport> {
-    let target_db = resolve_db_path(db_path);
-    validate_db_path(&target_db).map_err(|msg| anyhow::anyhow!("{msg}"))?;
+    let prepared = prepare_command_database(db_path, prepare_startup_database)?;
+    restore_prepared_database(&prepared, source_path)
+}
+
+fn restore_prepared_database(
+    prepared: &PreparedDatabase,
+    source_path: &Path,
+) -> anyhow::Result<RestoreReport> {
+    let target_db = &prepared.database.path;
     if target_db.as_os_str() == ":memory:" {
         anyhow::bail!("cannot restore into `:memory:` database");
     }
 
-    let report = restore_database_from_backup(source_path, &target_db).map_err(|err| {
+    let report = restore_database_from_backup(source_path, target_db).map_err(|err| {
         anyhow::anyhow!(
             "failed to restore backup `{}` into `{}`: {err}",
             source_path.display(),
@@ -489,8 +691,85 @@ fn append_path_suffix(path: &Path, suffix: &str) -> PathBuf {
     PathBuf::from(os)
 }
 
+/// Explains the risk when other users may be able to write to the folder of the
+/// open database at `db_path`, or returns `None` when there is nothing to report.
+///
+/// The `0600` mode of the database stops others from reading it, but anyone who
+/// can write to its folder can still delete or replace it. Only the mode bits are
+/// checked, so write access granted by an access control list is not noticed.
+#[must_use]
+pub fn shared_folder_warning(db_path: &Path) -> Option<String> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt as _;
+
+        if db_path.as_os_str() == ":memory:" {
+            return None;
+        }
+        let folder = db_path
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let folder_meta = std::fs::metadata(folder).ok()?;
+        // Shale created or tightened this file, so its owner is the current user.
+        let user_id = std::fs::symlink_metadata(db_path).ok()?.uid();
+        others_can_replace_files(
+            folder_meta.mode(),
+            folder_meta.uid(),
+            folder_meta.gid(),
+            user_id,
+        )
+        .then(|| {
+            format!(
+                "Other users of this computer may be able to write to the folder {}. They could delete or replace your Shale database there. Use a folder that only you can write to, or remove their write access.",
+                folder.display()
+            )
+        })
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = db_path;
+        None
+    }
+}
+
+/// Whether a folder's mode bits let someone other than `user_id` delete or
+/// replace files in it.
+#[cfg(unix)]
+fn others_can_replace_files(mode: u32, owner_id: u32, group_id: u32, user_id: u32) -> bool {
+    // In a sticky folder such as /tmp, users can only remove their own files.
+    if mode & 0o1000 != 0 {
+        return false;
+    }
+    // Many Linux systems give each user a private group with the user's own
+    // number and create folders as 0775, which shares them with nobody.
+    let is_private_group = cfg!(target_os = "linux") && owner_id == user_id && group_id == user_id;
+    mode & 0o002 != 0 || (mode & 0o020 != 0 && !is_private_group)
+}
+
+/// Makes a damaged database file readable only by the user before it is set
+/// aside, because [`Store::open`] never sees it again. A failure is only logged:
+/// it must not stop the recovery.
+fn restrict_to_owner(path: &Path) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt as _;
+
+        if let Err(err) = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)) {
+            tracing::warn!(
+                path = %path.display(),
+                error = %err,
+                "could not make the damaged database file readable only by its owner"
+            );
+        }
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+}
+
 /// Moves a corrupt SQLite file (along with any `-wal` and `-shm` sidecars) to a
 /// timestamped `.corrupt.<UTC>` quarantine path so no data is silently deleted.
+/// On Unix the moved files are made owner-only (`0o600`).
 pub fn quarantine_corrupt_db(db_path: &Path) -> std::io::Result<PathBuf> {
     if std::fs::symlink_metadata(db_path)?.file_type().is_symlink() {
         return Err(std::io::Error::new(
@@ -507,6 +786,7 @@ pub fn quarantine_corrupt_db(db_path: &Path) -> std::io::Result<PathBuf> {
         counter = counter.saturating_add(1);
     }
 
+    restrict_to_owner(db_path);
     std::fs::rename(db_path, &candidate)?;
 
     for sidecar in ["-wal", "-shm"] {
@@ -514,6 +794,7 @@ pub fn quarantine_corrupt_db(db_path: &Path) -> std::io::Result<PathBuf> {
         if let Ok(meta) = std::fs::symlink_metadata(&src)
             && !meta.file_type().is_symlink()
         {
+            restrict_to_owner(&src);
             let dst = append_path_suffix(&candidate, sidecar);
             if let Err(err) = std::fs::rename(&src, &dst) {
                 tracing::warn!(
@@ -548,8 +829,14 @@ pub fn open_store_with_recovery(
             )
         })?
     };
-    let mut opened = open_validated_store(db_path, secrets)?;
-    opened.restore_notice = RestoreNotice::new(restore);
+    let restore_notice = RestoreNotice::new(restore);
+    let mut opened =
+        open_validated_store(db_path, secrets).map_err(|err| match &restore_notice {
+            // Nothing else would tell where a finished restore put the previous database.
+            Some(notice) => anyhow::anyhow!("{err}\n\n{}: {}", notice.title, notice.message),
+            None => err,
+        })?;
+    opened.restore_notice = restore_notice;
     Ok(opened)
 }
 
@@ -676,8 +963,9 @@ fn open_validated_store(
 }
 
 /// Adjusts [`CoreEvent::Notification`] messages when Shale is running with a
-/// volatile in-memory secret store so saving an API key never falsely claims
-/// durable keychain persistence.
+/// volatile in-memory secret store so removing an API key never falsely claims
+/// that a key in the keychain is gone. The engine itself reports whether a saved
+/// key is held for this session only.
 #[must_use]
 pub fn adjust_event_for_secret_status(
     event: CoreEvent,
@@ -692,14 +980,15 @@ pub fn adjust_event_for_secret_status(
 
     match event {
         CoreEvent::Notification {
-            level: NotificationLevel::Success,
+            level,
             title,
             message,
-        } if title == "API Key Saved" => CoreEvent::Notification {
-            level: NotificationLevel::Warning,
-            title: "API Key Saved (Session Only)".to_owned(),
+        } if title == "API Key Removed" => CoreEvent::Notification {
+            level,
+            title: "API Key Removed (Session Only)".to_owned(),
             message: format!(
-                "{message} OS keychain is unavailable — this key is held in volatile memory only and will be lost on restart. Set the provider environment variable (e.g. OPENAI_API_KEY, ANTHROPIC_API_KEY) for persistent storage."
+                "{message} OS keychain is unavailable: a key saved there earlier cannot be deleted now and may be used again after a restart. {}",
+                late_keychain_note!()
             ),
         },
         other => other,
@@ -828,6 +1117,114 @@ mod tests {
     #[test]
     fn default_db_path_matches_store_crate() {
         assert_eq!(default_db_path(), shale_store::db::default_db_path());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn shared_folder_warning_covers_group_write_except_private_groups() {
+        const USER: u32 = 1000;
+        const TEAM: u32 = 2000;
+        assert!(others_can_replace_files(0o775, USER, TEAM, USER));
+        assert!(others_can_replace_files(0o2775, TEAM, TEAM, USER));
+        assert!(!others_can_replace_files(0o755, USER, TEAM, USER));
+        assert!(!others_can_replace_files(0o1777, 0, 0, USER));
+        // The private group convention only exists on Linux.
+        assert_eq!(
+            others_can_replace_files(0o775, USER, USER, USER),
+            !cfg!(target_os = "linux")
+        );
+        assert!(others_can_replace_files(0o777, USER, USER, USER));
+    }
+
+    #[test]
+    fn explicit_db_path_is_never_relocated() {
+        let config = CliConfig {
+            db_path: Some(PathBuf::from("custom.db")),
+            ..CliConfig::default()
+        };
+        assert_eq!(
+            prepare_startup_database(&config).unwrap().database,
+            DefaultDatabase {
+                path: PathBuf::from("custom.db"),
+                status: DefaultDatabaseStatus::NotChecked,
+            }
+        );
+    }
+
+    #[test]
+    fn lasting_location_notices_return_until_they_are_dismissed() {
+        let secrets = Arc::new(shale_store::MemorySecretStore::new());
+        let store = Store::open_in_memory(secrets).expect("open store");
+        let notices = |status: DefaultDatabaseStatus, on_network| {
+            let database = DefaultDatabase {
+                path: PathBuf::from("new.db"),
+                status,
+            };
+            build_database_location_notices(&store, &database, on_network)
+        };
+        let titles = |notices: &[DatabaseLocationNotice]| {
+            notices
+                .iter()
+                .map(|notice| notice.title)
+                .collect::<Vec<_>>()
+        };
+        let dismiss = |notices: &[DatabaseLocationNotice]| {
+            for id in notices.iter().filter_map(|n| n.acknowledge_id.as_deref()) {
+                acknowledge_startup_notice(&store, id).unwrap();
+            }
+        };
+        let kept = |name: &str| DefaultDatabaseStatus::LegacyKept {
+            legacy: PathBuf::from(name),
+        };
+        let failed = || DefaultDatabaseStatus::MoveFailed {
+            reason: "busy".to_owned(),
+        };
+
+        assert!(notices(DefaultDatabaseStatus::Current, false).is_empty());
+        let moved = DefaultDatabaseStatus::Moved {
+            from: PathBuf::from("old.db"),
+            kept_copy: Some(PathBuf::from("old.db.before-move")),
+            set_aside: Some(PathBuf::from("new.db.set-aside.1")),
+        };
+        let shown = notices(moved, false);
+        assert_eq!(titles(&shown), ["Database Moved"]);
+        for file in ["old.db.before-move", "new.db.set-aside.1"] {
+            assert!(shown[0].message.contains(file), "{}", shown[0].message);
+        }
+
+        // Closing the app without dismissing the notice does not hide it.
+        for _ in 0..2 {
+            assert_eq!(
+                titles(&notices(kept("a.db"), false)),
+                ["Older Database Found"]
+            );
+        }
+        dismiss(&notices(kept("a.db"), false));
+        assert!(notices(kept("a.db"), false).is_empty());
+        assert_eq!(
+            titles(&notices(kept("b.db"), false)),
+            ["Older Database Found"]
+        );
+
+        // A failed move is actionable, so it is repeated until it succeeds.
+        let shown = notices(failed(), true);
+        assert_eq!(
+            titles(&shown),
+            ["Database Not Moved", "Database on a Network Share"]
+        );
+        dismiss(&shown);
+        assert_eq!(titles(&notices(failed(), true)), ["Database Not Moved"]);
+    }
+
+    #[test]
+    fn refused_start_names_the_folder_and_a_way_out() {
+        let message = database_location_error_message(&StoreError::DatabaseUnreachable {
+            location: r"\\server\home\shale\shale.db".to_owned(),
+            reason: "network path not found".to_owned(),
+        });
+        for part in [r"\\server\home", "network path not found", "--db"] {
+            assert!(message.contains(part), "{message}");
+        }
     }
 
     #[test]
@@ -1078,10 +1475,10 @@ mod tests {
         running.store.create_conversation(&new).expect("chat");
         shale_store::prepare_restore(&backup, &db).expect("prepare");
 
-        // The command line refuses, and a second process does not replace the open file.
+        // The command line refuses and leaves the prepared restore alone, and a second
+        // process does not replace the open file.
         let refused = execute_restore_db(Some(&db), &backup).expect_err("in use");
         assert!(refused.to_string().contains("quit Shale"), "{refused}");
-        shale_store::prepare_restore(&backup, &db).expect("prepare again");
         let second = start();
         assert!(second.restore_notice.expect("notice").still_pending);
         assert!(second.store.conversation_exists(new.id).expect("read"));
@@ -1096,5 +1493,75 @@ mod tests {
         assert!(!restarted.store.conversation_exists(new.id).expect("read"));
         drop(restarted);
         assert_eq!(start().restore_notice, None);
+    }
+
+    /// Windows keeps the chats at the old default location until the first start after
+    /// an update, or longer if they cannot be moved.
+    #[test]
+    fn backup_and_restore_find_a_database_at_the_former_location_305() {
+        use shale_store::{MemorySecretStore, db::FormerLocation, relocate::prepare_database_at};
+
+        let open = |path: &Path| {
+            Store::open(path, Arc::new(MemorySecretStore::new())).expect("open store")
+        };
+        let dir = tempfile::tempdir().expect("tempdir");
+        for base in ["Roaming", "Local"] {
+            std::fs::create_dir(dir.path().join(base)).expect("base folder");
+        }
+        let former = dir.path().join("Roaming").join("shale").join("shale.db");
+        let current = dir.path().join("Local").join("shale").join("shale.db");
+        let prepare = || {
+            prepare_command_database(None, |config| {
+                assert_eq!(config.db_path, None);
+                prepare_database_at(&current, &FormerLocation::At(former.clone()))
+            })
+            .expect("prepare")
+        };
+
+        let chat = shale_core::Conversation::new("Before the update");
+        let message = shale_core::Message::user(chat.id, None, "hello");
+        let running = open(&former);
+        running.create_conversation(&chat).expect("chat");
+        running.insert_message(&message).expect("message");
+
+        // A running Shale keeps the database where it is.
+        let first = dir.path().join("first.db");
+        backup_prepared_database(&prepare(), &first, ExistingFile::Keep).expect("backup");
+        assert!(open(&first).conversation_exists(chat.id).expect("read"));
+        restore_prepared_database(&prepare(), &first).expect_err("in use");
+        assert!(!current.exists(), "a second database would hide the chats");
+        drop(running);
+
+        // Otherwise the command moves it first, so nothing is left behind.
+        let second = dir.path().join("second.db");
+        backup_prepared_database(&prepare(), &second, ExistingFile::Keep).expect("backup");
+        assert!(open(&second).conversation_exists(chat.id).expect("read"));
+        let report = restore_prepared_database(&prepare(), &second).expect("restore");
+        assert_eq!(report.target_db, current);
+        let previous = report.previous_db_backup.expect("previous database");
+        assert!(open(&previous).conversation_exists(chat.id).expect("read"));
+        assert!(!former.exists());
+    }
+
+    #[test]
+    fn a_failed_start_still_reports_the_restore_305() {
+        use shale_store::MemorySecretStore;
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let db = dir.path().join("shale.db");
+        let backup = dir.path().join("backup.db");
+        let secrets = || Arc::new(MemorySecretStore::new());
+        let store = Store::open_in_memory(secrets()).expect("open store");
+        store.backup_to_path(&backup).expect("backup");
+        // A copy has no `-wal`, so its name is free.
+        std::fs::copy(&backup, &db).expect("database");
+        shale_store::prepare_restore(&backup, &db).expect("prepare");
+
+        // A folder in place of the `-wal` stops both the restore and SQLite.
+        std::fs::create_dir(append_path_suffix(&db, "-wal")).expect("folder");
+        let Err(err) = open_store_with_recovery(&db, secrets()) else {
+            panic!("the database must not open");
+        };
+        assert!(err.to_string().contains("Restore Failed"), "{err}");
     }
 }
