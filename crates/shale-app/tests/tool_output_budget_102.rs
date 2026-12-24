@@ -374,7 +374,7 @@ async fn parallel_tool_calls_enforce_model_budget_while_preserving_full_stored_o
     let tool_msgs: Vec<&str> = messages
         .iter()
         .filter(|m| m["role"] == "tool")
-        .map(|m| unframed(m))
+        .map(unframed)
         .collect();
     assert_eq!(tool_msgs.len(), 4, "expected 4 tool results sent to model");
 
@@ -651,7 +651,7 @@ async fn multi_round_and_multi_turn_preserve_newest_tool_outputs_over_older_turn
         .expect("req 2 messages")
         .iter()
         .filter(|m| m["role"] == "tool")
-        .map(|m| unframed(m))
+        .map(unframed)
         .collect();
     assert_eq!(r2_tools.len(), 4);
     assert!(r2_tools[0].starts_with(TOOL_OUTPUT_OMITTED_PREFIX));
@@ -668,7 +668,7 @@ async fn multi_round_and_multi_turn_preserve_newest_tool_outputs_over_older_turn
         .expect("req 4 messages")
         .iter()
         .filter(|m| m["role"] == "tool")
-        .map(|m| unframed(m))
+        .map(unframed)
         .collect();
     assert_eq!(r4_tools.len(), 5);
     let newest_t2_tool = r4_tools[4];

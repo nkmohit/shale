@@ -2475,7 +2475,7 @@ fn render_tool_call_card(
                         .child(text),
                 );
             }
-            if let Some(reason) = suspended_grant.clone().filter(|_| is_pending) {
+            if let Some(reason) = suspended_grant.filter(|_| is_pending) {
                 block = block.child(approval_note(
                     ("mcp-grant-suspended", row_ix * 16 + tc_idx),
                     reason,
