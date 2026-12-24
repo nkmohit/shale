@@ -3656,7 +3656,7 @@ async fn broadcast_channel_is_created_by_the_first_extra_window() {
     tokio::time::timeout(Duration::from_secs(20), async {
         while !matches!(
             second_window.recv().await.expect("broadcast channel open"),
-            CoreEvent::ConversationLoaded { tree, .. }
+            CoreEvent::ConversationCreated { tree, .. }
                 if tree.conversation().title == "Second window"
         ) {}
     })
