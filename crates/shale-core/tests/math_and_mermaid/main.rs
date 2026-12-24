@@ -1,11 +1,12 @@
 use shale_core::{
     DiagramKind, EdgeStyle, FlowDirection, LayoutGraph, LayoutGroup, MAX_MATH_DEPTH,
-    MAX_MATH_INPUT_BYTES, MAX_MATRIX_CELLS, MAX_MERMAID_EDGES, MAX_MERMAID_INPUT_BYTES,
-    MAX_MERMAID_NESTING, MAX_MERMAID_NODES, MarkdownBlockKind, MathNode, MathSegment, MatrixStyle,
-    MermaidError, NodeShape, RichBlock, escape_math_fences, find_math_spans,
-    parse_and_layout_mermaid, parse_latex, parse_latex_detailed, render_inline_math_unicode,
-    render_latex_unicode, split_finished_rich_blocks, split_frozen_and_tail, split_inline_math,
-    split_markdown_blocks, split_rich_blocks, split_rich_frozen_and_tail,
+    MAX_MATH_INPUT_BYTES, MAX_MATH_TOKENS, MAX_MATRIX_CELLS, MAX_MERMAID_EDGES,
+    MAX_MERMAID_INPUT_BYTES, MAX_MERMAID_NESTING, MAX_MERMAID_NODES, MarkdownBlockKind, MathNode,
+    MathSegment, MatrixStyle, MermaidError, NodeShape, RichBlock, escape_math_fences,
+    find_math_spans, parse_and_layout_mermaid, parse_latex, parse_latex_detailed,
+    render_inline_math_unicode, render_latex_unicode, split_finished_rich_blocks,
+    split_frozen_and_tail, split_inline_math, split_markdown_blocks, split_rich_blocks,
+    split_rich_frozen_and_tail,
 };
 
 mod math;
