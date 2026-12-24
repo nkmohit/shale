@@ -34,8 +34,8 @@ dirs.workspace = true
 flate2.workspace = true
 futures.workspace = true
 gpui-kit.workspace = true
-image = { workspace = true, features = ["gif", "jpeg", "webp"] }
-open.workspace = true
+image = { workspace = true, features = ["bmp", "gif", "jpeg", "tiff", "webp"] }
+serde.workspace = true
 serde_json.workspace = true
 sha2.workspace = true
 shale-core.workspace = true
@@ -77,6 +77,10 @@ windows-registry = "0.6.1"
 
 [target.'cfg(windows)'.dependencies]
 uuid.workspace = true
+
+[target.'cfg(windows)'.dependencies]
+# The version that gpui uses, for the HEIC and AVIF codecs of Windows.
+windows = { version = "0.62", features = ["Win32_Graphics_Imaging", "Win32_System_Com"] }
 
 [build-dependencies]
 embed-resource = "3.0"

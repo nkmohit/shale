@@ -5,8 +5,8 @@
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::io::{Cursor, Write};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::io::{self, BufRead, Cursor, Read, Seek, SeekFrom, Write};
+use std::sync::{Arc, Condvar, LazyLock, Mutex, PoisonError, mpsc};
 use std::time::{Duration, Instant};
 
 use base64::Engine as _;
@@ -15,13 +15,20 @@ use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
 use image::imageops::FilterType;
 use image::{
-    DynamicImage, GenericImageView as _, ImageDecoder as _, ImageError, ImageFormat, ImageReader,
-    ImageResult,
+    DynamicImage, GenericImageView as _, ImageDecoder, ImageEncoder as _, ImageError, ImageFormat,
+    ImageReader, ImageResult,
 };
 use sha2::{Digest as _, Sha256};
-use shale_core::{Attachment, AttachmentKind, Message, sniff_image_mime};
-use shale_providers::ImageLimits;
+use shale_core::{
+    Attachment, AttachmentId, AttachmentKind, ImageUsage, Message, ProviderKind, RequestLimits,
+    Role, sniff_image_mime,
+};
+use shale_providers::{ChatRequest, ImageLimits};
 use tokio_util::sync::CancellationToken;
+
+use super::foreign_image::ForeignFormat;
+use super::image_metadata::clean_icc_profile;
+use super::system_codec;
 
 const MIB: u64 = 1024 * 1024;
 
@@ -30,7 +37,7 @@ const MIB: u64 = 1024 * 1024;
 const MAX_IMAGE_PIXELS: u64 = 120_000_000;
 
 /// Largest decoded pixel buffer.
-const MAX_DECODED_IMAGE_BYTES: u64 = 512 * MIB;
+pub(super) const MAX_DECODED_IMAGE_BYTES: u64 = 512 * MIB;
 
 /// Most memory that the pixel buffers of one image may need at the same time, including
 /// the ones that decoding, converting, resizing and encoding use in between. The file
@@ -52,6 +59,17 @@ const JPEG_QUALITIES: [u8; 2] = [90, 80];
 /// Scale applied between attempts while the encoded image is still too large.
 const SHRINK_STEP: f64 = 0.75;
 
+/// How long the conversion of one attached file may take. Large scans need a few seconds, but a
+/// crafted file could keep a decoder busy for hours.
+const CONVERSION_TIME_LIMIT: Duration = Duration::from_secs(30);
+
+/// How many decoders of the operating system may run at a time. They cannot be stopped, so without
+/// a limit, each crafted file that hangs one would cost another thread and its memory.
+const MAX_SYSTEM_DECODERS: usize = 2;
+
+/// Part of a request limit that is freed at once when images have to be left out: a quarter.
+const OMISSION_STEP_DIVISOR: usize = 4;
+
 /// Bounds of [`FitCache`]. Most entries are a verdict without image data.
 const MAX_CACHED_FITS: usize = 4096;
 const MAX_CACHED_FIT_BYTES: usize = 64 * 1024 * 1024;
@@ -63,12 +81,39 @@ const UNREADABLE: &str =
     "Shale could not read it (damaged or incomplete, or an unsupported variant of its format)";
 const TOO_MANY_PIXELS: &str = "it has too many pixels";
 const STOPPED: &str = "the turn was stopped";
+const EXPORT_HINT: &str = "Export it as PNG or JPEG and attach that.";
+
+/// Width and height of a picture in pixels, before and after it was made smaller.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(super) struct SizeChange {
+    pub(super) from: (u32, u32),
+    pub(super) to: (u32, u32),
+}
+
+/// An image that was made smaller to fit the limits of a provider.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub(super) struct SmallerImage {
+    pub(super) id: AttachmentId,
+    pub(super) name: String,
+    pub(super) change: SizeChange,
+}
+
+/// A decoded, upright picture.
+struct Picture {
+    image: DynamicImage,
+    /// Width and height in the file. The system decoders can return a smaller picture.
+    original_size: (u32, u32),
+    /// Describes the RGB values of `image`, unless they are sRGB.
+    icc_profile: Option<Vec<u8>>,
+}
 
 /// A re-encoded image and its MIME type.
 #[derive(Debug)]
-struct ReencodedImage {
-    bytes: Vec<u8>,
+pub(super) struct ReencodedImage {
+    pub(super) bytes: Vec<u8>,
     mime_type: &'static str,
+    /// Set when the image has fewer pixels than the original.
+    pub(super) size_change: Option<SizeChange>,
 }
 
 /// What to send for an image that a provider can read.
@@ -82,6 +127,7 @@ enum FittedImage {
         size_bytes: u64,
         mime_type: &'static str,
         data_base64: Arc<str>,
+        size_change: Option<SizeChange>,
     },
 }
 
@@ -264,6 +310,12 @@ fn digest_with_extra_jpeg_data(bytes: &[u8]) -> Option<[u8; 32]> {
     Some(Sha256::digest(image.as_bytes()).into())
 }
 
+/// Most memory the TIFF decoder may use besides the result: a copy of the picture, which has
+/// a fourth channel if it is CMYK, and compressed strips and metadata.
+fn tiff_buffer_bytes(decoded_bytes: u64) -> u64 {
+    (decoded_bytes / 3).saturating_mul(4) + 64 * MIB
+}
+
 /// Upper bound for the memory that the pixel buffers of an image need at one time while
 /// it is decoded and converted. Resizing and encoding check [`MAX_WORKING_BYTES`] on
 /// their own, because they have alternatives that need less.
@@ -276,6 +328,7 @@ fn required_memory(format: ImageFormat, width: u32, height: u32, decoded_bytes: 
         // A progressive JPEG keeps 2 bytes for each pixel of up to 4 components, and
         // rounds both sides up to whole blocks.
         ImageFormat::Jpeg => (u64::from(width) + 64) * (u64::from(height) + 64) * 8,
+        ImageFormat::Tiff => tiff_buffer_bytes(decoded_bytes),
         // Planes, the frame and the canvas of an animated WebP.
         _ => pixels * 10,
     };
@@ -392,6 +445,28 @@ fn encode_within(
     Ok(Some(buffer.bytes))
 }
 
+/// Runs `decode`, or returns `None` if it panics. A decoder that panics on a damaged picture
+/// must not fail the turn, because every later turn would replay the picture.
+pub(super) fn catch_decoder_panic<T>(decode: impl FnOnce() -> T) -> Option<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(decode)).ok()
+}
+
+fn not_decoded(err: ImageError) -> String {
+    tracing::debug!(error = %err, "image attachment cannot be decoded");
+    match err {
+        ImageError::Limits(_) => TOO_MANY_PIXELS.to_owned(),
+        _ => UNREADABLE.to_owned(),
+    }
+}
+
+fn stop_requested(cancel: &CancellationToken) -> Result<(), String> {
+    if cancel.is_cancelled() {
+        Err(STOPPED.to_owned())
+    } else {
+        Ok(())
+    }
+}
+
 /// Returns `None` when `bytes` are a readable image that already fits `limits`, or a
 /// converted version otherwise.
 ///
@@ -409,22 +484,8 @@ fn fit_to_limits(
     let mime_type =
         sniff_image_mime(bytes).ok_or("its content is not a PNG, JPEG, WebP, or GIF image")?;
     let format = ImageFormat::from_mime_type(mime_type).ok_or(UNREADABLE)?;
-    let not_decoded = |err: ImageError| {
-        tracing::debug!(error = %err, "image attachment cannot be decoded");
-        match err {
-            ImageError::Limits(_) => TOO_MANY_PIXELS.to_owned(),
-            _ => UNREADABLE.to_owned(),
-        }
-    };
-    let stop_requested = || {
-        if cancel.is_cancelled() {
-            Err(STOPPED.to_owned())
-        } else {
-            Ok(())
-        }
-    };
 
-    stop_requested()?;
+    stop_requested(cancel)?;
     let input = decoder_input(bytes, format);
     let mut reader = ImageReader::with_format(Cursor::new(input.as_ref()), format);
     let mut decoder_limits = image::Limits::no_limits();
@@ -439,6 +500,7 @@ fn fit_to_limits(
     check_decoded_size(format, width, height, decoder.total_bytes())?;
     // Re-encoding drops EXIF metadata, so bake the camera rotation into the pixels.
     let orientation = decoder.orientation().map_err(not_decoded)?;
+    let icc_profile = rgb_profile(&mut decoder);
     #[cfg(test)]
     tests::DECODE_COUNT.with(|count| count.set(count.get() + 1));
     let has_end = has_proper_end(bytes, format);
@@ -447,7 +509,7 @@ fn fit_to_limits(
     } else {
         None
     };
-    stop_requested()?;
+    stop_requested(cancel)?;
     let mut image = DynamicImage::from_decoder(decoder).map_err(not_decoded)?;
     if expected_digest.is_some_and(|digest| digest != *Sha256::digest(image.as_bytes())) {
         return Err(UNREADABLE.into());
@@ -459,6 +521,48 @@ fn fit_to_limits(
     }
 
     image.apply_orientation(orientation);
+    // Without a size problem, a lossless copy is likely to fit. A JPEG is not lossless
+    // to begin with, and would only grow.
+    let prefer_png = is_within_size && format != ImageFormat::Jpeg;
+    let picture = Picture {
+        original_size: image.dimensions(),
+        image,
+        icc_profile,
+    };
+    encode_to_fit(picture, limits, prefer_png, cancel).map(Some)
+}
+
+/// The cleaned color profile of a picture with RGB colors. Re-encoded pictures are stored as RGB,
+/// so the profile of a grayscale or CMYK picture does not apply to them.
+fn rgb_profile(decoder: &mut impl ImageDecoder) -> Option<Vec<u8>> {
+    if !decoder.color_type().has_color() {
+        return None;
+    }
+    // Without its profile, a picture only looks slightly different, so a damaged one is no error.
+    let profile = decoder.icc_profile().ok().flatten()?;
+    if profile.get(16..20) != Some(b"RGB ".as_slice()) {
+        return None;
+    }
+    clean_icc_profile(&profile)
+}
+
+/// Encodes `picture` within `limits`, at a smaller size if it does not fit otherwise.
+///
+/// Transparent images are always stored as PNG. Opaque ones become JPEG, unless
+/// `prefer_png` is set and a PNG fits at full size.
+fn encode_to_fit(
+    picture: Picture,
+    limits: ImageLimits,
+    prefer_png: bool,
+    cancel: &CancellationToken,
+) -> Result<ReencodedImage, String> {
+    let Picture {
+        image,
+        original_size,
+        icc_profile,
+    } = picture;
+    // The profile of a printer can take megabytes, which would leave no room for the picture.
+    let icc_profile = icc_profile.filter(|profile| profile.len() <= limits.max_bytes / 4);
     let has_transparency =
         image.color().has_alpha() && image.pixels().any(|(_, _, pixel)| pixel.0[3] != u8::MAX);
     let mut image = if has_transparency {
@@ -468,45 +572,315 @@ fn fit_to_limits(
     };
 
     let mut target_side = largest_allowed_side(image.width(), image.height(), limits);
-    // Without a size problem, a lossless copy is likely to fit. A JPEG is not lossless
-    // to begin with, and would only grow.
-    let mut try_png = has_transparency || (is_within_size && format != ImageFormat::Jpeg);
+    let mut try_png = has_transparency || prefer_png;
     while target_side > 0 {
-        stop_requested()?;
+        stop_requested(cancel)?;
         let (new_width, new_height) = scaled_dimensions(image.width(), image.height(), target_side);
         if (new_width, new_height) != image.dimensions() {
             // Replaces the larger image, so that its memory is free for the encoder.
             image = resize(&image, new_width, new_height);
         }
+        let size_change = (image.dimensions() != original_size).then(|| SizeChange {
+            from: original_size,
+            to: image.dimensions(),
+        });
         if try_png && can_encode_png(&image) {
             let png = encode_within(limits.max_bytes, |buffer| {
-                image.write_with_encoder(PngEncoder::new(buffer))
+                let mut encoder = PngEncoder::new(buffer);
+                if let Some(profile) = &icc_profile {
+                    // Without its profile, a picture only looks slightly different.
+                    let _ = encoder.set_icc_profile(profile.clone());
+                }
+                image.write_with_encoder(encoder)
             })?;
             if let Some(bytes) = png {
-                return Ok(Some(ReencodedImage {
+                return Ok(ReencodedImage {
                     bytes,
                     mime_type: "image/png",
-                }));
+                    size_change,
+                });
             }
         }
         if !has_transparency {
             try_png = false;
             for quality in JPEG_QUALITIES {
-                stop_requested()?;
+                stop_requested(cancel)?;
                 let jpeg = encode_within(limits.max_bytes, |buffer| {
-                    image.write_with_encoder(JpegEncoder::new_with_quality(buffer, quality))
+                    let mut encoder = JpegEncoder::new_with_quality(buffer, quality);
+                    if let Some(profile) = &icc_profile {
+                        let _ = encoder.set_icc_profile(profile.clone());
+                    }
+                    image.write_with_encoder(encoder)
                 })?;
                 if let Some(bytes) = jpeg {
-                    return Ok(Some(ReencodedImage {
+                    return Ok(ReencodedImage {
                         bytes,
                         mime_type: "image/jpeg",
-                    }));
+                        size_change,
+                    });
                 }
             }
         }
         target_side = (f64::from(target_side) * SHRINK_STEP) as u32;
     }
     Err("it could not be made small enough".into())
+}
+
+/// Gives the bytes of a file to a decoder, and fails once `cancel` is triggered. Decoders have
+/// no way to stop them, but they stop when they cannot read on.
+struct StoppableReader<'a> {
+    file: Cursor<&'a [u8]>,
+    cancel: &'a CancellationToken,
+    calls: u32,
+}
+
+impl<'a> StoppableReader<'a> {
+    /// Some decoders read single bytes, so the token is not checked for each call.
+    const CALLS_PER_CHECK: u32 = 64;
+
+    fn new(bytes: &'a [u8], cancel: &'a CancellationToken) -> Self {
+        Self {
+            file: Cursor::new(bytes),
+            cancel,
+            calls: 0,
+        }
+    }
+
+    fn check(&mut self) -> io::Result<()> {
+        self.calls = (self.calls + 1) % Self::CALLS_PER_CHECK;
+        if self.calls == 0 && self.cancel.is_cancelled() {
+            return Err(io::Error::other(STOPPED));
+        }
+        Ok(())
+    }
+}
+
+impl Read for StoppableReader<'_> {
+    fn read(&mut self, buffer: &mut [u8]) -> io::Result<usize> {
+        self.check()?;
+        self.file.read(buffer)
+    }
+}
+
+impl BufRead for StoppableReader<'_> {
+    fn fill_buf(&mut self) -> io::Result<&[u8]> {
+        self.check()?;
+        self.file.fill_buf()
+    }
+
+    fn consume(&mut self, amount: usize) {
+        self.file.consume(amount);
+    }
+}
+
+impl Seek for StoppableReader<'_> {
+    fn seek(&mut self, position: SeekFrom) -> io::Result<u64> {
+        self.file.seek(position)
+    }
+}
+
+/// Why a BMP or TIFF cannot be converted. Valid files can use one of many features that the
+/// decoder lacks, such as a color palette or YCbCr colors in a TIFF.
+fn not_converted(err: ImageError) -> String {
+    if matches!(err, ImageError::Unsupported(_)) {
+        tracing::debug!(error = %err, "image attachment uses an unsupported feature");
+        return format!("it uses colors or a compression that Shale cannot read. {EXPORT_HINT}");
+    }
+    match not_decoded(err) {
+        reason if reason == UNREADABLE => format!("{reason}. {EXPORT_HINT}"),
+        reason => reason,
+    }
+}
+
+/// Decodes a BMP or TIFF, of which only the first page is used, and encodes it for storage.
+fn convert_uncompressed(
+    bytes: &[u8],
+    format: ImageFormat,
+    cancel: &CancellationToken,
+) -> Result<ReencodedImage, String> {
+    let reader = || ImageReader::with_format(StoppableReader::new(bytes, cancel), format);
+    let mut header_reader = reader();
+    header_reader.no_limits();
+    let (width, height, decoded_bytes) = {
+        let decoder = header_reader.into_decoder().map_err(not_converted)?;
+        let (width, height) = decoder.dimensions();
+        (width, height, decoder.total_bytes())
+    };
+    check_decoded_size(format, width, height, decoded_bytes)?;
+
+    let mut reader = reader();
+    let mut decoder_limits = image::Limits::no_limits();
+    if format == ImageFormat::Tiff {
+        decoder_limits.max_alloc = Some(tiff_buffer_bytes(decoded_bytes));
+    }
+    reader.limits(decoder_limits);
+    let mut decoder = reader.into_decoder().map_err(not_converted)?;
+    let orientation = decoder.orientation().map_err(not_converted)?;
+    // Scans are often in Adobe RGB or Display P3, and look different without their profile.
+    let icc_profile = rgb_profile(&mut decoder);
+    let mut image = DynamicImage::from_decoder(decoder).map_err(not_converted)?;
+    image.apply_orientation(orientation);
+    let picture = Picture {
+        original_size: image.dimensions(),
+        image,
+        icc_profile,
+    };
+    encode_to_fit(
+        picture,
+        shale_providers::PORTABLE_IMAGE_LIMITS,
+        true,
+        cancel,
+    )
+}
+
+/// Runs `work` on a thread of its own and waits for it no longer than `limit`.
+///
+/// After that, the token given to `work` is triggered. The decoders of the operating system
+/// cannot be stopped, so their thread may go on for a while, but nobody waits for it.
+fn within_time_limit<T: Send + 'static>(
+    limit: Duration,
+    work: impl FnOnce(&CancellationToken) -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
+    let cancel = CancellationToken::new();
+    let worker_cancel = cancel.clone();
+    let (sender, receiver) = mpsc::channel();
+    std::thread::Builder::new()
+        .name("image-conversion".into())
+        .spawn(move || {
+            // Fails only when nobody waits any longer.
+            let _ = sender.send(work(&worker_cancel));
+        })
+        .map_err(|err| format!("the conversion could not be started: {err}"))?;
+    match receiver.recv_timeout(limit) {
+        Ok(result) => result,
+        Err(mpsc::RecvTimeoutError::Timeout) => {
+            cancel.cancel();
+            Err(format!(
+                "converting it took longer than {} seconds. {EXPORT_HINT}",
+                limit.as_secs()
+            ))
+        }
+        // The decoder panicked.
+        Err(mpsc::RecvTimeoutError::Disconnected) => Err(format!("{UNREADABLE}. {EXPORT_HINT}")),
+    }
+}
+
+/// Counts the running decoders of the operating system, including those that nobody waits for.
+struct DecoderSlots {
+    /// When each running decoder was started.
+    started: Mutex<Vec<Instant>>,
+    freed: Condvar,
+}
+
+static SYSTEM_DECODERS: DecoderSlots = DecoderSlots::new();
+
+impl DecoderSlots {
+    const fn new() -> Self {
+        Self {
+            started: Mutex::new(Vec::new()),
+            freed: Condvar::new(),
+        }
+    }
+
+    /// Waits for a free slot. Returns `None` once all slots are taken by decoders that have run
+    /// for longer than `time_limit`, because those may never end.
+    fn acquire(&'static self, time_limit: Duration) -> Option<DecoderSlot> {
+        let mut started = self.started.lock().unwrap_or_else(PoisonError::into_inner);
+        loop {
+            if started.len() < MAX_SYSTEM_DECODERS {
+                let started_at = Instant::now();
+                started.push(started_at);
+                return Some(DecoderSlot {
+                    slots: self,
+                    started_at,
+                });
+            }
+            let newest = started.iter().max()?;
+            let time_left = time_limit.saturating_sub(newest.elapsed());
+            if time_left.is_zero() {
+                return None;
+            }
+            started = self
+                .freed
+                .wait_timeout(started, time_left)
+                .unwrap_or_else(PoisonError::into_inner)
+                .0;
+        }
+    }
+}
+
+/// Permission to run one decoder of the operating system. Dropping it frees the slot.
+struct DecoderSlot {
+    slots: &'static DecoderSlots,
+    started_at: Instant,
+}
+
+impl Drop for DecoderSlot {
+    fn drop(&mut self) {
+        let mut started = self
+            .slots
+            .started
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if let Some(index) = started.iter().position(|at| *at == self.started_at) {
+            started.swap_remove(index);
+        }
+        drop(started);
+        self.slots.freed.notify_one();
+    }
+}
+
+/// Turns a picture that no provider reads into a PNG or JPEG that all of them accept.
+///
+/// The result is made from the pixels and the color profile alone, so it has no other metadata
+/// of the original.
+///
+/// # Errors
+/// Returns what to tell the user when the picture is damaged or too large, when this system
+/// cannot read its format, or when the conversion takes too long.
+pub(super) fn convert_foreign_image(
+    bytes: Vec<u8>,
+    format: ForeignFormat,
+) -> Result<ReencodedImage, String> {
+    let cannot_be_sent =
+        |reason: String| format!("{} image cannot be sent: {reason}", format.name());
+    let decoder_slot = match format {
+        ForeignFormat::Bmp | ForeignFormat::Tiff => None,
+        ForeignFormat::Heic | ForeignFormat::Avif => {
+            let slot = SYSTEM_DECODERS
+                .acquire(CONVERSION_TIME_LIMIT)
+                .ok_or_else(|| {
+                    cannot_be_sent(format!(
+                        "earlier conversions are stuck, so no other can start until they end or \
+                         Shale is restarted. {EXPORT_HINT}"
+                    ))
+                })?;
+            Some(slot)
+        }
+    };
+    within_time_limit(CONVERSION_TIME_LIMIT, move |cancel| match format {
+        ForeignFormat::Bmp => convert_uncompressed(&bytes, ImageFormat::Bmp, cancel),
+        ForeignFormat::Tiff => convert_uncompressed(&bytes, ImageFormat::Tiff, cancel),
+        // Photos are compressed with loss already, and a PNG of one would be many times larger.
+        ForeignFormat::Heic | ForeignFormat::Avif => {
+            let decoded = system_codec::decode(&bytes, format, MAX_IMAGE_PIXELS);
+            // The rest can be stopped, so it needs no slot.
+            drop(decoder_slot);
+            let decoded = decoded?;
+            let picture = Picture {
+                image: decoded.image,
+                original_size: decoded.original_size,
+                icc_profile: None,
+            };
+            encode_to_fit(
+                picture,
+                shale_providers::PORTABLE_IMAGE_LIMITS,
+                false,
+                cancel,
+            )
+        }
+    })
+    .map_err(cannot_be_sent)
 }
 
 /// Decodes and fits base64 image data, or returns the remembered outcome.
@@ -524,21 +898,20 @@ fn fit_image_data(data: &str, limits: ImageLimits, cancel: &CancellationToken) -
         .decode(data)
         .map_err(|_| UNREADABLE.to_owned())
         .and_then(|bytes| {
-            // A decoder that panics must not end every later turn with this picture.
-            std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                Ok(match fit_to_limits(&bytes, limits, cancel)? {
-                    Some(converted) => FittedImage::Replaced {
-                        size_bytes: converted.bytes.len() as u64,
-                        mime_type: converted.mime_type,
-                        data_base64: shale_core::encode_base64(&converted.bytes).into(),
-                    },
-                    None => FittedImage::Unchanged {
-                        size_bytes: bytes.len() as u64,
-                        mime_type: sniff_image_mime(&bytes).ok_or(UNREADABLE)?,
-                    },
-                })
-            }))
-            .unwrap_or_else(|_| Err(UNREADABLE.to_owned()))
+            let fitted = catch_decoder_panic(|| fit_to_limits(&bytes, limits, cancel))
+                .unwrap_or_else(|| Err(UNREADABLE.to_owned()))?;
+            Ok(match fitted {
+                Some(converted) => FittedImage::Replaced {
+                    size_bytes: converted.bytes.len() as u64,
+                    mime_type: converted.mime_type,
+                    size_change: converted.size_change,
+                    data_base64: shale_core::encode_base64(&converted.bytes).into(),
+                },
+                None => FittedImage::Unchanged {
+                    size_bytes: bytes.len() as u64,
+                    mime_type: sniff_image_mime(&bytes).ok_or(UNREADABLE)?,
+                },
+            })
         });
     // A stopped attempt says nothing about the image.
     if !cancel.is_cancelled() {
@@ -550,6 +923,8 @@ fn fit_image_data(data: &str, limits: ImageLimits, cancel: &CancellationToken) -
 /// Checks that an image attachment is readable, fits it to `limits`, and corrects its
 /// MIME type and size to match the actual bytes. Other attachments are left alone.
 ///
+/// Returns the change when the image was made smaller.
+///
 /// # Errors
 /// Returns the reason when the image has no data, is damaged, has an unsupported format,
 /// or cannot be made to fit, or when `cancel` was triggered. The attachment is unchanged
@@ -558,9 +933,9 @@ pub(super) fn fit_image_attachment(
     attachment: &mut Attachment,
     limits: ImageLimits,
     cancel: &CancellationToken,
-) -> Result<(), String> {
+) -> Result<Option<SizeChange>, String> {
     if attachment.kind != AttachmentKind::Image {
-        return Ok(());
+        return Ok(None);
     }
     let data = attachment.data_base64.as_deref().unwrap_or_default().trim();
     if data.is_empty() {
@@ -574,41 +949,272 @@ pub(super) fn fit_image_attachment(
         } => {
             attachment.size_bytes = size_bytes;
             attachment.mime_type = mime_type.to_owned();
+            Ok(None)
         }
         FittedImage::Replaced {
             size_bytes,
             mime_type,
             data_base64,
+            size_change,
         } => {
             attachment.size_bytes = size_bytes;
             attachment.mime_type = mime_type.to_owned();
             attachment.data_base64 = Some(data_base64.as_ref().to_owned());
+            Ok(size_change)
         }
     }
-    Ok(())
 }
 
 /// Fits attachments of a new message before it is stored, so that later turns do not
 /// have to shrink them again. An image that cannot be fitted is kept as it is, and
 /// [`fit_history_images`] reports it when the request is built.
-pub(super) fn fit_new_attachments(attachments: &mut [Attachment]) {
+///
+/// Returns the images that were made smaller.
+pub(super) fn fit_new_attachments(attachments: &mut [Attachment]) -> Vec<SmallerImage> {
     let never_cancelled = CancellationToken::new();
+    let mut smaller = Vec::new();
     for attachment in attachments {
-        if let Err(reason) = fit_image_attachment(
+        match fit_image_attachment(
             attachment,
             shale_providers::PORTABLE_IMAGE_LIMITS,
             &never_cancelled,
         ) {
-            tracing::warn!(attachment_id = %attachment.id, reason, "could not fit new image");
+            Ok(change) => smaller.extend(change.map(|change| SmallerImage {
+                id: attachment.id,
+                name: attachment.name.clone(),
+                change,
+            })),
+            Err(reason) => {
+                tracing::warn!(attachment_id = %attachment.id, reason, "could not fit new image");
+            }
         }
     }
+    smaller
+}
+
+/// Text of the notification for images that were made smaller.
+pub(super) fn smaller_images_notice(smaller: &[SmallerImage]) -> String {
+    const MAX_NAMED: usize = 3;
+    let mut parts: Vec<String> = smaller
+        .iter()
+        .take(MAX_NAMED)
+        .map(|image| {
+            let SizeChange { from, to } = image.change;
+            format!(
+                "`{}`, {} x {} to {} x {}",
+                image.name, from.0, from.1, to.0, to.1
+            )
+        })
+        .collect();
+    if smaller.len() > MAX_NAMED {
+        parts.push(format!("{} more", smaller.len() - MAX_NAMED));
+    }
+    parts.join("; ")
+}
+
+/// An image that was left out of a request because of the limits for the whole request.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct OmittedImage {
+    pub(super) id: AttachmentId,
+    pub(super) name: String,
+}
+
+/// The images of `history` that are part of a request. Images of other roles are never sent.
+pub(super) fn sent_images(history: &[Message]) -> ImageUsage {
+    history
+        .iter()
+        .filter(|message| message.role == Role::User)
+        .flat_map(|message| &message.attachments)
+        .map(ImageUsage::of)
+        .fold(ImageUsage::default(), ImageUsage::plus)
+}
+
+/// Replaces the oldest images of `history` by a short note, until the images and
+/// `other_body_bytes` of other content are within `limits`.
+///
+/// Every turn replays all images of a conversation. Without this, a conversation that has
+/// reached a limit could never be continued. Only the outgoing copy may be passed here.
+///
+/// More is left out than needed, up to the next quarter of the limit. Otherwise each new image
+/// would push out one more old one, and with it change an early message. The prompt cache of a
+/// provider covers only what is the same from the start, so it would never be used again. The
+/// amount depends only on how far the conversation is over the limit, so that every turn comes
+/// to the same images until the next step. The newest images are left out only when they have to.
+pub(super) fn omit_oldest_images(
+    history: &mut [Message],
+    limits: RequestLimits,
+    other_body_bytes: usize,
+) -> Vec<OmittedImage> {
+    let has_images = |message: &Message| {
+        message.role == Role::User
+            && message
+                .attachments
+                .iter()
+                .any(|attachment| ImageUsage::of(attachment).images > 0)
+    };
+    let Some(newest) = history.iter().rposition(has_images) else {
+        return Vec::new();
+    };
+    let sent = sent_images(history);
+    let excess_images = limits
+        .max_images
+        .map_or(0, |max| sent.images.saturating_sub(max));
+    let excess_bytes = limits.max_body_bytes.map_or(0, |max| {
+        sent.body_bytes
+            .saturating_add(other_body_bytes)
+            .saturating_sub(max)
+    });
+    let in_steps = |excess: usize, limit: Option<usize>| {
+        let step = limit.map_or(1, |max| (max / OMISSION_STEP_DIVISOR).max(1));
+        excess.div_ceil(step).saturating_mul(step)
+    };
+    let target_images = in_steps(excess_images, limits.max_images);
+    let target_bytes = in_steps(excess_bytes, limits.max_body_bytes);
+
+    let mut left_out = ImageUsage::default();
+    let mut omitted = Vec::new();
+    for (index, message) in history.iter_mut().enumerate() {
+        if message.role != Role::User {
+            continue;
+        }
+        let (enough_images, enough_bytes) = if index == newest {
+            (excess_images, excess_bytes)
+        } else {
+            (target_images, target_bytes)
+        };
+        let content = &mut message.content;
+        message.attachments.retain(|attachment| {
+            let usage = ImageUsage::of(attachment);
+            let is_enough = left_out.images >= enough_images && left_out.body_bytes >= enough_bytes;
+            if usage.images == 0 || is_enough {
+                return true;
+            }
+            left_out = left_out.plus(usage);
+            if !content.is_empty() {
+                content.push_str("\n\n");
+            }
+            content.push_str(&format!("[image omitted: {}]", attachment.name));
+            omitted.push(OmittedImage {
+                id: attachment.id,
+                name: attachment.name.clone(),
+            });
+            false
+        });
+    }
+    omitted
+}
+
+/// Length of `value` as JSON, without building the JSON.
+fn json_len(value: &impl serde::Serialize) -> usize {
+    struct ByteCounter(usize);
+    impl Write for ByteCounter {
+        fn write(&mut self, data: &[u8]) -> std::io::Result<usize> {
+            self.0 += data.len();
+            Ok(data.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = ByteCounter(0);
+    // Counting cannot fail, and the values passed here have only string keys.
+    let _ = serde_json::to_writer(&mut counter, value);
+    counter.0
+}
+
+/// Upper estimate of how much everything except images adds to a request body.
+fn body_bytes_without_images(request: &ChatRequest) -> usize {
+    /// JSON for the structure of the request, and for that of each message.
+    const REQUEST_JSON_BYTES: usize = 64 * 1024;
+    const MESSAGE_JSON_BYTES: usize = 1024;
+    const MAX_TEXT_BASE64_BYTES: usize = shale_providers::MAX_INLINE_TEXT_BYTES.div_ceil(3) * 4;
+
+    let messages = request.messages.iter().map(|message| {
+        let attached_text: usize = message
+            .attachments
+            .iter()
+            .filter(|attachment| attachment.kind != AttachmentKind::Image)
+            .filter_map(|attachment| attachment.data_base64.as_ref())
+            // Text is sent as plain JSON text. Its base64 form is a third longer, and escaped
+            // quotes and line breaks can add more than that.
+            .map(|data| data.len().min(MAX_TEXT_BASE64_BYTES) * 2)
+            .sum();
+        MESSAGE_JSON_BYTES
+            + json_len(&message.content)
+            + json_len(&message.reasoning)
+            // Some providers take the arguments as JSON inside of a JSON string.
+            + json_len(&message.tool_calls) * 2
+            + attached_text
+    });
+    REQUEST_JSON_BYTES
+        + messages.sum::<usize>()
+        + json_len(&request.params)
+        + json_len(&request.tools)
+        + json_len(&request.replay_state)
+}
+
+/// Leaves the oldest images out of `request` until its body is within `limits`.
+///
+/// Call it for every round of a turn, because tool results make the request grow.
+pub(super) fn fit_request(request: &mut ChatRequest, limits: RequestLimits) -> Vec<OmittedImage> {
+    if limits.max_body_bytes.is_none() || sent_images(&request.messages).images == 0 {
+        return Vec::new();
+    }
+    let other_body_bytes = body_bytes_without_images(request);
+    // The number of images was limited before they were fitted.
+    let limits = RequestLimits {
+        max_images: None,
+        ..limits
+    };
+    omit_oldest_images(&mut request.messages, limits, other_body_bytes)
+}
+
+/// Text of the notification for images that the request limits of `provider` left out.
+pub(super) fn left_out_images_notice(
+    omitted: &[OmittedImage],
+    limits: RequestLimits,
+    provider: ProviderKind,
+) -> String {
+    const MAX_NAMED: usize = 5;
+    let mut names: Vec<String> = omitted
+        .iter()
+        .take(MAX_NAMED)
+        .map(|image| format!("`{}`", image.name))
+        .collect();
+    if omitted.len() > MAX_NAMED {
+        names.push(format!("{} more", omitted.len() - MAX_NAMED));
+    }
+    let allowed: Vec<String> = [
+        limits.max_images.map(|count| format!("{count} images")),
+        limits
+            .max_body_bytes
+            .map(|bytes| format!("{} MB", bytes / 1_000_000)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    format!(
+        "Shale sends at most {} in one request to {}, so the oldest images are no longer sent: \
+         {}. They stay in the conversation.",
+        allowed.join(" and "),
+        provider.display_name(),
+        names.join(", ")
+    )
+}
+
+/// What [`fit_history_images`] did.
+#[derive(Debug, Default)]
+pub(super) struct FittedHistory {
+    /// One description for each image that was left out.
+    pub(super) omitted: Vec<String>,
+    /// The images that were made smaller, also when an earlier turn already did so.
+    pub(super) smaller: Vec<SmallerImage>,
 }
 
 /// Fits every image replayed in `history` to the limits of the active provider.
 ///
 /// An image that cannot be fitted is replaced by a note in its message. Sending it
-/// would fail this turn and every later turn of the conversation. Returns one
-/// description per omitted image.
+/// would fail this turn and every later turn of the conversation.
 ///
 /// Returns early when `cancel` is triggered. The history is then only partly fitted and
 /// must not be sent.
@@ -616,13 +1222,21 @@ pub(super) fn fit_history_images(
     history: &mut [Message],
     limits: ImageLimits,
     cancel: &CancellationToken,
-) -> Vec<String> {
+) -> FittedHistory {
     let mut omitted = Vec::new();
+    let mut smaller = Vec::new();
     for message in history {
         let mut notes = Vec::new();
         message.attachments.retain_mut(|attachment| {
             match fit_image_attachment(attachment, limits, cancel) {
-                Ok(()) => true,
+                Ok(change) => {
+                    smaller.extend(change.map(|change| SmallerImage {
+                        id: attachment.id,
+                        name: attachment.name.clone(),
+                        change,
+                    }));
+                    true
+                }
                 Err(_) if cancel.is_cancelled() => true,
                 Err(reason) => {
                     notes.push(format!("`{}` was not sent: {reason}", attachment.name));
@@ -638,7 +1252,7 @@ pub(super) fn fit_history_images(
         }
         omitted.append(&mut notes);
     }
-    omitted
+    FittedHistory { omitted, smaller }
 }
 
 /// Text of the warning for the images that [`fit_history_images`] left out. Imported
@@ -659,7 +1273,7 @@ mod tests {
     use std::cell::Cell;
 
     use image::{Rgba, RgbaImage};
-    use shale_core::{AttachmentId, ConversationId};
+    use shale_core::{ConversationId, ModelParams};
 
     use super::*;
 
@@ -675,12 +1289,12 @@ mod tests {
         mime_types: shale_providers::ALLOWED_IMAGE_MIMES,
     };
 
-    fn fit(attachment: &mut Attachment, limits: ImageLimits) -> Result<(), String> {
+    fn fit(attachment: &mut Attachment, limits: ImageLimits) -> Result<Option<SizeChange>, String> {
         fit_image_attachment(attachment, limits, &CancellationToken::new())
     }
 
     fn fit_history(history: &mut [Message], limits: ImageLimits) -> Vec<String> {
-        fit_history_images(history, limits, &CancellationToken::new())
+        fit_history_images(history, limits, &CancellationToken::new()).omitted
     }
 
     fn encoded(image: &DynamicImage, format: ImageFormat) -> Vec<u8> {
@@ -759,9 +1373,14 @@ mod tests {
             .expect("encode png");
         assert!(tall.len() < LIMITS.max_bytes);
         let mut att = attachment("tall.png", "image/png", &tall);
-        fit(&mut att, LIMITS).expect("fits");
+        let change = fit(&mut att, LIMITS).expect("fits");
         let image = image::load_from_memory(&decoded(&att)).expect("decodable");
         assert_eq!((image.width(), image.height()), (5, 400));
+        let expected = SizeChange {
+            from: (10, 800),
+            to: (5, 400),
+        };
+        assert_eq!(change, Some(expected));
     }
 
     #[test]
@@ -787,7 +1406,7 @@ mod tests {
     fn images_within_limits_keep_their_bytes_but_get_the_real_mime_type() {
         let png = noise_png(20, 20, 255);
         let mut att = attachment("photo.jpg", "image/jpeg", &png);
-        fit(&mut att, LIMITS).expect("fits");
+        assert_eq!(fit(&mut att, LIMITS), Ok(None), "not made smaller");
         assert_eq!(decoded(&att), png);
         assert_eq!(att.mime_type, "image/png");
     }
@@ -960,7 +1579,8 @@ mod tests {
         let cancel = CancellationToken::new();
         cancel.cancel();
 
-        assert!(fit_history_images(&mut history, LIMITS, &cancel).is_empty());
+        let stopped = fit_history_images(&mut history, LIMITS, &cancel);
+        assert!(stopped.omitted.is_empty() && stopped.smaller.is_empty());
         assert_eq!(DECODE_COUNT.with(Cell::get), 0);
 
         assert!(fit_history(&mut history, LIMITS).is_empty());
@@ -1008,6 +1628,7 @@ mod tests {
                 size_bytes: 1,
                 mime_type: "image/png",
                 data_base64: Arc::clone(&large),
+                size_change: None,
             })
         };
         cache.insert(cache_key(0), Err(UNREADABLE.into()), start);
@@ -1207,5 +1828,376 @@ mod tests {
             "image 3\nimage 4\nimage 5\nimage 6\nimage 7\n\
              Earlier images that were not sent: 2"
         );
+    }
+
+    fn request_with(messages: Vec<Message>) -> ChatRequest {
+        ChatRequest::new("model", messages, ModelParams::default())
+    }
+
+    fn user_message(text: &str, images: &[&str]) -> Message {
+        let mut message = Message::user(ConversationId::new(), None, text);
+        message.attachments = images
+            .iter()
+            .map(|name| attachment(name, "image/png", &[7; 3_000]))
+            .collect();
+        message
+    }
+
+    fn image_limit(max_images: usize) -> RequestLimits {
+        RequestLimits {
+            max_images: Some(max_images),
+            max_body_bytes: None,
+        }
+    }
+
+    /// Changing an early message makes the prompt cache of the provider useless.
+    #[test]
+    fn a_growing_conversation_rarely_changes_what_was_sent_before() {
+        const MAX_IMAGES: usize = 20;
+        const TURNS: usize = 60;
+        let all: Vec<Message> = (0..TURNS)
+            .map(|turn| user_message("look", &[&format!("{turn}.png")]))
+            .collect();
+        let one_image = sent_images(&all[..1]).body_bytes;
+        let by_size = RequestLimits {
+            max_images: None,
+            max_body_bytes: Some(one_image * MAX_IMAGES),
+        };
+        for limits in [image_limit(MAX_IMAGES), by_size] {
+            let mut previous: Vec<Message> = Vec::new();
+            let mut changes = 0;
+            for turn in 1..=TURNS {
+                let mut history = all[..turn].to_vec();
+                omit_oldest_images(&mut history, limits, 0);
+                let kept = sent_images(&history).images;
+                assert!(kept <= MAX_IMAGES);
+                assert!(
+                    kept >= turn.min(MAX_IMAGES * 3 / 4),
+                    "{kept} in turn {turn}"
+                );
+                let is_same = previous.iter().zip(&history).all(|(before, after)| {
+                    before.content == after.content && before.attachments == after.attachments
+                });
+                changes += usize::from(!is_same);
+                previous = history;
+            }
+            // 40 images are over the limit, and each step frees five.
+            assert_eq!(changes, 8, "{limits:?}");
+        }
+    }
+
+    #[test]
+    fn the_newest_images_are_left_out_only_when_they_have_to() {
+        let mut history = [
+            user_message("old", &["a.png"]),
+            user_message(
+                "new",
+                &[
+                    "b.png", "c.png", "d.png", "e.png", "f.png", "g.png", "h.png", "i.png",
+                ],
+            ),
+        ];
+        // One image over the limit. A step is two images, but the second one is new.
+        let omitted = omit_oldest_images(&mut history, image_limit(8), 0);
+        assert_eq!(omitted.len(), 1);
+        assert_eq!(omitted[0].name, "a.png");
+    }
+
+    #[test]
+    fn oldest_images_are_left_out_first_with_a_note_in_their_place() {
+        let mut history = [
+            user_message("first", &["a.png", "b.png"]),
+            user_message("", &["c.png"]),
+            user_message("last", &["d.png"]),
+        ];
+        let omitted = omit_oldest_images(&mut history, image_limit(2), 0);
+        let names: Vec<_> = omitted.iter().map(|image| image.name.as_str()).collect();
+        assert_eq!(names, ["a.png", "b.png"]);
+        assert_eq!(
+            history[0].content,
+            "first\n\n[image omitted: a.png]\n\n[image omitted: b.png]"
+        );
+        assert_eq!(sent_images(&history).images, 2);
+        assert_eq!(history[1].content, "");
+
+        // Room for one image and a half.
+        let one_image = sent_images(&history[2..]).body_bytes;
+        let limits = RequestLimits {
+            max_images: None,
+            max_body_bytes: Some(one_image * 3 / 2),
+        };
+        let omitted = omit_oldest_images(&mut history, limits, 0);
+        assert_eq!(omitted[0].name, "c.png");
+        assert_eq!(history[1].content, "[image omitted: c.png]");
+        assert_eq!(history[2].attachments.len(), 1);
+    }
+
+    #[test]
+    fn images_that_are_never_sent_do_not_count() {
+        let mut imported = user_message("", &["name-only.png"]);
+        imported.attachments[0].data_base64 = None;
+        let mut reply = user_message("", &["reply.png"]);
+        reply.role = Role::Assistant;
+        let mut history = [imported, reply, user_message("", &["new.png"])];
+        assert!(omit_oldest_images(&mut history, image_limit(1), 0).is_empty());
+    }
+
+    #[test]
+    fn growing_text_pushes_images_out_of_a_request() {
+        let limits = RequestLimits {
+            max_images: None,
+            max_body_bytes: Some(200_000),
+        };
+        let messages = vec![
+            user_message("look", &["old.png"]),
+            user_message("", &["new.png"]),
+        ];
+        assert!(fit_request(&mut request_with(messages.clone()), limits).is_empty());
+
+        // Like the result of a tool in a later round. Quotes take two bytes in JSON.
+        let mut grown = messages;
+        grown.push(Message::user(
+            ConversationId::new(),
+            None,
+            "\"".repeat(63_000),
+        ));
+        let mut request = request_with(grown);
+        let omitted = fit_request(&mut request, limits);
+        assert_eq!(omitted.len(), 1);
+        assert_eq!(omitted[0].name, "old.png");
+        assert_eq!(sent_images(&request.messages).images, 1);
+    }
+
+    #[test]
+    fn claude_gets_smaller_images_when_there_are_more_than_twenty() {
+        let max_side = |kind: ProviderKind, count| {
+            shale_providers::image_limits_for_request(kind, kind.default_base_url(), count)
+                .max_dimension
+        };
+        assert_eq!(max_side(ProviderKind::Anthropic, 20), Some(8_000));
+        assert_eq!(max_side(ProviderKind::Anthropic, 21), Some(3_000));
+        assert_eq!(max_side(ProviderKind::Google, 21), None);
+    }
+
+    /// Pictures stored by older versions or imported can be larger than what is stored today.
+    #[test]
+    fn claude_on_other_platforms_gets_images_of_at_most_five_megabytes() {
+        let max_encoded = |url| {
+            let limits = shale_providers::image_limits_for_request(ProviderKind::Anthropic, url, 1);
+            limits.max_bytes.div_ceil(3) * 4
+        };
+        assert_eq!(
+            max_encoded(ProviderKind::Anthropic.default_base_url()),
+            10_000_000
+        );
+        assert_eq!(
+            max_encoded("https://bedrock-mantle.us-east-1.api.aws/anthropic/v1"),
+            5_000_000
+        );
+    }
+
+    #[test]
+    fn notice_names_the_limits_and_some_images() {
+        let omitted: Vec<OmittedImage> = (0..7)
+            .map(|index| OmittedImage {
+                id: AttachmentId::new(),
+                name: format!("{index}.png"),
+            })
+            .collect();
+        let limits = shale_core::request_limits(ProviderKind::Google, "", None);
+        let notice = left_out_images_notice(&omitted, limits, ProviderKind::Google);
+        assert!(
+            notice.starts_with("Shale sends at most 3600 images and 20 MB in one request to"),
+            "{notice}"
+        );
+        assert!(
+            notice.contains("`0.png`") && notice.contains("2 more"),
+            "{notice}"
+        );
+        assert!(!notice.contains("`5.png`"), "{notice}");
+    }
+
+    #[test]
+    fn bmp_and_tiff_become_png_and_keep_their_pixels() {
+        for (format, source) in [
+            (ForeignFormat::Bmp, ImageFormat::Bmp),
+            (ForeignFormat::Tiff, ImageFormat::Tiff),
+        ] {
+            let bytes = encoded(&gradient(), source);
+            assert_eq!(ForeignFormat::from_content(&bytes), Some(format));
+            let converted = convert_foreign_image(bytes.clone(), format).expect("converts");
+            assert_eq!(converted.size_change, None);
+            let png = converted.bytes;
+            assert_eq!(sniff_image_mime(&png), Some("image/png"));
+            let image = image::load_from_memory(&png).expect("decodable");
+            assert_eq!(image.into_rgb8(), gradient().into_rgb8());
+
+            let error = convert_foreign_image(bytes[..bytes.len() / 2].to_vec(), format)
+                .expect_err("cut-off file");
+            assert!(error.contains(format.name()), "{error}");
+            assert!(error.contains("as PNG or JPEG"), "{error}");
+        }
+    }
+
+    /// A small file can announce any size, and must be refused before memory is reserved.
+    #[test]
+    fn huge_bmp_and_tiff_are_refused_by_their_header() {
+        let mut bmp = encoded(&gradient(), ImageFormat::Bmp);
+        bmp[18..22].copy_from_slice(&60_000_i32.to_le_bytes());
+        bmp[22..26].copy_from_slice(&60_000_i32.to_le_bytes());
+        let error = convert_foreign_image(bmp, ForeignFormat::Bmp).expect_err("too large");
+        assert!(error.contains(TOO_MANY_PIXELS), "{error}");
+
+        // 100 megapixels are allowed, but not with 16 bytes for each of them.
+        assert!(check_decoded_size(ImageFormat::Tiff, 10_000, 10_000, 1_600_000_000).is_err());
+        assert!(check_decoded_size(ImageFormat::Tiff, 10_000, 10_000, 300_000_000).is_ok());
+    }
+
+    /// The decoder cannot read these, although the file is fine.
+    #[test]
+    fn tiff_with_a_palette_says_to_export_the_picture() {
+        let gray = DynamicImage::ImageLuma8(image::GrayImage::new(8, 8));
+        let mut tiff = encoded(&gray, ImageFormat::Tiff);
+        // The tag for the kind of colors: number 262, one 16-bit value.
+        let tag = [0x06, 0x01, 3, 0, 1, 0, 0, 0];
+        let position = tiff
+            .windows(tag.len())
+            .position(|window| window == tag)
+            .expect("PhotometricInterpretation");
+        tiff[position + tag.len()] = 3;
+
+        let error = convert_foreign_image(tiff, ForeignFormat::Tiff).expect_err("palette");
+        assert!(error.contains("colors"), "{error}");
+        assert!(error.contains("Export it as PNG or JPEG"), "{error}");
+    }
+
+    #[test]
+    fn color_profile_of_a_tiff_is_kept() {
+        let mut profile = vec![0_u8; 132];
+        profile[16..20].copy_from_slice(b"RGB ");
+        profile[36..40].copy_from_slice(b"acsp");
+        let tiff_with = |image: DynamicImage, profile: &[u8]| {
+            let mut tiff = Cursor::new(Vec::new());
+            let mut encoder = image::codecs::tiff::TiffEncoder::new(&mut tiff);
+            encoder
+                .set_icc_profile(profile.to_vec())
+                .expect("TIFF has profiles");
+            image.write_with_encoder(encoder).expect("encode tiff");
+            tiff.into_inner()
+        };
+        let profile_after = |tiff: Vec<u8>| {
+            let png = convert_foreign_image(tiff, ForeignFormat::Tiff).expect("converts");
+            image::codecs::png::PngDecoder::new(Cursor::new(png.bytes))
+                .expect("png")
+                .icc_profile()
+                .expect("readable profile")
+        };
+
+        let kept = profile_after(tiff_with(gradient(), &profile)).expect("profile");
+        assert_eq!(Some(&kept), clean_icc_profile(&profile).as_ref());
+
+        // It is also kept when a provider needs the stored picture smaller.
+        let stored = convert_foreign_image(tiff_with(gradient(), &profile), ForeignFormat::Tiff)
+            .expect("converts");
+        let limits = ImageLimits {
+            max_dimension: Some(32),
+            ..LIMITS
+        };
+        let mut smaller = attachment("scan.png", "image/png", &stored.bytes);
+        let change = fit(&mut smaller, limits).expect("fits").expect("smaller");
+        assert_eq!(change.to, (32, 32));
+        assert_eq!(smaller.mime_type, "image/jpeg");
+        let profile_of_smaller =
+            image::codecs::jpeg::JpegDecoder::new(Cursor::new(decoded(&smaller)))
+                .expect("jpeg")
+                .icc_profile()
+                .expect("readable profile");
+        assert_eq!(profile_of_smaller, Some(kept));
+
+        // The stored picture has RGB pixels, which a profile for gray does not describe.
+        let mut gray_profile = profile.clone();
+        gray_profile[16..20].copy_from_slice(b"GRAY");
+        let gray = DynamicImage::ImageLuma8(image::GrayImage::new(8, 8));
+        assert_eq!(profile_after(tiff_with(gray, &gray_profile)), None);
+    }
+
+    #[test]
+    fn conversion_is_given_up_and_stopped_after_the_time_limit() {
+        let (sender, receiver) = mpsc::channel();
+        // Like a decoder that never comes to an end by itself.
+        let result: Result<(), String> =
+            within_time_limit(Duration::from_millis(20), move |cancel| {
+                while !cancel.is_cancelled() {
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                sender.send(()).expect("the test waits");
+                Ok(())
+            });
+        let error = result.expect_err("took too long");
+        assert!(error.contains("took longer than"), "{error}");
+        assert!(error.contains(EXPORT_HINT), "{error}");
+        receiver
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the work was told to stop");
+
+        let panicked = within_time_limit::<()>(Duration::from_secs(30), |_| {
+            panic!("a decoder that panics on a damaged picture")
+        });
+        assert!(panicked.expect_err("no result").contains(UNREADABLE));
+    }
+
+    #[test]
+    fn stuck_system_decoders_block_new_ones_until_they_end() {
+        static SLOTS: DecoderSlots = DecoderSlots::new();
+        let long = Duration::from_secs(60);
+        let first = SLOTS.acquire(long).expect("free slot");
+        let _second = SLOTS.acquire(long).expect("free slot");
+
+        // Both have run for longer than this limit, so waiting for them is pointless.
+        std::thread::sleep(Duration::from_millis(5));
+        assert!(SLOTS.acquire(Duration::from_millis(1)).is_none());
+
+        // A decoder that still has time is waited for.
+        let waiting = std::thread::spawn(move || SLOTS.acquire(long).is_some());
+        std::thread::sleep(Duration::from_millis(20));
+        assert!(!waiting.is_finished());
+        drop(first);
+        assert!(waiting.join().expect("no panic"));
+    }
+
+    #[test]
+    fn decoder_cannot_read_on_after_a_stop() {
+        let cancel = CancellationToken::new();
+        let bytes = [0_u8; 1_000];
+        let mut reader = StoppableReader::new(&bytes, &cancel);
+        let mut byte = [0_u8; 1];
+        for _ in 0..200 {
+            reader.read_exact(&mut byte).expect("not stopped");
+        }
+        cancel.cancel();
+        let reads = (0..200)
+            .take_while(|_| reader.read_exact(&mut byte).is_ok())
+            .count();
+        assert!(reads < 64, "{reads}");
+    }
+
+    #[test]
+    fn notice_about_smaller_images_is_short() {
+        let smaller: Vec<SmallerImage> = (0..5)
+            .map(|index| SmallerImage {
+                id: AttachmentId::new(),
+                name: format!("{index}.png"),
+                change: SizeChange {
+                    from: (5_120, 2_880),
+                    to: (2_880, 1_620),
+                },
+            })
+            .collect();
+        assert_eq!(
+            smaller_images_notice(&smaller[..1]),
+            "`0.png`, 5120 x 2880 to 2880 x 1620"
+        );
+        let notice = smaller_images_notice(&smaller);
+        assert!(notice.ends_with("; 2 more"), "{notice}");
     }
 }

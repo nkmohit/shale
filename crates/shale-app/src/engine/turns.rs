@@ -118,7 +118,7 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
 
         let mut user_msg = Message::user(conversation_id, effective_parent, stored_content);
         user_msg.attachments = attachments;
-        fit_new_attachments(&mut user_msg.attachments);
+        let smaller_images = fit_new_attachments(&mut user_msg.attachments);
         let user_msg = tree.insert_new_message(user_msg)?;
         let user_id = user_msg.id;
 
@@ -168,12 +168,20 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
             history,
             conversations_changed,
             omitted_images,
+            smaller_images,
         ))
     })
     .await;
 
-    let (tree, user_msg, assistant_msg, history, conversations_changed, omitted_images) = match prep
-    {
+    let (
+        tree,
+        user_msg,
+        assistant_msg,
+        history,
+        conversations_changed,
+        omitted_images,
+        smaller_images,
+    ) = match prep {
         Ok(Ok(tuple)) => tuple,
         Ok(Err(err)) => {
             state.notify(
@@ -209,6 +217,7 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
     });
     state.emit(CoreEvent::ConversationUpdated { conversation: conv });
     state.notify_images_not_sent(&omitted_images);
+    state.notify_images_made_smaller(&smaller_images);
 
     spawn_assistant_stream(
         Arc::clone(state),
@@ -268,7 +277,7 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
             None => task_state.load_tree_blocking(conversation_id)?,
         };
         reconcile_tree_in_progress_messages(&task_state, &mut tree)?;
-        fit_new_attachments(&mut attachments);
+        let smaller_images = fit_new_attachments(&mut attachments);
         let branched_id = tree.edit_and_branch(target_message_id, new_content, attachments)?;
         let branched_msg = tree.get(branched_id).cloned().ok_or_else(|| {
             shale_store::StoreError::from(shale_core::CoreError::MessageNotFound(branched_id))
@@ -287,13 +296,26 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
         let assistant_msg = tree.insert_new_message(assistant_msg)?;
         tree.conversation_mut().updated_at = store.insert_turn(&branched_msg, &assistant_msg)?;
 
-        Ok::<_, shale_store::StoreError>((tree, assistant_msg, history, omitted_images))
+        Ok::<_, shale_store::StoreError>((
+            tree,
+            assistant_msg,
+            history,
+            omitted_images,
+            smaller_images,
+        ))
     })
     .await;
 
-    let saved = match prep {
-        Ok(Ok(tuple)) => Ok(tuple),
-        Ok(Err(err)) => Err(err.to_string()),
+    let (tree, assistant_msg, history, omitted_images, smaller_images) = match prep {
+        Ok(Ok(tuple)) => tuple,
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "Edit & Branch Failed",
+                format!("{err}"),
+            );
+            return;
+        }
         Err(err) => {
             tracing::error!(error = %err, "edit_and_branch preparation panicked");
             Err("unexpected internal error".to_owned())
@@ -321,6 +343,7 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
         tree: Box::new(tree),
     });
     state.notify_images_not_sent(&omitted_images);
+    state.notify_images_made_smaller(&smaller_images);
 
     spawn_assistant_stream(
         Arc::clone(state),

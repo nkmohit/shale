@@ -15,7 +15,8 @@ use base64::engine::general_purpose::STANDARD;
 use flate2::Compression;
 use flate2::read::ZlibDecoder;
 use flate2::write::ZlibEncoder;
-use icc::{MAX_ICC_BYTES, clean_icc_profile};
+use icc::MAX_ICC_BYTES;
+pub(super) use icc::clean_icc_profile;
 use image::codecs::jpeg::{JpegDecoder, JpegEncoder};
 use image::codecs::png::{PngDecoder, PngEncoder};
 use image::codecs::webp::WebPDecoder;
@@ -23,10 +24,9 @@ use image::metadata::Orientation;
 use image::{DynamicImage, ImageDecoder, ImageEncoder as _, ImageFormat, ImageResult, Limits};
 use shale_core::{Attachment, AttachmentKind, Message};
 
-use super::images::{check_decoded_size, jpeg_has_end_marker};
-
-/// Largest decoded pixel buffer accepted, so a small file cannot expand without bound.
-const MAX_DECODED_BYTES: u64 = 512 * 1024 * 1024;
+use super::images::{
+    MAX_DECODED_IMAGE_BYTES, catch_decoder_panic, check_decoded_size, jpeg_has_end_marker,
+};
 
 /// Quality for photos whose rotation is baked into the pixels.
 const ROTATED_JPEG_QUALITY: u8 = 90;
@@ -86,12 +86,8 @@ pub(super) fn strip_image_metadata(bytes: &[u8]) -> Result<StrippedImage, String
             reencoded_mime: None,
         });
     }
-    // A decoder that panics must not end every later turn with this picture.
-    let baked = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        bake_orientation(&stripped.bytes, format, orientation)
-    }))
-    .unwrap_or(Ok(None));
-    match baked {
+    let baked = catch_decoder_panic(|| bake_orientation(&stripped.bytes, format, orientation));
+    match baked.unwrap_or(Ok(None)) {
         // The encoders write color profiles in their own way, so bring them to the same form.
         Ok(Some((rotated, mime_type))) => Ok(StrippedImage {
             bytes: strip_image_metadata(&rotated)?.bytes,
@@ -210,6 +206,8 @@ fn bake_orientation(
     format: ImageFormat,
     orientation: Orientation,
 ) -> ImageResult<Option<(Vec<u8>, &'static str)>> {
+    // The decoder fills the missing part of a cut-off JPEG with gray, and encoding that would
+    // make the file look complete.
     if format == ImageFormat::Jpeg && !jpeg_has_end_marker(bytes) {
         return Ok(None);
     }
@@ -219,7 +217,7 @@ fn bake_orientation(
         ImageFormat::Png => {
             // Reading the header already unpacks some chunks, before the size check below.
             let mut limits = Limits::no_limits();
-            limits.max_alloc = Some(MAX_DECODED_BYTES);
+            limits.max_alloc = Some(MAX_DECODED_IMAGE_BYTES);
             let decoder = PngDecoder::with_limits(input, limits)?;
             if decoder.is_apng()? {
                 return Ok(None);

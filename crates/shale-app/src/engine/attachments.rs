@@ -5,8 +5,9 @@ use shale_core::{
 };
 use tokio_util::sync::CancellationToken;
 
+use super::foreign_image::{ForeignFormat, max_image_file_bytes};
 use super::image_metadata::strip_image_metadata;
-use super::images::fit_image_attachment;
+use super::images::{SizeChange, SmallerImage, convert_foreign_image, fit_image_attachment};
 use super::knowledge::{propose_knowledge_folder, summarize_file_names};
 use super::*;
 
@@ -19,6 +20,8 @@ pub(super) async fn handle_attach_files(
     // Counting a large folder can take a while, so files dropped with it go first.
     let mut folders = Vec::new();
     let mut doubtful_files = Vec::new();
+    // One notification for all of them, because a drop can hold many files.
+    let mut smaller_images = Vec::new();
     for raw_path in paths {
         let trimmed = raw_path.trim().to_owned();
         if trimmed.is_empty() {
@@ -56,7 +59,12 @@ pub(super) async fn handle_attach_files(
 
         let ingest_path = trimmed.clone();
         match tokio::task::spawn_blocking(move || ingest_local_file(&ingest_path)).await {
-            Ok(Ok(IngestedFile { attachment, doubt })) => {
+            Ok(Ok(IngestedFile {
+                attachment,
+                doubt,
+                smaller_image,
+            })) => {
+                smaller_images.extend(smaller_image);
                 let name = attachment.name.clone();
                 state.emit(CoreEvent::ContextAttachmentReady {
                     window_id,
@@ -85,6 +93,14 @@ pub(super) async fn handle_attach_files(
     }
 
     notify_doubtful_attachments(state, window_id, doubtful_files);
+    if !smaller_images.is_empty() {
+        state.notify_window(
+            window_id,
+            NotificationLevel::Info,
+            "Image Made Smaller",
+            super::images::smaller_images_notice(&smaller_images),
+        );
+    }
     for folder in folders {
         propose_knowledge_folder(state, window_id, folder).await;
     }
@@ -125,6 +141,8 @@ pub(super) struct IngestedFile {
     pub(super) attachment: Attachment,
     /// Set when the text may not match the file, which the user has to be told.
     pub(super) doubt: Option<DecodeDoubt>,
+    /// Set for an image that was made smaller.
+    pub(super) smaller_image: Option<SmallerImage>,
 }
 
 impl From<Attachment> for IngestedFile {
@@ -132,6 +150,7 @@ impl From<Attachment> for IngestedFile {
         Self {
             attachment,
             doubt: None,
+            smaller_image: None,
         }
     }
 }
@@ -163,7 +182,7 @@ pub(super) fn ingest_local_file(raw_path: &str) -> Result<IngestedFile, String> 
     // 1. Supported raster images. The extension only selects this branch; the MIME type
     //    comes from the bytes because providers reject a type that does not match them.
     if is_image_extension(&ext) {
-        let max_bytes = shale_core::MAX_IMAGE_BYTES as u64;
+        let max_bytes = max_image_file_bytes(&ext) as u64;
         if meta.len() > max_bytes {
             return Err(format!(
                 "image exceeds the {} MiB limit",
@@ -186,10 +205,28 @@ pub(super) fn ingest_local_file(raw_path: &str) -> Result<IngestedFile, String> 
         if bytes.is_empty() {
             return Err("image file is empty".into());
         }
+        let mut converted_size = None;
+        // Formats that no provider reads become PNG or JPEG first, so that everything below
+        // sees only images that can be sent.
+        if let Some(format) = ForeignFormat::from_content(&bytes) {
+            let converted = convert_foreign_image(bytes, format)?;
+            converted_size = converted.size_change;
+            bytes = converted.bytes;
+        } else if bytes.len() > shale_core::MAX_IMAGE_BYTES {
+            // Something else with the extension of a format that may be larger.
+            return Err(format!(
+                "image exceeds the {} MiB limit",
+                shale_core::MAX_IMAGE_BYTES / (1024 * 1024)
+            ));
+        } else if shale_core::sniff_image_mime(&bytes).is_none() {
+            return Err(
+                "file content is not a PNG, JPEG, WebP, GIF, BMP, TIFF, HEIC, or AVIF image".into(),
+            );
+        }
         // Phone photos carry GPS position, camera serial and capture time.
         let bytes = strip_image_metadata(&bytes)?.bytes;
-        let image_mime = shale_core::sniff_image_mime(&bytes)
-            .ok_or("file content is not a PNG, JPEG, WebP, or GIF image")?;
+        let image_mime =
+            shale_core::sniff_image_mime(&bytes).ok_or("file content is not a supported image")?;
         let size_bytes = bytes.len() as u64;
         let data_base64 = shale_core::encode_base64(&bytes);
         let mut attachment = Attachment {
@@ -201,13 +238,29 @@ pub(super) fn ingest_local_file(raw_path: &str) -> Result<IngestedFile, String> 
             path: None,
             data_base64: Some(data_base64),
         };
-        fit_image_attachment(
+        let fitted_size = fit_image_attachment(
             &mut attachment,
             shale_providers::PORTABLE_IMAGE_LIMITS,
             &CancellationToken::new(),
         )
         .map_err(|reason| format!("image cannot be sent: {reason}"))?;
-        return Ok(attachment.into());
+        let size_change = match (converted_size, fitted_size) {
+            (Some(first), Some(second)) => Some(SizeChange {
+                from: first.from,
+                to: second.to,
+            }),
+            (first, second) => first.or(second),
+        };
+        let smaller_image = size_change.map(|change| SmallerImage {
+            id: attachment.id,
+            name: attachment.name.clone(),
+            change,
+        });
+        return Ok(IngestedFile {
+            attachment,
+            doubt: None,
+            smaller_image,
+        });
     }
 
     // 2. PDF documents via shale-store's pure-Rust text extractor
@@ -294,7 +347,7 @@ pub(super) fn ingest_local_file(raw_path: &str) -> Result<IngestedFile, String> 
     }
 
     let DecodedText { mut text, doubt } = shale_core::decode_text_bytes(&bytes, truncated).map_err(|_| {
-        "unsupported binary file (only text, code, Markdown, PDF, and PNG/JPEG/WebP/GIF images are supported)".to_owned()
+        "unsupported binary file (only text, code, Markdown, PDF, and PNG/JPEG/WebP/GIF/BMP/TIFF/HEIC/AVIF images are supported)".to_owned()
     })?;
 
     // UTF-16 and legacy encodings can grow when converted to UTF-8, so the
@@ -318,11 +371,16 @@ pub(super) fn ingest_local_file(raw_path: &str) -> Result<IngestedFile, String> 
         path: None,
         data_base64: Some(data_base64),
     };
-    Ok(IngestedFile { attachment, doubt })
+    Ok(IngestedFile {
+        attachment,
+        doubt,
+        smaller_image: None,
+    })
 }
 
 fn is_image_extension(ext: &str) -> bool {
     matches!(ext, "png" | "jpg" | "jpeg" | "webp" | "gif")
+        || ForeignFormat::from_extension(ext).is_some()
 }
 
 pub(super) fn infer_text_mime_for_extension(ext: &str) -> &'static str {

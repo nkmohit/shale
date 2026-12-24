@@ -6,8 +6,8 @@ use std::time::Instant;
 use shale_core::{
     ArenaColumn, ArenaContext, ArenaSession, ArenaSessionId, ArenaTarget, ConversationId,
     CoreEvent, GenerationMeter, ImageTokenRule, MAX_ARENA_COLUMNS, Message, MessageId,
-    MessageStatus, ModelPricing, NoticeScope, NotificationLevel, ProviderConfig, ResponseLatency,
-    TokenUsage, WindowId, estimate_cost_for_model,
+    MessageStatus, ModelPricing, NotificationLevel, ProviderConfig, RequestLimits, ResponseLatency,
+    TokenUsage, estimate_cost_for_model,
 };
 use shale_mcp::{ToolOutputBudget, apply_tool_output_budget};
 use shale_providers::{
@@ -18,7 +18,9 @@ use tokio_util::sync::CancellationToken;
 
 use super::assistant_stream::omit_images_for_text_only_model;
 use super::image_metadata::clean_history_images;
-use super::images::fit_history_images;
+use super::images::{
+    OmittedImage, SmallerImage, fit_history_images, fit_request, omit_oldest_images, sent_images,
+};
 use super::knowledge::inject_knowledge_context;
 use super::local_runtime::local_prompt_tokens;
 use super::streaming::next_stream_event;
@@ -522,9 +524,18 @@ pub(super) async fn run_arena_column(
     };
 
     let mut messages = history.as_ref().clone();
+    let request_limits = shale_core::request_limits(
+        resolved_cfg.kind,
+        &resolved_cfg.base_url,
+        state.cached_context_window(
+            Some(resolved_cfg.id),
+            target.provider_kind,
+            &target.model_id,
+        ),
+    );
     let images_ready = prepare_arena_images(
         &state,
-        &resolved_cfg,
+        (&resolved_cfg, request_limits),
         &target.model_id,
         &mut messages,
         &cancel,
@@ -563,30 +574,36 @@ pub(super) async fn run_arena_column(
         }
     }
 
-    let not_sent = if cancel.is_cancelled() {
-        Some(MessageStatus::Cancelled)
+    let images_ready = if cancel.is_cancelled() {
+        Err(MessageStatus::Cancelled)
     } else {
-        images_ready.err().map(MessageStatus::Error)
+        images_ready.map_err(MessageStatus::Error)
     };
-    if let Some(status) = not_sent {
-        finish_arena_column(
-            &state,
-            ArenaColumnCompletion {
-                session_id,
-                column_index,
-                usage: None,
-                latency: None,
-                cost_usd: None,
-                pricing: None,
-                generation: GenerationMeter::default(),
-                input_estimate: None,
-                status,
-            },
-            &mut guard,
-        )
-        .await;
-        return;
-    }
+    let ArenaImages {
+        mut left_out,
+        smaller,
+    } = match images_ready {
+        Ok(images) => images,
+        Err(status) => {
+            finish_arena_column(
+                &state,
+                ArenaColumnCompletion {
+                    session_id,
+                    column_index,
+                    usage: None,
+                    latency: None,
+                    cost_usd: None,
+                    pricing: None,
+                    generation: GenerationMeter::default(),
+                    input_estimate: None,
+                    status,
+                },
+                &mut guard,
+            )
+            .await;
+            return;
+        }
+    };
 
     let local_runtime = state
         .local_runtime(&resolved_cfg, &client, &target.model_id)
@@ -605,7 +622,7 @@ pub(super) async fn run_arena_column(
         target.params.system_prompt.as_deref(),
         ImageTokenRule::for_model(target.provider_kind, &target.model_id),
     );
-    let req = ChatRequest::new(target.model_id.clone(), messages, target.params.clone())
+    let mut req = ChatRequest::new(target.model_id.clone(), messages, target.params.clone())
         .with_prompt_reuse(PromptReuse::OneOff)
         .with_local_runtime(local_runtime.num_ctx, local_runtime.keep_loaded)
         .with_response_header_timeout(state.response_header_timeout())
@@ -614,6 +631,10 @@ pub(super) async fn run_arena_column(
             target.provider_kind,
             &target.model_id,
         ));
+    left_out.extend(fit_request(&mut req, request_limits));
+    state.report_left_out_images(&left_out, request_limits, target.provider_kind);
+    // Only now is it known which of them are sent.
+    state.report_smaller_history_images(smaller, &left_out);
     let sent_tokens = local_prompt_tokens(resolved_cfg.kind, &req);
     let started = Instant::now();
 
@@ -822,16 +843,23 @@ struct ArenaColumnCompletion {
     status: MessageStatus,
 }
 
+/// What [`prepare_arena_images`] changed, for the notices.
+#[derive(Default)]
+struct ArenaImages {
+    left_out: Vec<OmittedImage>,
+    smaller: Vec<SmallerImage>,
+}
+
 /// Makes the images in `messages` fit the model of one column, as in chat.
 async fn prepare_arena_images(
     state: &Arc<EngineState>,
-    provider: &ProviderConfig,
+    (provider, request_limits): (&ProviderConfig, RequestLimits),
     model_id: &str,
     messages: &mut Vec<Message>,
     cancel: &CancellationToken,
-) -> Result<(), String> {
+) -> Result<ArenaImages, String> {
     if messages.iter().all(|m| m.attachments.is_empty()) {
-        return Ok(());
+        return Ok(ArenaImages::default());
     }
     if state.vision_support(provider, model_id).await == Some(false) {
         let omitted = omit_images_for_text_only_model(messages);
@@ -843,18 +871,31 @@ async fn prepare_arena_images(
             );
         }
     }
-    let limits = shale_providers::image_limits(provider.kind);
-    let mut fitted = std::mem::take(messages);
+    let (kind, base_url) = (provider.kind, provider.base_url.clone());
+    let mut history = std::mem::take(messages);
     let fit_cancel = cancel.clone();
-    let (fitted, omitted) = tokio::task::spawn_blocking(move || {
-        let omitted = fit_history_images(&mut fitted, limits, &fit_cancel);
-        (fitted, omitted)
+    let (history, fitted, left_out) = tokio::task::spawn_blocking(move || {
+        let image_count_limit = RequestLimits {
+            max_body_bytes: None,
+            ..request_limits
+        };
+        let left_out = omit_oldest_images(&mut history, image_count_limit, 0);
+        let limits = shale_providers::image_limits_for_request(
+            kind,
+            &base_url,
+            sent_images(&history).images,
+        );
+        let fitted = fit_history_images(&mut history, limits, &fit_cancel);
+        (history, fitted, left_out)
     })
     .await
     .map_err(|err| format!("Could not prepare image attachments: {err}"))?;
-    *messages = fitted;
-    state.notify_images_not_sent(&omitted);
-    Ok(())
+    *messages = history;
+    state.notify_images_not_sent(&fitted.omitted);
+    Ok(ArenaImages {
+        left_out,
+        smaller: fitted.smaller,
+    })
 }
 
 /// Estimates what a request bills as input: every message sent plus the system prompt, which

@@ -486,7 +486,9 @@ impl ShaleRootView {
                 warnings,
             } => {
                 let label = if let Some(label) = self.state.take_mcp_request(request_id) {
-                    self.state.composer_attachments.extend(attachments);
+                    for attachment in attachments {
+                        self.state.attach_to_composer(attachment);
+                    }
                     if let Some(text) = composer_text {
                         self.append_to_composer(&text, window, cx);
                     }

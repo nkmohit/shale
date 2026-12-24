@@ -4887,7 +4887,7 @@ impl ShaleRootView {
                 let label = format!("{}:{}-{}", hit.relative_path, hit.start_line, hit.end_line);
                 let body = format!("[{label}]\n{}", hit.excerpt);
                 let size_bytes = body.len() as u64;
-                self.state.composer_attachments.push(Attachment {
+                self.state.attach_to_composer(Attachment {
                     id: AttachmentId::new(),
                     name: label,
                     mime_type: "text/plain".into(),
@@ -5396,7 +5396,7 @@ impl ShaleRootView {
                     return false;
                 }
                 let size_bytes = text.len() as u64;
-                self.state.composer_attachments.push(Attachment {
+                self.state.attach_to_composer(Attachment {
                     id: AttachmentId::new(),
                     name: format!("Pasted snippet ({line_count} lines)"),
                     mime_type: "text/plain".into(),
@@ -5431,14 +5431,12 @@ impl ShaleRootView {
                 if let Some(size) = shale_core::ImageSize::from_bytes(&image.bytes) {
                     self.state.record_image_size(id, size);
                 }
-                self.state
-                    .composer_attachments
-                    .push(pasted_image_attachment(
-                        id,
-                        &image.bytes,
-                        mime_type,
-                        extension,
-                    ));
+                self.state.attach_to_composer(pasted_image_attachment(
+                    id,
+                    &image.bytes,
+                    mime_type,
+                    extension,
+                ));
             }
             ImagePastePlan::ConvertToPng(source_format) => {
                 let id = AttachmentId::new();
@@ -5463,6 +5461,7 @@ impl ShaleRootView {
                         {
                             this.state.record_image_size(id, size);
                         }
+                        let limits = this.state.active_request_limits();
                         // The composer may hold another draft by now, so ask for the one that
                         // the image was pasted into.
                         let waiting = this.state.finish_image_conversion(id);
@@ -5474,16 +5473,18 @@ impl ShaleRootView {
                             );
                             cx.notify();
                             return;
-                        }
-                        match (converted, waiting) {
-                            (Ok(Some(attachment)), Some(attachments)) => {
-                                attachments.push(attachment);
+                        };
+                        match converted {
+                            Ok(Some(attachment)) => {
+                                match limits.check_new_attachment(attachments, &attachment) {
+                                    Ok(()) => attachments.push(attachment),
+                                    Err(refusal) => this
+                                        .state
+                                        .notify_attachment_refused(attachment.name, refusal),
+                                }
                             }
-                            (Ok(Some(attachment)), None) => {
-                                this.attach_to_draft_of(target, attachment);
-                            }
-                            (Ok(None), _) => this.notify_pasted_image_too_large(),
-                            (Err(error), _) => {
+                            Ok(None) => this.notify_pasted_image_too_large(),
+                            Err(error) => {
                                 tracing::warn!(%error, "could not convert clipboard image to PNG");
                                 this.state.push_notification(
                                     NotificationLevel::Warning,

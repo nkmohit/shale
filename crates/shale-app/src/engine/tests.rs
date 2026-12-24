@@ -333,6 +333,8 @@ fn test_engine_state_with_store_and_notices(
         manually_renamed_conversations: Mutex::new(HashSet::new()),
         pending_message_deletions: Mutex::new(HashSet::new()),
         local_contexts: Mutex::default(),
+        reported_omitted_images: Mutex::new(HashSet::new()),
+        reported_smaller_images: Mutex::new(HashSet::new()),
         budget_alert_state: Mutex::new(BudgetAlertState::default()),
         active_cost_period: Mutex::new(CostPeriod::Last30Days),
         cost_cache: Mutex::new(None),
@@ -2796,9 +2798,55 @@ fn ingest_local_file_types_images_by_content_and_shrinks_oversized_ones() {
     assert_eq!(att.mime_type, "image/webp");
     assert_eq!(att.size_bytes, webp.len() as u64);
 
-    // HEIC photos renamed to .jpg are common and no provider adapter can send them.
-    let err = ingest("renamed.jpg", b"\0\0\0\x18ftypheic").expect_err("not a supported image");
-    assert!(err.contains("not a PNG, JPEG, WebP, or GIF"), "{err}");
+    // HEIC photos renamed to .jpg are common. This one is cut off, so no system can read it.
+    let err = ingest("renamed.jpg", b"\0\0\0\x18ftypheic").expect_err("not a readable image");
+    assert!(
+        err.contains("HEIC") && err.contains("as JPEG or PNG"),
+        "{err}"
+    );
+    let err = ingest("notes.png", b"just text").expect_err("not an image");
+    assert!(err.contains("not a PNG, JPEG, WebP, GIF, BMP"), "{err}");
+
+    // Formats that no provider reads are converted, also under a wrong extension.
+    for (name, format) in [
+        ("scan.tiff", image::ImageFormat::Tiff),
+        ("paint.bmp", image::ImageFormat::Bmp),
+        ("scan.png", image::ImageFormat::Tiff),
+    ] {
+        let mut bytes = Vec::new();
+        image::DynamicImage::new_rgb8(4, 4)
+            .write_to(&mut std::io::Cursor::new(&mut bytes), format)
+            .expect("encode image");
+        let att = ingest(name, &bytes).expect("converted");
+        assert_eq!(
+            (att.name.as_str(), att.mime_type.as_str()),
+            (name, "image/png")
+        );
+    }
+    match ingest(
+        "IMG_0001.HEIC",
+        include_bytes!("../../tests/fixtures/rotated.heic"),
+    ) {
+        Ok(att) => assert_eq!(att.mime_type, "image/jpeg"),
+        // Linux has no decoder, and Windows needs one from the Microsoft Store.
+        Err(err) => {
+            if cfg!(target_os = "macos") {
+                panic!("{err}");
+            }
+            assert!(
+                err.contains("HEIC") && err.contains("as JPEG or PNG"),
+                "{err}"
+            );
+        }
+    }
+
+    let wide = dir.path().join("wide.tiff");
+    image::DynamicImage::new_rgb8(9_000, 18)
+        .save_with_format(&wide, image::ImageFormat::Tiff)
+        .expect("write tiff");
+    let file = ingest_local_file(&wide.to_string_lossy()).expect("converted");
+    let change = file.smaller_image.expect("made smaller").change;
+    assert_eq!((change.from, change.to), ((9_000, 18), (8_000, 16)));
 
     let limits = shale_providers::PORTABLE_IMAGE_LIMITS;
     let mut seed = 1_u32;
