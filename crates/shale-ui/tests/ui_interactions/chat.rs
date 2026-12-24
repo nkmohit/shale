@@ -1809,9 +1809,24 @@ fn create_failed(request_id: u64) -> CoreEvent {
     }
 }
 
-/// Builds the success event for `request_id` along with the new conversation's ID.
-fn create_succeeded(request_id: u64) -> (shale_core::ConversationId, CoreEvent) {
-    let conversation = Conversation::new("Created Chat");
+/// Builds the success event for `request_id` along with the new conversation's ID, which the
+/// window has chosen if it asked for the chat with a first message.
+fn create_succeeded(
+    commands: &Arc<Mutex<Vec<AppCommand>>>,
+    request_id: u64,
+) -> (shale_core::ConversationId, CoreEvent) {
+    let mut conversation = Conversation::new("Created Chat");
+    let started = commands.lock().unwrap().iter().find_map(|c| match c {
+        AppCommand::StartConversation {
+            request_id: Some(started),
+            conversation_id,
+            ..
+        } if *started == request_id => Some(*conversation_id),
+        _ => None,
+    });
+    if let Some(id) = started {
+        conversation.id = id;
+    }
     let conversation_id = conversation.id;
     let event = CoreEvent::ConversationCreated {
         request_id: Some(request_id),
@@ -1885,6 +1900,7 @@ fn failed_create_after_opening_another_chat_keeps_the_draft_out_of_that_chat(
         let chat_x = open_existing_chat(&view, window, cx);
         type_in_composer(&view, "REPLY FOR X", window, cx);
         apply_event(&view, create_failed(old_request), window, cx);
+        commands.lock().unwrap().clear();
 
         // The reply is untouched, and the failed message is offered separately.
         assert_eq!(composer_text(&view, cx), "REPLY FOR X");
@@ -1929,7 +1945,7 @@ fn failed_create_after_opening_another_chat_keeps_the_draft_out_of_that_chat(
             ("OLD PROMPT", vec![attachment])
         );
         let sent = sent_messages(&commands).len();
-        let (_, created) = create_succeeded(retry_request);
+        let (_, created) = create_succeeded(&commands, retry_request);
         apply_event(&view, created, window, cx);
         assert_eq!(sent_messages(&commands).len(), sent, "sent only once");
     })
@@ -2038,6 +2054,8 @@ fn fail_quick_ask_promotion(
     window.render_frame(cx);
     let request_id = last_create_request_id(commands);
     apply_event(view, create_failed(request_id), window, cx);
+    // The failed attempt is not part of what the tests look at.
+    commands.lock().unwrap().clear();
 }
 
 /// Sends the composer's draft from a blank chat and lets its create succeed.
@@ -2049,7 +2067,7 @@ fn send_draft_in_new_chat(
 ) {
     window.click("composer-send-btn", cx);
     window.render_frame(cx);
-    let (_, created) = create_succeeded(last_create_request_id(commands));
+    let (_, created) = create_succeeded(commands, last_create_request_id(commands));
     apply_event(view, created, window, cx);
 }
 
@@ -2305,7 +2323,7 @@ fn second_submit_before_first_create_resolves_keeps_both_messages(cx: &mut TestA
             let second_request = submit_first_message(&view, &commands, "SECOND", window, cx);
             assert_ne!(first_request, second_request);
 
-            let mut expected = Vec::new();
+            let sent = sent_messages(&commands);
             if first_create_fails {
                 apply_event(&view, create_failed(first_request), window, cx);
                 // The window is about to switch to SECOND's chat, so FIRST stays out of the composer.
@@ -2322,19 +2340,23 @@ fn second_submit_before_first_create_resolves_keeps_both_messages(cx: &mut TestA
                         .any(|n| n.title == "Create Failed")
                 );
             } else {
-                let (first_chat, created) = create_succeeded(first_request);
+                let (first_chat, created) = create_succeeded(&commands, first_request);
                 apply_event(&view, created, window, cx);
                 assert!(
                     view.read(cx).state().active_tree.is_none(),
                     "a superseded create must not switch the window"
                 );
-                expected.push((first_chat, "FIRST".to_owned(), Vec::new()));
+                assert_eq!(first_chat, sent[0].0);
             }
 
-            let (second_chat, created) = create_succeeded(second_request);
+            let (second_chat, created) = create_succeeded(&commands, second_request);
             apply_event(&view, created, window, cx);
-            expected.push((second_chat, "SECOND".to_owned(), Vec::new()));
-            assert_eq!(sent_messages(&commands), expected);
+            assert_eq!(second_chat, sent[1].0);
+            assert_eq!(
+                (sent[0].1.as_str(), sent[1].1.as_str()),
+                ("FIRST", "SECOND")
+            );
+            assert_eq!(sent_messages(&commands), sent, "each is sent only once");
             assert_eq!(
                 view.read(cx).state().active_conversation_id(),
                 Some(second_chat)
@@ -2364,9 +2386,9 @@ fn new_chat_before_first_create_resolves_keeps_the_queued_message(cx: &mut TestA
             if first_create_fails {
                 apply_event(&view, create_failed(first_request), window, cx);
                 assert!(window.try_find("failed-send-0").is_some());
-                assert!(sent_messages(&commands).is_empty());
+                assert_eq!(sent_messages(&commands).len(), 1, "not sent again");
             } else {
-                let (first_chat, created) = create_succeeded(first_request);
+                let (first_chat, created) = create_succeeded(&commands, first_request);
                 apply_event(&view, created, window, cx);
                 assert_eq!(
                     sent_messages(&commands),
@@ -2374,7 +2396,7 @@ fn new_chat_before_first_create_resolves_keeps_the_queued_message(cx: &mut TestA
                 );
             }
 
-            let (new_chat, created) = create_succeeded(new_chat_request);
+            let (new_chat, created) = create_succeeded(&commands, new_chat_request);
             apply_event(&view, created, window, cx);
             assert_eq!(
                 view.read(cx).state().active_conversation_id(),
@@ -2398,7 +2420,7 @@ fn create_finishing_after_opening_another_chat_sends_without_switching_windows(
         let chat_x = open_existing_chat(&view, window, cx);
         type_in_composer(&view, "REPLY FOR X", window, cx);
 
-        let (first_chat, created) = create_succeeded(request);
+        let (first_chat, created) = create_succeeded(&commands, request);
         apply_event(&view, created, window, cx);
         assert_eq!(
             view.read(cx).state().active_conversation_id(),
