@@ -3093,7 +3093,10 @@ async fn deleted_chat_imported_again_opens_and_ignores_late_writes_of_the_old_on
     // Only the spending totals may change: the old stream was billed.
     while let Ok(event) = event_rx.try_recv() {
         assert!(
-            matches!(event, CoreEvent::CostSummaryUpdated { .. }),
+            matches!(
+                event,
+                CoreEvent::CostSummaryUpdated { .. } | CoreEvent::UsageByDayUpdated { .. }
+            ),
             "{event:?}"
         );
     }
