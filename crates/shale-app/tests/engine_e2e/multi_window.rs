@@ -317,6 +317,7 @@ async fn concurrent_create_conversation_correlates_request_ids_across_windows_in
             model_id: "gpt-4.1".into(),
             params: ModelParams::default(),
             use_knowledge: false,
+            knowledge_overrides: std::collections::HashMap::new(),
         }];
         let mut ui_b = shale_ui::ShaleUiState::default();
         ui_b.multi_window_scoped = true;
@@ -330,6 +331,7 @@ async fn concurrent_create_conversation_correlates_request_ids_across_windows_in
             model_id: "gpt-4.1".into(),
             params: ModelParams::default(),
             use_knowledge: false,
+            knowledge_overrides: std::collections::HashMap::new(),
         }];
 
         let ordered = if deliver_b_first {
@@ -413,6 +415,7 @@ async fn failed_create_conversation_emits_correlated_failure_and_unrelated_load_
         model_id: "gpt-4.1".into(),
         params: ModelParams::default(),
         use_knowledge: false,
+        knowledge_overrides: std::collections::HashMap::new(),
     }];
 
     // Referencing a nonexistent FolderId triggers a real SQLite foreign-key failure.

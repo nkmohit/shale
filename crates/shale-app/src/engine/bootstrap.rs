@@ -264,6 +264,7 @@ pub(super) fn spawn_bootstrap(
             if !wait_for_bootstrap_signal(&mut ready_rx, &knowledge_state.shutdown).await {
                 return;
             }
+            knowledge_state.emit_knowledge_overrides_updated().await;
             knowledge_state.emit_knowledge_folders_updated().await;
             resume_interrupted_indexing(&knowledge_state).await;
         });
@@ -657,6 +658,7 @@ pub(super) fn dispatch_sync_window_state(state: &Arc<EngineState>) {
         if s.shutdown.is_cancelled() {
             return;
         }
+        s.emit_knowledge_overrides_updated().await;
         s.emit_knowledge_folders_updated().await;
         s.emit_knowledge_indexes_running();
         if s.shutdown.is_cancelled() {

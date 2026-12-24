@@ -473,7 +473,7 @@ pub(super) async fn handle_fork_conversation(
                 msg.status = MessageStatus::Cancelled;
             }
         }
-        task_state.store.save_tree(&forked)?;
+        task_state.store.save_fork(&forked, conversation_id)?;
         Ok::<_, shale_store::StoreError>((source_for_cache, forked))
     })
     .await
@@ -484,6 +484,8 @@ pub(super) async fn handle_fork_conversation(
                 state.cache_loaded_tree_if_fresh(source, source_stamp);
             }
             state.cache_tree_if_fresh(forked.clone(), epoch);
+            state.copy_unsaved_knowledge_exclusions(conversation_id, forked_id);
+            state.emit_knowledge_overrides_updated().await;
             state.emit(CoreEvent::ConversationLoaded {
                 tree: Box::new(forked),
             });

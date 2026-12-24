@@ -539,6 +539,22 @@ const V12_KNOWLEDGE_INDEX_REPORT: &str = r#"
 ALTER TABLE knowledge_folders ADD COLUMN index_report_json TEXT;
 "#;
 
+/// Schema version 13: per-conversation knowledge folder overrides.
+///
+/// Rows are sparse. A conversation without a row for a folder follows
+/// `knowledge_folders.enabled`, so conversations that predate this migration
+/// keep retrieving from the folders they already used.
+const V13_CONVERSATION_KNOWLEDGE_FOLDERS: &str = r#"
+CREATE TABLE conversation_knowledge_folders (
+    conversation_id TEXT NOT NULL REFERENCES conversations(id) ON DELETE CASCADE,
+    folder_id       TEXT NOT NULL REFERENCES knowledge_folders(id) ON DELETE CASCADE,
+    enabled         INTEGER NOT NULL,
+    PRIMARY KEY (conversation_id, folder_id)
+) WITHOUT ROWID;
+CREATE INDEX idx_conversation_knowledge_folders_folder
+    ON conversation_knowledge_folders(folder_id);
+"#;
+
 /// All migrations in ascending version order.
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -600,6 +616,11 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 12,
         name: "knowledge_index_report",
         sql: V12_KNOWLEDGE_INDEX_REPORT,
+    },
+    Migration {
+        version: 13,
+        name: "conversation_knowledge_folders",
+        sql: V13_CONVERSATION_KNOWLEDGE_FOLDERS,
     },
 ];
 

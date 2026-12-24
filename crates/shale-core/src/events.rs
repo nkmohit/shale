@@ -634,6 +634,15 @@ pub struct KnowledgeFolderProposal {
     pub file_limit_reached: bool,
 }
 
+/// One conversation's explicit choice for a knowledge folder, taking precedence
+/// over the folder's default ([`KnowledgeFolderSummary::enabled`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ConversationKnowledgeOverride {
+    pub conversation_id: ConversationId,
+    pub folder_id: String,
+    pub enabled: bool,
+}
+
 /// Single knowledge passage or web page citation attached to an assistant turn.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct KnowledgeCitation {
@@ -1092,8 +1101,22 @@ pub enum AppCommand {
     AddKnowledgeFolder { path: String },
     /// Removes a registered knowledge folder and its indexed chunks.
     RemoveKnowledgeFolder { folder_id: String },
-    /// Enables or disables a knowledge folder for RAG retrieval.
+    /// Sets whether a knowledge folder is used by default, in every conversation
+    /// without its own override.
     ToggleKnowledgeFolder { folder_id: String, enabled: bool },
+    /// Turns a knowledge folder on or off for one conversation only.
+    ///
+    /// `Some` stores the choice even if it equals the stored default, because a
+    /// default change the user already sees may still be waiting to be saved.
+    /// `None` removes the choice, so the conversation follows the default.
+    SetConversationKnowledgeFolder {
+        conversation_id: ConversationId,
+        folder_id: String,
+        enabled: Option<bool>,
+    },
+    /// Records that the user closed the [`CoreEvent::KnowledgeDisclosureRequired`]
+    /// notice, so it is not shown again.
+    AcknowledgeKnowledgeDisclosure,
     /// Incrementally re-indexes an existing knowledge folder.
     ReindexKnowledgeFolder { folder_id: String },
     /// Indexes a folder that is marked as not reachable exactly as it is now: files that
@@ -1493,6 +1516,16 @@ pub enum CoreEvent {
     /// Every knowledge folder index queued or running right now. Sent when a window
     /// resyncs, so it replaces whatever progress that window still shows.
     KnowledgeIndexesRunning { indexes: Vec<KnowledgeIndexRun> },
+    /// Complete set of per-conversation knowledge folder overrides. Replaces any
+    /// previously received set.
+    ConversationKnowledgeOverridesUpdated {
+        overrides: Vec<ConversationKnowledgeOverride>,
+    },
+    /// Knowledge excerpts are about to be sent to a provider whose base URL is not
+    /// on loopback. A loopback program that passes them on cannot be recognized.
+    /// Repeated for each such turn until [`AppCommand::AcknowledgeKnowledgeDisclosure`]
+    /// is saved.
+    KnowledgeDisclosureRequired { provider_name: String },
     /// A knowledge folder finished incremental indexing.
     KnowledgeFolderIndexed {
         folder_id: String,

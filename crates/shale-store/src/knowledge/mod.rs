@@ -36,6 +36,7 @@ mod evidence;
 mod external;
 mod indexing;
 mod ingestion;
+mod overrides;
 mod preview;
 mod query;
 mod retrieval;
@@ -53,6 +54,8 @@ pub use embeddings::{
 pub use external::{ExternalText, format_external_prompt, format_external_resource};
 pub use preview::{BroadRoot, KnowledgeFolderPreview, broad_root, preview_knowledge_folder};
 pub use security::{is_sensitive_file_name, redact_secrets};
+
+pub(crate) use overrides::copy_conversation_knowledge_overrides_tx;
 
 /// Dimensionality of the built-in 256-dim lexical feature-hashed vector
 /// (signed FNV-1a token/n-gram hashing, not a learned neural embedding).
@@ -654,7 +657,8 @@ impl Store {
         })
     }
 
-    /// Enables or disables a knowledge folder for search queries.
+    /// Sets whether a knowledge folder is used by default. Conversations with
+    /// their own override for the folder are unaffected.
     pub fn toggle_knowledge_folder(&self, folder_id: &str, enabled: bool) -> StoreResult<()> {
         self.with_conn(|conn| {
             let changed = conn.execute(

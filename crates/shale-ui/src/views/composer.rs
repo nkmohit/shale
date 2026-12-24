@@ -19,7 +19,7 @@ use gpui_kit::{
 };
 
 use shale_core::{
-    AppCommand, Attachment, AttachmentId, AttachmentKind, MentionCategory, decode_base64_utf8,
+    Attachment, AttachmentId, AttachmentKind, MentionCategory, decode_base64_utf8,
     estimate_attachment_tokens,
 };
 
@@ -521,12 +521,7 @@ impl ShaleRootView {
         let mcp_count = self.state.connected_mcp_tool_count();
         let mcp_enabled = self.state.mcp_enabled_in_composer;
         let rag_enabled = self.state.knowledge_rag_enabled;
-        let enabled_folder_count = self
-            .state
-            .knowledge_folders
-            .iter()
-            .filter(|f| f.enabled)
-            .count();
+        let enabled_folder_count = self.state.active_knowledge_folders().count();
         let attachments = &self.state.composer_attachments;
         let has_sendable = has_text || !attachments.is_empty();
         let pending_fetches: Vec<String> = self
@@ -1188,7 +1183,8 @@ impl ShaleRootView {
         if !attachments.is_empty() || !knowledge_folders.is_empty() || !pending_fetches.is_empty() {
             let mut chip_row = h_flex().px(px(12.)).pt(px(10.)).gap(px(6.)).flex_wrap();
             for (idx, folder) in knowledge_folders.into_iter().enumerate() {
-                let enabled = folder.enabled && rag_enabled;
+                let folder_active = self.state.is_knowledge_folder_active(&folder);
+                let enabled = folder_active && rag_enabled;
                 let folder_id = folder.id.clone();
                 let pill_text = format!("{}/ · {} files", folder.name, folder.indexed_files);
                 let chip_focus = keyed_focus_handle(("focus-composer-knowledge", idx), window, cx);
@@ -1222,15 +1218,7 @@ impl ShaleRootView {
                             .whitespace_nowrap()
                             .flex_shrink_0()
                             .on_click(cx.listener(move |this, _, _, cx| {
-                                if let Some(f) = this.state.knowledge_folders.get_mut(idx) {
-                                    f.enabled = !f.enabled;
-                                    let next = f.enabled;
-                                    this.emit_command(AppCommand::ToggleKnowledgeFolder {
-                                        folder_id: folder_id.clone(),
-                                        enabled: next,
-                                    });
-                                }
-                                cx.notify();
+                                this.set_knowledge_folder_active(&folder_id, !folder_active, cx);
                             }))
                             .child(Icon::new(IconName::FolderOpen).xsmall().text_color(
                                 if enabled {
@@ -2031,6 +2019,9 @@ impl ShaleRootView {
                                     ),
                             )
                             .when(!self.state.knowledge_folders.is_empty(), |this| {
+                                // With no folder on in this chat, the button still
+                                // shows the setting ("0" or "Off"), because a click
+                                // changes it for every chat.
                                 let active_rag = rag_enabled && enabled_folder_count > 0;
                                 this.child(
                                     div()
@@ -2040,6 +2031,9 @@ impl ShaleRootView {
                                             format!(
                                                 "Knowledge RAG enabled ({enabled_folder_count})"
                                             )
+                                        } else if rag_enabled {
+                                            "Knowledge RAG enabled, no folder on in this chat"
+                                                .into()
                                         } else {
                                             "Knowledge RAG disabled".into()
                                         })
@@ -2113,7 +2107,7 @@ impl ShaleRootView {
                                                     p.muted_foreground
                                                 })
                                                 .whitespace_nowrap()
-                                                .child(if active_rag {
+                                                .child(if rag_enabled {
                                                     format!("{enabled_folder_count}")
                                                 } else {
                                                     "Off".into()

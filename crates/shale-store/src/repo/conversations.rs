@@ -10,6 +10,7 @@ use shale_core::{
 
 use crate::db::Store;
 use crate::error::{StoreError, StoreResult};
+use crate::knowledge::copy_conversation_knowledge_overrides_tx;
 
 use super::messages::{
     MESSAGE_COLUMNS, MessageRow, insert_message_tx, insert_message_without_spend_tx,
@@ -76,6 +77,30 @@ pub(crate) fn conversation_exists_tx(conn: &Connection, id: ConversationId) -> S
         )
         .optional()?
         .is_some())
+}
+
+/// `insert` stores one message, with or without counting its usage.
+fn save_tree_tx(
+    conn: &Connection,
+    tree: &ConversationTree,
+    insert: impl Fn(&Connection, &Message) -> StoreResult<()>,
+) -> StoreResult<()> {
+    let mut messages: Vec<&Message> = tree.all_messages().collect();
+    messages.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+    let conv = tree.conversation();
+    insert_conversation_tx(conn, conv)?;
+    for m in &messages {
+        insert(conn, m)?;
+    }
+    for m in &messages {
+        if let Some(parent_id) = m.parent_id {
+            validate_parent_in_conversation(conn, m.conversation_id, m.id, parent_id)?;
+        }
+    }
+    if let Some(leaf_id) = conv.active_leaf {
+        validate_message_in_conversation(conn, conv.id, leaf_id)?;
+    }
+    Ok(())
 }
 
 pub(crate) fn insert_conversation_tx(conn: &Connection, c: &Conversation) -> StoreResult<()> {
@@ -238,9 +263,9 @@ impl Store {
 
     /// Persists a complete tree (header and every message) atomically.
     ///
-    /// Useful for forks produced by [`ConversationTree::fork_from`].
+    /// For forks produced by [`ConversationTree::fork_from`], use [`Store::save_fork`].
     pub fn save_tree(&self, tree: &ConversationTree) -> StoreResult<()> {
-        self.save_tree_with(tree, None, insert_message_tx)
+        self.with_tx(|tx| save_tree_tx(tx, tree, insert_message_tx))
     }
 
     /// Like [`Self::save_tree`], for a tree whose message usage is already in
@@ -253,35 +278,22 @@ impl Store {
         tree: &ConversationTree,
         draft: Option<&str>,
     ) -> StoreResult<()> {
-        self.save_tree_with(tree, draft, insert_message_without_spend_tx)
-    }
-
-    fn save_tree_with(
-        &self,
-        tree: &ConversationTree,
-        draft: Option<&str>,
-        insert: impl Fn(&Connection, &Message) -> StoreResult<()>,
-    ) -> StoreResult<()> {
-        let mut messages: Vec<&Message> = tree.all_messages().collect();
-        messages.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
         self.with_tx(|tx| {
-            let conv = tree.conversation();
-            insert_conversation_tx(tx, conv)?;
-            for m in &messages {
-                insert(tx, m)?;
-            }
-            for m in &messages {
-                if let Some(parent_id) = m.parent_id {
-                    validate_parent_in_conversation(tx, m.conversation_id, m.id, parent_id)?;
-                }
-            }
-            if let Some(leaf_id) = conv.active_leaf {
-                validate_message_in_conversation(tx, conv.id, leaf_id)?;
-            }
+            save_tree_tx(tx, tree, insert_message_without_spend_tx)?;
             if let Some(draft) = draft {
-                set_setting_tx(tx, &composer_draft_key(conv.id), draft)?;
+                set_setting_tx(tx, &composer_draft_key(tree.conversation().id), draft)?;
             }
             Ok(())
+        })
+    }
+
+    /// Persists a fork of `source` together with the knowledge folder choices of
+    /// `source`, in one transaction. A fork saved without them would follow the
+    /// folder defaults and could search a folder that was turned off in `source`.
+    pub fn save_fork(&self, fork: &ConversationTree, source: ConversationId) -> StoreResult<()> {
+        self.with_tx(|tx| {
+            save_tree_tx(tx, fork, insert_message_tx)?;
+            copy_conversation_knowledge_overrides_tx(tx, source, fork.conversation().id)
         })
     }
 

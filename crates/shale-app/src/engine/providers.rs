@@ -225,13 +225,19 @@ pub(super) async fn handle_save_provider_config(
             .iter()
             .any(|c| c.id == config.id && (c.base_url != config.base_url || c.kind != config.kind));
         store.upsert_provider_config(&config)?;
+        let changed_server = server_changed.then_some((config.id, config.kind));
         if new_key_is_being_saved {
-            return Ok(Ok(None));
+            return Ok((Ok(None), changed_server));
         }
         // The form keeps an existing key without showing it. If the keychain
         // rejected that key earlier, it must be written now or reported.
-        let kept_key = secrets.persist_session_change(&config.keychain_account);
-        let changed_server = server_changed.then_some((config.id, config.kind));
+        let kept_key = secrets
+            .persist_session_change(&config.keychain_account)
+            .map(|()| {
+                secrets
+                    .is_session_only(&config.keychain_account)
+                    .then(|| SessionOnly::cause(secrets.as_ref()).notice())
+            });
         Ok::<_, shale_store::StoreError>((kept_key, changed_server))
     })
     .await

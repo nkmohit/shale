@@ -4,7 +4,9 @@
 //! copied out of a damaged database are checked before they are kept.
 
 use rusqlite::Row;
-use shale_core::{AssistantPreset, FolderId, McpTransport, ProviderId, ProviderKind, UsageSource};
+use shale_core::{
+    AssistantPreset, ConversationId, FolderId, McpTransport, ProviderId, ProviderKind, UsageSource,
+};
 
 use crate::error::{StoreError, StoreResult};
 
@@ -164,3 +166,15 @@ pub(crate) const ROW_CHECKS: &[RowCheck] = &[
         },
     },
 ];
+
+/// Tables without a rowid. `columns` lists all of them.
+pub(crate) const KEYED_ROW_CHECKS: &[RowCheck] = &[RowCheck {
+    table: "conversation_knowledge_folders",
+    columns: "conversation_id, folder_id, enabled",
+    decode: |r| {
+        parse_id::<ConversationId>("conversation id", &r.get::<_, String>(0)?)?;
+        r.get::<_, String>(1)?;
+        r.get::<_, bool>(2)?;
+        Ok(())
+    },
+}];

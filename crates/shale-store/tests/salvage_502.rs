@@ -829,12 +829,22 @@ fn an_incomplete_knowledge_index_is_cleared_but_its_folders_stay() {
     let store = open(&library.path);
     let folder = store.add_knowledge_folder("Docs", &docs).expect("folder");
     store.index_knowledge_folder(&folder.id).expect("index");
+    // A lost choice would let the chat search a folder that the user turned off for it.
+    let chat = store.list_conversations().expect("list")[0].id;
+    store
+        .set_conversation_knowledge_folder(chat, &folder.id, Some(false))
+        .expect("choice");
     checkpoint_store_wal(&store).expect("checkpoint");
     drop(store);
     library.overwrite_page(library.root_page("knowledge_chunks"));
 
     let (store, report) = library.salvage();
     assert_eq!(report.incomplete_tables, ["knowledge_chunks"]);
+    let choices = store
+        .list_conversation_knowledge_overrides()
+        .expect("choices");
+    assert_eq!(choices.len(), 1);
+    assert!(choices[0].conversation_id == chat && !choices[0].enabled);
     let stats = store.index_knowledge_folder(&folder.id).expect("re-index");
     assert!(stats.chunks_written > 0, "{stats:?}");
 }

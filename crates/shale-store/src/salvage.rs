@@ -26,7 +26,7 @@ use crate::db::{
 use crate::error::{StoreError, StoreResult};
 use crate::integrity::{checkpoint_store_wal, quick_check_store};
 use crate::migrations::{latest_version, usage_ledger_backfill};
-use crate::repo::{ROW_CHECKS, RowCheck};
+use crate::repo::{KEYED_ROW_CHECKS, ROW_CHECKS, RowCheck};
 use crate::secrets::MemorySecretStore;
 use reader::{TableReader, key_bytes, read_key_index, read_other_rowids};
 
@@ -319,6 +319,18 @@ fn copy_and_repair(source: &Connection, dest: &Transaction<'_>) -> StoreResult<S
         }
     }
 
+    for check in KEYED_ROW_CHECKS {
+        let missing = match readable(table_columns(source, check.table))? {
+            Some(columns) if !columns.is_empty() => copy_keyed_table(source, dest, check)?,
+            // All of these tables were added by a later migration.
+            _ if schema_intact => MissingRows::default(),
+            _ => MissingRows::UNKNOWN,
+        };
+        if !missing.is_none() {
+            report.mark_incomplete(check.table);
+        }
+    }
+
     // Clearing the flag makes the next `Store::open` add the defaults again.
     for (table, seed_flag) in SEEDED_TABLES {
         if tables_without_rows.contains(&table) {
@@ -574,6 +586,80 @@ fn copy_table(
     })
 }
 
+/// Copies the readable rows of a table without a rowid, which is stored in the order of
+/// its primary key: from the start and, if there is damage, from the end as well.
+fn copy_keyed_table(
+    source: &Connection,
+    dest: &Transaction<'_>,
+    check: &RowCheck,
+) -> StoreResult<MissingRows> {
+    // Damaged tree links can lead back to the same pages over and over.
+    const REPEATS_LIMIT: u32 = 100_000;
+
+    let RowCheck {
+        table,
+        columns,
+        decode,
+    } = check;
+    let key: Vec<String> = dest
+        .prepare("SELECT name FROM pragma_table_info(?1) WHERE pk > 0 ORDER BY pk")?
+        .query_map([table], |r| r.get(0))?
+        .collect::<rusqlite::Result<_>>()?;
+    let mut undecodable = 0;
+    for direction in ["ASC", "DESC"] {
+        let order = key
+            .iter()
+            .map(|column| format!("{column} {direction}"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let Some(mut stmt) = readable(source.prepare(&format!(
+            "SELECT {columns} FROM {table} NOT INDEXED ORDER BY {order}"
+        )))?
+        else {
+            return Ok(MissingRows::UNKNOWN);
+        };
+        let column_count = stmt.column_count();
+        let mut insert = dest.prepare(&format!(
+            "INSERT OR IGNORE INTO {table} ({columns}) VALUES ({})",
+            vec!["?"; column_count].join(", ")
+        ))?;
+        let mut repeats_left = REPEATS_LIMIT;
+        let mut rows = stmt.query([])?;
+        let complete = loop {
+            let Some(next) = readable(rows.next())? else {
+                break false;
+            };
+            let Some(row) = next else {
+                break true;
+            };
+            if decode(row).is_err() {
+                undecodable += 1;
+            } else {
+                let values = (0..column_count)
+                    .map(|index| row.get_ref(index))
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                if insert.execute(params_from_iter(&values))? > 0 {
+                    continue;
+                }
+            }
+            if repeats_left == 0 {
+                break false;
+            }
+            repeats_left -= 1;
+        };
+        if complete {
+            return Ok(MissingRows {
+                known: undecodable,
+                maybe_more: direction == "DESC",
+            });
+        }
+    }
+    Ok(MissingRows {
+        known: undecodable,
+        maybe_more: true,
+    })
+}
+
 /// Deletes rows whose contents were damaged without SQLite noticing, and returns
 /// their number.
 fn drop_undecodable_rows(dest: &Transaction<'_>, check: &RowCheck) -> StoreResult<u64> {
@@ -700,6 +786,12 @@ fn repair_knowledge(dest: &Transaction<'_>, report: &mut SalvageReport) -> Store
         )?;
         report.mark_incomplete("knowledge_chunks");
     }
+    dest.execute(
+        "DELETE FROM conversation_knowledge_folders
+         WHERE conversation_id NOT IN (SELECT id FROM conversations)
+            OR folder_id NOT IN (SELECT id FROM knowledge_folders)",
+        [],
+    )?;
     Ok(())
 }
 
@@ -763,7 +855,10 @@ mod tests {
         for table in tables {
             assert!(
                 DERIVED.iter().any(|derived| table.starts_with(derived))
-                    || ROW_CHECKS.iter().any(|check| check.table == table),
+                    || ROW_CHECKS
+                        .iter()
+                        .chain(KEYED_ROW_CHECKS)
+                        .any(|check| check.table == table),
                 "`{table}` is lost in a recovery: add it to `ROW_CHECKS`"
             );
         }

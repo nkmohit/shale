@@ -32,8 +32,9 @@ impl Store {
     /// Reciprocal Rank Fusion (RRF).
     ///
     /// * When `folder_ids` is `None`, all enabled knowledge folders are searched.
-    /// * When `folder_ids` is `Some(ids)`, only enabled folders whose id appears
-    ///   in `ids` are searched.
+    /// * When `folder_ids` is `Some(ids)`, exactly those folders are searched, even
+    ///   if one is disabled by default (see
+    ///   [`Store::conversation_knowledge_folder_ids`]).
     /// * Empty or punctuation-only queries safely return an empty result set.
     pub fn query_knowledge(
         &self,
@@ -44,7 +45,8 @@ impl Store {
         self.query_knowledge_with_semantic_vector(folder_ids, query, top_k, None)
     }
 
-    /// Returns `true` when at least one enabled knowledge folder has indexed chunks.
+    /// Returns `true` when at least one selected knowledge folder has indexed chunks.
+    /// `folder_ids` selects folders as in [`Store::query_knowledge`].
     pub fn has_enabled_knowledge_chunks(&self, folder_ids: Option<&[String]>) -> StoreResult<bool> {
         if matches!(folder_ids, Some([])) {
             return Ok(false);
@@ -52,8 +54,9 @@ impl Store {
         self.with_read_snapshot(|conn| Ok(count_eligible_chunks(conn, folder_ids)? > 0))
     }
 
-    /// Returns `true` when at least one enabled knowledge folder has stored
-    /// semantic chunk vectors for `model_id`.
+    /// Returns `true` when at least one selected knowledge folder has stored
+    /// semantic chunk vectors for `model_id`. `folder_ids` selects folders as in
+    /// [`Store::query_knowledge`].
     pub fn has_enabled_semantic_chunks(
         &self,
         folder_ids: Option<&[String]>,
@@ -138,7 +141,7 @@ impl Store {
     /// embedding asynchronously before entering a blocking SQLite read snapshot.
     /// Falls back transparently to built-in lexical BM25 + feature-hashed
     /// retrieval if `semantic_query` is `None`, invalid, or has no matching
-    /// semantic chunk vectors in the enabled folders.
+    /// semantic chunk vectors in the selected folders.
     pub fn query_knowledge_with_semantic_vector(
         &self,
         folder_ids: Option<&[String]>,

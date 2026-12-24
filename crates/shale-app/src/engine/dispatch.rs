@@ -26,8 +26,9 @@ use super::import_export::{
 };
 use super::knowledge::{
     IndexRunKind, dispatch_cancel_knowledge_index, enqueue_add_knowledge_folder,
-    enqueue_knowledge_index, handle_list_indexed_files, handle_remove_knowledge_folder,
-    handle_search_knowledge_preview, handle_test_knowledge_embeddings,
+    enqueue_knowledge_index, handle_acknowledge_knowledge_disclosure, handle_list_indexed_files,
+    handle_remove_knowledge_folder, handle_search_knowledge_preview,
+    handle_set_conversation_knowledge_folder, handle_test_knowledge_embeddings,
     handle_toggle_knowledge_folder,
 };
 use super::mcp::{
@@ -611,6 +612,9 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             enqueue_add_knowledge_folder(state, path);
         }
         AppCommand::RemoveKnowledgeFolder { folder_id } => {
+            // No message sent from now on may search the folder, which is already gone
+            // from the interface, although its rows are deleted a little later.
+            state.exclude_knowledge_folder_being_removed(&folder_id);
             // Stop indexing a folder that is going away before queueing its removal.
             state.cancel_knowledge_index(&folder_id);
             let s = Arc::clone(state);
@@ -623,6 +627,25 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             let s = Arc::clone(state);
             state.enqueue_lane(LaneKey::KnowledgeFolders, async move {
                 handle_toggle_knowledge_folder(&s, folder_id, enabled, index_stopped).await;
+            });
+        }
+        AppCommand::SetConversationKnowledgeFolder {
+            conversation_id,
+            folder_id,
+            enabled,
+        } => {
+            // On the conversation lane so a message sent right after the change
+            // retrieves with the new selection.
+            let s = Arc::clone(state);
+            state.enqueue_conversation_task(conversation_id, async move {
+                handle_set_conversation_knowledge_folder(&s, conversation_id, folder_id, enabled)
+                    .await;
+            });
+        }
+        AppCommand::AcknowledgeKnowledgeDisclosure => {
+            let s = Arc::clone(state);
+            state.enqueue_lane(LaneKey::Preferences, async move {
+                handle_acknowledge_knowledge_disclosure(&s).await;
             });
         }
         AppCommand::ReindexKnowledgeFolder { folder_id } => {
