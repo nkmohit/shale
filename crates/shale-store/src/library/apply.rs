@@ -26,9 +26,8 @@ use crate::importers::{
     ImportReport, ImportSourceFormat, MergedPosition, PersistNotes, persist_tree_tx, quoted_title,
 };
 use crate::repo::{
-    conversation_exists_tx, get_setting_tx, insert_arena_session_tx, is_local_chat_tx, next_sort,
-    set_local_only_tx, set_setting_tx, upsert_preset_tx, upsert_prompt_template_tx,
-    upsert_provider_config_tx,
+    conversation_exists_tx, get_setting_tx, insert_arena_session_tx, next_sort, set_setting_tx,
+    upsert_preset_tx, upsert_prompt_template_tx, upsert_provider_config_tx,
 };
 
 use super::LibraryImportOutcome;
@@ -88,8 +87,6 @@ enum LastStep {
 /// A chat whose messages are still being read.
 struct OpenChat {
     conversation: Conversation,
-    /// It must stay on the computer or the local network.
-    local_only: bool,
     messages: Vec<Message>,
     size: ChatSize,
 }
@@ -239,8 +236,7 @@ impl<'a> Importer<'a> {
             match record {
                 Record::Chat(chat) => {
                     open_chat = Some(OpenChat {
-                        conversation: chat.conversation,
-                        local_only: chat.local_only,
+                        conversation: chat.into_conversation(),
                         messages: Vec::new(),
                         size: ChatSize::default(),
                     });
@@ -763,16 +759,11 @@ impl<'a> Importer<'a> {
         let folder_in_file = conversation.folder_id;
         conversation.folder_id = folder_in_file.and_then(|id| self.folder_ids.get(&id).copied());
         let lost_folder = folder_in_file.is_some() && conversation.folder_id.is_none();
-        // A file must not choose the prompt, the model or the server of a chat. It can only say
-        // that the chat stays local.
-        conversation.model_binding = None;
-        conversation.model_params = None;
         if matches!(target, Target::Preview(_)) {
             // A new folder is not stored yet, which would cause a wrong remark.
             conversation.folder_id = None;
         }
         let title = quoted_title(&conversation.title);
-        let id_in_file = conversation.id;
         let tree = match ConversationTree::from_messages(conversation, chat.messages) {
             Ok(tree) => tree,
             Err(error) => {
@@ -780,25 +771,10 @@ impl<'a> Importer<'a> {
                 return Ok(());
             }
         };
-        // The answer changes with the import, so it comes first.
-        let was_local = |conn: &Connection| match stored_conversation_id(conn, id_in_file)? {
-            Some(id) => is_local_chat_tx(conn, id),
-            None => Ok(false),
-        };
-        let becomes_local = chat.local_only
-            && !match target {
-                Target::Preview(store) => store.with_read_conn(was_local)?,
-                Target::Import(steps) => steps.run(|tx| was_local(tx))?,
-            };
         let written = match target {
             Target::Preview(store) => self.preview_chat(store, tree)?,
-            Target::Import(steps) => self.write_chat(steps, tree, becomes_local, &title)?,
+            Target::Import(steps) => self.write_chat(steps, tree, &title)?,
         };
-        if becomes_local && !written.is_new && written.messages > 0 {
-            self.note(format!(
-                "Chat {title} may only be sent to this computer or the local network, because the file says so"
-            ));
-        }
         self.count_chat(&written);
         self.chats_without_folder +=
             u64::from(written.is_new && lost_folder && !written.is_deleted);
@@ -867,7 +843,6 @@ impl<'a> Importer<'a> {
         &mut self,
         steps: &Steps<'_>,
         tree: ConversationTree,
-        becomes_local: bool,
         title: &str,
     ) -> StoreResult<WrittenChat> {
         let id_in_file = tree.conversation().id;
@@ -896,10 +871,6 @@ impl<'a> Importer<'a> {
                 .take()
                 .unwrap_or_default()
                 .into_iter();
-            // Before the first message. A chat here that gains nothing stays as the user has it.
-            if becomes_local && (is_new || !unwritten.as_slice().is_empty()) {
-                set_local_only_tx(tx, id, true)?;
-            }
             let merged_position = self.chat_notes.merged_position.take();
             // A chat whose message ids belong to another chat gets new ones. Another import
             // does not find those and could not add the rest, so such a chat is never split.
@@ -1063,7 +1034,7 @@ fn record_id(record: &Record) -> Option<String> {
         Record::Preset(preset) => preset.id.to_string(),
         Record::Prompt(prompt) => prompt.id.clone(),
         Record::Provider(provider) => provider.id.to_string(),
-        Record::Chat(chat) => chat.conversation.id.to_string(),
+        Record::Chat(chat) => chat.id().to_string(),
         Record::ArenaRun(run) => run.id.to_string(),
         Record::KnowledgeFolder(_) | Record::Settings(_) | Record::Message(_) | Record::End(_) => {
             return None;

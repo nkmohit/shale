@@ -13,8 +13,8 @@ use std::fmt::Write as _;
 
 use serde::{Deserialize, Serialize, Serializer};
 use shale_core::{
-    Attachment, Conversation, ConversationTree, KnowledgeCitation, Message, MessageStatus,
-    ReplyRating, Role,
+    Attachment, Conversation, ConversationId, ConversationTree, KnowledgeCitation, Message,
+    MessageStatus, ModelParams, ReplyRating, Role,
 };
 
 use crate::error::{StoreError, StoreResult};
@@ -118,11 +118,55 @@ impl MarkdownMarkers {
     }
 }
 
+/// A chat as a file may hold it: without its model and parameters, except that it must stay on
+/// the computer or the local network.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct PortableConversation {
+    #[serde(flatten)]
+    conversation: Conversation,
+    /// See [`ModelParams::local_only`]. Missing in files of older versions.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    local_only: bool,
+}
+
+impl PortableConversation {
+    /// Provider IDs only mean something on this machine, an address can name a server in the
+    /// user's network, and the system prompt may be private.
+    pub(crate) fn new(conversation: Conversation, local_only: bool) -> Self {
+        Self {
+            conversation: Conversation {
+                model_binding: None,
+                model_params: None,
+                ..conversation
+            },
+            local_only,
+        }
+    }
+
+    pub(crate) fn id(&self) -> ConversationId {
+        self.conversation.id
+    }
+
+    /// The chat without a model and parameters of the file, which must not bring a hidden system
+    /// prompt with it or choose where the chat is sent. If it must stay local, it has parameters
+    /// that say only this. [`crate::importers::persist_tree_tx`] takes over nothing else.
+    pub(crate) fn into_conversation(self) -> Conversation {
+        Conversation {
+            model_binding: None,
+            model_params: self.local_only.then(|| ModelParams {
+                local_only: true,
+                ..ModelParams::default()
+            }),
+            ..self.conversation
+        }
+    }
+}
+
 #[derive(Serialize)]
 struct JsonExportRef<'a> {
     format: &'static str,
     version: u32,
-    conversation: &'a Conversation,
+    conversation: PortableConversation,
     messages: Vec<PortableMessage<'a>>,
 }
 
@@ -214,7 +258,7 @@ impl Serialize for PortableMessage<'_> {
 struct JsonExportOwned {
     format: String,
     version: u32,
-    conversation: Conversation,
+    conversation: PortableConversation,
     messages: Vec<Message>,
 }
 
@@ -232,21 +276,22 @@ fn sorted_messages(tree: &ConversationTree) -> Vec<&Message> {
 /// read back.
 ///
 /// The model and system prompt the chat continues with are left out too: provider IDs only mean
-/// something on this machine, and the prompt may be private.
+/// something on this machine, and the prompt may be private. Only [`ModelParams::local_only`] is
+/// kept, so that an import does not send a private chat to a hosted service.
 ///
 /// A conversation too large to import again is refused with
 /// [`StoreError::ExportTooLarge`] or [`StoreError::ExportNotImportable`], so an
 /// export never turns out to be unusable when it is needed.
 pub fn export_conversation_json(tree: &ConversationTree) -> StoreResult<String> {
-    let conversation = Conversation {
-        model_binding: None,
-        model_params: None,
-        ..tree.conversation().clone()
-    };
+    let conversation = tree.conversation().clone();
+    let local_only = conversation
+        .model_params
+        .as_ref()
+        .is_some_and(|params| params.local_only);
     let export = JsonExportRef {
         format: EXPORT_FORMAT,
         version: EXPORT_VERSION,
-        conversation: &conversation,
+        conversation: PortableConversation::new(conversation, local_only),
         messages: sorted_messages(tree)
             .into_iter()
             .map(|message| PortableMessage {
@@ -290,15 +335,8 @@ pub fn parse_conversation_json(json: &str) -> StoreResult<ConversationTree> {
             parsed.version
         )));
     }
-    // Exports carry neither. A file that does must not bring a hidden system prompt with it, or
-    // choose where the chat is sent.
-    let conversation = Conversation {
-        model_binding: None,
-        model_params: None,
-        ..parsed.conversation
-    };
     Ok(ConversationTree::from_messages(
-        conversation,
+        parsed.conversation.into_conversation(),
         parsed.messages,
     )?)
 }

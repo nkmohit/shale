@@ -10,8 +10,8 @@ use shale_core::usage_by_day::{usage_csv, usage_csv_file_name};
 use shale_core::{
     Attachment, ConversationId, ConversationTree, CoreEvent, CostPeriod, ExportFormat,
     ExternalAppKind, FileIdentity, HtmlExportOptions, HtmlExportReport, ImportSummary,
-    InstructionLayers, McpServerConfig, NotificationLevel, ProviderConfig, RedactionCounts,
-    SavePermission, SecretKey, WindowId, is_portal_document, resolve_instructions,
+    InstructionLayers, McpServerConfig, ModelParams, NotificationLevel, ProviderConfig,
+    RedactionCounts, SavePermission, SecretKey, WindowId, is_portal_document, resolve_instructions,
 };
 use shale_providers::{
     ExternalConfigImport, ImportedProviderModel, MAX_CONFIG_IMPORT_BYTES, current_target_platform,
@@ -183,6 +183,16 @@ async fn handle_export_conversation(
             return Ok(ExportOutcome::Cancelled);
         }
         state_for_overlay.overlay_live_stream_onto_tree(conversation_id, &mut tree);
+        // A chat without parameters can be local through its preset, which is not in the file.
+        if format == ExportFormat::Json
+            && tree.conversation().model_params.is_none()
+            && state_for_overlay.store.is_local_conversation(conversation_id)?
+        {
+            tree.conversation_mut().model_params = Some(ModelParams {
+                local_only: true,
+                ..ModelParams::default()
+            });
+        }
         let title = export_title(&tree, format);
         let resolved = match &destination {
             ExportDestination::Requested(raw) => {

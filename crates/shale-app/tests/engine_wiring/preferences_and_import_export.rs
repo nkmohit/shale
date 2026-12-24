@@ -2366,3 +2366,56 @@ async fn picked_exports_of_two_windows_never_replace_an_unseen_file_426() {
 
     handle.shutdown();
 }
+
+/// A chat that a folder gave its preset has no parameters of its own, and the preset is not in
+/// the file.
+#[tokio::test]
+async fn a_json_export_says_that_a_chat_is_local_through_its_preset() {
+    let dir = tempdir().unwrap();
+    let secrets = Arc::new(MemorySecretStore::new());
+    let store = Arc::new(Store::open_in_memory(secrets.clone()).unwrap());
+    let mut preset = shale_core::builtin_presets().remove(0);
+    preset.id = shale_core::PresetId::new();
+    preset.default_provider = None;
+    preset.default_params.local_only = true;
+    store.upsert_preset(&preset).unwrap();
+    let mut conversation = shale_core::Conversation::new("Private");
+    conversation.preset_id = Some(preset.id);
+    let conversation_id = conversation.id;
+    let message = shale_core::Message::user(conversation_id, None, "secret");
+    let tree = shale_core::ConversationTree::from_messages(conversation, vec![message]).unwrap();
+    store.save_tree(&tree).unwrap();
+    let (handle, mut events) = ShaleEngine::spawn_on(
+        &tokio::runtime::Handle::current(),
+        store,
+        secrets,
+        EngineConfig {
+            export_dir_override: Some(dir.path().to_path_buf()),
+            ..base_test_config()
+        },
+    );
+    wait_bootstrap(&mut events).await;
+    handle
+        .send(AppCommand::ExportConversation {
+            conversation_id,
+            format: ExportFormat::Json,
+            destination_path: "private.json".into(),
+        })
+        .unwrap();
+    recv_until(&mut events, Duration::from_secs(20), |event| match event {
+        CoreEvent::Notification { title, message, .. } if title.starts_with("Export") => {
+            assert_eq!(title, "Export Complete", "{message}");
+            Some(())
+        }
+        _ => None,
+    })
+    .await;
+    let json = std::fs::read_to_string(dir.path().join("private.json")).unwrap();
+    let file: serde_json::Value = serde_json::from_str(&json).unwrap();
+    assert_eq!(file["conversation"]["local_only"], true);
+    assert_eq!(
+        file["conversation"]["model_params"],
+        serde_json::Value::Null
+    );
+    handle.shutdown();
+}

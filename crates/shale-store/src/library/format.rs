@@ -10,11 +10,12 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use shale_core::library::{LibraryCounts, LibraryKnowledgeFolder};
 use shale_core::{
-    ArenaSession, AssistantPreset, AutoTitleMode, Conversation, Folder, McpTransport, Message,
-    PromptTemplate, ProviderId, ProviderKind, SendMode,
+    ArenaSession, AssistantPreset, AutoTitleMode, Folder, McpTransport, Message, PromptTemplate,
+    ProviderId, ProviderKind, SendMode,
 };
 
 use crate::error::{StoreError, StoreResult};
+use crate::export::PortableConversation;
 use crate::importers::{MAX_IMPORT_MESSAGES, MAX_SHALE_JSON_IMPORT_BYTES, check_shale_json_limits};
 
 /// Format marker on the first line of a library file.
@@ -63,7 +64,7 @@ pub(super) enum Record {
     Provider(LibraryProvider),
     KnowledgeFolder(LibraryKnowledgeFolder),
     Settings(Box<LibrarySettings>),
-    Chat(LibraryChat),
+    Chat(PortableConversation),
     Message(Box<Message>),
     ArenaRun(ArenaSession),
     End(LibraryCounts),
@@ -127,16 +128,6 @@ impl Record {
         *count += 1;
         Ok(())
     }
-}
-
-/// A chat without its model and parameters, except that it must stay local. Its messages follow.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub(super) struct LibraryChat {
-    #[serde(flatten)]
-    pub(super) conversation: Conversation,
-    /// See [`shale_core::ModelParams::local_only`].
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub(super) local_only: bool,
 }
 
 /// An MCP server without anything that could be a secret. See [`super::portable`].

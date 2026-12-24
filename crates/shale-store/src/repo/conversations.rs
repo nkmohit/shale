@@ -565,6 +565,11 @@ impl Store {
         self.with_read_conn(|conn| conversation_exists_tx(conn, id))
     }
 
+    /// Whether an exported file must say that the chat stays local, see [`is_local_chat_tx`].
+    pub fn is_local_conversation(&self, id: ConversationId) -> StoreResult<bool> {
+        self.with_read_conn(|conn| is_local_chat_tx(conn, id))
+    }
+
     /// Loads a conversation header without its messages.
     pub fn get_conversation(&self, id: ConversationId) -> StoreResult<Conversation> {
         self.with_read_conn(|conn| load_conversation(conn, id))

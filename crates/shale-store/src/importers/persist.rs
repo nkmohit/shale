@@ -15,7 +15,8 @@ use crate::import_chatgpt::extend_active_path_to_leaf;
 use crate::repo::{
     advance_conversation_tx, conversation_exists_tx, extend_active_branch_tx,
     imported_conversation_exists_tx, imported_message_exists_tx, insert_branch_choices_tx,
-    insert_conversation_tx, insert_message_without_spend_tx, keep_branch_choices_before_insert_tx,
+    insert_conversation_tx, insert_message_without_spend_tx, is_local_chat_tx,
+    keep_branch_choices_before_insert_tx, set_local_only_tx,
 };
 
 use super::common::{derive_uuid, format_namespace};
@@ -94,6 +95,8 @@ pub(super) fn shortened(text: &str) -> String {
     short
 }
 
+/// Stores the chat `tree`. Of its parameters, only [`shale_core::ModelParams::local_only`]
+/// counts. An import never removes that from a chat that is here already.
 pub(crate) fn persist_tree_tx(
     tx: &rusqlite::Transaction<'_>,
     format: ImportSourceFormat,
@@ -189,7 +192,14 @@ pub(crate) fn persist_tree_tx(
     let mut messages: Vec<&Message> = tree.all_messages().collect();
     messages.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
 
+    let local_only = conv
+        .model_params
+        .take()
+        .is_some_and(|params| params.local_only);
     insert_conversation_tx(tx, &conv)?;
+    if local_only {
+        set_local_only_tx(tx, conv.id, true)?;
+    }
     write_messages(tx, &messages, notes)?;
     // They refer to the messages, and a caller that writes those itself has none.
     if notes.unwritten.is_none() {
@@ -365,6 +375,19 @@ fn merge_new_messages_tx(
 
     new_messages.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
     let new_messages: Vec<&Message> = new_messages.iter().collect();
+    // Without new messages, the chat stays as the user has it.
+    let local_only = conv
+        .model_params
+        .take()
+        .is_some_and(|params| params.local_only);
+    if local_only && !is_local_chat_tx(tx, conv.id)? {
+        set_local_only_tx(tx, conv.id, true)?;
+        report.push_warning(format!(
+            "chat {} may only be sent to this computer or the local network, because the file \
+             says so",
+            quoted_title(&conv.title)
+        ));
+    }
     keep_branch_choices_before_insert_tx(tx, new_messages.iter().copied())?;
     write_messages(tx, &new_messages, notes)?;
     // All messages, because an import that was cut off can have stored the first ones already.
