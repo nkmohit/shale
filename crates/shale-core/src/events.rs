@@ -502,7 +502,7 @@ pub struct KnowledgeIndexRun {
 pub enum KnowledgeSkipReason {
     /// Larger than the per-file size cap.
     TooLarge,
-    /// Is not UTF-8 text: a binary file, or text in another encoding.
+    /// Is a binary file, not text in any supported encoding.
     Binary,
     /// Holds no visible text.
     Empty,

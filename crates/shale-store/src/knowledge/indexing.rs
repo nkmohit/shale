@@ -21,7 +21,7 @@ use super::embeddings::{
 };
 use super::ingestion::{
     DirIdentity, ExistingDoc, PendingDoc, PreparedChunk, ancestor_dirs,
-    check_indexable_without_reading, extract_utf8_text, folder_created, is_missing,
+    check_indexable_without_reading, extract_plain_text, folder_created, is_missing,
     may_still_exist, metadata_modified_unix, parent_dir, read_file_safely_within_root,
     stat_file_safely_within_root, volume_id, walk_indexable_files,
 };
@@ -463,6 +463,7 @@ impl Store {
         let mut chunks_written: usize = 0;
         let mut files_unchanged: usize = 0;
         let mut files_beyond_limit: usize = 0;
+        let mut doubtful_files: Vec<String> = Vec::new();
         let mut embed_run = EmbedRun::default();
         let mut semantic_chunks_embedded: usize = 0;
         let mut semantic_chunks_failed: usize = 0;
@@ -549,7 +550,7 @@ impl Store {
                 }
             };
 
-            // Compute content hash before UTF-8/PDF parsing so unchanged files
+            // Compute content hash before text decoding/PDF parsing so unchanged files
             // inside the same-second window or with touched mtime skip parsing.
             let content_hash = content_hash_hex(&bytes);
             if let Some(prev) = existing_docs.get(&rel_path)
@@ -573,12 +574,14 @@ impl Store {
             }
 
             let extracted = if file.is_pdf {
-                extract_pdf_text(&bytes).ok_or(KnowledgeSkipReason::ExtractFailed)
+                extract_pdf_text(&bytes)
+                    .map(|text| (text, None))
+                    .ok_or(KnowledgeSkipReason::ExtractFailed)
             } else {
-                extract_utf8_text(&bytes)
+                extract_plain_text(&bytes).map(|decoded| (decoded.text, decoded.doubt))
             };
-            let text = match extracted {
-                Ok(text) => text,
+            let (text, doubt) = match extracted {
+                Ok(extracted) => extracted,
                 Err(reason) => {
                     skipped_files.push(KnowledgeSkippedFile {
                         relative_path: rel_path,
@@ -660,6 +663,9 @@ impl Store {
                 .get(&rel_path)
                 .map_or_else(|| Uuid::now_v7().to_string(), |prev| prev.id.clone());
 
+            if doubt.is_some() {
+                doubtful_files.push(rel_path.clone());
+            }
             pending_chunks += prepared_chunks.len();
             files_indexed += 1;
             pending_writes.push(PendingDoc {
@@ -694,6 +700,7 @@ impl Store {
                 files_skipped: files_unchanged + skipped_files.len(),
                 files_unchanged,
                 skipped_files,
+                doubtful_files,
                 truncated: scan_incomplete || files_beyond_limit > 0,
                 eligible_files: seen_paths.len() + files_beyond_limit,
                 scan_incomplete,
@@ -895,6 +902,7 @@ impl Store {
             files_skipped: files_unchanged + skipped_files.len(),
             files_unchanged,
             skipped_files,
+            doubtful_files,
             truncated: report.truncated,
             eligible_files: report.eligible_files,
             scan_incomplete,

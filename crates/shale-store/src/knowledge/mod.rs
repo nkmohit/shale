@@ -287,6 +287,10 @@ pub struct IndexStats {
     /// Every file that could not be indexed in this run, with the reason.
     #[serde(default)]
     pub skipped_files: Vec<KnowledgeSkippedFile>,
+    /// Relative paths of files indexed in this run whose encoding was guessed or
+    /// whose text is damaged, so their passages may contain wrong characters.
+    #[serde(default)]
+    pub doubtful_files: Vec<String>,
     /// Whether files were left out because the folder is over a size limit.
     #[serde(default)]
     pub truncated: bool,

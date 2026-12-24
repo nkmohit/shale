@@ -53,7 +53,6 @@ reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"
 http = "1"
 bytes = "1"
 url = "2"
-encoding_rs = "0.8"
 # HTML named-entity table only; same version that gpui-kit already pulls in via html5ever
 markup5ever = "0.12"
 axum = "0.8"
@@ -65,6 +64,8 @@ oo7 = { version = "0.7.3", default-features = false, features = ["async-std", "n
 dirs = "6"
 
 # Core data, serialization, errors & observability
+chardetng = "1.0.0"
+encoding_rs = "0.8.44"
 serde = { version = "1", features = ["derive"] }
 # Without `float_roundtrip`, a stored number can come back with a different last digit.
 serde_json = { version = "1", features = ["float_roundtrip"] }

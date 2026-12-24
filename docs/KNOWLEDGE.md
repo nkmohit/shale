@@ -95,7 +95,7 @@ During `index_knowledge_folder`, Shale walks the canonical folder root in determ
 
 | Category | Supported Extensions | Notes |
 | --- | --- | --- |
-| Source code | `rs`, `ts`, `tsx`, `js`, `jsx`, `py`, `go`, `java`, `c`, `cpp`, `h`, `hpp`, `sql`, `sh`, `css`, `html` | UTF-8 validated; any file containing NUL (`0x00`) bytes is rejected as binary |
+| Source code | `rs`, `ts`, `tsx`, `js`, `jsx`, `py`, `go`, `java`, `c`, `cpp`, `h`, `hpp`, `sql`, `sh`, `css`, `html` | Decoded as UTF-8, UTF-16 (with a BOM, or mostly-ASCII text without one), or a detected legacy encoding such as Windows-1252, Shift_JIS, or GBK; byte-order marks are stripped and binary content is rejected. When the encoding is a guess or the text is damaged, a notification names the first three files and counts the rest |
 | Documentation & config | `md`, `markdown`, `txt`, `rst`, `toml`, `json`, `yaml`, `yml` | Whitespace-only files are skipped |
 | PDF documents | `pdf` | Pure-Rust best-effort text extractor (`extract_pdf_text`): decodes uncompressed and `FlateDecode` content streams (decompression capped at 8 MiB per stream and 8 MiB per document); streams using other filters are skipped; font encodings and `ToUnicode` maps are not applied (see [#553](https://github.com/nkmohit/shale/issues/553)) |
 
@@ -111,7 +111,7 @@ Each run records every eligible file it left out in `IndexStats.skipped_files`, 
 | `KnowledgeSkipReason` | Cause | Passages indexed earlier |
 | --- | --- | --- |
 | `TooLarge` | Larger than 2 MiB | Removed |
-| `Binary` | Not UTF-8 text: a binary file, or text in another encoding such as UTF-16 or Windows-1252 | Removed |
+| `Binary` | A binary file. Text in UTF-16 or in an older encoding such as Windows-1252 is converted and indexed | Removed |
 | `Empty` | No visible text | Removed |
 | `ExtractFailed` | A PDF without extractable text (for example a scan) | Removed |
 | `Unreadable` | For example locked, access denied, or on a drive that disappeared during the run; also listed for a directory, with a trailing `/` | Kept |
@@ -246,7 +246,7 @@ Migrations V2 (`local_knowledge_base`), V7 (`knowledge_semantic_embeddings`), V1
 
 - **100% offline by default**: With semantic embeddings disabled (the default), files are read locally, hashed, chunked, vectorized, and stored inside your local `shale.db` with zero network requests. When you explicitly enable an embedding endpoint, prefer a local loopback Ollama or LM Studio server to keep all chunk text on-machine; all embedding HTTP calls enforce Shale's connect-time DNS pinning, SSRF blocking, and redirect-disabled hardened client.
 - **Selective prompt disclosure**: Retrieval is automatic. While **RAG** is on (the default), every message searches the folders that are on for its conversation, and the top-`K` matching excerpts are sent to the active LLM provider with it. New folders are on by default. Before excerpts first go to a provider that is not on this machine (a non-loopback base URL), Shale shows a notice that stays until you close it. It appears again with later messages, also after a restart, until it has been closed once. Shale decides this from the address in the base URL, which is all it knows. For a loopback address such as `http://localhost:11434`, Shale itself sends the excerpts only to a program on this machine and shows no notice. It cannot know what that program does with them. They stay on-machine only if it runs the model itself. A gateway such as LiteLLM, or a cloud model in Ollama, passes them on to another service, and Shale shows no notice for that either. If [web search](WEB_SEARCH.md#what-leaves-your-computer) is on or an MCP server is connected, the model can put excerpt text into a search query, an address, or a tool call. Each call waits for your approval unless you granted `Always allow`.
-- **Root containment & secret avoidance**: Symlinks are never followed, dotfiles/dotdirs (such as `.env` and `.git`) are skipped automatically, binary files (NUL bytes) and files over `2 MiB` are ignored, pre-indexing secret redaction runs before chunking or embedding, and all SQL queries are parameterized with sanitized FTS5 expressions to prevent query injection or FTS5 syntax errors.
+- **Root containment & secret avoidance**: Symlinks are never followed, dotfiles/dotdirs (such as `.env` and `.git`) are skipped automatically, binary files and files over `2 MiB` are ignored, pre-indexing secret redaction runs before chunking or embedding, and all SQL queries are parameterized with sanitized FTS5 expressions to prevent query injection or FTS5 syntax errors.
 
 ---
 
