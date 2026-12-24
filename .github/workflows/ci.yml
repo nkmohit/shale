@@ -259,8 +259,8 @@ jobs:
 
       - name: Build stripped release binary
         env:
-          # panic = "abort" is enabled in [profile.release]; omit unused .eh_frame unwind tables.
-          RUSTFLAGS: "-C link-arg=-fuse-ld=mold -C force-unwind-tables=no"
+          # Keep unwind tables: engine panic recovery and crash report backtraces need them.
+          RUSTFLAGS: "-C link-arg=-fuse-ld=mold"
         run: cargo build --release -p shale-app --locked
 
       - name: Enforce release download size budget (< 30 MB compressed, < 60 MB raw)

@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use chrono::{DateTime, Duration, FixedOffset, Local, TimeZone, Utc};
 use serde_json::json;
+use shale_core::late_keychain_note;
 use shale_core::mcp::parse_scoped_tool_key;
 use shale_core::{
     AppCommand, AppPreferences, ArenaColumn, ArenaSession, ArenaSessionId, ArenaTarget,
@@ -26,7 +27,7 @@ use shale_core::{
     SearchIndexStatus, ShaleThemeTokens, SpendGuardrail, SpendScope, SpendStatus, TokenEstimator,
     TokenUsage, ToolCallId, ToolCallRecord, UpdateCheckStatus, WindowId, builtin_model_catalog,
     builtin_presets, calculate_context_budget_from_history_tokens, estimate_attachment_tokens,
-    estimate_cost_for_model, estimate_message_tokens, estimate_turn_cost_usd,
+    estimate_cost_for_model, estimate_message_tokens, estimate_tokens, estimate_turn_cost_usd,
     extract_tree_artifacts, fold_for_match, move_text_to_reasoning, normalize_lowercase_char,
 };
 
@@ -309,26 +310,32 @@ pub struct KnowledgeFolder {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KnowledgeCitation {
     pub index: usize,
-    /// Display name of the knowledge folder that `path` is relative to.
+    /// Display name of the knowledge folder that `path` is relative to, or
+    /// `Web` for web citations.
     pub folder_name: String,
     pub path: String,
     /// 1-indexed inclusive line range covered by `excerpt`.
     pub start_line: usize,
     pub end_line: usize,
     pub excerpt: String,
+    /// Source page for web citations; `None` for local knowledge passages.
+    pub url: Option<String>,
 }
 
 impl KnowledgeCitation {
-    /// Formats the path and line range as `path:12` or `path:12-48`.
+    /// Formats the path and line range as `path:12` or `path:12-48`. A web
+    /// citation is just its page title.
     #[must_use]
     pub fn location(&self) -> String {
         format!("{}{}", self.path, self.line_suffix())
     }
 
-    /// Formats only the line range, as `:12` or `:12-48`.
+    /// Formats only the line range, as `:12` or `:12-48`. Empty for web pages.
     #[must_use]
     pub fn line_suffix(&self) -> String {
-        if self.start_line == self.end_line {
+        if self.url.is_some() {
+            String::new()
+        } else if self.start_line == self.end_line {
             format!(":{}", self.start_line)
         } else {
             format!(":{}-{}", self.start_line, self.end_line)
@@ -657,6 +664,8 @@ pub struct QuickAskState {
     pub latency: Option<ResponseLatency>,
     pub usage: Option<TokenUsage>,
     pub response_status: Option<MessageStatus>,
+    /// Request this window is waiting on. Unique only together with
+    /// [`ShaleUiState::window_id`], because every window counts from 1.
     pub active_request_id: Option<u64>,
     /// Request the user stopped, whose last held-back text may still arrive.
     pub stopped_request_id: Option<u64>,
@@ -722,6 +731,9 @@ pub const TOAST_ERROR_DURATION_MS: u64 = 15_000;
 /// Fallback timeout for in-progress keyed toasts (e.g. model refresh) if no resolution arrives.
 pub const TOAST_PROGRESS_DURATION_MS: u64 = 15_000;
 
+/// Toast key prefix of startup notices whose dismissal is recorded.
+const ACKNOWLEDGED_NOTICE_KEY_PREFIX: &str = "acknowledged-startup-notice:";
+
 /// Returns the default auto-dismiss duration in milliseconds for a notification level.
 #[must_use]
 pub const fn default_toast_duration_ms(level: NotificationLevel) -> u64 {
@@ -774,9 +786,10 @@ pub struct CoreEventEffect {
     pub sync_send_mode: Option<SendMode>,
     pub sync_monthly_budget: Option<f64>,
     pub sync_knowledge_embeddings: bool,
+    pub sync_web_search: bool,
     pub sync_provider_urls: bool,
+    pub sync_secret_store_placeholders: bool,
     pub sync_model_params: bool,
-    pub auto_approve_tool_call: Option<(ConversationId, MessageId, ToolCallId)>,
     pub flush_pending_send: Option<ConversationId>,
     pub open_quick_ask: bool,
     /// Send [`ShaleUiState::repeat_global_search`], whose results can now be complete.
@@ -1183,6 +1196,15 @@ struct MessageTextEntry {
     content_len: usize,
     content_ptr: usize,
     dirty: bool,
+    /// Counts for `content`, computed when first requested and dropped when it changes.
+    counts: Option<MessageTextCounts>,
+}
+
+/// Word and estimated token counts of one message body, shown in its hover badge.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct MessageTextCounts {
+    pub(crate) words: usize,
+    pub(crate) tokens: usize,
 }
 
 /// Bounded per-conversation cache of immutable `Arc<str>` snapshots for thread messages.
@@ -1192,6 +1214,7 @@ struct MessageTextCache {
     entries: HashMap<MessageId, MessageTextEntry>,
     order: VecDeque<MessageId>,
     allocations: u64,
+    count_scans: u64,
 }
 
 impl MessageTextCache {
@@ -1233,6 +1256,7 @@ impl MessageTextCache {
             entry.content_len = len;
             entry.content_ptr = ptr;
             entry.dirty = false;
+            entry.counts = None;
             self.allocations = self.allocations.saturating_add(1);
             return Arc::clone(&entry.content);
         }
@@ -1252,11 +1276,35 @@ impl MessageTextCache {
                 content_len: len,
                 content_ptr: ptr,
                 dirty: false,
+                counts: None,
             },
         );
         self.order.push_back(msg_id);
         self.allocations = self.allocations.saturating_add(1);
         shared
+    }
+
+    fn counts(
+        &mut self,
+        conv_id: Option<ConversationId>,
+        msg_id: MessageId,
+        content: &str,
+    ) -> MessageTextCounts {
+        // Refreshes the entry first, which drops counts of outdated text.
+        self.get_or_insert(conv_id, msg_id, content);
+        let cached = self.entries.get(&msg_id).and_then(|entry| entry.counts);
+        if let Some(counts) = cached {
+            return counts;
+        }
+        let counts = MessageTextCounts {
+            words: word_count(content),
+            tokens: estimate_tokens(content),
+        };
+        self.count_scans = self.count_scans.saturating_add(1);
+        if let Some(entry) = self.entries.get_mut(&msg_id) {
+            entry.counts = Some(counts);
+        }
+        counts
     }
 }
 
@@ -1864,6 +1912,8 @@ pub struct ShaleUiState {
     pub mcp_tools: Vec<McpToolSpec>,
     pub mcp_enabled_in_composer: bool,
     pub mcp_previously_enabled_servers: HashSet<String>,
+    /// Tools shown as always allowed. For display only: this copy can be out of
+    /// date, so the engine alone decides whether a call may run without asking.
     pub always_allow_tools: HashSet<String>,
     pub expanded_reasoning: HashSet<MessageId>,
     pub expanded_tool_outputs: HashSet<ToolCallId>,
@@ -1872,6 +1922,9 @@ pub struct ShaleUiState {
     pub expanded_sources: HashSet<MessageId>,
     pub knowledge_rag_enabled: bool,
     pub knowledge_embeddings: shale_core::KnowledgeEmbeddingConfig,
+    pub web_search: shale_core::WebSearchConfig,
+    /// Search backends with a stored API key.
+    pub web_search_keys: Vec<shale_core::WebSearchBackend>,
     pub knowledge_folders: Vec<KnowledgeFolder>,
     pub message_citations: HashMap<MessageId, Vec<KnowledgeCitation>>,
     /// Owning conversation for each cached citation entry so `ConversationDeleted` can prune
@@ -2041,6 +2094,8 @@ impl Default for ShaleUiState {
             expanded_sources: HashSet::new(),
             knowledge_rag_enabled: true,
             knowledge_embeddings: shale_core::KnowledgeEmbeddingConfig::default(),
+            web_search: shale_core::WebSearchConfig::default(),
+            web_search_keys: Vec::new(),
             knowledge_folders: Vec::new(),
             message_citations: HashMap::new(),
             message_citation_conversations: HashMap::new(),
@@ -2111,6 +2166,20 @@ impl ShaleUiState {
         self.message_text_cache
             .borrow_mut()
             .get_or_insert(conv_id, msg_id, content)
+    }
+
+    /// Returns the word and token counts of message `msg_id` on the active conversation,
+    /// scanning `content` only when it changed since the last call.
+    #[must_use]
+    pub(crate) fn message_text_counts(
+        &self,
+        msg_id: MessageId,
+        content: &str,
+    ) -> MessageTextCounts {
+        let conv_id = self.active_tree.as_ref().map(|t| t.conversation().id);
+        self.message_text_cache
+            .borrow_mut()
+            .counts(conv_id, msg_id, content)
     }
 
     /// Number of times a thread message body `Arc<str>` snapshot was allocated (diagnostic/test metric).
@@ -2842,6 +2911,14 @@ impl ShaleUiState {
         self.sync_quick_ask_model();
     }
 
+    /// Returns `true` when a Quick Ask event answers the request this window is waiting on.
+    ///
+    /// Quick Ask events reach every window and request ids repeat across windows, so the
+    /// window id must match too.
+    fn owns_quick_ask_request(&self, window_id: WindowId, request_id: u64) -> bool {
+        window_id == self.window_id && self.quick_ask.active_request_id == Some(request_id)
+    }
+
     /// Enters Edit & Branch mode for `target_id`, staging its attachments and setting the
     /// unsent draft (`current_text` plus the staged attachments) aside.
     ///
@@ -3318,34 +3395,41 @@ impl ShaleUiState {
                 }
             }
             CoreEvent::QuickAskDelta {
+                window_id,
                 request_id,
                 text_delta,
                 reasoning_delta: _,
             } => {
-                if self.quick_ask.active_request_id == Some(request_id) {
+                if self.owns_quick_ask_request(window_id, request_id) {
                     self.quick_ask.response.push_str(&text_delta);
                     self.quick_ask.is_streaming = true;
                     self.quick_ask.error = None;
-                } else if self.quick_ask.stopped_request_id == Some(request_id) {
+                } else if window_id == self.window_id
+                    && self.quick_ask.stopped_request_id == Some(request_id)
+                {
                     self.quick_ask.response.push_str(&text_delta);
                 }
             }
-            CoreEvent::QuickAskTextWasReasoning { request_id } => {
+            CoreEvent::QuickAskTextWasReasoning {
+                window_id,
+                request_id,
+            } => {
                 // Quick Ask shows no reasoning, as for providers that send it separately.
-                let request_id = Some(request_id);
-                if self.quick_ask.active_request_id == request_id
-                    || self.quick_ask.stopped_request_id == request_id
+                if self.owns_quick_ask_request(window_id, request_id)
+                    || (window_id == self.window_id
+                        && self.quick_ask.stopped_request_id == Some(request_id))
                 {
                     self.quick_ask.response.clear();
                 }
             }
             CoreEvent::QuickAskCompleted {
+                window_id,
                 request_id,
                 usage,
                 latency,
                 status,
             } => {
-                if self.quick_ask.active_request_id == Some(request_id) {
+                if self.owns_quick_ask_request(window_id, request_id) {
                     self.quick_ask.is_streaming = false;
                     self.quick_ask.active_request_id = None;
                     self.quick_ask.response_status = Some(status.clone());
@@ -3360,8 +3444,12 @@ impl ShaleUiState {
                     }
                 }
             }
-            CoreEvent::QuickAskError { request_id, error } => {
-                if self.quick_ask.active_request_id == Some(request_id) {
+            CoreEvent::QuickAskError {
+                window_id,
+                request_id,
+                error,
+            } => {
+                if self.owns_quick_ask_request(window_id, request_id) {
                     self.quick_ask.is_streaming = false;
                     self.quick_ask.active_request_id = None;
                     self.quick_ask.response_status = Some(MessageStatus::Error(error.clone()));
@@ -3374,16 +3462,8 @@ impl ShaleUiState {
             CoreEvent::ToolApprovalRequested {
                 conversation_id,
                 message_id,
-                mut tool_call,
+                tool_call,
             } => {
-                let auto_allow = self
-                    .always_allow_tools
-                    .contains(&tool_call.scoped_tool_key());
-                if auto_allow {
-                    tool_call.approval = shale_core::ToolApprovalState::Approved;
-                    effect.auto_approve_tool_call =
-                        Some((conversation_id, message_id, tool_call.id));
-                }
                 let mut matched_active = false;
                 if let Some(tree) = &mut self.active_tree
                     && tree.conversation().id == conversation_id
@@ -3424,6 +3504,8 @@ impl ShaleUiState {
             CoreEvent::McpServersUpdated { servers, tools } => {
                 self.mcp_servers = servers;
                 self.mcp_tools = tools;
+                // An open edit form may show a server that this changed or removed.
+                effect.sync_secret_store_placeholders = true;
             }
             CoreEvent::SearchResults {
                 window_id,
@@ -3549,6 +3631,7 @@ impl ShaleUiState {
                 self.global_hotkey_status.shortcut =
                     format_global_shortcut_display(&self.global_quick_ask_shortcut);
                 self.knowledge_embeddings = preferences.knowledge_embeddings;
+                self.web_search = preferences.web_search;
                 self.always_allow_tools = preferences
                     .always_allow_tools
                     .into_iter()
@@ -3568,7 +3651,11 @@ impl ShaleUiState {
                 effect.sync_send_mode = Some(self.send_mode);
                 effect.sync_monthly_budget = Some(self.monthly_budget_usd);
                 effect.sync_knowledge_embeddings = true;
+                effect.sync_web_search = true;
                 effect.sync_model_params = true;
+            }
+            CoreEvent::WebSearchKeysUpdated { configured } => {
+                self.web_search_keys = configured;
             }
             CoreEvent::KnowledgeFoldersUpdated { folders } => {
                 self.knowledge_folders = folders
@@ -3617,6 +3704,7 @@ impl ShaleUiState {
                         start_line: c.start_line,
                         end_line: c.end_line,
                         excerpt: c.excerpt,
+                        url: c.url,
                     })
                     .collect();
                 let evicted_active =
@@ -3760,6 +3848,9 @@ impl ShaleUiState {
                 }
             }
             CoreEvent::SecretStoreStatusChanged { volatile, .. } => {
+                if self.secret_store_volatile != volatile {
+                    effect.sync_secret_store_placeholders = true;
+                }
                 self.secret_store_volatile = volatile;
             }
             CoreEvent::BudgetThresholdCrossed {
@@ -4033,9 +4124,7 @@ impl ShaleUiState {
             self.notifications.push(existing);
             return;
         }
-        while self.notifications.len() >= 3 {
-            self.notifications.remove(0);
-        }
+        self.make_room_for_notification();
         let id = self.next_toast_id;
         self.next_toast_id = self.next_toast_id.saturating_add(1);
         self.notifications.push(ToastMessage {
@@ -4048,6 +4137,38 @@ impl ShaleUiState {
             remaining_ms: duration,
             paused: false,
         });
+    }
+
+    /// Drops the oldest toasts above the stack limit. Toasts without a timer stay,
+    /// because only the user may dismiss them.
+    fn make_room_for_notification(&mut self) {
+        while self.notifications.len() >= 3
+            && let Some(oldest) = self
+                .notifications
+                .iter()
+                .position(|toast| toast.remaining_ms.is_some())
+        {
+            self.notifications.remove(oldest);
+        }
+    }
+
+    /// Shows a startup notice that stays until the user dismisses it.
+    ///
+    /// With an `acknowledge_id`, dismissing it also yields a command that records
+    /// the notice as dealt with (see [`Self::dismiss_notification`]).
+    pub fn push_startup_notice(
+        &mut self,
+        acknowledge_id: Option<&str>,
+        level: NotificationLevel,
+        title: impl Into<String>,
+        message: impl Into<String>,
+    ) {
+        let title = title.into();
+        let key = match acknowledge_id {
+            Some(id) => format!("{ACKNOWLEDGED_NOTICE_KEY_PREFIX}{id}"),
+            None => format!("startup-notice:{title}"),
+        };
+        self.upsert_keyed_notification(key, level, title, message, None);
     }
 
     /// Inserts or replaces a keyed progress notification toast in place.
@@ -4077,9 +4198,7 @@ impl ShaleUiState {
             self.notifications.push(existing);
             return;
         }
-        while self.notifications.len() >= 3 {
-            self.notifications.remove(0);
-        }
+        self.make_room_for_notification();
         let id = self.next_toast_id;
         self.next_toast_id = self.next_toast_id.saturating_add(1);
         self.notifications.push(ToastMessage {
@@ -4221,8 +4340,17 @@ impl ShaleUiState {
     }
 
     /// Dismisses a single toast notification by its monotonic identifier.
-    pub fn dismiss_notification(&mut self, id: u64) {
-        self.notifications.retain(|t| t.id != id);
+    ///
+    /// Returns the command that records the dismissal, if the notice asks for one.
+    #[must_use]
+    pub fn dismiss_notification(&mut self, id: u64) -> Option<AppCommand> {
+        let index = self.notifications.iter().position(|t| t.id == id)?;
+        let toast = self.notifications.remove(index);
+        let id = toast
+            .key?
+            .strip_prefix(ACKNOWLEDGED_NOTICE_KEY_PREFIX)?
+            .to_owned();
+        Some(AppCommand::AcknowledgeStartupNotice { id })
     }
 
     /// Returns conversation IDs in exact sidebar display order (Pinned -> open Folders -> Today -> Yesterday -> Earlier).
@@ -4658,7 +4786,10 @@ impl ShaleUiState {
             global_quick_ask_shortcut: self.global_quick_ask_shortcut.clone(),
             keep_in_tray: self.keep_in_tray,
             knowledge_embeddings: self.knowledge_embeddings.clone(),
+            web_search: self.web_search.clone(),
             always_allow_tools: always_allow,
+            // Owned by the engine, which fills in its own copy when saving.
+            always_allow_schema_fingerprints: BTreeMap::new(),
             active_provider_id: self.active_provider_id,
             active_provider: self.active_provider,
             active_model_id: self.active_model_id.clone(),
@@ -4751,7 +4882,14 @@ impl ShaleUiState {
         if self.configured_provider_ids.contains(&cfg.id) {
             return true;
         }
-        cfg.kind != ProviderKind::OpenAiCompatible && self.configured_keys.contains(&cfg.kind)
+        // `configured_keys` is per kind, so it says nothing about a provider with a key of its own.
+        Self::uses_default_key_slot(cfg) && self.configured_keys.contains(&cfg.kind)
+    }
+
+    /// Whether the key of `cfg` is the one that stands for its whole [`ProviderKind`].
+    pub(crate) fn uses_default_key_slot(cfg: &ProviderConfig) -> bool {
+        cfg.kind != ProviderKind::OpenAiCompatible
+            && cfg.keychain_account == cfg.kind.default_keychain_account()
     }
 
     /// Returns `true` when an `OpenAiCompatible` provider has a non-empty endpoint `base_url`
@@ -5638,6 +5776,151 @@ impl ShaleUiState {
             "Not configured".to_owned()
         }
     }
+
+    /// Subtitle displayed under the empty chat welcome hero.
+    #[must_use]
+    pub fn empty_state_description(&self) -> &'static str {
+        if self.secret_store_volatile {
+            concat!(
+                "Local-first. Any model. OS keychain unavailable — keys you enter now stay in memory for this session only (cleared on restart). ",
+                late_keychain_note!()
+            )
+        } else {
+            "Local-first. Any model. Your keys stay in the OS keychain."
+        }
+    }
+
+    /// Subtitle displayed under the `Settings → Providers` page heading.
+    #[must_use]
+    pub fn providers_settings_subtitle(&self) -> &'static str {
+        if self.secret_store_volatile {
+            concat!(
+                "OS keychain is unavailable — API keys you enter now are held in volatile memory for this session only (cleared on restart) and are never stored in the database. A key saved in the keychain earlier cannot be read right now, so its provider may show \"Not configured\". ",
+                late_keychain_note!()
+            )
+        } else {
+            "API keys live exclusively in your OS keychain and are never stored in the database."
+        }
+    }
+
+    /// Compact storage badge shown beside the API key label on each cloud provider card.
+    #[must_use]
+    pub fn provider_key_storage_label(&self) -> &'static str {
+        if self.secret_store_volatile {
+            "Session only (volatile memory)"
+        } else {
+            "Stored in OS Keychain"
+        }
+    }
+
+    /// Placeholder text shown in empty provider API key inputs.
+    #[must_use]
+    pub fn provider_api_key_placeholder(&self) -> &'static str {
+        if self.secret_store_volatile {
+            "Enter API key (session only — cleared on restart)"
+        } else {
+            "Enter API key (stored in OS keychain)"
+        }
+    }
+
+    /// Help text shown below MCP secret key/value rows in `Settings → MCP Servers`.
+    ///
+    /// While the keychain is unavailable, a secret saved there earlier cannot be
+    /// read, but it still exists and a blank value keeps it.
+    #[must_use]
+    pub fn mcp_secrets_help(&self, form: McpSecretsForm) -> &'static str {
+        match (self.secret_store_volatile, form) {
+            (true, McpSecretsForm::Add) => {
+                concat!(
+                    "OS keychain is unavailable. Values are masked and kept in volatile memory for this session only (cleared on restart); never written to SQLite. ",
+                    late_keychain_note!()
+                )
+            }
+            (true, McpSecretsForm::Edit) => {
+                concat!(
+                    "OS keychain is unavailable. Values you enter now are masked and kept in volatile memory for this session only (cleared on restart); never written to SQLite. A blank value keeps any secret already saved for that key, including one in the OS keychain that Shale cannot read right now. Removing a row cannot delete a secret from the OS keychain while it is unavailable. ",
+                    late_keychain_note!()
+                )
+            }
+            (true, McpSecretsForm::EditOtherTransport) => {
+                concat!(
+                    "Secrets saved for the previous transport are not carried over: enter each value again. OS keychain is unavailable. Values you enter now are masked and kept in volatile memory for this session only (cleared on restart); never written to SQLite. Switching the transport cannot delete a secret from the OS keychain while it is unavailable. ",
+                    late_keychain_note!()
+                )
+            }
+            (false, McpSecretsForm::Add) => {
+                "Values are masked and stored in the OS keychain; never written to SQLite."
+            }
+            (false, McpSecretsForm::Edit) => {
+                "Values are masked and stored in the OS keychain; never written to SQLite. A blank value keeps any secret already saved for that key; remove a row to delete it."
+            }
+            (false, McpSecretsForm::EditOtherTransport) => {
+                "Secrets saved for the previous transport are not carried over and are deleted when you save: enter each value again. Values are masked and stored in the OS keychain; never written to SQLite."
+            }
+        }
+    }
+
+    /// Placeholder text shown in MCP masked secret value inputs.
+    #[must_use]
+    pub fn mcp_secret_value_placeholder(&self, blank: McpBlankValue) -> &'static str {
+        match (self.secret_store_volatile, blank) {
+            (true, McpBlankValue::New) => "Secret value (masked, session only)",
+            (false, McpBlankValue::New) => "Secret value (masked)",
+            (true, McpBlankValue::KeepsSaved) => "Leave blank to keep saved secret",
+            (false, McpBlankValue::KeepsSaved) => "Leave blank to keep existing secret",
+            (_, McpBlankValue::NotCarriedOver) => "Enter this value again",
+        }
+    }
+
+    /// Description text shown on the external MCP config import card in `Settings → MCP Servers`.
+    #[must_use]
+    pub fn mcp_import_description(&self) -> &'static str {
+        if self.secret_store_volatile {
+            concat!(
+                "Import existing MCP server definitions in one click. OS keychain is unavailable — extracted API keys and env secrets are kept in volatile memory for this session only (cleared on restart). A key for a provider that Shale already has is not imported while the keychain is unavailable. ",
+                late_keychain_note!()
+            )
+        } else {
+            "Import existing MCP server definitions in one click. Extracted API keys and env secrets are isolated in the OS keychain."
+        }
+    }
+
+    /// Description text shown on the external IDE/app config import card in `Settings → Data & Portability`.
+    #[must_use]
+    pub fn data_external_config_description(&self) -> &'static str {
+        if self.secret_store_volatile {
+            concat!(
+                "Import MCP servers and provider definitions from existing AI tools. OS keychain is unavailable — extracted secrets stay in volatile memory for this session only (cleared on restart). A key for a provider that Shale already has is not imported while the keychain is unavailable. ",
+                late_keychain_note!()
+            )
+        } else {
+            "Import MCP servers and provider definitions from existing AI tools. Extracted secrets are stored in the OS keychain."
+        }
+    }
+}
+
+/// What the MCP add/edit form does with the secrets it shows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpSecretsForm {
+    /// Adds a new server.
+    Add,
+    /// Edits a server without changing between Stdio and HTTP.
+    Edit,
+    /// Edits a server and changes between Stdio and HTTP. Environment variables
+    /// and headers are stored separately, so no saved value is kept.
+    EditOtherTransport,
+}
+
+/// What saving a blank value in an MCP secret row means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum McpBlankValue {
+    /// The row was added in this form, so there is nothing to keep.
+    New,
+    /// The secret already saved for that key is kept.
+    KeepsSaved,
+    /// The row came from a saved server, but its secret will not be kept, because
+    /// the transport or the name of the row was changed.
+    NotCarriedOver,
 }
 
 /// Formats a model count with grammatically exact singular/plural wording
@@ -6153,10 +6436,82 @@ fn normalize_endpoint_url(url: &str) -> String {
     url.trim().trim_end_matches('/').to_ascii_lowercase()
 }
 
-/// Counts whitespace-delimited words in a message body.
+/// Counts words in a message body.
+///
+/// Words are whitespace-delimited, except that each Han, Kana, Bopomofo, Hangul, and Thai
+/// character counts as one word, because most of those scripts put no spaces between words.
 #[must_use]
 pub fn word_count(text: &str) -> usize {
-    text.split_whitespace().count()
+    text.split_whitespace().map(words_in_token).sum()
+}
+
+/// Counts the words in one whitespace-delimited `token`.
+///
+/// A token without per-character scripts is one word, whatever its punctuation. In a mixed
+/// token such as `"Rust（语言）"`, each run of other letters or digits is one more word and
+/// punctuation only separates.
+fn words_in_token(token: &str) -> usize {
+    if token.is_ascii() {
+        return 1;
+    }
+    let mut per_character_words = 0usize;
+    let mut other_runs = 0usize;
+    let mut in_other_run = false;
+    for ch in token.chars() {
+        if extends_previous_character(ch) {
+            continue;
+        }
+        if counts_as_own_word(ch) {
+            per_character_words += 1;
+            in_other_run = false;
+        } else if ch.is_alphanumeric() {
+            if !in_other_run {
+                other_runs += 1;
+            }
+            in_other_run = true;
+        } else {
+            in_other_run = false;
+        }
+    }
+    if per_character_words == 0 {
+        1
+    } else {
+        per_character_words + other_runs
+    }
+}
+
+/// Whether [`word_count`] counts `ch` as a word by itself.
+const fn counts_as_own_word(ch: char) -> bool {
+    matches!(
+        ch,
+        // Thai consonants, vowels written on the line, and repetition signs.
+        '\u{0E01}'..='\u{0E30}' | '\u{0E32}' | '\u{0E40}'..='\u{0E46}'
+        // Hangul: leading Jamo (one per decomposed syllable), compatibility Jamo, syllables.
+        | '\u{1100}'..='\u{115F}' | '\u{3131}'..='\u{318E}' | '\u{A960}'..='\u{A97C}'
+        | '\u{AC00}'..='\u{D7A3}'
+        // Hiragana and Katakana, including the prolonged sound mark and halfwidth forms.
+        | '\u{3041}'..='\u{3096}' | '\u{309D}'..='\u{309F}' | '\u{30A1}'..='\u{30FA}'
+        | '\u{30FC}'..='\u{30FF}' | '\u{31F0}'..='\u{31FF}' | '\u{FF66}'..='\u{FF9D}'
+        // Bopomofo.
+        | '\u{3105}'..='\u{312F}' | '\u{31A0}'..='\u{31BF}'
+        // Han ideographs, their iteration and numeral signs, and the supplementary planes.
+        | '\u{3005}'..='\u{3007}' | '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}'
+        | '\u{F900}'..='\u{FAFF}' | '\u{20000}'..='\u{3FFFD}'
+    )
+}
+
+/// Whether `ch` is a mark that [`word_count`] treats as part of the character before it, so
+/// that composed and decomposed forms of the same text have the same count.
+const fn extends_previous_character(ch: char) -> bool {
+    matches!(
+        ch,
+        // Thai vowel signs and tone marks.
+        '\u{0E31}' | '\u{0E33}'..='\u{0E3A}' | '\u{0E47}'..='\u{0E4E}'
+        // Vowel and trailing Jamo of a decomposed Hangul syllable.
+        | '\u{1160}'..='\u{11FF}' | '\u{D7B0}'..='\u{D7FB}'
+        // Combining and halfwidth Kana voicing marks.
+        | '\u{3099}' | '\u{309A}' | '\u{FF9E}' | '\u{FF9F}'
+    )
 }
 
 /// Lowercases a trimmed search query consistently per character (matching the haystack
@@ -6328,13 +6683,6 @@ fn upsert_tool_call(list: &mut Vec<ToolCallRecord>, updated: ToolCallRecord) {
     } else {
         list.push(updated);
     }
-}
-
-/// Rough client-side token estimate (`~4 chars / token`) for composer feedback.
-#[must_use]
-pub fn estimate_tokens(text: &str) -> usize {
-    let chars = text.chars().count();
-    if chars == 0 { 0 } else { chars.div_ceil(4) }
 }
 
 /// Shortens long model identifiers into compact pill labels.
@@ -6953,6 +7301,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
             start_line: 44,
             end_line: 78,
             excerpt: "MessageScroller::new(\"shale-message-scroller\", self.scroller.clone(), ...) with native SumTree variable-height measurement.".into(),
+            url: None,
         },
         KnowledgeCitation {
             index: 2,
@@ -6961,6 +7310,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
             start_line: 112,
             end_line: 126,
             excerpt: "Coalesce streaming deltas every 8 ms and call remeasure_items(ix..ix+1) so 10,000-message threads hold 120 FPS.".into(),
+            url: None,
         },
     ];
 
@@ -7459,6 +7809,139 @@ mod tests {
     }
 
     #[test]
+    fn secret_store_copy_helpers_reflect_keychain_and_volatile_modes() {
+        let mut state = ShaleUiState::default();
+
+        // Keychain-backed default wording
+        assert!(state.empty_state_description().contains("OS keychain"));
+        assert!(state.providers_settings_subtitle().contains("OS keychain"));
+        assert_eq!(state.provider_key_storage_label(), "Stored in OS Keychain");
+        assert_eq!(
+            state.provider_api_key_placeholder(),
+            "Enter API key (stored in OS keychain)"
+        );
+        assert!(
+            state
+                .mcp_secrets_help(McpSecretsForm::Add)
+                .contains("OS keychain")
+        );
+        assert!(
+            state
+                .mcp_secrets_help(McpSecretsForm::Edit)
+                .contains("OS keychain")
+        );
+        assert_eq!(
+            state.mcp_secret_value_placeholder(McpBlankValue::New),
+            "Secret value (masked)"
+        );
+        assert_eq!(
+            state.mcp_secret_value_placeholder(McpBlankValue::KeepsSaved),
+            "Leave blank to keep existing secret"
+        );
+        assert!(state.mcp_import_description().contains("OS keychain"));
+        assert!(
+            state
+                .data_external_config_description()
+                .contains("OS keychain")
+        );
+
+        // Transitioning to volatile triggers placeholder sync and updates all copy honestly.
+        let eff = state.apply_core_event(CoreEvent::SecretStoreStatusChanged {
+            volatile: true,
+            reason: Some("no default keychain".into()),
+        });
+        assert!(eff.sync_secret_store_placeholders);
+        assert!(
+            state
+                .empty_state_description()
+                .contains("this session only")
+        );
+        assert!(
+            state
+                .empty_state_description()
+                .contains("cleared on restart")
+        );
+        assert!(
+            state
+                .providers_settings_subtitle()
+                .contains("this session only")
+        );
+        assert_eq!(
+            state.provider_key_storage_label(),
+            "Session only (volatile memory)"
+        );
+        assert_eq!(
+            state.provider_api_key_placeholder(),
+            "Enter API key (session only — cleared on restart)"
+        );
+        assert!(
+            state
+                .mcp_secrets_help(McpSecretsForm::Add)
+                .contains("this session only")
+        );
+        assert!(
+            state
+                .mcp_secrets_help(McpSecretsForm::Edit)
+                .contains("this session only")
+        );
+        assert!(
+            state
+                .mcp_secrets_help(McpSecretsForm::Edit)
+                .contains("including one in the OS keychain that Shale cannot read right now")
+        );
+        assert_eq!(
+            state.mcp_secret_value_placeholder(McpBlankValue::New),
+            "Secret value (masked, session only)"
+        );
+        assert_eq!(
+            state.mcp_secret_value_placeholder(McpBlankValue::KeepsSaved),
+            "Leave blank to keep saved secret"
+        );
+        assert!(state.mcp_import_description().contains("this session only"));
+        assert!(
+            state
+                .data_external_config_description()
+                .contains("this session only")
+        );
+
+        // "This session only" is not the whole truth if the keychain answers late.
+        for text in [
+            state.empty_state_description(),
+            state.providers_settings_subtitle(),
+            state.mcp_secrets_help(McpSecretsForm::Add),
+            state.mcp_secrets_help(McpSecretsForm::Edit),
+            state.mcp_secrets_help(McpSecretsForm::EditOtherTransport),
+            state.mcp_import_description(),
+            state.data_external_config_description(),
+        ] {
+            assert!(text.ends_with(late_keychain_note!()), "{text}");
+        }
+        assert!(
+            state
+                .providers_settings_subtitle()
+                .contains("cannot be read right now")
+        );
+
+        // Redundant volatile event does not re-trigger placeholder sync.
+        let noop_eff = state.apply_core_event(CoreEvent::SecretStoreStatusChanged {
+            volatile: true,
+            reason: Some("still unavailable".into()),
+        });
+        assert!(!noop_eff.sync_secret_store_placeholders);
+
+        // Restoring keychain triggers placeholder sync.
+        let restore_eff = state.apply_core_event(CoreEvent::SecretStoreStatusChanged {
+            volatile: false,
+            reason: None,
+        });
+        assert!(restore_eff.sync_secret_store_placeholders);
+        assert_eq!(
+            state.provider_api_key_placeholder(),
+            "Enter API key (stored in OS keychain)"
+        );
+    }
+
+    #[test]
     fn find_case_insensitive_ranges_counts_multiple_occurrences_and_handles_unicode() {
         let text = "Verified once, VERIFIED twice, verified thrice.";
         let ranges = find_case_insensitive_ranges(text, "verified");
@@ -7926,6 +8409,33 @@ mod tests {
         assert!(state.advance_notification_timers(7_000));
         assert!(state.notifications.is_empty());
         assert!(!state.has_expiring_notifications());
+    }
+
+    #[test]
+    fn startup_notices_stay_until_dismissed_and_report_the_dismissal() {
+        let mut state = ShaleUiState::default();
+        state.push_startup_notice(
+            Some("legacy-database:old.db"),
+            NotificationLevel::Warning,
+            "Older Database Found",
+            "old.db",
+        );
+        state.push_startup_notice(None, NotificationLevel::Info, "Database Moved", "new.db");
+        // Neither time nor a burst of other toasts may remove them.
+        for index in 0..5 {
+            state.push_notification(NotificationLevel::Error, "Stream error", index.to_string());
+        }
+        assert_eq!(state.notifications.len(), 3);
+        assert!(state.advance_notification_timers(u64::MAX));
+        let ids: Vec<u64> = state.notifications.iter().map(|toast| toast.id).collect();
+        assert_eq!(ids.len(), 2);
+
+        assert!(matches!(
+            state.dismiss_notification(ids[0]),
+            Some(AppCommand::AcknowledgeStartupNotice { id }) if id == "legacy-database:old.db"
+        ));
+        assert!(state.dismiss_notification(ids[1]).is_none());
+        assert!(state.notifications.is_empty());
     }
 
     #[test]
@@ -10282,6 +10792,118 @@ mod tests {
     }
 
     #[test]
+    fn composer_and_token_rate_use_the_core_token_estimator() {
+        let mut state = ShaleUiState::default();
+        for (text, chars_div_4) in [
+            ("你好世界，今天天气很好，我们去公园散步吧。", 6),
+            ("日本語のテキストを入力してください。これはテストです。", 7),
+            ("Привет мир, это тестовое предложение.", 10),
+            ("👨\u{200D}👩\u{200D}👧\u{200D}👦👍🏽🇯🇵", 3),
+        ] {
+            let estimate = state.composer_token_estimate(text);
+            assert_eq!(estimate, shale_core::estimate_tokens(text));
+            assert!(estimate > chars_div_4, "{text}: {estimate}");
+            // The gauge on the same row adds only the message framing overhead.
+            assert_eq!(
+                state.next_turn_context_budget(text).breakdown.draft_tokens,
+                estimate + shale_core::MESSAGE_OVERHEAD_TOKENS
+            );
+        }
+
+        // 4 characters: one token by chars/4, four by the core estimator.
+        state.apply_core_event(CoreEvent::StreamDelta {
+            conversation_id: ConversationId::new(),
+            message_id: MessageId::new(),
+            text_delta: "你好世界".into(),
+            reasoning_delta: None,
+        });
+        assert_eq!(state.token_rate_samples.last().copied(), Some(4.0 * 22.0));
+    }
+
+    #[test]
+    fn word_count_handles_scripts_without_spaces() {
+        for (text, expected) in [
+            ("", 0),
+            (" \n\t", 0),
+            // Spaced scripts keep plain whitespace-delimited counting.
+            ("Hello world, don't stop - ever.", 6),
+            ("Привет мир, это тест.", 4),
+            ("naïve café — déjà-vu", 4),
+            ("🚀 done", 2),
+            ("你好世界", 4),
+            ("你好，世界。", 4),
+            ("こんにちは\u{3000}カタカナー", 10),
+            ("한국어 단어", 5),
+            // Marks belong to the character they modify.
+            ("สวัสดี", 4),
+            ("น้ำ", 1),
+            ("か\u{3099}", 1),
+            ("\u{1112}\u{1161}\u{11AB}", 1),
+            ("ｶﾞ", 1),
+            // Mixed tokens count Latin and digit runs once, and punctuation never.
+            ("**你好**!", 2),
+            ("使用Rust（2024版）编写", 7),
+        ] {
+            assert_eq!(word_count(text), expected, "{text:?}");
+        }
+        assert_eq!(word_count(&"漢".repeat(500)), 500);
+    }
+
+    #[test]
+    fn message_text_counts_scan_only_changed_text() {
+        let mut state = ShaleUiState::default();
+        let conv = Conversation::new("Counts");
+        let conv_id = conv.id;
+        let reply = Message::assistant(
+            conv_id,
+            None,
+            ProviderKind::OpenAiCompatible,
+            "local-model",
+            "你好",
+            MessageStatus::Streaming,
+        );
+        let reply_id = reply.id;
+        state.apply_core_event(CoreEvent::ConversationLoaded {
+            tree: Box::new(ConversationTree::from_messages(conv, vec![reply]).expect("tree")),
+        });
+        let counts = |state: &ShaleUiState| {
+            let tree = state.active_tree.as_ref().expect("tree");
+            let content = &tree.get(reply_id).expect("reply").content;
+            state.message_text_counts(reply_id, content)
+        };
+        let scans = |state: &ShaleUiState| state.message_text_cache.borrow().count_scans;
+
+        for _frame in 0..10 {
+            assert_eq!(
+                counts(&state),
+                MessageTextCounts {
+                    words: 2,
+                    tokens: 2
+                }
+            );
+        }
+        assert_eq!(scans(&state), 1);
+
+        state.apply_core_event(CoreEvent::StreamDelta {
+            conversation_id: conv_id,
+            message_id: reply_id,
+            text_delta: "世界".into(),
+            reasoning_delta: None,
+        });
+        assert_eq!(scans(&state), 1, "applying a delta must not scan the reply");
+        for _frame in 0..10 {
+            assert_eq!(
+                counts(&state),
+                MessageTextCounts {
+                    words: 4,
+                    tokens: 4
+                }
+            );
+        }
+        assert_eq!(scans(&state), 2);
+    }
+
+    #[test]
     fn message_text_cache_reuses_arc_buffers_and_bounds_entries() {
         let mut state = ShaleUiState::default();
         let conv1 = Conversation::new("Thread 1");
@@ -10589,6 +11211,7 @@ mod tests {
             end_line: 24,
             excerpt: format!("Retrieved RAG excerpt for {tag}."),
             score: 0.92,
+            url: None,
         }
     }
 
@@ -10726,6 +11349,7 @@ mod tests {
                 start_line: 1,
                 end_line: 1,
                 excerpt: "Direct entry".into(),
+                url: None,
             }],
         );
         state.apply_core_event(CoreEvent::ConversationDeleted {

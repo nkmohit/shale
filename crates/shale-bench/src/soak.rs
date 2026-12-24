@@ -642,6 +642,7 @@ async fn run_soak_with_provider(
                     end_line: p.end_line,
                     excerpt: p.excerpt,
                     score: p.score,
+                    url: None,
                 })
                 .collect();
             ui_state.apply_core_event(CoreEvent::KnowledgeCitationsLoaded {
@@ -920,7 +921,12 @@ async fn run_single_soak_stream(
                         cancel.cancel();
                     }
                 }
-                Ok(CoalescedEvent::TextWasReasoning | CoalescedEvent::ToolCall { .. }) => {}
+                Ok(
+                    CoalescedEvent::TextWasReasoning
+                    | CoalescedEvent::ToolCall { .. }
+                    | CoalescedEvent::WebCitation(_)
+                    | CoalescedEvent::ReplayState { .. },
+                ) => {}
                 Ok(CoalescedEvent::Usage(u)) => {
                     usage = Some(u);
                 }
@@ -1088,7 +1094,12 @@ async fn run_arena_soak_session(
                             cancel_clone.cancel();
                         }
                     }
-                    Ok(CoalescedEvent::TextWasReasoning | CoalescedEvent::ToolCall { .. }) => {}
+                    Ok(
+                        CoalescedEvent::TextWasReasoning
+                        | CoalescedEvent::ToolCall { .. }
+                        | CoalescedEvent::WebCitation(_)
+                        | CoalescedEvent::ReplayState { .. },
+                    ) => {}
                     Ok(CoalescedEvent::Usage(u)) => usage = Some(u),
                     Ok(CoalescedEvent::Finished(s)) => {
                         terminal_outcome = ObservedStreamOutcome::Completed;

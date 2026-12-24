@@ -530,9 +530,11 @@ async fn quick_ask_that_ends_at_the_closing_tag_keeps_its_text() {
     let full = "The closing tag is:\n</think>\n";
     for end in [End::Finish, End::Stop, End::Error, End::UnofferedToolCall] {
         let mut session = start_session(test_engine_config()).await;
+        let window_id = WindowId::new();
         session
             .handle
             .send(AppCommand::RunQuickAsk {
+                window_id,
                 request_id: 1,
                 prompt: "Hi".into(),
                 provider_id: None,
@@ -550,6 +552,7 @@ async fn quick_ask_that_ends_at_the_closing_tag_keeps_its_text() {
         end.apply(
             &session,
             AppCommand::CancelQuickAsk {
+                window_id,
                 request_id: Some(1),
             },
         );

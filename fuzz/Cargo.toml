@@ -105,3 +105,11 @@ test = false
 doc = false
 bench = false
 required-features = ["libfuzzer"]
+
+[[bin]]
+name = "fuzz_url_context"
+path = "fuzz_targets/fuzz_url_context.rs"
+test = false
+doc = false
+bench = false
+required-features = ["libfuzzer"]

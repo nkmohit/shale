@@ -194,12 +194,17 @@ fn anthropic_event() -> impl Strategy<Value = String> {
         Just(json!({ "type": "tool_use", "name": "read", "input": { "k": 1 } })),
         Just(json!({ "type": "tool_use", "input": [1, 2] })),
         Just(json!({ "type": "server_tool_use" })),
+        Just(json!({ "type": "server_tool_use", "id": "srv", "name": "web_search", "input": {} })),
+        Just(json!({ "type": "web_search_tool_result", "tool_use_id": "srv", "content": [] })),
     ];
     let delta = prop_oneof![
         3 => argument_text().prop_map(|t| json!({ "type": "input_json_delta", "partial_json": t })),
         1 => ".{0,8}".prop_map(|t| json!({ "type": "text_delta", "text": t })),
         1 => ".{0,8}".prop_map(|t| json!({ "type": "thinking_delta", "thinking": t })),
         1 => ".{0,8}".prop_map(|t| json!({ "type": "signature_delta", "signature": t })),
+        1 => ".{0,8}".prop_map(|t| {
+            json!({ "type": "citations_delta", "citation": { "url": t, "title": t } })
+        }),
     ];
     prop_oneof![
         3 => (small_index(), block).prop_map(|(index, block)| {

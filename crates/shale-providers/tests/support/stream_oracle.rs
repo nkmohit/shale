@@ -3,6 +3,9 @@
 //! Shared by `tests/proptest_stream_decoders.rs` and, through `#[path]`, by the
 //! `fuzz/` crate, so both check exactly the same properties.
 
+use std::collections::HashMap;
+
+use serde_json::Value;
 use shale_core::provider::ProviderKind;
 use shale_providers::fuzzing::{fuzz_decode_stream, fuzz_drive_stream};
 use shale_providers::{
@@ -147,6 +150,19 @@ fn check_parts(kind: ProviderKind, parts: &[StreamPart]) {
                     );
                 }
             }
+            StreamPart::WebCitation(_) => {
+                assert_eq!(kind, ProviderKind::Anthropic, "unexpected citation");
+            }
+            StreamPart::ReplayState {
+                provider_call_id: key,
+                ..
+            } => assert!(
+                parts[..position].iter().any(|p| matches!(
+                    p,
+                    StreamPart::ToolCall { provider_call_id, .. } if provider_call_id == key
+                )),
+                "{kind:?}: replay state for an unknown tool call"
+            ),
             StreamPart::Usage(_) => usages += 1,
             StreamPart::Finish(reason) => {
                 assert_eq!(
@@ -170,16 +186,51 @@ fn check_parts(kind: ProviderKind, parts: &[StreamPart]) {
     assert!(usages <= 1, "{kind:?}: {usages} usage parts");
 }
 
-/// Replaces minted call ids, which are unique per run, with their position.
+/// Replaces minted call ids, which are unique per run, with the position of
+/// their call. Replay state repeats the ids, both as its key and inside it.
 fn normalize_synthetic_ids(mut parts: Vec<StreamPart>) -> Vec<StreamPart> {
+    let mut stable_ids = HashMap::new();
     for (position, part) in parts.iter_mut().enumerate() {
-        if let StreamPart::ToolCall {
-            provider_call_id, ..
-        } = part
-            && provider_call_id.starts_with(SYNTHETIC_CALL_PREFIX)
-        {
-            *provider_call_id = format!("{SYNTHETIC_CALL_PREFIX}{position}");
+        match part {
+            StreamPart::ToolCall {
+                provider_call_id, ..
+            } if provider_call_id.starts_with(SYNTHETIC_CALL_PREFIX) => {
+                let stable = format!("{SYNTHETIC_CALL_PREFIX}{position}");
+                let minted = std::mem::replace(provider_call_id, stable.clone());
+                stable_ids.insert(minted, stable);
+            }
+            StreamPart::ReplayState {
+                provider_call_id,
+                state,
+            } => {
+                if let Some(stable) = stable_ids.get(provider_call_id) {
+                    provider_call_id.clone_from(stable);
+                }
+                replace_ids(state, &stable_ids);
+            }
+            _ => {}
         }
     }
     parts
+}
+
+fn replace_ids(value: &mut Value, stable_ids: &HashMap<String, String>) {
+    match value {
+        Value::String(text) => {
+            if let Some(stable) = stable_ids.get(text) {
+                text.clone_from(stable);
+            }
+        }
+        Value::Array(items) => {
+            for item in items {
+                replace_ids(item, stable_ids);
+            }
+        }
+        Value::Object(fields) => {
+            for field in fields.values_mut() {
+                replace_ids(field, stable_ids);
+            }
+        }
+        _ => {}
+    }
 }

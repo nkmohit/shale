@@ -13,6 +13,7 @@ use tokio::sync::{Mutex as AsyncMutex, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::mcp::upsert_tool_call_record;
+use super::stream_recovery::recover_panicked_stream;
 use super::tree_cache::reconcile_orphaned_streaming_messages;
 use super::*;
 
@@ -126,10 +127,48 @@ pub(super) struct ActiveStreamGuard {
     pub(super) conversation_id: ConversationId,
     pub(super) message_id: MessageId,
     pub(super) done_tx: watch::Sender<bool>,
+    /// The message as it was when streaming began, used to rebuild it after a panic.
+    pub(super) initial_message: Message,
+    pub(super) suppress_events: Arc<AtomicBool>,
+    pub(super) persist_lock: Arc<AsyncMutex<()>>,
+}
+
+impl ActiveStreamGuard {
+    /// Settles the message after a panic, unless it was already finished.
+    ///
+    /// Without this the message would stay in its streaming state until restart.
+    /// The registry entry is kept until then so that a follow-up command still
+    /// waits for this message to settle.
+    fn finish_after_panic(&self, runtime: &tokio::runtime::Handle) {
+        let state = Arc::clone(&self.state);
+        let mut message = self.initial_message.clone();
+        let was_live = state.copy_active_stream_into(&mut message);
+        let suppress_events = Arc::clone(&self.suppress_events);
+        let persist_lock = Arc::clone(&self.persist_lock);
+        let done_tx = self.done_tx.clone();
+        runtime.spawn(async move {
+            recover_panicked_stream(
+                &state,
+                &mut message,
+                was_live,
+                &suppress_events,
+                &persist_lock,
+            )
+            .await;
+            state.remove_active_stream(message.conversation_id, message.id);
+            let _ = done_tx.send(true);
+        });
+    }
 }
 
 impl Drop for ActiveStreamGuard {
     fn drop(&mut self) {
+        if std::thread::panicking()
+            && let Ok(runtime) = tokio::runtime::Handle::try_current()
+        {
+            self.finish_after_panic(&runtime);
+            return;
+        }
         self.state
             .remove_active_stream(self.conversation_id, self.message_id);
         let _ = self.done_tx.send(true);
@@ -262,6 +301,23 @@ impl EngineState {
                 prev.cancel.cancel();
             }
         }
+    }
+
+    /// Overwrites `message` with the content streamed for it so far.
+    ///
+    /// Returns `false` and leaves `message` alone if its stream is not registered
+    /// any more, so the caller cannot mistake an outdated copy for the live text.
+    fn copy_active_stream_into(&self, message: &mut Message) -> bool {
+        if let Ok(reg) = self.streams.lock()
+            && let Some(active) = reg.active.get(&message.conversation_id)
+            && active.message_id == message.id
+        {
+            message.content.clone_from(&active.content);
+            message.reasoning.clone_from(&active.reasoning);
+            message.tool_calls.clone_from(&active.tool_calls);
+            return true;
+        }
+        false
     }
 
     pub(super) fn remove_active_stream(
