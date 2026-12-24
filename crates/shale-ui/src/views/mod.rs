@@ -6421,6 +6421,8 @@ impl ShaleRootView {
                 quick_ask.response_status = kept.response_status;
                 quick_ask.usage = kept.usage;
                 quick_ask.latency = kept.latency;
+                quick_ask.answered_by = kept.answered_by;
+                quick_ask.pricing = kept.pricing;
                 quick_ask.provider_id = kept.provider_id;
                 quick_ask.provider = kept.provider;
                 quick_ask.model_id = kept.model_id;
