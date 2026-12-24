@@ -733,9 +733,10 @@ fn render_message_row(
             }
             if let Some(usage) = msg.usage {
                 parts.push(format!("{} tok", format_number(usage.total_tokens())));
-                if let Some(cost) = msg.estimated_cost_usd() {
-                    parts.push(format_usd(cost));
-                }
+                parts.push(
+                    msg.estimated_cost_usd()
+                        .map_or_else(|| "cost unknown".to_owned(), format_usd),
+                );
             }
             if !parts.is_empty() {
                 let telemetry_text = parts.join(" · ");

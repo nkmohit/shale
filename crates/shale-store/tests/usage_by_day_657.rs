@@ -31,6 +31,7 @@ fn record(store: &Store, time: &str, kind: ProviderKind, model: &str, cost_usd: 
             },
             generated_images: 0,
             cost_usd,
+            pricing: None,
         })
         .unwrap();
 }

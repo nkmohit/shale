@@ -6,8 +6,8 @@ use std::time::Instant;
 use shale_core::{
     ArenaColumn, ArenaContext, ArenaSession, ArenaSessionId, ArenaTarget, ConversationId,
     CoreEvent, GenerationMeter, ImageTokenRule, MAX_ARENA_COLUMNS, Message, MessageId,
-    MessageStatus, ModelPricing, NotificationLevel, ProviderConfig, ProviderId, RequestLimits,
-    ResponseLatency, ReturnedPromptSource, TokenUsage, clean_imported_messages,
+    MessageStatus, ModelPricing, NotificationLevel, ProviderConfig, ProviderId, ReplyPricing,
+    RequestLimits, ResponseLatency, ReturnedPromptSource, TokenUsage, clean_imported_messages,
     estimate_cost_with_images,
 };
 use shale_mcp::{ToolOutputBudget, apply_tool_output_budget};
@@ -107,6 +107,7 @@ impl Drop for ArenaColumnGuard {
                     pricing: None,
                     generation: GenerationMeter::default(),
                     input_estimate: None,
+                    reply_pricing: None,
                     status: MessageStatus::Error(STREAM_PANIC_ERROR.to_owned()),
                 };
                 finish_arena_column(&state, completion, &mut guard).await;
@@ -530,6 +531,7 @@ pub(super) async fn run_arena_column(
                 pricing: None,
                 generation: GenerationMeter::default(),
                 input_estimate: None,
+                reply_pricing: None,
                 status: MessageStatus::Cancelled,
             },
             &mut guard,
@@ -560,6 +562,7 @@ pub(super) async fn run_arena_column(
                     pricing: None,
                     generation: GenerationMeter::default(),
                     input_estimate: None,
+                    reply_pricing: None,
                     status,
                 },
                 &mut guard,
@@ -651,6 +654,7 @@ pub(super) async fn run_arena_column(
                     latency: None,
                     cost_usd: None,
                     pricing: None,
+                    reply_pricing: None,
                     generation: GenerationMeter::default(),
                     input_estimate: None,
                     status,
@@ -714,6 +718,7 @@ pub(super) async fn run_arena_column(
                     pricing: None,
                     generation: GenerationMeter::default(),
                     input_estimate: None,
+                    reply_pricing: None,
                     status: MessageStatus::Cancelled,
                 },
                 &mut guard,
@@ -738,6 +743,7 @@ pub(super) async fn run_arena_column(
                     pricing: None,
                     generation: GenerationMeter::default(),
                     input_estimate: None,
+                    reply_pricing: None,
                     status,
                 },
                 &mut guard,
@@ -748,11 +754,8 @@ pub(super) async fn run_arena_column(
     };
     state.notify_ignored_params(&*client, &target.model_id, &target.params);
 
-    let pricing = state.cached_pricing(
-        Some(resolved_cfg.id),
-        target.provider_kind,
-        &target.model_id,
-    );
+    let pricing = state.cached_pricing(&resolved_cfg, target.provider_kind, &target.model_id);
+    let reply_pricing = state.reply_pricing(&resolved_cfg, &target.model_id);
     let coalesce_cfg = CoalesceConfig::new(target.provider_kind, &target.model_id)
         .with_window(state.config.coalesce_window)
         .with_pricing(pricing)
@@ -892,6 +895,7 @@ pub(super) async fn run_arena_column(
             pricing,
             generation,
             input_estimate: Some(input_estimate),
+            reply_pricing,
             status,
         },
         &mut guard,
@@ -920,6 +924,8 @@ struct ArenaColumnCompletion {
     generation: GenerationMeter,
     /// Estimated input tokens of the request, once the provider has accepted it.
     input_estimate: Option<u64>,
+    /// Price of the server the column ran on, if that and not the model decides it.
+    reply_pricing: Option<ReplyPricing>,
     status: MessageStatus,
 }
 
@@ -1030,7 +1036,9 @@ impl ArenaColumnCompletion {
                     .map(|l| ResponseLatency::from_generation(l.ttft_ms, l.total_ms, sample));
             }
         }
-        if self.cost_usd.is_none()
+        if let Some(pricing) = self.reply_pricing {
+            self.cost_usd = self.usage.and_then(|usage| pricing.cost_usd(&usage));
+        } else if self.cost_usd.is_none()
             && let Some(usage) = self.usage
         {
             let images = column.generated_image_count();
@@ -1073,6 +1081,7 @@ async fn finish_arena_column(
                     col.usage = completion.usage;
                     col.latency = completion.latency;
                     col.cost_usd = completion.cost_usd;
+                    col.pricing = completion.reply_pricing;
                     col.status = completion.status.clone();
                 }
                 run.remaining_columns = run.remaining_columns.saturating_sub(1);
@@ -1085,6 +1094,7 @@ async fn finish_arena_column(
         usage,
         latency,
         cost_usd,
+        reply_pricing,
         status,
         ..
     } = completion;
@@ -1161,6 +1171,7 @@ async fn finish_arena_column(
                     col_usage,
                     image_count,
                     cost_usd,
+                    reply_pricing,
                     started_at,
                 )
                 .await;
@@ -1430,6 +1441,7 @@ mod tests {
             latency: None,
             cost_usd: None,
             pricing: Some(ModelPricing::new(1.0, 1.0)),
+            reply_pricing: None,
             generation: GenerationMeter::default(),
             input_estimate: None,
             status: MessageStatus::Error("connection lost".into()),
@@ -1517,6 +1529,7 @@ mod tests {
             pricing: None,
             generation,
             input_estimate: None,
+            reply_pricing: None,
             status,
         }
     }

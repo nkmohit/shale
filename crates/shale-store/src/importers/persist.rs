@@ -344,6 +344,7 @@ fn remap_tree_ids(
             // clear usage and latency so the copy does not claim them again.
             msg.usage = None;
             msg.latency = None;
+            msg.pricing = None;
         }
     }
     conv.active_leaf = conv.active_leaf.and_then(|lid| id_map.get(&lid).copied());

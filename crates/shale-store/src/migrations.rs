@@ -638,6 +638,14 @@ ALTER TABLE messages ADD COLUMN generated_images INTEGER NOT NULL DEFAULT 0;
 ALTER TABLE usage_ledger ADD COLUMN generated_images INTEGER NOT NULL DEFAULT 0;
 "#;
 
+/// Schema version 20: the price that was decided when a reply was made
+/// ([`shale_core::ReplyPricing`]). Existing replies keep NULL and are priced by model name,
+/// because nothing tells which server they came from.
+const V20_REPLY_PRICING: &str = r#"
+ALTER TABLE messages ADD COLUMN pricing_json TEXT;
+ALTER TABLE usage_ledger ADD COLUMN pricing_json TEXT;
+"#;
+
 /// All migrations in ascending version order.
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -734,6 +742,11 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 19,
         name: "generated_images",
         sql: V19_GENERATED_IMAGES,
+    },
+    Migration {
+        version: 20,
+        name: "reply_pricing",
+        sql: V20_REPLY_PRICING,
     },
 ];
 

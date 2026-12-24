@@ -32,10 +32,10 @@ use crate::preset::AssistantPreset;
 use crate::prompts::{PromptImportMode, PromptTemplate};
 use crate::provider::{
     DEFAULT_ANTHROPIC_FAST_MODEL_ID, DEFAULT_GOOGLE_FAST_MODEL_ID, DEFAULT_MODEL_ID,
-    DEFAULT_OPENAI_FAST_MODEL_ID, ModelInfo, ModelParams, ProviderConfig, ProviderKind,
-    ResponseLatency, SecretKey, TokenUsage,
+    DEFAULT_OPENAI_FAST_MODEL_ID, ModelInfo, ModelParams, ModelPricing, ProviderConfig,
+    ProviderKind, ResponseLatency, SecretKey, TokenUsage,
 };
-use crate::save::{FileIdentity, SavePermission};
+use crate::reply_pricing::{ProviderPrice, ReplyPricing};
 use crate::theme::ShaleThemeTokens;
 use crate::tree::{
     Attachment, Conversation, ConversationTree, Folder, Message, MessageStatus, web_origin,
@@ -365,6 +365,12 @@ pub struct AppPreferences {
     pub budget_warning_pct: f64,
     /// When `true`, ask for explicit confirmation before sending when monthly spend >= 100% of budget.
     pub confirm_over_budget_send: bool,
+    /// Prices the user has set for servers whose cost Shale cannot know.
+    ///
+    /// Owned by the engine, which ignores the value in [`AppCommand::SavePreferences`].
+    /// Changed with [`AppCommand::SetProviderPrice`].
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub provider_prices: Vec<ProviderPrice>,
     /// Smart conversation auto-titling mode.
     pub auto_title_mode: AutoTitleMode,
     /// How long toast notifications stay visible.
@@ -448,6 +454,7 @@ impl Default for AppPreferences {
             monthly_budget_usd: 25.0,
             budget_warning_pct: 80.0,
             confirm_over_budget_send: false,
+            provider_prices: Vec::new(),
             auto_title_mode: AutoTitleMode::ActiveModel,
             notification_duration: NotificationDuration::Standard,
             system_notifications: false,
@@ -715,6 +722,8 @@ impl AppPreferences {
         if !self.monthly_budget_usd.is_finite() || self.monthly_budget_usd < 0.0 {
             self.monthly_budget_usd = 0.0;
         }
+
+        self.provider_prices.retain(ProviderPrice::is_valid);
 
         if !self.budget_warning_pct.is_finite() {
             self.budget_warning_pct = 80.0;
@@ -1600,8 +1609,8 @@ pub enum AppCommand {
         params: ModelParams,
         usage: Option<TokenUsage>,
         latency: Option<ResponseLatency>,
-        /// See [`Self::SendMessage`].
-        preset_id: ActivePreset,
+        /// Price of the reply, see [`crate::Message::pricing`].
+        pricing: Option<ReplyPricing>,
     },
     /// Executes an FTS5 full-text search across stored conversations, scoped
     /// to the originating window and monotonic per-window request sequence.
@@ -2076,6 +2085,13 @@ pub enum AppCommand {
         provider: ProviderKind,
         model_id: String,
     },
+    /// Sets what the models of one provider card cost, or removes that price with `None`.
+    /// Applies to later replies only, and only while the card points to `base_url`.
+    SetProviderPrice {
+        provider_id: ProviderId,
+        base_url: String,
+        rates: Option<ModelPricing>,
+    },
     /// Updates the monthly spend guardrail budget and optional warning/confirmation rules.
     UpdateMonthlyBudget {
         monthly_budget_usd: f64,
@@ -2305,6 +2321,8 @@ pub enum CoreEvent {
         message_id: MessageId,
         usage: Option<TokenUsage>,
         latency: Option<ResponseLatency>,
+        /// Price of the reply, see [`crate::Message::pricing`].
+        pricing: Option<ReplyPricing>,
         status: MessageStatus,
     },
     /// Streaming failed with an actionable, secret-free error message.
@@ -2424,6 +2442,8 @@ pub enum CoreEvent {
         request_id: u64,
         usage: Option<TokenUsage>,
         latency: Option<ResponseLatency>,
+        /// Price of the reply, see [`crate::Message::pricing`].
+        pricing: Option<ReplyPricing>,
         status: MessageStatus,
     },
     /// An in-place Quick Ask stream failed with an actionable, secret-free error message.

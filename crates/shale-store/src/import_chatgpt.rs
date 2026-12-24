@@ -2058,6 +2058,7 @@ fn convert(
             citations: Vec::new(),
             usage: None,
             latency: None,
+            pricing: None,
             created_at: micros_to_dt(times[key]),
             status: MessageStatus::Complete,
             outside_origins: None,

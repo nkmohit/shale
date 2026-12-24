@@ -5,8 +5,8 @@ use std::sync::atomic::Ordering;
 use chrono::{DateTime, Datelike, FixedOffset, Local, NaiveDate, TimeZone as _, Utc};
 use shale_core::usage_by_day::{UsageByDay, UsageTotals};
 use shale_core::{
-    AppPreferences, CoreEvent, CostPeriod, CostSummary, Message, NotificationLevel, ProviderId,
-    ProviderKind, SpendGuardrail, SpendScope, SpendStatus, TokenUsage, UsageRecord,
+    AppPreferences, CoreEvent, CostPeriod, CostSummary, Message, NotificationLevel, ProviderConfig,
+    ProviderKind, ReplyPricing, SpendGuardrail, SpendScope, SpendStatus, TokenUsage, UsageRecord,
     estimate_cost_with_images_at,
 };
 
@@ -31,6 +31,29 @@ impl Default for BudgetAlertState {
             month_key: (now.year(), now.month()),
             last_notified_status: SpendStatus::Ok,
         }
+    }
+}
+
+/// Spend of the current calendar month as the budget sees it.
+#[derive(Debug, Clone, Copy)]
+pub(super) struct MonthlySpend {
+    pub(super) known_usd: f64,
+    /// Requests that cost an unknown amount and are therefore missing from `known_usd`.
+    unknown_requests: u64,
+}
+
+impl MonthlySpend {
+    fn of(summary: &CostSummary) -> Self {
+        Self {
+            known_usd: summary.total_cost_usd,
+            unknown_requests: summary.unpriced_requests,
+        }
+    }
+
+    /// Sentence to append to a budget alert, empty if every cost is known.
+    fn unknown_note(self) -> String {
+        shale_core::unknown_cost_note(self.unknown_requests)
+            .map_or_else(String::new, |note| format!(" {note}"))
     }
 }
 
@@ -100,6 +123,22 @@ pub(super) async fn handle_update_monthly_budget(
     warning_pct: Option<f64>,
     confirm_over_budget: Option<bool>,
 ) {
+    let Some(mut prefs) = stored_preferences(state).await else {
+        return;
+    };
+    prefs.monthly_budget_usd = monthly_budget_usd;
+    if let Some(pct) = warning_pct {
+        prefs.budget_warning_pct = pct;
+    }
+    if let Some(confirm) = confirm_over_budget {
+        prefs.confirm_over_budget_send = confirm;
+    }
+    handle_save_preferences(state, prefs).await;
+}
+
+/// Preferences to change and save again, or `None` if they cannot be read: writing defaults
+/// instead would replace all of them. The user has been told then.
+pub(super) async fn stored_preferences(state: &Arc<EngineState>) -> Option<AppPreferences> {
     let store = Arc::clone(&state.store);
     let stored = tokio::task::spawn_blocking(move || {
         store.get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)
@@ -109,23 +148,16 @@ pub(super) async fn handle_update_monthly_budget(
         Ok(Ok(stored)) => stored.unwrap_or_default(),
         Ok(Err(err)) => {
             state.report_persistence_error("Failed to read preferences", err);
-            return;
+            return None;
         }
         Err(err) => {
             tracing::error!(error = %err, "reading preferences panicked");
-            return;
+            return None;
         }
     };
     // The row can still list a grant whose removal could not be saved.
     prefs.always_allow_tools = state.saved_always_allow().into_keys();
-    prefs.monthly_budget_usd = monthly_budget_usd;
-    if let Some(pct) = warning_pct {
-        prefs.budget_warning_pct = pct;
-    }
-    if let Some(confirm) = confirm_over_budget {
-        prefs.confirm_over_budget_send = confirm;
-    }
-    handle_save_preferences(state, prefs).await;
+    Some(prefs)
 }
 
 impl EngineState {
@@ -327,7 +359,7 @@ impl EngineState {
     }
 
     fn emit_cost_update(&self, update: CostUpdate) {
-        let monthly_spend = update.monthly_summary.total_cost_usd;
+        let monthly = MonthlySpend::of(&update.monthly_summary);
         self.emit(CoreEvent::CostSummaryUpdated {
             period: update.period,
             summary: update.summary,
@@ -336,13 +368,15 @@ impl EngineState {
         for (period, usage) in update.days {
             self.emit(CoreEvent::UsageByDayUpdated { period, usage });
         }
-        self.evaluate_monthly_spend_guardrail(monthly_spend);
+        self.evaluate_monthly_spend_guardrail(monthly);
     }
 
     /// Evaluates current monthly spend against configured guardrail thresholds and
     /// emits a single [`CoreEvent::BudgetThresholdCrossed`] (plus notification toast)
     /// per upward threshold crossing (`warning_pct` / `100%`) per calendar month.
-    pub(super) fn evaluate_monthly_spend_guardrail(&self, current_monthly_spend_usd: f64) {
+    pub(super) fn evaluate_monthly_spend_guardrail(&self, monthly: MonthlySpend) {
+        let current_monthly_spend_usd = monthly.known_usd;
+        let unknown = monthly.unknown_note();
         let prefs = self.current_preferences();
         if prefs.monthly_budget_usd <= 0.0 || !prefs.monthly_budget_usd.is_finite() {
             return;
@@ -379,7 +413,7 @@ impl EngineState {
                     NotificationLevel::Warning,
                     format!("Monthly Spend Reached {threshold_pct}%"),
                     format!(
-                        "${current_monthly_spend_usd:.2} of ${:.2} monthly budget used.",
+                        "${current_monthly_spend_usd:.2} of ${:.2} monthly budget used.{unknown}",
                         prefs.monthly_budget_usd
                     ),
                 );
@@ -395,7 +429,7 @@ impl EngineState {
                     NotificationLevel::Error,
                     "Monthly Spend Cap Reached",
                     format!(
-                        "${current_monthly_spend_usd:.2} reached your ${:.2} monthly budget.",
+                        "${current_monthly_spend_usd:.2} reached your ${:.2} monthly budget.{unknown}",
                         prefs.monthly_budget_usd
                     ),
                 );
@@ -413,8 +447,9 @@ impl EngineState {
     /// Incrementally applies a single newly finished request's usage to the
     /// in-memory [`CostSummaryCache`] and emits [`CoreEvent::CostSummaryUpdated`]
     /// without acquiring the SQLite store lock. `requested_at` selects the periods the
-    /// request belongs to, and its rates when `explicit_cost_usd` is absent; a time in the future selects
-    /// today's.
+    /// request belongs to; a time in the future selects today's. If `explicit_cost_usd` is
+    /// absent, `pricing` decides the cost, and without that the rates at `requested_at`.
+    #[allow(clippy::too_many_arguments)]
     pub(super) async fn record_incremental_cost(
         self: &Arc<Self>,
         provider_kind: ProviderKind,
@@ -422,6 +457,7 @@ impl EngineState {
         usage: TokenUsage,
         image_count: u64,
         explicit_cost_usd: Option<f64>,
+        pricing: Option<ReplyPricing>,
         requested_at: DateTime<Utc>,
     ) {
         if model_id.is_empty() {
@@ -435,14 +471,15 @@ impl EngineState {
         let priced_at = requested_at.min(Utc::now());
         let resolved_cost = explicit_cost_usd
             .filter(|usd| usd.is_finite() && *usd >= 0.0)
-            .or_else(|| {
-                estimate_cost_with_images_at(
+            .or_else(|| match pricing {
+                Some(pricing) => pricing.cost_usd(&usage),
+                None => estimate_cost_with_images_at(
                     provider_kind,
                     model_id,
                     &usage,
                     image_count,
                     priced_at,
-                )
+                ),
             });
 
         let cached_update = self.cost_cache.lock().ok().and_then(|mut guard| {
@@ -503,6 +540,7 @@ impl EngineState {
                     added.usage,
                     added.generated_images,
                     added.cost_usd,
+                    added.pricing,
                     added.occurred_at,
                 )
                 .await;
@@ -522,6 +560,7 @@ impl EngineState {
                         usage,
                         message.generated_image_count(),
                         message.estimated_cost_usd(),
+                        message.pricing,
                         // The ledger does not keep a date in the future either.
                         message.created_at.min(Utc::now()),
                     )
@@ -547,6 +586,7 @@ impl EngineState {
                     record.usage,
                     record.generated_images,
                     record.cost_usd,
+                    record.pricing,
                     record.occurred_at,
                 )
                 .await;
@@ -560,23 +600,23 @@ impl EngineState {
     /// or `None` to price the tokens from the built-in table.
     pub(super) fn discovered_cost(
         &self,
-        provider_id: ProviderId,
+        config: &ProviderConfig,
         provider: ProviderKind,
         model_id: &str,
         usage: &TokenUsage,
     ) -> Option<f64> {
-        self.cached_pricing(Some(provider_id), provider, model_id)
+        self.cached_pricing(config, provider, model_id)
             .map(|pricing| pricing.estimate_cost_usd(usage))
     }
 
     /// Cached spend for the current calendar month, or `None` when nothing is
     /// cached or the cache was computed before the month rolled over.
-    pub(super) fn cached_monthly_spend(&self) -> Option<f64> {
+    pub(super) fn cached_monthly_spend(&self) -> Option<MonthlySpend> {
         let guard = self.cost_cache.lock().ok()?;
         let cache = guard.as_ref().filter(|c| c.covers_month_of(Utc::now()))?;
         cache
             .summaries
             .get(&CostPeriod::ThisMonth)
-            .map(|s| s.total_cost_usd)
+            .map(MonthlySpend::of)
     }
 }

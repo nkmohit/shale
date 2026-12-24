@@ -162,6 +162,15 @@ impl ShaleRootView {
                         .default_value(cfg.base_url.clone())
                 })
             });
+            self.provider_price_inputs.entry(cfg.id).or_insert_with(|| {
+                self.state.provider_price_texts(cfg).map(|text| {
+                    cx.new(|cx| {
+                        InputState::new(window, cx)
+                            .placeholder("Not set")
+                            .default_value(text)
+                    })
+                })
+            });
         }
     }
 
@@ -865,6 +874,7 @@ impl ShaleRootView {
         count += usize::from(self.inspector_system_prompt_input.is_some());
         count += self.provider_key_inputs.len();
         count += self.provider_url_inputs.len();
+        count += self.provider_price_inputs.len() * 2;
         count += usize::from(self.knowledge_folder_input.is_some());
         count += usize::from(self.knowledge_embed_endpoint_input.is_some());
         count += usize::from(self.knowledge_embed_model_input.is_some());

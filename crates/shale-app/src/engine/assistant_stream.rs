@@ -501,6 +501,8 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             }
         };
 
+        // Fixed here, so that later changes to the card or its price do not touch this reply.
+        assistant_msg.pricing = state.reply_pricing(&resolved_cfg, &model_id);
         let image_output =
             state.is_image_output_model(Some(resolved_cfg.id), provider_kind, &model_id);
         if image_output {
@@ -952,7 +954,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             let extends_open_text = round == 0 && resume_point.mid_text;
             let mut coalesce_cfg = CoalesceConfig::new(provider_kind, &model_id)
                 .with_window(state.config.coalesce_window)
-                .with_pricing(state.cached_pricing(effective_provider_id, provider_kind, &model_id))
+                .with_pricing(state.cached_pricing(&resolved_cfg, provider_kind, &model_id))
                 .with_started_at(round_started);
             if extends_open_text {
                 coalesce_cfg = coalesce_cfg.with_open_text(assistant_msg.content.ends_with('\n'));
@@ -1321,6 +1323,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                         message_id,
                         usage: assistant_msg.usage,
                         latency: Some(latency),
+                        pricing: assistant_msg.pricing,
                         status: status.clone(),
                     },
                 );

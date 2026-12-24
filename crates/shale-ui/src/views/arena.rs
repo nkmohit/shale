@@ -740,7 +740,11 @@ impl ShaleRootView {
                     .usage
                     .map(|u| format!("{} tok", format_number(u.total_tokens())))
                     .unwrap_or_else(|| "—".into());
-                let cost_str = col.cost_usd.map(format_usd).unwrap_or_else(|| "—".into());
+                let cost_str = match col.cost_usd {
+                    Some(usd) => format_usd(usd),
+                    None if col.usage.is_some() => "cost unknown".into(),
+                    None => "—".into(),
+                };
 
                 let model_chip_focus =
                     keyed_focus_handle(("focus-arena-col-model", idx), window, cx);

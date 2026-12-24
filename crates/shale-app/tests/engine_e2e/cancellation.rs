@@ -205,7 +205,7 @@ async fn provider_save_deduplicates_stop_reconciles_stuck_streaming_and_empty_qu
             params: ModelParams::default(),
             usage: None,
             latency: None,
-            preset_id: shale_core::ActivePreset::None,
+            pricing: None,
         })
         .unwrap();
 
@@ -335,6 +335,7 @@ async fn stop_generation_persists_partial_usage_and_nonzero_tps() {
             message_id,
             usage,
             latency,
+            pricing: _,
             status: MessageStatus::Cancelled,
         } if conversation_id == conv_id && message_id == msg_id => Some((usage, latency)),
         _ => None,

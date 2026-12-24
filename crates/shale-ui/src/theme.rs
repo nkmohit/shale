@@ -1708,6 +1708,16 @@ pub fn format_number(n: u64) -> String {
     out
 }
 
+/// [`format_usd`] for a total that leaves out `unknown_costs` requests of unknown cost.
+#[must_use]
+pub fn format_known_usd(cost: f64, unknown_costs: u64) -> String {
+    if unknown_costs == 0 {
+        format_usd(cost)
+    } else {
+        format!("{} + unknown", format_usd(cost))
+    }
+}
+
 /// Formats a count with its noun, such as `1 request` or `1,500 tokens`.
 #[must_use]
 pub(crate) fn format_count(n: u64, noun: &str) -> String {

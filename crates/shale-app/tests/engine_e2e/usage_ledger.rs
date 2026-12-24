@@ -184,7 +184,7 @@ async fn quick_ask_is_counted_once_even_when_promoted() {
             params: ModelParams::default(),
             usage: Some(usage),
             latency: None,
-            preset_id: shale_core::ActivePreset::None,
+            pricing: None,
         })
         .unwrap();
     recv_until(&mut h.rx, Duration::from_secs(5), |ev| match ev {

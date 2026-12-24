@@ -79,6 +79,7 @@ fn compute_cost_summary_aggregates_per_model_and_handles_local_and_cached() {
         citations: Vec::new(),
         usage: None,
         latency: None,
+        pricing: None,
         created_at: Utc::now(),
         status: MessageStatus::Complete,
         outside_origins: None,
@@ -111,6 +112,64 @@ fn compute_cost_summary_aggregates_per_model_and_handles_local_and_cached() {
         estimate_cost_for_model(ProviderKind::Anthropic, "claude-opus-4-20250514", &u_claude)
             .unwrap();
     assert!((summary.total_cost_usd - (expected_gpt + expected_claude)).abs() < 1e-9);
+}
+
+/// Issue #568: chat replies of a local OpenAI-compatible server cost $0, whatever the model is
+/// called. The price is stored with the reply.
+#[test]
+fn compute_cost_summary_uses_the_price_stored_with_a_reply() {
+    use shale_core::{ModelPricing, ReplyPricing};
+
+    let store = mem_store();
+    let conv = Conversation::new("Local runtimes");
+    store.create_conversation(&conv).unwrap();
+    let reply = |pricing| {
+        let mut message = Message::assistant(
+            conv.id,
+            None,
+            ProviderKind::OpenAiCompatible,
+            "DeepSeek-R1-Distill-Qwen-7B",
+            "reply",
+            MessageStatus::Complete,
+        );
+        message.usage = Some(TokenUsage {
+            input_tokens: 1_000_000,
+            ..TokenUsage::default()
+        });
+        message.pricing = pricing;
+        message
+    };
+    let totals = || {
+        let summary = store.compute_cost_summary().unwrap();
+        (
+            summary.total_requests,
+            summary.unpriced_requests,
+            summary.total_cost_usd,
+        )
+    };
+
+    let mut free = reply(Some(ReplyPricing::Rates(ModelPricing::free())));
+    store.insert_message(&free).unwrap();
+    assert_eq!(store.get_message(free.id).unwrap().pricing, free.pricing);
+    assert_eq!(totals(), (1, 0, 0.0));
+
+    store
+        .insert_message(&reply(Some(ReplyPricing::Unknown)))
+        .unwrap();
+    assert_eq!(totals(), (2, 1, 0.0));
+
+    let own_price = ReplyPricing::Rates(ModelPricing::new(3.0, 0.0));
+    store.insert_message(&reply(Some(own_price))).unwrap();
+    assert_eq!(totals(), (3, 1, 3.0));
+
+    // The price is usually known only when the reply is finished.
+    free.pricing = Some(own_price);
+    store.update_message(&free).unwrap();
+    assert_eq!(totals(), (3, 1, 6.0));
+
+    // The ledger keeps the price after the chat is gone.
+    assert!(store.delete_conversation(conv.id).unwrap());
+    assert_eq!(totals(), (3, 1, 6.0));
 }
 
 #[test]
@@ -655,6 +714,7 @@ fn load_tree_call_count_and_fast_path_message_decoding() {
         citations: Vec::new(),
         usage: None,
         latency: None,
+        pricing: None,
         created_at: chrono::Utc::now(),
         status: MessageStatus::Complete,
         outside_origins: None,
@@ -735,6 +795,7 @@ fn load_tree_call_count_and_fast_path_message_decoding() {
         citations: Vec::new(),
         usage: None,
         latency: None,
+        pricing: None,
         created_at: chrono::Utc::now(),
         status: MessageStatus::Complete,
         outside_origins: None,

@@ -5,8 +5,8 @@ use chrono::{DateTime, Utc};
 use shale_core::vision::{ModelVisionSupport, SavedModelVision, vision_support_by_name};
 use shale_core::{
     CoreEvent, DiscoveredRuntimeSummary, ModelInfo, ModelPricing, NotificationLevel,
-    ProviderConfig, ProviderId, ProviderKind, StoredData, ToolRefusal, builtin_model_catalog,
-    scheduled_model_pricing_at,
+    ProviderConfig, ProviderId, ProviderKind, ReplyPricing, StoredData, ToolRefusal,
+    builtin_model_catalog, scheduled_model_pricing_at,
 };
 use shale_providers::{ProviderError, discover_local_runtimes, discover_local_runtimes_at};
 
@@ -427,32 +427,60 @@ impl EngineState {
         }
     }
 
-    /// Rates for a request starting now, from the cached model listings.
+    /// Price of a reply of `model_id` on the card `config`, if the server and not the model
+    /// decides it. Stored with the reply, see [`shale_core::Message::pricing`].
+    pub(super) fn reply_pricing(
+        &self,
+        config: &ProviderConfig,
+        model_id: &str,
+    ) -> Option<ReplyPricing> {
+        let prices = self.preferences.lock().ok();
+        config.reply_pricing(
+            model_id,
+            prices
+                .as_ref()
+                .map_or(&[], |p| p.provider_prices.as_slice()),
+        )
+    }
+
+    /// Rates for a request to `config` starting now: those of the server, or else those in
+    /// the cached model listings.
     pub(super) fn cached_pricing(
         &self,
-        provider_id: Option<ProviderId>,
+        config: &ProviderConfig,
         provider: ProviderKind,
         model_id: &str,
     ) -> Option<ModelPricing> {
-        let listed = self.listed_pricing(provider_id, provider, model_id)?;
+        match self.reply_pricing(config, model_id) {
+            Some(ReplyPricing::Rates(rates)) => return Some(rates),
+            Some(ReplyPricing::Unknown) => return None,
+            None => {}
+        }
+        let listed = self.listed_pricing(config.id, provider, model_id)?;
         Some(listed_rates_at(listed, provider, model_id, Utc::now()))
     }
 
     fn listed_pricing(
         &self,
-        provider_id: Option<ProviderId>,
+        provider_id: ProviderId,
         provider: ProviderKind,
         model_id: &str,
     ) -> Option<ModelPricing> {
-        if let Some(pid) = provider_id
-            && let Some(pricing) = self.model_catalog_by_provider.lock().ok().and_then(|map| {
-                map.get(&pid)?
-                    .iter()
-                    .find(|m| m.id == model_id)
-                    .and_then(|m| m.pricing)
-            })
-        {
+        // Custom servers share nothing but the protocol. The listing may be left from a local
+        // server that the card pointed to before, so its $0 says nothing about this one.
+        let is_custom = provider == ProviderKind::OpenAiCompatible;
+        if let Some(pricing) = self.model_catalog_by_provider.lock().ok().and_then(|map| {
+            map.get(&provider_id)?
+                .iter()
+                .find(|m| m.id == model_id)
+                .and_then(|m| m.pricing)
+                .filter(|pricing| !is_custom || *pricing != ModelPricing::free())
+        }) {
             return Some(pricing);
+        }
+        // The listing per kind mixes such servers.
+        if is_custom {
+            return None;
         }
         self.model_catalog.lock().ok().and_then(|map| {
             map.get(&provider)?

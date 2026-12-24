@@ -15,7 +15,7 @@ use crate::db::Store;
 use crate::error::StoreResult;
 
 use super::messages::usage_columns;
-use super::{enum_to_string, parse_json, to_micros};
+use super::{enum_to_string, opt_to_json, parse_json, to_micros};
 
 /// `messages.usage_ledger_id` value for usage that must not add a ledger row:
 /// another row already covers it, or it was imported and this installation may
@@ -35,8 +35,8 @@ pub(super) fn insert_entry(conn: &Connection, record: &UsageRecord) -> StoreResu
     conn.prepare_cached(
         "INSERT INTO usage_ledger (source, provider_id, model_id, occurred_at, input_tokens,
              output_tokens, reasoning_tokens, cached_tokens, cache_creation_tokens, cost_usd,
-             generated_images)
-         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11)",
+             generated_images, pricing_json)
+         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12)",
     )?
     .execute(params![
         enum_to_string(&record.source)?,
@@ -50,6 +50,7 @@ pub(super) fn insert_entry(conn: &Connection, record: &UsageRecord) -> StoreResu
         cache_creation,
         valid_cost(record.cost_usd),
         image_count(record.generated_images),
+        opt_to_json(&record.pricing)?,
     ])?;
     Ok(conn.last_insert_rowid())
 }
@@ -90,6 +91,7 @@ pub(super) fn sync_message_usage_tx(conn: &Connection, id: MessageId) -> StoreRe
                      cached_tokens = COALESCE(m.usage_cached_tokens, 0),
                      cache_creation_tokens = COALESCE(m.usage_cache_creation_tokens, 0),
                      generated_images = m.generated_images,
+                     pricing_json = m.pricing_json,
                      request_count = CASE WHEN json_valid(m.tool_calls_json) AND json_array_length(m.tool_calls_json) > 0
                           THEN (SELECT MAX(COALESCE(json_extract(call.value, '$.round_index'), 0))
                                 FROM json_each(m.tool_calls_json) call)
@@ -105,11 +107,11 @@ pub(super) fn sync_message_usage_tx(conn: &Connection, id: MessageId) -> StoreRe
             conn.prepare_cached(
                 "INSERT INTO usage_ledger (source, provider_id, model_id, occurred_at,
                      input_tokens, output_tokens, reasoning_tokens, cached_tokens,
-                     cache_creation_tokens, generated_images, request_count)
+                     cache_creation_tokens, generated_images, pricing_json, request_count)
                  SELECT 'chat', provider_id, model_id, MIN(created_at, ?2), usage_input_tokens,
                      COALESCE(usage_output_tokens, 0), COALESCE(usage_reasoning_tokens, 0),
                      COALESCE(usage_cached_tokens, 0),
-                     COALESCE(usage_cache_creation_tokens, 0), generated_images,
+                     COALESCE(usage_cache_creation_tokens, 0), generated_images, pricing_json,
                      CASE WHEN json_valid(tool_calls_json) AND json_array_length(tool_calls_json) > 0
                           THEN (SELECT MAX(COALESCE(json_extract(call.value, '$.round_index'), 0))
                                 FROM json_each(tool_calls_json) call)
@@ -162,6 +164,7 @@ pub(super) fn sync_arena_usage_tx(conn: &Connection, session: &ArenaSession) -> 
                   usage,
                   generated_images,
                   cost_usd,
+                  pricing,
                   started_at: Option<_>| {
         (!model_id.is_empty()).then(|| UsageRecord {
             source: UsageSource::Arena,
@@ -171,6 +174,7 @@ pub(super) fn sync_arena_usage_tx(conn: &Connection, session: &ArenaSession) -> 
             usage,
             generated_images,
             cost_usd,
+            pricing,
         })
     };
     for (index, column) in session.columns.iter().enumerate() {
@@ -181,6 +185,7 @@ pub(super) fn sync_arena_usage_tx(conn: &Connection, session: &ArenaSession) -> 
                 a.usage,
                 a.generated_images,
                 a.cost_usd,
+                a.pricing,
                 a.started_at,
             )
         });
@@ -191,6 +196,7 @@ pub(super) fn sync_arena_usage_tx(conn: &Connection, session: &ArenaSession) -> 
                 usage,
                 column.generated_image_count(),
                 column.cost_usd,
+                column.pricing,
                 column.started_at,
             )
         });
@@ -206,7 +212,7 @@ pub(super) fn sync_arena_usage_tx(conn: &Connection, session: &ArenaSession) -> 
                     "UPDATE usage_ledger
                      SET input_tokens = ?2, output_tokens = ?3, reasoning_tokens = ?4,
                          cached_tokens = ?5, cache_creation_tokens = ?6, cost_usd = ?7,
-                         generated_images = ?8
+                         generated_images = ?8, pricing_json = ?9
                      WHERE id = ?1",
                 )?
                 .execute(params![
@@ -218,6 +224,7 @@ pub(super) fn sync_arena_usage_tx(conn: &Connection, session: &ArenaSession) -> 
                     cache_creation,
                     valid_cost(entry.cost_usd),
                     image_count(entry.generated_images),
+                    opt_to_json(&entry.pricing)?,
                 ])?;
             } else {
                 linked.insert(key, insert_entry(conn, &entry)?);

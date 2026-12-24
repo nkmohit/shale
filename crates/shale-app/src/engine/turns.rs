@@ -634,6 +634,7 @@ pub(super) async fn finalize_cancelled(
             message_id,
             usage: resolved_usage,
             latency,
+            pricing: assistant_msg.pricing,
             status: MessageStatus::Cancelled,
         },
     );
@@ -696,6 +697,7 @@ pub(super) async fn persist_and_emit_stream_error(
             message_id,
             usage: assistant_msg.usage,
             latency: assistant_msg.latency,
+            pricing: assistant_msg.pricing,
             status: status.clone(),
         },
         None => CoreEvent::StreamError {

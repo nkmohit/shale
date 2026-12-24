@@ -809,6 +809,7 @@ fn lost_ledger_rows_are_restored_and_never_shared() {
             },
             generated_images: 0,
             cost_usd: Some(0.25),
+            pricing: None,
         })
         .expect("new usage");
     // Saving the old session again adds its own row instead of changing the new one.

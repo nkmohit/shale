@@ -2494,7 +2494,7 @@ impl ShaleRootView {
                         };
                         let cost_suffix = match next_turn_cost {
                             None if makes_image => " · Price unknown".to_owned(),
-                            None => String::new(),
+                            None => " · cost unknown".to_owned(),
                             Some(_) => format!(" · {next_cost_text}"),
                         };
                         let reserve_suffix = match next_budget.reserved_output_tokens {

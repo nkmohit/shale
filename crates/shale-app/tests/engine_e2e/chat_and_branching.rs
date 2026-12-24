@@ -71,6 +71,7 @@ async fn send_message_streams_coalesced_deltas_and_persists_to_sqlite() {
             message_id,
             usage,
             latency,
+            pricing: _,
             status,
         } if conversation_id == conv_id => {
             assert_eq!(status, MessageStatus::Complete);

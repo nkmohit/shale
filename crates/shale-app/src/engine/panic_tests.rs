@@ -120,6 +120,7 @@ impl StreamUnderTest {
                 message_id: self.message_id,
                 usage: message.usage,
                 latency: message.latency,
+                pricing: message.pricing,
                 status: message.status.clone(),
             },
         ));

@@ -3,19 +3,16 @@ use std::sync::Arc;
 
 use chrono::Utc;
 use shale_core::{
-    AppPreferences, AssistantPreset, CoreEvent, NotificationLevel, PresetId, PromptImportMode,
-    PromptLibrary, PromptTemplate, SpendGuardrail, SpendScope, StoredData, UpdateCheckStatus,
-    import_zed_theme_json,
+    AppPreferences, AssistantPreset, CoreEvent, ModelPricing, NotificationLevel, PresetId,
+    PromptImportMode, PromptLibrary, PromptTemplate, ProviderPrice, SpendGuardrail, SpendScope,
+    StoredData, UpdateCheckStatus, import_zed_theme_json,
 };
 use shale_providers::{LinuxPackageFormat, UpdateChecker, UpdateError, UpdateStatus};
 
 use crate::cli::{APP_VERSION, acknowledge_startup_notice};
 use crate::hotkey::{HotkeyCommand, HotkeyReply};
 
-use super::preferences::{
-    edit_stored_preferences, ensure_preferences_loaded, read_preferences,
-    reject_change_based_on_defaults, write_preferences,
-};
+use super::costs::stored_preferences;
 use super::*;
 
 pub(super) async fn handle_select_preset(state: &Arc<EngineState>, preset_id: PresetId) {
@@ -271,6 +268,29 @@ pub(super) async fn handle_save_voice_settings(
     // Saving adds the choice made above. When it fails, every window is still shown
     // that choice and not the old settings.
     edit_stored_preferences(state, |_| {}).await;
+}
+
+/// Sets or removes the price of one card. Replies that were already made keep theirs.
+pub(super) async fn handle_set_provider_price(
+    state: &Arc<EngineState>,
+    provider_id: ProviderId,
+    base_url: String,
+    rates: Option<ModelPricing>,
+) {
+    let Some(mut preferences) = stored_preferences(state).await else {
+        return;
+    };
+    preferences
+        .provider_prices
+        .retain(|price| price.provider_id != provider_id);
+    preferences
+        .provider_prices
+        .extend(rates.map(|rates| ProviderPrice {
+            provider_id,
+            base_url,
+            rates,
+        }));
+    handle_save_preferences(state, preferences).await;
 }
 
 pub(super) async fn handle_save_preset(state: &Arc<EngineState>, preset: AssistantPreset) {
@@ -659,7 +679,9 @@ impl EngineState {
             let warning_ratio = (prefs.budget_warning_pct / 100.0).clamp(0.01, 1.0);
             let guardrail =
                 SpendGuardrail::from_budget_ratio(prefs.monthly_budget_usd, warning_ratio);
-            let current_status = guardrail.evaluate(SpendScope::Monthly, spend, 0.0).status;
+            let current_status = guardrail
+                .evaluate(SpendScope::Monthly, spend.known_usd, 0.0)
+                .status;
             if let Ok(mut alert) = self.budget_alert_state.lock()
                 && current_status < alert.last_notified_status
             {
