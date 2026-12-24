@@ -1588,6 +1588,11 @@ fn render_citation_location(cite: &KnowledgeCitation) -> Div {
         )
 }
 
+/// Shown on the approval card in place of the key hints while the composer holds a draft.
+const SHORTCUTS_OFF_NOTE: &str = "Shortcuts off: unsent draft";
+/// Room for [`SHORTCUTS_OFF_NOTE`] at its 11px text size.
+const SHORTCUTS_OFF_NOTE_MIN_WIDTH: f32 = 170.;
+
 #[allow(clippy::too_many_arguments)]
 fn render_tool_call_card(
     view: &Entity<ShaleRootView>,
@@ -1606,6 +1611,18 @@ fn render_tool_call_card(
     let mono = cx.theme().mono_font_family.clone();
     let tc_id = tc.id;
     let is_pending = tc.approval == ToolApprovalState::Pending;
+    // Only advertise the shortcut keys while they really answer this call. The chips keep their
+    // space: a click on a button moves focus, and the button must not shift between mouse down
+    // and mouse up.
+    let show_shortcut_chips = view.read(cx).approval_hints_visible;
+    let draft_blocks_shortcuts = is_primary_pending && view.read(cx).composer_holds_draft(cx);
+    let shortcut_chip = move |id: &'static str, label: &'static str, cx: &App| {
+        div()
+            .id(id)
+            .test_support()
+            .when(!show_shortcut_chips, |this| this.invisible())
+            .child(kbd_chip(label, cx))
+    };
 
     let state_tag = match &tc.approval {
         ToolApprovalState::Pending => Tag::custom(
@@ -1950,6 +1967,29 @@ fn render_tool_call_card(
                                 });
                             }),
                     )
+                    // Always present and equally wide with and without the text, so that the text
+                    // can come and go without moving the buttons or changing the height of the
+                    // row. If the row is too narrow for it, the row wraps in both cases.
+                    .child(
+                        div()
+                            .id("mcp-shortcuts-off-note")
+                            .test_support()
+                            .flex_1()
+                            .min_w(px(if is_primary_pending {
+                                SHORTCUTS_OFF_NOTE_MIN_WIDTH
+                            } else {
+                                0.
+                            }))
+                            .truncate()
+                            .text_right()
+                            .text_size(px(11.))
+                            .text_color(p.tertiary)
+                            .when(draft_blocks_shortcuts, |this| {
+                                this.aria_label(SHORTCUTS_OFF_NOTE)
+                                    .tooltip(text_tooltip(SHORTCUTS_OFF_NOTE))
+                                    .child(SHORTCUTS_OFF_NOTE)
+                            }),
+                    )
                     .child(
                         h_flex()
                             .gap(px(8.))
@@ -1975,7 +2015,11 @@ fn render_tool_call_card(
                                     }),
                             )
                             .when(is_primary_pending, |this| {
-                                this.child(kbd_chip(platform_shortcut("⌘⌫", "Ctrl+Bksp"), cx))
+                                this.child(shortcut_chip(
+                                    "mcp-deny-shortcut",
+                                    platform_shortcut("⌘⌫", "Ctrl+Bksp"),
+                                    cx,
+                                ))
                             })
                             .child(
                                 Button::new(approve_id)
@@ -1990,7 +2034,11 @@ fn render_tool_call_card(
                                     }),
                             )
                             .when(is_primary_pending, |this| {
-                                this.child(kbd_chip(platform_shortcut("⌘↵", "Ctrl+↵"), cx))
+                                this.child(shortcut_chip(
+                                    "mcp-approve-shortcut",
+                                    platform_shortcut("⌘↵", "Ctrl+↵"),
+                                    cx,
+                                ))
                             }),
                     ),
             )
