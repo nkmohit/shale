@@ -645,6 +645,13 @@ pub(super) fn local_prompt_tokens(kind: ProviderKind, request: &ChatRequest) -> 
     has_served_context(kind).then(|| estimate_prompt_tokens(request))
 }
 
+/// How many tokens too many [`local_prompt_tokens`] may count for `text`. It counts one for
+/// each character of three bytes, such as a Chinese one, but many models need only about half
+/// as many.
+pub(super) fn possible_overestimate(text: &str) -> u64 {
+    text.chars().filter(|c| c.len_utf8() == 3).count() as u64 / 2
+}
+
 /// Models in memory, without waiting long for a server that does not answer.
 async fn loaded_models(client: &dyn LlmProvider) -> Result<Vec<LoadedModel>, ProviderError> {
     tokio::time::timeout(LOADED_MODELS_TIMEOUT, client.loaded_models())

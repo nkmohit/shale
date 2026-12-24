@@ -8,7 +8,7 @@ use shale_core::{
 };
 use shale_providers::{ChatRequest, PromptReuse};
 
-use super::local_runtime::{LocalRuntime, local_prompt_tokens};
+use super::local_runtime::{LocalRuntime, local_prompt_tokens, possible_overestimate};
 use super::*;
 
 pub(super) fn derive_conversation_title(content: &str) -> Option<String> {
@@ -98,11 +98,13 @@ pub(super) async fn collect_provider_completion(
     let local_runtime = state.local_runtime(&cfg, &client, model_id).await;
     let cancel = state.shutdown.child_token();
     let synthetic_conv = ConversationId::new();
+    let overestimate = possible_overestimate(&prompt);
     let user_msg = Message::user(synthetic_conv, None, prompt);
     let chat_req = ChatRequest::new(model_id.to_owned(), vec![user_msg], params)
         .with_prompt_reuse(PromptReuse::OneOff)
         .with_local_runtime(local_runtime.num_ctx, local_runtime.keep_loaded);
     let sent_tokens = local_prompt_tokens(cfg.kind, &chat_req);
+    let sent_at_least = sent_tokens.map(|tokens| tokens.saturating_sub(overestimate));
 
     let fut = async {
         let mut part_stream = client.stream_chat(chat_req, cancel.clone()).await.ok()?;
@@ -118,11 +120,24 @@ pub(super) async fn collect_provider_completion(
                 _ => {}
             }
         }
-        // A summary of half a chat would replace all of it without a sign.
-        let lost = state
-            .prompt_was_lost(&cfg, client.as_ref(), model_id, sent_tokens, usage)
-            .await;
-        (!lost).then_some(collected)
+        // A summary of half a chat would replace all of it without a sign. It is dropped
+        // only if even a low estimate shows that, because an outline takes its place.
+        let was_lost = |sent| state.prompt_was_lost(&cfg, client.as_ref(), model_id, sent, usage);
+        if was_lost(sent_at_least).await {
+            return None;
+        }
+        // Titles are made from too little text to get here.
+        if was_lost(sent_tokens).await {
+            state.notify(
+                NotificationLevel::Warning,
+                "Summary May Be Incomplete",
+                format!(
+                    "The server may have read only part of the chat for {model_id}. Check that \
+                     the summary covers all of it."
+                ),
+            );
+        }
+        Some(collected)
     };
 
     tokio::time::timeout(timeout, fut).await.ok().flatten()

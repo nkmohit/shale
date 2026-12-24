@@ -229,6 +229,42 @@ impl Chat {
         .await
     }
 
+    /// Sends `content`, waits for the reply, compacts the branch and returns the text of
+    /// the summary with the titles and messages of all notifications up to the last one.
+    async fn send_and_compact(&mut self, content: String) -> (String, Vec<(String, String)>) {
+        self.send(content);
+        recv_until(&mut self.rx, Duration::from_secs(10), |ev| {
+            matches!(ev, CoreEvent::StreamFinished { .. }).then_some(())
+        })
+        .await;
+        self.handle
+            .send(AppCommand::CompactBranch {
+                conversation_id: self.conversation,
+                pivot_message_id: None,
+                provider_id: Some(self.card),
+                provider: ProviderKind::Ollama,
+                model_id: MODEL.into(),
+                params: ModelParams::default(),
+            })
+            .unwrap();
+        let mut summary = String::new();
+        let mut notices = Vec::new();
+        recv_until(&mut self.rx, Duration::from_secs(10), |ev| match ev {
+            CoreEvent::MessageAdded { message, .. } => {
+                summary = message.content.clone();
+                None
+            }
+            CoreEvent::Notification { title, message, .. } => {
+                let is_last = title == "Branch Compacted";
+                notices.push((title, message));
+                is_last.then_some(())
+            }
+            _ => None,
+        })
+        .await;
+        (summary, notices)
+    }
+
     fn send(&self, content: String) {
         self.handle
             .send(AppCommand::SendMessage {
@@ -390,6 +426,49 @@ async fn a_prompt_that_an_old_server_cut_is_reported() {
         message.contains("read about 4096") && message.contains("Raise Context size"),
         "unexpected warning: {message}"
     );
+}
+
+#[tokio::test]
+async fn a_summary_of_chinese_text_is_kept_when_only_the_estimate_is_too_high() {
+    // The server reads everything. The estimate has 10,000 tokens and does not fit.
+    let (base_url, _requests) = spawn_mock_ollama(Mock {
+        prompt_tokens: 6_000,
+        old_version: true,
+        ..Mock::default()
+    })
+    .await;
+    let mut chat = Chat::start(base_url).await;
+    chat.save(OllamaSettings {
+        context_tokens: Some(8_192),
+        ..OllamaSettings::default()
+    })
+    .await;
+    let (summary, notices) = chat.send_and_compact("文".repeat(10_000)).await;
+    assert_eq!(summary, "A fine answer");
+    let titles: Vec<&str> = notices.iter().map(|(title, _)| title.as_str()).collect();
+    assert!(titles.contains(&"Summary May Be Incomplete"), "{titles:?}");
+    let (_, last) = notices.last().unwrap();
+    assert!(!last.contains("outline"), "unexpected note: {last}");
+}
+
+#[tokio::test]
+async fn a_summary_of_a_cut_chat_is_replaced_by_the_outline() {
+    let (base_url, _requests) = spawn_mock_ollama(Mock {
+        prompt_tokens: 6_000,
+        old_version: true,
+        ..Mock::default()
+    })
+    .await;
+    let mut chat = Chat::start(base_url).await;
+    chat.save(OllamaSettings {
+        context_tokens: Some(4_096),
+        ..OllamaSettings::default()
+    })
+    .await;
+    let (summary, notices) = chat.send_and_compact("word ".repeat(6_000)).await;
+    assert_ne!(summary, "A fine answer");
+    let (_, last) = notices.last().unwrap();
+    assert!(last.contains("short outline"), "unexpected note: {last}");
 }
 
 #[tokio::test]
