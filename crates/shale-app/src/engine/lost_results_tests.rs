@@ -407,6 +407,49 @@ async fn deleting_a_kept_reply_keeps_only_its_usage() {
     assert_eq!(summary.total_requests, 1);
 }
 
+/// The reply is deleted after a retry has stored it, but before that took it off the list.
+#[tokio::test]
+async fn deleting_a_kept_reply_while_it_is_being_saved_counts_its_usage_once() {
+    let mut fixture = Fixture::new();
+    fixture.script_provider(vec![complete_reply()]).await;
+    fixture.refuse_finished_replies();
+    fixture.send(false).await;
+    let reply_id = fixture.wait_for_save_state(false).await;
+    fixture.accept_finished_replies();
+
+    let state = Arc::clone(&fixture.state);
+    let (stored_tx, stored_rx) = tokio::sync::oneshot::channel();
+    let (go_on_tx, go_on_rx) = std::sync::mpsc::channel::<()>();
+    // The steps of `save_unsaved_reply_blocking`.
+    let save = tokio::task::spawn_blocking(move || {
+        let write = Arc::clone(&state.streams.lock().unwrap().unsaved_write);
+        let _write_guard = write.lock().unwrap();
+        let reply = {
+            let reg = state.streams.lock().unwrap();
+            let reply = &reg.unsaved[&reply_id];
+            (reply.message.clone(), reply.counted.clone())
+        };
+        reply.1.save(&state.store, &reply.0).expect("save");
+        stored_tx.send(()).expect("test waits");
+        go_on_rx.recv().expect("test lives");
+        let mut reg = state.streams.lock().unwrap();
+        reg.unsaved.remove(&reply_id).is_some()
+    });
+    stored_rx.await.expect("the reply is stored");
+
+    let state = Arc::clone(&fixture.state);
+    let delete = tokio::spawn(async move { state.forget_unsaved_messages(&[reply_id]).await });
+    tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+    go_on_tx.send(()).expect("save waits");
+    assert!(save.await.expect("save"), "the deletion waits for the save");
+    delete.await.expect("delete");
+
+    assert!(fixture.state.streams.lock().unwrap().unsaved.is_empty());
+    let summary = fixture.state.store.compute_cost_summary().expect("summary");
+    assert_eq!(summary.total_usage.input_tokens, 100);
+    assert_eq!(summary.total_requests, 1);
+}
+
 /// The user's rename lands between the title task's last check and its write.
 #[tokio::test]
 async fn name_given_during_automatic_titling_wins_700() {

@@ -19,9 +19,9 @@ const FIRST_RETRY_PAUSE: Duration = Duration::from_secs(1);
 const MAX_RETRY_PAUSE: Duration = Duration::from_secs(60);
 
 pub(super) struct UnsavedReply {
-    message: Message,
+    pub(super) message: Message,
     /// How the usage of the run is counted once the reply can be saved.
-    counted: RunUsage,
+    pub(super) counted: RunUsage,
     /// Set once the turn that produced the reply is completely finished. Saving it earlier
     /// could recompute the cost summary from SQLite just before the turn adds its own cost.
     ready: bool,
@@ -158,33 +158,52 @@ impl EngineState {
     }
 
     /// Drops the unsaved replies of a conversation that was deleted.
-    pub(super) async fn forget_unsaved_replies(&self, conversation_id: ConversationId) {
-        self.drop_unsaved(|message| message.conversation_id == conversation_id)
+    pub(super) async fn forget_unsaved_replies(self: &Arc<Self>, conversation_id: ConversationId) {
+        self.drop_unsaved(move |message| message.conversation_id == conversation_id)
             .await;
     }
 
     /// Drops unsaved replies that the user deleted on their own.
-    pub(super) async fn forget_unsaved_messages(&self, ids: &[MessageId]) {
-        self.drop_unsaved(|message| ids.contains(&message.id)).await;
+    pub(super) async fn forget_unsaved_messages(self: &Arc<Self>, ids: &[MessageId]) {
+        let ids = ids.to_vec();
+        self.drop_unsaved(move |message| ids.contains(&message.id))
+            .await;
     }
 
-    async fn drop_unsaved(&self, is_deleted: impl Fn(&Message) -> bool) {
-        let dropped: Vec<UnsavedReply> = {
-            let Ok(mut reg) = self.streams.lock() else {
-                return;
-            };
-            reg.unsaved
-                .extract_if(|_, reply| is_deleted(&reply.message))
-                .map(|(_, reply)| reply)
-                .collect()
-        };
-        if dropped.is_empty() {
+    async fn drop_unsaved(
+        self: &Arc<Self>,
+        is_deleted: impl Fn(&Message) -> bool + Send + 'static,
+    ) {
+        let any = self
+            .streams
+            .lock()
+            .is_ok_and(|reg| reg.unsaved.values().any(|reply| is_deleted(&reply.message)));
+        if !any {
             return;
         }
-        let store = Arc::clone(&self.store);
+        let state = Arc::clone(self);
         let recorded = tokio::task::spawn_blocking(move || {
+            let Ok(write) = state
+                .streams
+                .lock()
+                .map(|reg| Arc::clone(&reg.unsaved_write))
+            else {
+                return;
+            };
+            // A save that is under way stores the usage too, so let it take its reply off the
+            // list first.
+            let _write_guard = write.lock();
+            let dropped: Vec<UnsavedReply> = {
+                let Ok(mut reg) = state.streams.lock() else {
+                    return;
+                };
+                reg.unsaved
+                    .extract_if(|_, reply| is_deleted(&reply.message))
+                    .map(|(_, reply)| reply)
+                    .collect()
+            };
             for reply in dropped {
-                record_lost_usage(&store, reply);
+                record_lost_usage(&state.store, reply);
             }
         })
         .await;
