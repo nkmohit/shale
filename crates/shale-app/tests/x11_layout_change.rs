@@ -16,7 +16,7 @@ use shale_app::hotkey::{
     DaemonStartOutcome, HotkeyDaemon, HotkeyEvent, QUICK_ASK_SHORTCUT_ID, SessionEnv, X11Backend,
 };
 use shale_core::GlobalHotkeyState;
-use tokio::sync::mpsc::UnboundedReceiver;
+use tokio::sync::mpsc::Receiver;
 use x11rb::connection::Connection as _;
 use x11rb::protocol::xproto::{
     ConnectionExt as _, GrabMode, KEY_PRESS_EVENT, KEY_RELEASE_EVENT, ModMask,
@@ -104,7 +104,7 @@ impl Keyboard {
 
 struct Shortcut {
     daemon: HotkeyDaemon,
-    events: UnboundedReceiver<HotkeyEvent>,
+    events: Receiver<HotkeyEvent>,
 }
 
 impl Shortcut {
