@@ -297,7 +297,10 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
                         );
                         (resync_cmd)(AppCommand::SyncWindowState);
                         let active_conv = win_handle.update(cx, |_, _, cx| {
-                            win_view.read(cx).state().active_conversation_id()
+                            win_view.update(cx, |view, cx| {
+                                view.recover_activity(cx);
+                                view.state().active_conversation_id()
+                            })
                         });
                         match active_conv {
                             Ok(Some(conv_id)) => {

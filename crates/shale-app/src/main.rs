@@ -190,6 +190,7 @@ fn run_app(config: CliConfig) -> anyhow::Result<()> {
             // GPUI requires the process identity to be set before any window opens.
             cx.set_app_identity(APP_ID, APP_NAME);
             gpui_kit::init(cx);
+            shale_ui::register_system_notification_responses(cx);
             register_keybindings(cx);
             // Only macOS has a system menu bar; it reads the keymap set above.
             #[cfg(target_os = "macos")]

@@ -135,16 +135,30 @@ impl ShaleRootView {
                                 })),
                         )
                         .child(
-                            Button::new("rail-arena")
-                                .ghost()
-                                .xsmall()
-                                .icon(IconName::LayoutDashboard)
-                                .accessibility_label("Arena mode")
-                                .tooltip("Arena mode")
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.set_mode(AppMode::Arena, window, cx);
+                            v_flex()
+                                .gap(px(2.))
+                                .items_center()
+                                .child(
+                                    Button::new("rail-arena")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::LayoutDashboard)
+                                        .accessibility_label(match self.state.arena_mark() {
+                                            Some(mark) => {
+                                                format!("Arena mode, {}", mark.arena_label())
+                                            }
+                                            None => "Arena mode".to_owned(),
+                                        })
+                                        .tooltip("Arena mode")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.set_mode(AppMode::Arena, window, cx);
+                                        })),
+                                )
+                                .children(self.state.arena_mark().map(|mark| {
+                                    mark.render("rail-arena-activity", mark.arena_label(), p)
                                 })),
-                        ),
+                        )
+                        .children(self.render_rail_activity(cx)),
                 )
                 .child(
                     Button::new("rail-settings")
@@ -609,6 +623,10 @@ fn render_sidebar_row(
             let collapsed = *collapsed;
             let folder_name = name.clone();
             let folder_name_for_rename = name.clone();
+            // An open folder shows the marks on its rows.
+            let mark = collapsed
+                .then(|| root.state.folder_mark(folder_id))
+                .flatten();
             let is_renaming_folder = root.state.renaming_folder_id == Some(folder_id);
             let rename_input = root.rename_input.clone();
 
@@ -662,7 +680,10 @@ fn render_sidebar_row(
                 .id(SharedString::from(format!("sidebar-folder-{f_idx}")))
                 .group(folder_group.clone())
                 .test_support()
-                .aria_label(folder_name.clone())
+                .aria_label(match mark {
+                    Some(mark) => format!("{folder_name}, {}", mark.label()),
+                    None => folder_name.clone(),
+                })
                 .track_focus(&folder_focus)
                 .tab_index(0)
                 .tab_stop(true)
@@ -795,6 +816,9 @@ fn render_sidebar_row(
                                 })
                                 .child(Icon::new(IconName::Delete).xsmall().text_color(p.danger)),
                         )
+                        .children(mark.map(|mark| {
+                            mark.render(("sidebar-folder-activity", f_idx), mark.label(), p)
+                        }))
                         .child(
                             div()
                                 .text_size(px(11.))
@@ -840,14 +864,9 @@ fn render_sidebar_row(
                 .active_tree
                 .as_ref()
                 .and_then(|t| t.conversation().active_leaf);
-            let streaming_conv_id = if root.state.is_streaming() {
-                active_id
-            } else {
-                None
-            };
             let is_active = active_id == Some(conv_id);
             let is_kbd_focused = root.state.sidebar_focused_index == Some(row_idx);
-            let is_streaming = streaming_conv_id == Some(conv_id);
+            let mark = root.state.conversation_mark(conv_id);
             let is_menu_open = root.state.active_thread_menu_id == Some(conv_id);
             let is_renaming = root.state.renaming_conversation_id == Some(conv_id);
             let is_pinned = conv.pinned;
@@ -925,7 +944,10 @@ fn render_sidebar_row(
                     .id(SharedString::from(format!("sidebar-thread-{row_idx}")))
                     .group(row_group.clone())
                     .test_support()
-                    .aria_label(title.clone())
+                    .aria_label(match mark {
+                        Some(mark) => format!("{title}, {}", mark.label()),
+                        None => title.clone(),
+                    })
                     .track_focus(&row_focus)
                     .tab_index(0)
                     .tab_stop(true)
@@ -1050,14 +1072,8 @@ fn render_sidebar_row(
                                             .text_color(p.muted_foreground),
                                     ),
                             )
-                            .child(if is_streaming {
-                                div()
-                                    .w(px(6.))
-                                    .h(px(6.))
-                                    .rounded_full()
-                                    .bg(p.primary)
-                                    .flex_shrink_0()
-                                    .into_any_element()
+                            .child(if let Some(mark) = mark {
+                                mark.render(("sidebar-activity", row_idx), mark.label(), p)
                             } else {
                                 div()
                                     .text_size(px(11.))

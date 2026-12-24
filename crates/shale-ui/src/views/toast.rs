@@ -145,6 +145,7 @@ impl ShaleRootView {
                 .map(|(_, handle)| handle.clone());
             let title = toast.title.clone();
             let message = toast.message.clone();
+            let opens = toast.opens.zip(toast.open_label());
             let a11y_label = if count > 1 {
                 format!("{title} (×{count}): {message}")
             } else {
@@ -251,7 +252,29 @@ impl ShaleRootView {
                                                 .line_height(px(16.))
                                                 .text_color(p.muted_foreground)
                                                 .child(message),
-                                        ),
+                                        )
+                                        .when_some(opens, |el, (source, label)| {
+                                            el.child(
+                                                h_flex().pt(px(4.)).child(
+                                                    Button::new(SharedString::from(format!(
+                                                        "toast-open-{idx}"
+                                                    )))
+                                                    .outline()
+                                                    .xsmall()
+                                                    .label(label)
+                                                    .on_click(cx.listener(
+                                                        move |this, _, window, cx| {
+                                                            this.state
+                                                                .dismiss_notification(toast_id);
+                                                            this.ensure_toast_timer(cx);
+                                                            this.open_from_notice(
+                                                                source, window, cx,
+                                                            );
+                                                        },
+                                                    )),
+                                                ),
+                                            )
+                                        }),
                                 ),
                         )
                         .child(

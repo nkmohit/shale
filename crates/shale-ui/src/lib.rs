@@ -6,6 +6,7 @@
 extern crate gpui_kit as gpui;
 
 pub mod actions;
+pub mod activity;
 pub mod menus;
 pub mod motion;
 pub mod state;
@@ -14,6 +15,7 @@ pub mod theme;
 pub mod views;
 
 pub use actions::register_keybindings;
+pub use activity::{ActivityEvent, ActivityMark, ActivitySource};
 pub use menus::register_app_menus;
 pub use state::{
     ActivePathNode, AppMode, ArenaColumnBadges, ArtifactPaneState, ArtifactViewMode,
@@ -40,5 +42,6 @@ pub use theme::{
     set_high_contrast_theme_global, shale_dark_tokens, shale_light_tokens, shale_strata_mark,
     tabular_mono_features,
 };
+pub use views::activity::register_system_notification_responses;
 pub use views::overlays::parse_highlighted_snippet;
 pub use views::{McpFormTransport, NewWindowCallback, ShaleRootView};
