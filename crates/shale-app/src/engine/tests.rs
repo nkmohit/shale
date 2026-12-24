@@ -198,7 +198,12 @@ fn resolve_cancelled_usage_estimates_partial_output_and_preserves_provider_usage
 
 #[test]
 fn select_provider_config_default_kind_is_deterministic() {
-    for &kind in ProviderKind::ALL {
+    let compatible = ProviderKind::OpenAiCompatible;
+    assert_eq!(
+        select_provider_config(&[], None, compatible).expect_err("no default address"),
+        shale_core::ProviderChoiceError::NoCard(compatible)
+    );
+    for &kind in ProviderKind::ALL.iter().filter(|k| **k != compatible) {
         let (k1, cfg1) = select_provider_config(&[], None, kind).expect("default fallback config");
         let (k2, cfg2) = select_provider_config(&[], None, kind).expect("default fallback config");
         assert_eq!(k1, ProviderCacheKey::DefaultKind(kind));
@@ -207,6 +212,10 @@ fn select_provider_config_default_kind_is_deterministic() {
             cfg1, cfg2,
             "DefaultKind fallback config must be deterministic so cache lookups hit"
         );
+        let (by_id, _) = select_provider_config(&[], Some(cfg1.id), kind).expect("default ID");
+        assert_eq!(by_id, k1);
+        select_provider_config(&[], Some(shale_core::ProviderId::new()), kind)
+            .expect_err("a deleted card must not turn into the defaults");
     }
 }
 
@@ -244,6 +253,7 @@ fn test_engine_state_with_store(
         active_quick_asks: Mutex::new(HashMap::new()),
         model_catalog: Mutex::new(HashMap::new()),
         model_catalog_by_provider: Mutex::new(HashMap::new()),
+        last_runtime_scan: Mutex::new(None),
         provider_cache: Mutex::new(ProviderClientCache::default()),
         http_client_pool: Arc::new(HttpClientPool::new()),
         saved_always_allow: Mutex::new(SavedAlwaysAllow::default()),

@@ -962,13 +962,16 @@ fn render_message_row(
                     .icon(IconName::RefreshCw)
                     .tooltip("Regenerate response")
                     .on_click(move |_, _, cx| {
-                        view_regen.update(cx, |this, _cx| {
+                        view_regen.update(cx, |this, cx| {
+                            let Ok(provider_id) = this.chat_request_provider(cx) else {
+                                return;
+                            };
                             let use_knowledge = this.state.knowledge_rag_enabled
                                 && this.state.knowledge_folders.iter().any(|f| f.enabled);
                             this.emit_command(AppCommand::Regenerate {
                                 conversation_id: conv_id,
                                 assistant_message_id: msg_id,
-                                provider_id: this.state.active_provider_id,
+                                provider_id,
                                 provider: this.state.active_provider,
                                 model_id: this.state.active_model_id.clone(),
                                 params: this.state.model_params.clone(),
@@ -1006,7 +1009,10 @@ fn render_message_row(
                         .label("Continue")
                         .tooltip("Continue generating from where it stopped")
                         .on_click(move |_, _, cx| {
-                            view_continue.update(cx, |this, _cx| {
+                            view_continue.update(cx, |this, cx| {
+                                let Ok(provider_id) = this.chat_request_provider(cx) else {
+                                    return;
+                                };
                                 let use_knowledge = this.state.knowledge_rag_enabled
                                     && this.state.knowledge_folders.iter().any(|f| f.enabled);
                                 this.emit_command(AppCommand::SendMessage {
@@ -1014,7 +1020,7 @@ fn render_message_row(
                                     parent_id: Some(msg_id),
                                     content: "Continue".into(),
                                     attachments: Vec::new(),
-                                    provider_id: this.state.active_provider_id,
+                                    provider_id,
                                     provider: this.state.active_provider,
                                     model_id: this.state.active_model_id.clone(),
                                     params: this.state.model_params.clone(),

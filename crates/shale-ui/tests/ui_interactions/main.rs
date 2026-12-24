@@ -40,6 +40,7 @@ mod helpers;
 mod layout_and_chrome;
 mod menus;
 mod overlays;
+mod provider_choice;
 mod quick_ask;
 mod quick_ask_models;
 mod settings;

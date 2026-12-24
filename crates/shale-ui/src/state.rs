@@ -18,15 +18,16 @@ use shale_core::{
     AutoTitleMode, BudgetStatus, ContextWindowBudget, Conversation, ConversationId,
     ConversationSummary, ConversationTree, CoreEvent, CostPeriod, CostSummary,
     DEFAULT_DIFF_CONTEXT_LINES, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DEFAULT_MODEL_ID,
-    DEFAULT_OPENAI_MODEL_ID, DiscoveredRuntimeSummary, ExportFormat, Folder, FolderId,
-    GlobalHotkeyState, GlobalHotkeyStatus, ImportSummary, IndexedFileEntry, KnowledgePreviewHit,
-    MAX_ARENA_COLUMNS, McpServerConfig, McpServerStatus, McpToolSpec, McpTransport,
-    MentionCategory, MentionTrigger, Message, MessageId, MessageStatus, ModelCostBreakdown,
-    ModelInfo, ModelParams, NotificationLevel, PresetId, PromptLibrary, PromptTemplate,
-    ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, ResponseLatency, Role, SearchHit,
-    SearchIndexStatus, ShaleThemeTokens, SpendGuardrail, SpendScope, SpendStatus, TokenEstimator,
-    TokenUsage, ToolCallId, ToolCallRecord, UpdateCheckStatus, WindowId, builtin_model_catalog,
-    builtin_presets, calculate_context_budget_from_history_tokens, estimate_attachment_tokens,
+    DEFAULT_OPENAI_MODEL_ID, DiscoveredRuntimeSummary, EndpointClass, ExportFormat, Folder,
+    FolderId, GlobalHotkeyState, GlobalHotkeyStatus, ImportSummary, IndexedFileEntry,
+    KnowledgePreviewHit, MAX_ARENA_COLUMNS, McpServerConfig, McpServerStatus, McpToolSpec,
+    McpTransport, MentionCategory, MentionTrigger, Message, MessageId, MessageStatus,
+    ModelCostBreakdown, ModelInfo, ModelParams, NotificationLevel, PresetId, PromptLibrary,
+    PromptTemplate, ProviderChoiceError, ProviderConfig, ProviderId, ProviderKind, ReasoningEffort,
+    ResponseLatency, ReturnedPromptSource, Role, SearchHit, SearchIndexStatus, ShaleThemeTokens,
+    SpendGuardrail, SpendScope, SpendStatus, TokenEstimator, TokenUsage, ToolCallId,
+    ToolCallRecord, UpdateCheckStatus, WindowId, builtin_model_catalog, builtin_presets,
+    calculate_context_budget_from_history_tokens, estimate_attachment_tokens,
     estimate_cost_for_model, estimate_message_tokens, estimate_tokens, estimate_turn_cost_usd,
     extract_tree_artifacts, fold_for_match, normalize_lowercase_char,
 };
@@ -793,6 +794,26 @@ pub struct CoreEventEffect {
     /// Text the composer must show because the event ended Edit & Branch mode. The matching
     /// attachments are already back in [`ShaleUiState::composer_attachments`].
     pub restore_composer_text: Option<String>,
+    /// Prompt of this window that the engine did not send and that belongs back in its composer.
+    pub returned_prompt: Option<ReturnedPrompt>,
+}
+
+/// A prompt on its way to the engine, to recognise it if it is returned.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SubmittedPrompt {
+    /// The chat it goes to, or `None` while that chat is being created.
+    pub conversation_id: Option<ConversationId>,
+    /// The message it replaces, if it is an edit.
+    pub editing_message_id: Option<MessageId>,
+    pub content: String,
+}
+
+/// An unsent prompt to put back into a composer.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ReturnedPrompt {
+    pub source: ReturnedPromptSource,
+    pub content: String,
+    pub attachments: Vec<Attachment>,
 }
 
 impl CoreEventEffect {
@@ -1889,12 +1910,21 @@ pub struct ShaleUiState {
     pub renaming_conversation_id: Option<ConversationId>,
     pub active_tree: Option<ConversationTree>,
     pub active_provider_id: Option<ProviderId>,
+    /// Address of the scanned server behind a selection without a card, see
+    /// [`AppPreferences::active_scanned_url`].
+    pub active_scanned_url: Option<String>,
     pub active_provider: ProviderKind,
     pub active_model_id: String,
     pub model_params: ModelParams,
     pub models: Vec<ModelInfo>,
     pub models_by_provider_id: HashMap<ProviderId, Vec<ModelInfo>>,
     pub providers: Vec<ProviderConfig>,
+    /// Whether `providers` holds the stored cards rather than the built-in defaults.
+    pub providers_loaded: bool,
+    /// Prompt this window sent to a chat that the engine has not accepted yet.
+    pub submitted_chat_prompt: Option<SubmittedPrompt>,
+    /// Prompt this window sent to Arena that the engine has not accepted yet.
+    pub submitted_arena_prompt: Option<String>,
     pub configured_keys: Vec<ProviderKind>,
     pub configured_provider_ids: Vec<ProviderId>,
     pub discovered_runtimes: Vec<DiscoveredRuntimeSummary>,
@@ -2064,12 +2094,16 @@ impl Default for ShaleUiState {
             renaming_conversation_id: None,
             active_tree: None,
             active_provider_id: None,
+            active_scanned_url: None,
             active_provider: ProviderKind::Anthropic,
             active_model_id: DEFAULT_MODEL_ID.into(),
             model_params: ModelParams::default(),
             models: builtin_model_catalog(),
             models_by_provider_id: HashMap::new(),
             providers: ProviderConfig::default_configs(),
+            providers_loaded: false,
+            submitted_chat_prompt: None,
+            submitted_arena_prompt: None,
             configured_keys: Vec::new(),
             configured_provider_ids: Vec::new(),
             discovered_runtimes: Vec::new(),
@@ -2852,19 +2886,13 @@ impl ShaleUiState {
             .position(|m| m.id == self.active_model_id && m.provider_kind == self.active_provider)
             .unwrap_or(0);
         let next = &self.models[(idx + 1) % self.models.len()];
-        self.active_provider = next.provider_kind;
-        self.active_model_id = next.id.clone();
-        self.sync_quick_ask_model();
+        let (provider, model_id) = (next.provider_kind, next.id.clone());
+        self.select_model(provider, model_id);
     }
 
     /// Selects a specific model by provider and model ID.
     pub fn select_model(&mut self, provider: ProviderKind, model_id: impl Into<String>) {
-        let provider_id = self
-            .providers
-            .iter()
-            .find(|c| c.kind == provider)
-            .map(|c| c.id);
-        self.select_model_with_provider(provider_id, provider, model_id);
+        self.select_model_with_provider(None, provider, model_id);
     }
 
     /// Selects a specific model by provider instance ID, provider kind, and model ID.
@@ -2874,9 +2902,12 @@ impl ShaleUiState {
         provider: ProviderKind,
         model_id: impl Into<String>,
     ) {
-        self.active_provider_id = provider_id;
+        let model_id: String = model_id.into();
+        self.active_provider_id = self.picked_provider_id(provider_id, provider, &model_id);
+        self.active_scanned_url =
+            self.scanned_url_of_pick(self.active_provider_id, provider, &model_id);
         self.active_provider = provider;
-        self.active_model_id = model_id.into();
+        self.active_model_id = model_id;
         self.sync_quick_ask_model();
     }
 
@@ -2894,7 +2925,11 @@ impl ShaleUiState {
     /// Applies an [`AssistantPreset`]'s model and parameters to active UI state.
     pub fn apply_preset(&mut self, preset: &AssistantPreset) {
         self.active_preset_id = Some(preset.id);
+        if preset.default_provider.is_some() || preset.default_model.is_some() {
+            self.active_scanned_url = None;
+        }
         if let Some(provider) = preset.default_provider {
+            self.active_provider_id = self.provider_id_for_preset(provider);
             self.active_provider = provider;
         }
         if let Some(model) = &preset.default_model {
@@ -2989,6 +3024,8 @@ impl ShaleUiState {
             }
             CoreEvent::ConversationLoaded { tree } => {
                 let loaded_id = tree.conversation().id;
+                self.submitted_chat_prompt
+                    .take_if(|sent| holds_submitted_edit(&tree, sent));
                 let switched_conversation =
                     self.active_tree.as_ref().map(|t| t.conversation().id) != Some(loaded_id);
                 if self.multi_window_scoped {
@@ -3123,6 +3160,13 @@ impl ShaleUiState {
                 conversation_id,
                 message,
             } => {
+                if message.role == Role::User {
+                    self.submitted_chat_prompt.take_if(|sent| {
+                        sent.conversation_id == Some(conversation_id)
+                            && sent.editing_message_id.is_none()
+                            && sent.content == message.content
+                    });
+                }
                 let mut added_to_active = false;
                 if let Some(tree) = &mut self.active_tree
                     && tree.conversation().id == conversation_id
@@ -3272,25 +3316,60 @@ impl ShaleUiState {
                 }
                 self.push_notification(NotificationLevel::Error, "Stream error", error);
             }
+            CoreEvent::PromptReturned {
+                source,
+                content,
+                attachments,
+            } => {
+                // The event goes to every window. Only the one that submitted the text takes it.
+                let is_own = match source {
+                    ReturnedPromptSource::Chat {
+                        conversation_id,
+                        editing_message_id,
+                    } => self
+                        .submitted_chat_prompt
+                        .take_if(|sent| {
+                            sent.content == content
+                                && sent.editing_message_id == editing_message_id
+                                && sent.conversation_id.is_none_or(|id| id == conversation_id)
+                        })
+                        .is_some(),
+                    ReturnedPromptSource::Arena => self
+                        .submitted_arena_prompt
+                        .take_if(|sent| *sent == content)
+                        .is_some(),
+                };
+                if is_own {
+                    effect.returned_prompt = Some(ReturnedPrompt {
+                        source,
+                        content,
+                        attachments,
+                    });
+                }
+            }
             CoreEvent::ArenaStarted { session } => {
+                // Accepted, so the same text from another window is not this one's any more.
+                self.submitted_arena_prompt
+                    .take_if(|sent| *sent == session.prompt);
                 if self.arena_slots.len() != session.columns.len()
                     || self
                         .arena_slots
                         .iter()
                         .zip(session.columns.iter())
                         .any(|(s, c)| {
-                            s.provider_kind != c.provider_kind || s.model_id != c.model_id
+                            s.provider_kind != c.provider_kind
+                                || s.model_id != c.model_id
+                                || (c.provider_id.is_some() && s.provider_id != c.provider_id)
                         })
                 {
                     self.arena_slots = session
                         .columns
                         .iter()
                         .map(|col| ArenaTarget {
-                            provider_id: self
-                                .providers
-                                .iter()
-                                .find(|c| c.kind == col.provider_kind)
-                                .map(|c| c.id),
+                            provider_id: col.provider_id.or_else(|| {
+                                self.card_for_unnamed_model(col.provider_kind, &col.model_id)
+                                    .map(|c| c.id)
+                            }),
                             provider_kind: col.provider_kind,
                             model_id: col.model_id.clone(),
                             params: col.params.clone(),
@@ -3524,8 +3603,10 @@ impl ShaleUiState {
                 configured_provider_ids,
             } => {
                 self.providers = providers;
+                self.providers_loaded = true;
                 self.configured_keys = configured_keys;
                 self.configured_provider_ids = configured_provider_ids;
+                self.link_scanned_selection();
                 self.sync_quick_ask_model();
                 self.sync_default_arena_slots();
                 effect.sync_provider_urls = true;
@@ -3578,8 +3659,10 @@ impl ShaleUiState {
                     .filter(|k| parse_scoped_tool_key(k).is_some())
                     .collect();
                 self.active_provider_id = preferences.active_provider_id;
+                self.active_scanned_url = preferences.active_scanned_url;
                 self.active_provider = preferences.active_provider;
                 self.active_model_id = preferences.active_model_id;
+                self.link_scanned_selection();
                 self.model_params = preferences.model_params;
                 self.sync_quick_ask_model();
                 self.sync_default_arena_slots();
@@ -4613,10 +4696,10 @@ impl ShaleUiState {
         if self.models.is_empty() {
             return;
         }
-        let Some(session) = &mut self.arena_session else {
+        let Some(session) = &self.arena_session else {
             return;
         };
-        let Some(col) = session.columns.get_mut(col_idx) else {
+        let Some(col) = session.columns.get(col_idx) else {
             return;
         };
         let current_idx = self
@@ -4625,8 +4708,18 @@ impl ShaleUiState {
             .position(|m| m.id == col.model_id && m.provider_kind == col.provider_kind)
             .unwrap_or(0);
         let next = &self.models[(current_idx + 1) % self.models.len()];
-        col.provider_kind = next.provider_kind;
-        col.model_id = next.id.clone();
+        let (provider, model_id) = (next.provider_kind, next.id.clone());
+        let provider_id = self.picked_provider_id(None, provider, &model_id);
+        let Some(col) = self
+            .arena_session
+            .as_mut()
+            .and_then(|session| session.columns.get_mut(col_idx))
+        else {
+            return;
+        };
+        col.provider_id = provider_id;
+        col.provider_kind = provider;
+        col.model_id = model_id;
         self.mark_arena_column_model_dirty(col_idx);
     }
 
@@ -4731,6 +4824,7 @@ impl ShaleUiState {
             // Owned by the engine, which fills in its own copy when saving.
             always_allow_schema_fingerprints: BTreeMap::new(),
             active_provider_id: self.active_provider_id,
+            active_scanned_url: self.active_scanned_url.clone(),
             active_provider: self.active_provider,
             active_model_id: self.active_model_id.clone(),
             model_params: self.model_params.clone(),
@@ -4851,11 +4945,16 @@ impl ShaleUiState {
         provider_id: Option<ProviderId>,
         provider: ProviderKind,
     ) -> bool {
+        let provider_id = provider_id.filter(|id| *id != ProviderId::UNRESOLVED);
+        let card = provider_id.and_then(|id| self.providers.iter().find(|c| c.id == id));
         if provider.is_local() {
-            return self.is_local_provider_online(provider);
+            return card.map_or_else(
+                || self.is_local_provider_online(provider),
+                |card| self.is_local_card_online(card),
+            );
         }
         if let Some(pid) = provider_id {
-            if let Some(cfg) = self.providers.iter().find(|c| c.id == pid) {
+            if let Some(cfg) = card {
                 return self.is_provider_configured(cfg)
                     || Self::is_openai_compatible_endpoint_ready(cfg);
             }
@@ -4883,7 +4982,9 @@ impl ShaleUiState {
     /// Returns `true` when the currently selected Quick Ask cloud provider has no API key configured.
     #[must_use]
     pub fn is_quick_ask_provider_missing_key(&self) -> bool {
+        // An undecided card is reported as such when the user sends.
         !self.quick_ask.provider.is_local()
+            && self.quick_ask.provider_id != Some(ProviderId::UNRESOLVED)
             && !self.is_provider_ready(self.quick_ask.provider_id, self.quick_ask.provider)
     }
 
@@ -4960,9 +5061,7 @@ impl ShaleUiState {
             }
             if cfg.kind.is_local()
                 && let Some(model) = self
-                    .discovered_runtimes
-                    .iter()
-                    .find(|r| r.online && r.kind == cfg.kind)
+                    .online_runtime_of_card(cfg)
                     .and_then(|r| r.models.first())
             {
                 return Some((Some(cfg.id), cfg.kind, model.id.clone()));
@@ -4975,7 +5074,7 @@ impl ShaleUiState {
         }
         for &kind in &self.configured_keys {
             if let Some(model) = self.models.iter().find(|m| m.provider_kind == kind) {
-                let pid = self.providers.iter().find(|c| c.kind == kind).map(|c| c.id);
+                let pid = self.card_for_model(kind, &model.id).map(|c| c.id);
                 return Some((pid, kind, model.id.clone()));
             }
         }
@@ -4988,8 +5087,17 @@ impl ShaleUiState {
     #[must_use]
     pub fn resolve_quick_ask_default_model(&self) -> (Option<ProviderId>, ProviderKind, String) {
         let active_pid = self.matching_active_provider_id();
+        // Another provider must not take over while the card is undecided or while the "Local
+        // Private" preset is active.
+        let is_undecided = matches!(
+            self.active_request_provider_id(),
+            Err(ProviderChoiceError::NotSetUp(_)
+                | ProviderChoiceError::Unclear(_)
+                | ProviderChoiceError::NoCard(_))
+        );
+        let keeps_chat_model = is_undecided || self.must_stay_local(self.active_provider);
         if !self.active_model_id.trim().is_empty()
-            && self.is_provider_ready(active_pid, self.active_provider)
+            && (keeps_chat_model || self.is_provider_ready(active_pid, self.active_provider))
         {
             return (
                 active_pid,
@@ -5031,9 +5139,10 @@ impl ShaleUiState {
         provider: ProviderKind,
         model_id: impl Into<String>,
     ) {
-        self.quick_ask.provider_id = provider_id;
+        let model_id: String = model_id.into();
+        self.quick_ask.provider_id = self.picked_provider_id(provider_id, provider, &model_id);
         self.quick_ask.provider = provider;
-        self.quick_ask.model_id = model_id.into();
+        self.quick_ask.model_id = model_id;
         self.quick_ask.custom_model_selected = true;
         self.quick_ask.model_picker_open = false;
     }
@@ -5077,32 +5186,35 @@ impl ShaleUiState {
             if seen_kind_model.contains(&(model.provider_kind, model.id.clone())) {
                 continue;
             }
-            let matched_cfg = self
-                .providers
-                .iter()
-                .find(|c| c.kind == model.provider_kind);
-            let provider_id = matched_cfg.map(|c| c.id);
-            let provider_label = matched_cfg.map_or_else(
-                || model.provider_kind.display_name().to_owned(),
-                |c| c.display_name.clone(),
-            );
-            let is_configured = self.is_provider_ready(provider_id, model.provider_kind);
-            let key = (provider_id, model.provider_kind, model.id.clone());
-            if !seen.insert(key) {
-                continue;
-            }
-            let option = QuickAskModelOption {
-                provider_id,
-                provider: model.provider_kind,
-                provider_label,
-                model_id: model.id.clone(),
-                display_name: model.display_name.clone(),
-                is_configured,
-            };
-            if is_configured {
-                ready.push(option);
+            let cards = self.cards_offering_model(model.provider_kind, &model.id);
+            let cards: Vec<Option<&ProviderConfig>> = if cards.is_empty() {
+                vec![None]
             } else {
-                unready.push(option);
+                cards.into_iter().map(Some).collect()
+            };
+            for card in cards {
+                let provider_id = card.map(|c| c.id);
+                let is_configured = self.is_provider_ready(provider_id, model.provider_kind);
+                let key = (provider_id, model.provider_kind, model.id.clone());
+                if !seen.insert(key) {
+                    continue;
+                }
+                let option = QuickAskModelOption {
+                    provider_id,
+                    provider: model.provider_kind,
+                    provider_label: card.map_or_else(
+                        || model.provider_kind.display_name().to_owned(),
+                        |c| c.display_name.clone(),
+                    ),
+                    model_id: model.id.clone(),
+                    display_name: model.display_name.clone(),
+                    is_configured,
+                };
+                if is_configured {
+                    ready.push(option);
+                } else {
+                    unready.push(option);
+                }
             }
         }
 
@@ -5118,8 +5230,19 @@ impl ShaleUiState {
         provider: ProviderKind,
     ) -> &'static str {
         let is_ready = self.is_provider_ready(provider_id, provider);
+        let provider_id = provider_id.filter(|id| *id != ProviderId::UNRESOLVED);
         if provider.is_local() {
-            if is_ready {
+            let is_hosted = self
+                .providers
+                .iter()
+                .any(|c| Some(c.id) == provider_id && c.endpoint_class() == EndpointClass::Hosted);
+            if is_hosted {
+                if is_ready {
+                    "Hosted · Models loaded"
+                } else {
+                    "Hosted · Not checked"
+                }
+            } else if is_ready {
                 "Local · Online"
             } else {
                 "Local · Offline"
@@ -5210,11 +5333,7 @@ impl ShaleUiState {
                 }
             }
             if cfg.kind.is_local() {
-                for runtime in self
-                    .discovered_runtimes
-                    .iter()
-                    .filter(|r| r.online && r.kind == cfg.kind)
-                {
+                if let Some(runtime) = self.online_runtime_of_card(cfg) {
                     for model in &runtime.models {
                         push_option(
                             Some(cfg.id),
@@ -5229,14 +5348,18 @@ impl ShaleUiState {
                 }
             }
             if cfg.kind != ProviderKind::OpenAiCompatible {
-                for model in self.models.iter().filter(|m| m.provider_kind == cfg.kind) {
+                // Another card of this kind must not hide the built-in models of this one.
+                let has_own_list = self.models_by_provider_id.contains_key(&cfg.id);
+                for model in self.models.iter().filter(|m| {
+                    m.provider_kind == cfg.kind && !self.is_model_of_another_server(cfg, &m.id)
+                }) {
                     push_option(
                         Some(cfg.id),
                         cfg.kind,
                         cfg.display_name.clone(),
                         model.id.clone(),
                         model.display_name.clone(),
-                        true,
+                        has_own_list,
                         None,
                     );
                 }
@@ -5244,19 +5367,7 @@ impl ShaleUiState {
         }
 
         for runtime in self.discovered_runtimes.iter().filter(|r| r.online) {
-            let matched_cfg = if runtime.kind == ProviderKind::OpenAiCompatible {
-                let runtime_url = normalize_endpoint_url(&runtime.base_url);
-                if runtime_url.is_empty() {
-                    None
-                } else {
-                    self.providers.iter().find(|c| {
-                        c.kind == ProviderKind::OpenAiCompatible
-                            && normalize_endpoint_url(&c.base_url) == runtime_url
-                    })
-                }
-            } else {
-                self.providers.iter().find(|c| c.kind == runtime.kind)
-            };
+            let matched_cfg = self.card_of_runtime(runtime);
             let provider_id = matched_cfg.map(|c| c.id);
             let provider_label = matched_cfg
                 .map_or_else(|| runtime.display_name.clone(), |c| c.display_name.clone());
@@ -5273,11 +5384,19 @@ impl ShaleUiState {
             }
         }
 
+        // Only models that the cards above did not offer are left. Skip the rest before looking
+        // for a card, because catalogs can hold hundreds of models.
+        let listed: HashSet<(ProviderKind, &str)> = self
+            .providers
+            .iter()
+            .filter_map(|cfg| Some((cfg.kind, self.models_by_provider_id.get(&cfg.id)?)))
+            .flat_map(|(kind, list)| list.iter().map(move |m| (kind, m.id.as_str())))
+            .collect();
         for model in &self.models {
-            let matched_cfg = self
-                .providers
-                .iter()
-                .find(|c| c.kind == model.provider_kind);
+            if listed.contains(&(model.provider_kind, model.id.as_str())) {
+                continue;
+            }
+            let matched_cfg = self.card_for_model(model.provider_kind, &model.id);
             let provider_id = matched_cfg.map(|c| c.id);
             let provider_label = matched_cfg.map_or_else(
                 || model.provider_kind.display_name().to_owned(),
@@ -5335,12 +5454,24 @@ impl ShaleUiState {
             .collect()
     }
 
+    /// Returns the models that may fill an Arena column the user did not choose.
+    ///
+    /// Models without a usable card are left out, because their column would be refused.
+    fn arena_default_options(&self) -> Vec<ModelPickerOption> {
+        let mut options = self.model_picker_options();
+        options.retain(|opt| {
+            self.request_provider_id(opt.provider_id, opt.provider, &opt.model_id)
+                .is_ok()
+        });
+        options
+    }
+
     /// Builds default Arena comparison targets from providers with configured keys
     /// or online local runtimes, falling back to `MIN_ARENA_COLUMNS` catalog models
     /// when no provider is configured yet.
     #[must_use]
     pub fn default_arena_targets(&self) -> Vec<ArenaTarget> {
-        let options = self.model_picker_options();
+        let options = self.arena_default_options();
         let ready: Vec<&ModelPickerOption> =
             options.iter().filter(|opt| opt.is_configured).collect();
 
@@ -5392,11 +5523,16 @@ impl ShaleUiState {
         // Pass 3: no configured/online providers yet -> pick MIN_ARENA_COLUMNS catalog models
         // starting with the active Chat model so the user has 2 selectable slots.
         if targets.is_empty() {
-            if !self.active_model_id.trim().is_empty() {
+            let active_is_usable = self
+                .request_provider_id(
+                    self.active_provider_id,
+                    self.active_provider,
+                    &self.active_model_id,
+                )
+                .is_ok();
+            if !self.active_model_id.trim().is_empty() && active_is_usable {
                 let active_pid = self.matching_active_provider_id().or_else(|| {
-                    self.providers
-                        .iter()
-                        .find(|c| c.kind == self.active_provider)
+                    self.card_for_model(self.active_provider, &self.active_model_id)
                         .map(|c| c.id)
                 });
                 used_models.insert((
@@ -5459,17 +5595,19 @@ impl ShaleUiState {
                 .iter()
                 .enumerate()
                 .map(|(idx, col)| {
-                    let matched_pid = self
-                        .arena_slots
-                        .get(idx)
-                        .filter(|slot| {
-                            slot.provider_kind == col.provider_kind && slot.model_id == col.model_id
-                        })
-                        .and_then(|slot| slot.provider_id)
+                    let matched_pid = col
+                        .provider_id
                         .or_else(|| {
-                            self.providers
-                                .iter()
-                                .find(|c| c.kind == col.provider_kind)
+                            self.arena_slots
+                                .get(idx)
+                                .filter(|slot| {
+                                    slot.provider_kind == col.provider_kind
+                                        && slot.model_id == col.model_id
+                                })
+                                .and_then(|slot| slot.provider_id)
+                        })
+                        .or_else(|| {
+                            self.card_for_unnamed_model(col.provider_kind, &col.model_id)
                                 .map(|c| c.id)
                         });
                     ArenaTarget {
@@ -5500,7 +5638,7 @@ impl ShaleUiState {
             .map(|t| (t.provider_kind, t.model_id.as_str()))
             .collect();
 
-        let options = self.model_picker_options();
+        let options = self.arena_default_options();
         let chosen = options
             .iter()
             .find(|opt| {
@@ -5599,7 +5737,8 @@ impl ShaleUiState {
         if self.is_arena_streaming() {
             return false;
         }
-        let model_id = model_id.into();
+        let model_id: String = model_id.into();
+        let provider_id = self.picked_provider_id(provider_id, provider, &model_id);
         let current_len = self
             .arena_session
             .as_ref()
@@ -5618,6 +5757,7 @@ impl ShaleUiState {
         if let Some(sess) = &mut self.arena_session
             && let Some(col) = sess.columns.get_mut(idx)
         {
+            col.provider_id = provider_id;
             col.provider_kind = provider;
             col.model_id = model_id;
             self.mark_arena_column_model_dirty(idx);
@@ -5675,18 +5815,34 @@ impl ShaleUiState {
         kind == ProviderKind::Ollama && self.local_ollama_detected
     }
 
+    /// Returns whether a card of a local runtime is reachable.
+    ///
+    /// A scan only looks at this computer. A card with another address counts as reachable once
+    /// its own models were loaded.
+    #[must_use]
+    pub fn is_local_card_online(&self, card: &ProviderConfig) -> bool {
+        if self.online_runtime_of_card(card).is_some() {
+            return true;
+        }
+        let url = card.effective_base_url();
+        if !url.contains("//localhost") && !url.contains("//127.0.0.1") {
+            return self
+                .models_by_provider_id
+                .get(&card.id)
+                .is_some_and(|list| !list.is_empty());
+        }
+        // Without a scan result, only the flag says that Ollama runs at its usual address.
+        self.discovered_runtimes.is_empty() && self.is_local_provider_online(card.kind)
+    }
+
     /// Returns the number of live-probed models for a local provider, or `0` when offline
     /// (never counting static fallback catalog entries as detected local models).
     #[must_use]
     pub fn local_provider_model_count(&self, cfg: &ProviderConfig) -> usize {
-        if !self.is_local_provider_online(cfg.kind) {
+        if !self.is_local_card_online(cfg) {
             return 0;
         }
-        if let Some(rt) = self
-            .discovered_runtimes
-            .iter()
-            .find(|r| r.online && r.kind == cfg.kind)
-        {
+        if let Some(rt) = self.online_runtime_of_card(cfg) {
             return rt.models.len();
         }
         self.provider_model_count(cfg)
@@ -5695,8 +5851,11 @@ impl ShaleUiState {
     /// Formats the status badge text shown on a provider card in Settings → Providers.
     #[must_use]
     pub fn provider_status_badge(&self, cfg: &ProviderConfig) -> String {
-        if cfg.kind.is_local() {
-            if self.is_local_provider_online(cfg.kind) {
+        if cfg.kind.is_local() && cfg.endpoint_class() == EndpointClass::Hosted {
+            let count = self.models_by_provider_id.get(&cfg.id).map_or(0, Vec::len);
+            format!("Hosted · {}", format_model_count(count))
+        } else if cfg.kind.is_local() {
+            if self.is_local_card_online(cfg) {
                 let live_count = self.local_provider_model_count(cfg);
                 format!("Local · {}", format_model_count(live_count))
             } else {
@@ -6371,9 +6530,22 @@ fn strip_inline_markdown_links(input: &str) -> String {
     out
 }
 
-/// Normalizes an HTTP endpoint URL for case-insensitive, trailing-slash-agnostic comparison.
-fn normalize_endpoint_url(url: &str) -> String {
-    url.trim().trim_end_matches('/').to_ascii_lowercase()
+/// Returns whether the active branch of `tree` holds the edit in `sent`, so it was accepted.
+fn holds_submitted_edit(tree: &ConversationTree, sent: &SubmittedPrompt) -> bool {
+    let conversation = tree.conversation();
+    let (Some(target), Some(leaf)) = (
+        sent.editing_message_id.and_then(|id| tree.get(id)),
+        conversation.active_leaf,
+    ) else {
+        return false;
+    };
+    sent.conversation_id == Some(conversation.id)
+        && tree.active_path(leaf).iter().any(|m| {
+            m.role == Role::User
+                && m.id != target.id
+                && m.parent_id == target.parent_id
+                && m.content == sent.content
+        })
 }
 
 /// Counts words in a message body.
@@ -8871,15 +9043,15 @@ mod tests {
             "online vLLM runtime must sort in ready section before unconfigured providers"
         );
 
-        // Must be included in default_arena_targets() alongside configured Anthropic.
+        // Without a provider card it cannot be used yet, so it must not take a default column:
+        // Run would fail for a user who chose nothing wrong.
         let targets = state.default_arena_targets();
         assert_eq!(targets.len(), 2);
         assert!(
-            targets.iter().any(|t| {
-                t.provider_kind == ProviderKind::OpenAiCompatible
-                    && t.model_id == "meta-llama/Llama-3.3-70B-Instruct"
-            }),
-            "online vLLM runtime should be included in default_arena_targets(), got {targets:?}"
+            targets
+                .iter()
+                .all(|t| t.provider_kind == ProviderKind::Anthropic),
+            "a runtime without a card must stay out of default_arena_targets(), got {targets:?}"
         );
 
         // When a matching OpenAiCompatible provider config with normalized base_url exists,
@@ -8905,6 +9077,13 @@ mod tests {
         assert_eq!(matched_opt.provider_label, "My Local vLLM");
         assert!(matched_opt.is_configured);
         assert_eq!(matched_opt.status_label, "Local · Online");
+        // With a card it can be used, so it is included alongside Anthropic.
+        assert!(
+            state
+                .default_arena_targets()
+                .iter()
+                .any(|t| t.provider_id == Some(vllm_cfg_id))
+        );
     }
 
     #[test]

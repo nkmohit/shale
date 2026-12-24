@@ -20,6 +20,7 @@ pub mod mermaid;
 pub mod preset;
 pub mod prompts;
 pub mod provider;
+pub mod provider_choice;
 pub mod proxy_env;
 pub mod text;
 pub mod theme;
@@ -59,8 +60,8 @@ pub use events::{
     DiscoveredRuntimeSummary, ExportFormat, ExternalAppKind, GlobalHotkeyState, GlobalHotkeyStatus,
     ImportSummary, IndexedFileEntry, KnowledgeCitation, KnowledgeEmbeddingConfig,
     KnowledgeFolderSummary, KnowledgePreviewHit, MAX_RESPONSE_HEADER_TIMEOUT_SECS,
-    MIN_RESPONSE_HEADER_TIMEOUT_SECS, NotificationLevel, SearchIndexStatus, SendMode,
-    UpdateCheckStatus,
+    MIN_RESPONSE_HEADER_TIMEOUT_SECS, NotificationLevel, ReturnedPromptSource, SearchIndexStatus,
+    SendMode, UpdateCheckStatus,
 };
 pub use filename::{ascii_fallback_file_name, export_filename_stem, portable_file_name};
 pub use ids::{
@@ -91,7 +92,7 @@ pub use mermaid::{
     LayoutPoint, MAX_MERMAID_EDGES, MAX_MERMAID_INPUT_BYTES, MAX_MERMAID_LABEL_CHARS,
     MAX_MERMAID_NESTING, MAX_MERMAID_NODES, MermaidError, NodeShape, parse_and_layout_mermaid,
 };
-pub use preset::{AssistantPreset, builtin_presets};
+pub use preset::{AssistantPreset, LOCAL_PRIVATE_PRESET_ID, builtin_presets};
 pub use prompts::{
     BUILTIN_PROMPT_VARIABLES, PROMPT_LIBRARY_SCHEMA_VERSION, PromptBuiltinContext, PromptCategory,
     PromptError, PromptImportMode, PromptImportReport, PromptLibrary, PromptLibraryExport,
@@ -105,6 +106,9 @@ pub use provider::{
     builtin_model_catalog, default_model_pricing, default_model_pricing_at,
     estimate_cost_for_model, estimate_cost_for_model_at, pricing_change_instants,
     scheduled_model_pricing_at,
+};
+pub use provider_choice::{
+    EndpointClass, ProviderChoiceError, endpoint_class, only_card_of_kind, resolve_provider_card,
 };
 pub use text::{fold_for_match, grapheme_count, normalize_lowercase_char, truncate_graphemes};
 pub use theme::{

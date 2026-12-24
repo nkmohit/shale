@@ -5,11 +5,12 @@ use std::time::Instant;
 use shale_core::{
     Attachment, AutoTitleMode, Conversation, ConversationId, ConversationTree, CoreEvent,
     FALLBACK_CONVERSATION_TITLE, Message, MessageId, MessageStatus, ModelParams, NotificationLevel,
-    ProviderId, ProviderKind, ResponseLatency, TokenUsage,
+    ProviderId, ProviderKind, ResponseLatency, ReturnedPromptSource, TokenUsage,
 };
 use tokio::sync::Mutex as AsyncMutex;
 
 use super::assistant_stream::{AssistantStreamParams, spawn_assistant_stream};
+use super::conversations::handle_select_conversation;
 use super::image_metadata::clean_message_images;
 use super::titles::derive_conversation_title;
 use super::tree_cache::reconcile_tree_in_progress_messages;
@@ -61,6 +62,21 @@ pub(super) async fn handle_send_message(state: &Arc<EngineState>, req: SendMessa
         params,
         use_knowledge,
     } = req;
+    let provider_id = match state.choose_provider(provider_id, provider).await {
+        Ok(id) => id,
+        Err(reason) => {
+            state.emit(CoreEvent::PromptReturned {
+                source: ReturnedPromptSource::Chat {
+                    conversation_id,
+                    editing_message_id: None,
+                },
+                content,
+                attachments,
+            });
+            state.ask_for_provider(format!("{model_id}: {reason}"));
+            return;
+        }
+    };
     state
         .cancel_and_drain_conversation_stream(
             conversation_id,
@@ -219,6 +235,24 @@ pub(super) async fn handle_edit_and_branch(state: &Arc<EngineState>, req: EditAn
         params,
         use_knowledge,
     } = req;
+    let provider_id = match state.choose_provider(provider_id, provider).await {
+        Ok(id) => id,
+        Err(reason) => {
+            // The window already shows the edited branch. Show the stored chat again before
+            // the returned prompt resumes the edit in it.
+            handle_select_conversation(state, conversation_id, state.current_selection_seq()).await;
+            state.emit(CoreEvent::PromptReturned {
+                source: ReturnedPromptSource::Chat {
+                    conversation_id,
+                    editing_message_id: Some(target_message_id),
+                },
+                content: new_content,
+                attachments,
+            });
+            state.ask_for_provider(format!("{model_id}: {reason}"));
+            return;
+        }
+    };
     state
         .cancel_and_drain_conversation_stream(
             conversation_id,
@@ -314,6 +348,13 @@ pub(super) async fn handle_regenerate(state: &Arc<EngineState>, req: RegenerateP
         params,
         use_knowledge,
     } = req;
+    let provider_id = match state.choose_provider(provider_id, provider).await {
+        Ok(id) => id,
+        Err(reason) => {
+            state.ask_for_provider(format!("{model_id}: {reason}"));
+            return;
+        }
+    };
     state
         .cancel_and_drain_conversation_stream(
             conversation_id,
