@@ -2,6 +2,7 @@
 //!
 //! Subcommands:
 //! - `shale-bench ci`          — run deterministic CI performance gates & emit Markdown/CSV
+//! - `shale-bench knowledge-scale` — measure knowledge search with 10k and 50k passages
 //! - `shale-bench soak`        — run long-running memory & SQLite WAL stability soak benchmark
 //! - `shale-bench seed`        — export deterministic 1k/10k/100k SQLite, JSON, & ChatGPT datasets
 //! - `shale-bench mock-server` — run standalone OpenAI-compatible SSE server (`80 tok/s` default)
@@ -20,12 +21,17 @@ use shale_bench::{
     MIN_DISCRETE_SCROLL_SAMPLES, MIN_ENGINE_SOAK_WARMUP, MIN_KEYSTROKE_SAMPLES,
     MIN_THREAD_MESSAGES, MockFaultInjection, MockServerConfig, NativeLatencyHarnessConfig,
     SCROLL_P50_LIMIT_EXPLANATION, SLOW_RUN_FAILS_EXPLANATION, SeedConfig, SeedPreset, SoakConfig,
-    compare::apply_target_overrides, export_chatgpt_json, export_portable_json, format_ci_csv,
-    format_ci_markdown, format_compare_csv, format_compare_markdown, format_engine_soak_json,
+    compare::apply_target_overrides,
+    export_chatgpt_json, export_portable_json, format_ci_csv, format_ci_markdown,
+    format_compare_csv, format_compare_markdown, format_engine_soak_json,
     format_engine_soak_markdown, format_native_latency_json, format_native_latency_markdown,
-    format_soak_json, format_soak_markdown, load_and_evaluate_capture_file,
-    run_chat_switch_rss_probe, run_ci_suite, run_comparison, run_engine_soak,
-    run_native_latency_benchmark, run_soak_benchmark, run_standalone_mock_server,
+    format_soak_json, format_soak_markdown,
+    knowledge_scale::{
+        KNOWLEDGE_SCALE_CHUNKS, KNOWLEDGE_SCALE_DIMS, KnowledgeScaleConfig, KnowledgeScaleReport,
+        format_knowledge_scale_markdown, run_knowledge_scale,
+    },
+    load_and_evaluate_capture_file, run_chat_switch_rss_probe, run_ci_suite, run_comparison,
+    run_engine_soak, run_native_latency_benchmark, run_soak_benchmark, run_standalone_mock_server,
     run_working_set_probe, seed_sqlite_database,
 };
 
@@ -49,6 +55,7 @@ async fn main() -> Result<()> {
             Ok(())
         }
         "ci" => cmd_ci(&args[1..]).await,
+        "knowledge-scale" => cmd_knowledge_scale(&args[1..]),
         "soak" => cmd_soak(&args[1..]).await,
         "seed" => cmd_seed(&args[1..]),
         "mock-server" => cmd_mock_server(&args[1..]).await,
@@ -69,6 +76,57 @@ fn init_tracing() {
         // Several subcommands print JSON on stdout, which log lines would corrupt.
         .with_writer(std::io::stderr)
         .try_init();
+}
+
+fn cmd_knowledge_scale(args: &[String]) -> Result<()> {
+    let mut chunks = KNOWLEDGE_SCALE_CHUNKS.to_vec();
+    let mut dims = KNOWLEDGE_SCALE_DIMS.to_vec();
+    let mut i = 0;
+    while i < args.len() {
+        match args[i].as_str() {
+            "-h" | "--help" => {
+                println!(
+                    "USAGE:
+    shale-bench knowledge-scale [OPTIONS]
+
+Compares searches with vectors in memory with the SQLite scan, and exits non-zero
+if a check or a time limit fails.
+
+OPTIONS:
+    --chunks <N,..>  Passages to index [default: 10000,50000]
+    --dims <N,..>    Dimensions of the neural vectors [default: 768,1536]"
+                );
+                return Ok(());
+            }
+            "--chunks" => chunks = parse_usize_list(args, &mut i, "--chunks")?,
+            "--dims" => dims = parse_usize_list(args, &mut i, "--dims")?,
+            other => bail!("unknown option '{other}' for `shale-bench knowledge-scale`"),
+        }
+        i += 1;
+    }
+    let mut reports = Vec::new();
+    for &chunks in &chunks {
+        for &dims in &dims {
+            reports.extend(run_knowledge_scale(&KnowledgeScaleConfig::new(
+                chunks, dims,
+            ))?);
+        }
+    }
+    println!("{}", format_knowledge_scale_markdown(&reports));
+    if !reports.iter().all(KnowledgeScaleReport::passed) {
+        bail!("knowledge search failed a check or a time limit");
+    }
+    Ok(())
+}
+
+fn parse_usize_list(args: &[String], i: &mut usize, flag: &str) -> Result<Vec<usize>> {
+    let list = next_arg(args, i, flag)?;
+    list.split(',')
+        .map(|n| {
+            n.parse()
+                .with_context(|| format!("invalid integer '{n}' for `{flag}`"))
+        })
+        .collect()
 }
 
 async fn cmd_ci(args: &[String]) -> Result<()> {
@@ -1063,6 +1121,7 @@ USAGE:
 
 SUBCOMMANDS:
     ci              Run deterministic CI performance gates & generate BENCHMARKS.md / CSV
+    knowledge-scale Measure knowledge search with 10,000 and 50,000 passages
     soak            Run long-running memory & SQLite WAL stability soak benchmark
     seed            Generate deterministic 1k / 10k / 100k SQLite, JSON, & ChatGPT datasets
     mock-server     Run standalone OpenAI-compatible mock SSE server (default 80 tok/s)

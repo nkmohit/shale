@@ -297,6 +297,27 @@ pub(super) fn run_cjk_substring_candidates(
         .collect())
 }
 
+/// The searched folders in the order in which the scans below visit them: by id
+/// when folders are named, otherwise all enabled ones by name.
+pub(super) fn searched_folder_ids(
+    conn: &rusqlite::Connection,
+    folder_ids: Option<&[String]>,
+) -> StoreResult<Vec<String>> {
+    if let Some(ids) = folder_ids {
+        let mut ids = ids.to_vec();
+        ids.sort_unstable();
+        return Ok(ids);
+    }
+    let sql = format!(
+        "SELECT kf.id FROM knowledge_folders kf WHERE 1 = 1{DEFAULT_FOLDERS_FILTER} ORDER BY kf.name, kf.rowid"
+    );
+    let mut stmt = conn.prepare_cached(&sql)?;
+    let ids = stmt
+        .query_map([], |r| r.get(0))?
+        .collect::<Result<_, _>>()?;
+    Ok(ids)
+}
+
 pub(super) fn count_eligible_chunks(
     conn: &rusqlite::Connection,
     folder_ids: Option<&[String]>,
@@ -365,6 +386,8 @@ pub(super) fn count_eligible_semantic_chunks(
     Ok(total)
 }
 
+/// Compares the query with at most `max_scan` neural vectors read from SQLite.
+/// Returns the best `top_n` and the number of vectors compared.
 pub(super) fn scan_semantic_vector_candidates(
     conn: &rusqlite::Connection,
     query_unit: &[f32],
@@ -372,7 +395,7 @@ pub(super) fn scan_semantic_vector_candidates(
     folder_ids: Option<&[String]>,
     top_n: usize,
     max_scan: i64,
-) -> StoreResult<Vec<(i64, f32)>> {
+) -> StoreResult<(Vec<(i64, f32)>, i64)> {
     let mut sql = String::from(
         "SELECT kc.seq, kc.semantic_vector_blob
          FROM knowledge_chunks kc
@@ -407,6 +430,7 @@ pub(super) fn scan_semantic_vector_candidates(
 
     let mut top: Vec<(i64, f32)> = Vec::with_capacity(top_n.saturating_add(1));
     let mut min_kept = MIN_SEMANTIC_SIMILARITY;
+    let mut compared = 0;
 
     while let Some(row) = rows.next()? {
         let rowid: i64 = row.get(0)?;
@@ -415,6 +439,9 @@ pub(super) fn scan_semantic_vector_candidates(
             .as_blob_or_null()
             .map_err(|e| StoreError::corrupt("knowledge chunk semantic_vector_blob", e))?;
         let Some(blob) = blob else { continue };
+        if blob.len() == size_of_val(query_unit) {
+            compared += 1;
+        }
         let Some(sim) = cosine_similarity_f32_le(query_unit, blob) else {
             continue;
         };
@@ -433,16 +460,18 @@ pub(super) fn scan_semantic_vector_candidates(
 
     top.sort_by(|a, b| b.1.total_cmp(&a.1));
     top.truncate(top_n);
-    Ok(top)
+    Ok((top, compared))
 }
 
+/// Compares the query with at most `max_scan` feature-hashed vectors read from
+/// SQLite. Returns the best `top_n` and the number of vectors compared.
 pub(super) fn scan_vector_candidates(
     conn: &rusqlite::Connection,
     query_vec: &[f32; EMBEDDING_DIM],
     folder_ids: Option<&[String]>,
     top_n: usize,
     max_scan: i64,
-) -> StoreResult<Vec<(i64, f32)>> {
+) -> StoreResult<(Vec<(i64, f32)>, i64)> {
     let mut sql = String::from(
         "SELECT kc.seq, kc.vector_blob
          FROM knowledge_chunks kc
@@ -475,6 +504,7 @@ pub(super) fn scan_vector_candidates(
 
     let mut top: Vec<(i64, f32)> = Vec::with_capacity(top_n.saturating_add(1));
     let mut min_kept = MIN_VECTOR_SIMILARITY;
+    let mut compared = 0;
 
     while let Some(row) = rows.next()? {
         let rowid: i64 = row.get(0)?;
@@ -484,6 +514,7 @@ pub(super) fn scan_vector_candidates(
             .map_err(|e| StoreError::corrupt("knowledge chunk vector_blob", e))?;
         let Some(blob) = blob else { continue };
         let sim = cosine_similarity_quantized(query_vec, blob);
+        compared += 1;
         if sim < min_kept {
             continue;
         }
@@ -499,7 +530,7 @@ pub(super) fn scan_vector_candidates(
 
     top.sort_by(|a, b| b.1.total_cmp(&a.1));
     top.truncate(top_n);
-    Ok(top)
+    Ok((top, compared))
 }
 
 pub(super) fn fetch_chunks_by_rowids(

@@ -176,6 +176,12 @@ const NOTICE_CAPACITY: usize = 256;
 /// Default interval between intermediate SQLite checkpoints while streaming.
 pub const DEFAULT_STREAM_PERSIST_INTERVAL: Duration = Duration::from_millis(500);
 
+/// How long the vectors of a knowledge folder stay in memory after the last search.
+const KNOWLEDGE_VECTOR_IDLE_TIME: Duration = Duration::from_mins(10);
+
+/// How often idle vectors are looked for while there are any in memory.
+const KNOWLEDGE_VECTOR_RELEASE_INTERVAL: Duration = Duration::from_mins(1);
+
 /// Default maximum number of consecutive MCP tool-calling rounds per turn.
 pub const DEFAULT_MAX_TOOL_ROUNDS: usize = 10;
 
@@ -894,10 +900,18 @@ struct EngineState {
     unsaved_knowledge_exclusions: Mutex<HashSet<(ConversationId, String)>>,
     /// Folders whose removal is queued or running. No conversation searches them.
     knowledge_folders_being_removed: Mutex<HashSet<String>>,
-    running_work: RunningWork,
-    /// Set once the MCP servers and other work for workspace windows have started. In
-    /// Quick Ask mode that happens only when such a window joins.
-    workspace_tasks_started: AtomicBool,
+    partial_knowledge_search_notices: PartialKnowledgeSearchNotices,
+    /// Whether the task that frees idle knowledge vectors is running.
+    knowledge_vector_release_scheduled: AtomicBool,
+}
+
+/// Which notices about searches that did not compare all passages were shown.
+#[derive(Debug, Default)]
+struct PartialKnowledgeSearchNotices {
+    /// The folders are larger than the memory for vectors.
+    over_limit: AtomicBool,
+    /// Other searches were using that memory.
+    memory_in_use: AtomicBool,
 }
 
 /// Background application engine wiring `shale-store`, `shale-providers`, and `shale-mcp`.
@@ -1029,8 +1043,8 @@ impl ShaleEngine {
             knowledge_override_emit_lock: tokio::sync::Mutex::new(()),
             unsaved_knowledge_exclusions: Mutex::new(HashSet::new()),
             knowledge_folders_being_removed: Mutex::new(HashSet::new()),
-            running_work: running_work.clone(),
-            workspace_tasks_started: AtomicBool::new(false),
+            partial_knowledge_search_notices: PartialKnowledgeSearchNotices::default(),
+            knowledge_vector_release_scheduled: AtomicBool::new(false),
         });
 
         // RSS sampler task: paused, with no timer armed, until a focused, visible window

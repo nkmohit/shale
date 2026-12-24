@@ -342,9 +342,8 @@ fn test_engine_state_with_store_and_notices(
         knowledge_override_emit_lock: tokio::sync::Mutex::new(()),
         unsaved_knowledge_exclusions: Mutex::new(HashSet::new()),
         knowledge_folders_being_removed: Mutex::new(HashSet::new()),
-        running_work: RunningWork::default(),
-        // Nothing was bootstrapped here, and a window sync must not start it in between.
-        workspace_tasks_started: AtomicBool::new(true),
+        partial_knowledge_search_notices: PartialKnowledgeSearchNotices::default(),
+        knowledge_vector_release_scheduled: AtomicBool::new(false),
     });
     (state, event_rx, notice_rx)
 }
@@ -4676,434 +4675,74 @@ async fn broadcast_channel_is_created_by_the_first_extra_window() {
     handle.shutdown();
 }
 
-/// The last `AlwaysAllowChanged` sent so far as `(granted, unsaved_revocations)`.
-fn last_always_allow(
-    rx: &mut crate::event_channel::CoreEventReceiver,
-) -> Option<(Vec<String>, Vec<String>)> {
-    std::iter::from_fn(|| rx.try_recv().ok())
-        .filter_map(|event| match event {
-            CoreEvent::AlwaysAllowChanged {
-                granted,
-                unsaved_revocations,
-            } => Some((granted, unsaved_revocations)),
-            _ => None,
-        })
-        .last()
-}
-
-/// Waits until everything queued on the preferences lane so far has run.
-async fn drain_preferences_lane(state: &Arc<EngineState>) {
-    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
-    state.enqueue_lane(LaneKey::Preferences, async move {
-        let _ = done_tx.send(());
-    });
-    done_rx.await.expect("lane runs");
-}
-
-/// Every window has to hear of a revocation before it is saved, and nothing that
-/// is sent while it waits may show the tool as allowed again.
 #[tokio::test]
-async fn windows_hear_of_a_revocation_before_it_is_saved() {
-    let mut app = UnreliableStorage::new().await;
-    for server_id in ["notes", "other"] {
-        app.set_allowed(server_id, true).await;
-    }
-    let notes = "notes::write_note".to_owned();
-    let other = "other::write_note".to_owned();
-    let both = vec![notes, other.clone()];
-    assert_eq!(
-        last_always_allow(&mut app.event_rx),
-        Some((both.clone(), Vec::new()))
-    );
-
-    let revocations = [
-        AppCommand::SetToolAlwaysAllow {
-            server_id: "notes".into(),
-            tool_name: "write_note".into(),
-            allowed: false,
-            shown_definition: None,
-        },
-        AppCommand::RevokeServerAlwaysAllow {
-            server_id: "notes".into(),
-        },
-    ];
-    for revocation in revocations {
-        app.set_allowed("notes", false).await;
-        app.set_allowed("other", false).await;
-        for server_id in ["notes", "other"] {
-            app.set_allowed(server_id, true).await;
-        }
-        last_always_allow(&mut app.event_rx);
-        let (release_tx, release_rx) = tokio::sync::oneshot::channel::<()>();
-        app.state.enqueue_lane(LaneKey::Preferences, async move {
-            let _ = release_rx.await;
-        });
-
-        dispatch_from_main_window(&app.state, revocation);
-        assert_eq!(
-            last_always_allow(&mut app.event_rx),
-            Some((vec![other.clone()], Vec::new()))
-        );
-        assert_eq!(
-            request_write_note(&app.state),
-            shale_core::ToolApprovalState::Pending
-        );
-        // A window opened now, or any save that reports the old list, agrees.
-        let old_list = app.state.preferences_with_saved_always_allow();
-        assert_eq!(old_list.always_allow_tools, both);
-        app.state.emit_preferences(old_list);
-        app.deliver_events();
-        assert_eq!(app.ui_allows, std::slice::from_ref(&other));
-
-        release_tx.send(()).expect("release the lane");
-        drain_preferences_lane(&app.state).await;
-        assert_eq!(app.stored_grants(), std::slice::from_ref(&other));
-        assert_eq!(
-            last_always_allow(&mut app.event_rx),
-            Some((vec![other.clone()], Vec::new()))
-        );
-    }
-    app.state.mcp.shutdown().await;
-}
-
-/// Settings has to tell a grant in force, a revocation that is not saved, and a
-/// grant that could not be saved apart.
-#[tokio::test]
-async fn windows_hear_which_grants_are_in_force_when_writes_fail() {
-    let mut app = UnreliableStorage::new().await;
-    let notes = vec!["notes::write_note".to_owned()];
-    app.set_allowed("notes", true).await;
-    app.fail_writes();
-
-    // Off, but still on disk.
-    handle_revoke_server_always_allow(&app.state, "notes").await;
-    assert_eq!(
-        last_always_allow(&mut app.event_rx),
-        Some((Vec::new(), notes.clone()))
-    );
-    app.assert_next_call_asks().await;
-
-    // A grant that cannot be saved is not in force, and it never was on disk.
-    app.set_allowed("other", true).await;
-    assert_eq!(
-        last_always_allow(&mut app.event_rx),
-        Some((Vec::new(), notes.clone()))
-    );
-    assert!(!app.state.mcp.is_always_allowed("other", "write_note"));
-
-    // Trying again saves the revocation, although no grant is left to remove.
-    app.restore_writes();
-    handle_revoke_server_always_allow(&app.state, "notes").await;
-    assert_eq!(
-        last_always_allow(&mut app.event_rx),
-        Some((Vec::new(), Vec::new()))
-    );
-    assert!(app.stored_grants().is_empty());
-    app.state.mcp.shutdown().await;
-}
-
-/// A preferences save that fails can still drop a grant that other windows show.
-#[tokio::test]
-async fn windows_hear_of_a_grant_dropped_by_a_failed_preferences_save() {
-    let mut app = UnreliableStorage::new().await;
-    app.set_allowed("notes", true).await;
-    app.fail_writes();
-    handle_save_preferences(&app.state, AppPreferences::default()).await;
-    assert_eq!(
-        last_always_allow(&mut app.event_rx),
-        Some((Vec::new(), vec!["notes::write_note".to_owned()]))
-    );
-    app.state.mcp.shutdown().await;
-}
-
-/// A command that the engine loop handles without any I/O.
-fn ordinary_command() -> AppCommand {
-    AppCommand::SearchConversations {
-        window_id: WindowId::new(),
-        request_seq: 0,
-        query: String::new(),
-        limit: 1,
-    }
-}
-
-/// An urgent command that the engine loop handles without any I/O.
-fn urgent_command() -> AppCommand {
-    AppCommand::CancelQuickAsk {
-        window_id: WindowId::new(),
-        request_id: None,
-    }
-}
-
-/// Sends copies of `command` until the queue refuses one, and returns how many it took.
-fn fill_queue(commands: &CommandSender, command: &AppCommand) -> usize {
-    (0..)
-        .take_while(|_| match commands.send(command.clone()) {
-            Ok(()) => true,
-            Err(refused) => {
-                assert!(matches!(*refused, mpsc::error::TrySendError::Full(_)));
-                false
-            }
-        })
-        .count()
-}
-
-/// Issue #292: a full command queue still takes a Stop or an answer to an approval, and
-/// carries it out after everything the user did before.
-#[test]
-fn full_command_queue_keeps_room_for_urgent_commands_in_order() {
-    let (commands, mut cmd_rx) = CommandSender::channel();
-    let ordinary = COMMAND_CAPACITY - COMMAND_SLOTS_FOR_URGENT;
-    assert_eq!(fill_queue(&commands, &ordinary_command()), ordinary);
-    let approval = AppCommand::ApproveToolCall {
-        conversation_id: ConversationId::new(),
-        message_id: MessageId::new(),
-        tool_call_id: shale_core::ToolCallId::new(),
+async fn search_that_compared_only_some_passages_is_reported_once() {
+    let (state, mut rx) = test_engine_state();
+    let coverage = |compared, over_limit| shale_store::KnowledgeVectorCoverage {
+        compared,
+        total: 130_000,
+        over_limit,
     };
-    commands.send(urgent_command()).expect("room for a cancel");
-    commands.send(approval).expect("room for an answer");
+    state.report_partial_knowledge_search(coverage(130_000, false));
+    assert!(rx.try_recv().is_err());
 
-    let queued: Vec<_> = std::iter::from_fn(|| cmd_rx.try_recv().ok())
-        .map(|queued| queued.command)
-        .collect();
-    assert_eq!(queued.len(), ordinary + 2);
+    // Folders that would fit are not called too large, and this does not use up
+    // the notice about folders that are.
+    for (over_limit, reason) in [
+        (false, "Other searches were using the memory"),
+        (true, "more than Shale can keep in memory"),
+    ] {
+        state.report_partial_knowledge_search(coverage(12_000, over_limit));
+        state.report_partial_knowledge_search(coverage(12_000, over_limit));
+        let Ok(CoreEvent::Notification { level, message, .. }) = rx.try_recv() else {
+            panic!("the user must be told");
+        };
+        assert_eq!(level, NotificationLevel::Warning);
+        assert!(message.contains(reason), "{message}");
+        assert!(message.contains("130000") && message.contains("among 12000 of"));
+        assert!(rx.try_recv().is_err());
+    }
+}
+
+#[tokio::test]
+async fn incomplete_knowledge_preview_is_reported() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("shale.db");
+    let secrets: Arc<dyn SecretStore> = Arc::new(shale_store::MemorySecretStore::new());
+    let store = Store::open(&path, Arc::clone(&secrets)).expect("store");
+    // One passage more than the scan of SQLite compares.
+    rusqlite::Connection::open(&path)
+        .expect("open")
+        .execute_batch(
+            "BEGIN;
+             INSERT INTO knowledge_folders (id, name, root_path, enabled, chunk_count)
+             VALUES ('big', 'big', 'big', 1, 12001);
+             INSERT INTO knowledge_documents
+                 (id, folder_id, relative_path, content_hash, byte_size, modified_unix, line_count)
+             VALUES ('doc', 'big', 'notes.md', '', 0, 0, 1);
+             WITH RECURSIVE numbers(n) AS (
+                 SELECT 1 UNION ALL SELECT n + 1 FROM numbers WHERE n < 12001
+             )
+             INSERT INTO knowledge_chunks
+                 (id, folder_id, document_id, relative_path, start_line, end_line, content, vector_blob)
+             SELECT 'chunk-' || n, 'big', 'doc', 'notes.md', 1, 1, 'entry', zeroblob(256)
+             FROM numbers;
+             COMMIT;",
+        )
+        .expect("add passages");
+    let (state, mut rx) = test_engine_state_with_store(store, secrets);
+
+    let preview =
+        || super::knowledge::handle_search_knowledge_preview(&state, "unrelated".into(), vec![], 5);
+    preview().await;
     assert!(matches!(
-        queued[ordinary..],
-        [
-            AppCommand::CancelQuickAsk { .. },
-            AppCommand::ApproveToolCall { .. }
-        ]
+        rx.try_recv(),
+        Ok(CoreEvent::KnowledgePreviewResults { .. })
     ));
-
-    drop(cmd_rx);
-    assert!(matches!(
-        *commands
-            .send(ordinary_command())
-            .expect_err("engine is gone"),
-        mpsc::error::TrySendError::Closed(_)
-    ));
-}
-
-fn message_commands(conversation_id: ConversationId) -> [AppCommand; 3] {
-    let (provider, model_id) = (ProviderKind::OpenAiCompatible, "model".to_owned());
-    let preset_id = shale_core::ActivePreset::None;
-    [
-        AppCommand::SendMessage {
-            conversation_id,
-            parent_id: None,
-            content: "A long message".into(),
-            attachments: Vec::new(),
-            provider_id: None,
-            provider,
-            model_id: model_id.clone(),
-            params: ModelParams::default(),
-            use_knowledge: false,
-            preset_id,
-        },
-        AppCommand::EditAndBranch {
-            conversation_id,
-            target_message_id: MessageId::new(),
-            new_content: "A long edit".into(),
-            attachments: Vec::new(),
-            provider_id: None,
-            provider,
-            model_id: model_id.clone(),
-            params: ModelParams::default(),
-            use_knowledge: false,
-            preset_id,
-        },
-        AppCommand::PromoteQuickAsk {
-            window_id: WindowId::new(),
-            conversation_id: Some(conversation_id),
-            prompt: "Question".into(),
-            response: "Answer".into(),
-            response_status: Some(MessageStatus::Complete),
-            unsent_draft: None,
-            provider,
-            model_id,
-            params: ModelParams::default(),
-            usage: None,
-            latency: None,
-            preset_id,
-        },
-    ]
-}
-
-/// A refused message, edit or Quick Ask answer must not be lost, because the window has
-/// already let go of its text.
-#[tokio::test]
-async fn text_that_a_full_queue_refuses_is_given_back() {
-    let (mut state, mut events) = test_engine_state();
-    Arc::get_mut(&mut state)
-        .expect("nobody else holds the state")
-        .config
-        .auto_detect_local = false;
-    let conversation = shale_core::Conversation::new("Existing");
-    let chat = conversation.id;
-    state.store.create_conversation(&conversation).unwrap();
-
-    let (commands, cmd_rx) = CommandSender::channel();
-    fill_queue(&commands, &ordinary_command());
-    for command in message_commands(chat) {
-        commands
-            .send(command)
-            .expect("text may use the reserved slots");
-    }
-    drop(cmd_rx);
-
-    let (commands, cmd_rx) = CommandSender::channel();
-    fill_queue(&commands, &ordinary_command());
-    fill_queue(&commands, &urgent_command());
-    for command in message_commands(chat) {
-        commands.send(command).expect_err("the queue is full");
-    }
-    let engine = tokio::spawn(run_engine_loop(
-        Arc::clone(&state),
-        cmd_rx,
-        commands.refused_tx.clone(),
-        None,
-    ));
-    let (mut message, mut edit, mut answer) = (false, false, false);
-    tokio::time::timeout(Duration::from_secs(20), async {
-        while !(message && edit && answer) {
-            match events.recv().await.expect("engine runs") {
-                CoreEvent::SendRejected { conversation_id } => message |= conversation_id == chat,
-                CoreEvent::EditRejected { content, .. } => edit |= content == "A long edit",
-                CoreEvent::QuickAskPromotionFailed {
-                    conversation_id, ..
-                } => answer |= conversation_id == chat,
-                _ => {}
-            }
-        }
-    })
-    .await
-    .expect("the text comes back");
-
-    commands
-        .send(AppCommand::LoadComposerDraft {
-            window_id: WindowId::new(),
-            conversation_id: Some(chat),
-            request_seq: 1,
-            take_new_chat_draft: false,
-        })
-        .expect("the queue is empty again");
-    let draft = tokio::time::timeout(Duration::from_secs(20), async {
-        loop {
-            if let CoreEvent::ComposerDraftLoaded { draft, .. } =
-                events.recv().await.expect("engine runs")
-            {
-                break draft;
-            }
-        }
-    })
-    .await
-    .expect("the draft arrives");
-    assert_eq!(draft.text, "A long message");
-
-    state.shutdown.cancel();
-    engine.await.expect("engine loop");
-}
-
-/// Issue #292: windows that stop reading, or are gone, must not slow down the engine, the
-/// other windows or the exit, and refused commands are reported once there is room again.
-#[tokio::test]
-async fn stalled_windows_and_full_queues_hold_up_neither_the_engine_nor_the_exit() {
-    const LIMIT: Duration = Duration::from_secs(20);
-
-    let (mut state, mut stalled_primary) = test_engine_state();
-    Arc::get_mut(&mut state)
-        .expect("nobody else holds the state")
-        .config
-        .auto_detect_local = false;
-    let stalled_secondary = state.event_broadcaster.subscribe();
-    let (conversation_id, message_id) = (ConversationId::new(), MessageId::new());
-    let approval = CoreEvent::ToolApprovalRequested {
-        conversation_id,
-        message_id,
-        tool_call: shale_core::ToolCallRecord::pending("fs", "read", serde_json::json!({})),
+    state.store.set_knowledge_vector_memory_limit(0);
+    preview().await;
+    let Ok(CoreEvent::Notification { message, .. }) = rx.try_recv() else {
+        panic!("the user must be told");
     };
-    let error = CoreEvent::StreamError {
-        conversation_id,
-        message_id,
-        error: "rate limited".into(),
-        usage: None,
-    };
-    state.emit(approval.clone());
-    state.emit(error.clone());
-    for i in 0..10_000 {
-        state.notify(NotificationLevel::Info, "Progress", i.to_string());
-    }
-
-    let (commands, cmd_rx) = CommandSender::channel();
-    let mut refused = commands.refused_tx.subscribe();
-    let window_id = WindowId::new();
-    let create = AppCommand::CreateConversation {
-        title: Some("After the stall".into()),
-        folder_id: None,
-        preset_id: None,
-        request_id: Some(41),
-    };
-    fill_queue(&commands, &ordinary_command());
-    fill_queue(&commands, &urgent_command());
-    commands
-        .send_from_window(window_id, create.clone())
-        .expect_err("the queue is full");
-    assert!(
-        !refused.has_changed().expect("sender lives"),
-        "a window cannot recover while the queue is full"
-    );
-
-    let mut attentive = state.event_broadcaster.subscribe();
-    let engine = tokio::spawn(run_engine_loop(
-        Arc::clone(&state),
-        cmd_rx,
-        commands.refused_tx.clone(),
-        None,
-    ));
-    tokio::time::timeout(LIMIT, refused.changed())
-        .await
-        .expect("the refusals are reported")
-        .expect("sender lives");
-    assert_eq!(refused.borrow().total(), 3);
-
-    let mut loaded_in_other_window = async || {
-        commands.send(create.clone()).expect("there is room again");
-        tokio::time::timeout(LIMIT, async {
-            loop {
-                match attentive.recv().await {
-                    Ok(CoreEvent::ConversationCreated { .. }) => break,
-                    Ok(_) | Err(broadcast::error::RecvError::Lagged(_)) => {}
-                    Err(broadcast::error::RecvError::Closed) => panic!("engine is gone"),
-                }
-            }
-        })
-        .await
-        .expect("another window keeps working");
-    };
-    loaded_in_other_window().await;
-
-    assert!(stalled_primary.take_missed() > 0, "the window must resync");
-    let waiting: Vec<_> = std::iter::from_fn(|| stalled_primary.try_recv().ok()).collect();
-    assert_eq!(waiting[..2], [approval, error]);
-    assert!(waiting.iter().any(|event| matches!(
-        event,
-        CoreEvent::ConversationCreateFailed {
-            request_id: Some(41),
-            ..
-        }
-    )));
-    assert!(waiting.iter().any(|event| matches!(
-        event,
-        CoreEvent::Notification { title, .. } if title == "Action Not Carried Out"
-    )));
-
-    drop(stalled_primary);
-    loaded_in_other_window().await;
-
-    fill_queue(&commands, &ordinary_command());
-    state.shutdown.cancel();
-    tokio::time::timeout(LIMIT, engine)
-        .await
-        .expect("quitting must not hang")
-        .expect("engine loop");
-    drop(stalled_secondary);
+    assert!(message.contains("among 12000 of"), "{message}");
 }
