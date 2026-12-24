@@ -7,16 +7,15 @@
 //! - `recover_interrupted_messages` uses the partial index
 //!   `idx_messages_in_progress` instead of scanning every row with `json_extract`.
 //! - `get_conversation_summary` fetches a single row by primary key.
-//! - `delete_conversation_returning_usage` returns deleted usage entries so the
-//!   engine can decrement cached cost summaries incrementally.
+//! - `delete_conversation` leaves the cost summary unchanged (issue #465).
 
 use std::sync::Arc;
 
 use chrono::{Duration, Utc};
 use rusqlite::{Connection, params};
 use shale_core::{
-    Conversation, ConversationId, CostPeriod, CostSummary, Message, MessageId, MessageStatus,
-    ProviderKind, TokenUsage, estimate_cost_for_model,
+    Conversation, ConversationId, CostPeriod, Message, MessageId, MessageStatus, ProviderKind,
+    TokenUsage,
 };
 use shale_store::{MemorySecretStore, Store, migrations};
 use tempfile::tempdir;
@@ -198,7 +197,7 @@ fn denormalized_summary_columns_stay_in_sync_across_mutations() {
 }
 
 #[test]
-fn delete_conversation_returning_usage_matches_sql_cost_summary_delta() {
+fn delete_conversation_keeps_its_spend_in_the_cost_summary() {
     let secrets = Arc::new(MemorySecretStore::new());
     let store = Store::open_in_memory(secrets).unwrap();
     let now = Utc::now();
@@ -247,30 +246,17 @@ fn delete_conversation_returning_usage_matches_sql_cost_summary_delta() {
     m_b.usage = Some(u_b);
     store.insert_message(&m_b).unwrap();
 
-    let mut cached: CostSummary = store
+    let before = store
         .compute_cost_summary_for_period(CostPeriod::Last30Days, now)
         .unwrap();
-    assert_eq!(cached.total_requests, 2);
+    assert_eq!(before.total_requests, 2);
+    assert!(before.total_cost_usd > 0.0);
 
-    let (deleted, removed) = store
-        .delete_conversation_returning_usage(conv_b.id)
-        .unwrap();
-    assert!(deleted);
-    assert_eq!(removed.len(), 1);
-    assert_eq!(removed[0].1, ProviderKind::Anthropic);
-    assert_eq!(removed[0].2, "claude-opus-4-7");
-    assert_eq!(removed[0].3, u_b);
+    assert!(store.delete_conversation(conv_b.id).unwrap());
+    assert!(!store.delete_conversation(conv_b.id).unwrap());
 
-    for (_, kind, model, usage) in &removed {
-        let cost = estimate_cost_for_model(*kind, model, usage);
-        cached.remove_entry(*kind, model, *usage, cost);
-    }
-
-    let fresh = store
+    let after = store
         .compute_cost_summary_for_period(CostPeriod::Last30Days, now)
         .unwrap();
-    assert_eq!(cached.total_requests, fresh.total_requests);
-    assert_eq!(cached.total_usage, fresh.total_usage);
-    assert!((cached.total_cost_usd - fresh.total_cost_usd).abs() < 1e-9);
-    assert_eq!(cached.by_model.len(), fresh.by_model.len());
+    assert_eq!(after, before);
 }

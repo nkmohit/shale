@@ -10,9 +10,10 @@ use gpui_kit::{
     Context, Focusable as _, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
     ParentElement as _, SharedString, Styled as _, Window, div, prelude::*, px,
 };
+use shale_core::MessageStatus;
 
 use crate::motion::render_streaming_caret;
-use crate::state::{AppMode, SettingsTab};
+use crate::state::{AppMode, QuickAskPaidAction, SettingsTab};
 use crate::theme::{
     ShalePalette, kbd_chip, platform_shortcut, provider_dot, shale_strata_mark,
     tabular_mono_features,
@@ -20,7 +21,17 @@ use crate::theme::{
 use crate::views::ShaleRootView;
 use crate::views::thread::{
     build_blockquote_style, build_markdown_style_with_typography, code_block_copy_actions,
+    format_tokens_per_sec, render_ended_early_notice,
 };
+
+/// Smallest size (width, height) of the standalone Quick Ask window. It fits the header, the
+/// missing-key banner, two rows of the model picker and the footer at every UI zoom.
+pub const STANDALONE_QUICK_ASK_MIN_SIZE: (f32, f32) = (520., 300.);
+
+/// Missing-key banner with its text on two lines, which is the most it can take.
+const MISSING_KEY_BANNER_H: f32 = 57.;
+/// Two model rows with the picker's own padding.
+const MODEL_PICKER_MIN_H: f32 = 80.;
 
 impl ShaleRootView {
     pub(crate) fn render_quick_ask_card(
@@ -41,6 +52,7 @@ impl ShaleRootView {
         let missing_key = self.state.is_quick_ask_provider_missing_key();
         let model_picker_open = qa.model_picker_open;
         let standalone = self.state.standalone_quick_ask;
+        let saving = self.standalone_save.is_some();
         let model_options = if model_picker_open {
             self.state.quick_ask_model_options()
         } else {
@@ -48,17 +60,62 @@ impl ShaleRootView {
         };
         let response_text = qa.response.clone();
         let error_text = qa.error.clone();
+        let ended_early = match &qa.response_status {
+            Some(MessageStatus::EndedEarly(reason)) => Some(render_ended_early_notice(
+                "quick-ask-ended-early".into(),
+                reason,
+                p,
+            )),
+            _ => None,
+        };
         let is_streaming = qa.is_streaming;
         let reduced_motion = self.is_reduced_motion(cx);
-        let show_answer_pane = has_response || is_streaming || error_text.is_some();
+        let show_answer_pane =
+            has_response || is_streaming || error_text.is_some() || ended_early.is_some();
         let is_focused = self
             .quick_ask_input
             .read(cx)
             .focus_handle(cx)
             .is_focused(window);
-        let latency_label = qa
-            .latency
-            .map(|l| format!("{}ms · {:.0} tok/s", l.ttft_ms, l.tokens_per_sec));
+        let latency_label = qa.latency.map(|l| {
+            let ttft = format!("{}ms", l.ttft_ms);
+            match format_tokens_per_sec(l.tokens_per_sec) {
+                Some(rate) => format!("{ttft} · {rate}"),
+                None => ttft,
+            }
+        });
+
+        let viewport = window.viewport_size();
+        let viewport_w: f32 = viewport.width.into();
+        let viewport_h: f32 = viewport.height.into();
+        let available_card_w = (viewport_w - 32.0).clamp(0.0, 680.0);
+        let available_card_h = if standalone {
+            (viewport_h - 32.0).max(94.0)
+        } else {
+            (viewport_h - 134.0).max(94.0)
+        };
+        let static_chrome_h = 56.0
+            + 36.0
+            + 2.0
+            + if missing_key {
+                MISSING_KEY_BANNER_H
+            } else {
+                0.0
+            };
+        let remaining_for_body = (available_card_h - static_chrome_h).max(0.0);
+        // The picker draws a 1px border above its list.
+        let picker_space = (remaining_for_body - 1.0).max(0.0);
+        let picker_max_h = if show_answer_pane {
+            (picker_space * 0.5)
+                .clamp(MODEL_PICKER_MIN_H, 200.0)
+                .min(picker_space)
+        } else {
+            picker_space.min(240.0)
+        };
+        let overlay_answer_max_h = (remaining_for_body
+            - if model_picker_open { picker_max_h } else { 0.0 })
+        .clamp(80.0, 420.0);
+        let compact_footer = available_card_w < 620.0;
 
         v_flex()
             .id("shale-quick-ask-card")
@@ -66,7 +123,9 @@ impl ShaleRootView {
             .aria_label("Quick Ask")
             .w_full()
             .max_w(px(680.))
-            .mx(px(16.))
+            .max_h_full()
+            .when(standalone && show_answer_pane, |el| el.h_full())
+            .when(!standalone, |el| el.mx(px(16.)))
             .rounded(px(12.))
             .bg(p.popover)
             .border_1()
@@ -78,7 +137,10 @@ impl ShaleRootView {
             .child(
                 // Large Spotlight input row (56px)
                 h_flex()
+                    .id("quick-ask-header")
+                    .test_support()
                     .h(px(56.))
+                    .flex_shrink_0()
                     .px(px(18.))
                     .gap(px(12.))
                     .items_center()
@@ -89,6 +151,9 @@ impl ShaleRootView {
                                 .id("quick-ask-input")
                                 .appearance(false)
                                 .large()
+                                // The window closes when the save is done, so text typed now
+                                // would be lost.
+                                .readonly(saving)
                                 .aria_label("Ask Shale"),
                         ),
                     )
@@ -155,6 +220,7 @@ impl ShaleRootView {
                         .test_support()
                         .aria_label(format!("{provider_label} has no API key configured"))
                         .w_full()
+                        .flex_shrink_0()
                         .px(px(18.))
                         .py(px(8.))
                         .gap(px(8.))
@@ -179,6 +245,7 @@ impl ShaleRootView {
                                         .flex_1()
                                         .min_w_0()
                                         .text_size(px(12.))
+                                        .line_clamp(2)
                                         .text_color(p.warning_on_tint)
                                         .child(format!(
                                             "{provider_label} has no API key configured. Switch models or add a key in Settings."
@@ -199,11 +266,37 @@ impl ShaleRootView {
                         }),
                 )
             })
+            .when_some(qa.pending_over_budget_confirm, |this, action| {
+                let confirm_label = match action {
+                    QuickAskPaidAction::Ask => "Ask anyway",
+                    QuickAskPaidAction::OpenInChat => "Open in chat anyway",
+                };
+                this.child(self.render_over_budget_banner(
+                    "quick-ask",
+                    confirm_label,
+                    None,
+                    Self::confirm_over_budget_quick_ask,
+                    p,
+                    cx,
+                ))
+            })
+            // A compact or retitle shortcut pressed over the card asks here, because the
+            // composer behind it is covered. It uses the chat's model, not the card's.
+            .when_some(self.state.active_pending_paid_command(), |this, held| {
+                this.child(self.render_over_budget_banner(
+                    "quick-ask-command",
+                    held.action.confirm_label(),
+                    held.billed_model_id.as_deref(),
+                    Self::confirm_paid_command,
+                    p,
+                    cx,
+                ))
+            })
             .when(model_picker_open, |this| {
                 let mut list = v_flex()
                     .id("quick-ask-model-picker-list")
                     .w_full()
-                    .max_h(px(240.))
+                    .max_h(px(picker_max_h))
                     .py(px(6.))
                     .overflow_y_scrollbar();
                 for (idx, opt) in model_options.into_iter().enumerate() {
@@ -306,6 +399,7 @@ impl ShaleRootView {
                         .test_support()
                         .aria_label("Quick Ask model picker")
                         .w_full()
+                        .flex_shrink_0()
                         .border_t_1()
                         .border_color(p.border_subtle)
                         .bg(p.surface)
@@ -316,8 +410,17 @@ impl ShaleRootView {
             .when(show_answer_pane, |this| {
                 this.child(
                     v_flex()
+                        .id("quick-ask-answer-pane")
+                        .test_support()
+                        .relative()
                         .w_full()
-                        .max_h(px(420.))
+                        .min_w_0()
+                        .when(standalone, |el| el.flex_1().min_h_0())
+                        .when(!standalone, |el| {
+                            el.flex_shrink(1.0)
+                                .min_h_0()
+                                .max_h(px(overlay_answer_max_h))
+                        })
                         .border_t_1()
                         .border_color(p.border_subtle)
                         .overflow_hidden()
@@ -325,7 +428,9 @@ impl ShaleRootView {
                             v_flex()
                                 .id("quick-ask-answer-scroll")
                                 .w_full()
-                                .max_h(px(420.))
+                                .min_w_0()
+                                .when(standalone, |el| el.size_full())
+                                .when(!standalone, |el| el.max_h(px(overlay_answer_max_h)))
                                 .px(px(18.))
                                 .py(px(14.))
                                 .gap(px(8.))
@@ -395,18 +500,26 @@ impl ShaleRootView {
                                 })
                                 .when(has_response, |el| {
                                     el.child(
-                                        TextView::markdown("quick-ask-md", response_text)
-                                            .style(build_markdown_style_with_typography(
-                                                p,
-                                                self.state.prose_size_px,
-                                                self.state.line_height,
-                                            ))
-                                            .blockquote_style(build_blockquote_style(p))
-                                            .selectable(true)
-                                            .stream_fade(is_streaming && !reduced_motion)
-                                            .code_block_actions(code_block_copy_actions),
+                                        div()
+                                            .id("quick-ask-answer-body")
+                                            .test_support()
+                                            .w_full()
+                                            .min_w_0()
+                                            .child(
+                                                TextView::markdown("quick-ask-md", response_text)
+                                                    .style(build_markdown_style_with_typography(
+                                                        p,
+                                                        self.state.prose_size_px,
+                                                        self.state.line_height,
+                                                    ))
+                                                    .blockquote_style(build_blockquote_style(p))
+                                                    .selectable(true)
+                                                    .stream_fade(is_streaming && !reduced_motion)
+                                                    .code_block_actions(code_block_copy_actions),
+                                            ),
                                     )
                                 })
+                                .children(ended_early)
                                 .when(is_streaming && !has_response, |el| {
                                     el.child(
                                         div()
@@ -430,18 +543,21 @@ impl ShaleRootView {
             .child(
                 // Footer strip (36px)
                 h_flex()
+                    .id("quick-ask-footer")
+                    .test_support()
                     .h(px(36.))
-                    .px(px(14.))
+                    .flex_shrink_0()
+                    .px(px(if compact_footer { 10. } else { 14. }))
                     .bg(p.surface)
                     .border_t_1()
                     .border_color(p.border_subtle)
                     .items_center()
                     .justify_between()
-                    .gap(px(8.))
+                    .gap(px(if compact_footer { 6. } else { 8. }))
                     .overflow_hidden()
                     .child(
                         h_flex()
-                            .gap(px(8.))
+                            .gap(px(if compact_footer { 6. } else { 8. }))
                             .items_center()
                             .min_w_0()
                             .overflow_hidden()
@@ -471,48 +587,66 @@ impl ShaleRootView {
                                     )
                                     .into_any_element()
                             })
-                            .child(
-                                h_flex()
-                                    .gap(px(4.))
-                                    .items_center()
-                                    .flex_shrink_0()
-                                    .child(kbd_chip("Esc", cx))
-                                    .child(
-                                        div()
-                                            .text_size(px(11.))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(p.muted_foreground)
-                                            .whitespace_nowrap()
-                                            .child("Dismiss"),
-                                    ),
-                            )
+                            .when(!compact_footer, |row| {
+                                row.child(
+                                    h_flex()
+                                        .gap(px(4.))
+                                        .items_center()
+                                        .flex_shrink_0()
+                                        .child(kbd_chip("Esc", cx))
+                                        .child(
+                                            div()
+                                                .text_size(px(11.))
+                                                .font_weight(FontWeight::MEDIUM)
+                                                .text_color(p.muted_foreground)
+                                                .whitespace_nowrap()
+                                                .child("Dismiss"),
+                                        ),
+                                )
+                            })
                             .child(
                                 Button::new("quick-ask-promote")
                                     .ghost()
                                     .xsmall()
                                     .icon(IconName::ExternalLink)
-                                    .label("Open in full chat")
+                                    .label(if saving {
+                                        "Saving…"
+                                    } else {
+                                        "Open in full chat"
+                                    })
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         this.promote_quick_ask(window, cx);
                                     })),
                             )
-                            .child(kbd_chip(platform_shortcut("⌘↵", "Ctrl+↵"), cx))
-                            .child(
-                                Button::new("quick-ask-arena")
-                                    .ghost()
-                                    .xsmall()
-                                    .icon(IconName::LayoutDashboard)
-                                    .label("Open in Arena")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.open_quick_ask_in_arena(window, cx);
-                                    })),
-                            )
-                            .child(kbd_chip(platform_shortcut("⌘⇧A", "Ctrl+Shift+A"), cx)),
+                            .when(!compact_footer, |row| {
+                                row.child(kbd_chip(platform_shortcut("⌘↵", "Ctrl+↵"), cx))
+                            })
+                            // The standalone window only ever draws this card, so opening Arena
+                            // there would discard the answer and show nothing in its place.
+                            .when(!standalone, |row| {
+                                row.child(
+                                    Button::new("quick-ask-arena")
+                                        .ghost()
+                                        .xsmall()
+                                        .icon(IconName::LayoutDashboard)
+                                        .label("Open in Arena")
+                                        .on_click(cx.listener(|this, _, window, cx| {
+                                            this.open_quick_ask_in_arena(window, cx);
+                                        })),
+                                )
+                                .when(!compact_footer, |row| {
+                                    row.child(kbd_chip(
+                                        platform_shortcut("⌘⇧A", "Ctrl+Shift+A"),
+                                        cx,
+                                    ))
+                                })
+                            }),
                     )
                     .child(if is_local {
                         h_flex()
                             .gap(px(5.))
                             .items_center()
+                            .min_w_0()
                             .flex_shrink_0()
                             .child(Icon::new(IconName::Cpu).xsmall().text_color(p.success))
                             .child(
@@ -521,7 +655,8 @@ impl ShaleRootView {
                                     .font_weight(FontWeight::MEDIUM)
                                     .font_family(mono)
                                     .text_color(p.muted_foreground)
-                                    .whitespace_nowrap()
+                                    .max_w(px(if compact_footer { 96. } else { 140. }))
+                                    .truncate()
                                     .child(format!("Local · {provider_label}")),
                             )
                             .into_any_element()
@@ -531,7 +666,8 @@ impl ShaleRootView {
                             .font_weight(FontWeight::MEDIUM)
                             .font_family(mono)
                             .text_color(p.tertiary)
-                            .whitespace_nowrap()
+                            .max_w(px(if compact_footer { 96. } else { 140. }))
+                            .truncate()
                             .flex_shrink_0()
                             .child(provider_label)
                             .into_any_element()
@@ -556,6 +692,8 @@ impl ShaleRootView {
             .justify_center()
             .items_start()
             .pt(px(110.))
+            .pb(px(24.))
+            .overflow_hidden()
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, _, window, cx| {

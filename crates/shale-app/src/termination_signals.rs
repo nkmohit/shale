@@ -482,6 +482,7 @@ mod tests {
         send.send(AppCommand::SaveProviderConfig { config: provider })
             .expect("save provider");
         send.send(AppCommand::CreateConversation {
+            request_id: None,
             title: Some("Signal test".into()),
             folder_id: None,
             preset_id: None,
@@ -500,7 +501,7 @@ mod tests {
                         .iter()
                         .any(|p| p.kind == ProviderKind::OpenAiCompatible && p.enabled);
                 }
-                CoreEvent::ConversationLoaded { tree } => {
+                CoreEvent::ConversationCreated { tree, .. } => {
                     conversation = Some(tree.conversation().id);
                 }
                 CoreEvent::StreamDelta {

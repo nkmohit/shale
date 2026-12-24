@@ -6,14 +6,48 @@
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use shale_core::NotificationLevel;
 use shale_core::mcp::McpServerStatus;
+use shale_core::{NotificationLevel, SecretStore, late_keychain_note};
 use shale_store::secrets::{DeferredSecretStore, LateProbeReport};
 
 use super::mcp::reconcile_saved_always_allow;
 use super::scheduler::LaneKey;
 use super::{EngineHandle, EngineState};
 use crate::cli::secret_store_status_event;
+
+/// Why a saved secret is held in memory only, as [`SecretStore::is_session_only`]
+/// reports it.
+#[derive(Clone, Copy)]
+pub(super) enum SessionOnly {
+    /// The OS keychain is not in use. It may still answer late.
+    KeychainUnavailable,
+    /// The keychain is in use, but the user declined to create a keyring.
+    KeyringDeclined,
+}
+
+impl SessionOnly {
+    pub(super) fn cause(secrets: &dyn SecretStore) -> Self {
+        // A transaction is offered only while the keychain is not in use.
+        if secrets.begin_transaction().is_some() {
+            Self::KeychainUnavailable
+        } else {
+            Self::KeyringDeclined
+        }
+    }
+
+    /// Ends the message about the saved secret.
+    pub(super) fn notice(self) -> &'static str {
+        match self {
+            Self::KeychainUnavailable => concat!(
+                "OS keychain is unavailable: secrets entered this session are held in volatile memory only and will be lost on restart. ",
+                late_keychain_note!()
+            ),
+            Self::KeyringDeclined => {
+                "The new secret is kept in memory for this session only and lost on restart, because no default keyring was created. Save again to create one."
+            }
+        }
+    }
+}
 
 impl EngineHandle {
     /// Makes the engine react when the keychain probe behind `secrets` answers

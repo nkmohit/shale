@@ -6,7 +6,7 @@ use shale_core::{
     PresetId, ProviderId, ProviderKind, SearchIndexStatus,
 };
 use shale_providers::detect_local_servers;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio_util::sync::CancellationToken;
 
 use super::conversations::handle_select_conversation;
@@ -100,6 +100,8 @@ pub(super) fn spawn_bootstrap(
     let mut tasks = Vec::new();
     let (convs_ready_tx, convs_ready_rx) = watch::channel(false);
     let (initial_models_ready_tx, initial_models_ready_rx) = watch::channel(false);
+    let (themes_ready_tx, themes_ready_rx) = watch::channel(false);
+    let (loaded_themes_tx, loaded_themes_rx) = oneshot::channel();
     let initial_selection_seq = state.current_selection_seq();
 
     // 1. Recover interrupted rows from any prior crash (bounded to `startup_max_seq` so
@@ -186,9 +188,10 @@ pub(super) fn spawn_bootstrap(
     }
 
     // 2. Load and emit persisted user preferences (`ui.preferences.v1`) on the Preferences lane.
+    // They wait for the imported themes (step 3), because they may name one as active.
     {
         let pref_state = Arc::clone(state);
-        let mut ready_rx = convs_ready_rx.clone();
+        let mut ready_rx = themes_ready_rx;
         state.enqueue_lane(LaneKey::Preferences, async move {
             if !wait_for_bootstrap_signal(&mut ready_rx, &pref_state.shutdown).await {
                 return;
@@ -271,30 +274,19 @@ pub(super) fn spawn_bootstrap(
             if !wait_for_bootstrap_signal(&mut ready_rx, &theme_state.shutdown).await {
                 return;
             }
-            let store = Arc::clone(&theme_state.store);
-            match tokio::task::spawn_blocking(move || {
-                store.get_setting_json::<Vec<shale_core::ShaleThemeTokens>>(
-                    IMPORTED_THEMES_SETTING_KEY,
-                )
-            })
-            .await
-            {
-                Ok(Ok(Some(themes))) if !themes.is_empty() => {
-                    theme_state.emit(CoreEvent::ThemesImported { themes });
-                }
-                Ok(Ok(_)) => {}
-                Ok(Err(err)) => {
-                    tracing::warn!(
-                        error = %err,
-                        "failed to load persisted Zed themes during bootstrap"
-                    );
-                }
-                Err(err) => {
-                    tracing::error!(
-                        error = %err,
-                        "blocking task panicked while loading persisted Zed themes"
-                    );
-                }
+            let themes = super::themes::load_imported_themes(&theme_state).await;
+            let _ = themes_ready_tx.send(true);
+            let _ = loaded_themes_tx.send(themes);
+        });
+    }
+
+    {
+        // Queued behind the preferences load from step 2, so the cached preferences are final.
+        let check_state = Arc::clone(state);
+        state.enqueue_lane(LaneKey::Preferences, async move {
+            if let Ok(themes) = loaded_themes_rx.await {
+                let preferences = check_state.current_preferences();
+                super::themes::warn_if_active_theme_missing(&check_state, &preferences, &themes);
             }
         });
     }
@@ -592,11 +584,10 @@ pub(super) fn dispatch_sync_window_state(state: &Arc<EngineState>) {
                 .ok()
                 .flatten()
                 .and_then(|raw| raw.parse::<PresetId>().ok());
-            let themes = store
-                .get_setting_json::<Vec<shale_core::ShaleThemeTokens>>(IMPORTED_THEMES_SETTING_KEY)
-                .ok()
-                .flatten()
-                .unwrap_or_default();
+            let themes = super::themes::read_imported_themes(&store).unwrap_or_else(|err| {
+                tracing::warn!(error = %err, "failed to load imported themes for a new window");
+                Vec::new()
+            });
             (
                 conversations,
                 folders,
@@ -621,14 +612,15 @@ pub(super) fn dispatch_sync_window_state(state: &Arc<EngineState>) {
                 conversations,
                 folders,
             });
+            // Themes go first: the preferences may name an imported theme as active.
+            if !themes.is_empty() {
+                s.emit(CoreEvent::ThemesImported { themes });
+            }
             s.emit(CoreEvent::PreferencesLoaded { preferences });
             s.emit(CoreEvent::PresetsUpdated {
                 presets,
                 active_preset_id,
             });
-            if !themes.is_empty() {
-                s.emit(CoreEvent::ThemesImported { themes });
-            }
         }
         if s.shutdown.is_cancelled() {
             return;

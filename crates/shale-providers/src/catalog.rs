@@ -3,6 +3,7 @@
 use shale_core::provider::{
     ModelInfo, ModelPricing, ProviderKind, builtin_model_catalog, default_model_pricing,
 };
+use shale_core::vision::vision_support_by_name;
 
 use crate::convert::bare_model;
 
@@ -11,20 +12,13 @@ use crate::convert::bare_model;
 pub(crate) struct ModelMeta {
     pub context_window: u32,
     pub max_output_tokens: u32,
-    pub vision: bool,
     pub reasoning: bool,
 }
 
-const fn meta(
-    context_window: u32,
-    max_output_tokens: u32,
-    vision: bool,
-    reasoning: bool,
-) -> ModelMeta {
+const fn meta(context_window: u32, max_output_tokens: u32, reasoning: bool) -> ModelMeta {
     ModelMeta {
         context_window,
         max_output_tokens,
-        vision,
         reasoning,
     }
 }
@@ -44,24 +38,24 @@ pub fn is_openai_reasoning_model(id: &str) -> bool {
 pub(crate) fn openai_meta(id: &str) -> ModelMeta {
     let id = bare_model(id);
     let table: &[(&str, ModelMeta)] = &[
-        ("gpt-6", meta(1_050_000, 128_000, true, true)),
+        ("gpt-6", meta(1_050_000, 128_000, true)),
         // Limits checked 2026-12-23 on https://developers.openai.com/api/docs/models/<id>.
-        ("gpt-5.6", meta(1_050_000, 128_000, true, true)),
-        ("gpt-5.5", meta(1_050_000, 128_000, true, true)),
-        ("gpt-5.4-mini", meta(400_000, 128_000, true, true)),
-        ("gpt-5.4-nano", meta(400_000, 128_000, true, true)),
-        ("gpt-5.4", meta(1_050_000, 128_000, true, true)),
-        ("gpt-5", meta(400_000, 128_000, true, true)),
-        ("gpt-4.1", meta(1_047_576, 32_768, true, false)),
-        ("gpt-4o", meta(128_000, 16_384, true, false)),
-        ("chatgpt-4o", meta(128_000, 16_384, true, false)),
-        ("gpt-4-turbo", meta(128_000, 4_096, true, false)),
-        ("gpt-4", meta(8_192, 8_192, false, false)),
-        ("gpt-3.5", meta(16_385, 4_096, false, false)),
-        ("o1-mini", meta(128_000, 65_536, false, true)),
-        ("o1", meta(200_000, 100_000, true, true)),
-        ("o3", meta(200_000, 100_000, true, true)),
-        ("o4", meta(200_000, 100_000, true, true)),
+        ("gpt-5.6", meta(1_050_000, 128_000, true)),
+        ("gpt-5.5", meta(1_050_000, 128_000, true)),
+        ("gpt-5.4-mini", meta(400_000, 128_000, true)),
+        ("gpt-5.4-nano", meta(400_000, 128_000, true)),
+        ("gpt-5.4", meta(1_050_000, 128_000, true)),
+        ("gpt-5", meta(400_000, 128_000, true)),
+        ("gpt-4.1", meta(1_047_576, 32_768, false)),
+        ("gpt-4o", meta(128_000, 16_384, false)),
+        ("chatgpt-4o", meta(128_000, 16_384, false)),
+        ("gpt-4-turbo", meta(128_000, 4_096, false)),
+        ("gpt-4", meta(8_192, 8_192, false)),
+        ("gpt-3.5", meta(16_385, 4_096, false)),
+        ("o1-mini", meta(128_000, 65_536, true)),
+        ("o1", meta(200_000, 100_000, true)),
+        ("o3", meta(200_000, 100_000, true)),
+        ("o4", meta(200_000, 100_000, true)),
     ];
     for (prefix, m) in table {
         if id.starts_with(prefix) {
@@ -70,7 +64,7 @@ pub(crate) fn openai_meta(id: &str) -> ModelMeta {
     }
     let reasoning = is_openai_reasoning_model(&id);
     let max_out = if reasoning { 65_536 } else { 16_384 };
-    meta(128_000, max_out, false, reasoning)
+    meta(128_000, max_out, reasoning)
 }
 
 /// Keeps OpenAI model ids supported by `/v1/chat/completions`.
@@ -242,7 +236,7 @@ fn never_omits_open_think(bare: &str) -> bool {
 }
 
 /// Infers metadata for OpenAI-compatible models (Together, Groq, DeepSeek,
-/// Mistral, vLLM, etc.), including non-OpenAI reasoning and vision families.
+/// Mistral, vLLM, etc.), including non-OpenAI reasoning families.
 pub(crate) fn compat_meta(id: &str) -> ModelMeta {
     let bare = bare_model(id);
     let known_openai = bare.starts_with("gpt-")
@@ -251,31 +245,6 @@ pub(crate) fn compat_meta(id: &str) -> ModelMeta {
     if known_openai {
         return openai_meta(&bare);
     }
-
-    let vision = [
-        "vision",
-        "pixtral",
-        "-vl",
-        "vl-",
-        "llava",
-        "gemma3",
-        "gemma-3",
-        "minicpm-v",
-        "moondream",
-        "llama-4",
-    ]
-    .iter()
-    .any(|k| bare.contains(k))
-        || bare.starts_with("claude-3")
-        || bare.starts_with("claude-4")
-        || bare.starts_with("claude-fable")
-        || bare.starts_with("claude-sonnet-4")
-        || bare.starts_with("claude-sonnet-5")
-        || bare.starts_with("claude-opus-4")
-        || bare.starts_with("claude-opus-5")
-        || bare.starts_with("claude-haiku-4")
-        || bare.starts_with("claude-haiku-5")
-        || bare.starts_with("gemini-");
 
     let reasoning = emits_inline_think(&bare)
         || ["magistral", "gpt-oss", "grok-3-mini"]
@@ -288,15 +257,14 @@ pub(crate) fn compat_meta(id: &str) -> ModelMeta {
         return meta(
             anthropic_context_window(&bare),
             anthropic_max_output(&bare),
-            vision,
             reasoning,
         );
     }
     if bare.starts_with("gemini-") {
-        return meta(1_048_576, gemini_max_output(&bare), vision, reasoning);
+        return meta(1_048_576, gemini_max_output(&bare), reasoning);
     }
 
-    meta(128_000, 16_384, vision, reasoning)
+    meta(128_000, 16_384, reasoning)
 }
 
 /// Extended thinking wire protocol supported by an Anthropic model family.
@@ -523,7 +491,7 @@ pub(crate) fn anthropic_model(id: &str, display_name: &str) -> ModelInfo {
         },
         context_window: anthropic_context_window(id),
         max_output_tokens: anthropic_max_output(id),
-        supports_vision: true,
+        supports_vision: Some(true),
         supports_tools: true,
         supports_reasoning: anthropic_supports_thinking(id),
         pricing: default_model_pricing(id),
@@ -596,18 +564,6 @@ pub fn gemini_fallback_catalog() -> Vec<ModelInfo> {
 /// Heuristic capabilities for local (Ollama / LM Studio) model names.
 pub(crate) fn local_model(kind: ProviderKind, id: &str, context_window: Option<u32>) -> ModelInfo {
     let lower = id.to_ascii_lowercase();
-    let vision = [
-        "llava",
-        "vision",
-        "-vl",
-        "vl-",
-        "gemma3",
-        "minicpm-v",
-        "moondream",
-        "pixtral",
-    ]
-    .iter()
-    .any(|k| lower.contains(k));
     let reasoning = [
         "deepseek-r1",
         "qwq",
@@ -625,7 +581,7 @@ pub(crate) fn local_model(kind: ProviderKind, id: &str, context_window: Option<u
         display_name: id.to_owned(),
         context_window: context_window.unwrap_or(8_192),
         max_output_tokens: 4_096,
-        supports_vision: vision,
+        supports_vision: vision_support_by_name(kind, id),
         supports_tools: true,
         supports_reasoning: reasoning,
         pricing: Some(ModelPricing::free()),
