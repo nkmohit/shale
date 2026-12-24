@@ -60,10 +60,11 @@ pub use integrity::{
 pub use knowledge::{
     BroadRoot, CitedContext, CitedPassage, EMBEDDING_DIM, EmbedError, ExternalText, IndexControl,
     IndexStats, KnowledgeEmbedder, KnowledgeFolder, KnowledgeFolderPreview, KnowledgeRetrievalMode,
-    KnowledgeSearchResult, LineChunk, MAX_INDEXABLE_FILE_BYTES, broad_root, chunk_document,
-    cosine_similarity_f32_le, cosine_similarity_quantized, embed_text, encode_semantic_vector,
-    extract_pdf_text, format_cited_context, format_external_prompt, format_external_resource,
-    normalize_f32_vector, preview_knowledge_folder, quantize_embedding, resolve_knowledge_root,
+    KnowledgeSearchResult, LineChunk, MAX_INDEXABLE_FILE_BYTES, PdfText, PdfTextError, broad_root,
+    chunk_document, cosine_similarity_f32_le, cosine_similarity_quantized, embed_text,
+    encode_semantic_vector, extract_pdf_text, format_cited_context, format_external_prompt,
+    format_external_resource, normalize_f32_vector, preview_knowledge_folder, quantize_embedding,
+    read_pdf_text, resolve_knowledge_root,
 };
 pub use relocate::{
     DefaultDatabase, DefaultDatabaseStatus, PreparedDatabase, is_windows_network_path,

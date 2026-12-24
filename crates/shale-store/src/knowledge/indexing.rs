@@ -28,8 +28,16 @@ use super::ingestion::{
 use super::security::redact_secrets;
 use super::{
     IndexControl, IndexStats, KnowledgeEmbedder, MAX_INDEXABLE_FILE_BYTES, MAX_INDEXABLE_FILES,
-    WRITE_BATCH_CHUNKS, WRITE_BATCH_DOCS, elapsed_ms, extract_pdf_text,
+    WRITE_BATCH_CHUNKS, WRITE_BATCH_DOCS, elapsed_ms,
 };
+use crate::pdf::{PdfTextError, read_pdf_text};
+
+/// Marks the stored content hash of a PDF with the extractor that read it.
+///
+/// Unchanged files are otherwise never read again, so an index built before fonts
+/// were decoded would keep its garbled text. Change this whenever PDF extraction
+/// changes enough that existing indexes should be rebuilt.
+const PDF_HASH_PREFIX: &str = "pdf2-";
 
 impl Store {
     /// Incrementally indexes all eligible files under a registered knowledge folder
@@ -463,6 +471,7 @@ impl Store {
         let mut chunks_written: usize = 0;
         let mut files_unchanged: usize = 0;
         let mut files_beyond_limit: usize = 0;
+        let mut pdfs_unreadable: usize = 0;
         let mut doubtful_files: Vec<String> = Vec::new();
         let mut embed_run = EmbedRun::default();
         let mut semantic_chunks_embedded: usize = 0;
@@ -504,6 +513,7 @@ impl Store {
             // unless the embedder already failed during this run (circuit breaker).
             if let Some(prev) = existing_docs.get(&rel_path)
                 && (prev.has_matching_semantic || embed_run.endpoint_unavailable())
+                && (!file.is_pdf || prev.content_hash.starts_with(PDF_HASH_PREFIX))
                 && let Some((byte_size, modified_unix)) = stat_file_safely_within_root(
                     &canonical_root,
                     &file.path,
@@ -552,7 +562,10 @@ impl Store {
 
             // Compute content hash before text decoding/PDF parsing so unchanged files
             // inside the same-second window or with touched mtime skip parsing.
-            let content_hash = content_hash_hex(&bytes);
+            let mut content_hash = content_hash_hex(&bytes);
+            if file.is_pdf {
+                content_hash.insert_str(0, PDF_HASH_PREFIX);
+            }
             if let Some(prev) = existing_docs.get(&rel_path)
                 && (prev.has_matching_semantic || embed_run.endpoint_unavailable())
                 && prev.content_hash == content_hash
@@ -574,9 +587,32 @@ impl Store {
             }
 
             let extracted = if file.is_pdf {
-                extract_pdf_text(&bytes)
-                    .map(|text| (text, None))
-                    .ok_or(KnowledgeSkipReason::ExtractFailed)
+                match read_pdf_text(&bytes) {
+                    Ok(pdf) => {
+                        if pdf.is_incomplete {
+                            pdfs_unreadable += 1;
+                            tracing::warn!(
+                                file = %rel_path,
+                                undecodable_chars = pdf.undecodable_chars,
+                                exceeds_limits = pdf.exceeds_limits,
+                                "PDF text indexed only in part"
+                            );
+                        }
+                        Ok((pdf.text, None))
+                    }
+                    Err(err) => {
+                        if matches!(
+                            err,
+                            PdfTextError::Encrypted
+                                | PdfTextError::UndecodableFonts
+                                | PdfTextError::TooLarge
+                        ) {
+                            pdfs_unreadable += 1;
+                            tracing::warn!(file = %rel_path, error = %err, "PDF not indexed");
+                        }
+                        Err(KnowledgeSkipReason::ExtractFailed)
+                    }
+                }
             } else {
                 extract_plain_text(&bytes).map(|decoded| (decoded.text, decoded.doubt))
             };
@@ -701,6 +737,7 @@ impl Store {
                 files_unchanged,
                 skipped_files,
                 doubtful_files,
+                pdfs_unreadable,
                 truncated: scan_incomplete || files_beyond_limit > 0,
                 eligible_files: seen_paths.len() + files_beyond_limit,
                 scan_incomplete,
@@ -903,6 +940,7 @@ impl Store {
             files_unchanged,
             skipped_files,
             doubtful_files,
+            pdfs_unreadable,
             truncated: report.truncated,
             eligible_files: report.eligible_files,
             scan_incomplete,
