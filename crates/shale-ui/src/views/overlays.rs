@@ -1090,6 +1090,9 @@ impl ShaleRootView {
                 // only runs what is on screen.
                 if !self.selected_palette_row_is_visible() {
                     self.palette_scrolled_to = None;
+                    // One press can arrive here twice, as a key event and as `PressEnter` from the
+                    // search field.
+                    ApprovalKeyGuard::update(cx, ApprovalKeyGuard::use_up_press);
                     cx.notify();
                     return;
                 }

@@ -176,6 +176,12 @@ impl ApprovalKeyGuard {
         self.press_is_held
     }
 
+    /// Treats the rest of the key press being handled like a held key, because the press has done
+    /// its work.
+    pub(super) fn use_up_press(&mut self) {
+        self.press_is_held = true;
+    }
+
     /// Records that the current press of Enter ran a Command Palette entry.
     pub(super) fn enter_ran_palette_entry(&mut self) {
         self.enter_ran_palette_entry = true;
