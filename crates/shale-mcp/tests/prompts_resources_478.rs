@@ -3,6 +3,7 @@
 mod support;
 
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -451,4 +452,64 @@ async fn completions_follow_capability_and_protocol_version() {
         .unwrap();
     assert!(values.is_empty());
     assert!(transport.calls_to("completion/complete").is_empty());
+}
+
+/// A server that was redeployed answers with `404` until a new session is started.
+#[tokio::test]
+async fn replaced_session_lists_prompts_again() {
+    let expired = AtomicBool::new(false);
+    let redeployed = AtomicBool::new(false);
+    let (client, _transport, _events) = connect(
+        "2025-06-18",
+        json!({"prompts": {}}),
+        move |method, _| match method {
+            "prompts/list" if redeployed.load(Ordering::SeqCst) => {
+                Ok(json!({"prompts": [{"name": "new"}]}))
+            }
+            "prompts/list" => Ok(json!({"prompts": [{"name": "old"}]})),
+            "prompts/get" if !expired.swap(true, Ordering::SeqCst) => {
+                redeployed.store(true, Ordering::SeqCst);
+                Err(McpError::SessionExpired)
+            }
+            "prompts/get" => Ok(json!({"messages": []})),
+            _ => Err(method_not_found()),
+        },
+    )
+    .await;
+    wait_for(&client, |c| c.prompts.iter().any(|p| p.name == "old")).await;
+
+    client
+        .get_prompt("old", &BTreeMap::new(), Duration::from_secs(5))
+        .await
+        .expect("answered in the new session");
+    wait_for(&client, |c| c.prompts.iter().any(|p| p.name == "new")).await;
+}
+
+#[tokio::test]
+async fn lists_that_always_end_the_session_are_not_repeated_without_end() {
+    let (client, transport, _events) = connect(
+        "2025-06-18",
+        json!({"prompts": {}, "resources": {}}),
+        |method, _| match method {
+            "prompts/list" | "resources/list" | "resources/templates/list" => {
+                Err(McpError::SessionExpired)
+            }
+            "prompts/get" => Ok(json!({"messages": []})),
+            _ => Err(method_not_found()),
+        },
+    )
+    .await;
+    let lists = || {
+        let calls = transport.calls.lock().unwrap();
+        calls.iter().filter(|(m, _)| m.ends_with("/list")).count()
+    };
+    assert!(eventually(Duration::from_secs(5), || lists() >= 3).await);
+    client
+        .get_prompt("any", &BTreeMap::new(), Duration::from_secs(5))
+        .await
+        .expect("prompts/get works");
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    let settled = lists();
+    tokio::time::sleep(Duration::from_millis(600)).await;
+    assert_eq!(lists(), settled);
 }

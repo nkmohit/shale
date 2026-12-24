@@ -119,11 +119,7 @@ fn health_for_error(err: &McpError) -> CallHealth {
     match err {
         // The server answered; it just rejected the request.
         McpError::Rpc { .. } => CallHealth::Healthy,
-        McpError::Closed(_)
-        | McpError::Unauthorized
-        | McpError::UnsupportedVersion(_)
-        | McpError::SessionExpired => CallHealth::FatalFailure(err.to_string()),
-        _ => CallHealth::TransientFailure(err.to_string()),
+        _ => CallHealth::of_error(err),
     }
 }
 
