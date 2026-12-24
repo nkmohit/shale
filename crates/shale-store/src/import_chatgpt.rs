@@ -50,7 +50,7 @@ use crate::embedded_document::{
     render_document, render_partial_edit,
 };
 use crate::error::{StoreError, StoreResult};
-use crate::importers::common::truncate_title;
+use crate::importers::common::{MAX_MODEL_NAME_BYTES, truncate_title};
 use crate::importers::quoted_title;
 use crate::repo::{conversation_exists_tx, insert_conversation_tx, insert_message_tx};
 
@@ -118,10 +118,6 @@ pub const MAX_CONVERSATION_TEXT_BYTES: usize = 32 * 1024 * 1024;
 /// Maximum bytes of one conversation as written in the file. Escapes such as `\u4e2d`
 /// make the file larger than the text, so this is above [`MAX_CONVERSATION_TEXT_BYTES`].
 const MAX_CONVERSATION_JSON_BYTES: usize = 4 * MAX_CONVERSATION_TEXT_BYTES;
-
-/// Longest model name kept. It is stored with every reply, so a crafted long one
-/// would be multiplied by the number of messages.
-const MAX_MODEL_NAME_BYTES: usize = 256;
 
 // ---------------------------------------------------------------------------
 // Public entry points

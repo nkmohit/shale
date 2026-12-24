@@ -407,15 +407,20 @@ pub(super) fn extract_str(obj: &serde_json::Map<String, Value>, keys: &[&str]) -
     None
 }
 
+/// Longest model name kept. It is stored with every reply, so a crafted long one
+/// would be multiplied by the number of messages.
+pub(crate) const MAX_MODEL_NAME_BYTES: usize = 256;
+
 pub(super) fn extract_model_name(val: Option<&Value>) -> Option<String> {
-    match val? {
+    let name = match val? {
         Value::String(s) => {
             let trimmed = s.trim();
             (!trimmed.is_empty()).then(|| trimmed.to_owned())
         }
         Value::Object(o) => extract_str(o, &["id", "model", "name", "slug"]),
         _ => None,
-    }
+    };
+    name.filter(|name| name.len() <= MAX_MODEL_NAME_BYTES)
 }
 
 /// Extracts text and optional reasoning from either a plain string or an array
