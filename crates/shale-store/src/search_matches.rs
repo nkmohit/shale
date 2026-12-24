@@ -227,22 +227,20 @@ fn find_likely_match(content: &str, from: usize, terms: &[Vec<String>]) -> Optio
 }
 
 /// Returns the first position at or after `from` where a word can begin and which
-/// `is_wanted` accepts. Outside ASCII that is also inside a run of letters, because the
-/// index splits words at vowel signs.
+/// `is_wanted` accepts. Outside Latin that is also inside a run of letters, because the
+/// index splits words at vowel signs. Inside a Latin word it is not: `is_wanted` reads to
+/// the end of the word, so asking at each letter of a very long one would take forever.
 fn find_word_start(content: &str, from: usize, is_wanted: impl Fn(usize) -> bool) -> Option<usize> {
-    let mut in_ascii_word = content[..from]
+    let mut in_latin_word = content[..from]
         .chars()
         .next_back()
-        .is_some_and(|c| c.is_ascii_alphanumeric());
+        .is_some_and(continues_latin_word);
     for (offset, c) in content[from..].char_indices() {
-        let is_ascii_word = c.is_ascii_alphanumeric();
-        if (is_ascii_word || !c.is_ascii())
-            && !(is_ascii_word && in_ascii_word)
-            && is_wanted(from + offset)
-        {
+        let is_latin = continues_latin_word(c);
+        if (is_latin || !c.is_ascii()) && !(is_latin && in_latin_word) && is_wanted(from + offset) {
             return Some(from + offset);
         }
-        in_ascii_word = is_ascii_word;
+        in_latin_word = is_latin;
     }
     None
 }
@@ -303,13 +301,16 @@ fn strip_word_start<'a>(text: &'a str, start: &str) -> Option<&'a str> {
         return Some(rest);
     }
     // The stemmer only removes Latin endings.
-    Some(rest.trim_start_matches(|c: char| {
-        c.is_ascii_alphanumeric() || is_accented_latin(c) || is_combining_accent(c)
-    }))
+    Some(rest.trim_start_matches(continues_latin_word))
+}
+
+fn continues_latin_word(c: char) -> bool {
+    c.is_ascii_alphanumeric() || is_accented_latin(c) || is_combining_accent(c)
 }
 
 fn is_accented_latin(c: char) -> bool {
-    matches!(c, '\u{c0}'..='\u{24f}' | '\u{1e00}'..='\u{1eff}')
+    // The signs for "times" and "divided by" are in the middle of the letters.
+    matches!(c, '\u{c0}'..='\u{24f}' | '\u{1e00}'..='\u{1eff}') && !matches!(c, '×' | '÷')
 }
 
 fn is_combining_accent(c: char) -> bool {
@@ -519,6 +520,24 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn a_latin_word_is_asked_about_only_once() {
+        let asked_at = |content: &str| {
+            let positions = std::cell::RefCell::new(Vec::new());
+            let found = find_word_start(content, 0, |position| {
+                positions.borrow_mut().push(position);
+                false
+            });
+            assert_eq!(found, None);
+            positions.into_inner()
+        };
+        assert_eq!(asked_at(&"é".repeat(1_000)), [0]);
+        assert_eq!(asked_at(&"e\u{301}".repeat(1_000)), [0]);
+        assert_eq!(asked_at("naïve été"), [0, 7]);
+        assert_eq!(asked_at("2×été"), [0, 1, 3]);
+        assert_eq!(asked_at("用Rust"), [0, 3]);
     }
 
     #[test]
