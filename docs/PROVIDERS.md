@@ -285,6 +285,7 @@ Requests to public endpoints pick a proxy in this order:
 - Automatic configuration (PAC/WPAD) scripts and SOCKS proxies are not used. Shale logs a warning when the OS has only a PAC script configured. Set `HTTPS_PROXY` instead.
 - Credentials saved for an OS proxy are not read. For a proxy that needs a password, set `HTTPS_PROXY=http://user:password@host:port`.
 - **DNS must work locally**: Before sending a request through a proxy, Shale resolves the target hostname itself and rejects blocked addresses. If this machine cannot resolve public hostnames, the request fails even when the proxy could resolve them.
+- **The proxy connects on its own**: The proxy resolves the name again, so Shale cannot check the address that the proxy connects to. It can reach an address that Shale would refuse.
 
 ### Certificate trust
 
