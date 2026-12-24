@@ -1,10 +1,14 @@
-//! Streamable HTTP transport (MCP `2025-03-26`).
+//! Streamable HTTP transport (MCP `2025-03-26` through `2026-07-28`).
+//!
+//! A request that declares a protocol version in `_meta` is sent under the
+//! modern (`2026-07-28`) rules: no session, and headers that mirror the body.
+//! Every other message follows the session-based legacy rules.
 //!
 //! Every client message is a separate `POST` to a single endpoint. Responses
 //! are either a single JSON body or a `text/event-stream` carrying zero or
-//! more server messages followed by the response to the request. Resuming such
-//! a stream, and the standalone `GET` stream for messages that belong to no
-//! request, are implemented in `http_stream`.
+//! more server messages followed by the response to the request. In legacy
+//! sessions such a stream can be resumed, and a standalone `GET` stream carries
+//! messages that belong to no request. Both are implemented in `http_stream`.
 
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -28,9 +32,11 @@ use tokio::sync::{oneshot, watch};
 use crate::error::{McpError, McpResult};
 use crate::http_stream::ServerStreamSlot;
 use crate::jsonrpc::{self, Incoming, RequestId};
+use crate::mirror::{self, ToolHeaderBindings};
 use crate::oauth::{AuthRefusal, OAuthSession, TokenSet};
+use crate::protocol::{declared_version, is_modern_version};
 use crate::redact::{SecretScrubber, scrubbed_preview};
-use crate::transport::{MAX_MESSAGE_BYTES, Transport, TransportEventSender};
+use crate::transport::{MAX_MESSAGE_BYTES, Transport, TransportBinding, TransportEventSender};
 
 pub use shale_net::{DnsPolicy, ValidatingDnsResolver, is_blocked_ip};
 
@@ -44,7 +50,8 @@ const ABANDONED_INITIALIZE_TIMEOUT: Duration = Duration::from_secs(10);
 const NOTIFY_TIMEOUT: Duration = Duration::from_secs(5);
 const SERVER_REPLY_TIMEOUT: Duration = Duration::from_secs(3);
 const ERROR_BODY_SNIPPET: usize = 512;
-const ERROR_BODY_READ_LIMIT: usize = 16 * 1024;
+/// Maximum size of an error body read in search of a JSON-RPC error.
+const MAX_ERROR_BODY: usize = 64 * 1024;
 
 /// Maximum number of server-initiated JSON-RPC requests answered per HTTP
 /// response stream or batch to prevent reply amplification.
@@ -83,7 +90,7 @@ fn is_reserved_header(name: &HeaderName) -> bool {
             | SESSION_HEADER
             | PROTOCOL_HEADER
             | LAST_EVENT_ID_HEADER
-    )
+    ) || mirror::is_mirrored_header(name.as_str())
 }
 
 /// Applies the endpoint policy shared by MCP servers and OAuth endpoints:
@@ -372,11 +379,22 @@ pub struct HttpTransport {
     /// `Authorization` header, which always wins.
     auth: Option<Arc<OAuthSession>>,
     state: Mutex<SessionState>,
+    tool_headers: Mutex<ToolHeaderBindings>,
     pub(crate) events: TransportEventSender,
     server_stream: Mutex<ServerStreamSlot>,
     /// Turns `true` once, on shutdown. Everything that reconnects stops then.
     pub(crate) closed: watch::Sender<bool>,
     scrubber: SecretScrubber,
+}
+
+/// Which protocol rules a single POST follows.
+pub(crate) enum PostEra {
+    /// `initialize`: starts a session, so it carries none.
+    LegacyHandshake,
+    /// Carries the session id and negotiated version, if any.
+    Legacy,
+    /// Stateless; carries these headers derived from the body.
+    Modern(HeaderMap),
 }
 
 impl fmt::Debug for HttpTransport {
@@ -510,6 +528,7 @@ impl HttpTransport {
             base_headers,
             auth: None,
             state: Mutex::new(SessionState::default()),
+            tool_headers: Mutex::new(ToolHeaderBindings::new()),
             events,
             server_stream: Mutex::new(ServerStreamSlot::default()),
             closed: watch::Sender::new(false),
@@ -545,8 +564,9 @@ impl HttpTransport {
     /// Whether this connection follows the legacy, session-based revisions.
     ///
     /// The one check that decides whether event streams are resumed with `GET`
-    /// and whether the standalone server stream exists. Before a version is
-    /// negotiated only `initialize` can be in flight, which is legacy too.
+    /// and whether the standalone server stream exists. It is also `true` before
+    /// a version is negotiated. A request that declares a modern version, such
+    /// as the version probe sent then, is never resumed (see [`PostEra`]).
     pub(crate) fn has_legacy_session(&self) -> bool {
         lock(&self.state)
             .protocol_version
@@ -558,9 +578,12 @@ impl HttpTransport {
         lock(&self.state).handshake_incomplete
     }
 
-    pub(crate) fn decorate(&self, builder: RequestBuilder, with_session: bool) -> RequestBuilder {
+    pub(crate) fn decorate(&self, builder: RequestBuilder, era: &PostEra) -> RequestBuilder {
         let mut headers = self.base_headers.clone();
-        if with_session {
+        if let PostEra::Modern(mirrored) = era {
+            headers.extend(mirrored.clone());
+        }
+        if matches!(era, PostEra::Legacy) {
             let state = lock(&self.state);
             if let Some(id) = &state.session_id
                 && let Ok(mut value) = HeaderValue::from_str(id)
@@ -580,14 +603,14 @@ impl HttpTransport {
     fn post_builder(
         &self,
         body: String,
-        with_session: bool,
+        era: &PostEra,
         timeout: Option<Duration>,
     ) -> RequestBuilder {
         let mut builder = self.client.post(self.url.clone());
         if let Some(timeout) = timeout {
             builder = builder.timeout(timeout);
         }
-        self.decorate(builder, with_session)
+        self.decorate(builder, era)
             .header(CONTENT_TYPE, "application/json")
             .header(ACCEPT, "application/json, text/event-stream")
             .body(body)
@@ -599,18 +622,18 @@ impl HttpTransport {
     async fn post(
         &self,
         body: String,
-        with_session: bool,
+        era: PostEra,
         timeout: Option<Duration>,
     ) -> McpResult<Response> {
         self.ensure_target_resolved(timeout.unwrap_or(CONNECT_TIMEOUT))
             .await?;
-        let had_session = with_session && lock(&self.state).session_id.is_some();
+        let had_session = matches!(era, PostEra::Legacy) && lock(&self.state).session_id.is_some();
         let mut token = self.bearer().await?;
         let mut retried = false;
         loop {
             let response = self
                 .authorize(
-                    self.post_builder(body.clone(), with_session, timeout),
+                    self.post_builder(body.clone(), &era, timeout),
                     token.as_deref(),
                 )?
                 .send()
@@ -619,7 +642,10 @@ impl HttpTransport {
             if response.status().is_success() {
                 return Ok(response);
             }
-            token = Some(self.recover(response, had_session, token, retried).await?);
+            token = Some(
+                self.recover(response, &era, had_session, token, retried)
+                    .await?,
+            );
             retried = true;
         }
     }
@@ -651,7 +677,10 @@ impl HttpTransport {
         token: Option<&TokenSet>,
     ) -> McpResult<OpenedSession> {
         self.ensure_target_resolved(CONNECT_TIMEOUT).await?;
-        let request = self.authorize(self.post_builder(body, false, None), token)?;
+        let request = self.authorize(
+            self.post_builder(body, &PostEra::LegacyHandshake, None),
+            token,
+        )?;
         let terminator = self.session_terminator(token);
         let (mut result_tx, result_rx) = oneshot::channel();
         tokio::spawn(async move {
@@ -692,6 +721,7 @@ impl HttpTransport {
     async fn recover(
         &self,
         response: Response,
+        era: &PostEra,
         had_session: bool,
         token: Option<Arc<TokenSet>>,
         retried: bool,
@@ -728,14 +758,24 @@ impl HttpTransport {
             _ => {}
         }
         let body = read_error_body(response).await;
-        let snippet = scrubbed_preview(&body, ERROR_BODY_SNIPPET, |text| {
+        let scrub = |text: &str| {
             // The token that was refused may no longer be the cached one.
             let text = self.scrub(text);
             match &token {
                 Some(token) => scrub_token(&text, token),
                 None => text,
             }
-        });
+        };
+        if status.is_client_error()
+            && let Some(err) = rpc_error_from_body(&body, era)
+        {
+            return Err(err.scrubbed(scrub));
+        }
+        let snippet = scrubbed_preview(
+            String::from_utf8_lossy(&body).trim(),
+            ERROR_BODY_SNIPPET,
+            scrub,
+        );
         Err(McpError::HttpStatus {
             status: status.as_u16(),
             body: snippet,
@@ -772,7 +812,7 @@ impl HttpTransport {
         };
         match tokio::time::timeout(
             SERVER_REPLY_TIMEOUT,
-            self.post(body, true, Some(SERVER_REPLY_TIMEOUT)),
+            self.post(body, PostEra::Legacy, Some(SERVER_REPLY_TIMEOUT)),
         )
         .await
         {
@@ -806,10 +846,15 @@ impl HttpTransport {
                 outcome,
             } => {
                 if id.is_some() && resp_id.as_ref().and_then(RequestId::as_client_id) == id {
-                    Some(outcome.map_err(|e| McpError::Rpc {
-                        code: e.code,
-                        message: e.message,
-                    }))
+                    Some(outcome.map_err(McpError::from))
+                } else if id.is_some()
+                    && resp_id.is_none()
+                    && let Err(refusal) = outcome.map_err(McpError::from)
+                    && is_version_refusal(&refusal)
+                {
+                    // Some servers refuse a version before they read the id.
+                    // The body answers this POST, so the error does as well.
+                    Some(Err(refusal))
                 } else {
                     tracing::debug!("ignoring http response with unmatched id");
                     None
@@ -820,6 +865,12 @@ impl HttpTransport {
                 method,
                 ..
             } => {
+                if !self.has_legacy_session() {
+                    // Modern servers must not send requests, and modern
+                    // clients must not post responses.
+                    tracing::debug!(method = %method, "ignoring request from modern mcp server");
+                    return None;
+                }
                 budget.renew_if_due();
                 if budget.aborted || budget.sent >= MAX_SERVER_REQUESTS_PER_RESPONSE {
                     if !budget.aborted {
@@ -892,6 +943,14 @@ impl HttpTransport {
                 ))
             })
     }
+}
+
+/// Whether the server did not accept the protocol version of a request.
+fn is_version_refusal(err: &McpError) -> bool {
+    matches!(
+        err,
+        McpError::VersionRejected { .. } | McpError::InitializeVersionRefused { .. }
+    )
 }
 
 /// Classifies a `POST` that got no answer.
@@ -986,6 +1045,28 @@ impl Drop for OpenedSession {
     }
 }
 
+/// Extracts the JSON-RPC error a modern server puts in a `4xx` body.
+///
+/// Legacy requests keep the plain HTTP status unless the error is about the
+/// protocol version: the server refuses the one in `initialize`, or no
+/// longer speaks the negotiated one.
+fn rpc_error_from_body(body: &[u8], era: &PostEra) -> Option<McpError> {
+    let Incoming::Response {
+        outcome: Err(error),
+        ..
+    } = jsonrpc::parse_payload(body).ok()?.pop()?
+    else {
+        return None;
+    };
+    let error = McpError::from(error);
+    let keep = match era {
+        PostEra::Modern(_) => true,
+        PostEra::LegacyHandshake => is_version_refusal(&error),
+        PostEra::Legacy => matches!(error, McpError::VersionRejected { .. }),
+    };
+    keep.then_some(error)
+}
+
 /// Removes the OAuth access token, which a server may echo.
 fn scrub_token(text: &str, token: &TokenSet) -> String {
     text.replace(token.access_token.expose(), REDACTED_PLACEHOLDER)
@@ -993,17 +1074,17 @@ fn scrub_token(text: &str, token: &TokenSet) -> String {
 
 /// Reads the start of an error body. More is read than is shown so that the
 /// caller can scrub credentials before cutting the text to its final size.
-async fn read_error_body(response: Response) -> String {
+async fn read_error_body(response: Response) -> Vec<u8> {
     let mut body = Vec::new();
     let mut stream = response.bytes_stream();
     while let Some(Ok(chunk)) = stream.next().await {
         body.extend_from_slice(&chunk);
-        if body.len() >= ERROR_BODY_READ_LIMIT {
+        if body.len() >= MAX_ERROR_BODY {
             break;
         }
     }
-    body.truncate(ERROR_BODY_READ_LIMIT);
-    String::from_utf8_lossy(&body).trim().to_owned()
+    body.truncate(MAX_ERROR_BODY);
+    body
 }
 
 #[async_trait]
@@ -1021,11 +1102,29 @@ impl Transport for HttpTransport {
             return Err(McpError::NotConnected("disconnected".into()));
         }
         let is_initialize = method == "initialize";
-        if !is_initialize && self.handshake_incomplete() {
+        let era = if is_initialize {
+            PostEra::LegacyHandshake
+        } else if let Some(version) = declared_version(params.as_ref()) {
+            let mut headers =
+                mirror::mirrored_headers(method, params.as_ref(), &lock(&self.tool_headers));
+            if let Ok(version) = HeaderValue::from_str(version) {
+                headers.insert(HeaderName::from_static(PROTOCOL_HEADER), version);
+            }
+            PostEra::Modern(headers)
+        } else {
+            PostEra::Legacy
+        };
+        if matches!(era, PostEra::Legacy) && self.handshake_incomplete() {
             // Nothing was sent, so the client may re-initialize and try again.
             return Err(McpError::SessionExpired);
         }
-        let resumable = is_initialize || self.has_legacy_session();
+        // Decided by the era of this request, because the version probe is
+        // sent before any version is negotiated.
+        let resumable = match &era {
+            PostEra::LegacyHandshake => true,
+            PostEra::Legacy => self.has_legacy_session(),
+            PostEra::Modern(_) => false,
+        };
         let body = serde_json::to_string(&jsonrpc::request(id, method, params))?;
         let mut session = self.session_id();
         let response = if is_initialize {
@@ -1036,7 +1135,7 @@ impl Transport for HttpTransport {
                 let Some(refused) = opened.response.take_if(|r| !r.status().is_success()) else {
                     break opened;
                 };
-                token = Some(self.recover(refused, false, token, retried).await?);
+                token = Some(self.recover(refused, &era, false, token, retried).await?);
                 retried = true;
             };
             // Only an accepted `initialize` replaces the previous session. If
@@ -1062,7 +1161,7 @@ impl Transport for HttpTransport {
                 .take()
                 .ok_or_else(|| McpError::Protocol("`initialize` was not accepted".into()))?
         } else {
-            self.post(body, true, None).await?
+            self.post(body, era, None).await?
         };
         if response.status() == StatusCode::ACCEPTED {
             return Err(McpError::Protocol(
@@ -1092,17 +1191,33 @@ impl Transport for HttpTransport {
             return Err(McpError::NotConnected("disconnected".into()));
         }
         let body = serde_json::to_string(&jsonrpc::notification(method, params))?;
-        tokio::time::timeout(NOTIFY_TIMEOUT, self.post(body, true, Some(NOTIFY_TIMEOUT)))
-            .await
-            .map_err(|_| McpError::Timeout(NOTIFY_TIMEOUT))??;
+        tokio::time::timeout(
+            NOTIFY_TIMEOUT,
+            self.post(body, PostEra::Legacy, Some(NOTIFY_TIMEOUT)),
+        )
+        .await
+        .map_err(|_| McpError::Timeout(NOTIFY_TIMEOUT))??;
         if method == "notifications/initialized" {
             lock(&self.state).handshake_incomplete = false;
         }
         Ok(())
     }
 
+    fn binding(&self) -> TransportBinding {
+        TransportBinding::StreamableHttp
+    }
+
     fn set_protocol_version(&self, version: &str) {
-        lock(&self.state).protocol_version = Some(version.to_owned());
+        let mut state = lock(&self.state);
+        if is_modern_version(version) {
+            // Modern revisions have no sessions to resume, complete or delete.
+            *state = SessionState::default();
+        }
+        state.protocol_version = Some(version.to_owned());
+    }
+
+    fn set_tool_header_bindings(&self, bindings: ToolHeaderBindings) {
+        *lock(&self.tool_headers) = bindings;
     }
 
     fn open_server_stream(self: Arc<Self>) {
@@ -1218,7 +1333,7 @@ mod tests {
         let transport = HttpTransport::new("https://example.com/mcp", &BTreeMap::new(), tx);
         let transport = transport.unwrap();
         assert!(transport.has_legacy_session(), "nothing negotiated yet");
-        for version in crate::client::SUPPORTED_PROTOCOL_VERSIONS {
+        for version in crate::protocol::SUPPORTED_PROTOCOL_VERSIONS {
             transport.set_protocol_version(version);
             assert!(transport.has_legacy_session(), "{version}");
         }

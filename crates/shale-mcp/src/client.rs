@@ -1,5 +1,10 @@
-//! MCP client: handshake, tool, prompt and resource discovery, and requests
-//! over any transport.
+//! MCP client: era detection, handshake, tool, prompt and resource discovery,
+//! and requests over any transport.
+//!
+//! A new server is first sent `server/discover`, which only modern servers
+//! understand. Any answer that is not recognizably modern, or no answer, means
+//! a legacy server, and the client falls back to `initialize`. The result is
+//! kept for the lifetime of the client and rechecked if it stops working.
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fmt;
@@ -27,24 +32,26 @@ use crate::error::{FailureKind, McpError, McpResult};
 use crate::http::HttpTransport;
 use crate::http_stream::BackgroundRetries;
 use crate::jsonrpc::{MAX_JSON_DEPTH, codes, exceeds_json_depth};
+use crate::mirror::{ToolHeaderBindings, tool_header_bindings};
 use crate::oauth::OAuthSession;
 use crate::output::{
     error_output, format_scrubbed_tool_result, mark_schema_mismatch, truncate_utf8,
 };
 use crate::output_schema::{SchemaCheck, check_structured_content};
+use crate::protocol::{
+    self, Discovery, FALLBACK_PROTOCOL_VERSION, HEADER_MISMATCH, MODERN_PROTOCOL_VERSIONS,
+    PROTOCOL_VERSION, ResultType, SUPPORTED_PROTOCOL_VERSIONS, is_modern_error_code,
+    is_modern_version, newest_modern_version, newest_mutual, no_common_version, parse_versions,
+    refuses_version, result_type, with_request_meta,
+};
 use crate::redact::scrubbed_json_preview;
 use crate::stdio::StdioTransport;
+use crate::subscription::{SubscribedLists, ToolSubscription};
 use crate::transport::{
     PROMPTS_LIST_CHANGED_METHOD, RESOURCES_LIST_CHANGED_METHOD, TOOLS_LIST_CHANGED_METHOD,
-    TRANSPORT_EVENT_QUEUE_CAP, Transport, TransportEvent, TransportEventReceiver,
+    TRANSPORT_EVENT_QUEUE_CAP, Transport, TransportBinding, TransportEvent, TransportEventReceiver,
     transport_event_channel,
 };
-
-/// Protocol revision requested during `initialize`.
-pub const PROTOCOL_VERSION: &str = "2025-03-26";
-/// Protocol revisions the client can speak.
-pub const SUPPORTED_PROTOCOL_VERSIONS: &[&str] =
-    &["2024-11-05", "2025-03-26", "2025-06-18", "2025-11-25"];
 
 const MAX_LIST_PAGES: usize = 100;
 /// Maximum number of unique tools retained from a single MCP server.
@@ -70,6 +77,12 @@ const MAX_CURSOR_BYTES: usize = 4096;
 const CANCEL_NOTIFY_TIMEOUT: Duration = Duration::from_secs(2);
 /// Default coalescing debounce window applied to `list_changed` notifications.
 pub const DEFAULT_LIST_CHANGED_DEBOUNCE: Duration = Duration::from_millis(150);
+/// Default wait for an answer to the `server/discover` probe. Some legacy
+/// servers ignore unknown requests, so this delays their first connection.
+pub const DEFAULT_PROBE_TIMEOUT: Duration = Duration::from_secs(3);
+/// How often one approved call is resent because the server returned an
+/// `input_required` result that asks for nothing but its own state back.
+const MAX_STATE_ROUND_TRIPS: usize = 3;
 
 fn is_valid_tool_name(name: &str) -> bool {
     !name.is_empty()
@@ -177,15 +190,15 @@ fn parse_annotations(raw: &Value) -> Option<McpToolAnnotations> {
 /// Used so abandoning an in-flight JSON-RPC request (Stop drops the
 /// `tools/call` future) tells the server to stop. The guard is disarmed when
 /// the request completes or times out, so those paths keep their own reason.
-struct CancelNotifyOnDrop {
-    transport: Arc<dyn Transport>,
-    id: u64,
-    reason: &'static str,
-    armed: bool,
+pub(crate) struct CancelNotifyOnDrop {
+    pub transport: Arc<dyn Transport>,
+    pub id: u64,
+    pub reason: &'static str,
+    pub armed: bool,
 }
 
 impl CancelNotifyOnDrop {
-    fn disarm(&mut self) {
+    pub fn disarm(&mut self) {
         self.armed = false;
     }
 }
@@ -222,6 +235,8 @@ fn lock<T>(mutex: &Mutex<T>) -> MutexGuard<'_, T> {
 /// Timeouts and coalescing parameters applied to protocol requests made by the client itself.
 #[derive(Debug, Clone, Copy)]
 pub struct ClientOptions {
+    /// Wait for the era probe, capped by `initialize_timeout`.
+    pub probe_timeout: Duration,
     pub initialize_timeout: Duration,
     pub list_timeout: Duration,
     pub list_changed_debounce: Duration,
@@ -230,6 +245,7 @@ pub struct ClientOptions {
 impl Default for ClientOptions {
     fn default() -> Self {
         Self {
+            probe_timeout: DEFAULT_PROBE_TIMEOUT,
             initialize_timeout: Duration::from_secs(10),
             list_timeout: Duration::from_secs(10),
             list_changed_debounce: DEFAULT_LIST_CHANGED_DEBOUNCE,
@@ -246,6 +262,26 @@ pub(crate) enum CallHealth {
     Unavailable(String),
     TransientFailure(String),
     FatalFailure(String),
+}
+
+/// Outcome of the `server/discover` probe.
+enum Probe {
+    Modern(Discovery),
+    /// A modern server that refused the requested version and listed others.
+    Rejected(Vec<String>),
+    /// Not a modern answer. `conclusive` is `false` when nothing usable came
+    /// back, for example because the server was still starting.
+    Legacy {
+        conclusive: bool,
+    },
+}
+
+/// Why a connection attempt failed.
+struct SetupFailure {
+    error: McpError,
+    /// The process exited before a handshake completed. Some legacy servers
+    /// quit when the first message is not `initialize`.
+    exited_after_probe: bool,
 }
 
 impl CallHealth {
@@ -294,6 +330,8 @@ struct ClientState {
     supports_prompts: bool,
     supports_resources: bool,
     supports_completions: bool,
+    /// A modern server that offers `list_changed` for a list to subscribers.
+    subscribable: SubscribedLists,
 }
 
 /// Counts refreshes requested for the prompt and resource lists.
@@ -301,6 +339,14 @@ struct ClientState {
 struct CatalogRequests {
     prompts: u64,
     resources: u64,
+}
+
+/// The tool-list subscription of a modern connection.
+#[derive(Default)]
+struct SubscriptionSlot {
+    active: Option<ToolSubscription>,
+    /// Set by `close` so a concurrent renegotiation cannot reopen it.
+    closed: bool,
 }
 
 const MAX_PROGRESS_EXTENDED_TIMEOUT: Duration = Duration::from_secs(MAX_MCP_TOOL_TIMEOUT_SECS);
@@ -322,18 +368,20 @@ impl Drop for ProgressWaiterGuard<'_> {
 pub struct McpClient {
     server_id: String,
     transport: Arc<dyn Transport>,
-    next_id: AtomicU64,
+    next_id: Arc<AtomicU64>,
     options: ClientOptions,
     state: Mutex<ClientState>,
     progress_notifiers: Mutex<HashMap<u64, Arc<Notify>>>,
     /// Number of times the session was replaced.
     session_generation: AtomicU64,
+    subscription: Mutex<SubscriptionSlot>,
     /// Session generation that the cached tool list came from.
     tools_generation: AtomicU64,
     /// Wakes the event loop after the session was replaced, or after the
     /// server answered again.
     session_replaced: Arc<Notify>,
-    /// Asks the event loop to check the server after a call did not reach it.
+    /// Asks the event loop to check the server after a call or the tool
+    /// subscription did not reach it.
     unreachable_call: Arc<Notify>,
     reinit: tokio::sync::Mutex<()>,
     changes: watch::Sender<u64>,
@@ -362,33 +410,52 @@ impl fmt::Debug for McpClient {
 impl McpClient {
     /// Connects to the server described by `config` and completes the handshake.
     pub async fn connect(config: &McpServerConfig, options: ClientOptions) -> McpResult<Arc<Self>> {
-        Self::connect_with_auth(config, options, None).await
+        Self::connect_with_hint(config, options, None, false).await
     }
 
-    /// Like [`Self::connect`], taking bearer tokens for an HTTP server from `auth`.
-    pub(crate) async fn connect_with_auth(
+    /// Like [`Self::connect`], taking bearer tokens for an HTTP server from
+    /// `auth`. `known_legacy` skips the probe for a server that was legacy last
+    /// time; a wrong hint only costs one failed request.
+    pub(crate) async fn connect_with_hint(
         config: &McpServerConfig,
         options: ClientOptions,
         auth: Option<Arc<OAuthSession>>,
+        known_legacy: bool,
     ) -> McpResult<Arc<Self>> {
         reject_missing_credentials(&config.transport)?;
-        let (events_tx, events_rx) = transport_event_channel(TRANSPORT_EVENT_QUEUE_CAP);
-        let transport: Arc<dyn Transport> = match &config.transport {
-            McpTransport::Stdio { command, args, env } => {
-                StdioTransport::spawn(command, args, env, events_tx)?
-            }
-            McpTransport::Http { url, headers } => {
-                let (url, headers) = (url.clone(), headers.clone());
-                // Reads the OS proxy settings and certificate store, which block.
-                let built = tokio::task::spawn_blocking(move || {
-                    HttpTransport::new(&url, &headers, events_tx)
-                })
-                .await
-                .map_err(|err| McpError::Http(format!("client setup failed: {err}")))?;
-                Arc::new(built?.with_auth(auth))
-            }
+        let open = async || -> McpResult<(Arc<dyn Transport>, TransportEventReceiver)> {
+            let (events_tx, events_rx) = transport_event_channel(TRANSPORT_EVENT_QUEUE_CAP);
+            let transport: Arc<dyn Transport> = match &config.transport {
+                McpTransport::Stdio { command, args, env } => {
+                    StdioTransport::spawn(command, args, env, events_tx)?
+                }
+                McpTransport::Http { url, headers } => {
+                    let (url, headers) = (url.clone(), headers.clone());
+                    // Reads the OS proxy settings and certificate store, which block.
+                    let built = tokio::task::spawn_blocking(move || {
+                        HttpTransport::new(&url, &headers, events_tx)
+                    })
+                    .await
+                    .map_err(|err| McpError::Http(format!("client setup failed: {err}")))?;
+                    Arc::new(built?.with_auth(auth.clone()))
+                }
+            };
+            Ok((transport, events_rx))
         };
-        Self::from_transport(config.id.clone(), transport, events_rx, options).await
+        let (transport, events) = open().await?;
+        let id = config.id.clone();
+        match Self::establish(id.clone(), transport, events, options, known_legacy).await {
+            Err(failure) if failure.exited_after_probe => {
+                tracing::debug!(
+                    server = %id,
+                    "mcp server exited after the version probe; restarting it with `initialize`"
+                );
+                let (transport, events) = open().await?;
+                Self::establish(id, transport, events, options, true).await
+            }
+            other => other,
+        }
+        .map_err(|failure| failure.error)
     }
 
     /// Completes the handshake over an already-constructed transport.
@@ -398,16 +465,31 @@ impl McpClient {
         events: TransportEventReceiver,
         options: ClientOptions,
     ) -> McpResult<Arc<Self>> {
+        Self::establish(server_id, transport, events, options, false)
+            .await
+            .map_err(|failure| failure.error)
+    }
+
+    async fn establish(
+        server_id: String,
+        transport: Arc<dyn Transport>,
+        events: TransportEventReceiver,
+        options: ClientOptions,
+        known_legacy: bool,
+    ) -> Result<Arc<Self>, SetupFailure> {
         let (changes, _) = watch::channel(0);
         let (catalog_requests, catalog_rx) = watch::channel(CatalogRequests::default());
         let client = Arc::new(Self {
             server_id,
             transport,
-            next_id: AtomicU64::new(1),
+            // The probe takes id 0, so a legacy session numbers its requests
+            // from 1 whether or not it was probed.
+            next_id: Arc::new(AtomicU64::new(u64::from(known_legacy))),
             options,
             state: Mutex::new(ClientState::default()),
             progress_notifiers: Mutex::new(HashMap::new()),
             session_generation: AtomicU64::new(0),
+            subscription: Mutex::new(SubscriptionSlot::default()),
             tools_generation: AtomicU64::new(0),
             session_replaced: Arc::new(Notify::new()),
             unreachable_call: Arc::new(Notify::new()),
@@ -417,26 +499,34 @@ impl McpClient {
             catalog_generation: AtomicU64::new(0),
         });
         let setup = async {
-            client.handshake().await?;
+            client.handshake(known_legacy).await?;
             if lock(&client.state).supports_tools {
                 client.refresh_tools().await?;
             }
             McpResult::Ok(())
         };
         if let Err(err) = setup.await {
+            let exited_after_probe = !known_legacy
+                && client.transport.binding() == TransportBinding::Stdio
+                && matches!(err, McpError::Closed(_))
+                && client.protocol_version().is_none();
             let mut message = err.to_string();
             let diagnostics = client.transport.diagnostics();
             if let Some(last) = diagnostics.last() {
                 message = format!("{message} (server stderr: {last})");
             }
             client.transport.shutdown().await;
-            return Err(match err {
+            let error = match err {
                 McpError::UnsupportedVersion(_)
                 | McpError::InsufficientScope(_)
                 | McpError::Auth(_) => err.scrubbed(|text| client.transport.scrub(text)),
                 McpError::Unauthorized => err,
                 McpError::Spawn { .. } | McpError::InvalidConfig(_) => err,
                 _ => McpError::Protocol(client.transport.scrub(&message)),
+            };
+            return Err(SetupFailure {
+                error,
+                exited_after_probe,
             });
         }
         tokio::spawn(event_loop(
@@ -465,6 +555,17 @@ impl McpClient {
     #[must_use]
     pub fn protocol_version(&self) -> Option<String> {
         lock(&self.state).protocol_version.clone()
+    }
+
+    /// The modern revision in use, or `None` for a legacy session.
+    fn modern_version(&self) -> Option<String> {
+        self.protocol_version().filter(|v| is_modern_version(v))
+    }
+
+    /// Whether the server was reached through the legacy `initialize` handshake.
+    pub(crate) fn is_legacy(&self) -> bool {
+        self.protocol_version()
+            .is_some_and(|v| !is_modern_version(&v))
     }
 
     /// Name the server reported in `serverInfo`.
@@ -551,11 +652,184 @@ impl McpClient {
         }
     }
 
-    async fn handshake(&self) -> McpResult<()> {
+    /// Agrees on a protocol version with the server.
+    ///
+    /// `known_legacy` tries `initialize` first and probes only if the server
+    /// refuses it for another reason than its version.
+    async fn handshake(&self, known_legacy: bool) -> McpResult<()> {
+        let outcome = if known_legacy {
+            self.initialize_or_adopt(true).await
+        } else {
+            self.negotiate().await
+        };
+        outcome.map_err(|err| match err {
+            McpError::VersionRejected { supported } => no_common_version(&supported),
+            other => other.into_plain_rpc(),
+        })?;
+        self.renew_subscription();
+        Ok(())
+    }
+
+    /// Replaces the list subscription to match the negotiated protocol.
+    ///
+    /// Called before tools are listed, so that a change made in between is
+    /// reported rather than missed.
+    fn renew_subscription(&self) {
+        let lists = lock(&self.state).subscribable;
+        let version = self.modern_version().filter(|_| lists.any());
+        let mut slot = lock(&self.subscription);
+        slot.active = None;
+        if let Some(version) = version
+            && !slot.closed
+        {
+            slot.active = Some(ToolSubscription::start(
+                self.server_id.clone(),
+                Arc::clone(&self.transport),
+                Arc::clone(&self.next_id),
+                version,
+                lists,
+                Arc::clone(&self.unreachable_call),
+            ));
+        }
+    }
+
+    /// Detects the server's era and completes the matching setup.
+    async fn negotiate(&self) -> McpResult<()> {
+        let timeout = self
+            .options
+            .probe_timeout
+            .min(self.options.initialize_timeout);
+        let conclusive = match self.probe(newest_modern_version(), timeout).await? {
+            Probe::Legacy { conclusive } => conclusive,
+            modern => return self.adopt(modern).await,
+        };
+        // The probe may have gone unanswered only because a modern server was
+        // still starting. If it refuses `initialize`, it is asked again.
+        self.initialize_or_adopt(!conclusive).await
+    }
+
+    /// Performs the legacy handshake and reacts to a refusal.
+    ///
+    /// A server that does not accept [`PROTOCOL_VERSION`] should answer with a
+    /// version it does support, but the specification also shows it refusing
+    /// with an error that lists its versions. So a refusal because of the
+    /// version is followed by one attempt with another version. After any other
+    /// refusal, `probe_if_refused` asks whether the server is modern.
+    async fn initialize_or_adopt(&self, probe_if_refused: bool) -> McpResult<()> {
+        let refusal = match self.initialize(PROTOCOL_VERSION).await {
+            Err(err) if refuses_initialize(&err) => err,
+            other => return other,
+        };
+        tracing::debug!(server = %self.server_id, error = %refusal, "mcp server refused `initialize`");
+        if let Some(mut supported) = refused_version(&refusal) {
+            supported.retain(|version| version != PROTOCOL_VERSION);
+            if !supported.is_empty() {
+                return self.adopt(Probe::Rejected(supported)).await;
+            }
+            match self.initialize(FALLBACK_PROTOCOL_VERSION).await {
+                Err(err) if refuses_initialize(&err) => {}
+                other => return other,
+            }
+        }
+        if probe_if_refused
+            && let Ok(modern @ (Probe::Modern(_) | Probe::Rejected(_))) = self
+                .probe(newest_modern_version(), self.options.initialize_timeout)
+                .await
+        {
+            return self.adopt(modern).await;
+        }
+        Err(refusal)
+    }
+
+    /// Sends `server/discover` and classifies the answer.
+    async fn probe(&self, version: &str, timeout: Duration) -> McpResult<Probe> {
+        let params = with_request_meta(None, version);
+        let answer = self
+            .request_once("server/discover", Some(params), timeout, false, false)
+            .await;
+        match answer {
+            Ok(result) => {
+                Ok(Discovery::parse(&result)
+                    .map_or(Probe::Legacy { conclusive: true }, Probe::Modern))
+            }
+            Err(McpError::VersionRejected { supported }) => Ok(Probe::Rejected(supported)),
+            // A modern server refused for a reason `initialize` cannot fix.
+            Err(err @ McpError::Rpc { code, .. }) if is_modern_error_code(code) => Err(err),
+            // These say nothing about the era and would only repeat.
+            Err(
+                err @ (McpError::Unauthorized
+                | McpError::Auth(_)
+                | McpError::InsufficientScope(_)
+                | McpError::Closed(_)),
+            ) => Err(err),
+            // The fallback must not depend on a particular error, because
+            // legacy servers answer unknown requests in many different ways.
+            Err(err) => {
+                let conclusive = match &err {
+                    McpError::Timeout(_) | McpError::Http(_) | McpError::ResponseLost(_) => false,
+                    McpError::HttpStatus { status, .. } => {
+                        *status < 500 && !matches!(status, 408 | 425 | 429)
+                    }
+                    _ => true,
+                };
+                tracing::debug!(
+                    server = %self.server_id,
+                    error = %err,
+                    conclusive,
+                    "mcp server did not answer the version probe; falling back to `initialize`"
+                );
+                Ok(Probe::Legacy { conclusive })
+            }
+        }
+    }
+
+    /// Settles on the best version shared with a server that is not legacy-only.
+    async fn adopt(&self, probe: Probe) -> McpResult<()> {
+        let (offered, discovery) = match probe {
+            Probe::Modern(discovery) => (discovery.supported.clone(), Some(discovery)),
+            Probe::Rejected(supported) => (supported, None),
+            Probe::Legacy { .. } => return self.initialize(PROTOCOL_VERSION).await,
+        };
+        if let Some(version) = newest_mutual(MODERN_PROTOCOL_VERSIONS, &offered) {
+            let discovery = match discovery {
+                Some(discovery) => discovery,
+                None => match self.probe(version, self.options.initialize_timeout).await? {
+                    Probe::Modern(discovery) => discovery,
+                    _ => {
+                        return Err(McpError::Protocol(format!(
+                            "server lists protocol {version} but did not answer \
+                             `server/discover` in it"
+                        )));
+                    }
+                },
+            };
+            self.transport.set_protocol_version(version);
+            // List changes now arrive through `subscriptions/listen`.
+            self.transport.stop_server_stream();
+            let mut state = lock(&self.state);
+            state.protocol_version = Some(version.to_owned());
+            state.server_name = discovery.server_name;
+            state.supports_tools = discovery.supports_tools;
+            state.supports_prompts = discovery.supports_prompts;
+            state.supports_resources = discovery.supports_resources;
+            state.supports_completions = discovery.supports_completions;
+            state.subscribable = discovery.list_changed;
+            return Ok(());
+        }
+        // A dual-era server whose modern revisions are all unknown to Shale can
+        // still be reached through a legacy revision it lists.
+        match newest_mutual(SUPPORTED_PROTOCOL_VERSIONS, &offered) {
+            Some(version) => self.initialize(version).await,
+            None => Err(no_common_version(&offered)),
+        }
+    }
+
+    /// Performs the legacy handshake, requesting `version`.
+    async fn initialize(&self, version: &str) -> McpResult<()> {
         let params = json!({
-            "protocolVersion": PROTOCOL_VERSION,
+            "protocolVersion": version,
             "capabilities": {},
-            "clientInfo": {"name": "shale", "version": env!("CARGO_PKG_VERSION")},
+            "clientInfo": protocol::client_info(),
         });
         let result = self
             .request_once(
@@ -572,8 +846,8 @@ impl McpClient {
             .unwrap_or("")
             .to_owned();
         if !SUPPORTED_PROTOCOL_VERSIONS.contains(&version.as_str()) {
-            let version = self.transport.scrub(&version);
-            return Err(McpError::UnsupportedVersion(version));
+            let offered = parse_versions(&json!([version])).unwrap_or_default();
+            return Err(no_common_version(&offered).scrubbed(|text| self.transport.scrub(text)));
         }
         self.transport.set_protocol_version(&version);
         self.transport
@@ -599,6 +873,8 @@ impl McpClient {
         state.supports_prompts = supports("prompts");
         state.supports_resources = supports("resources");
         state.supports_completions = supports("completions");
+        // Legacy servers notify without being asked.
+        state.subscribable = SubscribedLists::default();
         Ok(())
     }
 
@@ -703,7 +979,11 @@ impl McpClient {
                 if let Some(guard) = cancel_on_drop.as_mut() {
                     guard.disarm();
                 }
-                result
+                if method == "initialize" {
+                    result
+                } else {
+                    result.map_err(McpError::into_plain_rpc)
+                }
             }
             Err(()) => {
                 if let Some(guard) = cancel_on_drop.as_mut() {
@@ -727,8 +1007,57 @@ impl McpClient {
         .await;
     }
 
-    /// Sends a request, transparently re-initializing once if an HTTP
-    /// session expired.
+    /// Sends one request under the negotiated protocol era.
+    async fn request_in_era(
+        &self,
+        method: &str,
+        params: Option<Value>,
+        timeout: Duration,
+        track_progress: bool,
+    ) -> McpResult<Value> {
+        let Some(version) = self.modern_version() else {
+            return self
+                .request_once(method, params, timeout, true, track_progress)
+                .await;
+        };
+        // Over HTTP, dropping the request closes its response stream, which is
+        // how a modern request is cancelled. Only stdio needs a notification.
+        let cancellable = self.transport.binding() == TransportBinding::Stdio;
+        let params = with_request_meta(params, &version);
+        let send = || {
+            self.request_once(
+                method,
+                Some(params.clone()),
+                timeout,
+                cancellable,
+                track_progress,
+            )
+        };
+        let result = match send().await {
+            // A modern stream cannot be resumed, so the specification wants the
+            // request to be issued again with a new id. A tool call is not: the
+            // user approved one call, and the lost one may have been carried out.
+            Err(McpError::ResponseLost(reason)) if method != "tools/call" => {
+                tracing::debug!(server = %self.server_id, method, %reason, "repeating mcp request");
+                send().await?
+            }
+            other => other?,
+        };
+        if result_type(&result)? == ResultType::InputRequired && method != "tools/call" {
+            return Err(McpError::Protocol(format!(
+                "server returned an `input_required` result for `{method}`"
+            )));
+        }
+        Ok(result)
+    }
+
+    /// Sends a request, transparently renegotiating once if an HTTP session
+    /// expired or the server no longer accepts the negotiated version. In both
+    /// cases the server refused the request without acting on it.
+    ///
+    /// It also renegotiates if the server refused the request because it now
+    /// speaks the other era. A `tools/call` is then not repeated but fails with
+    /// [`McpError::EraChanged`], because that refusal is only inferred.
     async fn request(
         &self,
         method: &str,
@@ -751,39 +1080,89 @@ impl McpClient {
         track_progress: bool,
     ) -> McpResult<(Value, u64)> {
         let generation = self.session_generation.load(Ordering::Acquire);
+        let sent = self
+            .request_in_era(method, params.clone(), timeout, track_progress)
+            .await;
+        match sent {
+            Ok(result) => return Ok((result, generation)),
+            Err(McpError::SessionExpired | McpError::VersionRejected { .. }) => {
+                self.reinitialize(generation, self.is_legacy()).await?;
+            }
+            Err(err) if self.era_changed(&err, generation).await => {
+                if let Err(failure) = self.reinitialize(generation, false).await {
+                    tracing::debug!(server = %self.server_id, error = %failure, "mcp renegotiation failed");
+                    return Err(err);
+                }
+                if method == "tools/call" {
+                    return Err(McpError::EraChanged(err.to_string()));
+                }
+            }
+            Err(err) => return Err(err),
+        }
+        let generation = self.session_generation.load(Ordering::Acquire);
         match self
-            .request_once(method, params.clone(), timeout, true, track_progress)
+            .request_in_era(method, params, timeout, track_progress)
             .await
         {
-            Err(McpError::SessionExpired) => {
-                self.reinitialize(generation).await?;
-                let generation = self.session_generation.load(Ordering::Acquire);
-                self.request_once(method, params, timeout, true, track_progress)
-                    .await
-                    .map(|result| (result, generation))
-            }
+            Err(McpError::VersionRejected { supported }) => Err(no_common_version(&supported)),
             other => other.map(|result| (result, generation)),
         }
     }
 
-    async fn reinitialize(&self, observed_generation: u64) -> McpResult<()> {
+    /// Whether `err` came from a server that has switched to the other protocol
+    /// era since the handshake, for example because it was redeployed.
+    ///
+    /// Such a server refuses every request, but only some of its answers say
+    /// why. After one that leaves it open, this asks with `server/discover`,
+    /// which has no side effects.
+    async fn era_changed(&self, err: &McpError, generation: u64) -> bool {
+        // A stdio server cannot be replaced without closing the connection.
+        if self.transport.binding() != TransportBinding::StreamableHttp {
+            return false;
+        }
+        let was_modern = self.modern_version().is_some();
+        let suspicious = match err {
+            McpError::HttpStatus { status: 400, .. } => true,
+            McpError::Rpc { code, .. } => was_modern && !is_modern_error_code(*code),
+            _ => false,
+        };
+        if !suspicious {
+            return false;
+        }
+        let probe = self
+            .probe(newest_modern_version(), self.options.probe_timeout)
+            .await;
+        let changed = match probe {
+            Ok(Probe::Modern(found)) => {
+                !was_modern && newest_mutual(MODERN_PROTOCOL_VERSIONS, &found.supported).is_some()
+            }
+            Ok(Probe::Legacy { conclusive }) => was_modern && conclusive,
+            Ok(Probe::Rejected(_)) | Err(_) => false,
+        };
+        changed && self.session_generation.load(Ordering::Acquire) == generation
+    }
+
+    /// Starts a new session. `known_legacy` is passed to [`Self::handshake`].
+    async fn reinitialize(&self, observed_generation: u64, known_legacy: bool) -> McpResult<()> {
         let _guard = self.reinit.lock().await;
         if self.session_generation.load(Ordering::Acquire) != observed_generation {
             return Ok(()); // another task already re-established the session
         }
-        tracing::debug!(server = %self.server_id, "mcp session expired; re-initializing");
-        self.handshake().await.map_err(|err| match err {
-            // `Rpc` would look like the server's answer to the caller's request.
-            McpError::Rpc { code, message } => McpError::Protocol(format!(
-                "the server refused to start a new MCP session ({code}): {message}"
-            )),
-            // These say themselves what the user can do.
-            err @ (McpError::Auth(_) | McpError::InsufficientScope(_)) => err,
-            err if FailureKind::of_error(&err) == FailureKind::Temporary => {
-                McpError::SessionUnavailable(err.to_string())
-            }
-            err => err,
-        })?;
+        tracing::debug!(server = %self.server_id, "mcp session is no longer valid; renegotiating");
+        self.handshake(known_legacy)
+            .await
+            .map_err(|err| match err {
+                // `Rpc` would look like the server's answer to the caller's request.
+                McpError::Rpc { code, message } => McpError::Protocol(format!(
+                    "the server refused to start a new MCP session ({code}): {message}"
+                )),
+                // These say themselves what the user can do.
+                err @ (McpError::Auth(_) | McpError::InsufficientScope(_)) => err,
+                err if FailureKind::of_error(&err) == FailureKind::Temporary => {
+                    McpError::SessionUnavailable(err.to_string())
+                }
+                err => err,
+            })?;
         self.session_generation.fetch_add(1, Ordering::AcqRel);
         // The server is back. Its failed refreshes still count, so a server that
         // only answers `initialize` is not refreshed without end.
@@ -805,6 +1184,9 @@ impl McpClient {
             )
         };
         Arc::clone(&self.transport).resume_server_stream();
+        if let Some(subscription) = &mut lock(&self.subscription).active {
+            subscription.resume();
+        }
         if was_stopped || had_failures {
             // Repeats a refresh that failed meanwhile.
             self.session_replaced.notify_one();
@@ -847,6 +1229,9 @@ impl McpClient {
         // The refresh finds out when the server is back, so the stream does not
         // have to ask as well.
         self.transport.pause_server_stream();
+        if let Some(subscription) = &mut lock(&self.subscription).active {
+            subscription.pause();
+        }
         let pause = {
             let mut state = lock(&self.state);
             let pause = match FailureKind::of_error(err) {
@@ -870,7 +1255,13 @@ impl McpClient {
         if lock(&self.state).supports_tools {
             return self.refresh_tools().await.map(drop);
         }
-        self.request("ping", None, self.options.list_timeout, false)
+        // Modern revisions have no `ping`.
+        let method = if self.modern_version().is_some() {
+            "server/discover"
+        } else {
+            "ping"
+        };
+        self.request(method, None, self.options.list_timeout, false)
             .await?;
         // There is no list that could be out of date.
         self.tools_generation.store(
@@ -897,6 +1288,7 @@ impl McpClient {
         // use what the tools themselves leave of the total limit.
         let mut kept_output_schemas: Vec<(usize, usize)> = Vec::new();
         let mut output_schema_bytes: usize = 0;
+        let mut header_bindings = ToolHeaderBindings::new();
         let mut cursor: Option<String> = None;
         // Oldest session any page came from. A list that spans two sessions
         // counts as stale and is fetched again.
@@ -1011,6 +1403,25 @@ impl McpClient {
                     cap_reached = true;
                     break;
                 }
+                if self.transport.binding() == TransportBinding::StreamableHttp
+                    && self.modern_version().is_some()
+                {
+                    match tool_header_bindings(&input_schema) {
+                        Ok(bindings) if bindings.is_empty() => {}
+                        Ok(bindings) => {
+                            header_bindings.insert(name.to_owned(), bindings);
+                        }
+                        Err(reason) => {
+                            tracing::warn!(
+                                server = %self.server_id,
+                                tool = %name,
+                                reason = %reason,
+                                "skipping mcp tool with an invalid header annotation"
+                            );
+                            continue;
+                        }
+                    }
+                }
                 seen_names.insert(name.to_owned());
                 total_metadata_bytes = total_metadata_bytes.saturating_add(entry_bytes);
                 if let Some((_, bytes)) = &output_schema {
@@ -1069,6 +1480,7 @@ impl McpClient {
                 }
             }
         }
+        self.transport.set_tool_header_bindings(header_bindings);
         self.tools_generation
             .fetch_max(listed_generation, Ordering::AcqRel);
         let changed = {
@@ -1343,39 +1755,41 @@ impl McpClient {
         };
         let params = json!({"name": name, "arguments": arguments});
         match self
-            .request("tools/call", Some(params), timeout, true)
+            .call_until_complete(name, params, timeout, output_schema)
             .await
         {
-            Ok(result) => {
+            Ok(output) => {
                 self.note_reachable();
-                let mut output =
-                    format_scrubbed_tool_result(&result, |text| self.transport.scrub(text));
-                // A result the tool already reports as failed need not conform.
-                if !output.is_error
-                    && let Some(schema) = output_schema
-                {
-                    // Checked on the raw result: `output` drops structured
-                    // content that is too large to store. Like there, `null`
-                    // means that the tool returned no structured content.
-                    let content = result.get("structuredContent").filter(|c| !c.is_null());
-                    match check_structured_content(schema, content) {
-                        SchemaCheck::Conforms => {}
-                        SchemaCheck::Unverified => tracing::warn!(
-                            server = %self.server_id,
-                            tool = %name,
-                            "mcp outputSchema could not be fully evaluated; \
-                             structured result was not verified"
-                        ),
-                        SchemaCheck::Mismatch(reason) => {
-                            output = mark_schema_mismatch(output, &reason);
-                        }
-                    }
-                }
                 (output, CallHealth::Healthy)
+            }
+            Err(McpError::Rpc { code, message })
+                if code == HEADER_MISMATCH && self.modern_version().is_some() =>
+            {
+                // The headers came from a stale tool definition. Fetch the new
+                // one but do not resend: the user approved this call against
+                // the old definition.
+                self.note_reachable();
+                if let Err(err) = self.refresh_tools().await {
+                    tracing::warn!(server = %self.server_id, error = %err, "tool refresh failed");
+                }
+                (
+                    error_output(format!(
+                        "{message} (the tool definition may have changed; the tool list was \
+                         refreshed, so the call can be tried again)"
+                    )),
+                    CallHealth::Healthy,
+                )
             }
             Err(McpError::Rpc { message, .. }) => {
                 self.note_reachable();
                 (error_output(message), CallHealth::Healthy)
+            }
+            Err(err @ McpError::EraChanged(_)) => {
+                self.note_reachable();
+                (
+                    error_output(format!("tool call failed: {err}")),
+                    CallHealth::Healthy,
+                )
             }
             Err(McpError::Timeout(after)) => {
                 let msg = format!("tool call failed: timed out after {}s", after.as_secs_f32());
@@ -1398,8 +1812,88 @@ impl McpClient {
         }
     }
 
+    /// Turns the result of `tools/call` into an output, and marks it as an error
+    /// if it does not conform to the tool's `output_schema`.
+    fn checked_output(
+        &self,
+        name: &str,
+        result: &Value,
+        output_schema: Option<&Value>,
+    ) -> ToolCallOutput {
+        let mut output = format_scrubbed_tool_result(result, |text| self.transport.scrub(text));
+        // A result the tool already reports as failed need not conform.
+        if !output.is_error
+            && let Some(schema) = output_schema
+        {
+            // Checked on the raw result: `output` drops structured
+            // content that is too large to store. Like there, `null`
+            // means that the tool returned no structured content.
+            let content = result.get("structuredContent").filter(|c| !c.is_null());
+            match check_structured_content(schema, content) {
+                SchemaCheck::Conforms => {}
+                SchemaCheck::Unverified => tracing::warn!(
+                    server = %self.server_id,
+                    tool = %name,
+                    "mcp outputSchema could not be fully evaluated; \
+                     structured result was not verified"
+                ),
+                SchemaCheck::Mismatch(reason) => {
+                    output = mark_schema_mismatch(output, &reason);
+                }
+            }
+        }
+        output
+    }
+
+    /// Sends `tools/call`, resending it while a modern server asks only for its
+    /// own state back.
+    ///
+    /// Such a result means the call has not completed, so the resend continues
+    /// the call the user approved instead of starting another one. Requests for
+    /// user input are refused because Shale declares no such capability.
+    async fn call_until_complete(
+        &self,
+        name: &str,
+        mut params: Value,
+        timeout: Duration,
+        output_schema: Option<&Value>,
+    ) -> McpResult<ToolCallOutput> {
+        for _ in 0..=MAX_STATE_ROUND_TRIPS {
+            let result = self
+                .request("tools/call", Some(params.clone()), timeout, true)
+                .await?;
+            if self.modern_version().is_none() || result_type(&result)? == ResultType::Complete {
+                return Ok(self.checked_output(name, &result, output_schema));
+            }
+            let wants_input = result
+                .get("inputRequests")
+                .and_then(Value::as_object)
+                .is_some_and(|requests| !requests.is_empty());
+            match result.get("requestState") {
+                Some(state) if !wants_input => params["requestState"] = state.clone(),
+                _ => {
+                    return Ok(error_output(
+                        "tool call failed: the tool needs more input from the user, which Shale \
+                         does not support",
+                    ));
+                }
+            }
+        }
+        Ok(error_output(
+            "tool call failed: the server kept asking to repeat the call without completing it",
+        ))
+    }
+
     /// Shuts the transport down and marks the client closed.
     pub async fn close(&self) {
+        let subscription = {
+            let mut slot = lock(&self.subscription);
+            slot.closed = true;
+            slot.active.take()
+        };
+        if let Some(subscription) = subscription {
+            subscription.stop().await;
+        }
         self.transport.shutdown().await;
         self.mark_closed("disconnected");
     }
@@ -1412,6 +1906,35 @@ impl McpClient {
             }
         }
         self.bump();
+    }
+}
+
+/// Whether a server that answered `initialize` this way might be modern-only
+/// or want another version. Modern-only servers reject it with an
+/// implementation-defined error.
+fn refuses_initialize(err: &McpError) -> bool {
+    match err {
+        McpError::Rpc { .. }
+        | McpError::VersionRejected { .. }
+        | McpError::InitializeVersionRefused { .. } => true,
+        // A proxy sends these while the server behind it restarts. Only a
+        // JSON-RPC body shows that a `404` came from an MCP server.
+        McpError::HttpStatus { status: 404, body } => body.contains("jsonrpc"),
+        McpError::HttpStatus { status, .. } => {
+            (400..500).contains(status) && FailureKind::of_status(*status) == FailureKind::Final
+        }
+        _ => false,
+    }
+}
+
+/// The versions a server supports if it refused `initialize` because of the
+/// requested one. The list is empty if the server did not send any.
+fn refused_version(err: &McpError) -> Option<Vec<String>> {
+    match err {
+        McpError::VersionRejected { supported }
+        | McpError::InitializeVersionRefused { supported, .. } => Some(supported.clone()),
+        McpError::HttpStatus { body, .. } if refuses_version(body) => Some(Vec::new()),
+        _ => None,
     }
 }
 
@@ -1467,6 +1990,24 @@ async fn event_loop(
                         PROMPTS_LIST_CHANGED_METHOD => client.request_catalog_refresh(true, false),
                         RESOURCES_LIST_CHANGED_METHOD => {
                             client.request_catalog_refresh(false, true);
+                        }
+                        "notifications/subscriptions/acknowledged" => {
+                            let missed_changes = lock(&client.subscription)
+                                .active
+                                .as_ref()
+                                .is_some_and(|s| s.acknowledged(params.as_ref()));
+                            if missed_changes {
+                                client.request_catalog_refresh(true, true);
+                                tools_dirty = true;
+                                if refresh_fut.is_none() && debounce_sleep.is_none() {
+                                    debounce_sleep = Some(Box::pin(tokio::time::sleep(debounce)));
+                                }
+                            }
+                        }
+                        "notifications/cancelled" => {
+                            if let Some(subscription) = &lock(&client.subscription).active {
+                                subscription.cancelled_by_server(params.as_ref());
+                            }
                         }
                         "notifications/progress" => {
                             if let Some(token) = params
@@ -2009,6 +2550,56 @@ mod tests {
             assert!(reason.contains(advice), "{reason}");
             client.close().await;
         }
+    }
+
+    /// A modern server without tools. Records the methods it receives.
+    #[derive(Default)]
+    struct ModernMockTransport {
+        methods: Mutex<Vec<String>>,
+    }
+
+    #[async_trait]
+    impl Transport for ModernMockTransport {
+        async fn request(&self, _id: u64, method: &str, _: Option<Value>) -> McpResult<Value> {
+            lock(&self.methods).push(method.to_owned());
+            match method {
+                "server/discover" => Ok(json!({
+                    "supportedVersions": MODERN_PROTOCOL_VERSIONS,
+                    "capabilities": {},
+                })),
+                _ => Err(McpError::Rpc {
+                    code: -32601,
+                    message: "Method not found".into(),
+                }),
+            }
+        }
+
+        async fn notify(&self, _method: &str, _params: Option<Value>) -> McpResult<()> {
+            Ok(())
+        }
+
+        async fn shutdown(&self) {}
+    }
+
+    #[tokio::test(start_paused = true)]
+    async fn modern_server_without_tools_is_never_pinged() {
+        let (events, receiver) = transport_event_channel(TRANSPORT_EVENT_QUEUE_CAP);
+        let transport = Arc::new(ModernMockTransport::default());
+        let client = McpClient::from_transport(
+            "srv".to_owned(),
+            Arc::clone(&transport) as Arc<dyn Transport>,
+            receiver,
+            ClientOptions::default(),
+        )
+        .await
+        .expect("connect");
+        events.send_notification(TOOLS_LIST_CHANGED_METHOD.to_owned(), None);
+        tokio::time::sleep(Duration::from_secs(5)).await;
+        assert_eq!(
+            *lock(&transport.methods),
+            ["server/discover", "server/discover"]
+        );
+        client.close().await;
     }
 
     #[tokio::test(start_paused = true)]

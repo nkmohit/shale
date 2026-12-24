@@ -20,7 +20,9 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::error::{FailureKind, McpError, McpResult};
-use crate::http::{CONNECT_TIMEOUT, HttpTransport, LAST_EVENT_ID_HEADER, ReplyBudget, SseParser};
+use crate::http::{
+    CONNECT_TIMEOUT, HttpTransport, LAST_EVENT_ID_HEADER, PostEra, ReplyBudget, SseParser,
+};
 use crate::oauth::{AuthRefusal, TokenSet};
 use crate::transport::{MAX_MESSAGE_BYTES, TOOLS_LIST_CHANGED_METHOD};
 
@@ -249,7 +251,7 @@ impl HttpTransport {
         let token = self.bearer().await.map_err(transient)?;
         let had_session = self.session_id().is_some();
         let mut request = self
-            .decorate(self.client.get(self.url.clone()), true)
+            .decorate(self.client.get(self.url.clone()), &PostEra::Legacy)
             .header(ACCEPT, "text/event-stream");
         if let Some(id) = last_event_id {
             request = request.header(HeaderName::from_static(LAST_EVENT_ID_HEADER), id);

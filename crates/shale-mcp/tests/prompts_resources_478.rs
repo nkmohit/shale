@@ -405,6 +405,10 @@ async fn get_prompt_and_read_resource_parse_every_content_type() {
 #[tokio::test]
 async fn completions_follow_capability_and_protocol_version() {
     let respond = |method: &str, _: &Value| {
+        // Every new server is asked for its protocol era first.
+        if method == "server/discover" {
+            return Err(method_not_found());
+        }
         assert_eq!(method, "completion/complete");
         Ok(json!({"completion": {"values": ["rust", "", "ruby\n", 7, "ruby"]}}))
     };

@@ -3,6 +3,7 @@
 #![allow(dead_code)]
 
 pub mod http_server;
+pub mod modern_http_server;
 pub mod tools;
 
 use std::collections::BTreeMap;

@@ -3,8 +3,9 @@
 //! * [`jsonrpc`] — explicit JSON-RPC 2.0 message classification and builders.
 //! * [`stdio`] / [`http`] — the two transports behind the [`Transport`] trait.
 //! * `oauth` — OAuth 2.1 discovery, browser sign-in, and token refresh for HTTP.
-//! * [`McpClient`] — handshake, paginated tool, prompt and resource discovery,
-//!   `tools/call`, `prompts/get`, `resources/read` and `completion/complete`.
+//! * [`protocol`] / [`mirror`]: supported revisions and the modern HTTP headers.
+//! * [`McpClient`] — era detection, handshake, paginated tool, prompt and resource
+//!   discovery, `tools/call`, `prompts/get`, `resources/read` and `completion/complete`.
 //! * [`McpManager`] + [`approval`] — multi-server management and the explicit
 //!   approval gate: a tool call is executed only after the exact
 //!   [`shale_core::ToolCallId`] transitions `Pending → Approved`.
@@ -17,18 +18,18 @@ pub mod http;
 mod http_stream;
 pub mod jsonrpc;
 pub mod manager;
+pub mod mirror;
 mod oauth;
 pub mod output;
 mod output_schema;
+pub mod protocol;
 mod redact;
 pub mod stdio;
+mod subscription;
 pub mod transport;
 
 pub use approval::{ApprovalError, ApprovalGate, MAX_ARGUMENT_BYTES, MAX_ARGUMENT_DEPTH};
-pub use client::{
-    ClientOptions, DEFAULT_LIST_CHANGED_DEBOUNCE, McpClient, PROTOCOL_VERSION,
-    SUPPORTED_PROTOCOL_VERSIONS,
-};
+pub use client::{ClientOptions, DEFAULT_LIST_CHANGED_DEBOUNCE, DEFAULT_PROBE_TIMEOUT, McpClient};
 pub use context::{
     McpParts, McpPromptContent, McpPromptMessage, McpPromptRole, McpResourceBody,
     McpResourceContent, single_line_label,
@@ -42,8 +43,9 @@ pub use output::{
     MAX_OUTPUT_BYTES, TOOL_OUTPUT_OMITTED_PREFIX, TRUNCATION_MARKER, ToolOutputBudget,
     ToolOutputBudgetReport, apply_tool_output_budget, format_tool_result, truncate_utf8,
 };
+pub use protocol::{MODERN_PROTOCOL_VERSIONS, PROTOCOL_VERSION, SUPPORTED_PROTOCOL_VERSIONS};
 pub use transport::{
     LineRead, MAX_MESSAGE_BYTES, MAX_NOTIFICATION_METHOD_BYTES, MAX_NOTIFICATION_PARAMS_BYTES,
-    OVERSIZED_PREFIX_BYTES, TRANSPORT_EVENT_QUEUE_CAP, Transport, TransportEvent,
+    OVERSIZED_PREFIX_BYTES, TRANSPORT_EVENT_QUEUE_CAP, Transport, TransportBinding, TransportEvent,
     TransportEventReceiver, TransportEventSender, read_line_capped, transport_event_channel,
 };
