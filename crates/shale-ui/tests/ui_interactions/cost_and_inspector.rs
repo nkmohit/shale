@@ -193,6 +193,33 @@ fn cost_period_filter_7d_30d_all_updates_displayed_metrics(cx: &mut TestAppConte
     );
 }
 
+/// The hint is far wider than a small window when it is laid out on one line.
+#[gpui_kit::test]
+fn issue_447_reasoning_tooltip_wraps_inside_a_narrow_window(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.inspector_collapsed = false;
+    state.inspector_user_pinned_open = true;
+    let window_width = 900.;
+    let (handle, _view, _) = mount_window_with_size(cx, state, size(px(window_width), px(600.)));
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.hover("inspector-reasoning-label", cx);
+    })
+    .unwrap();
+    cx.executor()
+        .advance_clock(std::time::Duration::from_secs(1));
+    cx.run_until_parked();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let bounds =
+            assert_in_horizontal_bounds(window, "text-tooltip", 0., window_width, "900 px window");
+        assert!(bounds.size.width <= px(320.5), "{bounds:?}");
+        assert!(bounds.size.height > px(30.), "must wrap: {bounds:?}");
+    })
+    .unwrap();
+}
+
 #[gpui_kit::test]
 fn inspector_knowledge_actions_and_reasoning_effort_emit_commands(cx: &mut TestAppContext) {
     let mut state = demo_showcase_state();

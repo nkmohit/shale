@@ -32,7 +32,7 @@ use shale_core::{
     builtin_model_catalog, builtin_presets, calculate_context_budget_from_history_tokens,
     estimate_attachment_tokens, estimate_cost_for_model, estimate_message_tokens, estimate_tokens,
     estimate_turn_cost_usd, extract_tree_artifacts, fold_for_match, is_builtin_theme_name,
-    normalize_lowercase_char,
+    move_text_to_reasoning, normalize_lowercase_char,
 };
 
 use crate::distinct_names::distinct_names;
@@ -865,6 +865,8 @@ pub struct QuickAskState {
     /// Request this window is waiting on. Unique only together with
     /// [`ShaleUiState::window_id`], because every window counts from 1.
     pub active_request_id: Option<u64>,
+    /// Request the user stopped, whose last held-back text may still arrive.
+    pub stopped_request_id: Option<u64>,
     pub next_request_id: u64,
     pub error: Option<String>,
     /// Request held until the user confirms spending past the monthly budget.
@@ -894,6 +896,7 @@ impl QuickAskState {
         self.latency = None;
         self.usage = None;
         self.response_status = None;
+        self.stopped_request_id = None;
     }
 
     /// Returns `true` when `prompt` is the question that the current answer state belongs to,
@@ -945,6 +948,7 @@ impl Default for QuickAskState {
             usage: None,
             response_status: None,
             active_request_id: None,
+            stopped_request_id: None,
             next_request_id: 1,
             error: None,
             pending_over_budget_confirm: None,
@@ -3564,6 +3568,11 @@ impl ShaleUiState {
         window_id == self.window_id && self.quick_ask.active_request_id == Some(request_id)
     }
 
+    /// Like [`Self::owns_quick_ask_request`], for the request that this window stopped last.
+    fn stopped_quick_ask_request(&self, window_id: WindowId, request_id: u64) -> bool {
+        window_id == self.window_id && self.quick_ask.stopped_request_id == Some(request_id)
+    }
+
     /// Enters Edit & Branch mode for `target_id`, staging its attachments and setting the
     /// unsent draft (`current_text` plus the staged attachments) aside.
     ///
@@ -3966,6 +3975,35 @@ impl ShaleUiState {
                     }
                 }
             }
+            CoreEvent::StreamTextWasReasoning {
+                conversation_id,
+                message_id,
+                content_start,
+            } => {
+                if self.active_conversation_id() == Some(conversation_id) {
+                    let row_ix = self.active_row_index(message_id);
+                    if let Some(msg) = self
+                        .active_tree
+                        .as_mut()
+                        .and_then(|tree| tree.get_mut(message_id))
+                    {
+                        let before = estimate_message_tokens(msg);
+                        move_text_to_reasoning(&mut msg.content, &mut msg.reasoning, content_start);
+                        if row_ix.is_some() {
+                            // The next delta notices the new lengths and rescans.
+                            self.active_path_cache
+                                .get_mut()
+                                .replace_history_tokens(before, estimate_message_tokens(msg));
+                        }
+                    }
+                    self.mark_message_text_dirty(message_id);
+                    if self.in_chat_find_open {
+                        // Matches in the moved text now point to the wrong place.
+                        self.recompute_in_chat_find_matches();
+                    }
+                    effect.remeasure_row = row_ix;
+                }
+            }
             CoreEvent::StreamFinished {
                 conversation_id,
                 message_id,
@@ -4093,6 +4131,17 @@ impl ShaleUiState {
                     }
                 }
             }
+            CoreEvent::ArenaTextWasReasoning {
+                session_id,
+                column_index,
+            } => {
+                if let Some(session) = &mut self.arena_session
+                    && session.id == session_id
+                {
+                    session.move_text_to_reasoning(column_index);
+                    self.mark_arena_column_content_dirty(column_index);
+                }
+            }
             CoreEvent::ArenaColumnFinished {
                 session_id,
                 column_index,
@@ -4135,6 +4184,19 @@ impl ShaleUiState {
                     self.quick_ask.response.push_str(&text_delta);
                     self.quick_ask.is_streaming = true;
                     self.quick_ask.error = None;
+                } else if self.stopped_quick_ask_request(window_id, request_id) {
+                    self.quick_ask.response.push_str(&text_delta);
+                }
+            }
+            CoreEvent::QuickAskTextWasReasoning {
+                window_id,
+                request_id,
+            } => {
+                // Quick Ask shows no reasoning, as for providers that send it separately.
+                if self.owns_quick_ask_request(window_id, request_id)
+                    || self.stopped_quick_ask_request(window_id, request_id)
+                {
+                    self.quick_ask.response.clear();
                 }
             }
             CoreEvent::QuickAskCompleted {
@@ -8420,6 +8482,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
         usage: None,
         response_status: Some(MessageStatus::Complete),
         active_request_id: None,
+        stopped_request_id: None,
         next_request_id: 1,
         error: None,
         pending_over_budget_confirm: None,
@@ -11961,6 +12024,66 @@ mod tests {
             rescanned_history_tokens(&state)
         );
         state.apply_core_event(more(" late"));
+        assert_eq!(
+            state.active_history_tokens(),
+            rescanned_history_tokens(&state)
+        );
+    }
+
+    #[test]
+    fn text_that_was_reasoning_moves_out_of_the_answer() {
+        let (mut state, conv_id, reply_id) = streaming_state("Round 1\n\n", Some("Before. "));
+        let delta = |text: &str| CoreEvent::StreamDelta {
+            conversation_id: conv_id,
+            message_id: reply_id,
+            text_delta: text.into(),
+            reasoning_delta: None,
+        };
+        state.apply_core_event(delta("step 1\nstep 2."));
+        let shown = |state: &ShaleUiState| {
+            let msg = state
+                .active_tree
+                .as_ref()
+                .and_then(|tree| tree.get(reply_id))
+                .expect("reply");
+            (
+                state
+                    .message_content_shared(reply_id, &msg.content)
+                    .to_string(),
+                msg.reasoning.clone().unwrap_or_default(),
+            )
+        };
+        assert_eq!(shown(&state).0, "Round 1\n\nstep 1\nstep 2.");
+        state.in_chat_find_open = true;
+        state.in_chat_find_query = "step 2".into();
+        state.recompute_in_chat_find_matches();
+        assert_eq!(
+            state.in_chat_find_matches[0].field,
+            InChatFindField::Content
+        );
+
+        let effect = state.apply_core_event(CoreEvent::StreamTextWasReasoning {
+            conversation_id: conv_id,
+            message_id: reply_id,
+            content_start: "Round 1\n\n".len(),
+        });
+        assert_eq!(effect.remeasure_row, Some(1));
+        assert_eq!(
+            shown(&state),
+            ("Round 1\n\n".into(), "Before. step 1\nstep 2.".into())
+        );
+        let [found] = state.in_chat_find_matches.as_slice() else {
+            panic!("one match: {:?}", state.in_chat_find_matches);
+        };
+        assert_eq!(found.field, InChatFindField::Reasoning);
+        assert_eq!(&shown(&state).1[found.start..found.end], "step 2");
+        assert_eq!(
+            state.active_history_tokens(),
+            rescanned_history_tokens(&state)
+        );
+
+        state.apply_core_event(delta("Answer"));
+        assert_eq!(shown(&state).0, "Round 1\n\nAnswer");
         assert_eq!(
             state.active_history_tokens(),
             rescanned_history_tokens(&state)

@@ -40,11 +40,9 @@ impl TurnMeter {
         }
     }
 
-    /// Records that the model is writing text that the provider client still holds back.
-    pub(super) fn record_output_started(&mut self) {
-        let now_ms = self.elapsed_ms();
-        self.round.record_output_started(now_ms);
-        self.first_token_ms.get_or_insert(now_ms);
+    /// Records that all text of this round so far was reasoning.
+    pub(super) fn record_text_was_reasoning(&mut self) {
+        self.round.record_text_was_reasoning();
     }
 
     pub(super) fn record_tool_call(&mut self) {

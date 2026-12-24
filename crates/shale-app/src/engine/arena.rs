@@ -2,7 +2,6 @@ use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 
-use futures::StreamExt as _;
 use shale_core::{
     ArenaColumn, ArenaSession, ArenaSessionId, ArenaTarget, ConversationId, CoreEvent,
     GenerationMeter, MAX_ARENA_COLUMNS, Message, MessageStatus, ModelPricing, NotificationLevel,
@@ -14,6 +13,7 @@ use shale_providers::{
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
+use super::streaming::next_stream_event;
 use super::turns::{resolve_partial_usage, status_for_finish};
 use super::*;
 
@@ -329,14 +329,10 @@ pub(super) async fn run_arena_column(
     let mut generation = GenerationMeter::default();
 
     let status = loop {
-        let item = tokio::select! {
-            biased;
-            _ = cancel.cancelled() => break MessageStatus::Cancelled,
-            next_item = stream.next() => match next_item {
-                Some(item) => item,
-                None if cancel.is_cancelled() => break MessageStatus::Cancelled,
-                None => break status_for_finish(finish_reason.as_ref()),
-            },
+        let item = match next_stream_event(&mut stream, &cancel).await {
+            Some(item) => item,
+            None if cancel.is_cancelled() => break MessageStatus::Cancelled,
+            None => break status_for_finish(finish_reason.as_ref()),
         };
         match item {
             Ok(CoalescedEvent::Delta(delta)) => {
@@ -377,8 +373,17 @@ pub(super) async fn run_arena_column(
                 | CoalescedEvent::WebCitation(_)
                 | CoalescedEvent::ReplayState { .. },
             ) => {}
-            Ok(CoalescedEvent::OutputStarted) => {
-                generation.record_output_started(started.elapsed().as_millis() as u64);
+            Ok(CoalescedEvent::TextWasReasoning) => {
+                generation.record_text_was_reasoning();
+                if let Ok(mut arenas) = state.active_arenas.lock()
+                    && let Some(run) = arenas.get_mut(&session_id)
+                {
+                    run.session.move_text_to_reasoning(column_index);
+                }
+                state.emit(CoreEvent::ArenaTextWasReasoning {
+                    session_id,
+                    column_index,
+                });
             }
             Err(ProviderError::Cancelled) => break MessageStatus::Cancelled,
             Err(_) if cancel.is_cancelled() => break MessageStatus::Cancelled,

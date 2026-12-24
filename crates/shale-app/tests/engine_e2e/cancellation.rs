@@ -367,10 +367,10 @@ async fn stop_generation_persists_partial_usage_and_nonzero_tps() {
     mock.shutdown().await;
 }
 
-/// Text before a lone `</think>` is held back and then arrives as one delta. A stopped reply
-/// must still be timed from the moment the model began to write, in chat and in Arena.
+/// Text before a lone `</think>` turns out to be reasoning. A stopped reply must still be
+/// timed from the moment the model began to write, in chat and in Arena.
 #[tokio::test]
-async fn stopped_replies_with_held_back_text_are_timed_from_its_start() {
+async fn stopped_replies_with_unmarked_reasoning_are_timed_from_its_start() {
     use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
 
     const HOLD: Duration = Duration::from_millis(200);
@@ -432,7 +432,7 @@ async fn stopped_replies_with_held_back_text_are_timed_from_its_start() {
                 message_id,
                 text_delta,
                 ..
-            } if !text_delta.is_empty() => Some((conversation_id, message_id)),
+            } if text_delta.contains("answer") => Some((conversation_id, message_id)),
             _ => None,
         })
         .await;
@@ -459,7 +459,7 @@ async fn stopped_replies_with_held_back_text_are_timed_from_its_start() {
             session_id,
             text_delta,
             ..
-        } if !text_delta.is_empty() => Some(session_id),
+        } if text_delta.contains("answer") => Some(session_id),
         _ => None,
     })
     .await;

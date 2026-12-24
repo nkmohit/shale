@@ -96,8 +96,10 @@ async fn run_round(
                 });
                 assistant.tool_calls.push(record);
             }
-            StreamPart::OutputStarted
-            | StreamPart::Usage(_)
+            StreamPart::TextWasReasoning => {
+                reasoning.push_str(&std::mem::take(&mut assistant.content));
+            }
+            StreamPart::Usage(_)
             | StreamPart::Finish(_)
             | StreamPart::WebCitation(_)
             | StreamPart::ReplayState { .. } => {}

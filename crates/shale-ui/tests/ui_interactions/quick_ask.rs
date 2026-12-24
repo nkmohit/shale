@@ -194,6 +194,24 @@ fn quick_ask_enter_streams_in_place_stop_and_esc_cancel_and_mod_enter_promotes(
                 ..
             }
         )));
+        // Text that was still held back when Stop was pressed arrives afterwards.
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::QuickAskDelta {
+                    window_id: v.state().window_id,
+                    request_id: 1,
+                    text_delta: " </thi".into(),
+                    reasoning_delta: None,
+                },
+                window,
+                cx,
+            );
+        });
+        assert_eq!(
+            view.read(cx).state().quick_ask.response,
+            "`Send` allows ownership transfer across threads. </thi"
+        );
+        assert!(!view.read(cx).state().quick_ask.is_streaming);
 
         // 3) Re-submit with Enter, complete streaming, then Cmd/Ctrl-Enter promotes with answer.
         qa_input.update(cx, |s, cx| s.focus(window, cx));
@@ -582,7 +600,11 @@ fn quick_ask_in_two_windows_keeps_each_answer_in_its_own_window(cx: &mut TestApp
             text_delta: "Answer for B".into(),
             reasoning_delta: None,
         },
-        // A late error for A must not reach B either.
+        // Late events for A must not reach B either.
+        CoreEvent::QuickAskTextWasReasoning {
+            window_id: window_a,
+            request_id: request_a,
+        },
         CoreEvent::QuickAskError {
             window_id: window_a,
             request_id: request_a,

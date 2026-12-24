@@ -12,9 +12,6 @@
 //! Usage that was estimated from the received text and reasoning, because the reply was
 //! stopped early, is measured over all of that output.
 //!
-//! When a provider client holds text back until it knows whether the text is reasoning, the
-//! time starts when the model began to write it, not when it was released.
-//!
 //! A reply that was not really streamed has no measurable rate. That is reported as "no
 //! sample" instead of dividing by a tiny duration.
 
@@ -110,10 +107,9 @@ impl GenerationMeter {
         }
     }
 
-    /// Records that the model is writing text that is held back for now. Whether it is
-    /// reasoning is not known yet, so it does not start the span of visible text.
-    pub fn record_output_started(&mut self, now_ms: u64) {
-        self.all.record(now_ms);
+    /// Records that all text so far was reasoning, so visible text has not started yet.
+    pub fn record_text_was_reasoning(&mut self) {
+        self.visible = DeltaSpan::default();
     }
 
     /// Records a completed tool call. Tool calls arrive whole, so the time spent generating
@@ -123,7 +119,7 @@ impl GenerationMeter {
         self.visible.extend(now_ms);
     }
 
-    /// Time of the first text or reasoning, including text that was held back.
+    /// Time of the first text or reasoning.
     #[must_use]
     pub const fn first_delta_ms(&self) -> Option<u64> {
         self.all.first_ms
@@ -214,14 +210,14 @@ mod tests {
     }
 
     #[test]
-    fn held_back_text_is_timed_from_its_start() {
-        let mut held = GenerationMeter::default();
-        held.record_output_started(1_000);
-        held.record_delta(3_000, true, false);
-        assert_eq!(held.first_delta_ms(), Some(1_000));
-        assert_eq!(rate(&held, &usage(100, 0)), Some(50.0));
-        // The visible text itself arrived as one chunk.
-        assert_eq!(held.sample(&usage(100, 40)), None);
+    fn text_that_was_reasoning_does_not_start_visible_output() {
+        let mut meter = GenerationMeter::default();
+        meter.record_delta(1_000, true, false);
+        meter.record_text_was_reasoning();
+        meter.record_delta(9_000, true, false);
+        meter.record_delta(10_000, true, false);
+        assert_eq!(rate(&meter, &usage(4_100, 4_000)), Some(100.0));
+        assert_eq!(meter.first_delta_ms(), Some(1_000));
     }
 
     #[test]

@@ -86,12 +86,12 @@ impl FinishReason {
 /// successful stream.
 #[derive(Debug, Clone, PartialEq)]
 pub enum StreamPart {
-    /// The model has started to answer, but the text is held back until it is
-    /// known whether it is reasoning. Sent at most once, before that text, so
-    /// that latency is measured from the arrival of the first token.
-    OutputStarted,
     /// Visible answer text delta.
     Text(String),
+    /// All `Text` sent so far in this response was reasoning. Some servers stream
+    /// `reasoning…</think>answer` without an opening tag, so only the closing tag
+    /// shows it. Sent at most once.
+    TextWasReasoning,
     /// Reasoning / thinking text delta.
     Reasoning(String),
     /// A complete tool call.
