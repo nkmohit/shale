@@ -492,9 +492,14 @@ mod tests {
         state.apply_core_event(CoreEvent::ConversationLoaded {
             tree: Box::new(tree.clone()),
         });
-        if let Some(AppCommand::SetConversationSelection { model, params, .. }) =
-            state.bind_active_conversation()
+        if let Some(AppCommand::SetConversationSelection {
+            preset_id,
+            model,
+            params,
+            ..
+        }) = state.bind_active_conversation()
         {
+            tree.conversation_mut().preset_id = preset_id;
             tree.conversation_mut().model_binding = Some(model);
             tree.conversation_mut().model_params = Some(params);
         }
