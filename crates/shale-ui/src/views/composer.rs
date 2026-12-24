@@ -3,7 +3,7 @@
 //! The field follows the GPUI `input` example (flat inset, border chrome). Send uses the
 //! gpui.rs counter's inverted button. Shortcut text lives in tooltips.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
@@ -12,11 +12,11 @@ use gpui_kit::base::Disableable as _;
 use gpui_kit::component::button::{Button, ButtonVariants as _};
 use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::component::scroll::ScrollableElement as _;
-use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, h_flex, v_flex};
+use gpui_kit::component::{ActiveTheme as _, Icon, IconName, Sizable as _, Size, h_flex, v_flex};
 use gpui_kit::{
-    AnyElement, App, Context, Focusable as _, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, Pixels, ScrollHandle, SharedString, Styled as _, Window, div, prelude::*,
-    px, relative,
+    AnyElement, App, Bounds, Context, Focusable as _, FontWeight, InteractiveElement as _,
+    IntoElement, ParentElement as _, Pixels, ScrollHandle, SharedString, Styled as _, Window, div,
+    prelude::*, px, relative,
 };
 
 use shale_core::{
@@ -55,6 +55,119 @@ const COMPOSER_MAX_HEIGHT_SHARE: f32 = 0.75;
 /// The same limit while template fields are filled in. They need their own lines in a narrow
 /// column, and the `/` and `@` menus are closed then.
 const COMPOSER_MAX_HEIGHT_SHARE_WITH_FIELDS: f32 = 0.85;
+/// Most rows that the text field shows before it scrolls. It shows fewer when less space is left.
+pub(crate) const COMPOSER_FIELD_MAX_ROWS: usize = 8;
+/// Line height (rem) of the kit's text fields.
+const TEXT_FIELD_LINE_HEIGHT: f32 = 1.25;
+/// Height (rem) of the kit's small input, which the template fields use.
+const PROMPT_VAR_FIELD_HEIGHT: f32 = 1.5;
+/// Most lines of template fields shown at once. More of them scroll.
+const PROMPT_VAR_MAX_LINES: f32 = 3.0;
+/// Largest share of the template field bar that the command takes beside the fields.
+const PROMPT_VAR_COMMAND_MAX_SHARE: f32 = 0.35;
+/// Vertical padding (px) of the template field bar.
+const PROMPT_VAR_BAR_PADDING_Y: f32 = 6.0;
+/// Space (px) between the lines of the template field bar.
+const PROMPT_VAR_BAR_GAP: f32 = 6.0;
+
+/// How the parts of the composer share the height they have.
+///
+/// The toolbar and the banners never shrink. The chips give way first, down to one line, then the
+/// text field, and last the template fields. The text field can only change its height in whole
+/// rows, so the number of rows that fit is worked out from the heights of the last frame.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ComposerFit {
+    field_rows: usize,
+    /// Replaces the usual share of the chat column when the smallest layout needs more than that.
+    raised_max_height: Option<Pixels>,
+}
+
+impl Default for ComposerFit {
+    fn default() -> Self {
+        Self {
+            field_rows: COMPOSER_FIELD_MAX_ROWS,
+            raised_max_height: None,
+        }
+    }
+}
+
+/// Sizes that decide how many rows of the text field fit.
+#[derive(Clone, Copy, Debug, Default)]
+struct ComposerSizes {
+    column: Pixels,
+    max_share: f32,
+    /// Parts that never shrink: banners, toolbar, padding, and borders.
+    solid: Pixels,
+    /// One line of chips, or zero without chips.
+    extras_min: Pixels,
+    /// The template fields as they are, and the least they need. Both are zero while closed.
+    prompt_vars: Pixels,
+    prompt_vars_min: Pixels,
+    field_padding: Pixels,
+    field_line: Pixels,
+}
+
+impl ComposerSizes {
+    fn fit(&self) -> ComposerFit {
+        let usual_max = self.column * self.max_share;
+        let without_field_rows = self.solid + self.extras_min + self.field_padding;
+        let smallest = without_field_rows + self.prompt_vars_min + self.field_line;
+        let max_height = usual_max.max(smallest).min(self.column);
+        let left = max_height - without_field_rows - self.prompt_vars;
+        // The small addition keeps rounding to device pixels from costing a whole row.
+        let rows = (left / self.field_line.max(px(1.)) + 0.02).floor().max(1.0) as usize;
+        ComposerFit {
+            field_rows: rows.min(COMPOSER_FIELD_MAX_ROWS),
+            raised_max_height: (smallest > usual_max).then_some(max_height),
+        }
+    }
+}
+
+/// Layout of the composer, carried from one frame to the next.
+#[derive(Default)]
+pub(crate) struct ComposerFitState {
+    sizes: Cell<ComposerSizes>,
+    fit: Cell<ComposerFit>,
+    /// Width of the chat column in the last frame. Unlike the estimate that the toolbar uses, it
+    /// takes the Artifact pane into account.
+    column_width: Cell<Option<Pixels>>,
+    /// Narrower columns put the template fields on lines of their own.
+    prompt_vars_row_width: Cell<Pixels>,
+    /// Row limit that the text field has now.
+    applied_rows: Cell<Option<usize>>,
+}
+
+impl ComposerFitState {
+    /// Whether the column is too narrow for the template fields between the command and the
+    /// buttons.
+    fn stacks_prompt_vars(&self) -> bool {
+        self.column_width
+            .get()
+            .is_some_and(|width| width < self.prompt_vars_row_width.get())
+    }
+}
+
+/// Least width of the chat column in which the template fields fit between the command, which takes
+/// up to `PROMPT_VAR_COMMAND_MAX_SHARE`, and the two buttons, which are about 7 rem wide.
+fn prompt_vars_row_width(ui: UiFontScale, rem: Pixels) -> Pixels {
+    let gaps = px(16.);
+    let padding = px(52.);
+    (ui.px(220.) + rem * 7. + gaps) / (1. - PROMPT_VAR_COMMAND_MAX_SHARE) + padding
+}
+
+/// Heights of the smallest form of the template field bar: `header` is the line with the command
+/// and the buttons, `min` the whole bar with one line of fields.
+fn prompt_var_bar_heights(stacked: bool, ui: UiFontScale, rem: Pixels) -> (Pixels, Pixels) {
+    // The tallest item is either a kit button (rem) or the command, which follows the zoom only.
+    let header = (rem * PROMPT_VAR_FIELD_HEIGHT).max(ui.px(24.));
+    let field = rem * PROMPT_VAR_FIELD_HEIGHT;
+    let content = if stacked {
+        header + px(PROMPT_VAR_BAR_GAP) + field
+    } else {
+        header.max(field)
+    };
+    (header, content + px(2. * PROMPT_VAR_BAR_PADDING_Y + 1.))
+}
 
 /// What decides whether the selected row of a composer menu has to be scrolled into view again.
 #[derive(Clone, Copy, PartialEq)]
@@ -312,6 +425,29 @@ pub(crate) fn cached_attachment_preview_body(
 }
 
 impl ShaleRootView {
+    /// Returns the listener for the column that holds the message area and the composer. It works
+    /// out how many rows of the text field fit, and asks for one more frame when that changed.
+    pub(crate) fn fit_composer_to_column(
+        &self,
+    ) -> impl Fn(Vec<Bounds<Pixels>>, &mut Window, &mut App) + 'static {
+        let state = self.composer_fit.clone();
+        move |children, window, _| {
+            let (Some(first), Some(last)) = (children.first(), children.last()) else {
+                return;
+            };
+            let fit = ComposerSizes {
+                column: last.bottom() - first.top(),
+                ..state.sizes.get()
+            }
+            .fit();
+            let was_stacked = state.stacks_prompt_vars();
+            state.column_width.set(Some(last.size.width));
+            if state.fit.replace(fit) != fit || state.stacks_prompt_vars() != was_stacked {
+                window.request_animation_frame();
+            }
+        }
+    }
+
     /// Renders the composer, and separately the menus and popovers that float above it. The caller
     /// puts those into the message area, whose height is the space they have.
     pub(crate) fn render_composer(
@@ -319,6 +455,12 @@ impl ShaleRootView {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> (AnyElement, Vec<AnyElement>) {
+        let fit = self.composer_fit.fit.get();
+        if self.composer_fit.applied_rows.replace(Some(fit.field_rows)) != Some(fit.field_rows) {
+            self.composer_input.update(cx, |input, cx| {
+                input.set_auto_grow(1, fit.field_rows, cx);
+            });
+        }
         let p = ShalePalette::from_app(cx);
         let mono = cx.theme().mono_font_family.clone();
         let text_value = self.composer_input.read(cx).value();
@@ -933,15 +1075,76 @@ impl ShaleRootView {
                 )
         });
 
-        // Banners, chips, and the attachment preview. They scroll when the composer reaches its
-        // height limit, so that the field and the toolbar with Send always stay in the window.
+        let rem = window.rem_size();
+        // Questions and warnings. They never shrink or scroll, because sending waits for them.
+        let mut banners = v_flex()
+            .id("composer-banners")
+            .test_support()
+            .w_full()
+            .flex_shrink_0();
+        // Chips and the attachment preview. They scroll when the composer reaches its height limit.
+        let extras_scroll = window
+            .use_keyed_state("composer-extras-scroll", cx, |_, _| ScrollHandle::new())
+            .read(cx)
+            .clone();
+        let has_chips =
+            !attachments.is_empty() || !knowledge_folders.is_empty() || !pending_urls.is_empty();
+        // One line of chips: the padding above it, a chip, and a little space below.
+        let extras_min_h = if has_chips {
+            px(12.) + ui.px(24.)
+        } else {
+            px(0.)
+        };
         let mut extras = v_flex()
             .id("composer-extras")
             .test_support()
             .w_full()
             .min_h_0()
+            .track_scroll(&extras_scroll)
             .overflow_y_scroll();
+        let field_padding = rem + Size::Medium.input_py() * 2.;
+        let field_line = (rem * TEXT_FIELD_LINE_HEIGHT).round();
+        self.composer_fit
+            .prompt_vars_row_width
+            .set(prompt_vars_row_width(ui, rem));
+        let stacked_prompt_vars = self.composer_fit.stacks_prompt_vars();
+        let (prompt_vars_header_h, prompt_vars_min_h) =
+            prompt_var_bar_heights(stacked_prompt_vars, ui, rem);
+        let max_height_share = if self.active_prompt_vars.is_some() {
+            COMPOSER_MAX_HEIGHT_SHARE_WITH_FIELDS
+        } else {
+            COMPOSER_MAX_HEIGHT_SHARE
+        };
+        let composer_fit = self.composer_fit.clone();
+        let has_prompt_vars = self.active_prompt_vars.is_some();
         let card = v_flex()
+            .on_children_prepainted(move |parts, _, _| {
+                // The children start with the banners, the chips, and the template fields while
+                // they are open. They end with the text field and the toolbar. Everything but
+                // the chips, the template fields, and the text field keeps its height.
+                let height = |ix: usize| parts.get(ix).map_or(px(0.), |part| part.size.height);
+                let prompt_vars = if has_prompt_vars { height(2) } else { px(0.) };
+                let all: Pixels = parts.iter().map(|part| part.size.height).sum();
+                let field = height(parts.len().saturating_sub(2));
+                let fixed = all - height(1) - prompt_vars - field;
+                composer_fit.sizes.set(ComposerSizes {
+                    // Set by the column around the composer.
+                    column: px(0.),
+                    max_share: max_height_share,
+                    // The padding of the composer (0.75 rem) and three borders of 1px, with one
+                    // more pixel for rounding.
+                    solid: fixed + rem * 0.75 + px(4.),
+                    extras_min: extras_min_h,
+                    prompt_vars,
+                    prompt_vars_min: if has_prompt_vars {
+                        prompt_vars_min_h
+                    } else {
+                        px(0.)
+                    },
+                    field_padding,
+                    field_line,
+                });
+            })
             .id("shale-composer-card")
             .test_support()
             .w_full()
@@ -959,7 +1162,7 @@ impl ShaleRootView {
             .when(is_focused, |this| this.shadow(focus_ring_shadow(p)));
 
         if editing_id.is_some() {
-            extras = extras.child(
+            banners = banners.child(
                 h_flex()
                     .px(px(12.))
                     .py(px(6.))
@@ -1002,7 +1205,7 @@ impl ShaleRootView {
         if self.state.pending_over_budget_confirm {
             let spend = self.state.monthly_cost_summary().total_cost_usd;
             let limit = self.state.monthly_budget_usd;
-            extras = extras.child(
+            banners = banners.child(
                 h_flex()
                     .id("composer-over-budget-banner")
                     .test_support()
@@ -1055,7 +1258,7 @@ impl ShaleRootView {
         }
 
         // Context chips: local knowledge folder pills + pending URL pills + attached files
-        if !attachments.is_empty() || !knowledge_folders.is_empty() || !pending_urls.is_empty() {
+        if has_chips {
             let mut chip_row = h_flex().px(px(12.)).pt(px(10.)).gap(px(6.)).flex_wrap();
             for (idx, folder) in knowledge_folders.into_iter().enumerate() {
                 let enabled = folder.enabled && rag_enabled;
@@ -1377,17 +1580,37 @@ impl ShaleRootView {
         let send_stop_focus = keyed_focus_handle("focus-composer-send-stop", window, cx);
         let paste_view = cx.entity().downgrade();
 
-        // Stays outside the scrolling part, because typing goes into its fields.
+        // Stays outside the scrolling part, because typing goes into its fields. With many fields,
+        // the fields scroll beside or below the command and the buttons.
         let mut prompt_var_bar = None;
         if let Some(ref active_vars) = self.active_prompt_vars {
+            // Keeps the focused field in view, also when Tab moves to a hidden one.
+            let focused_field = active_vars
+                .inputs
+                .iter()
+                .position(|input| input.read(cx).focus_handle(cx).is_focused(window))
+                .unwrap_or(0);
+            let fields_scroll = composer_menu_scroll_handle(
+                "prompt-var-scroll",
+                focused_field,
+                active_vars.inputs.len(),
+                window,
+                cx,
+            );
             let mut fields_row = h_flex()
-                .flex_1()
-                // In a narrow column the fields get a line of their own.
-                .min_w(ui.px(200.))
-                .max_w_full()
+                .id("prompt-var-fields")
+                .test_support()
+                .w_full()
+                .min_h_0()
+                .max_h(
+                    rem * (PROMPT_VAR_FIELD_HEIGHT * PROMPT_VAR_MAX_LINES)
+                        + px(PROMPT_VAR_BAR_GAP * (PROMPT_VAR_MAX_LINES - 1.)),
+                )
                 .flex_wrap()
                 .items_center()
-                .gap(px(6.));
+                .gap(px(PROMPT_VAR_BAR_GAP))
+                .track_scroll(&fields_scroll)
+                .overflow_y_scroll();
             for (idx, (var, input_entity)) in active_vars
                 .variables
                 .iter()
@@ -1420,91 +1643,134 @@ impl ShaleRootView {
                 );
             }
 
-            prompt_var_bar = Some(
-                h_flex()
-                    .id("shale-prompt-var-bar")
-                    .test_support()
-                    .flex_shrink_0()
-                    .aria_label(format!(
-                        "Fill template variables for {}",
-                        active_vars.template.command
-                    ))
-                    .w_full()
-                    .px(px(10.))
-                    .py(px(6.))
-                    .gap(px(8.))
-                    .flex_wrap()
-                    .items_center()
-                    .justify_between()
-                    .bg(p.surface)
-                    .border_b_1()
-                    .border_color(p.border_subtle)
-                    .child(
-                        div()
-                            .px(px(6.))
-                            .py(px(2.))
-                            .rounded(px(4.))
-                            .bg(p.primary.opacity(0.12))
-                            .text_size(ui.px(11.))
-                            .font_family(mono.clone())
-                            .font_weight(FontWeight::SEMIBOLD)
-                            .text_color(p.primary)
-                            .min_w_0()
-                            .max_w_full()
-                            .truncate()
-                            .child(active_vars.template.command.clone()),
-                    )
-                    .child(fields_row)
-                    .child(
-                        h_flex()
-                            .gap(px(4.))
-                            .items_center()
-                            .flex_shrink_0()
-                            .child(
-                                Button::new("prompt-var-insert-btn")
-                                    .primary()
-                                    .xsmall()
-                                    .label("Insert ↵")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.commit_prompt_var_fill(window, cx);
-                                    })),
-                            )
-                            .child(
-                                Button::new("prompt-var-cancel-btn")
-                                    .ghost()
-                                    .xsmall()
-                                    .label("Esc")
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        this.cancel_prompt_var_fill(window, cx);
-                                    })),
-                            ),
-                    ),
-            );
+            let command = div()
+                .px(px(6.))
+                .py(px(2.))
+                .rounded(px(4.))
+                .bg(p.primary.opacity(0.12))
+                .text_size(ui.px(11.))
+                .font_family(mono.clone())
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(p.primary)
+                .min_w_0()
+                .truncate()
+                .child(active_vars.template.command.clone());
+            let buttons = h_flex()
+                .h(prompt_vars_header_h)
+                .gap(px(4.))
+                .items_center()
+                .flex_shrink_0()
+                .child(
+                    Button::new("prompt-var-insert-btn")
+                        .primary()
+                        .xsmall()
+                        .label("Insert ↵")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.commit_prompt_var_fill(window, cx);
+                        })),
+                )
+                .child(
+                    Button::new("prompt-var-cancel-btn")
+                        .ghost()
+                        .xsmall()
+                        .label("Esc")
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            this.cancel_prompt_var_fill(window, cx);
+                        })),
+                );
+            let fields = v_flex()
+                .relative()
+                .min_w_0()
+                .min_h_0()
+                .child(fields_row)
+                .vertical_scrollbar(&fields_scroll);
+            let bar = v_flex()
+                .id("shale-prompt-var-bar")
+                .test_support()
+                .aria_label(format!(
+                    "Fill template variables for {}",
+                    active_vars.template.command
+                ))
+                .w_full()
+                .min_h(prompt_vars_min_h)
+                .px(px(10.))
+                .py(px(PROMPT_VAR_BAR_PADDING_Y))
+                .gap(px(PROMPT_VAR_BAR_GAP))
+                .bg(p.surface)
+                .border_b_1()
+                .border_color(p.border_subtle);
+            prompt_var_bar = Some(if stacked_prompt_vars {
+                // In a narrow column the fields get lines of their own.
+                bar.child(
+                    h_flex()
+                        .flex_shrink_0()
+                        .justify_between()
+                        .gap(px(8.))
+                        .child(command)
+                        .child(buttons),
+                )
+                .child(fields.w_full())
+            } else {
+                bar.child(
+                    h_flex()
+                        .w_full()
+                        .min_h_0()
+                        // Gives the fields the height of the bar, so that they scroll inside it.
+                        .items_stretch()
+                        .gap(px(8.))
+                        .child(
+                            h_flex()
+                                .min_w_0()
+                                .max_w(relative(PROMPT_VAR_COMMAND_MAX_SHARE))
+                                .flex_shrink_0()
+                                .child(command),
+                        )
+                        .child(fields.flex_1().justify_center())
+                        .child(h_flex().flex_shrink_0().child(buttons)),
+                )
+            });
         }
 
         let card = card
-            .child(extras)
+            .child(banners)
+            .child(
+                v_flex()
+                    .relative()
+                    .w_full()
+                    .min_h(extras_min_h)
+                    // Shrinks to its minimum before the text field loses any height.
+                    .flex_shrink(1_000_000.)
+                    .child(extras)
+                    .vertical_scrollbar(&extras_scroll),
+            )
             .children(prompt_var_bar)
             .child(
-                div()
+                v_flex()
                     .id("composer-input-wrap")
                     .test_support()
-                    .flex_shrink_0()
+                    // The field has as many rows as fit, see `ComposerFit`. Until a change of the
+                    // space reaches it, one frame later, it is cut off here instead of pushing
+                    // the toolbar out of the window. The template fields shrink after it.
+                    .min_h(field_padding + field_line)
+                    .flex_shrink(1_000.)
+                    .overflow_hidden()
                     .aria_label(send_hint.clone())
                     .tooltip(text_tooltip(send_hint.clone()))
                     .px_3()
                     .py_2()
                     .child(
-                        Textarea::new(&self.composer_input)
-                            .appearance(false)
-                            .aria_label("Message composer")
-                            .on_paste(move |item, window, cx| {
-                                paste_view
-                                    .update(cx, |this, cx| {
-                                        this.handle_composer_paste(item, window, cx)
-                                    })
-                                    .unwrap_or(false)
-                            }),
+                        div().w_full().flex_shrink_0().child(
+                            Textarea::new(&self.composer_input)
+                                .appearance(false)
+                                .aria_label("Message composer")
+                                .on_paste(move |item, window, cx| {
+                                    paste_view
+                                        .update(cx, |this, cx| {
+                                            this.handle_composer_paste(item, window, cx)
+                                        })
+                                        .unwrap_or(false)
+                                }),
+                        ),
                     ),
             )
             .child(
@@ -2254,11 +2520,6 @@ impl ShaleRootView {
                 })
         });
 
-        let max_height_share = if self.active_prompt_vars.is_some() {
-            COMPOSER_MAX_HEIGHT_SHARE_WITH_FIELDS
-        } else {
-            COMPOSER_MAX_HEIGHT_SHARE
-        };
         let mut floating: Vec<AnyElement> = Vec::new();
         floating.extend(slash_menu.map(above_composer));
         floating.extend(mention_menu.map(above_composer));
@@ -2277,7 +2538,10 @@ impl ShaleRootView {
             .id("shale-composer")
             .test_support()
             .w_full()
-            .max_h(relative(max_height_share))
+            .map(|this| match fit.raised_max_height {
+                Some(height) => this.max_h(height),
+                None => this.max_h(relative(max_height_share)),
+            })
             .px_4()
             .pt_1()
             .pb_2()
@@ -2297,6 +2561,50 @@ impl ShaleRootView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn composer_fit_gives_the_field_the_rows_that_are_left() {
+        let sizes = ComposerSizes {
+            column: px(566.),
+            max_share: 0.75,
+            solid: px(165.),
+            extras_min: px(46.),
+            field_padding: px(44.),
+            field_line: px(35.),
+            ..ComposerSizes::default()
+        };
+        // 424.5 - 165 - 46 - 44 = 169.5, which is less than five rows of 35.
+        assert_eq!(
+            sizes.fit(),
+            ComposerFit {
+                field_rows: 4,
+                raised_max_height: None,
+            }
+        );
+        let roomy = ComposerSizes {
+            column: px(1_000.),
+            ..sizes
+        };
+        assert_eq!(roomy.fit(), ComposerFit::default());
+        // Fixed parts that need more than the share raise the limit, but never past the column.
+        let crowded = ComposerSizes {
+            solid: px(400.),
+            ..sizes
+        };
+        assert_eq!(
+            crowded.fit(),
+            ComposerFit {
+                field_rows: 1,
+                raised_max_height: Some(px(525.)),
+            }
+        );
+        let overfull = ComposerSizes {
+            solid: px(600.),
+            ..sizes
+        };
+        assert_eq!(overfull.fit().raised_max_height, Some(px(566.)));
+        assert_eq!(overfull.fit().field_rows, 1);
+    }
 
     #[test]
     fn composer_model_pill_width_steps_monotonically_with_center_width() {

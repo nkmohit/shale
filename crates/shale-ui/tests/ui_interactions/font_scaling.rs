@@ -863,6 +863,300 @@ fn zoom_keeps_every_composer_and_chat_control_in_view_at_1024x700(cx: &mut TestA
     check_chat_surfaces(cx, 1024., 700.);
 }
 
+/// What the composer asks or shows while it also holds a long draft and several chips.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum LongDraftCase {
+    Plain,
+    Editing,
+    OverBudget,
+    EditingOverBudget,
+    Streaming,
+    ManyTemplateFields,
+    ManyTemplateFieldsWithBanners,
+}
+
+impl LongDraftCase {
+    const ALL: [Self; 7] = [
+        Self::Plain,
+        Self::Editing,
+        Self::OverBudget,
+        Self::EditingOverBudget,
+        Self::Streaming,
+        Self::ManyTemplateFields,
+        Self::ManyTemplateFieldsWithBanners,
+    ];
+
+    fn edits(self) -> bool {
+        matches!(
+            self,
+            Self::Editing | Self::EditingOverBudget | Self::ManyTemplateFieldsWithBanners
+        )
+    }
+
+    fn over_budget(self) -> bool {
+        matches!(
+            self,
+            Self::OverBudget | Self::EditingOverBudget | Self::ManyTemplateFieldsWithBanners
+        )
+    }
+
+    fn has_fields(self) -> bool {
+        matches!(
+            self,
+            Self::ManyTemplateFields | Self::ManyTemplateFieldsWithBanners
+        )
+    }
+
+    /// Everything that the user may have to press.
+    fn controls(self) -> Vec<&'static str> {
+        let mut ids = vec![if self == Self::Streaming {
+            "composer-stop-btn"
+        } else {
+            "composer-send-btn"
+        }];
+        if self.edits() {
+            ids.push("cancel-edit-branch");
+        }
+        if self.over_budget() {
+            ids.extend([
+                "composer-over-budget-confirm",
+                "composer-over-budget-cancel",
+            ]);
+        }
+        if self.has_fields() {
+            ids.extend(["prompt-var-insert-btn", "prompt-var-cancel-btn"]);
+        }
+        ids
+    }
+}
+
+/// Lists the `ids` that are not completely inside both the window and the composer.
+fn controls_out_of_view(window: &gpui_kit::Window, ids: &[&'static str]) -> Vec<String> {
+    let viewport = gpui_kit::Bounds::new(point(px(0.), px(0.)), window.viewport_size());
+    let composer = window.find("shale-composer").bounds().intersect(&viewport);
+    let slack = px(0.5);
+    ids.iter()
+        .filter_map(|id| {
+            let Some(control) = window.try_find(*id) else {
+                return Some(format!("{id} is not shown"));
+            };
+            let bounds = control.bounds();
+            let inside = bounds.top() >= composer.top() - slack
+                && bounds.bottom() <= composer.bottom() + slack
+                && bounds.left() >= composer.left() - slack
+                && bounds.right() <= composer.right() + slack;
+            (!inside).then(|| format!("{id} {bounds:?} is not inside {composer:?}"))
+        })
+        .collect()
+}
+
+/// Checks every zoom step, prose size, and side pane with a long draft and several chips.
+fn check_long_drafts(cx: &mut TestAppContext, cases: &[LongDraftCase]) {
+    let mut state = crowded_chat_state();
+    let attachment = state.composer_attachments[0].clone();
+    for ix in 0..3 {
+        state.composer_attachments.push(shale_core::Attachment {
+            id: shale_core::AttachmentId::new(),
+            name: format!("notes-{ix}.md"),
+            ..attachment.clone()
+        });
+    }
+    let fields: String = (0..9).map(|ix| format!("{{{{field_{ix}}}}} ")).collect();
+    state.prompt_library =
+        shale_core::PromptLibrary::from_templates(vec![shale_core::PromptTemplate::new(
+            "/many",
+            "Many fields",
+            fields,
+        )]);
+    let (handle, view, _captured) = mount_window_with_size(cx, state, size(px(900.), px(600.)));
+    let mut problems: Vec<String> = Vec::new();
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        let composer = view.read(cx).composer_input().clone();
+        for &case in cases {
+            if case.has_fields() {
+                composer.update(cx, |input, cx| {
+                    input.focus(window, cx);
+                    input.set_value("/many", window, cx);
+                });
+                view.update(cx, |v, _| v.state_mut().slash_menu_open = true);
+                window.render_frame(cx);
+                window.press("tab", cx);
+            }
+            composer.update(cx, |input, cx| {
+                input.set_value("One more line of the question\n".repeat(12), window, cx);
+            });
+            view.update(cx, |v, cx| {
+                let state = v.state_mut();
+                state.slash_menu_open = false;
+                let tree = state.active_tree.as_mut().expect("chat");
+                let message_id = tree.conversation().active_leaf.expect("message");
+                tree.get_mut(message_id).expect("message").status =
+                    if case == LongDraftCase::Streaming {
+                        MessageStatus::Streaming
+                    } else {
+                        MessageStatus::Complete
+                    };
+                state.editing_message_id = case.edits().then_some(message_id);
+                state.pending_over_budget_confirm = case.over_budget();
+                cx.notify();
+            });
+            let controls = case.controls();
+            for pane in [SidePane::None, SidePane::Inspector, SidePane::Artifact] {
+                let toggle = |window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
+                    view.update(cx, |v, cx| match pane {
+                        SidePane::None => {}
+                        SidePane::Inspector => v.toggle_inspector(window, cx),
+                        SidePane::Artifact => v.toggle_artifact_pane(window, cx),
+                    });
+                };
+                toggle(window, cx);
+                for prose in [12.0, 14.0, 16.0, 18.0, 20.0] {
+                    view.update(cx, |v, cx| v.set_prose_size_px(prose, cx));
+                    for zoom in ZOOM_STEPS {
+                        view.update(cx, |v, cx| v.set_ui_font_scale(zoom, cx));
+                        // The text field gets its number of rows one frame after the change.
+                        window.render_frame(cx);
+                        window.render_frame(cx);
+                        let mut found = controls_out_of_view(window, &controls);
+                        found.extend(outside_list_problem(
+                            window,
+                            "composer-extras",
+                            "composer-knowledge-0",
+                        ));
+                        found.extend(elements_cut_off_below(
+                            window,
+                            "shale-composer",
+                            &["composer-extras", "prompt-var-fields"],
+                        ));
+                        problems.extend(found.into_iter().map(|problem| {
+                            format!(
+                                "{case:?} {:.0}% prose {prose} beside {pane:?}: {problem}",
+                                zoom * 100.0
+                            )
+                        }));
+                    }
+                }
+                toggle(window, cx);
+            }
+            if case.has_fields() {
+                window.click("prompt-var-cancel-btn", cx);
+            }
+        }
+    })
+    .unwrap();
+    let count = problems.len();
+    problems.truncate(40);
+    assert!(problems.is_empty(), "{count} problems: {problems:#?}");
+}
+
+#[gpui_kit::test]
+fn long_draft_keeps_send_stop_and_questions_in_view_at_every_zoom_and_prose_size(
+    cx: &mut TestAppContext,
+) {
+    let cases: Vec<_> = LongDraftCase::ALL
+        .into_iter()
+        .filter(|case| !case.has_fields())
+        .collect();
+    check_long_drafts(cx, &cases);
+}
+
+#[gpui_kit::test]
+fn long_draft_keeps_many_template_fields_and_their_buttons_in_view(cx: &mut TestAppContext) {
+    let cases: Vec<_> = LongDraftCase::ALL
+        .into_iter()
+        .filter(|case| case.has_fields())
+        .collect();
+    check_long_drafts(cx, &cases);
+}
+
+#[gpui_kit::test]
+fn tab_scrolls_the_focused_template_field_into_view(cx: &mut TestAppContext) {
+    let mut state = crowded_chat_state();
+    let fields: String = (0..9).map(|ix| format!("{{{{field_{ix}}}}} ")).collect();
+    state.prompt_library =
+        shale_core::PromptLibrary::from_templates(vec![shale_core::PromptTemplate::new(
+            "/many",
+            "Many fields",
+            fields,
+        )]);
+    let (handle, view, _captured) = mount_window_with_size(cx, state, size(px(900.), px(600.)));
+    cx.update_window(handle.into(), |_, window, cx| {
+        view.update(cx, |v, cx| {
+            v.set_ui_font_scale(1.4, cx);
+            v.toggle_inspector(window, cx);
+            v.composer_input().clone().update(cx, |input, cx| {
+                input.focus(window, cx);
+                input.set_value("/many", window, cx);
+            });
+            v.state_mut().slash_menu_open = true;
+        });
+        window.render_frame(cx);
+        window.press("tab", cx);
+        window.render_frame(cx);
+        let field_problem = |window: &gpui_kit::Window, ix: usize| {
+            outside_list_problem(
+                window,
+                "prompt-var-fields",
+                &format!("prompt-var-input-{ix}"),
+            )
+        };
+        assert_eq!(field_problem(window, 0), None);
+        assert!(field_problem(window, 8).is_some(), "the fields must scroll");
+        for ix in 1..9 {
+            window.press("tab", cx);
+            window.render_frame(cx);
+            assert_eq!(field_problem(window, ix), None);
+        }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn long_draft_field_shrinks_for_a_question_and_grows_back(cx: &mut TestAppContext) {
+    let (handle, view, _captured) =
+        mount_window_with_size(cx, crowded_chat_state(), size(px(900.), px(600.)));
+    cx.update_window(handle.into(), |_, window, cx| {
+        let field_height = |window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
+            window.render_frame(cx);
+            // Send stays in view in the frame of the change too, before the field has adapted.
+            let out_of_view = controls_out_of_view(window, &["composer-send-btn"]);
+            assert!(out_of_view.is_empty(), "{out_of_view:?}");
+            window.render_frame(cx);
+            f32::from(window.find("composer-input-wrap").bounds().size.height)
+        };
+        view.update(cx, |v, cx| {
+            v.composer_input().clone().update(cx, |input, cx| {
+                input.set_value("One more line of the question\n".repeat(12), window, cx);
+            });
+            v.toggle_inspector(window, cx);
+        });
+        let at_default = field_height(window, cx);
+        // Eight rows of 1.25 rem and the padding, when there is space for all of them.
+        assert!((at_default - 174.0).abs() < 4.0, "{at_default}");
+
+        view.update(cx, |v, cx| {
+            v.set_prose_size_px(20.0, cx);
+            v.set_ui_font_scale(1.4, cx);
+        });
+        let enlarged = field_height(window, cx);
+        view.update(cx, |v, cx| {
+            v.state_mut().pending_over_budget_confirm = true;
+            cx.notify();
+        });
+        let with_question = field_height(window, cx);
+        assert!(with_question < enlarged, "{with_question} {enlarged}");
+
+        view.update(cx, |v, cx| {
+            v.state_mut().pending_over_budget_confirm = false;
+            v.set_prose_size_px(14.0, cx);
+            v.set_ui_font_scale(1.0, cx);
+        });
+        assert_eq!(field_height(window, cx), at_default);
+    })
+    .unwrap();
+}
+
 /// The overlays cover the whole window, so the side panes do not change their space.
 #[gpui_kit::test]
 fn zoom_keeps_every_overlay_control_in_view(cx: &mut TestAppContext) {

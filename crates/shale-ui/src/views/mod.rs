@@ -22,6 +22,7 @@ pub use sidebar::SidebarMetrics;
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -218,6 +219,8 @@ pub struct ShaleRootView {
     arena_diff_cache: RefCell<arena::ArenaDiffCache>,
     /// Bounded cache of decoded composer attachment preview snippets (`SharedString`).
     composer_attachment_preview_cache: RefCell<composer::ComposerAttachmentPreviewCache>,
+    /// Rows of the composer's text field that fit into the chat column.
+    composer_fit: Rc<composer::ComposerFitState>,
     /// Rolling GPUI frame-interval tracker driving the titlebar perf chip when enabled.
     frame_timing: FrameTimingTracker,
     /// Whether an `on_next_frame` sampling chain is currently active.
@@ -311,7 +314,7 @@ impl ShaleRootView {
         let composer_input = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .placeholder("Ask anything")
-                .auto_grow(1, 8)
+                .auto_grow(1, composer::COMPOSER_FIELD_MAX_ROWS)
                 .soft_wrap(true)
                 .submit_on_enter(enter_sends)
         });
@@ -1043,6 +1046,7 @@ impl ShaleRootView {
             tool_output_preview_cache: RefCell::default(),
             arena_diff_cache: RefCell::default(),
             composer_attachment_preview_cache: RefCell::default(),
+            composer_fit: Rc::default(),
             frame_timing: FrameTimingTracker::new(),
             frame_sampler_scheduled: false,
             frame_sampler_generation: 0,

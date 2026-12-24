@@ -110,6 +110,7 @@ impl ShaleRootView {
 
         let (composer, floating) = self.render_composer(window, cx);
         v_flex()
+            .on_children_prepainted(self.fit_composer_to_column())
             .id("shale-thread-pane")
             .test_support()
             .aria_label("Chat thread")
