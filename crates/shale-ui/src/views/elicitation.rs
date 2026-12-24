@@ -852,10 +852,10 @@ impl ShaleRootView {
                     )
                 }
                 ElicitationFieldKind::Choice { options } => {
-                    Some(self.render_choices(id, index, field, options, false, spoken, cx))
+                    Some(self.render_choices(id, index, field, options, spoken, cx))
                 }
                 ElicitationFieldKind::MultiChoice { options, .. } => {
-                    Some(self.render_choices(id, index, field, options, true, spoken, cx))
+                    Some(self.render_choices(id, index, field, options, spoken, cx))
                 }
             };
             // A checkbox carries its own label.
@@ -904,10 +904,10 @@ impl ShaleRootView {
         index: usize,
         field: &ElicitationField,
         options: &[ElicitationOption],
-        multiple: bool,
         group_label: String,
         cx: &mut Context<Self>,
     ) -> AnyElement {
+        let multiple = matches!(field.kind, ElicitationFieldKind::MultiChoice { .. });
         let current = self
             .elicitation_drafts
             .get(&id)
