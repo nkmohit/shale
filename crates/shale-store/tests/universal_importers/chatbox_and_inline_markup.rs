@@ -659,7 +659,7 @@ fn open_webui_escaped_reasoning_and_separate_reasoning_lists() {
     let store = mem_store();
     let report = import(&store, &payload);
     let tree = only_tree(&store);
-    let answer = message_by_role(&tree, Role::Assistant);
+    let answer = tree.current_active_path()[1];
     assert_eq!(answer.content, "Because of Rayleigh scattering.");
     assert_eq!(answer.reasoning.as_deref(), Some("Rayleigh scattering"));
     assert_eq!(report.warnings.len(), 1);
