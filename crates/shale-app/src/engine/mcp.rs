@@ -1,0 +1,1174 @@
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, MutexGuard};
+use std::time::Duration;
+
+use chrono::Utc;
+use serde_json::Value;
+use shale_core::late_keychain_note;
+use shale_core::mcp::{parse_scoped_tool_key, scoped_tool_key};
+use shale_core::{
+    AppPreferences, BUILTIN_WEB_SERVER_ID, ConversationId, CoreEvent, McpServerConfig, Message,
+    MessageId, NotificationLevel, ToolApprovalState, ToolCallId, ToolCallOutput, ToolCallRecord,
+};
+use shale_mcp::{ApprovalError, DEFAULT_CALL_TIMEOUT};
+use shale_providers::{ChatRequest, sha256_hex};
+use tokio::sync::Mutex as AsyncMutex;
+use tokio_util::sync::CancellationToken;
+
+use super::web_tools::WebTurn;
+use super::*;
+
+pub(super) fn upsert_tool_call_record(list: &mut Vec<ToolCallRecord>, record: ToolCallRecord) {
+    if let Some(slot) = list.iter_mut().find(|existing| existing.id == record.id) {
+        *slot = record;
+    } else {
+        list.push(record);
+    }
+}
+
+pub(super) async fn handle_delete_mcp_server(state: &Arc<EngineState>, server_id: String) {
+    let store = Arc::clone(&state.store);
+    let sid = server_id.clone();
+    match tokio::task::spawn_blocking(move || store.delete_mcp_server(&sid)).await {
+        Ok(Ok(_)) => {
+            state.begin_always_allow_revocation(&server_id);
+            state.mcp.remove_server(&server_id).await;
+            prune_saved_always_allow_for_server(state, &server_id).await;
+            state.emit_mcp_snapshot();
+        }
+        Ok(Err(err)) => {
+            // Settings has already taken the server off its list.
+            state.emit_mcp_snapshot();
+            state.notify(
+                NotificationLevel::Error,
+                "MCP Delete Failed",
+                format!("{err}"),
+            );
+        }
+        Err(err) => tracing::error!(error = %err, "delete mcp server panicked"),
+    }
+}
+
+pub(super) struct RefusedToolCallParams<'a> {
+    pub(super) provider_call_id: String,
+    pub(super) server_id: String,
+    pub(super) tool_name: String,
+    pub(super) arguments: Value,
+    pub(super) provider_state: Option<Value>,
+    pub(super) round_span: (u32, usize, usize),
+    pub(super) reason: &'a str,
+}
+
+pub(super) async fn record_refused_tool_call(
+    state: &Arc<EngineState>,
+    assistant_msg: &mut Message,
+    params: RefusedToolCallParams<'_>,
+    suppress_events: &AtomicBool,
+    persist_lock: &AsyncMutex<()>,
+) -> ToolCallRecord {
+    let RefusedToolCallParams {
+        provider_call_id,
+        server_id,
+        tool_name,
+        arguments,
+        provider_state,
+        round_span,
+        reason,
+    } = params;
+    let mut record = ToolCallRecord::pending(server_id, tool_name, arguments);
+    record.provider_call_id = Some(provider_call_id);
+    record.provider_state = provider_state;
+    record.round_index = Some(round_span.0);
+    record.round_content_start = Some(round_span.1);
+    record.round_content_end = Some(round_span.2);
+    record.approval = ToolApprovalState::Denied {
+        reason: reason.to_owned(),
+    };
+    record.output = Some(ToolCallOutput {
+        content: reason.to_owned(),
+        is_error: true,
+        structured_content: None,
+    });
+    record.finished_at = Some(Utc::now());
+    assistant_msg.tool_calls.push(record.clone());
+    persist_tool_calls(
+        state,
+        assistant_msg.conversation_id,
+        assistant_msg.id,
+        &assistant_msg.tool_calls,
+        suppress_events,
+        persist_lock,
+    )
+    .await;
+    state.record_tool_call_and_emit(
+        assistant_msg.conversation_id,
+        assistant_msg.id,
+        record.clone(),
+        false,
+    );
+    record
+}
+
+pub(super) fn dispatch_approve_tool_call(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+    message_id: MessageId,
+    tool_call_id: shale_core::ToolCallId,
+) {
+    match state.mcp.approve(tool_call_id) {
+        Ok(record) => {
+            state.record_tool_call_and_emit(conversation_id, message_id, record, false);
+        }
+        Err(err) => {
+            state.notify(
+                NotificationLevel::Warning,
+                "Tool Approval",
+                format!("Could not approve tool call: {err}"),
+            );
+        }
+    }
+}
+
+pub(super) fn dispatch_deny_tool_call(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+    message_id: MessageId,
+    tool_call_id: shale_core::ToolCallId,
+    reason: String,
+) {
+    match state.mcp.deny(tool_call_id, reason) {
+        Ok(record) => {
+            state.record_tool_call_and_emit(conversation_id, message_id, record, false);
+        }
+        Err(err) => {
+            state.notify(
+                NotificationLevel::Warning,
+                "Tool Denial",
+                format!("Could not deny tool call: {err}"),
+            );
+        }
+    }
+}
+
+pub(super) struct PendingWireToolCall {
+    pub(super) provider_call_id: String,
+    pub(super) wire_name: String,
+    pub(super) arguments: Value,
+    pub(super) provider_state: Option<Value>,
+}
+
+pub(super) struct ToolRoundContext<'a> {
+    pub(super) conversation_id: ConversationId,
+    pub(super) message_id: MessageId,
+    pub(super) round_span: (u32, usize, usize),
+    pub(super) chat_req: &'a ChatRequest,
+    /// Built-in web tools for this turn, when the web search toggle is on.
+    pub(super) web: Option<&'a WebTurn>,
+    pub(super) cancel: &'a CancellationToken,
+    pub(super) suppress_events: &'a AtomicBool,
+    pub(super) persist_lock: &'a AsyncMutex<()>,
+}
+
+/// Waits for approval, then runs the call on its MCP server or, for a built-in
+/// web tool, in-process.
+async fn await_and_execute_tool(
+    state: &EngineState,
+    ctx: &ToolRoundContext<'_>,
+    tool_call_id: ToolCallId,
+    builtin_web: Option<&WebTurn>,
+) -> Result<ToolCallRecord, ApprovalError> {
+    match builtin_web {
+        Some(web) => {
+            state
+                .mcp
+                .await_and_execute_builtin(tool_call_id, DEFAULT_CALL_TIMEOUT, |record| {
+                    web.execute(state, record, ctx.suppress_events)
+                })
+                .await
+        }
+        None => {
+            state
+                .mcp
+                .await_and_execute(tool_call_id, DEFAULT_CALL_TIMEOUT)
+                .await
+        }
+    }
+}
+
+/// Executes requested MCP and built-in tool calls for one assistant round behind the
+/// explicit Pending -> Approved/Denied approval gate.
+pub(super) async fn execute_round_tool_calls(
+    state: &Arc<EngineState>,
+    assistant_msg: &mut Message,
+    pending_calls: Vec<PendingWireToolCall>,
+    ctx: &ToolRoundContext<'_>,
+) -> Vec<ToolCallRecord> {
+    let conversation_id = ctx.conversation_id;
+    let message_id = ctx.message_id;
+    let (round_index, round_content_start, round_content_end) = ctx.round_span;
+    let mut round_records: Vec<ToolCallRecord> = Vec::with_capacity(pending_calls.len());
+
+    for call in pending_calls {
+        if ctx.cancel.is_cancelled() {
+            break;
+        }
+        let PendingWireToolCall {
+            provider_call_id,
+            wire_name,
+            arguments,
+            provider_state,
+        } = call;
+
+        if !arguments.is_object() {
+            let (server_id, tool_name) = match ctx.chat_req.resolve_tool(&wire_name) {
+                Some(tool_ref) => (tool_ref.server_id.clone(), tool_ref.tool_name.clone()),
+                None => ("unknown".to_owned(), wire_name),
+            };
+            let refused = record_refused_tool_call(
+                state,
+                assistant_msg,
+                RefusedToolCallParams {
+                    provider_call_id,
+                    server_id,
+                    tool_name,
+                    arguments,
+                    provider_state,
+                    round_span: ctx.round_span,
+                    reason: INVALID_TOOL_ARGUMENTS_REASON,
+                },
+                ctx.suppress_events,
+                ctx.persist_lock,
+            )
+            .await;
+            round_records.push(refused);
+            continue;
+        }
+
+        let Some(tool_ref) = ctx.chat_req.resolve_tool(&wire_name) else {
+            let mut failed = ToolCallRecord::pending("unknown", wire_name.clone(), arguments);
+            failed.provider_call_id = Some(provider_call_id);
+            failed.provider_state = provider_state;
+            failed.round_index = Some(round_index);
+            failed.round_content_start = Some(round_content_start);
+            failed.round_content_end = Some(round_content_end);
+            failed.approval = ToolApprovalState::Denied {
+                reason: format!("unknown tool `{wire_name}`"),
+            };
+            failed.output = Some(ToolCallOutput {
+                content: format!("Error: unknown tool `{wire_name}`"),
+                is_error: true,
+                structured_content: None,
+            });
+            failed.finished_at = Some(Utc::now());
+            assistant_msg.tool_calls.push(failed.clone());
+            persist_tool_calls(
+                state,
+                conversation_id,
+                message_id,
+                &assistant_msg.tool_calls,
+                ctx.suppress_events,
+                ctx.persist_lock,
+            )
+            .await;
+            round_records.push(failed.clone());
+            state.record_tool_call_and_emit(conversation_id, message_id, failed, false);
+            continue;
+        };
+
+        let builtin_web = ctx
+            .web
+            .filter(|_| tool_ref.server_id == BUILTIN_WEB_SERVER_ID);
+        let mut record = ToolCallRecord::pending(
+            tool_ref.server_id.clone(),
+            tool_ref.tool_name.clone(),
+            arguments,
+        );
+        record.provider_call_id = Some(provider_call_id);
+        record.provider_state = provider_state;
+        record.round_index = Some(round_index);
+        record.round_content_start = Some(round_content_start);
+        record.round_content_end = Some(round_content_end);
+        record.destination = builtin_web.and_then(|web| web.destination(&record.tool_name));
+
+        settle_saved_always_allow_for_tool(state, &record.server_id, &record.tool_name).await;
+        match state
+            .mcp
+            .request_approval_for_conversation(conversation_id, record.clone())
+        {
+            Ok(tc_id) => {
+                let auto_approved = state
+                    .mcp
+                    .gate()
+                    .get(tc_id)
+                    .is_some_and(|r| r.approval == ToolApprovalState::Approved);
+                if auto_approved {
+                    record.approval = ToolApprovalState::Approved;
+                }
+                let idx = assistant_msg.tool_calls.len();
+                assistant_msg.tool_calls.push(record.clone());
+                persist_tool_calls(
+                    state,
+                    conversation_id,
+                    message_id,
+                    &assistant_msg.tool_calls,
+                    ctx.suppress_events,
+                    ctx.persist_lock,
+                )
+                .await;
+                state.record_tool_call_and_emit(
+                    conversation_id,
+                    message_id,
+                    record,
+                    !auto_approved,
+                );
+
+                // Stop can land during the persist above. Checking
+                // before `select!` keeps an auto-approved call off the
+                // wire: an unbiased select may poll `await_and_execute`
+                // first and dispatch `tools/call` after Stop.
+                if ctx.cancel.is_cancelled() {
+                    let _ = state.mcp.deny(tc_id, "generation stopped");
+                    state.mcp.discard_unstarted(tc_id);
+                    let stopped = generation_stopped_record(&assistant_msg.tool_calls[idx]);
+                    assistant_msg.tool_calls[idx] = stopped.clone();
+                    persist_tool_calls(
+                        state,
+                        conversation_id,
+                        message_id,
+                        &assistant_msg.tool_calls,
+                        ctx.suppress_events,
+                        ctx.persist_lock,
+                    )
+                    .await;
+                    state.record_tool_call_and_emit(
+                        conversation_id,
+                        message_id,
+                        stopped.clone(),
+                        false,
+                    );
+                    round_records.push(stopped);
+                    break;
+                }
+
+                let completed = loop {
+                    break tokio::select! {
+                        _ = ctx.cancel.cancelled() => {
+                            // Dropping `await_and_execute` already ran. If
+                            // `tools/call` was in flight, that drop notified
+                            // the server and stashed a Cancelled record.
+                            // Rewriting it as Denied would hide side effects.
+                            if let Some(cancelled_rec) =
+                                state.mcp.take_cancelled_after_start(tc_id)
+                            {
+                                cancelled_rec
+                            } else {
+                                let _ = state.mcp.deny(tc_id, "generation stopped");
+                                // Stop may win before the call is awaited (again).
+                                state.mcp.discard_unstarted(tc_id);
+                                generation_stopped_record(&assistant_msg.tool_calls[idx])
+                            }
+                        }
+                        res = await_and_execute_tool(state, ctx, tc_id, builtin_web) => {
+                            match res {
+                                Ok(finished) => finished,
+                                // The user turned "Always allow" off during the
+                                // persist above. The call was not sent, so ask.
+                                Err(ApprovalError::GrantWithdrawn(_)) => {
+                                    let asking = &mut assistant_msg.tool_calls[idx];
+                                    asking.approval = ToolApprovalState::Pending;
+                                    let asking = asking.clone();
+                                    persist_tool_calls(
+                                        state,
+                                        conversation_id,
+                                        message_id,
+                                        &assistant_msg.tool_calls,
+                                        ctx.suppress_events,
+                                        ctx.persist_lock,
+                                    )
+                                    .await;
+                                    state.record_tool_call_and_emit(
+                                        conversation_id,
+                                        message_id,
+                                        asking,
+                                        true,
+                                    );
+                                    continue;
+                                }
+                                Err(err) => {
+                                    let mut err_rec = assistant_msg.tool_calls[idx].clone();
+                                    err_rec.output = Some(ToolCallOutput {
+                                        content: format!("Tool execution failed: {err}"),
+                                        is_error: true,
+                                        structured_content: None,
+                                    });
+                                    err_rec.finished_at = Some(Utc::now());
+                                    err_rec
+                                }
+                            }
+                        }
+                    };
+                };
+
+                assistant_msg.tool_calls[idx] = completed.clone();
+                persist_tool_calls(
+                    state,
+                    conversation_id,
+                    message_id,
+                    &assistant_msg.tool_calls,
+                    ctx.suppress_events,
+                    ctx.persist_lock,
+                )
+                .await;
+                state.record_tool_call_and_emit(
+                    conversation_id,
+                    message_id,
+                    completed.clone(),
+                    false,
+                );
+                round_records.push(completed);
+                if ctx.cancel.is_cancelled() {
+                    break;
+                }
+            }
+            Err(err) => {
+                record.approval = ToolApprovalState::Denied {
+                    reason: err.to_string(),
+                };
+                record.output = Some(ToolCallOutput {
+                    content: format!("Tool call rejected: {err}"),
+                    is_error: true,
+                    structured_content: None,
+                });
+                record.finished_at = Some(Utc::now());
+                assistant_msg.tool_calls.push(record.clone());
+                persist_tool_calls(
+                    state,
+                    conversation_id,
+                    message_id,
+                    &assistant_msg.tool_calls,
+                    ctx.suppress_events,
+                    ctx.persist_lock,
+                )
+                .await;
+                state.record_tool_call_and_emit(conversation_id, message_id, record.clone(), false);
+                round_records.push(record);
+                if ctx.cancel.is_cancelled() {
+                    break;
+                }
+            }
+        }
+    }
+
+    round_records
+}
+
+pub(super) static TOOL_PERSIST_PAUSE: LazyLock<Mutex<HashSet<ConversationId>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+pub(super) fn tool_persist_pause_armed(conversation_id: ConversationId) -> bool {
+    TOOL_PERSIST_PAUSE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .contains(&conversation_id)
+}
+
+/// After a tool-call row is written, hold that persist for a short window.
+///
+/// Lets a test deliver Stop after the row is visible and before
+/// `await_and_execute` is polled. Production never arms this.
+pub fn pause_after_tool_persist(conversation_id: ConversationId) {
+    TOOL_PERSIST_PAUSE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .insert(conversation_id);
+}
+
+/// Clears [`pause_after_tool_persist`] for one conversation.
+pub fn clear_pause_after_tool_persist(conversation_id: ConversationId) {
+    TOOL_PERSIST_PAUSE
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
+        .remove(&conversation_id);
+}
+
+pub(super) fn generation_stopped_record(record: &ToolCallRecord) -> ToolCallRecord {
+    let mut stopped = record.clone();
+    stopped.approval = ToolApprovalState::Denied {
+        reason: "generation stopped".into(),
+    };
+    stopped.output = Some(ToolCallOutput {
+        content: "Generation stopped by user.".into(),
+        is_error: true,
+        structured_content: None,
+    });
+    stopped.finished_at = Some(Utc::now());
+    stopped
+}
+
+pub(super) async fn persist_tool_calls(
+    state: &Arc<EngineState>,
+    conversation_id: ConversationId,
+    message_id: MessageId,
+    tool_calls: &[ToolCallRecord],
+    suppress_events: &AtomicBool,
+    persist_lock: &AsyncMutex<()>,
+) {
+    if suppress_events.load(Ordering::SeqCst) || state.is_conversation_deleted(conversation_id) {
+        return;
+    }
+    let _persist_guard = persist_lock.lock().await;
+    if suppress_events.load(Ordering::SeqCst) || state.is_conversation_deleted(conversation_id) {
+        return;
+    }
+    let store = Arc::clone(&state.store);
+    let owned = tool_calls.to_vec();
+    match tokio::task::spawn_blocking(move || store.update_message_tool_calls(message_id, &owned))
+        .await
+    {
+        Ok(Ok(())) => {
+            state.update_cached_message_tool_calls(conversation_id, message_id, tool_calls);
+            if tool_persist_pause_armed(conversation_id) {
+                // Tests Stop during this await, after the row is visible and
+                // before the caller enters `select!`.
+                tokio::time::sleep(Duration::from_millis(800)).await;
+            }
+        }
+        Ok(Err(shale_store::StoreError::NotFound { .. }))
+            if suppress_events.load(Ordering::SeqCst)
+                || state.is_conversation_deleted(conversation_id) => {}
+        Ok(Err(err)) => {
+            state.report_persistence_error("Failed to persist tool call state", err);
+        }
+        Err(err) => {
+            state.report_persistence_error("Tool call persistence task failed", err);
+        }
+    }
+}
+
+/// Persisted `Always allow` keys with what each one was approved for.
+#[derive(Debug, Clone, Default)]
+pub(super) struct SavedAlwaysAllow {
+    keys: Vec<String>,
+    /// Missing for keys saved before fingerprints existed. Such a key can never
+    /// be matched to a live tool, so it does not grant anything.
+    fingerprints: BTreeMap<String, String>,
+    /// Keys withdrawn here whose removal has not reached the disk yet. A failed
+    /// write leaves the old entry there, so later writes must drop it instead of
+    /// reading the grant back in.
+    unsaved_withdrawals: HashSet<String>,
+}
+
+impl SavedAlwaysAllow {
+    pub(super) fn from_preferences(preferences: &AppPreferences) -> Self {
+        Self {
+            keys: preferences.always_allow_tools.clone(),
+            fingerprints: preferences.always_allow_schema_fingerprints.clone(),
+            unsaved_withdrawals: HashSet::new(),
+        }
+    }
+
+    pub(super) fn into_keys(self) -> Vec<String> {
+        self.keys
+    }
+
+    fn record_grant(&mut self, key: &str, fingerprint: String) {
+        self.unsaved_withdrawals.remove(key);
+        if !self.keys.iter().any(|saved| saved == key) {
+            self.keys.push(key.to_owned());
+        }
+        self.fingerprints.insert(key.to_owned(), fingerprint);
+    }
+
+    fn withdraw(&mut self, key: &str) {
+        self.keys.retain(|saved| saved != key);
+        self.fingerprints.remove(key);
+        self.unsaved_withdrawals.insert(key.to_owned());
+    }
+}
+
+/// SHA-256 of a [`shale_core::McpToolSpec::saved_grant_binding`] serialized with
+/// object keys in sorted order.
+///
+/// `serde_json` keeps the key order the server sent, and a server may list the
+/// same properties in a different order after a restart, so keys are sorted to
+/// agree with the order-insensitive comparison in the approval gate. Array order
+/// stays significant there and here.
+pub(super) fn saved_grant_fingerprint(binding: &Value) -> String {
+    fn with_sorted_keys(value: &Value) -> Value {
+        match value {
+            Value::Object(map) => {
+                let mut entries: Vec<_> = map.iter().collect();
+                entries.sort_by_key(|(key, _)| *key);
+                Value::Object(
+                    entries
+                        .into_iter()
+                        .map(|(key, child)| (key.clone(), with_sorted_keys(child)))
+                        .collect(),
+                )
+            }
+            Value::Array(items) => Value::Array(items.iter().map(with_sorted_keys).collect()),
+            scalar => scalar.clone(),
+        }
+    }
+    sha256_hex(with_sorted_keys(binding).to_string().as_bytes())
+}
+
+/// Writes the pending withdrawals, plus `granted` as a key with its
+/// fingerprint, to the saved preferences. Returns the preferences on disk.
+///
+/// Must run on the preferences lane, like every change to the saved grants. A
+/// save that is in progress would otherwise adopt its older list afterwards and
+/// bring a withdrawn grant back.
+///
+/// On failure nothing on disk changed and the withdrawals stay pending for the
+/// next write. The caller decides what that means for a new grant.
+async fn write_always_allow_change(
+    state: &Arc<EngineState>,
+    granted: Option<(String, String)>,
+) -> Result<AppPreferences, String> {
+    let withdrawals = state.saved_always_allow().unsaved_withdrawals;
+    let store = Arc::clone(&state.store);
+    let preferences = tokio::task::spawn_blocking(move || {
+        let mut prefs = store
+            .get_setting_json::<AppPreferences>(PREFERENCES_SETTING_KEY)?
+            .unwrap_or_default();
+        prefs
+            .always_allow_tools
+            .retain(|key| !withdrawals.contains(key));
+        if let Some((key, fingerprint)) = granted {
+            prefs.always_allow_tools.push(key.clone());
+            prefs
+                .always_allow_schema_fingerprints
+                .insert(key, fingerprint);
+        }
+        // Removes duplicate keys, and fingerprints of keys no longer listed.
+        prefs.sanitize();
+        store.set_setting_json(PREFERENCES_SETTING_KEY, &prefs)?;
+        Ok::<_, shale_store::StoreError>(prefs)
+    })
+    .await
+    .map_err(|err| err.to_string())?
+    .map_err(|err| err.to_string())?;
+
+    if let Ok(mut saved) = state.saved_always_allow.lock() {
+        *saved = SavedAlwaysAllow::from_preferences(&preferences);
+    }
+    Ok(preferences)
+}
+
+/// Drops the entries selected by `is_removed` from the saved `Always allow` list
+/// in memory and on disk, then tells the UI. Does nothing when none match.
+async fn prune_saved_always_allow(state: &Arc<EngineState>, is_removed: impl Fn(&str) -> bool) {
+    let removed_any = state.saved_always_allow.lock().is_ok_and(|mut saved| {
+        let removed: Vec<String> = saved
+            .keys
+            .iter()
+            .filter(|key| is_removed(key))
+            .cloned()
+            .collect();
+        for key in &removed {
+            saved.withdraw(key);
+        }
+        !removed.is_empty()
+    });
+    if !removed_any {
+        return;
+    }
+
+    // The UI must stop treating the tool as allowed even when the write failed.
+    // The entry left on disk is removed by the next successful write, or checked
+    // again on the next start.
+    let preferences = match write_always_allow_change(state, None).await {
+        Ok(preferences) => preferences,
+        Err(err) => {
+            state.report_persistence_error("Failed to persist always-allow removal", err);
+            state.preferences_with_saved_always_allow()
+        }
+    };
+    state.emit(CoreEvent::PreferencesLoaded { preferences });
+}
+
+/// Runs `work` on the preferences lane, so that it cannot interleave with a
+/// preferences save or a new grant, and waits until it is finished.
+///
+/// Must not be called from that lane, which would wait for itself.
+async fn run_on_preferences_lane(
+    state: &Arc<EngineState>,
+    work: impl Future<Output = ()> + Send + 'static,
+) {
+    let (done_tx, done_rx) = tokio::sync::oneshot::channel();
+    state.enqueue_lane(LaneKey::Preferences, async move {
+        work.await;
+        let _ = done_tx.send(());
+    });
+    // An error means that the engine is shutting down and dropped the task.
+    let _ = done_rx.await;
+}
+
+/// Withdraws every grant for a server that was edited, deleted or imported.
+/// Resolves once that is finished.
+///
+/// The caller announces it with [`EngineState::begin_always_allow_revocation`]
+/// before it changes the server. Older work on the lane could otherwise restore a
+/// grant if another task reconnects the server before this has its turn.
+pub(super) async fn prune_saved_always_allow_for_server(state: &Arc<EngineState>, server_id: &str) {
+    let lane_state = Arc::clone(state);
+    let server_id = server_id.to_owned();
+    run_on_preferences_lane(state, async move {
+        prune_saved_always_allow(&lane_state, |key| {
+            parse_scoped_tool_key(key).is_some_and(|(sid, _)| sid == server_id)
+        })
+        .await;
+        lane_state.finish_always_allow_revocation(&server_id);
+    })
+    .await;
+}
+
+/// Re-applies saved grants whose tool and server are still the approved ones.
+/// Prunes the others and tells the user. Resolves once that is finished.
+pub(super) async fn reconcile_saved_always_allow(state: &Arc<EngineState>) {
+    let lane_state = Arc::clone(state);
+    run_on_preferences_lane(state, async move {
+        let saved = lane_state.saved_always_allow();
+        let stale = lane_state.restore_verified_always_allow(&saved);
+        prune_saved_always_allow(&lane_state, |key| stale.contains(key)).await;
+        lane_state.notify_stale_always_allow(&stale);
+    })
+    .await;
+}
+
+/// Settles the saved grant for one tool before its approval is requested.
+///
+/// A saved key without an active grant, for example just after a reconnect, is
+/// either restored, so that the call can run, or withdrawn, so that no window
+/// still shows the tool as allowed while Shale asks. Costs a few map lookups when
+/// there is nothing to settle, or when the user has just revoked the grant.
+pub(super) async fn settle_saved_always_allow_for_tool(
+    state: &Arc<EngineState>,
+    server_id: &str,
+    tool_name: &str,
+) {
+    let key = scoped_tool_key(server_id, tool_name);
+    let is_saved = state
+        .saved_always_allow
+        .lock()
+        .is_ok_and(|saved| saved.keys.contains(&key));
+    if is_saved
+        && !state.mcp.is_always_allowed(server_id, tool_name)
+        && !is_always_allow_revocation_pending(&state.pending_always_allow_revocations(), &key)
+    {
+        reconcile_saved_always_allow(state).await;
+    }
+}
+
+/// Returns whether the tool behind a scoped key, or its whole server, is waiting
+/// for a withdrawal to finish.
+fn is_always_allow_revocation_pending(pending: &HashMap<String, usize>, key: &str) -> bool {
+    pending.contains_key(key)
+        || parse_scoped_tool_key(key).is_some_and(|(server_id, _)| pending.contains_key(server_id))
+}
+
+/// Queues a change to one tool's `Always allow` grant.
+///
+/// A revocation takes effect before this returns. Its turn on the preferences
+/// lane can come much later, behind other writes, and until then nothing on that
+/// lane can grant the tool again, not even a save with an older list.
+pub(super) fn dispatch_set_tool_always_allow(
+    state: &Arc<EngineState>,
+    server_id: String,
+    tool_name: String,
+    allowed: bool,
+) {
+    let revoked_key = (!allowed).then(|| scoped_tool_key(&server_id, &tool_name));
+    if let Some(key) = &revoked_key {
+        state.begin_always_allow_revocation(key);
+        state.mcp.revoke_always_allow(&server_id, &tool_name);
+    }
+    let s = Arc::clone(state);
+    state.enqueue_lane(LaneKey::Preferences, async move {
+        handle_set_tool_always_allow(&s, server_id, tool_name, allowed).await;
+        if let Some(key) = revoked_key {
+            s.finish_always_allow_revocation(&key);
+        }
+    });
+}
+
+pub(super) async fn handle_set_tool_always_allow(
+    state: &Arc<EngineState>,
+    server_id: String,
+    tool_name: String,
+    allowed: bool,
+) {
+    let canonical = scoped_tool_key(&server_id, &tool_name);
+    if parse_scoped_tool_key(&canonical).is_none() {
+        state.notify(
+            NotificationLevel::Warning,
+            "Invalid Tool Scope",
+            "Always-allow permissions require a valid (server_id, tool_name) scope.",
+        );
+        return;
+    }
+
+    // Memory changes before the write. A request that arrives meanwhile then sees
+    // the user's latest decision, and a tool that changes meanwhile is noticed as
+    // a drifted grant.
+    let granted = if allowed {
+        let grant = {
+            // Held so that a revocation cannot arrive between check and grant.
+            let pending = state.pending_always_allow_revocations();
+            if is_always_allow_revocation_pending(&pending, &canonical) {
+                None
+            } else {
+                Some(state.mcp.grant_always_allow(&server_id, &tool_name))
+            }
+        };
+        let Some(grant) = grant else {
+            // The user has revoked it, or changed the server, since. That change
+            // is still in line and saves the result.
+            state.emit(CoreEvent::PreferencesLoaded {
+                preferences: state.preferences_with_saved_always_allow(),
+            });
+            return;
+        };
+        match grant {
+            Ok(binding) => {
+                let fingerprint = saved_grant_fingerprint(&binding);
+                if let Ok(mut saved) = state.saved_always_allow.lock() {
+                    saved.record_grant(&canonical, fingerprint.clone());
+                }
+                Some((canonical.clone(), fingerprint))
+            }
+            Err(err) => {
+                state.notify(
+                    NotificationLevel::Warning,
+                    "Always-Allow Update Failed",
+                    format!("Could not update permission for `{server_id}/{tool_name}`: {err}"),
+                );
+                // The window already shows the tool as allowed. Put it back to what
+                // is really granted.
+                state.emit(CoreEvent::PreferencesLoaded {
+                    preferences: state.preferences_with_saved_always_allow(),
+                });
+                return;
+            }
+        }
+    } else {
+        state.withdraw_always_allow(&canonical);
+        None
+    };
+
+    let preferences = match write_always_allow_change(state, granted).await {
+        Ok(preferences) => preferences,
+        Err(err) => {
+            // Without a saved decision the tool has to ask, so a grant that could
+            // not be saved is taken back. A revocation is already in effect.
+            state.withdraw_always_allow(&canonical);
+            tracing::error!(error = %err, allowed, "failed to persist always-allow change");
+            let outcome = if allowed {
+                "was not turned on because it could not be saved. Shale will keep asking"
+            } else {
+                "is off for now, but the change could not be saved. The tool may be \
+                 allowed again after a restart"
+            };
+            state.notify(
+                NotificationLevel::Error,
+                "Always-Allow Change Not Saved",
+                format!("\"Always allow\" for `{server_id}/{tool_name}` {outcome}: {err}"),
+            );
+            state.preferences_with_saved_always_allow()
+        }
+    };
+    state.emit(CoreEvent::PreferencesLoaded { preferences });
+}
+
+pub(super) async fn handle_save_mcp_server(state: &Arc<EngineState>, config: McpServerConfig) {
+    let store = Arc::clone(&state.store);
+    let server_id = config.id.clone();
+    let name = config.name.clone();
+    let cfg_for_store = config;
+    match tokio::task::spawn_blocking(move || {
+        store.upsert_mcp_server(&cfg_for_store)?;
+        // Read after the write, so that a switch to the keychain meanwhile counts.
+        let session_only = store.mcp_server_has_session_only_secret(&cfg_for_store);
+        Ok::<_, shale_store::StoreError>((store.get_mcp_server(&cfg_for_store.id), session_only))
+    })
+    .await
+    {
+        Ok(Ok((Ok(rehydrated), session_only))) => {
+            let should_connect = rehydrated.enabled;
+            state.begin_always_allow_revocation(&server_id);
+            state.mcp.upsert_server(rehydrated).await;
+            prune_saved_always_allow_for_server(state, &server_id).await;
+            state.emit_mcp_snapshot();
+            if session_only {
+                state.notify(
+                    NotificationLevel::Warning,
+                    "MCP Server Saved (Session Only)",
+                    format!(
+                        "Saved MCP server \"{name}\". OS keychain is unavailable: secrets entered this session are held in volatile memory only and will be lost on restart. {}",
+                        late_keychain_note!()
+                    ),
+                );
+            } else {
+                state.notify(
+                    NotificationLevel::Success,
+                    "MCP Server Saved",
+                    format!("Saved MCP server \"{name}\"."),
+                );
+            }
+
+            if should_connect {
+                let s = Arc::clone(state);
+                tokio::spawn(async move {
+                    if let Err(err) = s.mcp.connect(&server_id).await {
+                        s.notify(
+                            NotificationLevel::Warning,
+                            "MCP Connection Failed",
+                            format!("Server `{server_id}` failed to connect: {err}"),
+                        );
+                    }
+                    s.emit_mcp_snapshot();
+                });
+            }
+        }
+        Ok(Ok((Err(err), _))) => {
+            state.notify(
+                NotificationLevel::Error,
+                "MCP Reload Failed",
+                format!("Saved MCP server \"{name}\", but could not load it again: {err}"),
+            );
+        }
+        Ok(Err(err)) => {
+            // The form already lists the server as saved and has dropped the typed
+            // values. Show what is really stored, so that editing the server does
+            // not offer to keep a secret that was never saved.
+            state.emit_mcp_snapshot();
+            state.notify(
+                NotificationLevel::Error,
+                "MCP Save Failed",
+                format!(
+                    "The changes to MCP server \"{name}\" were not saved: {err}. Enter them again, including any secret values."
+                ),
+            );
+        }
+        Err(err) => tracing::error!(error = %err, "save mcp server panicked"),
+    }
+}
+
+pub(super) async fn handle_set_mcp_server_enabled(
+    state: &Arc<EngineState>,
+    server_id: String,
+    enabled: bool,
+) {
+    let store = Arc::clone(&state.store);
+    let sid = server_id.clone();
+    match tokio::task::spawn_blocking(move || store.set_mcp_server_enabled(&sid, enabled)).await {
+        Ok(Ok(rehydrated)) => {
+            if state.mcp.set_enabled(&server_id, enabled).await.is_err() {
+                state.mcp.upsert_server(rehydrated).await;
+            }
+            state.emit_mcp_snapshot();
+
+            if enabled {
+                let s = Arc::clone(state);
+                tokio::spawn(async move {
+                    if let Err(err) = s.mcp.connect(&server_id).await {
+                        s.notify(
+                            NotificationLevel::Warning,
+                            "MCP Connection Failed",
+                            format!("Server `{server_id}` failed to connect: {err}"),
+                        );
+                    } else {
+                        reconcile_saved_always_allow(&s).await;
+                    }
+                    s.emit_mcp_snapshot();
+                });
+            }
+        }
+        Ok(Err(err)) => {
+            state.notify(
+                NotificationLevel::Error,
+                "MCP Toggle Failed",
+                format!("{err}"),
+            );
+        }
+        Err(err) => tracing::error!(error = %err, "set_mcp_server_enabled panicked"),
+    }
+}
+
+impl EngineState {
+    pub(super) fn emit_mcp_snapshot(&self) {
+        self.emit(CoreEvent::McpServersUpdated {
+            servers: self.mcp.servers(),
+            tools: self.mcp.tools(),
+        });
+    }
+
+    fn pending_always_allow_revocations(&self) -> MutexGuard<'_, HashMap<String, usize>> {
+        self.pending_always_allow_revocations
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Blocks grants for `scope`, a scoped tool key or a server id, until
+    /// [`Self::finish_always_allow_revocation`] is called for it.
+    pub(super) fn begin_always_allow_revocation(&self, scope: &str) {
+        *self
+            .pending_always_allow_revocations()
+            .entry(scope.to_owned())
+            .or_default() += 1;
+    }
+
+    fn finish_always_allow_revocation(&self, scope: &str) {
+        let mut pending = self.pending_always_allow_revocations();
+        if let Some(count) = pending.get_mut(scope) {
+            *count -= 1;
+            if *count == 0 {
+                pending.remove(scope);
+            }
+        }
+    }
+
+    pub(super) fn saved_always_allow(&self) -> SavedAlwaysAllow {
+        self.saved_always_allow
+            .lock()
+            .map(|saved| saved.clone())
+            .unwrap_or_default()
+    }
+
+    /// Makes the tool behind a canonical key ask again, whether or not the change
+    /// can be saved.
+    fn withdraw_always_allow(&self, key: &str) {
+        if let Some((server_id, tool_name)) = parse_scoped_tool_key(key) {
+            self.mcp.revoke_always_allow(server_id, tool_name);
+        }
+        if let Ok(mut saved) = self.saved_always_allow.lock() {
+            saved.withdraw(key);
+        }
+    }
+
+    /// Withdraws the grants that `preferences` no longer list, for preferences
+    /// that could not be saved.
+    pub(super) fn withdraw_unlisted_always_allow(&self, preferences: &AppPreferences) {
+        let mut held = self.saved_always_allow().keys;
+        held.extend(self.mcp.always_allowed_canonical_keys());
+        for key in held {
+            if !preferences.always_allow_tools.contains(&key) {
+                self.withdraw_always_allow(&key);
+            }
+        }
+    }
+
+    /// Cached preferences with the current saved grants, which change more often
+    /// than the cache does.
+    pub(super) fn preferences_with_saved_always_allow(&self) -> AppPreferences {
+        let saved = self.saved_always_allow();
+        let mut preferences = self.current_preferences();
+        preferences.always_allow_tools = saved.keys;
+        preferences.always_allow_schema_fingerprints = saved.fingerprints;
+        preferences
+    }
+
+    /// Returns whether a tool with a saved grant changed since it was approved.
+    pub(super) fn has_drifted_saved_always_allow(&self) -> bool {
+        self.saved_always_allow.lock().is_ok_and(|saved| {
+            saved
+                .keys
+                .iter()
+                .any(|key| self.mcp.gate().is_drift_revoked_canonical(key))
+        })
+    }
+
+    /// Tells the user that saved grants were withdrawn without them asking for it.
+    fn notify_stale_always_allow(&self, stale: &HashSet<String>) {
+        if stale.is_empty() {
+            return;
+        }
+        let mut tools: Vec<String> = stale.iter().map(|key| format!("`{key}`")).collect();
+        tools.sort();
+        self.notify(
+            NotificationLevel::Warning,
+            "\"Always Allow\" Turned Off",
+            format!(
+                "Shale will ask again before it runs {}. The tool or its server is no longer the \
+                 one you allowed, or the permission was saved by an older version of Shale. You \
+                 can choose \"Always allow\" again the next time you are asked.",
+                tools.join(", ")
+            ),
+        );
+    }
+
+    /// Re-applies the grants in `saved` whose live tool and server are still the
+    /// approved ones and returns the keys that are stale: the tool or its server
+    /// changed, the tool is gone, or the key was saved without a fingerprint.
+    /// Tools on servers that are not connected cannot be checked yet, so they are
+    /// neither granted nor returned. The same goes for grants that the user has
+    /// just revoked, which their own change removes.
+    pub(super) fn restore_verified_always_allow(
+        &self,
+        saved: &SavedAlwaysAllow,
+    ) -> HashSet<String> {
+        saved
+            .keys
+            .iter()
+            .filter(|key| {
+                let Some((server_id, tool_name)) = parse_scoped_tool_key(key) else {
+                    return true;
+                };
+                // Held so that a revocation cannot arrive between check and grant.
+                let pending = self.pending_always_allow_revocations();
+                if is_always_allow_revocation_pending(&pending, key) {
+                    return false;
+                }
+                let approved = saved.fingerprints.get(*key);
+                let restored = self
+                    .mcp
+                    .restore_always_allow(server_id, tool_name, |binding| {
+                        approved
+                            .is_some_and(|expected| *expected == saved_grant_fingerprint(binding))
+                    });
+                matches!(restored, Ok(false))
+            })
+            .cloned()
+            .collect()
+    }
+
+    /// Makes the `Always allow` fields of preferences about to be saved
+    /// consistent with what the user approved.
+    ///
+    /// The list in a save is a snapshot held by the UI and may be out of date, so
+    /// it can only withdraw grants. Fingerprints always come from the engine.
+    pub(super) fn bind_always_allow_preferences(&self, preferences: &mut AppPreferences) {
+        let saved = self.saved_always_allow();
+        preferences.always_allow_schema_fingerprints = saved.fingerprints;
+        let stale =
+            self.restore_verified_always_allow(&SavedAlwaysAllow::from_preferences(preferences));
+        preferences
+            .always_allow_tools
+            .retain(|key| !stale.contains(key));
+        preferences.sanitize();
+        // An out-of-date list can name tools that were withdrawn before. The user
+        // has already heard of those.
+        let newly_stale = stale
+            .into_iter()
+            .filter(|key| saved.keys.contains(key))
+            .collect();
+        self.notify_stale_always_allow(&newly_stale);
+    }
+
+    /// Adopts just-persisted preferences as the saved grants, revoking active
+    /// grants that they no longer list.
+    pub(super) fn adopt_always_allow_preferences(&self, preferences: &AppPreferences) {
+        if let Ok(mut saved) = self.saved_always_allow.lock() {
+            *saved = SavedAlwaysAllow::from_preferences(preferences);
+        }
+        for active_key in self.mcp.always_allowed_canonical_keys() {
+            if !preferences.always_allow_tools.contains(&active_key)
+                && let Some((server_id, tool_name)) = parse_scoped_tool_key(&active_key)
+            {
+                self.mcp.revoke_always_allow(server_id, tool_name);
+            }
+        }
+    }
+}

@@ -1,0 +1,161 @@
+name: Fuzz
+
+on:
+  pull_request:
+    # fuzz/ is excluded from the root workspace, so ci.yml never compiles it. Replay
+    # the corpora when a pull request touches the harness, a crate that it links, or
+    # the root manifest and toolchain that those crates inherit from.
+    paths:
+      - "fuzz/**"
+      - "crates/shale-core/**"
+      - "crates/shale-store/**"
+      - "crates/shale-providers/**"
+      - "crates/shale-mcp/**"
+      - "Cargo.toml"
+      - "rust-toolchain.toml"
+      - ".github/workflows/fuzz.yml"
+  schedule:
+    # Weekly corpus replay and time-bounded fuzz smoke run. Private copies of this
+    # repository skip it to save Actions minutes; use workflow_dispatch there.
+    - cron: "37 4 * * 0"
+  workflow_dispatch:
+    inputs:
+      duration_secs:
+        description: "Max fuzz duration per target in seconds (1-600)"
+        type: string
+        required: false
+        default: "60"
+      target:
+        description: "Specific fuzz target name, or 'all' to run all 10 targets"
+        type: string
+        required: false
+        default: "all"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  corpus-replay:
+    name: Stable Corpus Replay
+    if: ${{ github.event_name != 'schedule' || !github.event.repository.private }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: "1.100.1"
+          components: rustfmt, clippy
+
+      - uses: rui314/setup-mold@339e96b4ff1f3bd865856ba4cbbe8818a7acb038 # v1
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang pkg-config
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: fuzz
+          shared-key: fuzz-corpus-replay
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Check fuzz crate formatting
+        run: cargo fmt --manifest-path fuzz/Cargo.toml -- --check
+
+      - name: Lint fuzz crate
+        run: cargo clippy --manifest-path fuzz/Cargo.toml --no-default-features --all-targets -- -D warnings
+
+      - name: Replay seed corpora and deterministic mutation smoke tests
+        run: cargo test --manifest-path fuzz/Cargo.toml --no-default-features
+
+  libfuzzer-smoke:
+    name: Coverage-Guided Fuzz Smoke (nightly)
+    # Too slow for pull requests, which run only the stable corpus replay above.
+    if: ${{ github.event_name != 'pull_request' && (github.event_name != 'schedule' || !github.event.repository.private) }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - name: Validate workflow inputs
+        env:
+          FUZZ_DURATION_SECS: ${{ inputs.duration_secs || '60' }}
+          FUZZ_TARGET: ${{ inputs.target || 'all' }}
+        run: |
+          set -euo pipefail
+          if [[ ! "${FUZZ_DURATION_SECS}" =~ ^[1-9][0-9]{0,2}$ ]] || (( FUZZ_DURATION_SECS > 600 )); then
+            echo "::error::duration_secs must be an integer between 1 and 600 (got '${FUZZ_DURATION_SECS}')"
+            exit 1
+          fi
+          if [[ "${FUZZ_TARGET}" != "all" && ! "${FUZZ_TARGET}" =~ ^fuzz_[a-z0-9_]+$ ]]; then
+            echo "::error::target must be 'all' or a valid fuzz target name (got '${FUZZ_TARGET}')"
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Verify requested fuzz target exists
+        env:
+          FUZZ_TARGET: ${{ inputs.target || 'all' }}
+        run: |
+          set -euo pipefail
+          if [[ "${FUZZ_TARGET}" != "all" && ! -f "fuzz/fuzz_targets/${FUZZ_TARGET}.rs" ]]; then
+            echo "::error::unknown fuzz target '${FUZZ_TARGET}'"
+            exit 1
+          fi
+
+      - uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # nightly
+        with:
+          toolchain: nightly
+
+      - uses: rui314/setup-mold@339e96b4ff1f3bd865856ba4cbbe8818a7acb038 # v1
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends clang pkg-config
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: fuzz
+          shared-key: fuzz-nightly
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Install cargo-fuzz
+        run: cargo +nightly install cargo-fuzz --locked
+
+      - name: Build all fuzz targets
+        run: cargo +nightly fuzz build
+
+      - name: Run time-bounded fuzz smoke suite
+        env:
+          FUZZ_DURATION_SECS: ${{ inputs.duration_secs || '60' }}
+          FUZZ_TARGET: ${{ inputs.target || 'all' }}
+        run: |
+          set -euo pipefail
+          if [ "${FUZZ_TARGET}" = "all" ]; then
+            TARGETS="$(cargo +nightly fuzz list)"
+          else
+            TARGETS="${FUZZ_TARGET}"
+          fi
+          for target in ${TARGETS}; do
+            echo "::group::Fuzzing ${target} for ${FUZZ_DURATION_SECS}s"
+            cargo +nightly fuzz run "${target}" -- \
+              -max_total_time="${FUZZ_DURATION_SECS}" \
+              -rss_limit_mb=2048
+            echo "::endgroup::"
+          done
+
+      - name: Upload crash artifacts on failure
+        if: failure()
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: fuzz-crash-artifacts
+          path: fuzz/artifacts
+          if-no-files-found: ignore

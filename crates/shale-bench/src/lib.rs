@@ -9,6 +9,7 @@ pub mod knowledge;
 pub mod mock_server;
 pub mod runner;
 pub mod seed;
+pub mod soak;
 pub mod stats;
 pub mod ui_gates;
 
@@ -21,7 +22,7 @@ pub use compare::{
     format_compare_csv, format_compare_markdown, run_comparison,
 };
 pub use hardware::{
-    HardwareInfo, ProcessTreeMemory, WindowsHardwareFields, collect_process_tree_pids,
+    HardwareInfo, ProcessTreeMemory, WindowsHardwareFields, current_process_rss_bytes,
     has_display_server, is_software_rasterizer_env, parse_proc_stat_cpu_ticks,
     parse_ps_cputime_secs, parse_windows_hardware_kv, parse_windows_process_cpu_table,
     parse_windows_process_table, parse_windows_working_set_kb, read_self_pss_kb, read_self_rss_kb,
@@ -29,10 +30,8 @@ pub use hardware::{
 };
 pub use knowledge::{
     DEFAULT_KNOWLEDGE_BENCH_QUERIES, DEFAULT_KNOWLEDGE_DOC_COUNT, DEFAULT_KNOWLEDGE_TOP_K,
-    DEFAULT_SCALING_CHUNK_TIERS, KnowledgeBenchConfig, KnowledgeBenchDetail,
-    KnowledgeCorpusSummary, KnowledgeDocKind, KnowledgeScalingBenchConfig,
-    KnowledgeScalingBenchReport, generate_knowledge_corpus, generate_scaling_knowledge_corpus,
-    run_knowledge_gate, run_knowledge_scaling_bench,
+    KnowledgeBenchConfig, KnowledgeBenchDetail, KnowledgeCorpusSummary, KnowledgeDocKind,
+    generate_knowledge_corpus, run_knowledge_gate,
 };
 pub use mock_server::{
     ArenaColumnStreamResult, ArenaThroughputReport, DEFAULT_BURST_SIZE, DEFAULT_JITTER_RATIO,
@@ -50,6 +49,12 @@ pub use seed::{
     export_chatgpt_json, export_portable_json, generate_corpus, generate_single_branching_tree,
     init_sqlite_schema, open_configured_sqlite, open_shale_store, sanitize_fts5_query,
     seed_sqlite_database,
+};
+pub use soak::{
+    DEFAULT_SOAK_CYCLES, DEFAULT_SOAK_MAX_RSS_GROWTH_MIB, DEFAULT_SOAK_MAX_RSS_GROWTH_PCT,
+    DEFAULT_SOAK_MAX_WAL_MIB, DEFAULT_SOAK_WARMUP, SoakBudgetEvaluation, SoakConfig, SoakReport,
+    SoakSample, SoakWorkloadStats, format_soak_json, format_soak_markdown, linear_regression_slope,
+    run_soak_benchmark,
 };
 pub use stats::{SummaryStats, csv_escape, percentile_sorted};
 pub use ui_gates::{

@@ -12,14 +12,15 @@ use super::embeddings::{
 };
 use super::retrieval::{
     CandidateChunk, FtsHitRow, count_eligible_chunks, count_eligible_semantic_chunks,
-    extract_cjk_query_terms, fetch_chunks_by_rowids, list_enabled_folders,
-    run_cjk_substring_candidates, run_fts_candidates, sanitize_fts_or_query,
+    extract_cjk_query_terms, extract_lexical_evidence_terms, fetch_chunks_by_rowids,
+    has_lexical_vector_evidence, run_cjk_substring_candidates, run_fts_candidates,
+    sanitize_fts_or_query, scan_semantic_vector_candidates, scan_vector_candidates,
 };
-use super::vector_cache::VectorScanReport;
 use super::{
     CitedPassage, KnowledgeEmbedder, KnowledgeRetrievalMode, KnowledgeSearchResult,
-    MAX_EXCERPT_CHARS, MIN_SEMANTIC_SIMILARITY, MIN_VECTOR_SIMILARITY, RRF_K,
-    VECTOR_FULL_SCAN_THRESHOLD, elapsed_ms, truncate_with_ellipsis,
+    MAX_EXCERPT_CHARS, MAX_VECTOR_FALLBACK_SCAN, MIN_SEMANTIC_SIMILARITY, MIN_VECTOR_SIMILARITY,
+    RRF_K, VECTOR_FULL_SCAN_THRESHOLD, elapsed_ms, last_covered_line, truncate_chars,
+    truncate_with_ellipsis,
 };
 
 impl Store {
@@ -82,9 +83,6 @@ impl Store {
                 passages: Vec::new(),
                 elapsed_ms: 0,
                 retrieval_mode: KnowledgeRetrievalMode::LexicalHybrid,
-                vector_scan_truncated: false,
-                scanned_chunks: 0,
-                eligible_chunks: 0,
             });
         }
 
@@ -145,51 +143,12 @@ impl Store {
         top_k: usize,
         semantic_query: Option<(&str, &[f32])>,
     ) -> StoreResult<KnowledgeSearchResult> {
-        self.query_knowledge_with_semantic_vector_internal(
-            folder_ids,
-            query,
-            top_k,
-            semantic_query,
-            #[cfg(test)]
-            None,
-        )
-    }
-
-    #[cfg(test)]
-    pub(super) fn query_knowledge_with_semantic_vector_hook(
-        &self,
-        folder_ids: Option<&[String]>,
-        query: &str,
-        top_k: usize,
-        semantic_query: Option<(&str, &[f32])>,
-        after_list_folders: &mut dyn FnMut(),
-    ) -> StoreResult<KnowledgeSearchResult> {
-        self.query_knowledge_with_semantic_vector_internal(
-            folder_ids,
-            query,
-            top_k,
-            semantic_query,
-            Some(after_list_folders),
-        )
-    }
-
-    fn query_knowledge_with_semantic_vector_internal(
-        &self,
-        folder_ids: Option<&[String]>,
-        query: &str,
-        top_k: usize,
-        semantic_query: Option<(&str, &[f32])>,
-        #[cfg(test)] mut after_list_folders: Option<&mut dyn FnMut()>,
-    ) -> StoreResult<KnowledgeSearchResult> {
         let started = Instant::now();
         if top_k == 0 || !query.chars().any(char::is_alphanumeric) {
             return Ok(KnowledgeSearchResult {
                 passages: Vec::new(),
                 elapsed_ms: elapsed_ms(started),
                 retrieval_mode: KnowledgeRetrievalMode::LexicalHybrid,
-                vector_scan_truncated: false,
-                scanned_chunks: 0,
-                eligible_chunks: 0,
             });
         }
 
@@ -205,9 +164,6 @@ impl Store {
                 passages: Vec::new(),
                 elapsed_ms: elapsed_ms(started),
                 retrieval_mode: KnowledgeRetrievalMode::LexicalHybrid,
-                vector_scan_truncated: false,
-                scanned_chunks: 0,
-                eligible_chunks: 0,
             });
         }
 
@@ -226,41 +182,25 @@ impl Store {
         let fts_limit = (top_k.saturating_mul(8)).clamp(40, 200);
         let vec_limit = (top_k.saturating_mul(6)).clamp(30, 120);
 
-        // Capture cache invalidation generation BEFORE pinning the SQLite WAL
-        // read snapshot so any concurrent write batch that commits and
-        // invalidates after this snapshot is established prevents stale slab
-        // publication from this reader.
-        let snapshot_gen = self.vector_cache().generation()?;
-
-        let (passages, retrieval_mode, scan_report) = self.with_read_snapshot(|conn| {
-            let enabled_folders = list_enabled_folders(conn, filtered_folders.as_deref())?;
-            #[cfg(test)]
-            if let Some(ref mut hook) = after_list_folders {
-                hook();
-            }
-            if enabled_folders.is_empty() {
-                return Ok((
-                    Vec::new(),
-                    KnowledgeRetrievalMode::LexicalHybrid,
-                    VectorScanReport::default(),
-                ));
-            }
-
-            let active_semantic: Option<(&str, &[f32])> =
-                if let Some((model_id, ref unit_vec)) = normalized_semantic {
-                    if self.vector_cache().has_eligible_semantic_chunks(
-                        conn,
-                        &enabled_folders,
-                        model_id,
-                        unit_vec.len(),
-                    )? {
-                        Some((model_id, unit_vec.as_slice()))
-                    } else {
-                        None
-                    }
+        let (passages, retrieval_mode) = self.with_read_snapshot(|conn| {
+            let active_semantic: Option<(&str, &[f32])> = if let Some((model_id, ref unit_vec)) =
+                normalized_semantic
+            {
+                let expected_blob_len = unit_vec.len().saturating_mul(std::mem::size_of::<f32>());
+                let semantic_chunks = count_eligible_semantic_chunks(
+                    conn,
+                    filtered_folders.as_deref(),
+                    model_id,
+                    Some(expected_blob_len),
+                )?;
+                if semantic_chunks > 0 {
+                    Some((model_id, unit_vec.as_slice()))
                 } else {
                     None
-                };
+                }
+            } else {
+                None
+            };
 
             let score_hit_similarity = |hit: &FtsHitRow| -> (f32, bool) {
                 if let Some((model_id, unit_vec)) = active_semantic
@@ -369,18 +309,19 @@ impl Store {
                 }
             }
 
-            // Stage 2: Vector candidate augmentation via lazily-loaded,
-            // memory-bounded contiguous in-memory vector slabs scored and
-            // released one folder at a time (with automatic SQLite streaming
-            // fallback if a single folder exceeds the cache cap).
-            let scan_report = if let Some((model_id, unit_vec)) = active_semantic {
-                let (top_sem_rowids, report) = self.vector_cache().scan_semantic(
+            // Stage 2: Vector candidate augmentation.
+            // When neural semantic embeddings are available for the active model,
+            // scan them directly so paraphrased queries with zero lexical overlap
+            // retrieve the right passages. Otherwise run the built-in lexical
+            // feature-hashed vector scan.
+            if let Some((model_id, unit_vec)) = active_semantic {
+                let top_sem_rowids = scan_semantic_vector_candidates(
                     conn,
-                    &enabled_folders,
                     unit_vec,
                     model_id,
+                    filtered_folders.as_deref(),
                     vec_limit,
-                    snapshot_gen,
+                    MAX_VECTOR_FALLBACK_SCAN,
                 )?;
 
                 let missing_rowids: Vec<(i64, f32)> = top_sem_rowids
@@ -394,23 +335,20 @@ impl Store {
                         candidates.entry(rowid).or_insert(cand);
                     }
                 }
-                report
             } else {
-                let eligible_chunk_count: usize = enabled_folders
-                    .iter()
-                    .map(|f| usize::try_from(f.stamp.chunk_count).unwrap_or(0))
-                    .sum();
+                let eligible_chunk_count =
+                    count_eligible_chunks(conn, filtered_folders.as_deref())?;
                 let need_vector_scan = eligible_chunk_count > 0
                     && (eligible_chunk_count <= VECTOR_FULL_SCAN_THRESHOLD
                         || fts_order.len() < (top_k.saturating_mul(3)).max(15));
 
                 if need_vector_scan {
-                    let (top_vec_rowids, report) = self.vector_cache().scan_lexical(
+                    let top_vec_rowids = scan_vector_candidates(
                         conn,
-                        &enabled_folders,
                         &query_vec,
+                        filtered_folders.as_deref(),
                         vec_limit,
-                        snapshot_gen,
+                        MAX_VECTOR_FALLBACK_SCAN,
                     )?;
 
                     let missing_rowids: Vec<(i64, f32)> = top_vec_rowids
@@ -419,20 +357,22 @@ impl Store {
                         .collect();
 
                     if !missing_rowids.is_empty() {
-                        let fetched = fetch_chunks_by_rowids(conn, &missing_rowids, false)?;
-                        for (rowid, cand) in fetched {
-                            candidates.entry(rowid).or_insert(cand);
+                        let query_evidence_terms = extract_lexical_evidence_terms(query);
+                        if !query_evidence_terms.is_empty() {
+                            let fetched = fetch_chunks_by_rowids(conn, &missing_rowids, false)?;
+                            for (rowid, cand) in fetched {
+                                if has_lexical_vector_evidence(
+                                    &query_evidence_terms,
+                                    &cand.relative_path,
+                                    &cand.content,
+                                ) {
+                                    candidates.entry(rowid).or_insert(cand);
+                                }
+                            }
                         }
                     }
-                    report
-                } else {
-                    VectorScanReport {
-                        scanned_chunks: 0,
-                        eligible_chunks: eligible_chunk_count,
-                        truncated: false,
-                    }
                 }
-            };
+            }
 
             // Stage 3: Reciprocal Rank Fusion (BM25 rank + cosine similarity rank).
             let mut vec_ranked: Vec<(i64, f32)> = candidates
@@ -489,14 +429,24 @@ impl Store {
             let passages = scored
                 .into_iter()
                 .enumerate()
-                .map(|(idx, (score, cand))| CitedPassage {
-                    citation_index: idx + 1,
-                    folder_id: cand.folder_id,
-                    relative_path: cand.relative_path,
-                    start_line: cand.start_line,
-                    end_line: cand.end_line,
-                    excerpt: truncate_with_ellipsis(&cand.content, MAX_EXCERPT_CHARS),
-                    score,
+                .map(|(idx, (score, cand))| {
+                    // Stored chunks may be longer than an excerpt, so narrow the range to
+                    // the lines that survive (one character goes to the ellipsis).
+                    let end_line = if cand.content.chars().count() > MAX_EXCERPT_CHARS {
+                        let kept = truncate_chars(&cand.content, MAX_EXCERPT_CHARS - 1);
+                        last_covered_line(cand.start_line, cand.end_line, kept)
+                    } else {
+                        cand.end_line
+                    };
+                    CitedPassage {
+                        citation_index: idx + 1,
+                        folder_id: cand.folder_id,
+                        relative_path: cand.relative_path,
+                        start_line: cand.start_line,
+                        end_line,
+                        excerpt: truncate_with_ellipsis(&cand.content, MAX_EXCERPT_CHARS),
+                        score,
+                    }
                 })
                 .collect();
 
@@ -507,16 +457,13 @@ impl Store {
                 None => KnowledgeRetrievalMode::LexicalHybrid,
             };
 
-            Ok((passages, mode, scan_report))
+            Ok((passages, mode))
         })?;
 
         Ok(KnowledgeSearchResult {
             passages,
             elapsed_ms: elapsed_ms(started),
             retrieval_mode,
-            vector_scan_truncated: scan_report.truncated,
-            scanned_chunks: scan_report.scanned_chunks,
-            eligible_chunks: scan_report.eligible_chunks,
         })
     }
 }

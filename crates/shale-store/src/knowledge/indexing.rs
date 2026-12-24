@@ -23,7 +23,6 @@ use super::ingestion::{
     walk_indexable_files,
 };
 use super::security::redact_secrets;
-use super::vector_cache::VectorIndexCache;
 use super::{
     IndexStats, KnowledgeEmbedder, MAX_INDEXABLE_FILE_BYTES, elapsed_ms, extract_pdf_text,
 };
@@ -50,30 +49,6 @@ impl Store {
         &self,
         folder_id: &str,
         embedder: Option<&dyn KnowledgeEmbedder>,
-    ) -> StoreResult<IndexStats> {
-        self.index_knowledge_folder_internal(
-            folder_id,
-            embedder,
-            #[cfg(test)]
-            None,
-        )
-    }
-
-    #[cfg(test)]
-    pub(super) fn index_knowledge_folder_with_batch_hook(
-        &self,
-        folder_id: &str,
-        embedder: Option<&dyn KnowledgeEmbedder>,
-        after_first_write_batch: &mut dyn FnMut(),
-    ) -> StoreResult<IndexStats> {
-        self.index_knowledge_folder_internal(folder_id, embedder, Some(after_first_write_batch))
-    }
-
-    fn index_knowledge_folder_internal(
-        &self,
-        folder_id: &str,
-        embedder: Option<&dyn KnowledgeEmbedder>,
-        #[cfg(test)] mut after_first_write_batch: Option<&mut dyn FnMut()>,
     ) -> StoreResult<IndexStats> {
         const DELETE_BATCH_DOCS: usize = 64;
         const WRITE_BATCH_DOCS: usize = 32;
@@ -337,20 +312,10 @@ impl Store {
             let mut del_chunks =
                 tx.prepare_cached("DELETE FROM knowledge_chunks WHERE document_id = ?1")?;
             let mut del_doc = tx.prepare_cached("DELETE FROM knowledge_documents WHERE id = ?1")?;
-            let mut deleted_chunks = 0usize;
             for doc_id in doc_ids {
-                deleted_chunks =
-                    deleted_chunks.saturating_add(del_chunks.execute(params![doc_id])?);
+                del_chunks.execute(params![doc_id])?;
                 del_doc.execute(params![doc_id])?;
             }
-            let deleted_i64 = i64::try_from(deleted_chunks).unwrap_or(i64::MAX);
-            tx.execute(
-                "UPDATE knowledge_folders
-                 SET chunk_count = MAX(0, chunk_count - ?1),
-                     chunk_revision = chunk_revision + 1
-                 WHERE id = ?2",
-                params![deleted_i64, folder_id],
-            )?;
             Ok(())
         };
 
@@ -382,7 +347,6 @@ impl Store {
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 )?;
 
-            let mut deleted_chunks = 0usize;
             let mut written = 0usize;
             for doc in docs {
                 let existing_id: Option<String> = find_doc
@@ -390,8 +354,7 @@ impl Store {
                     .optional()?;
 
                 let target_doc_id = if let Some(live_id) = existing_id {
-                    deleted_chunks =
-                        deleted_chunks.saturating_add(del_chunks.execute(params![live_id])?);
+                    del_chunks.execute(params![live_id])?;
                     update_doc.execute(params![
                         doc.content_hash,
                         doc.byte_size,
@@ -429,16 +392,6 @@ impl Store {
                     written += 1;
                 }
             }
-            let delta = i64::try_from(written)
-                .unwrap_or(i64::MAX)
-                .saturating_sub(i64::try_from(deleted_chunks).unwrap_or(i64::MAX));
-            tx.execute(
-                "UPDATE knowledge_folders
-                 SET chunk_count = MAX(0, chunk_count + ?1),
-                     chunk_revision = chunk_revision + 1
-                 WHERE id = ?2",
-                params![delta, folder_id],
-            )?;
             Ok(written)
         };
 
@@ -479,10 +432,7 @@ impl Store {
                 )?;
                 tx.execute(
                     "UPDATE knowledge_folders
-                 SET doc_count = ?1,
-                     chunk_count = ?2,
-                     last_indexed_at = ?3,
-                     chunk_revision = chunk_revision + 1
+                 SET doc_count = ?1, chunk_count = ?2, last_indexed_at = ?3
                  WHERE id = ?4",
                     params![doc_count, chunk_count, to_micros(Utc::now()), folder_id],
                 )?;
@@ -495,20 +445,6 @@ impl Store {
                 }
                 Ok(())
             };
-
-        struct FolderCacheInvalidator<'a> {
-            cache: &'a VectorIndexCache,
-            folder_id: &'a str,
-        }
-        impl Drop for FolderCacheInvalidator<'_> {
-            fn drop(&mut self) {
-                self.cache.invalidate_folder(self.folder_id);
-            }
-        }
-        let _invalidate_on_exit = FolderCacheInvalidator {
-            cache: self.vector_cache(),
-            folder_id,
-        };
 
         let fits_single_tx = removed_doc_ids.len() <= DELETE_BATCH_DOCS
             && pending_writes.len() <= WRITE_BATCH_DOCS
@@ -530,22 +466,12 @@ impl Store {
                     ensure_folder_exists_tx(tx)?;
                     prune_removed_tx(tx, batch)
                 })?;
-                self.vector_cache().invalidate_folder(folder_id);
             }
-            for (batch_idx, batch) in pending_writes.chunks(WRITE_BATCH_DOCS).enumerate() {
+            for batch in pending_writes.chunks(WRITE_BATCH_DOCS) {
                 chunks_written += self.with_tx(|tx| {
                     ensure_folder_exists_tx(tx)?;
                     upsert_docs_tx(tx, batch)
                 })?;
-                self.vector_cache().invalidate_folder(folder_id);
-                #[cfg(test)]
-                if batch_idx == 0
-                    && let Some(ref mut hook) = after_first_write_batch
-                {
-                    hook();
-                }
-                #[cfg(not(test))]
-                let _ = batch_idx;
             }
             for batch in pending_stat_updates.chunks(STAT_BATCH_DOCS) {
                 self.with_tx(|tx| {
@@ -558,8 +484,6 @@ impl Store {
                 finalize_folder_tx(tx, chunks_written)
             })?;
         }
-
-        drop(_invalidate_on_exit);
 
         Ok(IndexStats {
             files_indexed,

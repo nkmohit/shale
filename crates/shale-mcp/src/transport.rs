@@ -330,6 +330,25 @@ pub trait Transport: Send + Sync + 'static {
     /// Records the negotiated protocol version (sent as a header over HTTP).
     fn set_protocol_version(&self, _version: &str) {}
 
+    /// Starts receiving server messages that belong to no request. Called
+    /// after each handshake in which the server advertised `listChanged`.
+    ///
+    /// Only Streamable HTTP needs this; other transports are always listening.
+    fn open_server_stream(self: Arc<Self>) {}
+
+    /// Stops what [`Self::open_server_stream`] started. Unlike after a
+    /// shutdown, the stream can be opened again. Called after each handshake
+    /// in which the server did not advertise `listChanged`.
+    fn stop_server_stream(&self) {}
+
+    /// Closes the stream while the server cannot be reached. Does nothing if
+    /// [`Self::open_server_stream`] was not called.
+    fn pause_server_stream(&self) {}
+
+    /// Reopens a paused stream, because the server answered again. Does
+    /// nothing if the stream is not paused.
+    fn resume_server_stream(self: Arc<Self>) {}
+
     /// Gracefully terminates the connection. Idempotent.
     async fn shutdown(&self);
 
@@ -342,11 +361,11 @@ pub trait Transport: Send + Sync + 'static {
 /// Maximum number of leading bytes retained from an oversized line so callers
 /// (such as the stdio reader) can inspect the header (e.g. JSON-RPC `id`)
 /// without buffering the entire line.
-pub(crate) const OVERSIZED_PREFIX_BYTES: usize = 512;
+pub const OVERSIZED_PREFIX_BYTES: usize = 512;
 
 /// Outcome of a bounded line read.
 #[derive(Debug, PartialEq, Eq)]
-pub(crate) enum LineRead {
+pub enum LineRead {
     /// A complete line (without the trailing newline).
     Line(Vec<u8>),
     /// A line longer than the cap; its body was discarded. Holds the total
@@ -360,7 +379,7 @@ pub(crate) enum LineRead {
 ///
 /// Longer lines are consumed and discarded so a misbehaving server cannot
 /// exhaust memory, while the stream stays correctly framed afterwards.
-pub(crate) async fn read_line_capped<R>(reader: &mut R, cap: usize) -> std::io::Result<LineRead>
+pub async fn read_line_capped<R>(reader: &mut R, cap: usize) -> std::io::Result<LineRead>
 where
     R: AsyncBufRead + Unpin,
 {

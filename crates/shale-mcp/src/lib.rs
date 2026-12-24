@@ -11,6 +11,7 @@ pub mod approval;
 pub mod client;
 pub mod error;
 pub mod http;
+mod http_stream;
 pub mod jsonrpc;
 pub mod manager;
 pub mod output;
@@ -32,7 +33,7 @@ pub use output::{
     ToolOutputBudgetReport, apply_tool_output_budget, format_tool_result, truncate_utf8,
 };
 pub use transport::{
-    MAX_MESSAGE_BYTES, MAX_NOTIFICATION_METHOD_BYTES, MAX_NOTIFICATION_PARAMS_BYTES,
-    TRANSPORT_EVENT_QUEUE_CAP, Transport, TransportEvent, TransportEventReceiver,
-    TransportEventSender, transport_event_channel,
+    LineRead, MAX_MESSAGE_BYTES, MAX_NOTIFICATION_METHOD_BYTES, MAX_NOTIFICATION_PARAMS_BYTES,
+    OVERSIZED_PREFIX_BYTES, TRANSPORT_EVENT_QUEUE_CAP, Transport, TransportEvent,
+    TransportEventReceiver, TransportEventSender, read_line_capped, transport_event_channel,
 };

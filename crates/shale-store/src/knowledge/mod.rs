@@ -20,6 +20,7 @@ use std::time::Instant;
 use chrono::{DateTime, Utc};
 use rusqlite::{OptionalExtension, params};
 use serde::{Deserialize, Serialize};
+use shale_core::fold_for_match;
 use uuid::Uuid;
 
 use crate::db::Store;
@@ -36,18 +37,15 @@ mod retrieval;
 mod security;
 #[cfg(test)]
 mod tests;
-mod vector_cache;
 
 pub use crate::pdf::extract_pdf_text;
 pub use chunking::chunk_document;
-pub use citations::format_cited_context;
+pub use citations::{CitedContext, format_cited_context};
 pub use embeddings::{
     cosine_similarity_f32_le, cosine_similarity_quantized, embed_text, encode_semantic_vector,
     normalize_f32_vector, quantize_embedding,
 };
 pub use security::{is_sensitive_file_name, redact_secrets};
-pub(crate) use vector_cache::VectorIndexCache;
-pub use vector_cache::{MAX_VECTOR_CACHE_BYTES, MAX_VECTOR_SCAN_CHUNKS, VectorCacheStats};
 
 /// Dimensionality of the built-in 256-dim lexical feature-hashed vector
 /// (signed FNV-1a token/n-gram hashing, not a learned neural embedding).
@@ -96,16 +94,15 @@ const MAX_EXCERPT_CHARS: usize = 4_000;
 /// RRF smoothing constant (`1 / (RRF_K + rank)`).
 const RRF_K: f32 = 60.0;
 /// Minimum cosine similarity required for a pure lexical-vector (non-FTS5) hit.
-const MIN_VECTOR_SIMILARITY: f32 = 0.16;
+const MIN_VECTOR_SIMILARITY: f32 = 0.20;
 /// Minimum cosine similarity required for a pure neural-semantic (non-FTS5) hit.
-const MIN_SEMANTIC_SIMILARITY: f32 = 0.20;
+const MIN_SEMANTIC_SIMILARITY: f32 = 0.25;
 /// Maximum number of chunk texts sent per [`KnowledgeEmbedder::embed_batch`] call.
 const EMBED_BATCH_SIZE: usize = 32;
-/// Automatically scan all enabled lexical vectors alongside FTS5 up to this chunk
-/// count (served from contiguous in-memory vector slabs). Above this threshold,
-/// Stage 2 lexical vector scanning runs automatically whenever FTS5 returns
-/// sparse hits, up to [`MAX_VECTOR_SCAN_CHUNKS`].
-const VECTOR_FULL_SCAN_THRESHOLD: usize = 64_000;
+/// Automatically scan all enabled vectors alongside FTS5 up to this chunk count.
+const VECTOR_FULL_SCAN_THRESHOLD: i64 = 4_000;
+/// Upper bound on rows scanned during pure-vector fallback for very large indexes.
+const MAX_VECTOR_FALLBACK_SCAN: i64 = 12_000;
 /// Maximum terms included in the disjunctive FTS5 fallback query.
 const MAX_OR_TERMS: usize = 12;
 
@@ -220,18 +217,6 @@ pub struct KnowledgeSearchResult {
     /// built-in lexical BM25 + feature-hashed fallback.
     #[serde(default)]
     pub retrieval_mode: KnowledgeRetrievalMode,
-    /// `true` when Stage 2 vector scoring stopped early at the configured hard
-    /// chunk-scan safety bound rather than evaluating every eligible chunk.
-    #[serde(default)]
-    pub vector_scan_truncated: bool,
-    /// Number of eligible chunks evaluated during Stage 2 vector scoring
-    /// (`0` when Stage 2 vector scoring was skipped or no chunks were eligible).
-    #[serde(default)]
-    pub scanned_chunks: usize,
-    /// Total eligible chunks across queried enabled folders for the active
-    /// retrieval mode.
-    #[serde(default)]
-    pub eligible_chunks: usize,
 }
 
 /// One line-accurate chunk produced by [`chunk_document`].
@@ -331,8 +316,8 @@ impl Store {
     }
 
     /// Lists indexed documents across registered knowledge folders for `@file`
-    /// composer autocomplete, optionally filtered by a case-insensitive substring
-    /// match against `relative_path` or `folder.name`.
+    /// composer autocomplete, optionally filtered by a substring match against
+    /// `relative_path` or `folder.name` that ignores case and Unicode normalization form.
     pub fn list_indexed_files(
         &self,
         query: &str,
@@ -341,19 +326,19 @@ impl Store {
         if limit == 0 {
             return Ok(Vec::new());
         }
-        let capped = i64::try_from(limit.min(200)).unwrap_or(200);
-        let needle = query.trim().to_ascii_lowercase();
+        let capped = limit.min(200);
+        let needle = fold_for_match(query.trim());
         self.with_read_conn(|conn| {
             let mut stmt = conn.prepare(
                 "SELECT f.id, f.name, f.root_path, d.relative_path, d.byte_size
                  FROM knowledge_documents d
                  JOIN knowledge_folders f ON f.id = d.folder_id
-                 WHERE (?1 = '' OR LOWER(d.relative_path) LIKE '%' || ?1 || '%' OR LOWER(f.name) LIKE '%' || ?1 || '%')
-                 ORDER BY d.relative_path COLLATE NOCASE ASC
-                 LIMIT ?2",
+                 ORDER BY d.relative_path COLLATE NOCASE ASC",
             )?;
+            // SQLite's LOWER and LIKE only fold ASCII, so rows are matched here. They are
+            // read lazily, and `take` stops the scan as soon as the limit is reached.
             let rows = stmt
-                .query_map(params![needle, capped], |row| {
+                .query_map([], |row| {
                     let folder_id: String = row.get(0)?;
                     let folder_name: String = row.get(1)?;
                     let root_path: String = row.get(2)?;
@@ -368,6 +353,14 @@ impl Store {
                         size_bytes: u64::try_from(byte_size).unwrap_or(0),
                     })
                 })?
+                .filter(|entry| {
+                    entry.as_ref().map_or(true, |file| {
+                        needle.is_empty()
+                            || fold_for_match(&file.relative_path).contains(&needle)
+                            || fold_for_match(&file.folder_name).contains(&needle)
+                    })
+                })
+                .take(capped)
                 .collect::<Result<Vec<_>, _>>()?;
             Ok(rows)
         })
@@ -395,7 +388,7 @@ impl Store {
     ///
     /// Returns `Ok(true)` if the folder existed and was deleted.
     pub fn remove_knowledge_folder(&self, folder_id: &str) -> StoreResult<bool> {
-        let deleted = self.with_tx(|tx| {
+        self.with_tx(|tx| {
             // Explicitly delete chunks before parents so external-content FTS5
             // DELETE triggers always run cleanly regardless of cascade behavior.
             tx.execute(
@@ -411,40 +404,21 @@ impl Store {
                 params![folder_id],
             )?;
             Ok(deleted > 0)
-        })?;
-        self.vector_cache().invalidate_folder(folder_id);
-        Ok(deleted)
+        })
     }
 
     /// Enables or disables a knowledge folder for search queries.
     pub fn toggle_knowledge_folder(&self, folder_id: &str, enabled: bool) -> StoreResult<()> {
         self.with_conn(|conn| {
             let changed = conn.execute(
-                "UPDATE knowledge_folders
-                 SET enabled = ?1, chunk_revision = chunk_revision + 1
-                 WHERE id = ?2",
+                "UPDATE knowledge_folders SET enabled = ?1 WHERE id = ?2",
                 params![i64::from(enabled), folder_id],
             )?;
             if changed == 0 {
                 return Err(StoreError::not_found("knowledge folder", folder_id));
             }
             Ok(())
-        })?;
-        self.vector_cache().invalidate_folder(folder_id);
-        Ok(())
-    }
-
-    /// Returns a diagnostic snapshot of this [`Store`]'s in-memory knowledge
-    /// vector index cache (resident slabs, byte usage, limits, and hit/miss counts).
-    #[must_use]
-    pub fn knowledge_vector_cache_stats(&self) -> VectorCacheStats {
-        self.vector_cache().stats()
-    }
-
-    /// Evicts all lazily-loaded vector slabs from this [`Store`]'s in-memory
-    /// knowledge vector cache. Subsequent queries reload enabled folders on demand.
-    pub fn clear_knowledge_vector_cache(&self) {
-        self.vector_cache().clear();
+        })
     }
 }
 
@@ -512,6 +486,13 @@ fn truncate_with_ellipsis(s: &str, max_chars: usize) -> String {
     out.push_str(prefix);
     out.push('…');
     out
+}
+
+/// Last source line reached by `kept`, a leading part of the text of
+/// `start_line..=end_line`. A partly kept line counts; trailing blank text does not.
+fn last_covered_line(start_line: usize, end_line: usize, kept: &str) -> usize {
+    let kept_lines = kept.trim_end().lines().count().max(1);
+    start_line.saturating_add(kept_lines - 1).min(end_line)
 }
 
 fn elapsed_ms(started: Instant) -> u64 {

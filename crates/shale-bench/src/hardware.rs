@@ -16,6 +16,14 @@ use std::time::Duration;
 use chrono::Utc;
 use serde::{Deserialize, Serialize};
 
+/// Prints `ProcessId ParentProcessId WorkingSetSizeBytes` for every process.
+#[cfg(target_os = "windows")]
+const WINDOWS_PROCESS_TABLE_SCRIPT: &str = "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.ParentProcessId) $($_.WorkingSetSize)\" }";
+
+/// Prints `pid ppid rss_kb` for every process.
+#[cfg(not(target_os = "windows"))]
+const PS_PROCESS_TABLE_ARGS: [&str; 2] = ["-eo", "pid=,ppid=,rss="];
+
 /// Disclosed hardware, operating system, graphics environment, and toolchain metadata.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HardwareInfo {
@@ -124,20 +132,178 @@ pub struct WindowsHardwareFields {
     pub gpu_and_display: Option<String>,
 }
 
+/// Samples the current process's resident set size (RSS) in bytes using native
+/// in-process OS APIs without spawning subprocesses:
+/// - Linux: `/proc/self/status` (`VmRSS`) with `/proc/self/statm` fallback using real OS page size.
+/// - macOS: Mach `task_info(MACH_TASK_BASIC_INFO)`.
+/// - Windows: `K32GetProcessMemoryInfo` via `kernel32.dll`.
+#[must_use]
+pub fn current_process_rss_bytes() -> Option<u64> {
+    #[cfg(target_os = "linux")]
+    {
+        sample_linux_self_rss_bytes()
+    }
+    #[cfg(target_os = "macos")]
+    {
+        sample_macos_self_rss_bytes()
+    }
+    #[cfg(target_os = "windows")]
+    {
+        sample_windows_self_rss_bytes()
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "macos", target_os = "windows")))]
+    {
+        None
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn query_os_page_size() -> u64 {
+    use std::sync::OnceLock;
+    static PAGE_SIZE: OnceLock<u64> = OnceLock::new();
+    *PAGE_SIZE.get_or_init(|| {
+        unsafe extern "C" {
+            fn getpagesize() -> std::ffi::c_int;
+        }
+        // SAFETY: `getpagesize` takes no parameters and returns the kernel's
+        // page size in bytes as a positive C `int`.
+        let size = unsafe { getpagesize() };
+        u64::try_from(size).ok().filter(|&n| n > 0).unwrap_or(4096)
+    })
+}
+
+#[cfg(target_os = "linux")]
+fn sample_linux_self_rss_bytes() -> Option<u64> {
+    if let Ok(status) = fs::read_to_string("/proc/self/status")
+        && let Some(kb) = parse_status_vm_rss_kb(&status)
+    {
+        return Some(kb.saturating_mul(1024));
+    }
+    let statm = fs::read_to_string("/proc/self/statm").ok()?;
+    parse_proc_statm_rss_bytes(&statm, query_os_page_size())
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn parse_proc_statm_rss_bytes(contents: &str, page_size: u64) -> Option<u64> {
+    if page_size == 0 {
+        return None;
+    }
+    let mut fields = contents.split_whitespace();
+    let _size = fields.next()?;
+    let resident_pages = fields.next()?.parse::<u64>().ok()?;
+    if resident_pages == 0 {
+        return None;
+    }
+    Some(resident_pages.saturating_mul(page_size))
+}
+
+#[cfg(any(target_os = "macos", test))]
+#[repr(C)]
+#[derive(Default)]
+#[allow(dead_code)]
+struct MachTaskBasicInfo {
+    virtual_size: u64,
+    resident_size: u64,
+    resident_size_max: u64,
+    user_time: [i32; 2],
+    system_time: [i32; 2],
+    policy: i32,
+    suspend_count: i32,
+}
+
+#[cfg(target_os = "macos")]
+fn sample_macos_self_rss_bytes() -> Option<u64> {
+    const MACH_TASK_BASIC_INFO: u32 = 20;
+    const KERN_SUCCESS: i32 = 0;
+
+    unsafe extern "C" {
+        static mach_task_self_: u32;
+        fn task_info(
+            target_task: u32,
+            flavor: u32,
+            task_info_out: *mut i32,
+            task_info_out_cnt: *mut u32,
+        ) -> i32;
+    }
+
+    let mut info = MachTaskBasicInfo::default();
+    let mut count = (std::mem::size_of::<MachTaskBasicInfo>() / std::mem::size_of::<u32>()) as u32;
+
+    // SAFETY: `info` matches XNU's `mach_task_basic_info` ABI and `count`
+    // specifies its exact `natural_t` (u32) word length.
+    let kr = unsafe {
+        task_info(
+            mach_task_self_,
+            MACH_TASK_BASIC_INFO,
+            (&raw mut info).cast::<i32>(),
+            &raw mut count,
+        )
+    };
+    if kr == KERN_SUCCESS && info.resident_size > 0 {
+        Some(info.resident_size)
+    } else {
+        None
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+#[repr(C)]
+#[derive(Default)]
+#[allow(dead_code)]
+struct WinProcessMemoryCounters {
+    cb: u32,
+    page_fault_count: u32,
+    peak_working_set_size: usize,
+    working_set_size: usize,
+    quota_peak_paged_pool_usage: usize,
+    quota_paged_pool_usage: usize,
+    quota_peak_non_paged_pool_usage: usize,
+    quota_non_paged_pool_usage: usize,
+    pagefile_usage: usize,
+    peak_pagefile_usage: usize,
+}
+
+#[cfg(target_os = "windows")]
+fn sample_windows_self_rss_bytes() -> Option<u64> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetCurrentProcess() -> *mut std::ffi::c_void;
+        fn K32GetProcessMemoryInfo(
+            process: *mut std::ffi::c_void,
+            ppsmemcounters: *mut WinProcessMemoryCounters,
+            cb: u32,
+        ) -> i32;
+    }
+
+    let cb = u32::try_from(std::mem::size_of::<WinProcessMemoryCounters>()).ok()?;
+    let mut counters = WinProcessMemoryCounters {
+        cb,
+        ..WinProcessMemoryCounters::default()
+    };
+
+    // SAFETY: `GetCurrentProcess` returns the valid pseudo-handle for the
+    // current process, `counters` matches Win32 `PROCESS_MEMORY_COUNTERS`, and
+    // `cb` matches its exact byte size.
+    let ok = unsafe { K32GetProcessMemoryInfo(GetCurrentProcess(), &raw mut counters, cb) };
+    if ok != 0 && counters.working_set_size > 0 {
+        Some(counters.working_set_size as u64)
+    } else {
+        None
+    }
+}
+
 /// Reads the current benchmark process's own resident set size (`VmRSS` / `WorkingSet64`) in KiB.
 #[must_use]
 pub fn read_self_rss_kb() -> Option<u64> {
+    if let Some(bytes) = current_process_rss_bytes() {
+        return Some(bytes / 1024);
+    }
     #[cfg(target_os = "windows")]
     {
         sample_windows_self_rss_kb(std::process::id())
     }
     #[cfg(not(target_os = "windows"))]
     {
-        if let Ok(status) = fs::read_to_string("/proc/self/status")
-            && let Some(rss) = parse_status_vm_rss_kb(&status)
-        {
-            return Some(rss);
-        }
         let pid_str = std::process::id().to_string();
         let out = run_command_trimmed("ps", &["-o", "rss=", "-p", &pid_str])?;
         out.trim().parse::<u64>().ok()
@@ -182,23 +348,64 @@ pub fn sample_process_tree_memory(root_pid: u32) -> ProcessTreeMemory {
     }
 }
 
-/// Collects live PIDs in the process tree rooted at `root_pid` without reading per-process
-/// memory maps (`status`/`smaps_rollup`), suitable for low-overhead window-mapping checks.
-#[must_use]
-pub fn collect_process_tree_pids(root_pid: u32) -> Vec<u32> {
+/// Collects live PIDs in the process tree rooted at `root_pid` from `/proc`, without spawning a
+/// subprocess or reading per-process memory maps (`status`/`smaps_rollup`).
+///
+/// Returns `None` on hosts without `/proc`; callers then run [`process_table_queries`].
+pub(crate) fn collect_proc_fs_tree_pids(root_pid: u32) -> Option<Vec<u32>> {
     #[cfg(target_os = "windows")]
     {
-        sample_windows_cim_tree(root_pid).map_or_else(|| vec![root_pid], |snap| snap.pids)
+        let _ = root_pid;
+        None
     }
     #[cfg(not(target_os = "windows"))]
     {
-        if Path::new("/proc").is_dir()
-            && let Some(pids) = collect_linux_proc_tree_pids(root_pid)
-        {
-            return pids;
+        if !Path::new("/proc").is_dir() {
+            return None;
         }
-        sample_ps_fallback_tree(root_pid).map_or_else(|| vec![root_pid], |snap| snap.pids)
+        collect_linux_proc_tree_pids(root_pid)
     }
+}
+
+/// Commands that print the host process table, in order of preference. They are returned
+/// unspawned so that latency-sensitive callers can bound them with their own deadline.
+pub(crate) fn process_table_queries() -> Vec<Command> {
+    #[cfg(target_os = "windows")]
+    {
+        ["powershell", "pwsh"]
+            .into_iter()
+            .map(|shell| {
+                let mut cmd = Command::new(shell);
+                cmd.args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    WINDOWS_PROCESS_TABLE_SCRIPT,
+                ]);
+                cmd
+            })
+            .collect()
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let mut cmd = Command::new("ps");
+        cmd.args(PS_PROCESS_TABLE_ARGS);
+        vec![cmd]
+    }
+}
+
+/// Extracts the process tree rooted at `root_pid` from [`process_table_queries`] output.
+///
+/// Only the leading `pid ppid` columns matter here, so the `ps` parser also accepts the Windows
+/// table, whose third column is in bytes rather than KiB.
+pub(crate) fn parse_process_tree_pids(root_pid: u32, table: &str) -> Vec<u32> {
+    let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
+    let mut live_pids: HashSet<u32> = HashSet::new();
+    for (pid, ppid, _) in parse_ps_table(table) {
+        live_pids.insert(pid);
+        children_map.entry(ppid).or_default().push(pid);
+    }
+    collect_descendant_pids(root_pid, &children_map, &live_pids)
 }
 
 /// Parses `(pid, ppid)` from Linux `/proc/<pid>/stat` contents.
@@ -561,8 +768,7 @@ fn sample_windows_self_rss_kb(pid: u32) -> Option<u64> {
 
 #[cfg(target_os = "windows")]
 fn sample_windows_cim_tree(root_pid: u32) -> Option<ProcessTreeMemory> {
-    let script = "Get-CimInstance Win32_Process | ForEach-Object { \"$($_.ProcessId) $($_.ParentProcessId) $($_.WorkingSetSize)\" }";
-    let output = run_windows_powershell(script)?;
+    let output = run_windows_powershell(WINDOWS_PROCESS_TABLE_SCRIPT)?;
     let rows = parse_windows_process_table(&output);
 
     let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
@@ -709,7 +915,7 @@ fn sample_linux_proc_tree(root_pid: u32) -> Option<ProcessTreeMemory> {
 
 #[cfg(not(target_os = "windows"))]
 fn sample_ps_fallback_tree(root_pid: u32) -> Option<ProcessTreeMemory> {
-    let output = run_command_trimmed("ps", &["-eo", "pid=,ppid=,rss="])?;
+    let output = run_command_trimmed("ps", &PS_PROCESS_TABLE_ARGS)?;
     let rows = parse_ps_table(&output);
     let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
     let mut rss_by_pid: HashMap<u32, u64> = HashMap::new();
@@ -925,6 +1131,15 @@ mod tests {
     use super::*;
 
     #[test]
+    fn process_tree_pids_come_from_unix_and_windows_process_tables() {
+        // Third column: KiB from `ps`, bytes (beyond `u32`) from CIM.
+        let table =
+            "  10     1  5120\r\n  12    11  9000000000\r\n  11    10  0\r\n  20     1  64\r\n";
+        assert_eq!(parse_process_tree_pids(10, table), vec![10, 11, 12]);
+        assert!(parse_process_tree_pids(99, table).is_empty());
+    }
+
+    #[test]
     fn parses_proc_stat_with_spaces_and_nested_parens_in_comm() {
         let simple = "1234 (shale) S 1000 1234 1234 0 -1 4194304 120 0 0 0 10 2";
         assert_eq!(parse_proc_stat_ppid(simple), Some((1234, 1000)));
@@ -1036,5 +1251,29 @@ GPU=Microsoft Hyper-V Video\r\n";
         assert!(is_software_rasterizer_env(
             "Lavapipe Software Vulkan (no hardware /dev/dri); X11 (:99)"
         ));
+    }
+
+    #[test]
+    fn samples_current_process_rss_bytes_and_validates_abi_layouts() {
+        assert_eq!(std::mem::size_of::<MachTaskBasicInfo>(), 48);
+        assert_eq!(
+            std::mem::size_of::<WinProcessMemoryCounters>(),
+            8 + 8 * std::mem::size_of::<usize>()
+        );
+        assert_eq!(
+            parse_proc_statm_rss_bytes("12000 9728 4000 100 0 8000 0", 4096),
+            Some(9728 * 4096)
+        );
+        assert_eq!(parse_proc_statm_rss_bytes("12000 0", 4096), None);
+        assert_eq!(parse_proc_statm_rss_bytes("12000 100", 0), None);
+
+        #[cfg(any(target_os = "linux", target_os = "macos", target_os = "windows"))]
+        {
+            let rss = current_process_rss_bytes();
+            assert!(
+                rss.is_some_and(|b| b > 1024 * 1024),
+                "expected current_process_rss_bytes > 1 MiB, got {rss:?}"
+            );
+        }
     }
 }
