@@ -594,3 +594,96 @@ fn warnings_name_every_affected_chat() {
     assert_eq!(report.warnings_not_listed, 0);
     assert!(report.warnings[299].starts_with("Claude conversation \"Chat 299\": "));
 }
+
+/// Files take another way through the importer than the in-memory exports above.
+#[test]
+fn chatgpt_file_import_reports_every_warning_and_does_not_repeat_it() {
+    let store = mem_store();
+    let dir = tempdir().unwrap();
+    let path = dir.path().join("conversations.json");
+    let edit = json!({ "updates": [{ "pattern": "a", "replacement": "b" }] });
+    let mut unreadable = canvas_node("create_textdoc", &json!({}));
+    unreadable["content"]["text"] = json!("{\"name\": \"cut");
+    let export = chatgpt_chain(vec![
+        text_node("user", "Draw and write"),
+        canvas_node("update_textdoc", &edit),
+        unreadable,
+        canvas_node("comment_textdoc", &json!({ "comments": [] })),
+        image_node("dalle.text2im"),
+    ]);
+    std::fs::write(&path, format!("{}, 7]", export.strip_suffix(']').unwrap())).unwrap();
+
+    let import = || {
+        store
+            .import_auto_path(&path, ImportOptions::default())
+            .unwrap()
+    };
+    let report = import();
+    assert_eq!((report.conversations_imported, report.skipped), (1, 1));
+    let expected = [
+        "1 generated image(s) omitted",
+        "1 partial canvas edit(s) imported as changed text only",
+        "1 canvas document(s) without readable document content",
+        "1 tool call(s) and their output not imported",
+    ]
+    .map(|what| {
+        format!(
+            "ChatGPT conversation \"Canvas chat\": {what} (id d1111111-1111-4111-8111-111111111111)"
+        )
+    });
+    assert_eq!(report.warnings[..4], expected);
+    assert_eq!(
+        report.warnings[4..],
+        ["skipped malformed ChatGPT conversation entry"]
+    );
+
+    // The chat is stored now, so only what is still true is reported.
+    assert_eq!(
+        import().warnings,
+        [
+            "skipped 1 chat already in Shale",
+            "skipped malformed ChatGPT conversation entry"
+        ]
+    );
+}
+
+#[test]
+fn many_small_edits_do_not_repeat_a_long_document_name_without_limit() {
+    let long_name = "é".repeat(200);
+    let stored_bytes = |payload: &str| {
+        let store = mem_store();
+        let (path, _) = import_single(&store, payload);
+        path.iter().map(|m| m.content.len()).sum::<usize>()
+    };
+
+    let updates = vec![json!({ "pattern": "a", "replacement": "b" }); 5_000];
+    let mut messages = vec![canvas_node(
+        "create_textdoc",
+        &json!({ "name": long_name, "type": "document", "content": "a" }),
+    )];
+    messages.extend(vec![
+        canvas_node(
+            "update_textdoc",
+            &json!({ "updates": updates })
+        );
+        4
+    ]);
+    let canvas = chatgpt_chain(messages);
+    // With the full name in each title, this would be more than ten times the file.
+    assert!(stored_bytes(&canvas) < 3 * canvas.len());
+
+    let mut blocks = vec![claude_artifact(
+        json!({ "id": "a", "command": "create", "title": long_name, "content": "a" }),
+    )];
+    blocks.extend(vec![
+        claude_artifact(
+            json!({ "id": "a", "command": "update", "new_str": "b" })
+        );
+        20_000
+    ]);
+    let claude = claude_chat(
+        "Edits",
+        json!([{ "uuid": "m1", "sender": "assistant", "content": blocks }]),
+    );
+    assert!(stored_bytes(&claude) < 3 * claude.len());
+}

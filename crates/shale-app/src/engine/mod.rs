@@ -36,7 +36,7 @@ pub use settings::persisted_quick_ask_shortcut;
 use std::collections::{HashMap, HashSet};
 use std::future::Future;
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
@@ -423,6 +423,8 @@ struct EngineState {
     budget_alert_state: Mutex<BudgetAlertState>,
     active_cost_period: Mutex<CostPeriod>,
     cost_cache: Mutex<Option<CostSummaryCache>>,
+    /// Set once a failing cost summary was reported, until one succeeds again.
+    cost_failure_notified: AtomicBool,
     rss_bytes: Arc<AtomicU64>,
 }
 
@@ -507,6 +509,7 @@ impl ShaleEngine {
             budget_alert_state: Mutex::new(BudgetAlertState::default()),
             active_cost_period: Mutex::new(CostPeriod::Last30Days),
             cost_cache: Mutex::new(None),
+            cost_failure_notified: AtomicBool::new(false),
             rss_bytes: Arc::clone(&rss_bytes),
         });
 

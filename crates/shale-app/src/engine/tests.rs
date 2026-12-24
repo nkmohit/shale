@@ -1,18 +1,23 @@
 use super::conversations::{
-    handle_create_conversation, handle_fork_conversation, handle_select_conversation,
-    handle_switch_branch,
+    handle_create_conversation, handle_delete_conversation, handle_fork_conversation,
+    handle_select_conversation, handle_switch_branch,
 };
-use super::import_export::resolve_export_path;
+use super::import_export::{handle_import_auto, resolve_export_path, write_generated_file};
 use super::providers::{ProviderCacheKey, resolve_preset_for_config, select_provider_config};
+use super::scheduler::BackgroundTaskCancel;
 use super::settings::{
     handle_delete_prompt_template, handle_record_prompt_template_use, handle_save_prompt_template,
 };
+use super::titles::maybe_spawn_background_auto_title;
 use super::tree_cache::reconcile_orphaned_streaming_messages;
-use super::turns::{SendMessageParams, handle_send_message, resolve_cancelled_usage};
+use super::turns::{
+    SendMessageParams, finalize_cancelled, handle_send_message, resolve_cancelled_usage,
+};
 use super::*;
 use shale_core::{
-    AssistantPreset, Conversation, ConversationTree, ExportFormat, Folder, Message, MessageId,
-    MessageStatus, ModelParams, PresetId, PromptTemplate, ProviderConfig, TokenUsage, WindowId,
+    AssistantPreset, AutoTitleMode, Conversation, ConversationTree, ExportFormat, Folder, Message,
+    MessageId, MessageStatus, ModelParams, PresetId, PromptTemplate, ProviderConfig,
+    SearchIndexStatus, TokenUsage, WindowId,
 };
 use std::sync::atomic::AtomicBool;
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -48,6 +53,25 @@ fn resolve_preset_matches_by_keychain_slug_url_and_display_name() {
 }
 
 #[test]
+fn generated_name_rejected_by_the_file_system_falls_back_to_ascii_491() {
+    let dir = tempfile::tempdir().unwrap();
+    // Too long for every file system, which stands in for any rejected name.
+    let rejected = dir.path().join(format!("{}-notes.md", "語".repeat(300)));
+    for expected in ["notes.md", "notes (2).md"] {
+        let written = write_generated_file(&rejected, "conversation", b"text").unwrap();
+        assert_eq!(written, dir.path().join(expected));
+    }
+    let rejected = dir.path().join(format!("{}.py", "語".repeat(300)));
+    let written = write_generated_file(&rejected, "artifact", b"text").unwrap();
+    assert_eq!(written, dir.path().join("artifact.py"));
+
+    // A problem with the target itself is still reported.
+    let folder = dir.path().join("folder.md");
+    std::fs::create_dir(&folder).unwrap();
+    assert!(write_generated_file(&folder, "conversation", b"text").is_err());
+}
+
+#[test]
 fn resolve_export_path_roots_relative_paths_and_blocks_traversal() {
     let base = std::env::temp_dir().join("shale-exports-test");
 
@@ -67,7 +91,7 @@ fn resolve_export_path_roots_relative_paths_and_blocks_traversal() {
         Some(&base),
     )
     .expect("empty path synthesizes sanitized filename");
-    assert_eq!(synthesized, base.join("rust-async-pint-unpin.json"));
+    assert_eq!(synthesized, base.join("rust-async-pint-&-unpin!.json"));
 
     let abs_target = std::env::temp_dir().join("shale-export-abs.md");
     let abs = resolve_export_path(
@@ -160,7 +184,7 @@ fn select_provider_config_default_kind_is_deterministic() {
     }
 }
 
-fn test_engine_state() -> (Arc<EngineState>, mpsc::UnboundedReceiver<CoreEvent>) {
+pub(super) fn test_engine_state() -> (Arc<EngineState>, mpsc::UnboundedReceiver<CoreEvent>) {
     let secrets: Arc<dyn SecretStore> = Arc::new(shale_store::MemorySecretStore::new());
     let store = Arc::new(Store::open_in_memory(Arc::clone(&secrets)).expect("in-memory store"));
     let (event_tx, event_rx) = mpsc::unbounded_channel();
@@ -194,9 +218,39 @@ fn test_engine_state() -> (Arc<EngineState>, mpsc::UnboundedReceiver<CoreEvent>)
         budget_alert_state: Mutex::new(BudgetAlertState::default()),
         active_cost_period: Mutex::new(CostPeriod::Last30Days),
         cost_cache: Mutex::new(None),
+        cost_failure_notified: AtomicBool::new(false),
         rss_bytes: Arc::new(AtomicU64::new(0)),
     });
     (state, event_rx)
+}
+
+#[tokio::test]
+async fn cost_summary_failure_is_shown_once_until_a_summary_succeeds() {
+    let (state, mut event_rx) = test_engine_state();
+    let failure = shale_store::StoreError::LockPoisoned;
+    let mut shown_failures = || {
+        let mut count = 0;
+        while let Ok(event) = event_rx.try_recv() {
+            if matches!(
+                event,
+                CoreEvent::Notification {
+                    level: NotificationLevel::Error,
+                    ..
+                }
+            ) {
+                count += 1;
+            }
+        }
+        count
+    };
+
+    state.report_cost_summary_failure(&failure);
+    state.report_cost_summary_failure(&failure);
+    assert_eq!(shown_failures(), 1);
+
+    state.emit_cost_summary().await;
+    state.report_cost_summary_failure(&failure);
+    assert_eq!(shown_failures(), 1);
 }
 
 #[test]
@@ -587,6 +641,41 @@ async fn switch_branch_on_cache_miss_waits_for_stream_checkpoint_and_caches_pers
 }
 
 #[test]
+fn embedding_endpoint_shares_the_key_of_the_provider_it_resolves_to() {
+    use super::knowledge::embedding_endpoint_matches_provider as matches;
+
+    // Either side may omit `/v1`, include `/embeddings`, or differ in case.
+    assert!(matches(
+        "https://api.openai.com",
+        "https://api.openai.com/v1"
+    ));
+    assert!(matches("http://127.0.0.1:1234/v1", "http://127.0.0.1:1234"));
+    assert!(matches(
+        "https://API.openai.com/v1/embeddings/",
+        "https://api.openai.com/v1"
+    ));
+    assert!(matches(
+        "https://gw.example.com/embeddings",
+        "https://gw.example.com"
+    ));
+
+    // A key must never reach a different host, port, or path.
+    assert!(!matches(
+        "https://api.openai.com.evil.example/v1",
+        "https://api.openai.com/v1"
+    ));
+    assert!(!matches(
+        "http://127.0.0.1:11434",
+        "http://127.0.0.1:1234/v1"
+    ));
+    assert!(!matches(
+        "https://gw.example.com/team-a/v1",
+        "https://gw.example.com/team-b/v1"
+    ));
+    assert!(!matches("https://api.openai.com/v1", ""));
+}
+
+#[test]
 fn search_coordinator_isolates_windows_and_coalesces_per_window() {
     let (state, mut event_rx) = test_engine_state();
     let win_a = WindowId::new();
@@ -700,6 +789,41 @@ fn search_coordinator_isolates_windows_and_coalesces_per_window() {
             (win_a, 4, "alpha4".to_owned()),
         ]
     );
+}
+
+#[test]
+fn incomplete_search_results_follow_a_status_and_never_come_after_ready() {
+    let (state, mut event_rx) = test_engine_state();
+    let window_id = WindowId::new();
+    let updating = SearchIndexStatus::Updating { percent: 40 };
+    let mut events = move || {
+        std::iter::from_fn(|| event_rx.try_recv().ok())
+            .map(|event| match event {
+                CoreEvent::SearchIndexStatusChanged { status } => Some(status),
+                CoreEvent::SearchResults { .. } => None,
+                other => panic!("unexpected event: {other:?}"),
+            })
+            .collect::<Vec<_>>()
+    };
+
+    // The search runs before the update has reported anything.
+    state.enqueue_search(window_id, 1, "first".into(), 50);
+    let first = state.take_next_search().expect("first search");
+    state.emit_incomplete_search_result(first, 40, Vec::new(), 1);
+    assert_eq!(events(), [Some(updating), None]);
+
+    // A window opened now asks for the current state.
+    state.resend_search_index_status();
+    assert_eq!(events(), [Some(updating)]);
+
+    // The update finishes while a search is running: it runs again.
+    state.enqueue_search(window_id, 2, "second".into(), 50);
+    let second = state.take_next_search().expect("second search");
+    state.set_search_index_status(SearchIndexStatus::Ready);
+    state.emit_incomplete_search_result(second, 99, Vec::new(), 1);
+    assert_eq!(events(), [Some(SearchIndexStatus::Ready)]);
+    let again = state.take_next_search().expect("repeated search");
+    assert_eq!((again.request_seq, again.query.as_str()), (2, "second"));
 }
 
 const PARTIAL_REPLY: &str = "PARTIAL-";
@@ -1021,6 +1145,163 @@ fn rejected_tree_insert_drops_outdated_cache_entry() {
     state.append_cached_message_content(conversation_id, MessageId::new(), "x", None);
     state.cache_loaded_tree_if_fresh(tree, stamp);
     assert!(state.cached_tree_clone(conversation_id).is_none());
+}
+
+/// Writes `tree` as a Shale export and imports it the way the settings page does.
+async fn import_exported_tree(state: &Arc<EngineState>, tree: &ConversationTree) {
+    let dir = tempfile::tempdir().expect("temp import dir");
+    let path = dir.path().join("chat.json");
+    let json = shale_store::export_conversation_json(tree).expect("export");
+    std::fs::write(&path, json).expect("write export");
+    let cancel = BackgroundTaskCancel::new(&state.shutdown);
+    handle_import_auto(state, path.to_string_lossy().into_owned(), cancel).await;
+}
+
+/// A second run skips the chats that are saved, so what the first run left out must be
+/// reported even when it fails.
+#[tokio::test]
+async fn interrupted_chatgpt_import_reports_what_was_kept_and_left_out() {
+    let (state, mut event_rx) = test_engine_state();
+    let conversation = serde_json::json!({
+        "conversation_id": "kept",
+        // Puts the damage behind the part of the file that is read to detect the format.
+        "padding": "x".repeat(shale_store::FORMAT_SNIFF_PREFIX_BYTES),
+        "mapping": { "node": { "parent": null, "children": [], "message": {
+            "author": { "role": "user" },
+            "content": { "content_type": "text", "parts": ["Hello"] }
+        }}}
+    });
+    let dir = tempfile::tempdir().expect("temp import dir");
+    let path = dir.path().join("conversations.json");
+    std::fs::write(&path, format!("[{conversation}, 7, {{\"cut")).expect("write export");
+    let cancel = BackgroundTaskCancel::new(&state.shutdown);
+    handle_import_auto(&state, path.to_string_lossy().into_owned(), cancel).await;
+
+    let (mut summary, mut error) = (None, None);
+    while let Ok(event) = event_rx.try_recv() {
+        match event {
+            CoreEvent::ImportCompleted { summary: partial } => summary = Some(partial),
+            CoreEvent::Notification { title, message, .. } if title == "Import Failed" => {
+                error = Some(message);
+            }
+            _ => {}
+        }
+    }
+    let summary = summary.expect("the partial result is shown");
+    assert_eq!((summary.conversations_imported, summary.skipped), (1, 1));
+    assert!(summary.warnings[0].starts_with("the import stopped early: "));
+    assert_eq!(
+        summary.warnings[1],
+        "skipped malformed ChatGPT conversation entry"
+    );
+    let error = error.expect("the failure is shown");
+    assert!(error.contains("1 conversation imported before the error was kept"));
+}
+
+/// An imported copy of a deleted chat has the same IDs, so whatever the deleted chat left
+/// running must stay locked out once the deletion mark is gone (#563).
+#[tokio::test]
+async fn deleted_chat_imported_again_opens_and_ignores_late_writes_of_the_old_one() {
+    let (state, mut event_rx) = test_engine_state();
+    let reply = StreamingReply::new(&state);
+    let conversation_id = reply.conversation_id;
+    let reply_id = reply.streaming.id;
+    let exported = state.store.load_tree(conversation_id).expect("load");
+    let stale_stamp = state.tree_cache_stamp(conversation_id);
+
+    let still_deleted = ConversationTree::new(Conversation::new("Not in the file"));
+    let still_deleted_id = still_deleted.conversation().id;
+    state.store.save_tree(&still_deleted).expect("save");
+    handle_delete_conversation(&state, still_deleted_id).await;
+
+    // The mock stream never reports that it stopped, so the deletion gives up on it.
+    handle_delete_conversation(&state, conversation_id).await;
+    assert!(state.is_conversation_deleted(conversation_id));
+    import_exported_tree(&state, &exported).await;
+
+    // Late events, writes and snapshots of the deleted chat.
+    while event_rx.try_recv().is_ok() {}
+    assert!(!state.record_stream_delta_and_emit(conversation_id, reply_id, "late".into(), None));
+    let mut late = reply.streaming.clone();
+    late.content = FULL_REPLY.into();
+    finalize_cancelled(
+        &state,
+        &mut late,
+        None,
+        None,
+        std::time::Instant::now(),
+        &reply.suppress,
+        &AsyncMutex::new(()),
+    )
+    .await;
+    state.flush_dirty_active_streams().await;
+    state.cache_loaded_tree_if_fresh(exported, stale_stamp);
+    assert!(event_rx.try_recv().is_err());
+
+    handle_select_conversation(&state, conversation_id, 0).await;
+    let Ok(CoreEvent::ConversationLoaded { tree }) = event_rx.try_recv() else {
+        panic!("the imported chat must open");
+    };
+    let shown = tree.get(reply_id).expect("imported reply");
+    assert_eq!(shown.status, MessageStatus::Cancelled);
+    assert_eq!(shown.content, PARTIAL_REPLY);
+    let stored = state.store.get_message(reply_id).expect("stored reply");
+    assert_eq!(stored.content, PARTIAL_REPLY);
+
+    // A deleted chat that the file does not hold stays deleted.
+    assert!(state.is_conversation_deleted(still_deleted_id));
+    state.cache_tree(still_deleted);
+    assert!(state.cached_tree_clone(still_deleted_id).is_none());
+    assert!(state.store.get_conversation(still_deleted_id).is_err());
+}
+
+#[tokio::test]
+async fn background_title_of_a_deleted_chat_does_not_rename_its_imported_copy() {
+    let (state, _event_rx) = test_engine_state();
+    state
+        .preferences
+        .lock()
+        .expect("lock preferences")
+        .auto_title_mode = AutoTitleMode::ActiveModel;
+    let mut tree = ConversationTree::new(Conversation::new("New Chat"));
+    let conversation_id = tree.conversation().id;
+    tree.insert_message(Message::user(conversation_id, None, "First question"))
+        .expect("insert user");
+    state.store.save_tree(&tree).expect("save");
+
+    let title_request = capture_next_chat_request(&state).await;
+    let start_title_task = || {
+        maybe_spawn_background_auto_title(
+            Arc::clone(&state),
+            conversation_id,
+            None,
+            ProviderKind::OpenAiCompatible,
+            "mock-model".into(),
+            "Please explain how the borrow checker works".into(),
+            "It tracks references.".into(),
+        );
+    };
+    start_title_task();
+    handle_delete_conversation(&state, conversation_id).await;
+    import_exported_tree(&state, &tree).await;
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    assert!(!title_request.is_finished(), "the old task must give up");
+
+    // The imported chat gets a title like any other chat.
+    start_title_task();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while state
+            .store
+            .get_conversation(conversation_id)
+            .expect("imported chat")
+            .title
+            == "New Chat"
+        {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("title of the imported chat in time");
 }
 
 /// Every user-facing stream must take its response-header deadline from

@@ -24,6 +24,7 @@ use tempfile::tempdir;
 mod embedded_documents;
 mod markdown_and_jsonl;
 mod provider_formats;
+mod shale_json_round_trip;
 mod validation_and_limits;
 
 fn mem_store() -> Store {

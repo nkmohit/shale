@@ -302,6 +302,7 @@ impl ArtifactRenderer {
         if let Some(id) = id {
             self.identities.insert(id, (name.clone(), language.clone()));
         }
+        let name = self.edit_numbers.shown_name(name);
 
         // Read untrimmed: leading indentation is part of the document.
         let text = |key: &str| {

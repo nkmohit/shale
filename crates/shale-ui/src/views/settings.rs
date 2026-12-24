@@ -11,9 +11,9 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    AnyElement, Context, FontWeight, InteractiveElement as _, IntoElement, ListAlignment,
-    ListState, ParentElement as _, SharedString, Styled as _, Window, div, list, prelude::*, px,
-    relative,
+    AnyElement, ClickEvent, Context, FontWeight, InteractiveElement as _, IntoElement,
+    ListAlignment, ListState, ParentElement as _, SharedString, Styled as _, Window, div, list,
+    prelude::*, px, relative,
 };
 use shale_core::{
     AppCommand, CostPeriod, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, ExportFormat, GlobalHotkeyState,
@@ -31,7 +31,10 @@ use crate::theme::{
     core_rgba_to_hsla, format_number, format_usd, kbd_chip, platform_shortcut, provider_dot,
     provider_dot_color, tabular_mono_features,
 };
-use crate::views::{McpExternalImportSource, McpFormTransport, ShaleRootView, keyed_focus_handle};
+use crate::views::{
+    McpExternalImportSource, McpFormTransport, REASONING_LEVEL_HINT, ShaleRootView,
+    keyed_focus_handle,
+};
 
 /// Import warnings shown at full height. Longer lists scroll inside the import card.
 const MAX_UNSCROLLED_IMPORT_WARNINGS: usize = 5;
@@ -3359,11 +3362,11 @@ impl ShaleRootView {
                         .px(px(10.))
                         .py(px(6.))
                         .rounded(px(6.))
-                        .bg(p.warning.opacity(0.12))
+                        .bg(p.warning_tint(0.12))
                         .border_1()
                         .border_color(p.warning.opacity(0.4))
                         .text_size(px(11.5))
-                        .text_color(p.warning)
+                        .text_color(p.warning_on_tint)
                         .child(format!(
                             "Hotkey slot {slot} is already assigned to \"{other_name}\"."
                         )),
@@ -3371,7 +3374,23 @@ impl ShaleRootView {
             })
             .child(provider_row)
             .child(param_fields)
-            .child(effort_row)
+            .child(
+                v_flex()
+                    .w_full()
+                    .min_w_0()
+                    .gap(px(4.))
+                    .child(effort_row)
+                    .child(
+                        div()
+                            .id("settings-preset-reasoning-hint")
+                            .test_support()
+                            .w_full()
+                            .min_w_0()
+                            .text_size(px(11.))
+                            .text_color(p.tertiary)
+                            .child(REASONING_LEVEL_HINT),
+                    ),
+            )
             .when_some(mcp_binding_row, |this, row| this.child(row))
             .child(
                 settings_labeled_field(
@@ -3955,10 +3974,12 @@ impl ShaleRootView {
 
         let (status_label, status_bg, status_fg) = match status.state {
             GlobalHotkeyState::Active => ("Active", p.success.opacity(0.14), p.success),
-            GlobalHotkeyState::Degraded => ("Degraded", p.warning.opacity(0.14), p.warning),
-            GlobalHotkeyState::PermissionDenied => {
-                ("Permission Required", p.warning.opacity(0.14), p.warning)
-            }
+            GlobalHotkeyState::Degraded => ("Degraded", p.warning_tint(0.14), p.warning_on_tint),
+            GlobalHotkeyState::PermissionDenied => (
+                "Permission Required",
+                p.warning_tint(0.14),
+                p.warning_on_tint,
+            ),
             GlobalHotkeyState::Error => ("Error", p.danger.opacity(0.14), p.danger),
             GlobalHotkeyState::Inactive => ("Not Probed", p.elevated, p.muted_foreground),
         };
@@ -4972,7 +4993,7 @@ impl ShaleRootView {
                 .child(
                     div()
                         .font_weight(FontWeight::SEMIBOLD)
-                        .child("Not everything could be imported"),
+                        .child("Notes on this import"),
                 )
                 .child(rows)
                 .into_any_element(),
@@ -5288,6 +5309,14 @@ impl ShaleRootView {
                             ),
                         )
                         .child(
+                            Button::new("settings-knowledge-embed-test-btn")
+                                .small()
+                                .label("Test embeddings")
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.test_knowledge_embedding_settings(cx);
+                                })),
+                        )
+                        .child(
                             Button::new("settings-knowledge-embed-save-btn")
                                 .small()
                                 .label("Save")
@@ -5323,7 +5352,11 @@ impl ShaleRootView {
             row
         };
 
-        let last_import = self.state.last_import_summary.clone();
+        let last_import = self
+            .state
+            .last_import_summary
+            .as_ref()
+            .map(import_summary_text);
         let import_warnings = self.render_import_warnings(p, window, cx);
         let import_card = v_flex()
             .id("settings-universal-import-card")
@@ -5384,15 +5417,12 @@ impl ShaleRootView {
                             })),
                     ),
             )
-            .when_some(last_import, |this, summary| {
+            .when_some(last_import, |this, summary_text| {
                 this.child(
                     div()
                         .id("settings-import-summary")
                         .test_support()
-                        .aria_label(format!(
-                            "Imported {} conversations",
-                            summary.conversations_imported
-                        ))
+                        .aria_label(summary_text.clone())
                         .px(px(10.))
                         .py(px(6.))
                         .rounded(px(6.))
@@ -5402,12 +5432,7 @@ impl ShaleRootView {
                         .text_size(px(11.5))
                         .font_family(mono.clone())
                         .text_color(p.success)
-                        .child(format!(
-                            "Imported {} chats ({} messages) from {}",
-                            summary.conversations_imported,
-                            summary.messages_imported,
-                            summary.format
-                        )),
+                        .child(summary_text),
                 )
                 .children(import_warnings)
             });
@@ -5536,7 +5561,12 @@ impl ShaleRootView {
                             .small()
                             .label("Export Markdown")
                             .disabled(active_id.is_none())
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                                // The second click of a double click would export a
+                                // second, numbered copy.
+                                if event.click_count() > 1 {
+                                    return;
+                                }
                                 if let Some(cid) = active_id {
                                     let custom = this.export_path_input.read(cx).value().trim().to_owned();
                                     let destination_path = if custom.is_empty() {
@@ -5548,6 +5578,9 @@ impl ShaleRootView {
                                         conversation_id: cid,
                                         format: ExportFormat::Markdown,
                                         destination_path,
+                                        // Neither the default name nor a typed path
+                                        // confirms that a file may be replaced.
+                                        overwrite_existing: false,
                                     });
                                 }
                                 cx.notify();
@@ -5559,7 +5592,12 @@ impl ShaleRootView {
                             .small()
                             .label("Export JSON")
                             .disabled(active_id.is_none())
-                            .on_click(cx.listener(move |this, _, _, cx| {
+                            .on_click(cx.listener(move |this, event: &ClickEvent, _, cx| {
+                                // The second click of a double click would export a
+                                // second, numbered copy.
+                                if event.click_count() > 1 {
+                                    return;
+                                }
                                 if let Some(cid) = active_id {
                                     let custom = this.export_path_input.read(cx).value().trim().to_owned();
                                     let destination_path = if custom.is_empty() {
@@ -5571,6 +5609,9 @@ impl ShaleRootView {
                                         conversation_id: cid,
                                         format: ExportFormat::Json,
                                         destination_path,
+                                        // Neither the default name nor a typed path
+                                        // confirms that a file may be replaced.
+                                        overwrite_existing: false,
                                     });
                                 }
                                 cx.notify();
@@ -5625,6 +5666,23 @@ fn import_warning_row(index: usize, warning: &str) -> AnyElement {
         .pr(px(12.))
         .child(warning.to_owned())
         .into_any_element()
+}
+
+fn import_summary_text(summary: &shale_core::ImportSummary) -> String {
+    let mut text = format!(
+        "Imported {} chats ({} messages) from {}",
+        summary.conversations_imported, summary.messages_imported, summary.format
+    );
+    if summary.messages_merged > 0 {
+        text.push_str(&format!(
+            ", merged {} new messages into existing chats",
+            summary.messages_merged
+        ));
+    }
+    if summary.skipped > 0 {
+        text.push_str(&format!(", skipped {}", summary.skipped));
+    }
+    text
 }
 
 fn theme_tile_id(name: &str) -> &'static str {
@@ -5854,4 +5912,36 @@ fn theme_preview_tile(
                         }),
                 ),
         )
+}
+
+#[cfg(test)]
+mod import_summary_tests {
+    use super::import_summary_text;
+
+    #[test]
+    fn import_summary_leaves_the_reasons_to_the_warning_list() {
+        let mut summary = shale_core::ImportSummary {
+            format: "Shale JSON".into(),
+            conversations_imported: 0,
+            messages_imported: 0,
+            merged_conversations: vec![],
+            messages_merged: 0,
+            skipped: 1,
+            warnings: vec!["skipped chat \"A\":\n its message ids are used".into()],
+        };
+        assert_eq!(
+            import_summary_text(&summary),
+            "Imported 0 chats (0 messages) from Shale JSON, skipped 1"
+        );
+        // The notification has no list, so it names the first reasons.
+        assert_eq!(
+            summary.details().as_deref(),
+            Some("• skipped chat \"A\": its message ids are used")
+        );
+
+        summary.warnings = vec!["é".repeat(500); 6];
+        let text = summary.details().unwrap();
+        assert!(text.ends_with("• and 2 more"));
+        assert!(text.chars().count() < 1_100);
+    }
 }

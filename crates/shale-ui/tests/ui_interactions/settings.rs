@@ -549,7 +549,11 @@ fn knowledge_rag_universal_import_external_config_and_sanitized_export(cx: &mut 
             "GPUI Virtualized Scroll & MCP Tools",
             shale_core::ExportFormat::Markdown
         ),
-        "gpui-virtualized-scroll-mcp-tools.md"
+        "gpui-virtualized-scroll-&-mcp-tools.md"
+    );
+    assert_eq!(
+        shale_ui::sanitized_export_filename("日本語メモ", shale_core::ExportFormat::Markdown),
+        "日本語メモ.md"
     );
     assert_eq!(
         shale_ui::sanitized_export_filename("   ", shale_core::ExportFormat::Json),
@@ -586,6 +590,8 @@ fn knowledge_rag_universal_import_external_config_and_sanitized_export(cx: &mut 
                         format: "Claude".into(),
                         conversations_imported: 12,
                         messages_imported: 148,
+                        merged_conversations: vec![],
+                        messages_merged: 0,
                         skipped: 0,
                         warnings: vec![],
                     },
@@ -623,8 +629,9 @@ fn knowledge_rag_universal_import_external_config_and_sanitized_export(cx: &mut 
         );
 
         // 4. Safe title-derived sanitized exports (never bare "conversation.md" / "conversation.json")
-        window.click("export-md-btn", cx);
-        window.click("export-json-btn", cx);
+        // A double click must export once, because a second export would leave a numbered copy.
+        window.double_click("export-md-btn", cx);
+        window.double_click("export-json-btn", cx);
     })
     .unwrap();
 
@@ -646,14 +653,127 @@ fn knowledge_rag_universal_import_external_config_and_sanitized_export(cx: &mut 
     assert!(cmds.iter().any(|c| matches!(c, AppCommand::ImportExternalConfig { source_path } if source_path == "/tmp/claude_desktop_config.json")));
     assert!(cmds.iter().any(|c| matches!(
         c,
-        AppCommand::ExportConversation { format: shale_core::ExportFormat::Markdown, destination_path, .. }
-        if destination_path == "gpui-virtualized-scroll-mcp-tools.md"
+        AppCommand::ExportConversation { format: shale_core::ExportFormat::Markdown, destination_path, overwrite_existing: false, .. }
+        if destination_path == "gpui-virtualized-scroll-&-mcp-tools.md"
     )));
     assert!(cmds.iter().any(|c| matches!(
         c,
-        AppCommand::ExportConversation { format: shale_core::ExportFormat::Json, destination_path, .. }
-        if destination_path == "gpui-virtualized-scroll-mcp-tools.json"
+        AppCommand::ExportConversation { format: shale_core::ExportFormat::Json, destination_path, overwrite_existing: false, .. }
+        if destination_path == "gpui-virtualized-scroll-&-mcp-tools.json"
     )));
+    let exports = cmds
+        .iter()
+        .filter(|c| matches!(c, AppCommand::ExportConversation { .. }))
+        .count();
+    assert_eq!(exports, 2, "one export per double-clicked button");
+}
+
+#[gpui_kit::test]
+fn import_that_adds_messages_to_the_open_conversation_reloads_it(cx: &mut TestAppContext) {
+    let state = demo_showcase_state();
+    let open_id = state.active_tree.as_ref().unwrap().conversation().id;
+    let (handle, view, commands) = mount_window(cx, state);
+
+    let mut selected_after_merging_into = |merged_id| {
+        commands.lock().unwrap().clear();
+        cx.update_window(handle.into(), |_, window, cx| {
+            view.update(cx, |v, cx| {
+                v.apply_core_event(
+                    CoreEvent::ImportCompleted {
+                        summary: shale_core::ImportSummary {
+                            format: "Shale JSON".into(),
+                            conversations_imported: 0,
+                            messages_imported: 0,
+                            merged_conversations: vec![merged_id],
+                            messages_merged: 2,
+                            skipped: 0,
+                            warnings: vec![],
+                        },
+                    },
+                    window,
+                    cx,
+                );
+            });
+        })
+        .unwrap();
+        commands.lock().unwrap().iter().any(|c| {
+            matches!(c, AppCommand::SelectConversation { conversation_id } if *conversation_id == merged_id)
+        })
+    };
+
+    assert!(selected_after_merging_into(open_id));
+    assert!(!selected_after_merging_into(
+        shale_core::ConversationId::new()
+    ));
+}
+
+#[gpui_kit::test]
+fn reload_after_import_keeps_the_edit_the_draft_and_a_pending_click(cx: &mut TestAppContext) {
+    let state = demo_showcase_state();
+    let tree = state.active_tree.clone().unwrap();
+    let open_id = tree.conversation().id;
+    let clicked_id = shale_core::ConversationId::new();
+    let (handle, view, commands) = mount_window(cx, state);
+    let merged_into_open_chat = || CoreEvent::ImportCompleted {
+        summary: shale_core::ImportSummary {
+            format: "Shale JSON".into(),
+            conversations_imported: 0,
+            messages_imported: 0,
+            merged_conversations: vec![open_id],
+            messages_merged: 1,
+            skipped: 0,
+            warnings: vec![],
+        },
+    };
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.press(&mod_shortcut("e"), cx);
+        let editing_id = view.read(cx).state().editing_message_id;
+        assert!(editing_id.is_some());
+        let input = view.read(cx).composer_input().clone();
+        input.update(cx, |s, cx| s.set_value("unsent edit", window, cx));
+
+        view.update(cx, |v, cx| {
+            v.apply_core_event(merged_into_open_chat(), window, cx);
+            let reloaded = CoreEvent::ConversationLoaded {
+                tree: Box::new(tree.clone()),
+            };
+            v.apply_core_event(reloaded, window, cx);
+        });
+        assert_eq!(view.read(cx).state().editing_message_id, editing_id);
+        assert_eq!(input.read(cx).value().as_ref(), "unsent edit");
+
+        // Another chat was clicked and is still loading: a reload would replace it.
+        commands.lock().unwrap().clear();
+        view.update(cx, |v, cx| {
+            v.state_mut().pending_conversation_id = Some(clicked_id);
+            v.apply_core_event(merged_into_open_chat(), window, cx);
+        });
+        assert_eq!(
+            view.read(cx).state().pending_conversation_id,
+            Some(clicked_id)
+        );
+        assert!(
+            !commands
+                .lock()
+                .unwrap()
+                .iter()
+                .any(|c| matches!(c, AppCommand::SelectConversation { .. }))
+        );
+
+        // An edit belongs to its chat and ends when another one opens.
+        let other = shale_core::ConversationTree::new(shale_core::Conversation::new("Other"));
+        view.update(cx, |v, cx| {
+            v.state_mut().pending_conversation_id = Some(other.conversation().id);
+            let opened = CoreEvent::ConversationLoaded {
+                tree: Box::new(other),
+            };
+            v.apply_core_event(opened, window, cx);
+        });
+        assert_eq!(view.read(cx).state().editing_message_id, None);
+    })
+    .unwrap();
 }
 
 #[gpui_kit::test]
@@ -976,6 +1096,38 @@ fn issue_150_honest_local_detection_session_only_badges_and_pluralization(cx: &m
 }
 
 #[gpui_kit::test]
+fn test_embeddings_button_sends_the_typed_endpoint_without_saving(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.knowledge_embeddings = shale_core::KnowledgeEmbeddingConfig {
+        enabled: true,
+        endpoint_url: " http://127.0.0.1:11434 ".into(),
+        model: "nomic-embed-text".into(),
+    };
+    let (handle, _view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("sidebar-settings", cx);
+        window.click("settings-nav-Data", cx);
+        window.click("settings-knowledge-embed-test-btn", cx);
+    })
+    .unwrap();
+
+    let cmds = commands.lock().unwrap();
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        AppCommand::TestKnowledgeEmbeddings { config }
+            if config.endpoint_url == "http://127.0.0.1:11434"
+                && config.model == "nomic-embed-text"
+    )));
+    assert!(
+        !cmds
+            .iter()
+            .any(|c| matches!(c, AppCommand::SavePreferences { .. }))
+    );
+}
+
+#[gpui_kit::test]
 fn issue_353_settings_presets_actions_stay_in_bounds_at_900x600(cx: &mut TestAppContext) {
     let mut state = demo_showcase_state();
     state.sidebar_collapsed = false;
@@ -1045,6 +1197,7 @@ fn issue_353_settings_presets_actions_stay_in_bounds_at_900x600(cx: &mut TestApp
             "settings-preset-temp-label",
             "settings-preset-top-p-label",
             "settings-preset-max-tokens-label",
+            "settings-preset-reasoning-hint",
             "settings-preset-prompt-label",
         ] {
             assert_in_horizontal_bounds(window, label_id, pane_left, pane_right, ctx_label);

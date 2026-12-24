@@ -9,6 +9,14 @@ use shale_core::Conversation;
 /// Longest document name kept in headings and fence titles, in characters.
 const MAX_NAME_CHARS: usize = 200;
 
+/// Total length of the names repeated in headings and titles of one conversation, in
+/// bytes. An edit does not carry the name of its document, so a file with one long name
+/// and very many tiny edits would otherwise become many times its size.
+const MAX_REPEATED_NAME_BYTES: usize = 256 * 1024;
+
+/// Length of a name after [`MAX_REPEATED_NAME_BYTES`] is used up, in characters.
+const SHORT_NAME_CHARS: usize = 12;
+
 /// Longest chat title repeated in an import warning, in characters.
 const MAX_WARNING_TITLE_CHARS: usize = 80;
 
@@ -80,9 +88,24 @@ pub(crate) struct EditNumbers {
     /// Fragments seen so far by lowercase document name, because the artifact pane
     /// compares titles without regard to ASCII case.
     seen: HashMap<String, usize>,
+    /// Bytes of the names shown so far.
+    name_bytes: usize,
 }
 
 impl EditNumbers {
+    /// Returns `name` as it may be shown, shortened once this conversation has
+    /// repeated too much text in names.
+    pub(crate) fn shown_name(&mut self, name: String) -> String {
+        if self.name_bytes + name.len() <= MAX_REPEATED_NAME_BYTES {
+            self.name_bytes += name.len();
+            return name;
+        }
+        match name.char_indices().nth(SHORT_NAME_CHARS) {
+            Some((end, _)) => format!("{}…", &name[..end]),
+            None => name,
+        }
+    }
+
     fn next_title(&mut self, name: &str) -> String {
         let number = self.seen.entry(name.to_ascii_lowercase()).or_insert(0);
         *number += 1;
@@ -103,7 +126,8 @@ pub(crate) fn render_partial_edit(
 ) -> String {
     let mut out = format!("**{label} edit: {name}**");
     for replacement in replacements.iter().filter(|r| !r.trim().is_empty()) {
-        let title = edit_numbers.next_title(name);
+        let shown = edit_numbers.shown_name(name.to_owned());
+        let title = edit_numbers.next_title(&shown);
         out.push_str("\n\n");
         out.push_str(&fenced(
             &format!("{language} title=\"{title}\""),

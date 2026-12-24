@@ -66,6 +66,22 @@ pub const MIN_RESPONSE_HEADER_TIMEOUT_SECS: u32 = 30;
 /// Largest accepted [`AppPreferences::response_header_timeout_secs`].
 pub const MAX_RESPONSE_HEADER_TIMEOUT_SECS: u32 = 3600;
 
+/// Whether conversation search covers every stored message.
+///
+/// After some updates, messages stored earlier have to be converted for the search
+/// index in the background. Until that is done, a search can miss them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SearchIndexStatus {
+    /// Every message can be found.
+    #[default]
+    Ready,
+    /// Older messages are being converted. `percent` estimates how much is done.
+    Updating { percent: u8 },
+    /// Some messages are not converted yet, and this session does not continue.
+    Paused,
+}
+
 /// Lifecycle state of the native global hotkey daemon surfaced to Settings UI.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -143,7 +159,8 @@ pub struct KnowledgeEmbeddingConfig {
     /// Whether to use an external/local `/v1/embeddings` endpoint for semantic retrieval.
     pub enabled: bool,
     /// Base URL of an Ollama or OpenAI-compatible server (e.g.
-    /// `http://127.0.0.1:11434/v1` or `https://api.openai.com/v1`).
+    /// `http://127.0.0.1:11434/v1` or `https://api.openai.com/v1`). `/v1` is
+    /// added when only the server root is given.
     pub endpoint_url: String,
     /// Embedding model identifier (e.g. `nomic-embed-text`, `text-embedding-3-small`).
     pub model: String,
@@ -404,9 +421,46 @@ pub struct ImportSummary {
     pub format: String,
     pub conversations_imported: u64,
     pub messages_imported: u64,
+    /// Existing conversations that gained messages from a newer Shale JSON export.
+    #[serde(default)]
+    pub merged_conversations: Vec<ConversationId>,
+    /// Number of messages added to `merged_conversations`.
+    #[serde(default)]
+    pub messages_merged: u64,
     pub skipped: u64,
     #[serde(default)]
     pub warnings: Vec<String>,
+}
+
+impl ImportSummary {
+    /// Why entries were skipped or changed, for display below the summary: the first
+    /// few warnings, one per line, and how many more there are.
+    #[must_use]
+    pub fn details(&self) -> Option<String> {
+        const MAX_SHOWN: usize = 4;
+        const MAX_CHARS: usize = 240;
+        if self.warnings.is_empty() {
+            return None;
+        }
+        let mut lines: Vec<String> = self
+            .warnings
+            .iter()
+            .take(MAX_SHOWN)
+            .map(|warning| {
+                // Some warnings quote the file, which can hold line breaks or long text.
+                let line = warning.split_whitespace().collect::<Vec<_>>().join(" ");
+                match line.char_indices().nth(MAX_CHARS) {
+                    Some((end, _)) => format!("• {}…", &line[..end]),
+                    None => format!("• {line}"),
+                }
+            })
+            .collect();
+        let hidden = self.warnings.len().saturating_sub(MAX_SHOWN);
+        if hidden > 0 {
+            lines.push(format!("• and {hidden} more"));
+        }
+        Some(lines.join("\n"))
+    }
 }
 
 /// Live `@knowledge` passage preview hit returned for composer autocomplete.
@@ -668,8 +722,16 @@ pub enum AppCommand {
         conversation_id: ConversationId,
         format: ExportFormat,
         destination_path: String,
+        /// Replaces an existing file at `destination_path`. Set this only after the user
+        /// confirmed replacing that exact file, for example in a native save dialog.
+        ///
+        /// Otherwise, and always when the path is not absolute, an existing file is kept
+        /// and the export gets a numbered name such as `name (2).md`.
+        overwrite_existing: bool,
     },
     /// Exports an artifact revision's raw content to a file on disk off the UI thread.
+    ///
+    /// Never replaces an existing file: a taken name gets a number instead.
     ExportArtifact { filename: String, content: String },
     /// Imports a ChatGPT `conversations.json` archive into the local SQLite database.
     ImportChatGpt { source_path: String },
@@ -687,6 +749,9 @@ pub enum AppCommand {
     ToggleKnowledgeFolder { folder_id: String, enabled: bool },
     /// Incrementally re-indexes an existing knowledge folder.
     ReindexKnowledgeFolder { folder_id: String },
+    /// Sends one test request to a semantic embeddings endpoint and reports the
+    /// vector dimensions or the error via [`CoreEvent::Notification`].
+    TestKnowledgeEmbeddings { config: KnowledgeEmbeddingConfig },
     /// Ingests local files (text, code, Markdown, PDF, images) or indexes dropped
     /// folders off-thread, emitting [`CoreEvent::ContextAttachmentReady`].
     AttachFiles { paths: Vec<String> },
@@ -878,6 +943,11 @@ pub enum CoreEvent {
         hits: Vec<SearchHit>,
         elapsed_ms: u64,
     },
+    /// Conversation search started or stopped covering every stored message.
+    ///
+    /// `SearchResults` that can miss messages always follow a status other than
+    /// [`SearchIndexStatus::Ready`] and are never sent after `Ready`.
+    SearchIndexStatusChanged { status: SearchIndexStatus },
     /// Available model catalog updated for a provider.
     ModelsUpdated {
         #[serde(default, skip_serializing_if = "Option::is_none")]

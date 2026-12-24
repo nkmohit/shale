@@ -2,16 +2,21 @@
 //!
 //! Exports contain conversation content only: they never include API keys or
 //! MCP secrets (those never enter the database), and Markdown omits attachment
-//! payloads, listing attachment names only.
+//! payloads, listing attachment names only. JSON includes attachment payloads
+//! but never where a file was stored locally, and only the host of a fetched
+//! URL.
 
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
-use serde::{Deserialize, Serialize};
-use shale_core::{Conversation, ConversationTree, Message, MessageStatus, Role};
+use serde::{Deserialize, Serialize, Serializer};
+use shale_core::{Attachment, Conversation, ConversationTree, Message, MessageStatus, Role};
 
 use crate::error::{StoreError, StoreResult};
-use crate::importers::update_fence_state;
+use crate::importers::{
+    MAX_SHALE_JSON_IMPORT_BYTES, shale_json_import_obstacle, update_fence_state,
+};
 
 /// Format marker written into JSON exports.
 pub const EXPORT_FORMAT: &str = "shale.conversation";
@@ -114,7 +119,38 @@ struct JsonExportRef<'a> {
     format: &'static str,
     version: u32,
     conversation: &'a Conversation,
-    messages: Vec<&'a Message>,
+    messages: Vec<PortableMessage<'a>>,
+}
+
+/// Returns `message` with the source of every attachment made safe to share.
+///
+/// Conversations saved by older versions, and the exports they wrote, can still
+/// hold absolute file paths and secret URLs, so neither an export nor an import
+/// can rely on ingestion having removed them.
+pub(crate) fn redact_attachment_sources(message: &Message) -> Cow<'_, Message> {
+    if message
+        .attachments
+        .iter()
+        .all(Attachment::is_source_redacted)
+    {
+        return Cow::Borrowed(message);
+    }
+    // Attachment payloads can be large, so the copy is made only when needed.
+    let mut message = message.clone();
+    for attachment in &mut message.attachments {
+        attachment.redact_source();
+    }
+    Cow::Owned(message)
+}
+
+/// Serializes a message through [`redact_attachment_sources`], so that a copy
+/// lives only while this one message is written.
+struct PortableMessage<'a>(&'a Message);
+
+impl Serialize for PortableMessage<'_> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        redact_attachment_sources(self.0).serialize(serializer)
+    }
 }
 
 #[derive(Deserialize)]
@@ -133,15 +169,35 @@ fn sorted_messages(tree: &ConversationTree) -> Vec<&Message> {
 
 /// Exports the full tree (every branch) as pretty-printed JSON.
 ///
-/// The output round-trips through [`parse_conversation_json`].
+/// The output round-trips through [`parse_conversation_json`], except that local
+/// attachment paths are left out and attachment URLs are reduced to their host.
+///
+/// A conversation too large to import again is refused with
+/// [`StoreError::ExportTooLarge`] or [`StoreError::ExportNotImportable`], so an
+/// export never turns out to be unusable when it is needed.
 pub fn export_conversation_json(tree: &ConversationTree) -> StoreResult<String> {
     let export = JsonExportRef {
         format: EXPORT_FORMAT,
         version: EXPORT_VERSION,
         conversation: tree.conversation(),
-        messages: sorted_messages(tree),
+        messages: sorted_messages(tree)
+            .into_iter()
+            .map(PortableMessage)
+            .collect(),
     };
-    Ok(serde_json::to_string_pretty(&export)?)
+    let json = serde_json::to_string_pretty(&export)?;
+    ensure_importable_size(json.len(), MAX_SHALE_JSON_IMPORT_BYTES)?;
+    if let Some(reason) = shale_json_import_obstacle(&json, tree.len()) {
+        return Err(StoreError::ExportNotImportable { reason });
+    }
+    Ok(json)
+}
+
+fn ensure_importable_size(bytes: usize, limit: usize) -> StoreResult<()> {
+    if bytes > limit {
+        return Err(StoreError::ExportTooLarge { bytes, limit });
+    }
+    Ok(())
 }
 
 /// Rebuilds a [`ConversationTree`] from [`export_conversation_json`] output.
@@ -497,7 +553,7 @@ fn write_message(
         let names: Vec<String> = msg
             .attachments
             .iter()
-            .map(|a| sanitize_markdown_heading(&a.name))
+            .map(|a| sanitize_markdown_heading(&a.redacted_name()))
             .collect();
         trailers.push(format!("_Attachments: {}_", names.join(", ")));
     }
@@ -516,7 +572,10 @@ fn write_message(
                 sanitize_markdown_heading(e)
             ));
         }
-        _ => {}
+        MessageStatus::Pending | MessageStatus::Streaming => {
+            trailers.push("_(generation in progress at export time)_".to_owned());
+        }
+        MessageStatus::Complete => {}
     }
     if let Some(usage) = msg.usage {
         trailers.push(format!(
@@ -565,6 +624,18 @@ mod tests {
         let parsed = parse_conversation_json(&valid)?;
         assert_eq!(parsed.conversation().title, "Version Test");
         Ok(())
+    }
+
+    #[test]
+    fn export_size_guard_allows_the_import_limit_and_refuses_one_byte_more() {
+        assert!(ensure_importable_size(64, 64).is_ok());
+        assert!(matches!(
+            ensure_importable_size(65, 64),
+            Err(StoreError::ExportTooLarge {
+                bytes: 65,
+                limit: 64
+            })
+        ));
     }
 
     #[test]

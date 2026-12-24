@@ -746,11 +746,8 @@ fn builtin_themes_palette_validity_serde_and_wcag_contrast() {
     assert!(names.contains("Tokyo Night"));
     assert!(names.contains("Rosé Pine Dawn"));
 
-    let mut all_themes = vec![
-        ShaleThemeTokens::shale_dark(),
-        ShaleThemeTokens::shale_light(),
-    ];
-    all_themes.extend(community);
+    let all_themes = shale_core::builtin_themes();
+    assert_eq!(all_themes.len(), 8);
 
     for theme in &all_themes {
         assert!(!theme.name.trim().is_empty());
@@ -774,20 +771,32 @@ fn builtin_themes_palette_validity_serde_and_wcag_contrast() {
             ),
         }
 
-        // WCAG 2.1 AA contrast checks (>= 4.5:1) for primary text and accent controls.
-        let text_bg = theme.text.contrast_ratio(theme.background);
-        assert!(
-            text_bg >= 4.5,
-            "theme {} text/background contrast {text_bg:.2} < 4.5",
-            theme.name
-        );
-        let text_surface = theme.text.contrast_ratio(theme.surface);
-        assert!(
-            text_surface >= 4.5,
-            "theme {} text/surface contrast {text_surface:.2} < 4.5",
-            theme.name
-        );
-        let accent_fg = theme.accent_foreground.contrast_ratio(theme.accent);
+        // WCAG 2.1 AA contrast checks (>= 4.5:1) for primary text, muted labels, syntax comments, and accent controls.
+        for (surf_name, surf) in [
+            ("background", theme.background),
+            ("surface", theme.surface),
+            ("elevated_surface", theme.elevated_surface),
+        ] {
+            let text_ratio = theme.text.contrast_ratio_over(surf);
+            assert!(
+                text_ratio >= 4.5,
+                "theme {} text/{surf_name} contrast {text_ratio:.2} < 4.5",
+                theme.name
+            );
+            let muted_ratio = theme.text_muted.contrast_ratio_over(surf);
+            assert!(
+                muted_ratio >= 4.5,
+                "theme {} text_muted/{surf_name} contrast {muted_ratio:.2} < 4.5",
+                theme.name
+            );
+            let comment_ratio = theme.syntax.comment.contrast_ratio_over(surf);
+            assert!(
+                comment_ratio >= 4.5,
+                "theme {} syntax.comment/{surf_name} contrast {comment_ratio:.2} < 4.5",
+                theme.name
+            );
+        }
+        let accent_fg = theme.accent_foreground.contrast_ratio_over(theme.accent);
         assert!(
             accent_fg >= 4.5,
             "theme {} accent_foreground/accent contrast {accent_fg:.2} < 4.5",

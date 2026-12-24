@@ -310,6 +310,32 @@ fn auto_title_fallbacks_cleanly_on_empty_url_only_and_unicode_prompts() {
 }
 
 #[test]
+fn auto_title_never_splits_grapheme_clusters() {
+    for (cluster, repeats) in [
+        ("👨\u{200d}👩\u{200d}👧\u{200d}👦", 60),
+        ("🇯🇵", 80),
+        ("👍🏽", 80),
+        ("日\u{3099}", 80),
+    ] {
+        assert_eq!(
+            generate_auto_title(&cluster.repeat(repeats)),
+            format!("{}…", cluster.repeat(DEFAULT_AUTO_TITLE_MAX_CHARS - 1))
+        );
+        // A run that fits by user-perceived length is kept whole.
+        assert_eq!(generate_auto_title(&cluster.repeat(12)), cluster.repeat(12));
+    }
+
+    let accented = generate_auto_title(&"e\u{301}".repeat(80));
+    assert!(accented.ends_with("e\u{301}…"), "{accented:?}");
+
+    // Word-boundary truncation measures the same unit.
+    let words = vec!["e\u{301}e\u{301}e\u{301}"; 30].join(" ");
+    let title = generate_auto_title(&words);
+    assert!(title.ends_with("e\u{301}…"), "{title:?}");
+    assert_eq!(title.split(' ').count(), 13);
+}
+
+#[test]
 fn auto_title_strips_inline_code_statements_and_html_tags() {
     let prompt = "<div>Fix error</div> when running `let x = foo(); bar(x);` in postgres";
     let title = generate_auto_title(prompt);

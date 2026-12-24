@@ -23,11 +23,11 @@ use shale_core::{
     MentionCategory, MentionTrigger, Message, MessageId, MessageStatus, ModelCostBreakdown,
     ModelInfo, ModelParams, NotificationLevel, PresetId, PromptLibrary, PromptTemplate,
     ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, ResponseLatency, Role, SearchHit,
-    ShaleThemeTokens, SpendGuardrail, SpendScope, SpendStatus, TokenEstimator, TokenUsage,
-    ToolCallId, ToolCallRecord, UpdateCheckStatus, WindowId, builtin_model_catalog,
+    SearchIndexStatus, ShaleThemeTokens, SpendGuardrail, SpendScope, SpendStatus, TokenEstimator,
+    TokenUsage, ToolCallId, ToolCallRecord, UpdateCheckStatus, WindowId, builtin_model_catalog,
     builtin_presets, calculate_context_budget_from_history_tokens, estimate_attachment_tokens,
     estimate_cost_for_model, estimate_message_tokens, estimate_turn_cost_usd,
-    extract_tree_artifacts,
+    extract_tree_artifacts, fold_for_match, normalize_lowercase_char,
 };
 
 pub use shale_core::SendMode;
@@ -728,6 +728,22 @@ pub const fn default_toast_duration_ms(level: NotificationLevel) -> u64 {
     }
 }
 
+/// Correlation key of the toast that shows how far a chat import is.
+const IMPORT_PROGRESS_TOAST_KEY: &str = "import-progress";
+
+/// Whether the engine sent this notification while an import is running.
+fn is_import_progress_title(title: &str) -> bool {
+    title.starts_with("Importing ") && title.ends_with(" Export")
+}
+
+/// Whether the engine sent this notification at the end of a chat import.
+fn is_import_result_title(title: &str) -> bool {
+    matches!(
+        title.strip_prefix("ChatGPT ").unwrap_or(title),
+        "Import Complete" | "Import Cancelled" | "Import Failed"
+    )
+}
+
 /// Transient toast notification displayed in the floating notification stack.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ToastMessage {
@@ -775,6 +791,10 @@ pub struct CoreEventEffect {
     pub auto_approve_tool_call: Option<(ConversationId, MessageId, ToolCallId)>,
     pub flush_pending_send: Option<ConversationId>,
     pub open_quick_ask: bool,
+    /// The open conversation changed in storage and must be loaded again.
+    pub reload_conversation: Option<ConversationId>,
+    /// Send [`ShaleUiState::repeat_global_search`], whose results can now be complete.
+    pub repeat_global_search: bool,
     /// Text the composer must show because the event ended Edit & Branch mode. The matching
     /// attachments are already back in [`ShaleUiState::composer_attachments`].
     pub restore_composer_text: Option<String>,
@@ -1716,6 +1736,13 @@ impl ArtifactPaneState {
     }
 }
 
+/// Names of one indexed file, folded with [`fold_for_match`] for `@` mention filtering.
+#[derive(Debug, Clone)]
+struct IndexedFileMatchKeys {
+    relative_path: String,
+    folder_name: String,
+}
+
 /// Complete presentation state for [`crate::ShaleRootView`].
 #[derive(Debug, Clone)]
 pub struct ShaleUiState {
@@ -1745,7 +1772,12 @@ pub struct ShaleUiState {
     pub mention_menu_open: bool,
     pub mention_trigger: Option<MentionTrigger>,
     pub mention_selected: usize,
-    pub indexed_files: Vec<IndexedFileEntry>,
+    /// Written only by the [`CoreEvent::IndexedFilesLoaded`] reducer, which keeps
+    /// `indexed_file_match_keys` in step.
+    pub(crate) indexed_files: Vec<IndexedFileEntry>,
+    /// Folded names of `indexed_files`, index for index, computed once per load because
+    /// [`Self::mention_entries`] runs on every composer render.
+    indexed_file_match_keys: Vec<IndexedFileMatchKeys>,
     pub knowledge_preview_hits: Vec<KnowledgePreviewHit>,
     pub pending_url_fetches: Vec<String>,
     pub preview_attachment_id: Option<AttachmentId>,
@@ -1767,6 +1799,13 @@ pub struct ShaleUiState {
     pub search_request_seq: u64,
     /// Highest Global Search request sequence applied to this window's search results.
     pub last_applied_search_seq: u64,
+    /// Whether the engine's search index covers every message.
+    pub search_index_status: SearchIndexStatus,
+    /// Whether `search_hits` can lack messages because the search index was incomplete.
+    /// Stays set after the index is ready until the repeated search has answered.
+    pub search_results_incomplete: bool,
+    /// The search in flight repeats the shown one, so its answer keeps the selected hit.
+    search_is_repeat: bool,
     pub highlighted_message_id: Option<MessageId>,
     pub pending_scroll_message_id: Option<MessageId>,
     pub is_dark: bool,
@@ -1932,6 +1971,7 @@ impl Default for ShaleUiState {
             mention_trigger: None,
             mention_selected: 0,
             indexed_files: Vec::new(),
+            indexed_file_match_keys: Vec::new(),
             knowledge_preview_hits: Vec::new(),
             pending_url_fetches: Vec::new(),
             preview_attachment_id: None,
@@ -1948,6 +1988,9 @@ impl Default for ShaleUiState {
             search_elapsed_ms: 0,
             search_request_seq: 0,
             last_applied_search_seq: 0,
+            search_index_status: SearchIndexStatus::Ready,
+            search_results_incomplete: false,
+            search_is_repeat: false,
             highlighted_message_id: None,
             pending_scroll_message_id: None,
             is_dark: true,
@@ -3358,10 +3401,34 @@ impl ShaleUiState {
                 {
                     return effect;
                 }
+                let selected = std::mem::take(&mut self.search_is_repeat)
+                    .then(|| self.filtered_search_hits())
+                    .and_then(|shown| Some(shown.get(self.global_search_selected)?.message_id));
                 self.last_applied_search_seq = request_seq;
                 self.search_query = query;
                 self.search_hits = hits;
                 self.search_elapsed_ms = elapsed_ms;
+                self.search_results_incomplete =
+                    self.search_index_status != SearchIndexStatus::Ready;
+                if let Some(selected) = selected {
+                    self.global_search_selected = self
+                        .filtered_search_hits()
+                        .iter()
+                        .position(|hit| hit.message_id == selected)
+                        .unwrap_or(0);
+                }
+            }
+            CoreEvent::SearchIndexStatusChanged { status } => {
+                self.search_index_status = status;
+                if status != SearchIndexStatus::Ready {
+                    self.search_results_incomplete = true;
+                } else if self.search_results_incomplete {
+                    if self.search_query.trim().is_empty() {
+                        self.search_results_incomplete = false;
+                    } else {
+                        effect.repeat_global_search = true;
+                    }
+                }
             }
             CoreEvent::ModelsUpdated {
                 provider_id,
@@ -3545,6 +3612,13 @@ impl ShaleUiState {
                 }
             }
             CoreEvent::IndexedFilesLoaded { files } => {
+                self.indexed_file_match_keys = files
+                    .iter()
+                    .map(|file| IndexedFileMatchKeys {
+                        relative_path: fold_for_match(&file.relative_path),
+                        folder_name: fold_for_match(&file.folder_name),
+                    })
+                    .collect();
                 self.indexed_files = files;
             }
             CoreEvent::ContextAttachmentReady {
@@ -3620,6 +3694,13 @@ impl ShaleUiState {
                     Some((source_app, mcp_servers_imported, providers_imported));
             }
             CoreEvent::ImportCompleted { summary } => {
+                // The engine follows only the newest selection, so a reload must not
+                // replace a chat that was just clicked or is being created.
+                let creating = self.awaiting_new_conversation || self.pending_send.is_some();
+                effect.reload_conversation = self
+                    .pending_conversation_id
+                    .or_else(|| self.active_tree.as_ref().map(|t| t.conversation().id))
+                    .filter(|id| !creating && summary.merged_conversations.contains(id));
                 self.last_import_summary = Some(summary);
             }
             CoreEvent::CostSummaryUpdated {
@@ -3699,8 +3780,20 @@ impl ShaleUiState {
                     && let Some(key) = self.find_refresh_models_toast_key_by_name(provider_name)
                 {
                     self.resolve_keyed_notification(&key, level, title, message);
+                } else if level == NotificationLevel::Info && is_import_progress_title(&title) {
+                    self.show_import_progress(title, message);
                 } else {
-                    self.push_notification(level, title, message);
+                    // The result of an import takes the place of its progress toast.
+                    if !is_import_result_title(&title)
+                        || !self.resolve_keyed_notification(
+                            IMPORT_PROGRESS_TOAST_KEY,
+                            level,
+                            title.as_str(),
+                            message.as_str(),
+                        )
+                    {
+                        self.push_notification(level, title, message);
+                    }
                 }
             }
         }
@@ -3939,6 +4032,42 @@ impl ShaleUiState {
         });
     }
 
+    /// Shows the running totals of an import in one toast that is updated in place.
+    ///
+    /// Progress is less important than anything else on screen, so it never pushes out a
+    /// warning or an error: when only those are visible, it is not shown.
+    fn show_import_progress(&mut self, title: String, message: String) {
+        if let Some(toast) = self
+            .notifications
+            .iter_mut()
+            .find(|t| t.key.as_deref() == Some(IMPORT_PROGRESS_TOAST_KEY))
+        {
+            toast.title = title;
+            toast.message = message;
+            toast.remaining_ms = Some(TOAST_PROGRESS_DURATION_MS);
+            return;
+        }
+        if self.notifications.len() >= 3 {
+            let Some(replaceable) = self.notifications.iter().position(|t| {
+                t.key.is_none()
+                    && matches!(
+                        t.level,
+                        NotificationLevel::Info | NotificationLevel::Success
+                    )
+            }) else {
+                return;
+            };
+            self.notifications.remove(replaceable);
+        }
+        self.upsert_keyed_notification(
+            IMPORT_PROGRESS_TOAST_KEY,
+            NotificationLevel::Info,
+            title,
+            message,
+            Some(TOAST_PROGRESS_DURATION_MS),
+        );
+    }
+
     /// Inserts or replaces a keyed progress notification toast in place.
     pub fn upsert_keyed_notification(
         &mut self,
@@ -4129,12 +4258,44 @@ impl ShaleUiState {
         self.search_request_seq = request_seq;
         self.search_query = query.clone();
         self.global_search_selected = 0;
+        self.search_is_repeat = false;
         AppCommand::SearchConversations {
             window_id: self.window_id,
             request_seq,
             query,
             limit,
         }
+    }
+
+    /// Searches for the current query again, keeping the selected hit.
+    #[must_use]
+    pub fn repeat_global_search(&mut self, limit: usize) -> AppCommand {
+        let selected = self.global_search_selected;
+        // A new query still on its way has no answer yet whose selection could be kept.
+        let is_repeat =
+            self.search_is_repeat || self.last_applied_search_seq == self.search_request_seq;
+        let command = self.begin_global_search(self.search_query.clone(), limit);
+        self.global_search_selected = selected;
+        self.search_is_repeat = is_repeat;
+        command
+    }
+
+    /// Text that tells the user why Global Search can miss messages, if it can.
+    #[must_use]
+    pub fn search_incomplete_notice(&self) -> Option<String> {
+        if !self.search_results_incomplete {
+            return None;
+        }
+        Some(match self.search_index_status {
+            SearchIndexStatus::Updating { percent } => format!(
+                "Preparing older messages for search ({percent}% done). Results may be incomplete."
+            ),
+            SearchIndexStatus::Paused => "Some older messages are not prepared for search yet, \
+                 so results may be incomplete. Shale continues the next time it starts."
+                .to_owned(),
+            // The repeated search has not answered yet.
+            SearchIndexStatus::Ready => "These results may be missing older messages.".to_owned(),
+        })
     }
 
     /// Returns global search hits filtered by active role and `Has Code` chips.
@@ -4297,39 +4458,28 @@ impl ShaleUiState {
         let Some(trigger) = self.mention_trigger.as_ref() else {
             return Vec::new();
         };
-        let filter_lower = trigger.filter.trim().to_ascii_lowercase();
+        let filter_key = fold_for_match(trigger.filter.trim());
 
         match trigger.category {
             None => {
                 let mut entries: Vec<MentionEntry> = MentionCategory::ALL
                     .into_iter()
                     .filter(|cat| {
-                        filter_lower.is_empty()
-                            || cat.keyword().contains(&filter_lower)
-                            || cat
-                                .description()
-                                .to_ascii_lowercase()
-                                .contains(&filter_lower)
+                        filter_key.is_empty()
+                            || cat.keyword().contains(&filter_key)
+                            || cat.description().to_ascii_lowercase().contains(&filter_key)
                     })
                     .map(MentionEntry::SelectCategory)
                     .collect();
 
-                if !filter_lower.is_empty() {
-                    for file in self
-                        .indexed_files
-                        .iter()
-                        .filter(|f| {
-                            f.relative_path.to_ascii_lowercase().contains(&filter_lower)
-                                || f.folder_name.to_ascii_lowercase().contains(&filter_lower)
-                        })
-                        .take(6)
-                    {
+                if !filter_key.is_empty() {
+                    for file in self.indexed_files_matching(&filter_key).take(6) {
                         entries.push(MentionEntry::AttachIndexedFile(file.clone()));
                     }
                     for folder in self
                         .knowledge_folders
                         .iter()
-                        .filter(|f| f.name.to_ascii_lowercase().contains(&filter_lower))
+                        .filter(|f| fold_for_match(&f.name).contains(&filter_key))
                         .take(4)
                     {
                         entries.push(MentionEntry::AttachKnowledgeFolder {
@@ -4344,13 +4494,7 @@ impl ShaleUiState {
             }
             Some(MentionCategory::File) => {
                 let mut entries: Vec<MentionEntry> = self
-                    .indexed_files
-                    .iter()
-                    .filter(|f| {
-                        filter_lower.is_empty()
-                            || f.relative_path.to_ascii_lowercase().contains(&filter_lower)
-                            || f.folder_name.to_ascii_lowercase().contains(&filter_lower)
-                    })
+                    .indexed_files_matching(&filter_key)
                     .take(8)
                     .cloned()
                     .map(MentionEntry::AttachIndexedFile)
@@ -4363,9 +4507,9 @@ impl ShaleUiState {
                     .knowledge_folders
                     .iter()
                     .filter(|f| {
-                        filter_lower.is_empty()
-                            || f.name.to_ascii_lowercase().contains(&filter_lower)
-                            || f.path.to_ascii_lowercase().contains(&filter_lower)
+                        filter_key.is_empty()
+                            || fold_for_match(&f.name).contains(&filter_key)
+                            || fold_for_match(&f.path).contains(&filter_key)
                     })
                     .take(8)
                     .map(|f| MentionEntry::AttachKnowledgeFolder {
@@ -4397,6 +4541,21 @@ impl ShaleUiState {
                 vec![MentionEntry::FetchUrl(url)]
             }
         }
+    }
+
+    /// Iterates indexed files whose relative path or folder name contains `filter_key`,
+    /// which must already be folded with [`fold_for_match`]. An empty key matches every file.
+    fn indexed_files_matching<'a>(
+        &'a self,
+        filter_key: &'a str,
+    ) -> impl Iterator<Item = &'a IndexedFileEntry> {
+        self.indexed_files
+            .iter()
+            .zip(&self.indexed_file_match_keys)
+            .filter(move |(_, keys)| {
+                keys.relative_path.contains(filter_key) || keys.folder_name.contains(filter_key)
+            })
+            .map(|(file, _)| file)
     }
 
     /// Cycles the model assigned to an Arena column through the loaded model catalog.
@@ -5570,26 +5729,9 @@ pub fn sanitized_export_filename(title: &str, format: ExportFormat) -> String {
         ExportFormat::Markdown => "md",
         ExportFormat::Json => "json",
     };
-    let mut slug = String::with_capacity(64);
-    let mut last_dash = false;
-    for ch in title.trim().chars() {
-        if slug.len() >= 56 {
-            break;
-        }
-        if ch.is_ascii_alphanumeric() {
-            slug.push(ch.to_ascii_lowercase());
-            last_dash = false;
-        } else if (ch == '-' || ch == '_' || ch.is_whitespace()) && !slug.is_empty() && !last_dash {
-            slug.push('-');
-            last_dash = true;
-        }
-    }
-    let trimmed = slug.trim_matches('-');
-    let stem = if trimmed.is_empty() || trimmed == "conversation" {
-        "shale-thread"
-    } else {
-        trimmed
-    };
+    let stem = shale_core::export_filename_stem(title)
+        .filter(|stem| stem != "conversation")
+        .unwrap_or_else(|| "shale-thread".to_owned());
     format!("{stem}.{ext}")
 }
 
@@ -6033,13 +6175,6 @@ fn normalize_endpoint_url(url: &str) -> String {
 #[must_use]
 pub fn word_count(text: &str) -> usize {
     text.split_whitespace().count()
-}
-
-/// Normalizes Greek final sigma (`'ς'`, U+03C2) to standard lowercase sigma (`'σ'`, U+03C3)
-/// so `"ΟΔΟΣ"`, `"οδος"`, and `"οδοσ"` all match each other under per-character lowercasing.
-#[inline]
-fn normalize_lowercase_char(c: char) -> char {
-    if c == 'ς' { 'σ' } else { c }
 }
 
 /// Lowercases a trimmed search query consistently per character (matching the haystack
@@ -7138,6 +7273,63 @@ mod tests {
         }
     }
 
+    fn mention_names(state: &mut ShaleUiState, draft: &str) -> Vec<String> {
+        state.mention_trigger = shale_core::parse_mention_trigger(draft, draft.len());
+        state
+            .mention_entries()
+            .into_iter()
+            .filter_map(|entry| match entry {
+                MentionEntry::AttachIndexedFile(file) => Some(file.relative_path),
+                MentionEntry::AttachKnowledgeFolder { name, .. } => Some(name),
+                _ => None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn mention_entries_ignore_unicode_case_and_normalization_form() {
+        let mut state = ShaleUiState::default();
+        let file = |relative_path: &str| IndexedFileEntry {
+            folder_id: "docs".into(),
+            folder_name: "Über".into(),
+            relative_path: relative_path.into(),
+            absolute_path: format!("docs/{relative_path}"),
+            size_bytes: 1,
+        };
+        state.apply_core_event(CoreEvent::IndexedFilesLoaded {
+            files: vec![
+                file("Résumé.md"),
+                file("cafe\u{301}.md"),
+                file("ОТЧЁТ.md"),
+                file("plain.md"),
+            ],
+        });
+        state.knowledge_folders = vec![KnowledgeFolder {
+            id: "docs".into(),
+            name: "U\u{308}ber".into(),
+            path: "docs".into(),
+            indexed_files: 4,
+            chunk_count: 4,
+            enabled: true,
+        }];
+
+        assert_eq!(mention_names(&mut state, "@file résumé"), ["Résumé.md"]);
+        assert_eq!(mention_names(&mut state, "@file café"), ["cafe\u{301}.md"]);
+        assert_eq!(mention_names(&mut state, "@file отчёт"), ["ОТЧЁТ.md"]);
+        assert_eq!(mention_names(&mut state, "@résumé"), ["Résumé.md"]);
+        assert_eq!(mention_names(&mut state, "@file über").len(), 4);
+        assert_eq!(mention_names(&mut state, "@file").len(), 4);
+        assert_eq!(mention_names(&mut state, "@folder über"), ["U\u{308}ber"]);
+        assert!(mention_names(&mut state, "@folder uber").is_empty());
+
+        // A reload replaces the cached keys together with the files.
+        state.apply_core_event(CoreEvent::IndexedFilesLoaded {
+            files: vec![file("Ärger.md")],
+        });
+        assert_eq!(mention_names(&mut state, "@file ärger"), ["Ärger.md"]);
+        assert!(mention_names(&mut state, "@file résumé").is_empty());
+    }
+
     #[test]
     fn format_model_count_uses_exact_singular_and_plural() {
         assert_eq!(format_model_count(0), "0 models");
@@ -7751,6 +7943,51 @@ mod tests {
         assert!(state.advance_notification_timers(7_000));
         assert!(state.notifications.is_empty());
         assert!(!state.has_expiring_notifications());
+    }
+
+    #[test]
+    fn import_progress_updates_one_toast_and_never_removes_an_error() {
+        let notify = |state: &mut ShaleUiState, level, title: &str, message: &str| {
+            let _ = state.apply_core_event(CoreEvent::Notification {
+                level,
+                title: title.to_owned(),
+                message: message.to_owned(),
+            });
+        };
+        let titles = |state: &ShaleUiState| -> Vec<String> {
+            state
+                .notifications
+                .iter()
+                .map(|t| t.title.clone())
+                .collect()
+        };
+        let progress = "Importing ChatGPT Export";
+        let mut state = ShaleUiState::default();
+        notify(&mut state, NotificationLevel::Error, "Stream error", "503");
+        for count in 1..=5 {
+            let message = format!("Imported {count}");
+            notify(&mut state, NotificationLevel::Info, progress, &message);
+        }
+        assert_eq!(titles(&state), ["Stream error", progress]);
+        assert_eq!(state.notifications[1].message, "Imported 5");
+
+        // The result replaces the progress and stays as long as any other error.
+        notify(&mut state, NotificationLevel::Error, "Import Failed", "x");
+        assert_eq!(titles(&state), ["Stream error", "Import Failed"]);
+        assert_eq!(state.notifications[1].key, None);
+        assert_eq!(
+            state.notifications[1].remaining_ms,
+            Some(TOAST_ERROR_DURATION_MS)
+        );
+
+        // With a full stack, progress takes the place of a plain notice only.
+        notify(&mut state, NotificationLevel::Success, "Saved", "ok");
+        notify(&mut state, NotificationLevel::Info, progress, "Imported 1");
+        assert_eq!(titles(&state), ["Stream error", "Import Failed", progress]);
+        state.dismiss_notification(state.notifications[2].id);
+        notify(&mut state, NotificationLevel::Warning, "Budget", "80%");
+        notify(&mut state, NotificationLevel::Info, progress, "Imported 2");
+        assert_eq!(titles(&state), ["Stream error", "Import Failed", "Budget"]);
     }
 
     #[test]
