@@ -830,6 +830,12 @@ impl LockedMarker {
     /// Returns `None` if there is no marker.
     fn open(target_db: &Path) -> StoreResult<Option<Self>> {
         let path = Marker::path(target_db);
+        // Without a folder there is no marker. Opening the database reports the bad path.
+        if std::fs::symlink_metadata(&path)
+            .is_err_and(|err| err.kind() == std::io::ErrorKind::NotADirectory)
+        {
+            return Ok(None);
+        }
         reject_symlink_or_non_file(&path)?;
         let mut file = match OpenOptions::new().read(true).write(true).open(&path) {
             Ok(file) => file,
