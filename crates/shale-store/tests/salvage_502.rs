@@ -829,6 +829,8 @@ fn an_incomplete_knowledge_index_is_cleared_but_its_folders_stay() {
     let store = open(&library.path);
     let folder = store.add_knowledge_folder("Docs", &docs).expect("folder");
     store.index_knowledge_folder(&folder.id).expect("index");
+    let indexed = store.list_knowledge_folders().expect("folders");
+    assert!(indexed[0].index_report.is_some());
     // A lost choice would let the chat search a folder that the user turned off for it.
     let chat = store.list_conversations().expect("list")[0].id;
     store
@@ -840,6 +842,12 @@ fn an_incomplete_knowledge_index_is_cleared_but_its_folders_stay() {
 
     let (store, report) = library.salvage();
     assert_eq!(report.incomplete_tables, ["knowledge_chunks"]);
+    let folders = store.list_knowledge_folders().expect("folders");
+    assert_eq!(folders.len(), 1);
+    assert_eq!(
+        folders[0].index_report, None,
+        "the emptied index has no report"
+    );
     let choices = store
         .list_conversation_knowledge_overrides()
         .expect("choices");
@@ -847,4 +855,23 @@ fn an_incomplete_knowledge_index_is_cleared_but_its_folders_stay() {
     assert!(choices[0].conversation_id == chat && !choices[0].enabled);
     let stats = store.index_knowledge_folder(&folder.id).expect("re-index");
     assert!(stats.chunks_written > 0, "{stats:?}");
+}
+
+#[test]
+fn a_damaged_index_report_does_not_block_the_folder_list() {
+    let library = Library::create();
+    let store = open(&library.path);
+    for name in ["Docs", "Notes"] {
+        let path = library.dir.path().join(name);
+        fs::create_dir(&path).expect("directory");
+        store.add_knowledge_folder(name, &path).expect("folder");
+    }
+    drop(store);
+    library.sql("UPDATE knowledge_folders SET index_report_json = x'ff' WHERE name = 'Docs';");
+
+    let (store, report) = library.salvage();
+    assert!(report.incomplete_tables.contains(&"knowledge_folders"));
+    let folders = store.list_knowledge_folders().expect("folder list");
+    assert_eq!(folders.len(), 1);
+    assert_eq!(folders[0].name, "Notes");
 }

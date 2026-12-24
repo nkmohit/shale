@@ -125,7 +125,8 @@ pub(crate) const ROW_CHECKS: &[RowCheck] = &[
     },
     RowCheck {
         table: "knowledge_folders",
-        columns: "id, name, root_path, enabled, doc_count, chunk_count, last_indexed_at",
+        columns: "id, name, root_path, enabled, doc_count, chunk_count, last_indexed_at, \
+                  index_report_json",
         decode: |r| {
             for text_column in 0..3 {
                 r.get::<_, String>(text_column)?;
@@ -134,6 +135,7 @@ pub(crate) const ROW_CHECKS: &[RowCheck] = &[
             r.get::<_, i64>(4)?;
             r.get::<_, i64>(5)?;
             r.get::<_, Option<i64>>(6)?;
+            r.get::<_, Option<String>>(7)?;
             Ok(())
         },
     },
