@@ -1002,6 +1002,33 @@ fn a_rescued_database_deletes_nothing_elsewhere() {
 }
 
 #[test]
+fn a_restored_backup_does_not_take_a_chat_out_of_its_folder() {
+    let rig = Rig::new();
+    let (a, b) = (rig.device("a"), rig.device("b"));
+    let folder = shale_core::Folder::new("Folder", 0);
+    a.create_folder(&folder).unwrap();
+    let (conversation, _) = chat(&a, "In the folder");
+    a.move_conversation_to_folder(conversation.id, Some(folder.id))
+        .unwrap();
+    settle(&[&a, &b]);
+    let before = snapshot(&b);
+
+    // Neither deletion is sent before the backup is made.
+    a.delete_conversation(conversation.id).unwrap();
+    a.delete_folder(folder.id).unwrap();
+    let backup = back_up(&rig, &a, "restored");
+    let restored = restore(&backup, &a);
+    drop(a);
+
+    assert_converged(&[&restored, &b]);
+    assert_eq!(snapshot(&b), before);
+    for store in [&restored, &b] {
+        let stored = store.get_conversation(conversation.id).unwrap();
+        assert_eq!(stored.folder_id, Some(folder.id));
+    }
+}
+
+#[test]
 fn deleting_a_folder_does_not_bring_back_a_chat_that_was_in_it() {
     for order in [[0, 1, 2], [2, 1, 0], [1, 2, 0]] {
         let rig = Rig::new();

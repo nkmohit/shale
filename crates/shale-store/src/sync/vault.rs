@@ -94,10 +94,11 @@ fn vault_tag(vault_id: &str) -> Vec<u8> {
     digest.as_ref()[..VAULT_TAG_LEN].to_vec()
 }
 
-/// Splits a sealed blob into vault tag, nonce, and body.
-fn split_header(
-    sealed: &[u8],
-) -> Result<(&[u8; VAULT_TAG_LEN], &[u8; NONCE_LEN], &[u8]), &'static str> {
+/// Vault tag, nonce, and body of a sealed blob.
+type BlobParts<'a> = (&'a [u8; VAULT_TAG_LEN], &'a [u8; NONCE_LEN], &'a [u8]);
+
+/// Splits a sealed blob into its parts.
+fn split_header(sealed: &[u8]) -> Result<BlobParts<'_>, &'static str> {
     let rest = sealed
         .strip_prefix(SEALED_MAGIC.as_slice())
         .ok_or("unrecognised file header")?;

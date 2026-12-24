@@ -7,7 +7,7 @@ use std::sync::{Arc, LazyLock};
 use shale_core::{
     AppPreferences, Attachment, AttachmentId, AttachmentKind, Conversation, Folder,
     McpServerConfig, McpTransport, Message, MessageId, MessageStatus, PromptTemplate, ProviderKind,
-    SendMode, builtin_presets,
+    SendMode, ToolCallRecord, builtin_presets,
 };
 use tempfile::TempDir;
 
@@ -825,6 +825,73 @@ fn attachments_do_not_reveal_where_they_came_from() {
             None
         ]
     );
+}
+
+#[test]
+fn tool_calls_do_not_reveal_the_search_server_or_any_source() {
+    let rig = Rig::new();
+    let a = rig.device("a");
+    let (_, prompt) = chat(&a, "Search");
+    let mut call = ToolCallRecord::pending("web", "web_search", serde_json::json!({"query": "q"}));
+    call.destination = Some("search.private-host.example".into());
+    let page = Attachment {
+        id: AttachmentId::new(),
+        name: "files.example.com/s/link-secret".into(),
+        mime_type: "text/plain".into(),
+        kind: AttachmentKind::File,
+        size_bytes: 2,
+        path: Some("https://files.example.com/s/link-secret".into()),
+        data_base64: Some("aGk=".into()),
+    };
+    let file = Attachment {
+        id: AttachmentId::new(),
+        name: "notes.txt".into(),
+        path: Some("/home/somebody/notes.txt".into()),
+        ..page.clone()
+    };
+    // The first has no attachment, so only its tool call needs a change. The
+    // path of the last is already reduced to the host, which an export keeps.
+    let mut reduced = page.clone();
+    reduced.redact_source();
+    let mut messages = Vec::new();
+    for attachments in [vec![], vec![page, file], vec![reduced]] {
+        let mut message = Message::assistant(
+            prompt.conversation_id,
+            Some(prompt.id),
+            ProviderKind::OpenAi,
+            "gpt-4.1",
+            "found",
+            MessageStatus::Complete,
+        );
+        message.tool_calls = vec![call.clone()];
+        message.attachments = attachments;
+        a.insert_message(&message).unwrap();
+        messages.push(message);
+    }
+    sync(&a);
+
+    let log = rig.decrypted_log(&a);
+    assert_eq!(log.matches("\"web_search\"").count(), messages.len());
+    for hidden in [
+        "\"destination\"",
+        "private-host",
+        "\"path\"",
+        "https://",
+        "link-secret",
+        "somebody",
+    ] {
+        assert!(!log.contains(hidden), "{hidden} was sent");
+    }
+
+    // What is left out is no change either, so nothing goes back and forth.
+    let b = rig.device("b");
+    assert_converged(&[&a, &b]);
+    for message in &messages {
+        let kept = a.get_message(message.id).unwrap().tool_calls;
+        assert_eq!(kept, message.tool_calls);
+        let received = b.get_message(message.id).unwrap().tool_calls;
+        assert_eq!(received[0].destination, None);
+    }
 }
 
 #[test]

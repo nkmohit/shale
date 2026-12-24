@@ -650,7 +650,7 @@ impl Store {
             })?;
         }
         let is_done = missing.is_empty() && obstacles.damaged.is_empty();
-        let all_overdue = missing.values().all(|file| is_overdue(file));
+        let all_overdue = missing.values().all(&is_overdue);
         // Damaged files have a message of their own.
         for file in obstacles.damaged.keys() {
             missing.remove(&file.file_id);
@@ -658,7 +658,7 @@ impl Store {
         report.issues.extend(obstacles.damaged.into_values());
         let waiting: BTreeSet<&String> = missing.values().map(|file| &file.device).collect();
         report.waiting_devices = waiting.len();
-        if missing.values().any(|file| is_overdue(file)) {
+        if missing.values().any(is_overdue) {
             report
                 .issues
                 .push(SyncError::FilesOverdue(waiting.len()).to_string());
@@ -779,6 +779,17 @@ impl Store {
         changes: &mut Changes,
         missing: &mut BTreeSet<FileRef>,
     ) -> StoreResult<()> {
+        // Folders come first. A chat whose folder is missing is stored without
+        // one, and the next capture would send that as a change.
+        let wanted = self.with_read_conn(wanted_records)?;
+        if !wanted.is_empty() {
+            let mut found = HashMap::new();
+            self.read_wanted(target, vault, wanted, &mut found, missing)?;
+            let mut fetched = Changes::default();
+            self.with_tx(|tx| complete_records(tx, found, &mut fetched))?;
+            changes.merge(fetched);
+        }
+
         for conversation in self.with_read_conn(incomplete_conversations)? {
             let mut found = HashMap::new();
             loop {
@@ -792,15 +803,6 @@ impl Store {
             }
             let mut fetched = Changes::default();
             self.with_tx(|tx| complete_conversation(tx, &conversation, found, &mut fetched))?;
-            changes.merge(fetched);
-        }
-
-        let wanted = self.with_read_conn(wanted_records)?;
-        if !wanted.is_empty() {
-            let mut found = HashMap::new();
-            self.read_wanted(target, vault, wanted, &mut found, missing)?;
-            let mut fetched = Changes::default();
-            self.with_tx(|tx| complete_records(tx, found, &mut fetched))?;
             changes.merge(fetched);
         }
         Ok(())

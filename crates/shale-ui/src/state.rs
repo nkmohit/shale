@@ -4551,12 +4551,14 @@ impl ShaleUiState {
                 self.sync_status = status;
             }
             CoreEvent::ConversationsSynced { conversation_ids } => {
-                // An inline edit that the user is typing survives the reload.
+                // An inline edit that the user is typing survives the reload. The engine
+                // follows only the newest selection, so a reload must not replace a chat
+                // that was just clicked or is being created.
+                let creating = self.pending_create_request_id.is_some();
                 effect.reload_conversation = self
-                    .active_tree
-                    .as_ref()
-                    .map(|tree| tree.conversation().id)
-                    .filter(|id| conversation_ids.contains(id));
+                    .pending_conversation_id
+                    .or_else(|| self.active_tree.as_ref().map(|t| t.conversation().id))
+                    .filter(|id| !creating && conversation_ids.contains(id));
             }
             CoreEvent::CostSummaryUpdated {
                 period,
@@ -11713,6 +11715,36 @@ mod tests {
         assert_eq!(ended.restore_composer_text.as_deref(), Some("draft"));
         assert_eq!(state.editing_message_id, None);
         assert_eq!(state.end_message_edit(), None);
+    }
+
+    #[test]
+    fn synced_changes_do_not_undo_a_newer_selection() {
+        let shown = Conversation::new("On screen");
+        let shown_id = shown.id;
+        let clicked_id = ConversationId::new();
+        let mut state = ShaleUiState {
+            active_tree: Some(ConversationTree::new(shown)),
+            ..ShaleUiState::default()
+        };
+        let reloaded = |state: &mut ShaleUiState, conversation_ids: &[ConversationId]| {
+            let event = CoreEvent::ConversationsSynced {
+                conversation_ids: conversation_ids.to_vec(),
+            };
+            state.apply_core_event(event).reload_conversation
+        };
+        assert_eq!(reloaded(&mut state, &[shown_id]), Some(shown_id));
+
+        // Another chat was clicked and is still loading.
+        state.pending_conversation_id = Some(clicked_id);
+        assert_eq!(reloaded(&mut state, &[shown_id]), None);
+        assert_eq!(
+            reloaded(&mut state, &[shown_id, clicked_id]),
+            Some(clicked_id)
+        );
+
+        // A new chat is being created.
+        state.begin_create_conversation();
+        assert_eq!(reloaded(&mut state, &[shown_id, clicked_id]), None);
     }
 
     #[test]

@@ -16,6 +16,7 @@ use super::PREFERENCES_SETTING_KEY;
 use super::state::Version;
 use super::vault::sha256_hex;
 use crate::error::{StoreError, StoreResult};
+use crate::export::redact_private_details;
 use crate::repo;
 
 /// Preferences that follow the user. Device-specific ones (fonts, theme,
@@ -161,14 +162,16 @@ fn strip_source(attachment: &mut Attachment) {
     attachment.path = None;
 }
 
-/// The message as other devices may see it. See [`strip_source`].
+/// The message as other devices may see it: what an export contains, and no
+/// path at all. See [`strip_source`].
 fn message_payload(message: &Message) -> StoreResult<Value> {
-    if message.attachments.iter().all(|a| a.path.is_none()) {
-        return Ok(serde_json::to_value(message)?);
+    let mut portable = redact_private_details(message);
+    if portable.attachments.iter().any(|a| a.path.is_some()) {
+        for attachment in &mut portable.to_mut().attachments {
+            attachment.path = None;
+        }
     }
-    let mut stripped = message.clone();
-    stripped.attachments.iter_mut().for_each(strip_source);
-    Ok(serde_json::to_value(&stripped)?)
+    Ok(serde_json::to_value(&*portable)?)
 }
 
 fn preset_payload(preset: &AssistantPreset) -> StoreResult<Value> {
