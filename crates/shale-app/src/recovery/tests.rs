@@ -459,6 +459,38 @@ fn a_missing_database_next_to_a_kept_original_is_replaced_only_after_consent() {
 }
 
 #[test]
+fn an_old_wal_is_not_moved_next_to_a_restored_backup() {
+    // Stopped after the WAL moved and before the main file did.
+    let dir = tempfile::tempdir().expect("tempdir");
+    let db_path = write_placeholder_files(dir.path());
+    let wal = append_path_suffix(&db_path, "-wal");
+    let stopped_between = (1..20).any(|stop_at| {
+        stop_in_child("exchange", stop_at, &db_path);
+        if !wal.exists() {
+            return true;
+        }
+        resolve_interrupted_exchange(&db_path).expect("resolve");
+        false
+    });
+    assert!(stopped_between && db_path.exists());
+    for suffix in ["", "-journal", "-shm"] {
+        let path = append_path_suffix(&db_path, suffix);
+        if path.exists() {
+            std::fs::remove_file(path).expect("remove");
+        }
+    }
+    std::fs::write(&db_path, "backup of the user").expect("write");
+    let before = file_names(dir.path());
+
+    let unresolved = resolve_interrupted_exchange(&db_path).expect_err("must stop");
+    assert!(
+        unresolved.to_string().contains("changed or replaced"),
+        "{unresolved}"
+    );
+    assert_eq!(file_names(dir.path()), before);
+}
+
+#[test]
 fn files_that_no_interrupted_exchange_leaves_are_not_touched() {
     // Another program created a database after the damaged one was moved aside.
     let dir = tempfile::tempdir().expect("tempdir");

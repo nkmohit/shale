@@ -1,7 +1,7 @@
 use std::rc::Rc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use shale_ui::{DamagedDatabaseAction, DamagedDatabaseView};
+use shale_ui::{DamagedDatabaseAction, DamagedDatabaseView, DamagedHistory};
 
 use super::*;
 
@@ -22,6 +22,7 @@ fn damaged_database_window_starts_without_history_only_when_asked(cx: &mut TestA
         let view = cx.new(|_| {
             DamagedDatabaseView::new(
                 "database is damaged",
+                DamagedHistory::PartlyReadable,
                 counting_action(&started),
                 counting_action(&quit),
             )
@@ -41,6 +42,10 @@ fn damaged_database_window_starts_without_history_only_when_asked(cx: &mut TestA
                 .to_string()
         };
         assert_eq!(message(window), "database is damaged");
+        assert_eq!(
+            window.find("damaged-database-start").label().as_deref(),
+            Some("Continue with recovered chats")
+        );
         assert_eq!(started.load(Ordering::SeqCst), 0);
 
         window.click("damaged-database-quit", cx);

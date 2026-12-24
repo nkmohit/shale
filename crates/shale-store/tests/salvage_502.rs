@@ -1,5 +1,6 @@
 //! Salvaging readable rows from databases that are corrupted on purpose (issue 502).
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -10,8 +11,8 @@ use shale_core::{
     TokenUsage,
 };
 use shale_store::{
-    MemorySecretStore, SalvageReport, Store, checkpoint_store_wal, quick_check_store,
-    salvage_database,
+    MemorySecretStore, MissingRows, SalvageReport, Store, StoreError, checkpoint_store_wal,
+    quick_check_store, salvage_database,
 };
 use tempfile::TempDir;
 
@@ -21,6 +22,89 @@ const MESSAGES_PER_CONVERSATION: usize = 20;
 
 fn open(path: &Path) -> Store {
     Store::open(path, Arc::new(MemorySecretStore::new())).expect("open store")
+}
+
+const MESSAGES: usize = CONVERSATIONS * MESSAGES_PER_CONVERSATION;
+const NOTHING_MISSING: MissingRows = MissingRows {
+    known: 0,
+    maybe_more: false,
+};
+
+fn missing(rows: usize) -> MissingRows {
+    MissingRows {
+        known: rows as u64,
+        maybe_more: false,
+    }
+}
+
+/// Where one row is stored on a leaf page of a table.
+struct Cell {
+    rowid: usize,
+    /// Position of the rowid in the file.
+    rowid_at: usize,
+    payload_at: usize,
+    payload_len: usize,
+}
+
+/// A leaf page of a table and its rows.
+struct Leaf {
+    page: usize,
+    cells: Vec<Cell>,
+}
+
+impl Leaf {
+    fn rowids(&self) -> BTreeSet<usize> {
+        self.cells.iter().map(|cell| cell.rowid).collect()
+    }
+}
+
+/// Reads a big-endian number of 2 or 4 bytes.
+fn number(raw: &[u8], at: usize, len: usize) -> usize {
+    raw[at..at + len]
+        .iter()
+        .fold(0, |number, byte| (number << 8) | usize::from(*byte))
+}
+
+/// Reads a variable-length integer below 2^56 and returns the position after it.
+fn varint(raw: &[u8], mut at: usize) -> (usize, usize) {
+    let mut value = 0;
+    loop {
+        value = (value << 7) | usize::from(raw[at] & 0x7F);
+        at += 1;
+        if raw[at - 1] & 0x80 == 0 {
+            return (value, at);
+        }
+    }
+}
+
+/// Collects the leaf pages below `page` of a table in rowid order.
+fn collect_leaves(raw: &[u8], page: usize, leaves: &mut Vec<Leaf>) {
+    const TABLE_LEAF: u8 = 0x0D;
+    let start = (page - 1) * PAGE_SIZE;
+    let is_leaf = raw[start] == TABLE_LEAF;
+    let cell_pointers = start + if is_leaf { 8 } else { 12 };
+    let cells =
+        (0..number(raw, start + 3, 2)).map(|n| start + number(raw, cell_pointers + 2 * n, 2));
+    if is_leaf {
+        let cells = cells
+            .map(|cell| {
+                let (payload_len, rowid_at) = varint(raw, cell);
+                let (rowid, payload_at) = varint(raw, rowid_at);
+                Cell {
+                    rowid,
+                    rowid_at,
+                    payload_at,
+                    payload_len,
+                }
+            })
+            .collect();
+        leaves.push(Leaf { page, cells });
+    } else {
+        for cell in cells {
+            collect_leaves(raw, number(raw, cell, 4), leaves);
+        }
+        collect_leaves(raw, number(raw, start + 8, 4), leaves);
+    }
 }
 
 struct Library {
@@ -147,6 +231,48 @@ impl Library {
                 (index + 1, numbers.collect())
             })
             .collect()
+    }
+
+    fn edit(&self, edit: impl FnOnce(&mut Vec<u8>)) {
+        let mut raw = fs::read(&self.path).expect("read database");
+        edit(&mut raw);
+        fs::write(&self.path, raw).expect("write database");
+    }
+
+    /// Leaf pages of `messages`. The rowid of a message is its number plus one.
+    fn message_leaves(&self) -> Vec<Leaf> {
+        let raw = fs::read(&self.path).expect("read database");
+        let mut leaves = Vec::new();
+        collect_leaves(&raw, self.root_page("messages"), &mut leaves);
+        assert!(leaves.len() > 20, "the messages fill many pages");
+        leaves
+    }
+
+    /// Salvages and checks that exactly the messages with the rowids `lost` are
+    /// missing, by their text, and that the report says so.
+    fn assert_only_lost(&self, lost: &BTreeSet<usize>) -> (Store, SalvageReport) {
+        let (store, report) = self.salvage();
+        let found: BTreeSet<String> = Connection::open(self.dir.path().join("work/salvaged.db"))
+            .expect("open raw")
+            .prepare("SELECT substr(content, 1, instr(content, ' ') - 1) FROM messages")
+            .expect("query")
+            .query_map([], |r| r.get(0))
+            .expect("query")
+            .collect::<Result<_, _>>()
+            .expect("texts");
+        let expected: BTreeSet<String> = (1..=MESSAGES)
+            .filter(|rowid| !lost.contains(rowid))
+            .map(|rowid| {
+                let c = (rowid - 1) / MESSAGES_PER_CONVERSATION;
+                let m = (rowid - 1) % MESSAGES_PER_CONVERSATION;
+                format!("needle{c}x{m}y")
+            })
+            .collect();
+        assert_eq!(found, expected);
+        assert_eq!(report.messages, expected.len() as u64);
+        assert_eq!(report.missing_messages.known, lost.len() as u64);
+        assert_eq!(report.missing_conversations, NOTHING_MISSING);
+        (store, report)
     }
 
     fn salvage(&self) -> (Store, SalvageReport) {
@@ -277,6 +403,178 @@ fn readable_messages_between_two_damaged_areas_are_kept() {
 }
 
 #[test]
+fn a_damaged_message_page_costs_exactly_its_own_rows() {
+    let page_count = Library::create().message_leaves().len();
+    for damaged in [0, page_count / 2, page_count - 1] {
+        let library = Library::create();
+        let leaf = &library.message_leaves()[damaged];
+        library.overwrite_page(leaf.page);
+        let (_, report) = library.assert_only_lost(&leaf.rowids());
+        assert!(!report.missing_messages.maybe_more, "page {damaged}");
+        assert!(!report.history_complete() && !report.history_lost());
+    }
+}
+
+#[test]
+fn a_damaged_rowid_loses_nothing() {
+    let library = Library::create();
+    let leaves = library.message_leaves();
+    let cell = &leaves[leaves.len() / 2].cells[2];
+    // The next rows of the table then look as if they were out of order.
+    library.edit(|raw| {
+        raw[cell.rowid_at] ^= 0x20;
+        assert!(varint(raw, cell.rowid_at).0 > MESSAGES);
+    });
+    let (store, report) = library.assert_only_lost(&BTreeSet::new());
+    assert!(report.history_complete(), "{report:?}");
+    library.assert_history_complete(&store);
+}
+
+#[test]
+fn a_damaged_rowid_before_a_damaged_page_does_not_hide_the_rows_after_it() {
+    let library = Library::create();
+    let leaves = library.message_leaves();
+    let middle = leaves.len() / 2;
+    let cell = leaves[middle].cells.last().expect("cell");
+    library.edit(|raw| raw[cell.rowid_at] ^= 0x20);
+    library.overwrite_page(leaves[middle + 1].page);
+    library.overwrite_page(leaves[middle + 4].page);
+    let mut lost = leaves[middle + 1].rowids();
+    lost.append(&mut leaves[middle + 4].rowids());
+    library.assert_only_lost(&lost);
+}
+
+#[test]
+fn a_page_overwritten_by_a_later_one_costs_only_its_own_rows() {
+    let library = Library::create();
+    let leaves = library.message_leaves();
+    let overwritten = &leaves[leaves.len() / 4];
+    let source = (leaves[leaves.len() - 2].page - 1) * PAGE_SIZE;
+    library.edit(|raw| {
+        raw.copy_within(
+            source..source + PAGE_SIZE,
+            (overwritten.page - 1) * PAGE_SIZE,
+        );
+    });
+    let (_, report) = library.assert_only_lost(&overwritten.rowids());
+    assert!(!report.missing_messages.maybe_more);
+}
+
+#[test]
+fn messages_that_disappear_without_an_error_are_counted() {
+    let library = Library::create();
+    let leaves = library.message_leaves();
+    let leaf = &leaves[leaves.len() / 2];
+    let cell_count_at = (leaf.page - 1) * PAGE_SIZE + 4;
+    library.edit(|raw| raw[cell_count_at] -= 3);
+    let lost = leaf.cells.iter().rev().take(3).map(|cell| cell.rowid);
+    let (_, report) = library.assert_only_lost(&lost.collect());
+    assert_eq!(report.incomplete_tables, ["messages"]);
+}
+
+#[test]
+fn a_damaged_overflow_page_costs_only_its_own_message() {
+    let library = Library::create();
+    // Long enough for several overflow pages.
+    library.sql(
+        "DROP TRIGGER messages_fts_update;
+         UPDATE messages SET content = content || printf('%.*c', 20000, 'x') WHERE seq = 200;",
+    );
+    let leaves = library.message_leaves();
+    let cell = leaves
+        .iter()
+        .flat_map(|leaf| &leaf.cells)
+        .find(|cell| cell.rowid == 200)
+        .expect("long message");
+    // Part of the row on the leaf page, as the SQLite file format defines it. The
+    // number of the first overflow page follows.
+    let smallest = (PAGE_SIZE - 12) * 32 / 255 - 23;
+    let fitting = smallest + (cell.payload_len - smallest) % (PAGE_SIZE - 4);
+    let local = if fitting <= PAGE_SIZE - 35 {
+        fitting
+    } else {
+        smallest
+    };
+    let raw = fs::read(&library.path).expect("read database");
+    library.overwrite_page(number(&raw, cell.payload_at + local, 4));
+    let (_, report) = library.assert_only_lost(&BTreeSet::from([200]));
+    assert!(!report.missing_messages.maybe_more);
+}
+
+#[test]
+fn a_damaged_message_index_loses_nothing() {
+    let library = Library::create();
+    library.overwrite_page(library.root_page("sqlite_autoindex_messages_1"));
+    library.overwrite_page(library.root_page("idx_messages_conversation"));
+    let (_, report) = library.assert_only_lost(&BTreeSet::new());
+    assert!(report.history_complete(), "{report:?}");
+}
+
+#[test]
+fn missing_messages_are_counted_without_the_message_index() {
+    let library = Library::create();
+    let leaves = library.message_leaves();
+    let leaf = &leaves[leaves.len() / 2];
+    library.overwrite_page(leaf.page);
+    for index in [
+        "sqlite_autoindex_messages_1",
+        "idx_messages_conversation",
+        "idx_messages_parent",
+    ] {
+        library.overwrite_page(library.root_page(index));
+    }
+    let (_, report) = library.assert_only_lost(&leaf.rowids());
+    assert!(
+        !report.missing_messages.maybe_more,
+        "the conversations store how many messages they have"
+    );
+
+    // Without the conversations, nothing proves that the count is complete.
+    library.overwrite_page(library.root_page("conversations"));
+    fs::remove_dir_all(library.dir.path().join("work")).expect("remove work dir");
+    let (_, report) = library.salvage();
+    assert!(report.missing_messages.maybe_more);
+    assert_eq!(report.missing_messages.known, leaf.cells.len() as u64);
+}
+
+#[test]
+fn a_database_from_a_newer_version_is_not_salvaged() {
+    let library = Library::create();
+    library.sql("INSERT INTO schema_migrations (version, name, applied_at) VALUES (999, 'x', 0);");
+    let work_dir = library.dir.path().join("work");
+    fs::create_dir(&work_dir).expect("work dir");
+    let err = salvage_database(&library.path, &work_dir).expect_err("must refuse");
+    assert!(
+        matches!(err, StoreError::SchemaTooNew { found: 999, .. }),
+        "{err}"
+    );
+}
+
+#[test]
+fn a_wal_that_holds_the_whole_database_is_read_next_to_an_empty_file() {
+    let library = Library::create();
+    let writer = Connection::open(&library.path).expect("open raw");
+    writer
+        .execute_batch("PRAGMA wal_autocheckpoint = 0; VACUUM;")
+        .expect("write every page to the WAL");
+    let wal = |path: &Path| PathBuf::from(format!("{}-wal", path.display()));
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("shale.db");
+    fs::write(&path, b"").expect("empty database");
+    fs::copy(wal(&library.path), wal(&path)).expect("copy WAL");
+    drop(writer);
+
+    let crashed = Library {
+        dir,
+        path,
+        conversations: library.conversations.clone(),
+    };
+    let (store, report) = crashed.salvage();
+    assert!(report.history_complete(), "{report:?}");
+    crashed.assert_history_complete(&store);
+}
+
+#[test]
 fn a_damaged_signature_loses_nothing() {
     let library = Library::create();
     let mut raw = fs::read(&library.path).expect("read database");
@@ -296,6 +594,8 @@ fn messages_without_their_conversation_get_a_new_one() {
     let (store, report) = library.salvage();
     assert_eq!(report.incomplete_tables, ["conversations"]);
     assert_eq!(report.messages, 400);
+    assert_eq!(report.missing_conversations, missing(20));
+    assert_eq!(report.missing_messages, NOTHING_MISSING);
     library.assert_history_complete(&store);
     assert_eq!(
         store.list_conversations().expect("list")[0].title,
@@ -309,6 +609,7 @@ fn unreadable_messages_count_as_lost_history() {
     library.overwrite_page(library.root_page("messages"));
     let (_store, report) = library.salvage();
     assert_eq!((report.conversations, report.messages), (20, 0));
+    assert_eq!(report.missing_messages, missing(400));
     assert!(report.history_lost());
 }
 
@@ -318,6 +619,7 @@ fn a_file_without_any_readable_table_yields_defaults_and_lost_history() {
     library.overwrite_page(1);
     let (store, report) = library.salvage();
     assert!(report.history_lost());
+    assert!(report.missing_messages.maybe_more);
     assert!(!store.list_presets().expect("presets").is_empty());
     assert!(!store.list_provider_configs().expect("providers").is_empty());
 }

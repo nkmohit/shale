@@ -38,6 +38,6 @@ pub use theme::{
     set_high_contrast_theme_global, shale_dark_tokens, shale_light_tokens, shale_strata_mark,
     tabular_mono_features,
 };
-pub use views::damaged_database::{DamagedDatabaseAction, DamagedDatabaseView};
+pub use views::damaged_database::{DamagedDatabaseAction, DamagedDatabaseView, DamagedHistory};
 pub use views::overlays::parse_highlighted_snippet;
 pub use views::{McpFormTransport, NewWindowCallback, ShaleRootView};

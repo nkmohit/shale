@@ -1,5 +1,5 @@
-//! Window that asks what to do when the chat history of a damaged database could
-//! not be recovered, and continues into the normal application if the user agrees.
+//! Window that asks what to do when not all of the chat history of a damaged
+//! database could be recovered, and continues into the normal application if the user agrees.
 
 use std::cell::RefCell;
 use std::path::PathBuf;
@@ -14,7 +14,7 @@ use shale_app::CliConfig;
 use shale_app::cli::{DamagedDatabaseError, open_store_accepting_history_loss};
 use shale_core::SecretStore;
 use shale_store::secrets::DeferredSecretStore;
-use shale_ui::{DamagedDatabaseAction, DamagedDatabaseView};
+use shale_ui::{DamagedDatabaseAction, DamagedDatabaseView, DamagedHistory};
 
 use crate::app_lifecycle::ShutdownCoordinator;
 use crate::window_bridge::with_app_id;
@@ -51,7 +51,7 @@ pub(crate) fn run(
         .with_assets(gpui_kit::assets::Assets)
         .run(move |cx| {
             init_ui(cx);
-            open_question_window(damaged.to_string(), pending, cx);
+            open_question_window(&damaged, pending, cx);
             cx.activate(true);
         });
     let started = shutdown.borrow_mut().take();
@@ -69,7 +69,13 @@ pub(crate) fn window_options(cx: &App) -> WindowOptions {
     })
 }
 
-fn open_question_window(message: String, pending: Rc<PendingStart>, cx: &mut App) {
+fn open_question_window(damaged: &DamagedDatabaseError, pending: Rc<PendingStart>, cx: &mut App) {
+    let message = damaged.to_string();
+    let history = if damaged.readable_part().is_some() {
+        DamagedHistory::PartlyReadable
+    } else {
+        DamagedHistory::Unreadable
+    };
     let app_started = Rc::clone(&pending.shutdown);
     cx.on_window_closed(move |cx, _window_id| {
         if cx.windows().is_empty() && app_started.borrow().is_none() {
@@ -91,7 +97,7 @@ fn open_question_window(message: String, pending: Rc<PendingStart>, cx: &mut App
             }
         });
         let quit: DamagedDatabaseAction = Rc::new(|_, _| exit_with_failure());
-        let view = cx.new(|_| DamagedDatabaseView::new(message, start, quit));
+        let view = cx.new(|_| DamagedDatabaseView::new(message, history, start, quit));
         *view_slot.borrow_mut() = Some(view.clone());
         // Closing the window ends the process, which must wait for file moves.
         let closing_view = view.clone();
@@ -130,7 +136,7 @@ fn start_without_history(
         let app = match started {
             Ok(app) => app,
             Err(err) => {
-                tracing::error!(error = %err, "could not start without the old history");
+                tracing::error!(error = %err, "could not start with a new database");
                 view.update(cx, |view, cx| view.show_failure(err.to_string(), cx));
                 return;
             }

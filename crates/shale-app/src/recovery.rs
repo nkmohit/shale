@@ -19,27 +19,27 @@ use std::time::SystemTime;
 use chrono::Utc;
 use serde_json::{Value, json};
 use shale_store::{
-    MemorySecretStore, SalvageReport, Store, StoreError, StoreResult, checkpoint_store_wal,
-    salvage_database,
+    MemorySecretStore, MissingRows, SalvageReport, Store, StoreError, StoreResult,
+    checkpoint_store_wal, salvage_database,
 };
 
 use crate::cli::{append_path_suffix, startup_notice_is_acknowledged};
 use exchange::{Exchange, ExchangeError, ExchangeOutcome, WorkDir};
 pub(crate) use startup_lock::{StartupLock, StartupLockError};
 
-/// What to do when none of the old chat history can be read.
+/// What to do when not every old conversation and message can be read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum HistoryLoss {
     /// Fail with [`DamagedDatabaseError`] and leave all files in place.
     AskFirst,
-    /// Continue with whatever else was recovered.
+    /// Continue with whatever was recovered.
     Accepted,
 }
 
-/// The database is damaged and none of its chat history could be recovered.
+/// The database is damaged and not all of its chat history could be recovered.
 ///
-/// Nothing was moved or changed. Continuing means starting without the history,
-/// which is the user's decision.
+/// Nothing was moved or changed. Continuing means starting without the missing
+/// part, which is the user's decision.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct DamagedDatabaseError {
     pub path: PathBuf,
@@ -48,6 +48,57 @@ pub struct DamagedDatabaseError {
     /// Set when there is no database at `path`, only the damaged original that an
     /// earlier recovery kept.
     pub kept_original: Option<PathBuf>,
+    /// What a recovery would keep. `None` if there was nothing to read.
+    pub salvage: Option<SalvageReport>,
+}
+
+impl DamagedDatabaseError {
+    /// The report, if a part of the chat history can be kept.
+    #[must_use]
+    pub fn readable_part(&self) -> Option<&SalvageReport> {
+        self.salvage
+            .as_ref()
+            .filter(|report| !report.history_lost())
+    }
+}
+
+/// Says how much of the chat history could not be read, or `None` if nothing is
+/// missing.
+fn describe_missing_history(report: &SalvageReport) -> Option<String> {
+    let describe = |missing: MissingRows, singular: &str, total: Option<u64>| {
+        let known = missing.known;
+        let plural = if known == 1 { "" } else { "s" };
+        match (known, missing.maybe_more, total) {
+            (0, false, _) => None,
+            (0, true, _) => Some(format!("an unknown number of {singular}s")),
+            (_, true, _) => Some(format!("at least {known} {singular}{plural}")),
+            (_, false, Some(total)) => Some(format!("{known} of {total} {singular}s")),
+            (_, false, None) => Some(format!("{known} {singular}{plural}")),
+        }
+    };
+    let messages = describe(
+        report.missing_messages,
+        "message",
+        Some(
+            report
+                .messages
+                .saturating_add(report.missing_messages.known),
+        ),
+    );
+    let conversations = describe(report.missing_conversations, "conversation title", None);
+    let missing: Vec<String> = messages.into_iter().chain(conversations).collect();
+    if missing.is_empty() {
+        return None;
+    }
+    let untitled = if report.missing_conversations.is_none() {
+        ""
+    } else {
+        " Messages without their conversation are kept under the title \"Recovered conversation\"."
+    };
+    Some(format!(
+        "Could not be read: {}.{untitled}",
+        missing.join(" and ")
+    ))
 }
 
 impl fmt::Display for DamagedDatabaseError {
@@ -60,6 +111,17 @@ impl fmt::Display for DamagedDatabaseError {
                 self.reason,
                 kept_original.display(),
                 self.path.display()
+            );
+        }
+        if let Some(report) = self.readable_part() {
+            return write!(
+                f,
+                "the database at `{path}` is damaged ({}). Shale can recover {} conversations and {} messages, but not everything. {} Nothing was moved or changed. If you continue, Shale starts with the recovered chats and keeps the damaged file in the same folder as `{path}.corrupt.<time>`. Otherwise restore a backup of this file, or launch with `--db <other-path>`",
+                self.reason,
+                report.conversations,
+                report.messages,
+                describe_missing_history(report).unwrap_or_default(),
+                path = self.path.display(),
             );
         }
         write!(
@@ -92,14 +154,23 @@ impl DbRecoveryNotice {
     /// Formats a user-facing notification message describing the recovery.
     #[must_use]
     pub fn notification_message(&self) -> String {
-        let incomplete = if self.salvage.incomplete_tables.is_empty() {
-            String::new()
-        } else {
-            format!(
+        let mut incomplete = describe_missing_history(&self.salvage)
+            .map(|missing| format!(" {missing}"))
+            .unwrap_or_default();
+        // The history is described above.
+        let other_tables: Vec<&str> = self
+            .salvage
+            .incomplete_tables
+            .iter()
+            .copied()
+            .filter(|table| !["conversations", "messages"].contains(table))
+            .collect();
+        if !other_tables.is_empty() {
+            incomplete.push_str(&format!(
                 " Some data could not be read from: {}.",
-                self.salvage.incomplete_tables.join(", ").replace('_', " ")
-            )
-        };
+                other_tables.join(", ").replace('_', " ")
+            ));
+        }
         format!(
             "The database at {} was damaged ({}). Shale recovered {} conversations and {} messages into a new database.{incomplete} The damaged file was quarantined to {}. This report is also in {}.",
             self.original_path.display(),
@@ -124,6 +195,7 @@ impl DbRecoveryNotice {
              Damaged original: {}\n\
              Recovered conversations: {}\n\
              Recovered messages: {}\n\
+             Missing history: {}\n\
              Tables from which rows may be missing: {incomplete}\n",
             Utc::now().format("%Y-%m-%d %H:%M:%S UTC"),
             self.original_path.display(),
@@ -131,6 +203,7 @@ impl DbRecoveryNotice {
             self.quarantine_path.display(),
             self.salvage.conversations,
             self.salvage.messages,
+            describe_missing_history(&self.salvage).unwrap_or_else(|| "none".to_owned()),
         )
     }
 }
@@ -244,6 +317,7 @@ pub(crate) fn refuse_to_hide_kept_original(db_path: &Path) -> anyhow::Result<()>
             path: db_path.to_path_buf(),
             reason: reason.to_owned(),
             kept_original: Some(kept_original),
+            salvage: None,
         }
         .into()),
         None => Ok(()),
@@ -311,11 +385,12 @@ pub(crate) fn recover_damaged_database(
     let work_dir = WorkDir::create(db_path).map_err(|err| not_recovered(&err))?;
     let salvaged = salvage_database(db_path, &work_dir.path).map_err(|err| not_recovered(&err))?;
     debug_assert_eq!(salvaged.path, work_dir.recovered_file());
-    if salvaged.report.history_lost() && history_loss == HistoryLoss::AskFirst {
+    if !salvaged.report.history_complete() && history_loss == HistoryLoss::AskFirst {
         return Err(DamagedDatabaseError {
             path: db_path.to_path_buf(),
             reason: reason.to_owned(),
             kept_original: None,
+            salvage: Some(salvaged.report),
         }
         .into());
     }

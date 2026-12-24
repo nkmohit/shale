@@ -5,13 +5,18 @@
 //! directory first, reads that copy, and writes the rows to a new database.
 //!
 //! Tables are read in rowid order without indexes, so a damaged index costs
-//! nothing, and a damaged table page costs only the rows stored on it.
+//! nothing. Around a damaged place, the rowids in between are tried and then
+//! looked up through the indexes, so that it costs only the rows stored on it.
+//! The indexes and the stored message counts also tell how many rows are missing.
 
-use std::collections::HashMap;
+mod reader;
+
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use rusqlite::config::DbConfig;
+use rusqlite::types::ValueRef;
 use rusqlite::{Connection, ErrorCode, Row, Statement, Transaction, params, params_from_iter};
 
 use crate::db::{
@@ -20,8 +25,10 @@ use crate::db::{
 };
 use crate::error::{StoreError, StoreResult};
 use crate::integrity::{checkpoint_store_wal, quick_check_store};
+use crate::migrations::latest_version;
 use crate::repo::{ROW_CHECKS, RowCheck};
 use crate::secrets::MemorySecretStore;
+use reader::{TableReader, key_bytes, read_key_index, read_other_rowids};
 
 /// Title given to a conversation whose messages survived but whose own row did not.
 const RECOVERED_CONVERSATION_TITLE: &str = "Recovered conversation";
@@ -33,27 +40,57 @@ const SEEDED_TABLES: [(&str, &str); 3] = [
     ("prompt_templates", SEED_PROMPT_TEMPLATES_FLAG),
 ];
 
+/// Rows of the damaged database that are not in the new one.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MissingRows {
+    /// Rows that certainly existed and could not be read.
+    pub known: u64,
+    /// Nothing readable says how many rows there were, so more may be missing.
+    pub maybe_more: bool,
+}
+
+impl MissingRows {
+    const UNKNOWN: Self = Self {
+        known: 0,
+        maybe_more: true,
+    };
+
+    /// Whether every row is known to have been read.
+    #[must_use]
+    pub const fn is_none(self) -> bool {
+        self.known == 0 && !self.maybe_more
+    }
+}
+
 /// What [`salvage_database`] managed to read.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct SalvageReport {
-    /// Conversations in the new database.
+    /// Conversations in the new database, including those that were created for
+    /// messages without one.
     pub conversations: u64,
     /// Messages in the new database.
     pub messages: u64,
+    pub missing_conversations: MissingRows,
+    pub missing_messages: MissingRows,
     /// Tables from which at least some rows may be missing.
     pub incomplete_tables: Vec<&'static str>,
 }
 
 impl SalvageReport {
+    /// Whether every conversation and every message could be read.
+    #[must_use]
+    pub const fn history_complete(&self) -> bool {
+        self.missing_conversations.is_none() && self.missing_messages.is_none()
+    }
+
     /// Returns `true` when the chat history was damaged and none of its
     /// conversations, or none of its messages, could be read.
     ///
     /// A history that was read completely and is simply empty is not lost.
     #[must_use]
-    pub fn history_lost(&self) -> bool {
-        let incomplete = |table| self.incomplete_tables.contains(&table);
-        (self.conversations == 0 && incomplete("conversations"))
-            || (self.messages == 0 && incomplete("messages"))
+    pub const fn history_lost(&self) -> bool {
+        (self.conversations == 0 && !self.missing_conversations.is_none())
+            || (self.messages == 0 && !self.missing_messages.is_none())
     }
 
     fn mark_incomplete(&mut self, table: &'static str) {
@@ -81,7 +118,7 @@ pub struct SalvagedDatabase {
 /// # Errors
 ///
 /// Fails when the damaged files cannot be copied, when reading the copy fails for
-/// a reason other than damage, or when the new database cannot be written, for
+/// a reason other than damage, when a newer Shale wrote the database, or when the new database cannot be written, for
 /// example on a full disk. This needs free space for about three times the size of
 /// the database: the copy, the new database, and its WAL.
 pub fn salvage_database(damaged: &Path, work_dir: &Path) -> StoreResult<SalvagedDatabase> {
@@ -93,6 +130,7 @@ pub fn salvage_database(damaged: &Path, work_dir: &Path) -> StoreResult<Salvaged
     // and detect malformed cells before their contents are used. SQLite reports
     // damage in the first page here; the table reads below then fail as well.
     readable(source.execute_batch("PRAGMA writable_schema = ON; PRAGMA cell_size_check = ON;"))?;
+    refuse_newer_schema(&source)?;
 
     let path = work_dir.join("salvaged.db");
     let store = Store::open(&path, Arc::new(MemorySecretStore::new()))?;
@@ -132,15 +170,39 @@ fn copy_database_files(from: &Path, to: &Path) -> StoreResult<()> {
     Ok(())
 }
 
+/// Fails if a newer Shale wrote the database. This version would leave out the
+/// tables and columns that it does not know, without being able to say so.
+fn refuse_newer_schema(source: &Connection) -> StoreResult<()> {
+    let version: Option<i64> = readable(source.query_row(
+        "SELECT MAX(version) FROM schema_migrations",
+        [],
+        |r| r.get(0),
+    ))?
+    .flatten();
+    match version {
+        Some(found) if found > latest_version() => Err(StoreError::SchemaTooNew {
+            found,
+            supported: latest_version(),
+        }),
+        _ => Ok(()),
+    }
+}
+
 /// Writes the fixed first 16 bytes of every SQLite file back into the copy, since
 /// SQLite reads nothing from a file without them. This changes no healthy file.
+///
+/// An empty copy is extended by one page instead, because SQLite deletes the WAL
+/// next to an empty file, although it can hold the whole database.
 fn restore_signature(copy: &Path) -> StoreResult<()> {
     use std::io::Write as _;
 
     const DATABASE_HEADER_LEN: u64 = 100;
+    const EMPTY_PAGE_LEN: u64 = 4096;
     let mut file = std::fs::OpenOptions::new().write(true).open(copy)?;
-    if file.metadata()?.len() >= DATABASE_HEADER_LEN {
-        file.write_all(b"SQLite format 3\0")?;
+    match file.metadata()?.len() {
+        0 => file.set_len(EMPTY_PAGE_LEN)?,
+        DATABASE_HEADER_LEN.. => file.write_all(b"SQLite format 3\0")?,
+        _ => {}
     }
     Ok(())
 }
@@ -204,16 +266,38 @@ fn copy_and_repair(source: &Connection, dest: &Transaction<'_>) -> StoreResult<S
 
     let mut tables_without_rows = Vec::new();
     let mut messages_predate_v6 = false;
+    let mut chats_store_message_count = false;
     for check in ROW_CHECKS {
         let table = check.table;
         let source_columns = readable(table_columns(source, table))?.unwrap_or_default();
         // A table that a later migration adds is legitimately absent from an
         // older database, but only an intact schema can prove that.
         let predates_table = schema_intact && source_columns.is_empty() && !is_initial_table(table);
-        let copied_everything = predates_table
-            || (!source_columns.is_empty() && copy_table(source, dest, table, &source_columns)?);
-        let dropped = drop_undecodable_rows(dest, check)?;
-        if !copied_everything || dropped {
+        let mut missing = if predates_table {
+            MissingRows::default()
+        } else if source_columns.is_empty() {
+            MissingRows::UNKNOWN
+        } else {
+            copy_table(source, dest, table, &source_columns)?
+        };
+        let copied_everything = missing.is_none();
+        missing.known += drop_undecodable_rows(dest, check)?;
+        match table {
+            "conversations" => {
+                report.missing_conversations = missing;
+                chats_store_message_count = source_columns.iter().any(|c| c == "message_count");
+            }
+            "messages" => {
+                missing = compare_with_message_counts(
+                    dest,
+                    missing,
+                    chats_store_message_count && report.missing_conversations.is_none(),
+                )?;
+                report.missing_messages = missing;
+            }
+            _ => {}
+        }
+        if !missing.is_none() {
             report.mark_incomplete(table);
         }
         if (predates_table || !copied_everything) && count_rows(dest, table)? == 0 {
@@ -287,17 +371,107 @@ fn count_rows(conn: &Connection, table: &str) -> StoreResult<u64> {
     Ok(count.unsigned_abs())
 }
 
-/// Copies the readable rows of `table`. Returns `false` when some were skipped.
+/// Compares the copied messages with the number that each conversation stores.
+///
+/// This also finds messages that disappeared without a read error. `counts_all`
+/// says that every conversation was read and stores a number, so that the numbers
+/// cover all messages.
+fn compare_with_message_counts(
+    dest: &Transaction<'_>,
+    missing: MissingRows,
+    counts_all: bool,
+) -> StoreResult<MissingRows> {
+    // `TOTAL` cannot overflow if a damaged number is huge.
+    let short: i64 = dest.query_row(
+        "SELECT CAST(TOTAL(MAX(0, c.message_count - (
+             SELECT COUNT(*) FROM messages m WHERE m.conversation_id = c.id
+         ))) AS INTEGER) FROM conversations c",
+        [],
+        |r| r.get(0),
+    )?;
+    let short = short.unsigned_abs();
+    Ok(if counts_all && missing.maybe_more {
+        MissingRows {
+            known: short,
+            maybe_more: false,
+        }
+    } else {
+        MissingRows {
+            known: missing.known.max(short),
+            ..missing
+        }
+    })
+}
+
+/// Writes rows to the new database and remembers which ones it has.
+struct RowCopier<'a> {
+    insert: Statement<'a>,
+    /// Position of the unique text column among the copied columns.
+    key_position: usize,
+    /// Position of the column that is the rowid itself, if the table has one.
+    rowid_position: Option<usize>,
+    /// Rowid of each key according to the index, which can be right where the
+    /// table is damaged.
+    indexed_rowids: &'a BTreeMap<Vec<u8>, i64>,
+    keys: HashSet<Vec<u8>>,
+    last_key: Vec<u8>,
+    /// Rows that were read but do not fit into the table.
+    rejected: u64,
+}
+
+impl RowCopier<'_> {
+    /// Copies a row with the rowid in column 0, unless its key was copied before.
+    fn copy(&mut self, row: &Row<'_>) -> StoreResult<()> {
+        // A new rowid could not be assigned behind a damaged one near the limit.
+        const HIGHEST_PLAUSIBLE_ROWID: i64 = 1 << 48;
+
+        let key = key_bytes(row.get_ref(self.key_position + 1)?);
+        self.last_key.clone_from(&key);
+        if self.keys.contains(&key) {
+            return Ok(());
+        }
+        let column_count = self.insert.parameter_count();
+        let mut values = (1..=column_count)
+            .map(|index| row.get_ref(index))
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        if let Some(position) = self.rowid_position {
+            let stored = row.get(0)?;
+            let rowid = self.indexed_rowids.get(&key).copied().unwrap_or(stored);
+            values[position] = if (1..HIGHEST_PLAUSIBLE_ROWID).contains(&rowid) {
+                ValueRef::Integer(rowid)
+            } else {
+                ValueRef::Null
+            };
+        }
+        let mut inserted = self.insert.execute(params_from_iter(&values))? > 0;
+        if !inserted && let Some(position) = self.rowid_position {
+            // Another row has this rowid, because one of the two is damaged.
+            values[position] = ValueRef::Null;
+            inserted = self.insert.execute(params_from_iter(&values))? > 0;
+        }
+        if !inserted {
+            self.rejected += 1;
+        }
+        self.keys.insert(key);
+        Ok(())
+    }
+}
+
+/// Copies the readable rows of `table` and returns how many are missing.
 fn copy_table(
     source: &Connection,
     dest: &Transaction<'_>,
     table: &str,
     source_columns: &[String],
-) -> StoreResult<bool> {
+) -> StoreResult<MissingRows> {
     let columns: Vec<String> = table_columns(dest, table)?
         .into_iter()
         .filter(|column| source_columns.contains(column))
         .collect();
+    let key = if table == "app_settings" { "key" } else { "id" };
+    let Some(key_position) = columns.iter().position(|column| column == key) else {
+        return Ok(MissingRows::UNKNOWN);
+    };
     let column_list = columns.join(", ");
     let placeholders = vec!["?"; columns.len()].join(", ");
     // The new database already has its own settings; the user's values win.
@@ -306,125 +480,63 @@ fn copy_table(
     } else {
         "IGNORE"
     };
-    let mut insert = dest.prepare(&format!(
-        "INSERT OR {on_conflict} INTO {table} ({column_list}) VALUES ({placeholders})"
-    ))?;
-
-    // `NOT INDEXED` keeps damaged indexes out of the query plan.
-    let Some(mut select) = readable(source.prepare(&format!(
-        "SELECT rowid, {column_list} FROM {table} NOT INDEXED WHERE rowid >= ?1 ORDER BY rowid"
-    )))?
-    else {
-        return Ok(false);
+    let Some(mut reader) = TableReader::new(source, table, &column_list)? else {
+        return Ok(MissingRows::UNKNOWN);
     };
-    let mut all_inserted = true;
-    let all_read = for_each_readable_row(&mut select, |row| {
-        let values = (1..=columns.len())
-            .map(|index| row.get_ref(index))
-            .collect::<rusqlite::Result<Vec<_>>>()?;
-        all_inserted &= insert.execute(params_from_iter(values))? > 0;
-        Ok(())
-    })?;
-    Ok(all_read && all_inserted)
-}
+    let key_index = read_key_index(source, table, key)?;
+    let mut copier = RowCopier {
+        insert: dest.prepare(&format!(
+            "INSERT OR {on_conflict} INTO {table} ({column_list}) VALUES ({placeholders})"
+        ))?,
+        key_position,
+        rowid_position: columns.iter().position(|column| column == "seq"),
+        indexed_rowids: &key_index.rowids,
+        keys: HashSet::new(),
+        last_key: Vec::new(),
+        rejected: 0,
+    };
 
-/// Calls `on_row` for each readable row, stepping over damaged parts of the table.
-///
-/// `select` must take the first rowid as its parameter and return rows in rowid
-/// order with the rowid in column 0. Returns `false` when anything was skipped.
-/// Errors that are not caused by damage, and errors from `on_row`, are returned.
-fn for_each_readable_row(
-    select: &mut Statement<'_>,
-    mut on_row: impl FnMut(&Row<'_>) -> StoreResult<()>,
-) -> StoreResult<bool> {
-    let mut complete = true;
-    let mut from = i64::MIN;
-    loop {
-        let mut last_read = None;
-        {
-            let mut rows = select.query([from])?;
-            loop {
-                let Some(next) = readable(rows.next())? else {
-                    break;
-                };
-                let Some(row) = next else {
-                    return Ok(complete);
-                };
-                // Damaged tree links can lead back to rows that were already read.
-                let rowid = match row.get::<_, i64>(0) {
-                    Ok(rowid) if rowid >= from && last_read.is_none_or(|last| rowid > last) => {
-                        rowid
-                    }
-                    _ => break,
-                };
-                on_row(row)?;
-                last_read = Some(rowid);
+    let highest_rowid = key_index.rowids.values().max().copied();
+    reader.read_all(highest_rowid.filter(|_| key_index.undamaged), &mut |row| {
+        copier.copy(row)
+    })?;
+
+    let mut missing = BTreeSet::new();
+    for (key, &rowid) in &key_index.rowids {
+        if copier.keys.contains(key) {
+            continue;
+        }
+        let found = reader.read_one(rowid, &mut |row| copier.copy(row))?;
+        // A row with another key means that the index entry is damaged, unless that
+        // key has an entry of its own.
+        let entry_is_damaged = found && !key_index.rowids.contains_key(&copier.last_key);
+        if !copier.keys.contains(key) && !entry_is_damaged {
+            missing.insert(rowid);
+        }
+    }
+
+    let mut all_known = key_index.undamaged && key_index.rowids.len() >= copier.keys.len();
+    if !all_known {
+        let others = read_other_rowids(source, table, key)?;
+        for rowid in others.rowids {
+            if !reader.has_read(rowid) && !reader.read_one(rowid, &mut |row| copier.copy(row))? {
+                missing.insert(rowid);
             }
         }
-        complete = false;
-        // SQLite assigns positive rowids, so skipping can start at zero.
-        let unreadable = match last_read {
-            Some(i64::MAX) => return Ok(false),
-            Some(rowid) => rowid + 1,
-            None => from.max(0),
-        };
-        match first_readable_after(select, unreadable)? {
-            Some(rowid) => from = rowid,
-            None => return Ok(false),
-        }
+        all_known = reader.is_undamaged()
+            || others
+                .undamaged_len
+                .is_some_and(|len| len >= copier.keys.len());
     }
+    Ok(MissingRows {
+        known: missing.len() as u64 + copier.rejected,
+        maybe_more: !all_known,
+    })
 }
 
-/// Number of rowids after a damaged one that are tried one by one.
-const ROWIDS_TRIED_IN_TURN: i64 = 4096;
-
-/// Finds the end of the damaged region that starts at rowid `unreadable`.
-///
-/// Tries the next [`ROWIDS_TRIED_IN_TURN`] rowids in turn, so that readable rows
-/// between two damaged pages are found. Only in a larger region does it probe at
-/// doubling distances and then narrow the last gap down, which can miss some.
-/// Returns `None` when nothing after `unreadable` is readable.
-fn first_readable_after(select: &mut Statement<'_>, unreadable: i64) -> StoreResult<Option<i64>> {
-    let mut is_readable = |rowid: i64| -> StoreResult<bool> {
-        let mut rows = select.query([rowid])?;
-        Ok(readable(rows.next().map(drop))?.is_some())
-    };
-    let mut damaged = unreadable;
-    for _ in 0..ROWIDS_TRIED_IN_TURN {
-        let Some(next) = damaged.checked_add(1) else {
-            return Ok(None);
-        };
-        if is_readable(next)? {
-            return Ok(Some(next));
-        }
-        damaged = next;
-    }
-    let start = damaged;
-    let mut distance = 1_i64;
-    let mut found = loop {
-        let probe = start.saturating_add(distance);
-        if is_readable(probe)? {
-            break probe;
-        }
-        if probe == i64::MAX {
-            return Ok(None);
-        }
-        damaged = probe;
-        distance = distance.saturating_mul(2);
-    };
-    while found - damaged > 1 {
-        let middle = damaged + (found - damaged) / 2;
-        if is_readable(middle)? {
-            found = middle;
-        } else {
-            damaged = middle;
-        }
-    }
-    Ok(Some(found))
-}
-
-/// Deletes rows whose contents were damaged without SQLite noticing.
-fn drop_undecodable_rows(dest: &Transaction<'_>, check: &RowCheck) -> StoreResult<bool> {
+/// Deletes rows whose contents were damaged without SQLite noticing, and returns
+/// their number.
+fn drop_undecodable_rows(dest: &Transaction<'_>, check: &RowCheck) -> StoreResult<u64> {
     let RowCheck {
         table,
         columns,
@@ -443,7 +555,7 @@ fn drop_undecodable_rows(dest: &Transaction<'_>, check: &RowCheck) -> StoreResul
     for rowid in &undecodable {
         dest.execute(&format!("DELETE FROM {table} WHERE rowid = ?1"), [rowid])?;
     }
-    Ok(!undecodable.is_empty())
+    Ok(undecodable.len() as u64)
 }
 
 /// Restores references between folders, conversations, and messages.

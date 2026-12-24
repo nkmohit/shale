@@ -115,6 +115,38 @@ fn a_damaged_settings_index_keeps_every_conversation() {
     assert!(reopened.recovery_notice.is_none());
 }
 
+#[test]
+fn a_partly_readable_history_is_replaced_only_after_consent() {
+    let (dir, path) = damaged_library(&[SETTINGS_INDEX]);
+    rusqlite::Connection::open(&path)
+        .and_then(|conn| conn.execute("UPDATE messages SET role = 'garbage' WHERE seq = 1", []))
+        .expect("damage one message");
+    let damaged = fs::read(&path).expect("read database");
+
+    let err = open_store_with_recovery(&path, secrets())
+        .err()
+        .expect("the user must be asked")
+        .downcast::<DamagedDatabaseError>()
+        .expect("typed error");
+    let report = err.readable_part().expect("most of it is readable");
+    assert_eq!((report.conversations, report.messages), (20, 399));
+    let question = err.to_string();
+    assert!(question.contains("1 of 400 messages"), "{question}");
+    assert!(question.contains(&path.display().to_string()), "{question}");
+    let unchanged = files(dir.path());
+    assert_files_contain(&unchanged, "shale.db", &damaged);
+    assert!(unchanged.keys().all(|name| !name.contains(".corrupt.")));
+
+    let opened = open_store_accepting_history_loss(&path, secrets()).expect("continue");
+    let notice = opened.recovery_notice.expect("the user is told");
+    let message = notice.notification_message();
+    assert!(message.contains("1 of 400 messages"), "{message}");
+    let report = fs::read_to_string(&notice.report_path).expect("report");
+    assert!(report.contains("1 of 400 messages"), "{report}");
+    assert_eq!(opened.store.list_conversations().expect("list").len(), 20);
+    assert!(fs::read(&notice.quarantine_path).expect("read quarantined file") == damaged);
+}
+
 fn files_are_left_over(dir: &Path) -> bool {
     fs::read_dir(dir)
         .expect("list")

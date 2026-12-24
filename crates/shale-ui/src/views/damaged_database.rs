@@ -1,5 +1,5 @@
-//! Standalone window content that asks before Shale starts without the chat
-//! history of a damaged database.
+//! Standalone window content that asks before Shale starts without all of the
+//! chat history of a damaged database.
 
 use std::rc::Rc;
 
@@ -17,9 +17,46 @@ use crate::theme::ShalePalette;
 /// Handler for a button in [`DamagedDatabaseView`]. The view does no I/O itself.
 pub type DamagedDatabaseAction = Rc<dyn Fn(&mut Window, &mut App)>;
 
-/// Explains that the chat history is unreadable and offers to start without it.
+/// How much of the chat history Shale can keep if the user agrees to continue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DamagedHistory {
+    Unreadable,
+    PartlyReadable,
+}
+
+impl DamagedHistory {
+    const fn title(self) -> &'static str {
+        match self {
+            Self::Unreadable => "Shale cannot read your chat history",
+            Self::PartlyReadable => "Shale cannot read all of your chat history",
+        }
+    }
+
+    const fn hint(self) -> &'static str {
+        match self {
+            Self::Unreadable => {
+                "You can quit and restore a backup, or start without this history. \
+                 The damaged files are kept in the same folder either way."
+            }
+            Self::PartlyReadable => {
+                "You can quit and restore a backup, or continue with the recovered chats. \
+                 The damaged files are kept in the same folder either way."
+            }
+        }
+    }
+
+    const fn start_label(self) -> &'static str {
+        match self {
+            Self::Unreadable => "Start without history",
+            Self::PartlyReadable => "Continue with recovered chats",
+        }
+    }
+}
+
+/// Explains what cannot be read and offers to start without it.
 pub struct DamagedDatabaseView {
     message: SharedString,
+    history: DamagedHistory,
     working: bool,
     on_start_without_history: DamagedDatabaseAction,
     on_quit: DamagedDatabaseAction,
@@ -29,11 +66,13 @@ impl DamagedDatabaseView {
     #[must_use]
     pub fn new(
         message: impl Into<SharedString>,
+        history: DamagedHistory,
         on_start_without_history: DamagedDatabaseAction,
         on_quit: DamagedDatabaseAction,
     ) -> Self {
         Self {
             message: message.into(),
+            history,
             working: false,
             on_start_without_history,
             on_quit,
@@ -75,7 +114,7 @@ impl Render for DamagedDatabaseView {
                         div()
                             .text_size(px(16.))
                             .font_weight(FontWeight::SEMIBOLD)
-                            .child("Shale cannot read your chat history"),
+                            .child(self.history.title()),
                     ),
             )
             .child(
@@ -93,10 +132,11 @@ impl Render for DamagedDatabaseView {
                                 .aria_label(self.message.clone())
                                 .child(self.message.clone()),
                         )
-                        .child(div().text_color(p.muted_foreground).child(
-                            "You can quit and restore a backup, or start without this history. \
-                             The damaged files are kept in the same folder either way.",
-                        )),
+                        .child(
+                            div()
+                                .text_color(p.muted_foreground)
+                                .child(self.history.hint()),
+                        ),
                 ),
             )
             .child(
@@ -105,7 +145,7 @@ impl Render for DamagedDatabaseView {
                     .justify_end()
                     .child(
                         Button::new("damaged-database-start")
-                            .label("Start without history")
+                            .label(self.history.start_label())
                             .disabled(self.working)
                             .on_click(cx.listener(|this, _, window, cx| {
                                 this.working = true;

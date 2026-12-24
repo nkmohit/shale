@@ -11,6 +11,7 @@
 
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
+use std::time::UNIX_EPOCH;
 
 use chrono::Utc;
 use serde_json::{Value, json};
@@ -40,6 +41,30 @@ pub(super) struct Exchange {
     stamp: String,
     /// Suffixes of the files that exist and have to move, in order.
     suffixes: Vec<&'static str>,
+    /// Tells the damaged main file from a backup that somebody puts in its place.
+    main_file: MainFileId,
+}
+
+/// Size and modification time of the main file, which a rename does not change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct MainFileId {
+    len: u64,
+    /// Nanoseconds since 1970 as text, because JSON numbers are not that precise.
+    modified: String,
+}
+
+impl MainFileId {
+    fn read(path: &Path) -> io::Result<Self> {
+        let meta = std::fs::symlink_metadata(path)?;
+        let modified = match meta.modified()?.duration_since(UNIX_EPOCH) {
+            Ok(after) => after.as_nanos().to_string(),
+            Err(before) => format!("-{}", before.duration().as_nanos()),
+        };
+        Ok(Self {
+            len: meta.len(),
+            modified,
+        })
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -97,6 +122,7 @@ impl Exchange {
             }
         }
 
+        let main_file = MainFileId::read(db_path)?;
         let time = Utc::now().format("%Y%m%dT%H%M%SZ").to_string();
         let mut stamp = time.clone();
         let mut counter: u32 = 1;
@@ -105,6 +131,7 @@ impl Exchange {
                 db_path: db_path.to_path_buf(),
                 stamp: stamp.clone(),
                 suffixes: suffixes.clone(),
+                main_file: main_file.clone(),
             };
             let mut taken = is_present(&exchange.report_path())?;
             for suffix in DATABASE_FILE_SUFFIXES {
@@ -246,6 +273,16 @@ impl Exchange {
             return Err(missing(&recovered_file(&self.db_path)));
         }
 
+        if main_in_place && MainFileId::read(&self.db_path)? != self.main_file {
+            return Err(io::Error::new(
+                io::ErrorKind::AlreadyExists,
+                format!(
+                    "`{}` was changed or replaced, so the other files of the damaged database do not belong to it",
+                    self.db_path.display()
+                ),
+            ));
+        }
+
         let mut moves_back = Vec::new();
         // The main file first, for the reason given at `DATABASE_FILE_SUFFIXES`.
         for suffix in self.suffixes.iter().rev() {
@@ -286,6 +323,7 @@ impl Exchange {
             "version": MARKER_VERSION,
             "stamp": self.stamp,
             "files": self.suffixes,
+            "main_file": { "len": self.main_file.len, "modified": self.main_file.modified },
         });
         // Written elsewhere first, so that a marker is never incomplete.
         let draft = work_dir.path.join("marker");
@@ -303,11 +341,12 @@ impl Exchange {
         }
         let content = std::fs::read(&marker)?;
         parse_marker(&content)
-            .map(|(stamp, suffixes)| {
+            .map(|(stamp, suffixes, main_file)| {
                 Some(Self {
                     db_path: db_path.to_path_buf(),
                     stamp,
                     suffixes,
+                    main_file,
                 })
             })
             .ok_or_else(|| {
@@ -319,7 +358,7 @@ impl Exchange {
     }
 }
 
-fn parse_marker(content: &[u8]) -> Option<(String, Vec<&'static str>)> {
+fn parse_marker(content: &[u8]) -> Option<(String, Vec<&'static str>, MainFileId)> {
     let marker: Value = serde_json::from_slice(content).ok()?;
     let stamp = marker["stamp"].as_str()?;
     // The stamp becomes part of file names.
@@ -336,7 +375,12 @@ fn parse_marker(content: &[u8]) -> Option<(String, Vec<&'static str>)> {
         .into_iter()
         .filter(|suffix| listed.contains(suffix))
         .collect();
-    (suffixes.len() == listed.len() && suffixes.contains(&"")).then(|| (stamp.to_owned(), suffixes))
+    let main_file = MainFileId {
+        len: marker["main_file"]["len"].as_u64()?,
+        modified: marker["main_file"]["modified"].as_str()?.to_owned(),
+    };
+    (suffixes.len() == listed.len() && suffixes.contains(&""))
+        .then(|| (stamp.to_owned(), suffixes, main_file))
 }
 
 /// Finishes or undoes an exchange that a crash interrupted.

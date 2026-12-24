@@ -258,8 +258,8 @@ pub(crate) fn append_path_suffix(path: &Path, suffix: &str) -> PathBuf {
 /// - On an invalid header or genuine on-disk corruption (`SQLITE_CORRUPT`,
 ///   `SQLITE_NOTADB`), copies every readable row into a new database, moves the
 ///   damaged files aside, and reports both in a [`DbRecoveryNotice`].
-/// - Fails with [`DamagedDatabaseError`], changing nothing, when no history could
-///   be read, or when the database is missing but a damaged original from an
+/// - Fails with [`DamagedDatabaseError`], changing nothing, when a conversation or
+///   message could not be read or may be missing, or when the database is missing but a damaged original from an
 ///   earlier recovery is next to it. Ask the user before calling
 ///   [`open_store_accepting_history_loss`].
 /// - Does all of this under a lock, and first repairs a recovery that a crash
@@ -279,8 +279,8 @@ pub fn open_store_with_recovery(
     )
 }
 
-/// Like [`open_store_with_recovery`], but starts without the old history when it
-/// is unreadable. The damaged files are still kept.
+/// Like [`open_store_with_recovery`], but starts without the part of the old
+/// history that is unreadable. The damaged files are still kept.
 ///
 /// Only call this after the user agreed to it.
 pub fn open_store_accepting_history_loss(
