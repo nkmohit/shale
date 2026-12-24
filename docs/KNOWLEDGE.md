@@ -227,7 +227,7 @@ Migrations V2 (`local_knowledge_base`), V7 (`knowledge_semantic_embeddings`), an
 ## Security & Privacy Guarantees
 
 - **100% offline by default**: With semantic embeddings disabled (the default), files are read locally, hashed, chunked, vectorized, and stored inside your local `shale.db` with zero network requests. When you explicitly enable an embedding endpoint, prefer a local loopback Ollama or LM Studio server to keep all chunk text on-machine; all embedding HTTP calls enforce Shale's connect-time DNS pinning, SSRF blocking, and redirect-disabled hardened client.
-- **Selective prompt disclosure**: Only the top-`K` retrieved excerpts you attach to a turn are sent to the active LLM provider (and stay 100% on-machine when paired with local Ollama or LM Studio models).
+- **Selective prompt disclosure**: Only the top-`K` retrieved excerpts you attach to a turn are sent to the active LLM provider. With a local Ollama or LM Studio model, they stay on your computer as long as the model has no tools that go online. If [web search](WEB_SEARCH.md#what-leaves-your-computer) is on or an MCP server is connected, the model can put excerpt text into a search query, an address, or a tool call. Each call waits for your approval unless you granted `Always allow`.
 - **Root containment & secret avoidance**: Symlinks are never followed, dotfiles/dotdirs (such as `.env` and `.git`) are skipped automatically, binary files (NUL bytes) and files over `2 MiB` are ignored, pre-indexing secret redaction runs before chunking or embedding, and all SQL queries are parameterized with sanitized FTS5 expressions to prevent query injection or FTS5 syntax errors.
 
 ---
