@@ -8,6 +8,7 @@ use shale_core::{
     SpendScope, SpendStatus, TokenUsage, estimate_cost_for_model_at,
 };
 
+use super::resume::TurnProgress;
 use super::scheduler::{
     BackgroundTaskCancel, BackgroundTaskGuard, BackgroundTaskKey, TrackedBackgroundTask,
 };
@@ -53,6 +54,21 @@ pub(super) async fn handle_update_monthly_budget(
         prefs.confirm_over_budget_send = confirm;
     }
     handle_save_preferences(state, prefs).await;
+}
+
+/// Usage in `total` that is not part of `earlier`.
+fn usage_added(total: TokenUsage, earlier: TokenUsage) -> TokenUsage {
+    TokenUsage {
+        input_tokens: total.input_tokens.saturating_sub(earlier.input_tokens),
+        output_tokens: total.output_tokens.saturating_sub(earlier.output_tokens),
+        reasoning_tokens: total
+            .reasoning_tokens
+            .saturating_sub(earlier.reasoning_tokens),
+        cached_tokens: total.cached_tokens.saturating_sub(earlier.cached_tokens),
+        cache_creation_tokens: total
+            .cache_creation_tokens
+            .saturating_sub(earlier.cache_creation_tokens),
+    }
 }
 
 impl EngineState {
@@ -370,44 +386,64 @@ impl EngineState {
     /// Incrementally records a completed/cancelled/errored assistant message's
     /// usage if present, doing zero work when `usage` is `None`.
     ///
-    /// `already_recorded` is the usage counted for the same message before a
-    /// **Continue** extended it. That entry is replaced, so the cached summary
-    /// matches a fresh scan of the `messages` table (one request per message).
+    /// For a run that continued an existing reply, only the usage it added is new.
     pub(super) async fn record_message_cost(
         self: &Arc<Self>,
         message: &Message,
-        already_recorded: Option<TokenUsage>,
+        progress: &TurnProgress,
     ) {
-        if let (Some(earlier), Some(provider_kind), Some(model_id)) = (
-            already_recorded,
-            message.provider_id,
-            message.model_id.as_deref(),
-        ) {
-            if message.usage == Some(earlier) {
-                return;
-            }
-            self.replace_cached_cost_entry(message, provider_kind, model_id, earlier)
-                .await;
-            return;
-        }
-        if let (Some(usage), Some(provider_kind), Some(model_id)) = (
+        let (Some(usage), Some(provider_kind), Some(model_id)) = (
             message.usage,
             message.provider_id,
             message.model_id.as_deref(),
-        ) {
-            self.record_incremental_cost(provider_kind, model_id, usage, None, message.created_at)
+        ) else {
+            return;
+        };
+        let requested_at = if progress.is_resumed() {
+            Utc::now()
+        } else {
+            message.created_at
+        };
+        match progress.earlier_usage() {
+            Some(earlier) if earlier == usage => {}
+            Some(earlier) => {
+                self.record_continued_cost(
+                    message,
+                    provider_kind,
+                    model_id,
+                    earlier,
+                    usage,
+                    requested_at,
+                )
                 .await;
+            }
+            None => {
+                self.record_incremental_cost(provider_kind, model_id, usage, None, requested_at)
+                    .await;
+            }
         }
     }
 
-    /// Swaps the cached cost entry of `message` from `earlier` to its current usage.
-    async fn replace_cached_cost_entry(
+    /// Adds what a continuation at `continued_at` cost to the cached summaries.
+    ///
+    /// A period that already counts the message keeps it as one request, as a fresh
+    /// scan of the `messages` table does. A period that starts after the message was
+    /// written still gets the new usage, because that money was spent now.
+    async fn record_continued_cost(
         self: &Arc<Self>,
         message: &Message,
         provider_kind: ProviderKind,
         model_id: &str,
         earlier: TokenUsage,
+        total: TokenUsage,
+        continued_at: DateTime<Utc>,
     ) {
+        let added = usage_added(total, earlier);
+        let added_cost = estimate_cost_for_model_at(provider_kind, model_id, &added, continued_at);
+        let earlier_cost =
+            estimate_cost_for_model_at(provider_kind, model_id, &earlier, message.created_at);
+        let total_cost = earlier_cost.zip(added_cost).map(|(a, b)| a + b);
+
         let active_period = self
             .active_cost_period
             .lock()
@@ -415,17 +451,19 @@ impl EngineState {
             .unwrap_or_default();
         let cached = self.cost_cache.lock().ok().and_then(|mut guard| {
             let cache = guard.as_mut()?;
+            if !cache.summaries.contains_key(&active_period)
+                || !cache.summaries.contains_key(&CostPeriod::Last30Days)
+            {
+                return None;
+            }
             let as_of = cache.as_of;
             for (&period, summary) in &mut cache.summaries {
-                // Usage is attributed to the message's creation time.
-                if period.since(as_of).is_some_and(|c| message.created_at < c) {
-                    continue;
-                }
-                let earlier_cost = estimate_cost_for_model(provider_kind, model_id, &earlier);
-                summary.remove_entry(provider_kind, model_id, earlier, earlier_cost);
-                if let Some(usage) = message.usage {
-                    let cost = estimate_cost_for_model(provider_kind, model_id, &usage);
-                    summary.add_entry(provider_kind, model_id, usage, cost);
+                let counts_message = period.since(as_of).is_none_or(|c| message.created_at >= c);
+                if counts_message {
+                    summary.remove_entry(provider_kind, model_id, earlier, earlier_cost);
+                    summary.add_entry(provider_kind, model_id, total, total_cost);
+                } else {
+                    summary.add_entry(provider_kind, model_id, added, added_cost);
                 }
             }
             let summary = cache.summaries.get(&active_period)?.clone();

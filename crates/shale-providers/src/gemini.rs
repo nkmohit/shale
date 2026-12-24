@@ -1311,7 +1311,10 @@ impl GeminiSseDecoder {
         if self.finish_reason.is_none() {
             return;
         }
-        let truncated = matches!(self.finish_reason, Some(FinishReason::Length));
+        let truncated = self
+            .finish_reason
+            .as_ref()
+            .is_some_and(FinishReason::is_truncated);
         for call in self.buffered_calls.drain(..) {
             let arguments = gemini_tool_arguments(call.args, truncated);
             let provider_call_id = call

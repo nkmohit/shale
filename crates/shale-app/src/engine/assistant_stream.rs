@@ -27,7 +27,7 @@ use super::resume::{
 use super::streaming::ActiveStreamGuard;
 use super::titles::maybe_spawn_background_auto_title;
 use super::turns::{
-    combine_usage, finalize_cancelled, persist_and_emit_stream_error, status_for_finish,
+    chat_status_for_finish, combine_usage, finalize_cancelled, persist_and_emit_stream_error,
 };
 use super::{EngineState, FILTERED_TOOL_CALL_REASON, TRUNCATED_TOOL_CALL_REASON};
 
@@ -143,7 +143,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
     let suppress_events = Arc::new(AtomicBool::new(false));
     let persist_lock = Arc::new(AsyncMutex::new(()));
 
-    state.register_conversation_stream(
+    let run = state.register_conversation_stream(
         conversation_id,
         &assistant_msg,
         cancel.clone(),
@@ -156,7 +156,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
         let _stream_guard = ActiveStreamGuard {
             state: Arc::clone(&state),
             conversation_id,
-            message_id,
+            run,
             done_tx,
         };
 
@@ -397,12 +397,10 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                         progress.mark_first_token();
                     }
                     Ok(CoalescedEvent::Delta(mut delta)) => {
-                        if progress.first_token_ms.is_none()
-                            && (!delta.text.is_empty()
-                                || delta.reasoning.as_deref().is_some_and(|r| !r.is_empty()))
+                        if !delta.text.is_empty()
+                            || delta.reasoning.as_deref().is_some_and(|r| !r.is_empty())
                         {
-                            progress.first_token_ms =
-                                Some(progress.started.elapsed().as_millis() as u64);
+                            progress.mark_first_token();
                         }
                         if !delta.text.is_empty() {
                             round_text.push_str(&delta.text);
@@ -534,7 +532,9 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             // Length and content-filter stops must not run pending tool calls,
             // even when a prefix happens to be a valid JSON object.
             let blocked_reason = match &round_finish {
-                Some(FinishReason::Length) if !pending_calls.is_empty() => {
+                Some(FinishReason::Length | FinishReason::ContextWindow)
+                    if !pending_calls.is_empty() =>
+                {
                     Some(TRUNCATED_TOOL_CALL_REASON)
                 }
                 Some(FinishReason::ContentFilter(_)) if !pending_calls.is_empty() => {
@@ -576,9 +576,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                 )
                 .await;
                 if emitted {
-                    state
-                        .record_message_cost(&assistant_msg, progress.earlier_usage())
-                        .await;
+                    state.record_message_cost(&assistant_msg, &progress).await;
                 }
                 return;
             }
@@ -593,7 +591,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
 
                 let latency = progress.message_latency(total_usage.map_or(0, |u| u.output_tokens));
 
-                let status = status_for_finish(round_finish.as_ref());
+                let status = chat_status_for_finish(round_finish.as_ref());
                 assistant_msg.status = status.clone();
                 assistant_msg.usage = progress.message_usage(total_usage);
                 assistant_msg.latency = Some(latency);
@@ -644,16 +642,18 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                     },
                 );
                 if emitted {
-                    if let MessageStatus::EndedEarly(reason) = &status {
+                    // A reply that can be continued shows its banner and button in the
+                    // timeline. The model did nothing unusual, so no toast is needed.
+                    if let MessageStatus::EndedEarly(reason) = &status
+                        && !reason.can_continue()
+                    {
                         state.notify(
                             NotificationLevel::Warning,
                             "Reply Stopped Early",
                             reason.notice(),
                         );
                     }
-                    state
-                        .record_message_cost(&assistant_msg, progress.earlier_usage())
-                        .await;
+                    state.record_message_cost(&assistant_msg, &progress).await;
                     state
                         .emit_conversation_summary_updated(conversation_id)
                         .await;
@@ -735,9 +735,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                         "Tool Round Limit Reached",
                         error_msg,
                     );
-                    state
-                        .record_message_cost(&assistant_msg, progress.earlier_usage())
-                        .await;
+                    state.record_message_cost(&assistant_msg, &progress).await;
                     state
                         .emit_conversation_summary_updated(conversation_id)
                         .await;

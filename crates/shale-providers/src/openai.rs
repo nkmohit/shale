@@ -895,7 +895,10 @@ impl OpenAiSseDecoder {
         self.finished = true;
         self.finish_inline_think(out);
 
-        let truncated = matches!(self.finish_reason, Some(FinishReason::Length));
+        let truncated = self
+            .finish_reason
+            .as_ref()
+            .is_some_and(FinishReason::is_truncated);
         let had_tools = self.tool_calls.drain_into(out, truncated);
         if let Some(usage) = self.last_usage.take() {
             out.push_back(StreamPart::Usage(usage));

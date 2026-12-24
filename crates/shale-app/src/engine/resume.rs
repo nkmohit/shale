@@ -16,9 +16,14 @@ use super::turns::{combine_usage, resolve_cancelled_usage, resolve_partial_usage
 /// Request-only user turn that asks the model to pick up its cut-off text.
 ///
 /// It is never stored or shown. A trailing assistant message (prefill) would
-/// avoid it, but current Claude models reject prefill and OpenAI-style
-/// endpoints start a new reply instead, so the instruction is the one form
-/// that works for every provider.
+/// avoid it, but several providers refuse a request that ends with one:
+///
+/// - Claude 4.6 and later return a 400 error and ask for a final `user` message:
+///   <https://platform.claude.com/docs/en/build-with-claude/working-with-messages>
+/// - Gemini 3.6 Flash and 3.5 Flash-Lite return a 400 error when the last turn is the model's:
+///   <https://ai.google.dev/gemini-api/docs/generate-content/whats-new-gemini-3.6>
+///
+/// A final user turn is an ordinary multi-turn request, which every provider accepts.
 pub(super) const RESUME_INSTRUCTION: &str = "Your previous reply was cut off before it was finished. Continue it from exactly where it stopped, even in the middle of a word, sentence, or code block. Output only the text that comes next: do not repeat earlier text, do not add an introduction or apology, and do not reopen a code block that is already open.";
 
 /// What a reply already held when **Continue** resumed it.
@@ -44,7 +49,7 @@ impl ResumedReply {
 
 /// Timing of one streaming run plus the earlier part of the reply it extends.
 pub(super) struct TurnProgress {
-    pub(super) started: Instant,
+    started: Instant,
     pub(super) first_token_ms: Option<u64>,
     resumed: Option<ResumedReply>,
 }
@@ -56,6 +61,17 @@ impl TurnProgress {
             first_token_ms: None,
             resumed,
         }
+    }
+
+    /// Notes when the run's first output arrived. Later calls change nothing.
+    pub(super) fn mark_first_token(&mut self) {
+        self.first_token_ms
+            .get_or_insert_with(|| self.started.elapsed().as_millis() as u64);
+    }
+
+    /// Returns `true` if this run extends a reply that already existed.
+    pub(super) fn is_resumed(&self) -> bool {
+        self.resumed.is_some()
     }
 
     /// Status to restore when this run fails, if it was extending a reply.
@@ -223,14 +239,15 @@ pub(super) async fn handle_continue_reply(state: &Arc<EngineState>, req: Continu
         )
         .await;
 
-    let (cached, epoch) = state.take_cached_tree(conversation_id);
+    let (cached, stamp) = state.take_cached_tree(conversation_id);
     let store = Arc::clone(&state.store);
+    let task_state = Arc::clone(state);
     let prep = tokio::task::spawn_blocking(move || {
         let mut tree = match cached {
             Some(tree) => tree,
             None => store.load_tree(conversation_id)?,
         };
-        reconcile_tree_in_progress_messages(&store, &mut tree)?;
+        reconcile_tree_in_progress_messages(&task_state, &mut tree)?;
         let message = tree.get(assistant_message_id).cloned().ok_or_else(|| {
             shale_store::StoreError::from(shale_core::CoreError::MessageNotFound(
                 assistant_message_id,
@@ -250,7 +267,7 @@ pub(super) async fn handle_continue_reply(state: &Arc<EngineState>, req: Continu
             (None, Some(model)) => model,
             (refusal, _) => {
                 let reason = refusal.unwrap_or("The model that wrote this reply is not recorded.");
-                return Ok((tree, Err(reason)));
+                return Ok((tree, false, Err(reason)));
             }
         };
 
@@ -258,6 +275,14 @@ pub(super) async fn handle_continue_reply(state: &Arc<EngineState>, req: Continu
             Some(parent_id) => tree.active_path(parent_id).into_iter().cloned().collect(),
             None => Vec::new(),
         };
+        // A compaction that finished after the click has made its summary the active
+        // leaf. The reply must not grow on a branch the user cannot see, where the
+        // next message would also miss it.
+        let leaf_changed = tree.conversation().active_leaf != Some(assistant_message_id);
+        if leaf_changed {
+            tree.switch_to_branch(assistant_message_id)?;
+            store.set_active_leaf(conversation_id, Some(assistant_message_id))?;
+        }
         let resumed = ResumedReply::capture(&message);
         store.update_message_status(assistant_message_id, &MessageStatus::Streaming)?;
         let mut assistant_msg = message;
@@ -267,13 +292,14 @@ pub(super) async fn handle_continue_reply(state: &Arc<EngineState>, req: Continu
         }
         Ok::<_, shale_store::StoreError>((
             tree,
+            leaf_changed,
             Ok((assistant_msg, history, provider_kind, model_id, resumed)),
         ))
     })
     .await;
 
-    let (tree, outcome) = match prep {
-        Ok(Ok(pair)) => pair,
+    let (tree, leaf_changed, outcome) = match prep {
+        Ok(Ok(prepared)) => prepared,
         Ok(Err(err)) => {
             state.notify(
                 NotificationLevel::Error,
@@ -287,7 +313,8 @@ pub(super) async fn handle_continue_reply(state: &Arc<EngineState>, req: Continu
             return;
         }
     };
-    state.cache_tree_if_fresh(tree, epoch);
+    let conversation = leaf_changed.then(|| tree.conversation().clone());
+    state.cache_loaded_tree_if_fresh(tree, stamp);
     let (assistant_msg, history, provider_kind, model_id, resumed) = match outcome {
         Ok(ready) => ready,
         Err(reason) => {
@@ -300,6 +327,9 @@ pub(super) async fn handle_continue_reply(state: &Arc<EngineState>, req: Continu
         }
     };
 
+    if let Some(conversation) = conversation {
+        state.emit(CoreEvent::ConversationUpdated { conversation });
+    }
     // An empty delta switches the row back to its streaming state without
     // reloading the conversation, so the scroll position is kept.
     state.emit(CoreEvent::StreamDelta {

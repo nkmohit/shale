@@ -366,3 +366,72 @@ async fn continue_refuses_finished_replies_and_replies_with_later_messages() {
     assert_eq!(h.requests.lock().unwrap().len(), 2);
     h.handle.shutdown();
 }
+
+#[tokio::test]
+async fn full_context_window_is_marked_but_cannot_be_continued() {
+    let mut h = Harness::start(vec![Reply::Text("Cut o", "model_context_window_exceeded")]).await;
+    let (message_id, status, _) = h.finished().await;
+    assert_eq!(status, MessageStatus::EndedEarly(StopReason::ContextWindow));
+    assert_eq!(h.notification().await, "Reply Stopped Early");
+
+    h.continue_reply(message_id);
+    assert_eq!(h.notification().await, "Cannot Continue");
+    assert_eq!(h.requests.lock().unwrap().len(), 1);
+    h.handle.shutdown();
+}
+
+#[tokio::test]
+async fn second_window_and_edit_during_continue_keep_the_joined_text() {
+    let mut h = Harness::start(vec![
+        Reply::Text("Half an ", "length"),
+        Reply::Hang("answ"),
+        Reply::Text("Edited answer.", "stop"),
+    ])
+    .await;
+    let (message_id, _, _) = h.finished().await;
+    h.continue_reply(message_id);
+    recv_until(&mut h.rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::StreamDelta { text_delta, .. } => (text_delta == "answ").then_some(()),
+        _ => None,
+    })
+    .await;
+
+    // Another window opens the chat: the snapshot holds both parts exactly once.
+    h.handle
+        .send(AppCommand::SelectConversation {
+            conversation_id: h.conversation_id,
+        })
+        .unwrap();
+    let tree = recv_until(&mut h.rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::ConversationLoaded { tree } => Some(tree),
+        _ => None,
+    })
+    .await;
+    let shown = tree.get(message_id).unwrap();
+    assert_eq!(shown.content, "Half an answ");
+    assert_eq!(shown.status, MessageStatus::Streaming);
+
+    // Editing the prompt ends the continuation but keeps its text on the old branch.
+    h.handle
+        .send(AppCommand::EditAndBranch {
+            conversation_id: h.conversation_id,
+            target_message_id: shown.parent_id.unwrap(),
+            new_content: "Other essay".into(),
+            attachments: Vec::new(),
+            provider_id: None,
+            provider: ProviderKind::OpenAiCompatible,
+            model_id: MODEL.into(),
+            params: ModelParams::default(),
+            use_knowledge: false,
+        })
+        .unwrap();
+    let (stopped_id, status, _) = h.finished().await;
+    assert_eq!((stopped_id, status), (message_id, MessageStatus::Cancelled));
+    let (edited_id, _, _) = h.finished().await;
+    assert_ne!(edited_id, message_id);
+    assert_eq!(
+        h.store.get_message(message_id).unwrap().content,
+        "Half an answ"
+    );
+    h.handle.shutdown();
+}

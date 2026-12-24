@@ -511,9 +511,7 @@ pub(super) async fn finalize_cancelled(
         },
     );
     if emitted {
-        state
-            .record_message_cost(assistant_msg, progress.earlier_usage())
-            .await;
+        state.record_message_cost(assistant_msg, progress).await;
         state
             .emit_conversation_summary_updated(conversation_id)
             .await;
@@ -595,8 +593,12 @@ pub(super) async fn persist_and_emit_stream_error(
     emitted
 }
 
-/// Final status of a reply whose stream ended without an error, a user stop, or
+/// Final status of an answer whose stream ended without an error, a user stop, or
 /// pending tool calls.
+///
+/// Arena and Quick Ask use this directly. An answer cut off by a token limit still
+/// counts as complete there, because it can be compared, picked, and opened in chat.
+/// Chat replies use [`chat_status_for_finish`].
 pub(super) fn status_for_finish(finish: Option<&FinishReason>) -> MessageStatus {
     match finish {
         Some(FinishReason::ContentFilter(reason)) => {
@@ -607,8 +609,23 @@ pub(super) fn status_for_finish(finish: Option<&FinishReason>) -> MessageStatus 
         Some(FinishReason::Other(reason)) => MessageStatus::EndedEarly(StopReason::Other {
             provider_reason: reason.clone(),
         }),
+        Some(
+            FinishReason::Stop
+            | FinishReason::Length
+            | FinishReason::ContextWindow
+            | FinishReason::ToolCalls,
+        )
+        | None => MessageStatus::Complete,
+    }
+}
+
+/// [`status_for_finish`] for a chat reply, which is also marked when a token limit
+/// cut it off.
+pub(super) fn chat_status_for_finish(finish: Option<&FinishReason>) -> MessageStatus {
+    match finish {
         Some(FinishReason::Length) => MessageStatus::EndedEarly(StopReason::OutputLimit),
-        Some(FinishReason::Stop | FinishReason::ToolCalls) | None => MessageStatus::Complete,
+        Some(FinishReason::ContextWindow) => MessageStatus::EndedEarly(StopReason::ContextWindow),
+        other => status_for_finish(other),
     }
 }
 

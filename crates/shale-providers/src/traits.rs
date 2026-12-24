@@ -28,6 +28,9 @@ pub enum FinishReason {
     Stop,
     /// Output token limit reached (response is truncated).
     Length,
+    /// The model's context window is full (response is truncated). Unlike `Length`,
+    /// asking for more text cannot help.
+    ContextWindow,
     /// The model requested one or more tool calls.
     ToolCalls,
     /// Output blocked by a provider safety/content filter, or refused by the
@@ -39,8 +42,8 @@ pub enum FinishReason {
 
 /// Chooses the turn finish reason when tool-call deltas may also be present.
 ///
-/// A length stop means the output was cut off, and a content-filter stop means
-/// the provider aborted the turn. Either reason must survive tool-call
+/// A length or context-window stop means the output was cut off, and a content-filter stop
+/// means the provider aborted the turn. Either reason must survive tool-call
 /// fragments so callers do not execute those calls.
 pub(crate) fn finish_reason_for_turn(
     reported: Option<FinishReason>,
@@ -48,6 +51,7 @@ pub(crate) fn finish_reason_for_turn(
 ) -> FinishReason {
     match reported {
         Some(FinishReason::Length) => FinishReason::Length,
+        Some(FinishReason::ContextWindow) => FinishReason::ContextWindow,
         Some(FinishReason::ContentFilter(reason)) => FinishReason::ContentFilter(reason),
         _ if saw_tool_calls => FinishReason::ToolCalls,
         Some(other) => other,
@@ -56,6 +60,11 @@ pub(crate) fn finish_reason_for_turn(
 }
 
 impl FinishReason {
+    /// Returns `true` if a token limit cut the response off.
+    pub(crate) const fn is_truncated(&self) -> bool {
+        matches!(self, Self::Length | Self::ContextWindow)
+    }
+
     /// Maps an OpenAI-style `finish_reason` string.
     #[must_use]
     pub fn from_openai(reason: &str) -> Self {
@@ -64,7 +73,8 @@ impl FinishReason {
         // name for a normal end (https://docs.cohere.com/reference/chat).
         match reason.to_ascii_lowercase().as_str() {
             "stop" | "end_turn" | "eos" | "eos_token" | "stop_sequence" | "complete" => Self::Stop,
-            "length" | "max_tokens" | "model_context_window_exceeded" => Self::Length,
+            "length" | "max_tokens" => Self::Length,
+            "model_context_window_exceeded" => Self::ContextWindow,
             "tool_calls" | "function_call" | "tool_use" => Self::ToolCalls,
             "content_filter" | "safety" | "refusal" => Self::ContentFilter(reason.to_owned()),
             _ => Self::Other(reason.to_owned()),

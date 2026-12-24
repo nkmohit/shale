@@ -266,6 +266,9 @@ pub enum MessageStatus {
 pub enum StopReason {
     /// The reply reached the maximum number of output tokens.
     OutputLimit,
+    /// The conversation filled the model's context window. A continuation would be
+    /// longer still, so it cannot help.
+    ContextWindow,
     /// A safety filter blocked the reply, or the model refused to go on.
     ContentFilter {
         /// The provider's own wording, such as `SAFETY` or `refusal`.
@@ -284,6 +287,7 @@ impl StopReason {
     pub fn notice(&self) -> Cow<'static, str> {
         match self {
             Self::OutputLimit => "Stopped: output limit reached".into(),
+            Self::ContextWindow => "Stopped: the model's context window is full".into(),
             Self::ContentFilter { provider_reason } => {
                 format!("Stopped by the provider's safety filter ({provider_reason})").into()
             }
@@ -298,7 +302,7 @@ impl StopReason {
     pub const fn can_continue(&self) -> bool {
         match self {
             Self::OutputLimit => true,
-            Self::ContentFilter { .. } | Self::Other { .. } => false,
+            Self::ContextWindow | Self::ContentFilter { .. } | Self::Other { .. } => false,
         }
     }
 }
