@@ -9,7 +9,7 @@ Shale can offer web tools to any model that supports tool calls, without an MCP 
 | `web_search` | Queries the selected search backend and returns up to 10 numbered results (title, URL, snippet). |
 | `web_fetch` | Downloads one public page and returns its readable text, using the same SSRF-hardened fetcher as `@url` (private, loopback, link-local, and metadata addresses are refused on every redirect; 512 KiB cap). |
 
-Both tools go through the same [approval gate](MCP.md#explicit-approve--deny-gate) as MCP tools: every call waits for your approval unless you grant `Always allow` for that tool. To withdraw that grant, use **Ask every time** in the Web Search settings card. Outputs count against the same model-facing tool-output budget. Pages the model read or found appear as `[1]` citation pills and in the `Sources` drawer. Numbers continue after the web sources of earlier messages in the chat.
+Both tools go through the same [approval gate](MCP.md#explicit-approve--deny-gate) as MCP tools: every call waits for your approval unless you grant `Always allow` for that tool. To withdraw that grant, use **Ask every time** in the Web Search settings card. Outputs count against the same model-facing tool-output budget. Pages the model read or found appear as `[1]` citation pills and in the `Sources` drawer. Numbers continue after the web sources of earlier messages in the chat. These sources are [saved with the reply](KNOWLEDGE.md#sources-saved-with-a-reply).
 
 > **Warning:** Think twice before you grant `Always allow` to `web_fetch`. Text on a hostile page can lead the model to request an address that contains parts of your chat. Without the approval step, that request is sent and you see it only afterwards.
 

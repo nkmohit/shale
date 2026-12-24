@@ -7,9 +7,9 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use shale_app::{EngineConfig, EngineHandle, ShaleEngine};
 use shale_core::{
-    AppCommand, AppPreferences, AutoTitleMode, ConversationId, CoreEvent, MessageId, MessageStatus,
-    ModelParams, NotificationLevel, ProviderConfig, ProviderKind, SecretKey, SecretStore as _,
-    WebSearchBackend, WebSearchConfig,
+    AppCommand, AppPreferences, AutoTitleMode, ConversationId, CoreEvent, KnowledgeFileStatus,
+    MessageId, MessageStatus, ModelParams, NotificationLevel, ProviderConfig, ProviderKind,
+    SecretKey, SecretStore as _, WebSearchBackend, WebSearchConfig,
 };
 use shale_store::{MemorySecretStore, Store};
 use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
@@ -491,6 +491,117 @@ async fn web_tools_follow_the_toggle_approval_gate_ssrf_guard_and_key_hygiene() 
     assert_eq!(stored.expose(), SEARCH_KEY);
 }
 
+/// Issue #633: a reply that used both kinds of sources has both after a restart.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn web_and_file_sources_of_a_reply_survive_a_restart() {
+    let (base, _log) = spawn_mock().await;
+    let dir = tempfile::tempdir().unwrap();
+    let notes = dir.path().join("notes");
+    std::fs::create_dir(&notes).unwrap();
+    std::fs::write(notes.join("news.md"), "headlines of last week\n").unwrap();
+    let secrets = Arc::new(MemorySecretStore::new());
+    secrets
+        .set("web-search:brave", &SecretKey::new(SEARCH_KEY))
+        .unwrap();
+    let open = || Arc::new(Store::open(dir.path().join("shale.db"), secrets.clone()).unwrap());
+    let store = open();
+    let folder = store.add_knowledge_folder("", &notes).unwrap();
+    store.index_knowledge_folder(&folder.id).unwrap();
+    let (engine, mut events) = start(store.clone(), secrets.clone(), &base).await;
+    engine
+        .send(preferences(WebSearchConfig {
+            enabled: true,
+            backend: WebSearchBackend::Brave,
+            ..WebSearchConfig::default()
+        }))
+        .unwrap();
+    let chat = ConversationId::new();
+    engine
+        .send(AppCommand::SendMessage {
+            conversation_id: chat,
+            parent_id: None,
+            content: "What are the headlines?".into(),
+            attachments: Vec::new(),
+            provider_id: None,
+            provider: ProviderKind::OpenAiCompatible,
+            model_id: "mock-model".into(),
+            params: ModelParams::default(),
+            use_knowledge: true,
+        })
+        .unwrap();
+    let mut reply = None;
+    for saved_sources in [1, 2] {
+        let (message_id, tool_call_id) = events
+            .until(|ev| match ev {
+                CoreEvent::ToolApprovalRequested {
+                    message_id,
+                    tool_call,
+                    ..
+                } => Some((*message_id, tool_call.id)),
+                _ => None,
+            })
+            .await;
+        // Saved while the reply is still being written, so a crash does not lose them.
+        assert_eq!(
+            store.get_message(message_id).unwrap().citations.len(),
+            saved_sources
+        );
+        reply = Some(message_id);
+        engine
+            .send(AppCommand::ApproveToolCall {
+                conversation_id: chat,
+                message_id,
+                tool_call_id,
+            })
+            .unwrap();
+    }
+    let reply = reply.unwrap();
+    assert_eq!(events.until(finished).await, MessageStatus::Complete);
+    engine.shutdown_and_wait().await;
+    drop(store);
+
+    let (engine, mut events) = start(open(), secrets.clone(), &base).await;
+    engine
+        .send(AppCommand::SelectConversation {
+            conversation_id: chat,
+        })
+        .unwrap();
+    let sources = events
+        .until(|ev| match ev {
+            CoreEvent::KnowledgeCitationsLoaded {
+                message_id,
+                citations,
+                ..
+            } if *message_id == reply => Some(citations.clone()),
+            _ => None,
+        })
+        .await;
+    let shown: Vec<_> = sources
+        .iter()
+        .map(|c| {
+            (
+                c.citation_index,
+                c.relative_path.as_str(),
+                c.url.as_deref(),
+                c.file_status,
+            )
+        })
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            (1, "news.md", None, KnowledgeFileStatus::Unchanged),
+            (
+                2,
+                "Example headline",
+                Some("https://example.com/a"),
+                KnowledgeFileStatus::Unknown
+            ),
+        ]
+    );
+    engine.shutdown_and_wait().await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn enabled_search_without_a_backend_warns_and_offers_only_fetch() {
     let (base, log) = spawn_mock().await;
@@ -595,6 +706,23 @@ async fn native_search_results_and_cap_survive_tool_rounds() {
         })
         .unwrap();
     assert_eq!(events.until(finished).await, MessageStatus::Complete);
+
+    // The page that the provider's search cited is saved with the reply.
+    engine
+        .send(AppCommand::SelectConversation {
+            conversation_id: chat,
+        })
+        .unwrap();
+    let saved = events
+        .until(|ev| match ev {
+            CoreEvent::ConversationLoaded { tree } => {
+                Some(tree.get(message_id).unwrap().citations.clone())
+            }
+            _ => None,
+        })
+        .await;
+    assert_eq!(saved.len(), 1);
+    assert_eq!(saved[0].url.as_deref(), Some("https://example.com/a"));
 
     let requests = message_requests(&log);
     assert_eq!(requests.len(), 2);

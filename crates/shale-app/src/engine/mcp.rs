@@ -15,6 +15,7 @@ use shale_providers::{ChatRequest, sha256_hex};
 use tokio::sync::Mutex as AsyncMutex;
 use tokio_util::sync::CancellationToken;
 
+use super::knowledge::save_message_citations;
 use super::secret_upgrade::SessionOnly;
 use super::web_tools::WebTurn;
 use super::*;
@@ -412,6 +413,17 @@ pub(super) async fn execute_round_tool_calls(
                     };
                 };
 
+                if let Some(web) = ctx.web
+                    && web.add_pages_to(assistant_msg)
+                {
+                    save_message_citations(
+                        state,
+                        assistant_msg,
+                        ctx.suppress_events,
+                        ctx.persist_lock,
+                    )
+                    .await;
+                }
                 assistant_msg.tool_calls[idx] = completed.clone();
                 persist_tool_calls(
                     state,

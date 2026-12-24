@@ -21,18 +21,19 @@ use shale_core::{
     ConversationSummary, ConversationTree, CoreEvent, CostPeriod, CostSummary,
     DEFAULT_DIFF_CONTEXT_LINES, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, DEFAULT_MODEL_ID,
     DEFAULT_OPENAI_MODEL_ID, DiscoveredRuntimeSummary, ExportFormat, Folder, FolderId,
-    GlobalHotkeyState, GlobalHotkeyStatus, ImportSummary, IndexedFileEntry, KnowledgeIndexReport,
-    KnowledgeIndexState, KnowledgePreviewHit, MAX_ARENA_COLUMNS, McpCatalog, McpPromptSpec,
-    McpRequestId, McpResourceSpec, McpResourceTemplateSpec, McpServerConfig, McpServerStatus,
-    McpToolSpec, McpTransport, MentionCategory, MentionTrigger, Message, MessageId, MessageStatus,
-    ModelCostBreakdown, ModelInfo, ModelParams, NotificationLevel, PresetId, PromptLibrary,
-    PromptTemplate, ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, ResponseLatency,
-    Role, SearchHit, SearchIndexStatus, ShaleThemeTokens, SpendGuardrail, SpendScope, SpendStatus,
-    TokenEstimator, TokenUsage, ToolCallId, ToolCallRecord, ToolRefusal, UpdateCheckStatus,
-    WindowId, builtin_model_catalog, builtin_presets, calculate_context_budget_from_history_tokens,
-    estimate_attachment_tokens, estimate_cost_for_model, estimate_message_tokens, estimate_tokens,
-    estimate_turn_cost_usd, extract_tree_artifacts, fold_for_match, is_builtin_theme_name,
-    move_text_to_reasoning, normalize_lowercase_char,
+    GlobalHotkeyState, GlobalHotkeyStatus, ImportSummary, IndexedFileEntry, KnowledgeFileStatus,
+    KnowledgeIndexReport, KnowledgeIndexState, KnowledgePreviewHit, MAX_ARENA_COLUMNS, McpCatalog,
+    McpPromptSpec, McpRequestId, McpResourceSpec, McpResourceTemplateSpec, McpServerConfig,
+    McpServerStatus, McpToolSpec, McpTransport, MentionCategory, MentionTrigger, Message,
+    MessageId, MessageStatus, ModelCostBreakdown, ModelInfo, ModelParams, NotificationLevel,
+    PresetId, PromptLibrary, PromptTemplate, ProviderConfig, ProviderId, ProviderKind,
+    ReasoningEffort, ResponseLatency, Role, SearchHit, SearchIndexStatus, ShaleThemeTokens,
+    SpendGuardrail, SpendScope, SpendStatus, TokenEstimator, TokenUsage, ToolCallId,
+    ToolCallRecord, ToolRefusal, UpdateCheckStatus, WindowId, builtin_model_catalog,
+    builtin_presets, calculate_context_budget_from_history_tokens, estimate_attachment_tokens,
+    estimate_cost_for_model, estimate_message_tokens, estimate_tokens, estimate_turn_cost_usd,
+    extract_tree_artifacts, fold_for_match, is_builtin_theme_name, move_text_to_reasoning,
+    normalize_lowercase_char,
 };
 
 use crate::distinct_names::distinct_names;
@@ -590,9 +591,38 @@ pub struct KnowledgeCitation {
     pub excerpt: String,
     /// Source page for web citations; `None` for local knowledge passages.
     pub url: Option<String>,
+    pub file_status: KnowledgeFileStatus,
+}
+
+impl From<shale_core::KnowledgeCitation> for KnowledgeCitation {
+    fn from(citation: shale_core::KnowledgeCitation) -> Self {
+        Self {
+            index: citation.citation_index,
+            folder_name: citation.folder_name,
+            path: citation.relative_path,
+            start_line: citation.start_line,
+            end_line: citation.end_line,
+            excerpt: citation.excerpt,
+            url: citation.url,
+            file_status: citation.file_status,
+        }
+    }
 }
 
 impl KnowledgeCitation {
+    /// Notice for a file that is no longer the one the reply was based on.
+    #[must_use]
+    pub fn status_notice(&self) -> Option<&'static str> {
+        match self.file_status {
+            KnowledgeFileStatus::Unknown | KnowledgeFileStatus::Unchanged => None,
+            KnowledgeFileStatus::Changed => {
+                Some("File differs from the version used for this reply")
+            }
+            KnowledgeFileStatus::Missing => Some("File not found"),
+            KnowledgeFileStatus::FolderRemoved => Some("Folder is not in Local Knowledge"),
+        }
+    }
+
     /// Formats the path and line range as `path:12` or `path:12-48`. A web
     /// citation is just its page title.
     #[must_use]
@@ -4802,18 +4832,8 @@ impl ShaleUiState {
                 message_id,
                 citations,
             } => {
-                let mapped: Vec<KnowledgeCitation> = citations
-                    .into_iter()
-                    .map(|c| KnowledgeCitation {
-                        index: c.citation_index,
-                        folder_name: c.folder_name,
-                        path: c.relative_path,
-                        start_line: c.start_line,
-                        end_line: c.end_line,
-                        excerpt: c.excerpt,
-                        url: c.url,
-                    })
-                    .collect();
+                let mapped: Vec<KnowledgeCitation> =
+                    citations.into_iter().map(KnowledgeCitation::from).collect();
                 let evicted_active =
                     self.insert_message_citations(conversation_id, message_id, mapped);
                 if self
@@ -5088,6 +5108,21 @@ impl ShaleUiState {
         self.message_citations.remove(&message_id);
         self.message_citation_conversations.remove(&message_id);
         self.expanded_sources.remove(&message_id);
+    }
+
+    /// Citations to show with `message`: the cached ones, which know the state of the
+    /// files, or else the ones saved with the message.
+    #[must_use]
+    pub fn citations_for_message(&self, message: &Message) -> Vec<KnowledgeCitation> {
+        match self.message_citations.get(&message.id) {
+            Some(cached) if !cached.is_empty() => cached.clone(),
+            _ => message
+                .citations
+                .iter()
+                .cloned()
+                .map(KnowledgeCitation::from)
+                .collect(),
+        }
     }
 
     /// Inserts or replaces RAG citations for `message_id` under `conversation_id`, refreshes
@@ -8959,6 +8994,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
             end_line: 78,
             excerpt: "MessageScroller::new(\"shale-message-scroller\", self.scroller.clone(), ...) with native SumTree variable-height measurement.".into(),
             url: None,
+            file_status: KnowledgeFileStatus::Unknown,
         },
         KnowledgeCitation {
             index: 2,
@@ -8968,6 +9004,7 @@ pub fn apply_stream_chunk(scroller: &Entity<MessageScrollerState>, ix: usize, cx
             end_line: 126,
             excerpt: "Coalesce streaming deltas every 8 ms and call remeasure_items(ix..ix+1) so 10,000-message threads hold 120 FPS.".into(),
             url: None,
+            file_status: KnowledgeFileStatus::Unknown,
         },
     ];
 
@@ -13321,8 +13358,39 @@ mod tests {
             end_line: 24,
             excerpt: format!("Retrieved RAG excerpt for {tag}."),
             score: 0.92,
-            url: None,
+            ..Default::default()
         }
+    }
+
+    #[test]
+    fn saved_citations_show_without_an_event_and_after_eviction() {
+        let (mut tree, msgs) = build_rag_tree("Reopened Thread", 1);
+        let conversation_id = tree.conversation().id;
+        tree.get_mut(msgs[0]).expect("reply").citations = vec![test_core_citation("alpha")];
+        let reply = tree.get(msgs[0]).expect("reply").clone();
+        let mut state = ShaleUiState {
+            active_tree: Some(tree),
+            ..ShaleUiState::default()
+        };
+
+        let shown = state.citations_for_message(&reply);
+        assert_eq!(shown[0].location(), "notes/alpha.md:10-24");
+        assert_eq!(shown[0].status_notice(), None);
+
+        let mut changed = test_core_citation("alpha");
+        changed.file_status = KnowledgeFileStatus::Changed;
+        state.apply_core_event(CoreEvent::KnowledgeCitationsLoaded {
+            conversation_id,
+            message_id: reply.id,
+            citations: vec![changed],
+        });
+        assert_eq!(
+            state.citations_for_message(&reply)[0].status_notice(),
+            Some("File differs from the version used for this reply")
+        );
+
+        state.remove_message_citation(reply.id);
+        assert_eq!(state.citations_for_message(&reply).len(), 1);
     }
 
     #[test]
@@ -13460,6 +13528,7 @@ mod tests {
                 end_line: 1,
                 excerpt: "Direct entry".into(),
                 url: None,
+                file_status: KnowledgeFileStatus::Unknown,
             }],
         );
         state.apply_core_event(CoreEvent::ConversationDeleted {

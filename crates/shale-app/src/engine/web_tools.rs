@@ -238,8 +238,28 @@ impl WebTurn {
             excerpt: page.snippet.clone(),
             score: 0.0,
             url: Some(page.url.clone()),
+            ..KnowledgeCitation::default()
         });
         citation_index
+    }
+
+    /// Adds the web pages cited so far to `message`, which already has the saved form of
+    /// its Local Knowledge passages. Returns whether there was a new one.
+    pub(super) fn add_pages_to(&self, message: &mut Message) -> bool {
+        let citations = self
+            .citations
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let known = message.citations.len();
+        for page in citations.iter().filter(|c| c.url.is_some()) {
+            let is_new = |saved: &KnowledgeCitation| saved.citation_index != page.citation_index;
+            if message.citations.iter().all(is_new) {
+                let mut page = page.clone();
+                page.shorten_excerpt();
+                message.citations.push(page);
+            }
+        }
+        message.citations.len() > known
     }
 
     /// Records a page cited by the provider's own search.
@@ -566,12 +586,28 @@ mod tests {
             end_line: 1,
             excerpt: String::new(),
             score: 1.0,
-            url: None,
+            ..KnowledgeCitation::default()
         };
         let turn = turn(vec![knowledge]);
         assert_eq!(turn.cite(&page("https://example.com/a")), 3);
         assert_eq!(turn.cite(&page("https://example.com/b")), 4);
         assert_eq!(turn.cite(&page("https://example.com/a")), 3);
+
+        // The reply keeps the saved form of its passage and gets each page once.
+        let mut reply = Message::user(ConversationId::new(), None, "");
+        reply.citations.push(KnowledgeCitation {
+            citation_index: 2,
+            folder_name: "saved".into(),
+            ..KnowledgeCitation::default()
+        });
+        assert!(turn.add_pages_to(&mut reply));
+        assert!(!turn.add_pages_to(&mut reply));
+        let saved: Vec<_> = reply
+            .citations
+            .iter()
+            .map(|c| (c.citation_index, c.folder_name.as_str()))
+            .collect();
+        assert_eq!(saved, [(2, "saved"), (3, "Web"), (4, "Web")]);
     }
 
     #[test]

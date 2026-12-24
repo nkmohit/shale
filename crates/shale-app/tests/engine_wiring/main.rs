@@ -36,6 +36,7 @@ use tokio::sync::mpsc;
 mod global_hotkey;
 mod imported_themes;
 mod knowledge_scope;
+mod knowledge_sources;
 mod mcp_grant_schema_binding;
 mod mcp_security;
 mod preferences_and_import_export;

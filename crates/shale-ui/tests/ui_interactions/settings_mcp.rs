@@ -1015,6 +1015,7 @@ fn web_search_toggle_backend_key_and_citation_flow(cx: &mut TestAppContext) {
                         excerpt: "Snippet".into(),
                         score: 0.0,
                         url: Some("https://example.com/a".into()),
+                        ..Default::default()
                     }],
                 },
                 window,

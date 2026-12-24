@@ -555,6 +555,13 @@ CREATE INDEX idx_conversation_knowledge_folders_folder
     ON conversation_knowledge_folders(folder_id);
 "#;
 
+/// Schema version 14: the sources each reply was based on, as a
+/// JSON array of `shale_core::KnowledgeCitation`. Older replies keep an empty
+/// list, because their sources were never saved.
+const V14_MESSAGE_CITATIONS: &str = r#"
+ALTER TABLE messages ADD COLUMN citations_json TEXT NOT NULL DEFAULT '[]';
+"#;
+
 /// All migrations in ascending version order.
 pub const MIGRATIONS: &[Migration] = &[
     Migration {
@@ -621,6 +628,11 @@ pub const MIGRATIONS: &[Migration] = &[
         version: 13,
         name: "conversation_knowledge_folders",
         sql: V13_CONVERSATION_KNOWLEDGE_FOLDERS,
+    },
+    Migration {
+        version: 14,
+        name: "message_citations",
+        sql: V14_MESSAGE_CITATIONS,
     },
 ];
 
