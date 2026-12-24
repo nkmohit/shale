@@ -98,10 +98,10 @@ async fn attach_files_ingests_text_png_folder_and_rejects_binary() {
     assert_eq!(text_att.mime_type, "text/x-rust");
     assert!(text_att.data_base64.is_some());
 
-    // 2. PNG image ingestion (a readable 1x1 PNG, because damaged images are refused)
+    // 2. PNG image ingestion (a complete 1x1 PNG: damaged images are refused)
     let png_file = dir.path().join("shot.png");
     let mut png_bytes = Vec::new();
-    image::DynamicImage::new_rgb8(1, 1)
+    image::GrayImage::new(1, 1)
         .write_to(
             &mut std::io::Cursor::new(&mut png_bytes),
             image::ImageFormat::Png,

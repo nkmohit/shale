@@ -4,6 +4,7 @@ use shale_core::{Attachment, CoreEvent, NotificationLevel};
 use tokio_util::sync::CancellationToken;
 
 use super::foreign_image::{ForeignFormat, max_image_file_bytes};
+use super::image_metadata::strip_image_metadata;
 use super::images::{convert_foreign_image, fit_image_attachment};
 use super::knowledge::handle_add_knowledge_folder;
 use super::*;
@@ -134,9 +135,15 @@ pub(super) fn ingest_local_file(raw_path: &str) -> Result<Attachment, String> {
                 "image exceeds the {} MiB limit",
                 shale_core::MAX_IMAGE_BYTES / (1024 * 1024)
             ));
+        } else if shale_core::sniff_image_mime(&bytes).is_none() {
+            return Err(
+                "file content is not a PNG, JPEG, WebP, GIF, BMP, TIFF, HEIC, or AVIF image".into(),
+            );
         }
-        let image_mime = shale_core::sniff_image_mime(&bytes)
-            .ok_or("file content is not a PNG, JPEG, WebP, GIF, BMP, TIFF, HEIC, or AVIF image")?;
+        // Phone photos carry GPS position, camera serial and capture time.
+        let bytes = strip_image_metadata(&bytes)?.bytes;
+        let image_mime =
+            shale_core::sniff_image_mime(&bytes).ok_or("file content is not a supported image")?;
         let size_bytes = bytes.len() as u64;
         let data_base64 = shale_core::encode_base64(&bytes);
         let mut attachment = Attachment {
@@ -301,12 +308,7 @@ fn attachment_from_fetched_url(fetched: shale_providers::FetchedUrlContext) -> A
 
 pub(super) async fn handle_fetch_url_context(state: &Arc<EngineState>, url: String) {
     match shale_providers::fetch_url_context(&url).await {
-        Ok(fetched) => {
-            state.emit(CoreEvent::ContextAttachmentReady {
-                attachment: attachment_from_fetched_url(fetched),
-                source_url: Some(url),
-            });
-        }
+        Ok(fetched) => publish_url_context(state, fetched, url),
         Err(err) => {
             state.emit(CoreEvent::ContextAttachmentFailed {
                 label: url.clone(),
@@ -318,6 +320,22 @@ pub(super) async fn handle_fetch_url_context(state: &Arc<EngineState>, url: Stri
     }
 }
 
+/// Attaches a fetched page and tells the user if its text is probably incomplete.
+pub(super) fn publish_url_context(
+    state: &EngineState,
+    mut fetched: shale_providers::FetchedUrlContext,
+    source_url: String,
+) {
+    let warning = fetched.warning.take();
+    state.emit(CoreEvent::ContextAttachmentReady {
+        attachment: attachment_from_fetched_url(fetched),
+        source_url: Some(source_url),
+    });
+    if let Some(warning) = warning {
+        state.notify(NotificationLevel::Warning, "Little Text on Page", warning);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -326,9 +344,9 @@ mod tests {
     fn local_attachments_do_not_record_where_the_file_was() {
         let dir = tempfile::tempdir().unwrap();
         let pdf = b"%PDF-1.4\n1 0 obj\n<< /Length 33 >>\nstream\nBT (Quarterly report) Tj ET\nendstream\nendobj\n%%EOF\n";
-        // A readable picture, because damaged images are refused.
+        // A complete picture, because a damaged one is refused.
         let mut png = Vec::new();
-        image::DynamicImage::new_rgb8(1, 1)
+        image::GrayImage::new(1, 1)
             .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
             .unwrap();
         let files: [(&str, &[u8]); 3] = [
@@ -373,6 +391,7 @@ mod tests {
                 content: "Body".into(),
                 size_bytes: 4,
                 truncated: false,
+                warning: None,
             });
             // The composer picks the globe icon from the `https://` prefix.
             assert_eq!(attachment.path, Some(format!("https://{host}")));

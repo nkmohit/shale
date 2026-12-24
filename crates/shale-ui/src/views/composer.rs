@@ -1229,6 +1229,7 @@ impl ShaleRootView {
         }
 
         let attach_btn_focus = keyed_focus_handle("focus-composer-attach", window, cx);
+        let web_toggle = self.render_composer_web_toggle(window, cx);
         let model_picker_focus = keyed_focus_handle("focus-composer-model-picker", window, cx);
         let preset_pill_focus = keyed_focus_handle("focus-composer-preset-pill", window, cx);
         let mcp_toggle_focus = keyed_focus_handle("focus-composer-mcp-toggle", window, cx);
@@ -1413,6 +1414,7 @@ impl ShaleRootView {
                                             .text_color(p.muted_foreground),
                                     ),
                             )
+                            .child(web_toggle)
                             .child(
                                 div()
                                     .id("composer-model-picker")

@@ -36,7 +36,7 @@ const MIB: u64 = 1024 * 1024;
 const MAX_IMAGE_PIXELS: u64 = 120_000_000;
 
 /// Largest decoded pixel buffer.
-const MAX_DECODED_IMAGE_BYTES: u64 = 512 * MIB;
+pub(super) const MAX_DECODED_IMAGE_BYTES: u64 = 512 * MIB;
 
 /// Most memory that the pixel buffers of one image may need at the same time, including
 /// the ones that decoding, converting, resizing and encoding use in between. The file
@@ -186,7 +186,7 @@ fn cached_bytes(result: &FitResult) -> usize {
 /// The decoder fills the missing part of a cut-off JPEG with gray instead of failing.
 /// Segments before the scan are skipped, because an embedded thumbnail has an end
 /// marker of its own.
-fn jpeg_has_end_marker(bytes: &[u8]) -> bool {
+pub(super) fn jpeg_has_end_marker(bytes: &[u8]) -> bool {
     let mut position = 2;
     while let Some([0xFF, marker, rest @ ..]) = bytes.get(position..) {
         match (*marker, rest) {
@@ -299,7 +299,7 @@ fn required_memory(format: ImageFormat, width: u32, height: u32, decoded_bytes: 
 }
 
 /// Checks the size of an image, as read from its header, before it is decoded.
-fn check_decoded_size(
+pub(super) fn check_decoded_size(
     format: ImageFormat,
     width: u32,
     height: u32,
@@ -403,6 +403,12 @@ fn encode_within(
     }
     result.map_err(|err| format!("it could not be converted: {err}"))?;
     Ok(Some(buffer.bytes))
+}
+
+/// Runs `decode`, or returns `None` if it panics. A decoder that panics on a damaged picture
+/// must not fail the turn, because every later turn would replay the picture.
+pub(super) fn catch_decoder_panic<T>(decode: impl FnOnce() -> T) -> Option<T> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(decode)).ok()
 }
 
 fn not_decoded(err: ImageError) -> String {
@@ -612,7 +618,9 @@ fn fit_image_data(data: &str, limits: ImageLimits, cancel: &CancellationToken) -
         .decode(data)
         .map_err(|_| UNREADABLE.to_owned())
         .and_then(|bytes| {
-            Ok(match fit_to_limits(&bytes, limits, cancel)? {
+            let fitted = catch_decoder_panic(|| fit_to_limits(&bytes, limits, cancel))
+                .unwrap_or_else(|| Err(UNREADABLE.to_owned()))?;
+            Ok(match fitted {
                 Some(converted) => FittedImage::Replaced {
                     size_bytes: converted.bytes.len() as u64,
                     mime_type: converted.mime_type,

@@ -13,6 +13,7 @@ use std::process::{Command, Output};
 
 mod checksums_and_provenance;
 mod packaging_and_manifests;
+mod panic_strategy;
 mod signing_and_workflow;
 mod tarball_and_appimage;
 mod windows_executable;

@@ -11,14 +11,15 @@ use shale_core::{
 };
 use shale_mcp::{ToolOutputBudget, apply_tool_output_budget};
 use shale_providers::{
-    ChatRequest, CoalesceConfig, CoalescedEvent, FinishReason, PromptReuse, ProviderError,
-    coalesce_stream,
+    ChatRequest, CoalesceConfig, CoalescedEvent, FinishReason, PAUSED_TURN_REASON, PromptReuse,
+    ProviderError, coalesce_stream,
 };
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
+use super::image_metadata::clean_history_images;
 use super::images::{
     OmittedImage, fit_history_images, fit_request, left_out_images_notice, omit_oldest_images,
-    omitted_images_warning, sent_images,
+    sent_images,
 };
 use super::knowledge::inject_knowledge_context;
 use super::mcp::{
@@ -28,6 +29,7 @@ use super::mcp::{
 use super::streaming::ActiveStreamGuard;
 use super::titles::maybe_spawn_background_auto_title;
 use super::turns::{combine_usage, finalize_cancelled, persist_and_emit_stream_error};
+use super::web_tools::{NATIVE_SEARCH_REFUSED_HINT, WebTurn, is_native_search_refusal};
 use super::{EngineState, FILTERED_TOOL_CALL_REASON, TRUNCATED_TOOL_CALL_REASON};
 
 pub(super) struct AssistantStreamParams {
@@ -182,6 +184,9 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             conversation_id,
             message_id,
             done_tx,
+            initial_message: assistant_msg.clone(),
+            suppress_events: Arc::clone(&suppress_events),
+            persist_lock: Arc::clone(&persist_lock),
         };
 
         let overall_started = Instant::now();
@@ -235,8 +240,8 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
         };
 
         let own_system_prompt = params.system_prompt.clone();
-        if use_knowledge
-            && !inject_knowledge_context(
+        let knowledge_citations = if use_knowledge {
+            inject_knowledge_context(
                 &state,
                 conversation_id,
                 message_id,
@@ -246,7 +251,10 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                 &suppress_events,
             )
             .await
-        {
+        } else {
+            Some(Vec::new())
+        };
+        let Some(knowledge_citations) = knowledge_citations else {
             finalize_cancelled(
                 &state,
                 &mut assistant_msg,
@@ -258,7 +266,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             )
             .await;
             return;
-        }
+        };
 
         let request_limits = shale_core::request_limits(
             resolved_cfg.kind,
@@ -266,24 +274,32 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             state.cached_context_window(Some(resolved_cfg.id), provider_kind, &model_id),
         );
         let mut left_out_images = Vec::new();
-        // Images are replayed on every turn, and this turn may use another provider than
-        // the one they were attached for. Fit them once, before the tool rounds.
+        // Images are replayed on every turn. Those stored by older versions or imported still hold
+        // their metadata, and this turn may use another provider than the one they were attached
+        // for. Prepare them once, before the tool rounds. The stored messages do not change.
         if history.iter().any(|msg| !msg.attachments.is_empty()) {
-            // Images that are not sent anyway need no work. How many are left also decides how
-            // large each may be.
-            left_out_images = omit_oldest_images(
-                &mut history,
-                request_limits.max_images.unwrap_or(usize::MAX),
-                usize::MAX,
-            );
-            let limits = shale_providers::image_limits_for_request(
-                resolved_cfg.kind,
-                sent_images(&history).images,
-            );
             let fit_cancel = cancel.clone();
+            let task_state = Arc::clone(&state);
+            let provider_kind = resolved_cfg.kind;
             let fit_task = tokio::task::spawn_blocking(move || {
-                let omitted = fit_history_images(&mut history, limits, &fit_cancel);
-                (history, omitted)
+                // Clean first: this also turns a picture, so that fitting finds it upright.
+                let mut omitted = clean_history_images(&mut history);
+                // The cached tree gets the cleaned images, but none of the changes below. They
+                // depend on the provider of this turn.
+                task_state.cache_cleaned_images(conversation_id, &history);
+                // Images that are not sent anyway need no work. How many are left also decides
+                // how large each may be.
+                let left_out = omit_oldest_images(
+                    &mut history,
+                    request_limits.max_images.unwrap_or(usize::MAX),
+                    usize::MAX,
+                );
+                let limits = shale_providers::image_limits_for_request(
+                    provider_kind,
+                    sent_images(&history).images,
+                );
+                omitted.extend(fit_history_images(&mut history, limits, &fit_cancel));
+                (history, omitted, left_out)
             });
             // Stop ends the turn at once. The task sees the same token and ends soon after.
             let fitted = tokio::select! {
@@ -305,14 +321,11 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                 return;
             };
             match fitted {
-                Ok((fitted_history, omitted)) => {
+                Ok((fitted_history, omitted, left_out)) => {
                     history = fitted_history;
-                    if !omitted.is_empty() && !suppress_events.load(Ordering::SeqCst) {
-                        state.notify(
-                            NotificationLevel::Warning,
-                            "Image Not Sent",
-                            omitted_images_warning(&omitted),
-                        );
+                    left_out_images = left_out;
+                    if !suppress_events.load(Ordering::SeqCst) {
+                        state.notify_images_not_sent(&omitted);
                     }
                 }
                 Err(err) => {
@@ -336,6 +349,17 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             .map_or(0, |prompt| prompt.len());
 
         let effective_provider_id = Some(resolved_cfg.id);
+        let web = WebTurn::prepare(
+            &state,
+            client.as_ref(),
+            &model_id,
+            state.cached_supports_tools(effective_provider_id, provider_kind, &model_id),
+            &assistant_msg,
+            &history,
+            knowledge_citations,
+        )
+        .await;
+
         let mut replay_state: HashMap<String, Value> = HashMap::new();
         let mut last_persist = Instant::now();
         let max_rounds = state.config.max_tool_rounds.max(1);
@@ -378,7 +402,10 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                 );
             }
 
-            let tools = state.mcp.tools();
+            let mut tools = state.mcp.tools();
+            if let Some(web) = &web {
+                tools.extend(web.tool_specs());
+            }
             let prompt_reuse = if has_turn_only_context {
                 PromptReuse::Turn {
                     stable_system_bytes,
@@ -391,6 +418,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             };
             let mut chat_req = ChatRequest::new(model_id.clone(), req_history, params.clone())
                 .with_tools(tools)
+                .with_native_web_search(web.as_ref().is_some_and(|w| w.native_search))
                 .with_replay_state(replay_state.clone())
                 .with_prompt_reuse(prompt_reuse)
                 .with_response_header_timeout(state.response_header_timeout())
@@ -434,10 +462,14 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                         )
                         .await;
                     } else {
+                        let mut message = err.to_string();
+                        if chat_req.native_web_search && is_native_search_refusal(&err) {
+                            message.push_str(NATIVE_SEARCH_REFUSED_HINT);
+                        }
                         persist_and_emit_stream_error(
                             &state,
                             &mut assistant_msg,
-                            err.to_string(),
+                            message,
                             &suppress_events,
                             &persist_lock,
                         )
@@ -545,6 +577,19 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                             arguments,
                             provider_state,
                         });
+                    }
+                    Ok(CoalescedEvent::WebCitation(page)) => {
+                        if let Some(web) = &web {
+                            web.add_native_citation(&state, &page, &suppress_events);
+                        }
+                    }
+                    Ok(CoalescedEvent::ReplayState {
+                        provider_call_id,
+                        state,
+                    }) => {
+                        // In memory only: search results are large, and later
+                        // messages do not send them back.
+                        replay_state.insert(provider_call_id, state);
                     }
                     Ok(CoalescedEvent::Usage(u)) => {
                         round_usage = Some(u);
@@ -726,6 +771,14 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                     },
                 );
                 if emitted {
+                    if matches!(&round_finish, Some(FinishReason::Other(r)) if r == PAUSED_TURN_REASON)
+                    {
+                        state.notify(
+                            NotificationLevel::Warning,
+                            "Answer May Be Incomplete",
+                            "The provider paused this turn during a long web search. Send a follow-up message to continue.",
+                        );
+                    }
                     state.record_message_cost(&assistant_msg).await;
                     state
                         .emit_conversation_summary_updated(conversation_id)
@@ -826,6 +879,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                 message_id,
                 round_span,
                 chat_req: &chat_req,
+                web: web.as_ref(),
                 cancel: &cancel,
                 suppress_events: &suppress_events,
                 persist_lock: &persist_lock,

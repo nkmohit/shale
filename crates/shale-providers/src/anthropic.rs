@@ -10,19 +10,22 @@ use reqwest::dns::Resolve;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use shale_core::mcp::ToolCallRecord;
 use shale_core::provider::{ModelInfo, ProviderConfig, ProviderKind, SecretKey, TokenUsage};
 use shale_core::tree::{Message, Role};
+use shale_core::web_search::WebSearchResult;
 use tokio_util::sync::CancellationToken;
 
 use crate::catalog::{
     AnthropicThinkingMode, anthropic_capabilities, anthropic_fallback_catalog,
     anthropic_max_output, anthropic_model, anthropic_supports_thinking,
+    anthropic_supports_web_search,
 };
 use crate::convert::{
     MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, args_object, assistant_has_payload,
     assistant_replay_rounds, attachment_text, bare_model, call_id, inline_image,
-    next_synthetic_call_id, object_schema, parse_tool_arguments, system_text, tool_replay_state,
-    tool_result,
+    message_matches_provider_model, next_synthetic_call_id, object_schema, parse_tool_arguments,
+    system_text, tool_replay_state, tool_result,
 };
 use crate::error::{ProviderError, redact};
 use crate::http::{
@@ -32,8 +35,8 @@ use crate::http::{
 };
 use crate::sse::SseEvent;
 use crate::traits::{
-    ChatRequest, FinishReason, LlmProvider, PartStream, PromptReuse, StreamPart,
-    finish_reason_for_turn,
+    ChatRequest, FinishReason, LlmProvider, PAUSED_TURN_REASON, PartStream, PromptReuse,
+    StreamPart, finish_reason_for_turn,
 };
 
 /// Anthropic API version header value.
@@ -41,6 +44,35 @@ pub const ANTHROPIC_VERSION: &str = "2023-06-01";
 
 const MAX_MODEL_PAGES: usize = 20;
 const MAX_ACTIVE_BLOCKS: usize = 256;
+
+/// Searches Claude may run for one user message. Each one is billed by Anthropic.
+///
+/// Anthropic counts `max_uses` over the whole turn, including searches made
+/// before a client tool result, but only sees the earlier ones because
+/// [`serialize_messages`] sends their blocks back. The value must stay the same
+/// on every request of the turn: lowering it would count searches twice, and
+/// changing `tools` invalidates earlier thinking blocks.
+const MAX_NATIVE_WEB_SEARCHES: u32 = 5;
+
+/// Replay-state key holding the ordered content blocks of a tool round.
+const CONTENT_BLOCKS_KEY: &str = "content_blocks";
+
+/// Returns whether `block` belongs to a server-side web search.
+fn is_web_search_block(block: &Value) -> bool {
+    matches!(
+        block.get("type").and_then(Value::as_str),
+        Some("server_tool_use" | "web_search_tool_result")
+    )
+}
+
+/// Returns whether an earlier round of this turn already used native search.
+fn replays_web_search(req: &ChatRequest) -> bool {
+    req.replay_state
+        .values()
+        .filter_map(|state| state.get(CONTENT_BLOCKS_KEY)?.as_array())
+        .flatten()
+        .any(is_web_search_block)
+}
 
 /// Client for the Anthropic Messages API.
 pub struct AnthropicProvider {
@@ -319,7 +351,7 @@ impl AnthropicProvider {
             }
         }
 
-        if !req.tools.is_empty() {
+        if !req.tools.is_empty() || req.native_web_search {
             let mut tools: Vec<Value> = req
                 .wire_tools()
                 .map(|(wire_name, spec)| {
@@ -330,6 +362,15 @@ impl AnthropicProvider {
                     })
                 })
                 .collect();
+            if req.native_web_search {
+                // The basic tool version calls search directly. Later versions
+                // run it inside code execution, which needs container handling.
+                tools.push(json!({
+                    "type": "web_search_20250305",
+                    "name": "web_search",
+                    "max_uses": MAX_NATIVE_WEB_SEARCHES,
+                }));
+            }
             if caching && let Some(last_tool) = tools.last_mut() {
                 mark_cache_breakpoint(last_tool);
             }
@@ -520,6 +561,32 @@ fn is_thinking_block_replay_error(lower: &str) -> bool {
         || lower.contains("redacted_thinking")
 }
 
+/// Serializes one client tool call.
+fn tool_use_block(req: &ChatRequest, tc: &ToolCallRecord) -> Value {
+    json!({
+        "type": "tool_use",
+        "id": call_id(tc),
+        "name": req.tool_names.wire_name(&tc.server_id, &tc.tool_name),
+        "input": args_object(&tc.arguments),
+    })
+}
+
+/// Serializes the results of one round's client tool calls.
+fn tool_result_blocks(tool_calls: &[ToolCallRecord]) -> Vec<Value> {
+    tool_calls
+        .iter()
+        .map(|tc| {
+            let (content, is_error) = tool_result(tc);
+            json!({
+                "type": "tool_result",
+                "tool_use_id": call_id(tc),
+                "content": content,
+                "is_error": is_error,
+            })
+        })
+        .collect()
+}
+
 /// Converts conversation history into Anthropic's strict alternating user/assistant messages.
 fn serialize_messages(
     req: &ChatRequest,
@@ -570,6 +637,45 @@ fn serialize_messages(
 
                 for round in assistant_replay_rounds(msg) {
                     let mut blocks = Vec::new();
+                    // A round that ran with native web search goes back in its
+                    // original block order. Without the search blocks Claude
+                    // loses the results, restarts the search limit, and never
+                    // runs a search deferred behind a client tool call.
+                    let recorded = round
+                        .tool_calls
+                        .first()
+                        .filter(|_| {
+                            message_matches_provider_model(msg, ProviderKind::Anthropic, &req.model)
+                        })
+                        .and_then(|tc| req.replay_state.get(&call_id(tc)))
+                        .and_then(|state| state.get(CONTENT_BLOCKS_KEY))
+                        .and_then(Value::as_array);
+                    if let Some(recorded) = recorded {
+                        for block in recorded {
+                            match block.get("type").and_then(Value::as_str) {
+                                Some("thinking" | "redacted_thinking") => {
+                                    if allow_thinking_for_msg {
+                                        blocks.push(block.clone());
+                                        sent_any_thinking = true;
+                                    }
+                                }
+                                Some("tool_use") => {
+                                    let id = block.get("id").and_then(Value::as_str);
+                                    if let Some(tc) = round
+                                        .tool_calls
+                                        .iter()
+                                        .find(|tc| Some(call_id(tc).as_str()) == id)
+                                    {
+                                        blocks.push(tool_use_block(req, tc));
+                                    }
+                                }
+                                _ => blocks.push(block.clone()),
+                            }
+                        }
+                        push_turn(&mut turns, "assistant", blocks);
+                        push_turn(&mut turns, "user", tool_result_blocks(round.tool_calls));
+                        continue;
+                    }
                     // Replay the leading thinking block(s) before any text/tool_use block so
                     // extended-thinking assistant turns always begin with thinking, while
                     // preserving interleaved thinking blocks attached to subsequent tool_use calls.
@@ -599,7 +705,6 @@ fn serialize_messages(
                         blocks.push(json!({ "type": "text", "text": round.text }));
                     }
                     for (idx, tc) in round.tool_calls.iter().enumerate() {
-                        let cid = call_id(tc);
                         if allow_thinking_for_msg
                             && (idx > 0 || !first_thinking_emitted)
                             && let Some(arr) = tool_replay_state(
@@ -619,13 +724,7 @@ fn serialize_messages(
                                 sent_prior_turn_thinking = true;
                             }
                         }
-                        let wire_name = req.tool_names.wire_name(&tc.server_id, &tc.tool_name);
-                        blocks.push(json!({
-                            "type": "tool_use",
-                            "id": cid,
-                            "name": wire_name,
-                            "input": args_object(&tc.arguments),
-                        }));
+                        blocks.push(tool_use_block(req, tc));
                     }
                     if blocks.is_empty() {
                         continue;
@@ -633,20 +732,7 @@ fn serialize_messages(
                     push_turn(&mut turns, "assistant", blocks);
 
                     if !round.tool_calls.is_empty() {
-                        let result_blocks: Vec<Value> = round
-                            .tool_calls
-                            .iter()
-                            .map(|tc| {
-                                let (content, is_error) = tool_result(tc);
-                                json!({
-                                    "type": "tool_result",
-                                    "tool_use_id": call_id(tc),
-                                    "content": content,
-                                    "is_error": is_error,
-                                })
-                            })
-                            .collect();
-                        push_turn(&mut turns, "user", result_blocks);
+                        push_turn(&mut turns, "user", tool_result_blocks(round.tool_calls));
                     }
                 }
             }
@@ -727,6 +813,14 @@ fn build_user_blocks(msg: &Message) -> Result<Vec<Value>, ProviderError> {
 impl LlmProvider for AnthropicProvider {
     fn kind(&self) -> ProviderKind {
         ProviderKind::Anthropic
+    }
+
+    fn supports_native_web_search(&self, model: &str) -> bool {
+        // Anthropic-compatible proxies often reject or ignore server tools, so
+        // only the official API is trusted to run them.
+        url::Url::parse(self.chat_base.current())
+            .is_ok_and(|url| url.host_str() == Some("api.anthropic.com"))
+            && anthropic_supports_web_search(model)
     }
 
     async fn list_models(&self) -> Result<Vec<ModelInfo>, ProviderError> {
@@ -965,7 +1059,11 @@ impl LlmProvider for AnthropicProvider {
         };
 
         let bytes = byte_stream(resp, self.label(), self.api_key.clone());
-        let decoder = AnthropicSseDecoder::new(self.api_key.clone());
+        let decoder = AnthropicSseDecoder::new(
+            self.api_key.clone(),
+            req.native_web_search,
+            replays_web_search(&req),
+        );
         Ok(drive_sse(
             bytes,
             decoder,
@@ -1038,7 +1136,18 @@ struct WireAnthropicUsage {
 }
 
 enum ActiveBlock {
-    Text,
+    /// Text already streamed out, kept with its citations only for replay.
+    Text {
+        text: String,
+        citations: Vec<Value>,
+    },
+    /// A search Claude asked Anthropic to run; `block` is its start payload.
+    ServerToolUse {
+        block: Value,
+        json_buf: String,
+    },
+    /// Results of a server-side search, which arrive complete.
+    WebSearchResult(Value),
     Thinking {
         text: String,
         signature: String,
@@ -1068,6 +1177,12 @@ struct AnthropicSseDecoder {
     secret: Option<SecretKey>,
     blocks: HashMap<usize, ActiveBlock>,
     thinking_blocks: Vec<Value>,
+    /// Whether to keep `content` so the round can be sent back unchanged.
+    record_content: bool,
+    /// Finished content blocks in response order.
+    content: Vec<Value>,
+    /// Whether this turn has already used native web search.
+    saw_web_search: bool,
     pending_tools: Vec<PendingAnthropicTool>,
     emitted_tool_calls: bool,
     tool_call_count: usize,
@@ -1081,11 +1196,14 @@ struct AnthropicSseDecoder {
 }
 
 impl AnthropicSseDecoder {
-    fn new(secret: Option<SecretKey>) -> Self {
+    fn new(secret: Option<SecretKey>, record_content: bool, saw_web_search: bool) -> Self {
         Self {
             secret,
             blocks: HashMap::new(),
             thinking_blocks: Vec::new(),
+            record_content,
+            content: Vec::new(),
+            saw_web_search,
             pending_tools: Vec::new(),
             emitted_tool_calls: false,
             tool_call_count: 0,
@@ -1133,11 +1251,32 @@ impl AnthropicSseDecoder {
 
     fn map_stop_reason(reason: &str) -> FinishReason {
         match reason {
-            "end_turn" | "stop_sequence" | "pause_turn" => FinishReason::Stop,
+            "end_turn" | "stop_sequence" => FinishReason::Stop,
+            "pause_turn" => FinishReason::Other(PAUSED_TURN_REASON.to_owned()),
             "max_tokens" | "model_context_window_exceeded" => FinishReason::Length,
             "tool_use" => FinishReason::ToolCalls,
             "refusal" => FinishReason::ContentFilter,
             other => FinishReason::Other(other.to_owned()),
+        }
+    }
+
+    /// Keeps a finished block for replay when native web search is on.
+    fn record_block(&mut self, block: Value) {
+        if self.record_content {
+            self.saw_web_search |= is_web_search_block(&block);
+            self.content.push(block);
+        }
+    }
+
+    /// Keeps a finished thinking block for replay.
+    ///
+    /// Search blocks are replayed within the turn but not stored with the
+    /// message. Thinking that followed one is bound to it, so storing that
+    /// thinking on the tool call would make every later message fail with 400.
+    fn record_thinking(&mut self, block: Value) {
+        self.record_block(block.clone());
+        if !self.saw_web_search {
+            self.thinking_blocks.push(block);
         }
     }
 
@@ -1153,6 +1292,12 @@ impl AnthropicSseDecoder {
         json_buf: String,
         initial_input: Option<Value>,
     ) {
+        let id = if id.is_empty() {
+            next_synthetic_call_id()
+        } else {
+            id
+        };
+        self.record_block(json!({ "type": "tool_use", "id": id }));
         let pending_thinking = std::mem::take(&mut self.thinking_blocks);
         let provider_state = if pending_thinking.is_empty() {
             None
@@ -1170,6 +1315,7 @@ impl AnthropicSseDecoder {
 
     fn emit_pending_tools(&mut self, out: &mut VecDeque<StreamPart>) {
         let truncated = matches!(self.stop_reason, Some(FinishReason::Length));
+        let replay_key = self.pending_tools.first().map(|tool| tool.id.clone());
         for tool in self.pending_tools.drain(..) {
             let arguments = if !tool.json_buf.trim().is_empty() {
                 parse_tool_arguments(&tool.json_buf, truncated)
@@ -1181,17 +1327,21 @@ impl AnthropicSseDecoder {
             } else {
                 parse_tool_arguments("", truncated)
             };
-            let provider_call_id = if tool.id.is_empty() {
-                next_synthetic_call_id()
-            } else {
-                tool.id
-            };
             self.emitted_tool_calls = true;
             out.push_back(StreamPart::ToolCall {
-                provider_call_id,
+                provider_call_id: tool.id,
                 name: tool.name,
                 arguments,
                 provider_state: tool.provider_state,
+            });
+        }
+        let content = std::mem::take(&mut self.content);
+        if let Some(provider_call_id) = replay_key
+            && !content.is_empty()
+        {
+            out.push_back(StreamPart::ReplayState {
+                provider_call_id,
+                state: json!({ CONTENT_BLOCKS_KEY: content }),
             });
         }
     }
@@ -1244,12 +1394,24 @@ impl SseDecoder for AnthropicSseDecoder {
                     .unwrap_or("");
                 let block = match cb_type {
                     "text" => {
-                        if let Some(t) = cb.and_then(|o| o.get("text")).and_then(Value::as_str)
-                            && !t.is_empty()
-                        {
-                            out.push_back(StreamPart::Text(t.to_owned()));
+                        let initial = cb
+                            .and_then(|o| o.get("text"))
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if !initial.is_empty() {
+                            out.push_back(StreamPart::Text(initial.to_owned()));
                         }
-                        ActiveBlock::Text
+                        ActiveBlock::Text {
+                            text: initial.to_owned(),
+                            citations: Vec::new(),
+                        }
+                    }
+                    "server_tool_use" if self.record_content => ActiveBlock::ServerToolUse {
+                        block: val["content_block"].clone(),
+                        json_buf: String::new(),
+                    },
+                    "web_search_tool_result" if self.record_content => {
+                        ActiveBlock::WebSearchResult(val["content_block"].clone())
                     }
                     "thinking" => {
                         let initial = cb
@@ -1334,7 +1496,38 @@ impl SseDecoder for AnthropicSseDecoder {
                         if let Some(t) = delta.get("text").and_then(Value::as_str)
                             && !t.is_empty()
                         {
+                            if self.record_content
+                                && let Some(ActiveBlock::Text { text, .. }) =
+                                    self.blocks.get_mut(&index)
+                            {
+                                text.push_str(t);
+                            }
                             out.push_back(StreamPart::Text(t.to_owned()));
+                        }
+                    }
+                    "citations_delta" => {
+                        if self.record_content
+                            && let Some(citation) = delta.get("citation")
+                            && let Some(ActiveBlock::Text { citations, .. }) =
+                                self.blocks.get_mut(&index)
+                        {
+                            citations.push(citation.clone());
+                        }
+                        if let Some(citation) = delta.get("citation")
+                            && let Some(url) = citation.get("url").and_then(Value::as_str)
+                        {
+                            let field = |name: &str| {
+                                citation
+                                    .get(name)
+                                    .and_then(Value::as_str)
+                                    .unwrap_or_default()
+                                    .to_owned()
+                            };
+                            out.push_back(StreamPart::WebCitation(WebSearchResult {
+                                title: field("title"),
+                                url: url.to_owned(),
+                                snippet: field("cited_text"),
+                            }));
                         }
                     }
                     "thinking_delta" => {
@@ -1359,8 +1552,10 @@ impl SseDecoder for AnthropicSseDecoder {
                     }
                     "input_json_delta" => {
                         if let Some(part) = delta.get("partial_json").and_then(Value::as_str)
-                            && let Some(ActiveBlock::ToolUse { json_buf, .. }) =
-                                self.blocks.get_mut(&index)
+                            && let Some(
+                                ActiveBlock::ToolUse { json_buf, .. }
+                                | ActiveBlock::ServerToolUse { json_buf, .. },
+                            ) = self.blocks.get_mut(&index)
                         {
                             if json_buf.len().saturating_add(part.len()) > MAX_TOOL_CALL_ARG_BYTES {
                                 return Err(ProviderError::Protocol(format!(
@@ -1379,7 +1574,7 @@ impl SseDecoder for AnthropicSseDecoder {
                     match block {
                         ActiveBlock::Thinking { text, signature } => {
                             if !signature.is_empty() {
-                                self.thinking_blocks.push(json!({
+                                self.record_thinking(json!({
                                     "type": "thinking",
                                     "thinking": text,
                                     "signature": signature,
@@ -1388,7 +1583,7 @@ impl SseDecoder for AnthropicSseDecoder {
                         }
                         ActiveBlock::RedactedThinking { data } => {
                             if !data.is_empty() {
-                                self.thinking_blocks.push(json!({
+                                self.record_thinking(json!({
                                     "type": "redacted_thinking",
                                     "data": data,
                                 }));
@@ -1400,7 +1595,29 @@ impl SseDecoder for AnthropicSseDecoder {
                             json_buf,
                             initial_input,
                         } => self.queue_tool_use(id, name, json_buf, initial_input),
-                        ActiveBlock::Text | ActiveBlock::Ignored => {}
+                        ActiveBlock::Text { text, citations } => {
+                            // Anthropic rejects blank text blocks on input.
+                            if !text.trim().is_empty() {
+                                let mut block = json!({ "type": "text", "text": text });
+                                if !citations.is_empty() {
+                                    block["citations"] = Value::Array(citations);
+                                }
+                                self.record_block(block);
+                            }
+                        }
+                        ActiveBlock::ServerToolUse {
+                            mut block,
+                            json_buf,
+                        } => {
+                            if let Ok(input @ Value::Object(_)) = serde_json::from_str(&json_buf) {
+                                block["input"] = input;
+                            } else if !block["input"].is_object() {
+                                block["input"] = json!({});
+                            }
+                            self.record_block(block);
+                        }
+                        ActiveBlock::WebSearchResult(block) => self.record_block(block),
+                        ActiveBlock::Ignored => {}
                     }
                 }
             }
