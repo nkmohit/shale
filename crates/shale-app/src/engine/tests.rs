@@ -748,7 +748,9 @@ fn ingest_local_file_types_images_by_content_and_shrinks_oversized_ones() {
         Ok(att) => assert_eq!(att.mime_type, "image/jpeg"),
         // Linux has no decoder, and Windows needs one from the Microsoft Store.
         Err(err) => {
-            assert!(cfg!(not(target_os = "macos")), "{err}");
+            if cfg!(target_os = "macos") {
+                panic!("{err}");
+            }
             assert!(
                 err.contains("HEIC") && err.contains("as JPEG or PNG"),
                 "{err}"

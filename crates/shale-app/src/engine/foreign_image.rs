@@ -65,10 +65,10 @@ impl ForeignFormat {
         let box_end = usize::try_from(box_size).ok()?.min(bytes.len());
         let major = bytes.get(8..12)?;
         // Four bytes after the major brand hold its version.
-        let compatible = bytes.get(16..box_end).unwrap_or_default().chunks_exact(4);
+        let (compatible, _) = bytes.get(16..box_end).unwrap_or_default().as_chunks::<4>();
         let has_brand = |wanted: &[&[u8; 4]]| {
             std::iter::once(major)
-                .chain(compatible.clone())
+                .chain(compatible.iter().map(|brand| brand.as_slice()))
                 .any(|brand| wanted.iter().any(|name| brand == name.as_slice()))
         };
         if has_brand(&[b"avif", b"avis"]) {
