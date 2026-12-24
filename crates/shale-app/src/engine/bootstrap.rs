@@ -550,6 +550,7 @@ pub(super) fn dispatch_sync_window_state(state: &Arc<EngineState>) {
         s.resend_search_index_status();
         let store = Arc::clone(&s.store);
         let snapshot = tokio::task::spawn_blocking(move || {
+            let restore_prepared = store.path().is_some_and(shale_store::is_restore_prepared);
             let conversations = store.list_conversations().unwrap_or_default();
             let folders = store.list_folders().unwrap_or_default();
             let preferences = store
@@ -574,14 +575,26 @@ pub(super) fn dispatch_sync_window_state(state: &Arc<EngineState>) {
                 presets,
                 active_preset_id,
                 themes,
+                restore_prepared,
             )
         })
         .await;
-        if let Ok((conversations, folders, mut preferences, presets, active_preset_id, themes)) =
-            snapshot
+        if let Ok((
+            conversations,
+            folders,
+            mut preferences,
+            presets,
+            active_preset_id,
+            themes,
+            restore_prepared,
+        )) = snapshot
         {
             if s.shutdown.is_cancelled() {
                 return;
+            }
+            // Lets a window that was opened later cancel the restore too.
+            if restore_prepared {
+                s.emit(CoreEvent::DatabaseRestoreChanged { prepared: true });
             }
             // The disk may still list a grant whose removal could not be saved, and
             // every window would then show that tool as allowed.

@@ -2148,6 +2148,10 @@ pub struct ShaleUiState {
     pub local_discovery_in_progress: bool,
     pub last_import_summary: Option<ImportSummary>,
     pub last_external_config_import: Option<(String, usize, usize)>,
+    /// A database restore waits for the next start.
+    pub database_restore_prepared: bool,
+    /// Backup that the user chose and has not confirmed yet.
+    pub database_restore_candidate: Option<String>,
     pub presets: Vec<AssistantPreset>,
     pub active_preset_id: Option<PresetId>,
     pub prompt_library: PromptLibrary,
@@ -2345,6 +2349,8 @@ impl Default for ShaleUiState {
             local_discovery_in_progress: false,
             last_import_summary: None,
             last_external_config_import: None,
+            database_restore_prepared: false,
+            database_restore_candidate: None,
             presets,
             active_preset_id,
             prompt_library: PromptLibrary::with_defaults(),
@@ -4534,6 +4540,9 @@ impl ShaleUiState {
             }
             CoreEvent::ImportCompleted { summary } => {
                 self.last_import_summary = Some(summary);
+            }
+            CoreEvent::DatabaseRestoreChanged { prepared } => {
+                self.database_restore_prepared = prepared;
             }
             CoreEvent::CostSummaryUpdated {
                 period,

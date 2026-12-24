@@ -40,6 +40,10 @@ pub enum StoreError {
     #[error("database schema version {found} is newer than supported version {supported}")]
     SchemaTooNew { found: i64, supported: i64 },
 
+    /// Another connection has the database open.
+    #[error("the database {} is in use; quit Shale and every other program that has it open, then try again", .0.display())]
+    InUse(std::path::PathBuf),
+
     /// It is unknown whether a database exists at `location`, so no new one was
     /// created that would hide it.
     #[error("cannot tell whether a database exists at {location}: {reason}")]

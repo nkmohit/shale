@@ -224,6 +224,8 @@ pub(super) enum BackgroundTaskKey {
         run_id: u64,
     },
     RegenerateTitle(ConversationId),
+    BackupDatabase,
+    DatabaseRestore,
     RefreshModels {
         provider_id: Option<ProviderId>,
         provider: ProviderKind,

@@ -10,6 +10,7 @@
 //! All operations are synchronous. Callers on async executors or UI threads
 //! must run them on a blocking worker.
 
+pub mod backup;
 pub mod db;
 pub mod error;
 pub mod export;
@@ -32,6 +33,11 @@ pub mod secrets;
 ))]
 mod split_secrets;
 
+pub use backup::{
+    BackupReport, ExistingFile, PendingRestore, RestoreReport, backup_database_file,
+    cancel_pending_restore, finish_pending_restore, is_restore_prepared, prepare_restore,
+    restore_database_from_backup, verify_backup_file,
+};
 pub use db::{Store, write_private_file, write_private_file_atomic, write_private_file_unique};
 pub use error::{StoreError, StoreResult};
 pub use export::{export_conversation_json, export_conversation_markdown};

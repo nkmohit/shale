@@ -400,6 +400,12 @@ fn relocate(
         ensure_private_dir(parent)?;
     }
 
+    // The files of a prepared restore are named after the database and would stay
+    // behind. The restore is finished at the old location first.
+    if crate::backup::is_restore_prepared(legacy) {
+        return Err(io::Error::other("a restore of this database is not finished yet").into());
+    }
+
     fold_into_single_file(legacy)?;
     let mut set_aside = None;
     if target_file == DatabaseFile::Present {
@@ -1161,6 +1167,29 @@ mod tests {
         drop(other);
         assert_eq!(profile.prepare(), profile.moved());
         assert_eq!(titles(&profile.target).len(), 2);
+    }
+
+    #[test]
+    fn a_prepared_restore_is_finished_before_the_move_305() {
+        let profile = Profile::new();
+        let backup = profile.roaming().join("backup.db");
+        let store = open(&profile.legacy);
+        add_chat(&store, "in the backup");
+        store.backup_to_path(&backup).unwrap();
+        add_chat(&store, "after the backup");
+        crate::prepare_restore(&backup, &profile.legacy).unwrap();
+        drop(store);
+
+        let prepared = profile.prepare();
+        assert_eq!(prepared.path, profile.legacy);
+        let finished = crate::finish_pending_restore(&prepared.path).unwrap();
+        assert!(
+            matches!(finished, crate::PendingRestore::Finished(_)),
+            "{finished:?}"
+        );
+
+        assert_eq!(profile.prepare(), profile.moved());
+        assert_eq!(titles(&profile.target), ["in the backup"]);
     }
 
     #[test]
