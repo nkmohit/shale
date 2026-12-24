@@ -16,7 +16,7 @@ const RUNS: usize = if cfg!(debug_assertions) { 3 } else { 15 };
 /// Measured exports of a chat that is twice as long.
 const LONGER_RUNS: usize = if cfg!(debug_assertions) { 2 } else { 5 };
 
-/// Measures the export with redaction and all content, and checks that a chat of twice the length
+/// Measures the export with every option on, and checks that a chat of twice the length
 /// does not take much more than twice as long. The second check finds work that grows with the
 /// square of the length, also on a slow computer where the time alone says little.
 #[must_use]
@@ -47,7 +47,8 @@ pub fn bench_html_export(config: &CiRunConfig) -> GateMeasurement {
         gate_id: "gate10_html_export".to_owned(),
         title: "Shareable HTML Export".to_owned(),
         workload: format!(
-            "{messages} messages with lists, code and links, all content, redaction on"
+            "{messages} messages with lists, code and links, but no tool calls, reasoning or \
+             attachments; redaction on"
         ),
         unit: "ms".to_owned(),
         budget_label: format!("p50 < {limit:.0} ms & < {growth_limit:.1}x for twice the messages"),
@@ -59,9 +60,14 @@ pub fn bench_html_export(config: &CiRunConfig) -> GateMeasurement {
             time_status
         },
         notes: format!(
-            "{} the goal of p50 < {goal:.0} ms for 1000 messages; {} messages take {factor:.2}x \
-             as long",
-            if stats.p50 < goal { "meets" } else { "misses" },
+            "{}; {} messages take {factor:.2}x as long",
+            // The goal is for one length only.
+            if messages == 1_000 {
+                let verdict = if stats.p50 < goal { "meets" } else { "misses" };
+                format!("{verdict} the goal of p50 < {goal:.0} ms for 1000 messages")
+            } else {
+                format!("the goal of p50 < {goal:.0} ms is for 1000 messages, not for {messages}")
+            },
             2 * messages
         ),
     }

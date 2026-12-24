@@ -9,7 +9,7 @@
 //!   no script, and a content security policy forbids everything else as a second barrier.
 //! - Links only open `http`, `https` and `mailto` addresses.
 //! - A message cannot stop the export or make it very large. Text that the Markdown parser
-//!   cannot handle quickly and safely goes into the file as plain text, see [`parser_work`].
+//!   cannot handle quickly and safely goes into the file as plain text, see [`parser_load`].
 
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
@@ -49,7 +49,7 @@ const MAX_MARKDOWN_DEPTH: usize = 48;
 /// for, and even dropping a very deep tree exhausts the stack.
 const MAX_CONTAINERS: usize = 100;
 const MAX_EMPHASIS_MARKERS: usize = 4_000;
-/// Most work for one message and for one export, in the unit of [`parser_work`]. A usual
+/// Most work for one message and for one export, in the unit of [`ParserLoad::work`]. A usual
 /// message needs less than a thousandth of the first.
 const MAX_MESSAGE_WORK: usize = 256 * 1024 * 1024;
 const MAX_EXPORT_WORK: usize = 16 * MAX_MESSAGE_WORK;
@@ -199,8 +199,10 @@ struct Page<'a> {
     models: BTreeSet<String>,
     cost_usd: Option<f64>,
     images_base64: usize,
-    /// How much more [`parser_work`] this export may do.
+    /// How much more [`ParserLoad::work`] this export may do.
     work_left: usize,
+    /// Whether a text went into the file as plain text because it could not be formatted.
+    has_unformatted_text: bool,
     /// Start of every mark for a formula, up to its number. See [`new_math_mark`].
     math_mark: String,
     colored_bytes: usize,
@@ -221,6 +223,7 @@ impl<'a> Page<'a> {
             cost_usd: None,
             images_base64: 0,
             work_left: MAX_EXPORT_WORK,
+            has_unformatted_text: false,
             math_mark: new_math_mark(),
             colored_bytes: 0,
             syntaxes: None,
@@ -528,6 +531,7 @@ impl<'a> Page<'a> {
     fn markdown(&mut self, source: &str) {
         let source = self.redact(source);
         if !self.formatted(&source) {
+            self.has_unformatted_text = true;
             self.plain(&source);
         }
     }
@@ -543,15 +547,17 @@ impl<'a> Page<'a> {
         }
         let mark = self.math_mark.clone();
         let (prepared, math) = take_out_math(source, &mark);
-        // This checks the text that the parser gets, in which formulas have become marks.
-        let work = parser_work(&prepared);
-        if work > MAX_MESSAGE_WORK.min(self.work_left) {
+        // The check and the parser must get exactly the same text, in which formulas have become
+        // marks.
+        let prepared = text_for_parser(&prepared);
+        let load = parser_load(prepared);
+        if load.containers > MAX_CONTAINERS || load.work > MAX_MESSAGE_WORK.min(self.work_left) {
             return false;
         }
-        self.work_left -= work;
+        self.work_left -= load.work;
         // Version 1.0.0 of the parser panics on some texts (wooorm/markdown-rs#275).
         let parsed =
-            catch_expected_panic(|| markdown::to_mdast(&prepared, &markdown::ParseOptions::gfm()));
+            catch_expected_panic(|| markdown::to_mdast(prepared, &markdown::ParseOptions::gfm()));
         let Some(Ok(root)) = parsed else {
             tracing::warn!("the Markdown parser failed, so a message is exported as plain text");
             return false;
@@ -564,7 +570,7 @@ impl<'a> Page<'a> {
         collect_definitions(&root, &mut addresses, 0);
         let mut writer = MarkdownWriter {
             page: self,
-            source: &prepared,
+            source: prepared,
             mark: &mark,
             math: &math,
             definitions: HashMap::new(),
@@ -644,6 +650,12 @@ impl<'a> Page<'a> {
         }
         if !left_out.is_empty() {
             let _ = writeln!(html, "<p>Not included: {}.</p>", left_out.join(", "));
+        }
+        if self.has_unformatted_text {
+            html.push_str(
+                "<p>Some text is too long or too complex to format, so it is shown as plain \
+                 text.</p>\n",
+            );
         }
         if self.options.redact {
             let _ = writeln!(
@@ -1072,8 +1084,26 @@ fn math_search_work(source: &str) -> usize {
     starts.saturating_mul(source.len())
 }
 
-/// Estimates from above how many steps the Markdown parser needs for `source`, or returns
-/// `usize::MAX` if it could build too deep a tree. This reads `source` once and parses nothing.
+/// Returns the part of `text` that the Markdown parser reads. The parser skips a byte order mark at
+/// the start and then looks for quotes and lists right behind it, so [`parser_load`] must not see
+/// the mark either. All marks go, because the parser would skip the next one in turn.
+fn text_for_parser(text: &str) -> &str {
+    text.trim_start_matches('\u{FEFF}')
+}
+
+/// What a text asks of the Markdown parser. All numbers are estimates from above.
+#[derive(Debug, Default)]
+struct ParserLoad {
+    /// Steps that the parser needs, or `usize::MAX` if it could nest emphasis too deeply.
+    work: usize,
+    /// Most quotes, list items and footnotes within one another.
+    containers: usize,
+    /// Markers that can start or end emphasis, in the whole text.
+    emphasis_markers: usize,
+}
+
+/// Estimates what `source` asks of the Markdown parser. This reads `source` once and parses
+/// nothing. `source` must come from [`text_for_parser`].
 ///
 /// Three things make version 1.0.0 of the parser slow:
 ///
@@ -1083,7 +1113,7 @@ fn math_search_work(source: &str) -> usize {
 ///   the earlier ones. It also walks through all nested emphasis for each piece of text.
 /// - For each piece of the whole message, which is a line, link or table cell, it goes through a
 ///   list of the earlier ones.
-fn parser_work(source: &str) -> usize {
+fn parser_load(source: &str) -> ParserLoad {
     #[derive(Default)]
     struct Paragraph {
         length: usize,
@@ -1108,21 +1138,26 @@ fn parser_work(source: &str) -> usize {
         }
     }
 
-    let (mut work, mut pieces) = (0_usize, 0_usize);
+    let mut load = ParserLoad::default();
+    let mut pieces = 0_usize;
     let mut paragraph = Paragraph::default();
+    let mut fences = Fences::default();
     // For the parser, `\n`, `\r\n` and a single `\r` end a line.
     let lines = source
         .split('\n')
         .flat_map(|line| line.strip_suffix('\r').unwrap_or(line).split('\r'));
     for line in lines {
         pieces += 1;
-        if line.trim_matches([' ', '\t']).is_empty() {
-            work = work.saturating_add(std::mem::take(&mut paragraph).work());
+        // Also counted in code, where it is not needed, so that the limit that protects the stack
+        // does not depend on where code starts and ends.
+        let (containers, text) = containers_at_start(line);
+        load.containers = load.containers.max(containers);
+        let is_code = fences.is_code(line, text);
+        if is_code || line.trim_matches([' ', '\t']).is_empty() {
+            load.work = load
+                .work
+                .saturating_add(std::mem::take(&mut paragraph).work());
             continue;
-        }
-        let containers = containers_at_start(line);
-        if containers > MAX_CONTAINERS {
-            return usize::MAX;
         }
         pieces += containers;
         paragraph.length += line.len() + 1;
@@ -1163,6 +1198,7 @@ fn parser_work(source: &str) -> usize {
                     // An underscore inside a word never starts emphasis.
                     let is_inside_word = byte == b'_' && previous.is_ascii_alphanumeric();
                     paragraph.emphasis_markers += usize::from(!is_inside_word);
+                    load.emphasis_markers += usize::from(!is_inside_word);
                     starts_run
                 }
                 // Addresses that become links without any markup.
@@ -1176,33 +1212,97 @@ fn parser_work(source: &str) -> usize {
             previous = byte;
         }
     }
-    work.saturating_add(paragraph.work())
-        .saturating_add(pieces.saturating_pow(2))
+    load.work = load
+        .work
+        .saturating_add(paragraph.work())
+        .saturating_add(pieces.saturating_pow(2));
+    load
+}
+
+/// Finds the lines inside fenced code blocks, in which the parser looks for no emphasis or links.
+///
+/// Text that is taken for code by mistake would get around the limits, so this follows only
+/// fences that start in the first column and cannot be part of anything else. After a fence that
+/// is not clear, such as one in a list, all later lines count as text.
+#[derive(Default)]
+struct Fences {
+    /// The character and the length of the fence of the block that is open.
+    open: Option<(u8, usize)>,
+    is_unclear: bool,
+    /// Whether the lines since the last empty one could be the start of HTML, a definition or a
+    /// table, which can contain a line that looks like a fence.
+    is_paragraph_unclear: bool,
+}
+
+impl Fences {
+    /// Whether `line` is inside a code block or ends one. `text` is the line without the
+    /// containers and spaces at its start. Must be called for every line in turn.
+    fn is_code(&mut self, line: &str, text: &str) -> bool {
+        let run_length = |text: &str, marker| text.bytes().take_while(|b| *b == marker).count();
+        if let Some((marker, length)) = self.open {
+            let unindented = line.trim_start_matches(' ');
+            let run = run_length(unindented, marker);
+            let is_end = line.len() - unindented.len() < 4
+                && run >= length
+                && unindented[run..].trim_matches([' ', '\t']).is_empty();
+            if is_end {
+                self.open = None;
+            }
+            return true;
+        }
+        if line.trim_matches([' ', '\t']).is_empty() {
+            self.is_paragraph_unclear = false;
+            return false;
+        }
+        if let Some(marker @ (b'`' | b'~')) = text.bytes().next() {
+            let run = run_length(text, marker);
+            // With another backtick in the line, this is code within a paragraph.
+            if run >= 3 && (marker == b'~' || !text[run..].contains('`')) {
+                if self.is_unclear || self.is_paragraph_unclear || text.len() < line.len() {
+                    self.is_unclear = true;
+                } else {
+                    self.open = Some((marker, run));
+                    return false;
+                }
+            }
+        }
+        // These kinds of HTML go on after an empty line.
+        self.is_unclear |= ["<!", "<?", "<pre", "<script", "<style", "<textarea"]
+            .iter()
+            .any(|start| {
+                text.get(..start.len())
+                    .is_some_and(|text| text.eq_ignore_ascii_case(start))
+            });
+        self.is_paragraph_unclear |=
+            text.contains(['<', '[', '|']) || text.contains(":-") || text.contains("-:");
+        false
+    }
 }
 
 /// The most quotes, list items and footnotes that can be open after the start of `line`, or 0 if
-/// the line starts none. They are either new or continue from earlier lines. Without a marker, a
+/// the line starts none, and the text after them. They are either new or continue from earlier lines. Without a marker, a
 /// container continues only on a line that is indented by at least two more columns.
-fn containers_at_start(line: &str) -> usize {
+fn containers_at_start(line: &str) -> (usize, &str) {
     let (mut rest, mut columns, mut markers) = (line, 0, 0);
-    loop {
+    let text = loop {
         let text = rest.trim_start_matches([' ', '\t']);
         let spaces = &rest[..rest.len() - text.len()];
         // A tab is up to four columns wide.
         columns += spaces.len() + 3 * spaces.matches('\t').count();
         let Some(length) = container_marker_length(text) else {
-            break;
+            break text;
         };
         markers += 1;
         rest = &text[length..];
         // One space belongs to the marker.
         rest = rest.strip_prefix(' ').unwrap_or(rest);
-    }
-    if markers == 0 {
+    };
+    let containers = if markers == 0 {
         0
     } else {
         markers + columns / 2
-    }
+    };
+    (containers, text)
 }
 
 /// Returns the length of the marker of a quote, list item or footnote at the start of `text`.
@@ -1353,10 +1453,10 @@ impl Page<'_> {
 
     /// Draws a Mermaid diagram from the layout that the chat uses.
     fn diagram(&mut self, graph: &LayoutGraph) {
-        let _ = write!(
+        let _ = writeln!(
             self.out,
             "<div class=\"scroll\"><svg role=\"img\" aria-label=\"Diagram\" \
-             width=\"{0:.0}\" height=\"{1:.0}\" viewBox=\"0 0 {0:.0} {1:.0}\">\n",
+             width=\"{0:.0}\" height=\"{1:.0}\" viewBox=\"0 0 {0:.0} {1:.0}\">",
             graph.width, graph.height
         );
         for group in &graph.groups {
@@ -1642,3 +1742,113 @@ img,tr,svg{break-inside:avoid}
 }
 @media print{details::details-content{content-visibility:visible;height:auto}}
 ";
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proptest::prelude::*;
+
+    /// Everything that the parser skips at the start of a text or line, everything that starts a
+    /// container, and some characters that only look like a space.
+    const CONTAINERS: &[&str] = &[
+        "\u{FEFF}", "\t", " ", "  ", "    ", "\n", "\n\n", "\r", "\r\n", ">", "-", "- ", "+ ",
+        "*\t", "1.", "2) ", "[^a]:", "[^\\]]: ", "a", "a", "\0", "\u{A0}", "\u{2028}", "\u{B}",
+        "\u{200B}",
+    ];
+    /// Code and everything that can hide where it starts and ends.
+    const CODE: &[&str] = &[
+        "\u{FEFF}", "\t", " ", "    ", "\n", "\n", "\n", "\n\n", "\r", "\r\n", "```", "```\n",
+        "\n```\n", "````", "~~~", "~~~\n", "`", "*a*", "*a*", "__a__", "~~a~~", "a", "> ", "- ",
+        "[^a]: ", "[a]:", "\"", "<!--", "-->", "<?", "?>", "<pre>", "</pre>", "<div>", "<a>",
+        "|a|", "|-|", ":-", "-", "\\", "#", "=",
+    ];
+
+    fn text_of(parts: &'static [&'static str]) -> impl Strategy<Value = String> {
+        prop::collection::vec(prop::sample::select(parts), 0..14).prop_map(|parts| parts.concat())
+    }
+
+    /// Returns the depth of the tree, the most containers within one another, and the number of
+    /// all emphasis.
+    fn measure(node: &Node) -> (usize, usize, usize) {
+        let (mut depth, mut containers, mut emphasis) = (0, 0, 0);
+        for child in node.children().into_iter().flatten() {
+            let inner = measure(child);
+            depth = depth.max(inner.0);
+            containers = containers.max(inner.1);
+            emphasis += inner.2;
+        }
+        let is_container = matches!(
+            node,
+            Node::Blockquote(_) | Node::ListItem(_) | Node::FootnoteDefinition(_)
+        );
+        let is_emphasis = matches!(node, Node::Emphasis(_) | Node::Strong(_) | Node::Delete(_));
+        (
+            depth + 1,
+            containers + usize::from(is_container),
+            emphasis + usize::from(is_emphasis),
+        )
+    }
+
+    /// Checks that the parser builds nothing from `text` that [`parser_load`] did not count.
+    fn check_load(text: &str) -> Result<(), TestCaseError> {
+        let text = text_for_parser(text);
+        let load = parser_load(text);
+        let parsed =
+            catch_expected_panic(|| markdown::to_mdast(text, &markdown::ParseOptions::gfm()));
+        // The parser panics on some texts, which builds no tree.
+        if let Some(Ok(root)) = parsed {
+            let (depth, containers, emphasis) = measure(&root);
+            prop_assert!(containers <= load.containers, "{containers} in {load:?}");
+            prop_assert!(
+                2 * emphasis <= load.emphasis_markers,
+                "{emphasis} in {load:?}"
+            );
+            // A list and its item are two levels. The rest is the root, a table with its row and
+            // cell, a link and its text.
+            prop_assert!(
+                depth <= 2 * load.containers + load.emphasis_markers / 2 + 6,
+                "{depth} levels in {load:?}"
+            );
+        }
+        Ok(())
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(20_000))]
+
+        #[test]
+        fn the_check_counts_every_container_of_the_parser(text in text_of(CONTAINERS)) {
+            check_load(&text)?;
+        }
+
+        #[test]
+        fn the_check_takes_no_text_for_code(text in text_of(CODE)) {
+            check_load(&text)?;
+        }
+    }
+
+    #[test]
+    fn code_blocks_are_told_from_text() {
+        let stars = "/*****/\n".repeat(1_000);
+        // The fence itself may count.
+        let is_counted = |text: &str| parser_load(text).emphasis_markers > 100;
+        for code in [
+            format!("Look:\n```c\n{stars}\n{stars}```\nDone"),
+            format!("- a\n\n~~~~\n{stars}~~~\n{stars}~~~~"),
+            format!("```\r\n{stars}   ``` \r\n"),
+        ] {
+            assert!(!is_counted(&code), "{}", &code[..12]);
+        }
+        for text in [
+            format!("```\n```\n{stars}"),
+            format!("```a`\n{stars}"),
+            format!("```\n    ```\n```\n{stars}"),
+            format!("<!--\n\n```\n-->\n{stars}"),
+            format!("<div>\n```\n\n{stars}"),
+            format!("[a]:\n```\n{stars}"),
+            format!("- ```\n\n```\n```\n{stars}"),
+        ] {
+            assert!(is_counted(&text), "{}", &text[..12]);
+        }
+    }
+}

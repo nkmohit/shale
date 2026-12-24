@@ -417,6 +417,14 @@ fn text_that_would_exhaust_the_parser_is_shown_as_it_is() {
     on_a_small_stack(|| {
         for (name, markdown) in [
             ("footnotes in footnotes", "[^a]:".repeat(80_000)),
+            (
+                "quotes after a byte order mark",
+                "\u{FEFF}".to_owned() + &">".repeat(80_000),
+            ),
+            (
+                "lists after two byte order marks",
+                "\u{FEFF}\u{FEFF}".to_owned() + &"- ".repeat(80_000),
+            ),
             ("escapes in footnotes", r"[^\]a]:".repeat(50_000)),
             (
                 "lists that go on in the next line",
@@ -492,6 +500,24 @@ fn long_ordinary_messages_are_still_formatted() {
                    - **One**: first\n    - > quoted\n\n```json\n{\"a\": [1, 2], \"b\": \"c\"}\n```\n\n";
     let html = render(&section.repeat(700));
     assert_eq!(html.matches("<h4 ").count(), 700);
+}
+
+#[test]
+fn a_code_block_with_many_stars_is_still_formatted() {
+    let line = "*".repeat(80);
+    let html = render(&format!(
+        "**Before**\n\n```c\n/{line}\n{}```\n\n**After**",
+        format!("{line}\n").repeat(60)
+    ));
+    assert!(html.contains("<strong>Before</strong>") && html.contains("<strong>After</strong>"));
+}
+
+#[test]
+fn the_page_says_when_text_is_not_formatted() {
+    let note = "too long or too complex to format";
+    let page = |text: &str| export(&tree_with("T", vec![user(text)]), &EVERYTHING).html;
+    assert!(!page("**short**").contains(note));
+    assert!(page(&"> ".repeat(200)).contains(note));
 }
 
 #[test]

@@ -57,7 +57,7 @@ This gate is newer than the captures above, so its release figure is **not recor
 
 | Gate | Workload | Budget | p50 | p95 | p99 | Max | Status | Notes |
 | --- | --- | --- | ---: | ---: | ---: | ---: | :---: | --- |
-| **Shareable HTML Export** | 1000 messages with lists, code and links, all content, redaction on | `p50 < 1500 ms & < 3.0x for twice the messages` | not recorded | not recorded | not recorded | not recorded | not recorded | headless `shale-store` export with redaction, without writing the file |
+| **Shareable HTML Export** | 1000 messages with lists, code and links, but no tool calls, reasoning or attachments; redaction on | `p50 < 1500 ms & < 3.0x for twice the messages` | not recorded | not recorded | not recorded | not recorded | not recorded | headless `shale-store` export with redaction, without writing the file |
 
 ### Methodology & Scope Notes
 
