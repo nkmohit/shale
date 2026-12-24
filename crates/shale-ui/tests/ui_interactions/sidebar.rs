@@ -1155,6 +1155,61 @@ fn removed_folder_preset_keeps_the_text_and_sends_nothing(cx: &mut TestAppContex
     assert!(!commands.iter().any(is_select));
 }
 
+/// The folder dialog keeps the keyboard to itself. Only the global shortcut opens something above.
+#[gpui_kit::test]
+fn folder_dialog_keeps_focus_and_shortcuts_to_itself(cx: &mut TestAppContext) {
+    let (handle, view, _) = mount_window(cx, demo_showcase_state());
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.hover("sidebar-folder-0", cx);
+        window.click("sidebar-folder-settings-0", cx);
+        window.render_frame(cx);
+        // Tab writes a tab character while the text has the focus, so start at a button.
+        let is_focused = |id: &'static str, window: &gpui_kit::Window| {
+            window.try_find(id).and_then(|node| node.focused()) == Some(true)
+        };
+        window.press("shift-tab", cx);
+        window.render_frame(cx);
+        let mut visited = Vec::new();
+        for _ in 0..40 {
+            for id in ["folder-editor-cancel", "folder-editor-save"] {
+                if is_focused(id, window) && !visited.contains(&id) {
+                    visited.push(id);
+                }
+            }
+            let behind = gpui_kit::base::test_support::snapshots(window)
+                .iter()
+                .filter(|node| node.focused() == Some(true))
+                .filter_map(|node| node.path().last().map(|id| id.to_string()))
+                .find(|id| id.starts_with("sidebar") || id.starts_with("titlebar"));
+            assert_eq!(behind, None);
+            window.press("shift-tab", cx);
+            window.render_frame(cx);
+        }
+        assert_eq!(visited.len(), 2, "{visited:?}");
+
+        window.press(&mod_shortcut("k"), cx);
+        window.press(&mod_shortcut("/"), cx);
+        window.render_frame(cx);
+        assert!(!view.read(cx).state().command_palette_open);
+        assert!(!view.read(cx).state().keyboard_cheatsheet_open);
+
+        view.update(cx, |v, cx| {
+            v.apply_core_event(CoreEvent::QuickAskTriggered, window, cx);
+        });
+        window.render_frame(cx);
+        assert!(view.read(cx).state().quick_ask_open);
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(!view.read(cx).state().quick_ask_open);
+        assert!(window.try_find("shale-folder-editor").is_some());
+        window.press("escape", cx);
+        window.render_frame(cx);
+        assert!(window.try_find("shale-folder-editor").is_none());
+    })
+    .unwrap();
+}
+
 #[gpui_kit::test]
 fn message_for_a_new_chat_stays_if_the_folder_preset_was_removed(cx: &mut TestAppContext) {
     let mut state = demo_showcase_state();
