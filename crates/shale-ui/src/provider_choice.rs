@@ -797,6 +797,41 @@ mod tests {
         }
     }
 
+    /// A picture names its model but no card. The card that made it can be gone.
+    #[test]
+    fn picture_of_a_removed_local_card_is_not_made_again_on_a_hosted_one() {
+        let hosted = compatible_card(HOSTED_URL);
+        for is_listed in [false, true] {
+            let mut state = ShaleUiState::loaded();
+            set_providers(&mut state, vec![hosted.clone()]);
+            if is_listed {
+                list_models(&mut state, Some(hosted.id), "gpt-image-local");
+            }
+            let picture = shale_core::Message::assistant(
+                shale_core::ConversationId::new(),
+                None,
+                COMPATIBLE,
+                "gpt-image-local",
+                "",
+                shale_core::MessageStatus::Complete,
+            );
+            state.active_provider = ProviderKind::Anthropic;
+            state.active_model_id = "claude-opus-5-5".into();
+            let image_model = ModelInfo {
+                supports_image_output: true,
+                ..model("gpt-image-local")
+            };
+            state.models.retain(|m| m.id != image_model.id);
+            state.models.push(image_model);
+            let (provider_id, kind, model_id) = state.regenerate_target(&picture).expect("target");
+            assert_eq!((provider_id, kind), (None, COMPATIBLE));
+            assert_eq!(
+                state.request_provider_id(provider_id, kind, &model_id),
+                Err(ProviderChoiceError::Unclear(COMPATIBLE))
+            );
+        }
+    }
+
     #[test]
     fn localhost_and_the_loopback_address_are_the_same_server() {
         let local = compatible_card("http://localhost:8000/v1/");
