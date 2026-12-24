@@ -322,16 +322,22 @@ pub(super) async fn handle_test_knowledge_embeddings(
     }
 }
 
-/// Tells the user which newly indexed files may contain wrong characters.
-fn notify_doubtful_files(state: &Arc<EngineState>, files: &[String]) {
+/// Lists file names for a notification: the first three, then how many more.
+pub(super) fn summarize_file_names(files: &[String]) -> String {
     const NAMED_FILES: usize = 3;
-    if files.is_empty() {
-        return;
-    }
     let mut names = files[..files.len().min(NAMED_FILES)].join(", ");
     if files.len() > NAMED_FILES {
         names.push_str(&format!(" and {} more", files.len() - NAMED_FILES));
     }
+    names
+}
+
+/// Tells the user which newly indexed files may contain wrong characters.
+fn notify_doubtful_files(state: &Arc<EngineState>, files: &[String]) {
+    if files.is_empty() {
+        return;
+    }
+    let names = summarize_file_names(files);
     state.notify(
         NotificationLevel::Warning,
         "Check Indexed Text",

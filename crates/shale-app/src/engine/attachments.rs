@@ -2,10 +2,12 @@ use std::sync::Arc;
 
 use shale_core::{Attachment, CoreEvent, DecodeDoubt, DecodedText, NotificationLevel};
 
-use super::knowledge::handle_add_knowledge_folder;
+use super::knowledge::{handle_add_knowledge_folder, summarize_file_names};
 use super::*;
 
 pub(super) async fn handle_attach_files(state: &Arc<EngineState>, paths: Vec<String>) {
+    let mut folders = Vec::new();
+    let mut doubtful_files = Vec::new();
     for raw_path in paths {
         let trimmed = raw_path.trim().to_owned();
         if trimmed.is_empty() {
@@ -18,7 +20,7 @@ pub(super) async fn handle_attach_files(state: &Arc<EngineState>, paths: Vec<Str
 
         match is_dir {
             Ok(Ok(true)) => {
-                handle_add_knowledge_folder(state, trimmed).await;
+                folders.push(trimmed);
                 continue;
             }
             Ok(Err(err)) => {
@@ -51,11 +53,7 @@ pub(super) async fn handle_attach_files(state: &Arc<EngineState>, paths: Vec<Str
                     source_url: None,
                 });
                 if let Some(doubt) = doubt {
-                    state.notify(
-                        NotificationLevel::Warning,
-                        "Check Attached Text",
-                        format!("{name}: {doubt}."),
-                    );
+                    doubtful_files.push((name, doubt));
                 }
             }
             Ok(Err(err)) => {
@@ -77,6 +75,33 @@ pub(super) async fn handle_attach_files(state: &Arc<EngineState>, paths: Vec<Str
             Err(err) => tracing::error!(error = %err, "attach_files ingestion task panicked"),
         }
     }
+
+    notify_doubtful_attachments(state, doubtful_files);
+    // Indexing can take minutes, so the warning about the files must not wait
+    // for it.
+    for folder in folders {
+        handle_add_knowledge_folder(state, folder).await;
+    }
+}
+
+/// Tells the user which attached files may contain wrong characters.
+///
+/// The window shows only a few notifications at a time, so all files attached
+/// together share one.
+fn notify_doubtful_attachments(state: &Arc<EngineState>, files: Vec<(String, DecodeDoubt)>) {
+    let message = match files.as_slice() {
+        [] => return,
+        [(name, doubt)] => format!("{name}: {doubt}."),
+        _ => {
+            let count = files.len();
+            let names: Vec<String> = files.into_iter().map(|(name, _)| name).collect();
+            format!(
+                "Some characters may be wrong in {count} files, because the text encoding was guessed or the text is damaged: {}.",
+                summarize_file_names(&names)
+            )
+        }
+    };
+    state.notify(NotificationLevel::Warning, "Check Attached Text", message);
 }
 
 /// A local file read into an attachment.

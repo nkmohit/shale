@@ -173,3 +173,39 @@ async fn guessed_encoding_is_reported_to_the_user() {
         "{indexed}"
     );
 }
+
+#[tokio::test]
+async fn files_attached_together_share_one_warning() {
+    let dir = tempdir().expect("tempdir");
+    let folder = dir.path().join("empty-folder");
+    std::fs::create_dir(&folder).expect("create folder");
+    let mut paths = vec![folder.to_string_lossy().into_owned()];
+    for index in 1..=5 {
+        let path = dir.path().join(format!("legacy{index}.md"));
+        std::fs::write(&path, b"Name \x93quoted\x94\r\n").expect("write fixture");
+        paths.push(path.to_string_lossy().into_owned());
+    }
+
+    // The folder is indexed last, so its result shows that no more warnings
+    // about the files can follow.
+    let mut warnings = Vec::new();
+    run_command(AppCommand::AttachFiles { paths }, |event| match event {
+        CoreEvent::Notification {
+            level: NotificationLevel::Warning,
+            message,
+            ..
+        } => {
+            warnings.push(message);
+            true
+        }
+        CoreEvent::KnowledgeFolderIndexed { .. } => false,
+        _ => true,
+    })
+    .await;
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(
+        warnings[0].contains("in 5 files")
+            && warnings[0].ends_with("legacy1.md, legacy2.md, legacy3.md and 2 more."),
+        "{warnings:?}"
+    );
+}

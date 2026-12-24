@@ -104,16 +104,22 @@ fn decode_marked_utf16(
 
     // The mark is only two bytes, so binary data can start with it by chance.
     // Such data decodes to NULs, or to many control characters or lone
-    // surrogates. Real text can hold a few: a BEL in captured terminal output,
-    // or a C1 control left by an earlier wrong conversion. One is always
-    // allowed, because it exceeds 1% of any short file.
+    // surrogates. Real text can hold some control characters: a BEL on every
+    // line of captured terminal output, or C1 controls left by an earlier wrong
+    // conversion. Lone surrogates need a stricter limit, because they are only
+    // about 3% of random data. One of either is always allowed, because it
+    // exceeds the limit in any short file.
     let total = text.chars().count();
-    let suspicious = binary_control_count(&text)
-        + text
-            .chars()
-            .filter(|&c| c == char::REPLACEMENT_CHARACTER)
-            .count();
-    if text.contains('\0') || suspicious * 2 > total || (suspicious > 1 && suspicious * 100 > total)
+    let controls = binary_control_count(&text);
+    let unreadable = text
+        .chars()
+        .filter(|&c| c == char::REPLACEMENT_CHARACTER)
+        .count();
+    let exceeds = |count: usize, percent: usize| count > 1 && count * 100 > total * percent;
+    if text.contains('\0')
+        || (controls + unreadable) * 2 > total
+        || exceeds(controls, 25)
+        || exceeds(unreadable, 1)
     {
         return Err(BinaryContentError);
     }
@@ -135,7 +141,9 @@ fn decode_unmarked_utf16(bytes: &[u8], truncated: bool) -> Option<DecodedText> {
     }
     let whole_units = &bytes[..units * 2];
     let units_with_nul = whole_units
-        .chunks_exact(2)
+        .as_chunks::<2>()
+        .0
+        .iter()
         .filter(|unit| unit.contains(&0))
         .count();
     if units_with_nul * 2 < units {
@@ -182,8 +190,8 @@ impl AsciiEvidence {
             whitespace: 0,
             alphanumeric: 0,
         };
-        for pair in bytes.chunks_exact(2) {
-            if let Ok(ascii) = u8::try_from(to_unit([pair[0], pair[1]])) {
+        for &pair in bytes.as_chunks::<2>().0 {
+            if let Ok(ascii) = u8::try_from(to_unit(pair)) {
                 evidence.whitespace += usize::from(matches!(ascii, b' ' | b'\t' | b'\n' | b'\r'));
                 evidence.alphanumeric += usize::from(ascii.is_ascii_alphanumeric());
             }
@@ -332,8 +340,14 @@ mod tests {
     }
 
     #[test]
-    fn marked_utf16_tolerates_isolated_control_characters() {
-        for text in ["Build done\u{07}\r\n", "Name\tâ€\u{9D}\r\n", "a\u{07}"] {
+    fn marked_utf16_tolerates_some_control_characters() {
+        for text in [
+            "Build done\u{07}\r\n",
+            "Build done\u{07}\r\nTests done\u{07}\r\n",
+            "ok\u{07}\r\nok\u{07}\r\n",
+            "Name\tâ€\u{9D}\r\n",
+            "a\u{07}",
+        ] {
             for bytes in [
                 with_bom(UTF16_LE_BOM, &utf16(text, u16::to_le_bytes)),
                 with_bom(UTF16_BE_BOM, &utf16(text, u16::to_be_bytes)),
@@ -445,6 +459,16 @@ mod tests {
         // Every byte value except NUL, so only the other checks can reject it.
         let without_nul: Vec<u8> = (1..=u8::MAX).collect();
         let surrogates = with_bom(UTF16_LE_BOM, &[0x00, 0xDC, 0x41, 0x00].repeat(20));
+        // Two lone surrogates in 40 characters, as in random data.
+        let few_surrogates = with_bom(
+            UTF16_LE_BOM,
+            &[&[0x00, 0xDC][..], &[0x41, 0x4E].repeat(19)]
+                .concat()
+                .repeat(2),
+        );
+        // Small numbers without a zero, so only the control characters show it.
+        let marked_numbers: Vec<u8> = (1_u16..200).flat_map(u16::to_le_bytes).collect();
+        let marked_numbers = with_bom(UTF16_LE_BOM, &marked_numbers);
         for bytes in [
             &b"\x7FELF\x02\x01\x01\0\0\0\0\0\0\0\0\0"[..],
             b"PK\x03\x04\x14\0\0\0\x08\0",
@@ -455,6 +479,8 @@ mod tests {
             &counters,
             &without_nul,
             &surrogates,
+            &few_surrogates,
+            &marked_numbers,
         ] {
             assert_eq!(decode(bytes), Err(BinaryContentError), "{bytes:02X?}");
         }
