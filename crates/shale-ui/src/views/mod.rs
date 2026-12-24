@@ -228,6 +228,10 @@ pub struct ShaleRootView {
     /// Number of requests shown so far, to announce equal ones separately.
     elicitations_shown: u64,
     elicitation_focus: FocusHandle,
+    /// Holds the focus after the last MCP request ended under it.
+    ended_elicitation_focus: FocusHandle,
+    /// Runs while no key may act from there, see `take_key_after_elicitation`.
+    ended_elicitation_timer: Option<gpui_kit::Task<()>>,
     /// Last argument previews, so a frame does not rebuild a 256 KiB payload.
     approval_preview_cache: RefCell<approval_args::ApprovalPreviewCache>,
     /// Bounded cache of capped tool-output previews (`SharedString` / `Arc<str>`),
@@ -1089,6 +1093,8 @@ impl ShaleRootView {
             shown_elicitation: None,
             elicitations_shown: 0,
             elicitation_focus: cx.focus_handle(),
+            ended_elicitation_focus: cx.focus_handle(),
+            ended_elicitation_timer: None,
             approval_preview_cache: RefCell::default(),
             tool_output_preview_cache: RefCell::default(),
             arena_diff_cache: RefCell::default(),
@@ -5957,6 +5963,7 @@ impl ShaleRootView {
     fn approval_shortcuts_answer_pending_call(&self, window: &Window, cx: &App) -> bool {
         if !self.state.has_active_pending_approval()
             || !self.approval_shortcut_allowed_by_focus(window, cx)
+            || self.elicitation_just_ended(window)
         {
             return false;
         }
@@ -6154,6 +6161,8 @@ impl Render for ShaleRootView {
                     .size_0()
                     .overflow_hidden(),
             )
+            // Always present, so that it is drawn when it gets the focus.
+            .child(self.render_ended_elicitation_focus(cx))
             .on_action(cx.listener(|this, _: &OpenCommandPalette, window, cx| {
                 if this.state.command_palette_open {
                     this.close_command_palette(window, cx);

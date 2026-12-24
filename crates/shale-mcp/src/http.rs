@@ -891,7 +891,9 @@ impl HttpTransport {
                 false
             }
             Ok(Err(err)) => {
-                tracing::debug!(error = %err, "failed to answer server request over http");
+                // Only the kind: the body may repeat what the user entered in a form.
+                let error = err.kind_for_log();
+                tracing::debug!(%error, "failed to answer server request over http");
                 true
             }
         }

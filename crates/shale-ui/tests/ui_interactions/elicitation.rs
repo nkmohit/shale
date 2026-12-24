@@ -573,6 +573,7 @@ fn leaked(commands: &Commands) -> bool {
         matches!(
             command,
             AppCommand::SendMessage { .. }
+                | AppCommand::RunArena { .. }
                 | AppCommand::ApproveToolCall { .. }
                 | AppCommand::DenyToolCall { .. }
         )
@@ -641,6 +642,137 @@ fn shortcuts_on_a_card_leave_the_draft_and_tool_calls_alone(cx: &mut TestAppCont
         })
         .unwrap();
         assert_eq!(cx.opened_url(), None);
+    }
+}
+
+/// One form with a text field.
+fn folder_form() -> ElicitationRequest {
+    let fields = vec![field("folder", false, text())];
+    request("Which one?", ElicitationKind::Form { fields })
+}
+
+/// Presses and releases the shortcut modifier together with `name`.
+fn press_shortcut(window: &mut Window, name: &str, cx: &mut gpui_kit::App) {
+    let shortcut = mod_shortcut(name);
+    modifier(window, true, cx);
+    key(window, &shortcut, true, cx);
+    key(window, &shortcut, false, cx);
+    modifier(window, false, cx);
+}
+
+/// A chat without a waiting tool call, so that the send shortcut works from
+/// anywhere in the window.
+fn idle_state(mode: AppMode) -> shale_ui::ShaleUiState {
+    let mut state = demo_showcase_state();
+    state.mode = mode;
+    if mode == AppMode::Chat {
+        let conversation = Conversation::new("Idle");
+        state.active_tree = Some(ConversationTree::new(conversation));
+    }
+    state
+}
+
+#[gpui_kit::test]
+fn a_shortcut_held_past_the_last_form_never_sends_the_draft(cx: &mut TestAppContext) {
+    for mode in [AppMode::Chat, AppMode::Arena] {
+        let form = folder_form();
+        let id = form.id;
+        let (handle, view, commands) = mount_window(cx, idle_state(mode));
+        show(cx, handle, &view, vec![form]);
+        settle(cx, handle);
+        let composer = cx.update(|cx| {
+            let view = view.read(cx);
+            match mode {
+                AppMode::Arena => view.arena_composer_input().clone(),
+                _ => view.composer_input().clone(),
+            }
+        });
+        let send = mod_shortcut("enter");
+        cx.update_window(handle.into(), |_, window, cx| {
+            composer.update(cx, |input, cx| {
+                input.set_value("half a message", window, cx)
+            });
+            window.click(row("input", id, "0"), cx);
+            window.input("reports", cx);
+            modifier(window, true, cx);
+            key(window, &send, true, cx);
+        })
+        .unwrap();
+        // The key repeats at once, and still after the delay is over.
+        for _ in 0..2 {
+            cx.update_window(handle.into(), |_, window, cx| {
+                assert_eq!(window.find("elicitation-ended").focused(), Some(true));
+                key(window, &send, true, cx);
+                key(window, &send, true, cx);
+            })
+            .unwrap();
+            settle(cx, handle);
+        }
+        assert_eq!(answers(&commands).len(), 1, "{mode:?}");
+        assert!(
+            !leaked(&commands),
+            "{mode:?}: a held key is not a new press"
+        );
+        cx.update_window(handle.into(), |_, window, cx| {
+            assert_eq!(composer.read(cx).value().as_ref(), "half a message");
+            key(window, &send, false, cx);
+            modifier(window, false, cx);
+            press_shortcut(window, "enter", cx);
+        })
+        .unwrap();
+        assert!(leaked(&commands), "{mode:?}: a new press works again");
+    }
+}
+
+#[gpui_kit::test]
+fn a_shortcut_pressed_as_the_form_is_withdrawn_does_nothing(cx: &mut TestAppContext) {
+    let cases = [
+        ("a draft", idle_state(AppMode::Chat), "half a message"),
+        (
+            "a waiting tool call",
+            pending_approval_state(json!({"command": "ls"})),
+            "",
+        ),
+    ];
+    for (case, state, draft) in cases {
+        for wait in [false, true] {
+            let form = folder_form();
+            let id = form.id;
+            let (handle, view, commands) = mount_window(cx, state.clone());
+            show(cx, handle, &view, vec![form]);
+            settle(cx, handle);
+            let composer = cx.update(|cx| view.read(cx).composer_input().clone());
+            cx.update_window(handle.into(), |_, window, cx| {
+                composer.update(cx, |input, cx| input.set_value(draft, window, cx));
+                window.click(row("input", id, "0"), cx);
+                window.input("reports", cx);
+            })
+            .unwrap();
+            show(cx, handle, &view, Vec::new());
+            cx.update_window(handle.into(), |_, window, cx| {
+                assert_eq!(window.find("elicitation-ended").focused(), Some(true));
+                press_shortcut(window, "enter", cx);
+                press_shortcut(window, "backspace", cx);
+                assert_eq!(composer.read(cx).value().as_ref(), draft, "{case}");
+            })
+            .unwrap();
+            assert!(answers(&commands).is_empty(), "{case}");
+            assert!(!leaked(&commands), "{case}");
+
+            // The shortcut works again after the delay, or once the focus moves.
+            if wait {
+                settle(cx, handle);
+            }
+            cx.update_window(handle.into(), |_, window, cx| {
+                if !wait {
+                    composer.update(cx, |input, cx| input.focus(window, cx));
+                    window.render_frame(cx);
+                }
+                press_shortcut(window, "enter", cx);
+            })
+            .unwrap();
+            assert!(leaked(&commands), "{case}, wait: {wait}");
+        }
     }
 }
 

@@ -1,5 +1,8 @@
 //! Typed errors for the MCP client.
 
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use thiserror::Error;
 
 use crate::jsonrpc::{RpcErrorObject, codes};
@@ -265,6 +268,29 @@ impl McpError {
 
 /// Result alias for `shale-mcp`.
 pub type McpResult<T> = Result<T, McpError>;
+
+/// Decides how much of a server's errors the log may show. Clones share the
+/// decision, so that every task of one connection follows it.
+#[derive(Debug, Clone, Default)]
+pub(crate) struct ErrorLogPolicy {
+    withhold_server_text: Arc<AtomicBool>,
+}
+
+impl ErrorLogPolicy {
+    /// From now on the server's own text stays out of the log.
+    pub(crate) fn withhold_server_text(&self) {
+        self.withhold_server_text.store(true, Ordering::Relaxed);
+    }
+
+    /// Describes `err` for the log.
+    pub(crate) fn loggable(&self, err: &McpError) -> String {
+        if self.withhold_server_text.load(Ordering::Relaxed) {
+            err.kind_for_log()
+        } else {
+            err.to_string()
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

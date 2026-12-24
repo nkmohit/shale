@@ -549,6 +549,7 @@ impl McpClient {
                 version,
                 self.input.capabilities(),
                 Arc::clone(&self.unreachable_call),
+                self.input.log_policy(),
             ));
         }
     }
@@ -580,7 +581,8 @@ impl McpClient {
             Err(err) if refuses_initialize(&err) => err,
             other => return other,
         };
-        tracing::debug!(server = %self.server_id, error = %refusal, "mcp server refused `initialize`");
+        let error = self.input.loggable(&refusal);
+        tracing::debug!(server = %self.server_id, %error, "mcp server refused `initialize`");
         if let Some(mut supported) = refused_version(&refusal) {
             supported.retain(|version| version != PROTOCOL_VERSION);
             if !supported.is_empty() {
@@ -629,7 +631,7 @@ impl McpClient {
                 };
                 tracing::debug!(
                     server = %self.server_id,
-                    error = %err,
+                    error = %self.input.loggable(&err),
                     conclusive,
                     "mcp server did not answer the version probe; falling back to `initialize`"
                 );
@@ -929,7 +931,8 @@ impl McpClient {
             }
             Err(err) if self.era_changed(&err, generation).await => {
                 if let Err(failure) = self.reinitialize(generation, false).await {
-                    tracing::debug!(server = %self.server_id, error = %failure, "mcp renegotiation failed");
+                    let error = self.input.loggable(&failure);
+                    tracing::debug!(server = %self.server_id, %error, "mcp renegotiation failed");
                     return Err(err);
                 }
                 if method == "tools/call" {

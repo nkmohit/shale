@@ -17,7 +17,7 @@ use tokio::task::JoinHandle;
 use tokio::time::Instant;
 
 use crate::client::CancelNotifyOnDrop;
-use crate::error::{FailureKind, McpError, McpResult};
+use crate::error::{ErrorLogPolicy, FailureKind, McpError, McpResult};
 use crate::http_stream::BackgroundRetries;
 use crate::jsonrpc::codes;
 use crate::protocol::with_request_meta;
@@ -64,6 +64,7 @@ struct Listener {
     capabilities: Value,
     /// Asks the client to check whether the server still works.
     check_server: Arc<Notify>,
+    log_policy: ErrorLogPolicy,
     state: Arc<Mutex<State>>,
 }
 
@@ -96,6 +97,7 @@ impl ToolSubscription {
         version: String,
         capabilities: Value,
         check_server: Arc<Notify>,
+        log_policy: ErrorLogPolicy,
     ) -> Self {
         let listener = Listener {
             server_id,
@@ -104,6 +106,7 @@ impl ToolSubscription {
             version,
             capabilities,
             check_server,
+            log_policy,
             state: Arc::new(Mutex::new(State::default())),
         };
         let task = tokio::spawn(keep_open(listener.clone(), false));
@@ -185,6 +188,7 @@ async fn keep_open(listener: Listener, mut reopened: bool) {
         version,
         capabilities,
         check_server,
+        log_policy,
         state,
     } = listener;
     let mut short_lived = 0u32;
@@ -235,7 +239,8 @@ async fn keep_open(listener: Listener, mut reopened: bool) {
         reopened = true;
         let lasted = opened_at.elapsed() >= STABLE_AFTER;
         if acknowledged || lasted {
-            tracing::debug!(server = %server_id, ?response, "mcp tool subscription ended; reopening");
+            let outcome = loggable_outcome(response.as_ref(), &log_policy);
+            tracing::debug!(server = %server_id, %outcome, "mcp tool subscription ended; reopening");
             failed_opens.reset();
             check_requested = false;
             short_lived = if lasted {
@@ -247,7 +252,8 @@ async fn keep_open(listener: Listener, mut reopened: bool) {
             continue;
         }
 
-        tracing::debug!(server = %server_id, ?response, "mcp tool subscription could not be opened");
+        let outcome = loggable_outcome(response.as_ref(), &log_policy);
+        tracing::debug!(server = %server_id, %outcome, "mcp tool subscription could not be opened");
         if response.as_ref().is_some_and(is_not_offered) {
             lock(&state).ended_for_good = true;
             return;
@@ -277,6 +283,16 @@ async fn keep_open(listener: Listener, mut reopened: bool) {
             return;
         };
         tokio::time::sleep(pause).await;
+    }
+}
+
+/// Describes for the log how a subscription ended. A result is never shown,
+/// because it is text of the server and says nothing about the cause.
+fn loggable_outcome(response: Option<&McpResult<Value>>, log_policy: &ErrorLogPolicy) -> String {
+    match response {
+        None => "ended without a response".to_owned(),
+        Some(Ok(_)) => "the server sent a result".to_owned(),
+        Some(Err(err)) => log_policy.loggable(err),
     }
 }
 
@@ -322,6 +338,27 @@ mod tests {
         assert_eq!(reconnect_delay(1), MIN_RECONNECT_DELAY);
         assert_eq!(reconnect_delay(3), MIN_RECONNECT_DELAY * 4);
         assert_eq!(reconnect_delay(u32::MAX), MAX_RECONNECT_DELAY);
+    }
+
+    #[test]
+    fn the_log_does_not_repeat_what_the_user_entered() {
+        let refused = Err(McpError::Rpc {
+            code: -32603,
+            message: "no folder named hunter2".into(),
+        });
+        let ended = Ok(json!({"note": "hunter2"}));
+        let clients_policy = ErrorLogPolicy::default();
+        let log_policy = clients_policy.clone();
+        assert!(loggable_outcome(Some(&refused), &log_policy).contains("no folder"));
+
+        clients_policy.withhold_server_text();
+        assert_eq!(
+            loggable_outcome(Some(&refused), &log_policy),
+            "JSON-RPC error -32603"
+        );
+        for response in [Some(&refused), Some(&ended), None] {
+            assert!(!loggable_outcome(response, &log_policy).contains("hunter2"));
+        }
     }
 
     #[test]

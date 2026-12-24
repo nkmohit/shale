@@ -527,7 +527,10 @@ fn asks_only_about(words: &[String], index: usize) -> bool {
     if !NAMED_SECRETS.contains(&word(Some(index))) {
         return false;
     }
-    if HARMLESS_ASPECTS.contains(&word(index.checked_add(1))) {
+    let after = word(index.checked_add(1));
+    // The `secret_id` of HashiCorp Vault is itself a credential.
+    let is_credential = word(Some(index)) == "secret" && after == "id";
+    if HARMLESS_ASPECTS.contains(&after) && !is_credential {
         return true;
     }
     let mut before = index.checked_sub(1);
@@ -907,6 +910,8 @@ mod tests {
             "OPENAI_API_KEY",
             "githubAccessToken",
             "client-secret",
+            "secret_id",
+            "vaultSecretId",
             "token",
             "github_token",
             "pin",
@@ -964,6 +969,7 @@ mod tests {
             "key",
             "secret_name",
             "token_name",
+            "token_id",
             "pin_message",
             "discard_reason",
         ] {

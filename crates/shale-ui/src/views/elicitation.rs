@@ -159,7 +159,8 @@ impl ShaleRootView {
                 let target = if next.is_some() {
                     self.elicitation_focus.clone()
                 } else {
-                    self.focus_handle.clone()
+                    self.start_ended_elicitation_timer(cx);
+                    self.ended_elicitation_focus.clone()
                 };
                 cx.defer_in(window, move |_, window, cx| target.focus(window, cx));
             }
@@ -186,6 +187,57 @@ impl ShaleRootView {
                 });
             }));
         }
+    }
+
+    fn start_ended_elicitation_timer(&mut self, cx: &mut Context<Self>) {
+        self.ended_elicitation_timer = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(ANSWER_DELAY).await;
+            let _ = this.update(cx, |this, cx| {
+                this.ended_elicitation_timer = None;
+                // The hints of a waiting tool call may come back.
+                cx.notify();
+            });
+        }));
+    }
+
+    /// Whether the last card ended under the focus so recently that the next
+    /// key may still be meant for it.
+    pub(super) fn elicitation_just_ended(&self, window: &Window) -> bool {
+        self.ended_elicitation_timer.is_some() && self.ended_elicitation_focus.is_focused(window)
+    }
+
+    /// Handles the send, approve and deny shortcuts while the focus is where
+    /// the last card ended. They do nothing for [`ANSWER_DELAY`], and a key that
+    /// is still held never does. After that they work as anywhere else.
+    fn take_key_after_elicitation(&self, window: &Window, cx: &mut Context<Self>) {
+        if !self.elicitation_just_ended(window) && !ApprovalKeyGuard::current(cx).press_is_repeat()
+        {
+            cx.propagate();
+        }
+    }
+
+    /// An empty element that takes the focus when the last card ends under it.
+    /// Without it, a shortcut meant for the card would send the draft in the
+    /// composer or answer a waiting tool call. It is left when the focus moves.
+    pub(super) fn render_ended_elicitation_focus(
+        &self,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        div()
+            .id("elicitation-ended")
+            .test_support()
+            .track_focus(&self.ended_elicitation_focus)
+            .absolute()
+            .size_0()
+            .on_action(cx.listener(|this, _: &SendPrompt, window, cx| {
+                this.take_key_after_elicitation(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &ApprovePendingTool, window, cx| {
+                this.take_key_after_elicitation(window, cx);
+            }))
+            .on_action(cx.listener(|this, _: &DenyPendingTool, window, cx| {
+                this.take_key_after_elicitation(window, cx);
+            }))
     }
 
     /// Text for the live region. Screen readers speak it when it changes.

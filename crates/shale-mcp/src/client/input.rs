@@ -12,7 +12,6 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::hash::Hash;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -27,7 +26,7 @@ use crate::elicitation::{
     ELICITATION_TIMEOUT, ElicitationBroker, ParsedElicitation, RefusedForm, Rejection,
     parse_request,
 };
-use crate::error::{McpError, McpResult};
+use crate::error::{ErrorLogPolicy, McpError, McpResult};
 use crate::jsonrpc::{RequestId, codes, error_reply, result_reply};
 use crate::protocol::{ResultType, result_type};
 use crate::transport::ELICITATION_CREATE_METHOD;
@@ -83,9 +82,9 @@ pub(super) struct InputState {
     waiting_refusals: Arc<Semaphore>,
     /// Set once the connection has ended, which ends every question.
     disconnected: watch::Sender<bool>,
-    /// The server has received something that the user typed or chose, and may
-    /// repeat it in any later message.
-    holds_answers: AtomicBool,
+    /// Withholds server text once the server has received something that the
+    /// user typed or chose, because it may repeat it in any later message.
+    log_policy: ErrorLogPolicy,
 }
 
 /// Removes an [`ActiveCall`] when its request ends for any reason.
@@ -193,7 +192,7 @@ impl InputState {
             open_questions: Arc::new(Semaphore::new(MAX_OPEN_QUESTIONS)),
             waiting_refusals: Arc::new(Semaphore::new(MAX_WAITING_REFUSALS)),
             disconnected: watch::channel(false).0,
-            holds_answers: AtomicBool::new(false),
+            log_policy: ErrorLogPolicy::default(),
         }
     }
 
@@ -219,11 +218,12 @@ impl InputState {
     /// Describes `err` for the log. Server text is left out once the server
     /// could repeat an answer in it.
     pub(super) fn loggable(&self, err: &McpError) -> String {
-        if self.holds_answers.load(Ordering::Relaxed) {
-            err.kind_for_log()
-        } else {
-            err.to_string()
-        }
+        self.log_policy.loggable(err)
+    }
+
+    /// The policy behind [`Self::loggable`], for tasks that outlive a borrow.
+    pub(super) fn log_policy(&self) -> ErrorLogPolicy {
+        self.log_policy.clone()
     }
 
     /// Client capabilities, sent with `initialize` or with every modern
@@ -614,7 +614,7 @@ impl McpClient {
     /// stays out of the log.
     fn note_answer(&self, response: &ElicitationResponse) {
         if matches!(response, ElicitationResponse::Accept { content } if !content.is_empty()) {
-            self.input.holds_answers.store(true, Ordering::Relaxed);
+            self.input.log_policy.withhold_server_text();
             self.transport.stop_logging_server_text();
         }
     }
