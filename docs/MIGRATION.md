@@ -265,6 +265,7 @@ After moving your keys, history, MCP servers, and folders into Shale, run throug
 - "Always allow" permissions.
 - The instructions and the preset of a folder. A chat that already uses them keeps its own copy, which Shale uses here only after you choose **Use them** in that chat.
 - The model, system prompt and other parameters of each chat, including the choice to keep it on this computer, its unsent draft, and which knowledge folders it uses. An imported chat starts with your current model and settings, so check them before you send. A chat with the built-in **Local Private** preset keeps it.
+- The system prompts of Arena runs. The other parameters of each column are in the file. A retry of an imported run is sent without a system prompt.
 - Which branch you last viewed at places that are not on the visible path of a chat.
 - Your ratings of replies and the notes with them.
 - The MCP servers that a deleted preset was limited to.

@@ -422,6 +422,8 @@ pub(super) fn clean_params(params: &mut ModelParams) {
 pub(super) fn redact_arena_run(run: &mut ArenaSession) {
     run.ratings.clear();
     for column in &mut run.columns {
+        // The one of a chat or of the model settings, neither of which is in the file.
+        column.params.system_prompt = None;
         column.citations = KnowledgeCitation::portable_list(&column.citations);
         for attachment in &mut column.attachments {
             attachment.redact_source();
