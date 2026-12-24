@@ -689,6 +689,7 @@ fn issue_350_standalone_quick_ask_680x420_long_response_keeps_footer_in_viewport
 
 #[gpui_kit::test]
 fn issue_352_compact_900x600_composer_toolbar_keeps_mcp_and_rag_unclipped(cx: &mut TestAppContext) {
+    let mut violations = Vec::new();
     for scale in [1.0_f32, 1.4_f32] {
         let state = showcase_state(scale);
         let (handle, view, _) = mount_window_with_size(cx, state, size(px(900.0), px(600.0)));
@@ -698,9 +699,9 @@ fn issue_352_compact_900x600_composer_toolbar_keeps_mcp_and_rag_unclipped(cx: &m
             scroller.update(cx, |s, cx| s.scroll_to_end(cx));
             window.render_frame(cx);
             let surface = format!("issue-352-showcase-900x600-{}%", (scale * 100.0) as u32);
-            let violations =
-                audit_composer_toolbar_strict(window, &surface, 900.0, 600.0, true, false);
-            assert_no_violations(&violations);
+            violations.extend(audit_composer_toolbar_strict(
+                window, &surface, 900.0, 600.0, true, false,
+            ));
         })
         .unwrap();
 
@@ -714,12 +715,13 @@ fn issue_352_compact_900x600_composer_toolbar_keeps_mcp_and_rag_unclipped(cx: &m
             scroller.update(cx, |s, cx| s.scroll_to_end(cx));
             window.render_frame(cx);
             let surface = format!("issue-352-bench10k-900x600-{}%", (scale * 100.0) as u32);
-            let violations =
-                audit_composer_toolbar_strict(window, &surface, 900.0, 600.0, false, true);
-            assert_no_violations(&violations);
+            violations.extend(audit_composer_toolbar_strict(
+                window, &surface, 900.0, 600.0, false, true,
+            ));
         })
         .unwrap();
     }
+    assert_no_violations(&violations);
 }
 
 /// Scrolls the Settings page until `id` is completely inside it, as a user would, and lists what
@@ -753,6 +755,7 @@ fn scroll_settings_to_control(
 
 #[gpui_kit::test]
 fn issue_353_settings_presets_and_prompts_stay_within_pane_at_900x600(cx: &mut TestAppContext) {
+    let mut violations = Vec::new();
     for scale in [1.0_f32, 1.4_f32] {
         for (tab, actions) in [
             (
@@ -778,22 +781,23 @@ fn issue_353_settings_presets_and_prompts_stay_within_pane_at_900x600(cx: &mut T
             cx.update_window(handle.into(), |_, window, cx| {
                 window.render_frame(cx);
                 let surface = format!("issue-353-{tab:?}-900x600-{}%", (scale * 100.0) as u32);
-                let mut violations = check_horizontal_order_no_overlap(window, &surface, actions);
+                violations.extend(check_horizontal_order_no_overlap(window, &surface, actions));
                 violations.extend(check_accessible_names(window, &surface, actions));
                 for id in actions {
                     violations.extend(scroll_settings_to_control(window, cx, &surface, id));
                 }
-                assert_no_violations(&violations);
             })
             .unwrap();
         }
     }
+    assert_no_violations(&violations);
 }
 
 #[gpui_kit::test]
 fn issue_354_benchmark_10k_markdown_table_keeps_short_cells_intact_at_140_scale(
     cx: &mut TestAppContext,
 ) {
+    let mut violations = Vec::new();
     for (w, h) in [(1440.0_f32, 900.0_f32), (900.0, 600.0)] {
         let mut state = benchmark_10k_state();
         state.ui_font_scale = 1.4;
@@ -808,33 +812,34 @@ fn issue_354_benchmark_10k_markdown_table_keeps_short_cells_intact_at_140_scale(
             window.render_frame(cx);
 
             let surface = format!("issue-354-bench10k-{w:.0}x{h:.0}-140%");
-            let violations = check_short_table_cells_intact(
+            violations.extend(check_short_table_cells_intact(
                 window,
                 &surface,
                 "Metric",
                 BENCH10K_SHORT_TABLE_CELLS,
                 SINGLE_LINE_HEIGHT_RATIO,
-            );
-            assert_no_violations(&violations);
+            ));
         })
         .unwrap();
     }
+    assert_no_violations(&violations);
 }
 
 #[gpui_kit::test]
 fn issue_356_arena_keeps_models_badges_code_and_actions_readable_at_900x600(
     cx: &mut TestAppContext,
 ) {
+    let mut violations = Vec::new();
     for scale in [1.0_f32, 1.4_f32] {
         let state = arena_state(scale);
         let (handle, view, _) = mount_window_with_size(cx, state, size(px(900.), px(600.)));
         cx.update_window(handle.into(), |_, window, cx| {
             window.render_frame(cx);
             let surface = format!("issue-356-arena-900x600-{}%", (scale * 100.0) as u32);
-            let violations = audit_arena(window, cx, &surface, 900.0, 600.0);
-            assert_no_violations(&violations);
+            violations.extend(audit_arena(window, cx, &surface, 900.0, 600.0));
             pick_arena_winner(window, cx, &view, 2);
         })
         .unwrap();
     }
+    assert_no_violations(&violations);
 }
