@@ -5,10 +5,10 @@ use std::time::Instant;
 
 use shale_core::{
     ArenaColumn, ArenaContext, ArenaSession, ArenaSessionId, ArenaTarget, ConversationId,
-    CoreEvent, GenerationMeter, ImageTokenRule, MAX_ARENA_COLUMNS, Message, MessageId,
-    MessageStatus, ModelPricing, NotificationLevel, ProviderConfig, ProviderId, ReplyPricing,
-    RequestLimits, ResponseLatency, ReturnedPromptSource, TokenUsage, clean_imported_messages,
-    estimate_cost_with_images,
+    CoreEvent, GenerationMeter, ImageTokenRule, LOCAL_PRIVATE_PRESET_ID, MAX_ARENA_COLUMNS,
+    Message, MessageId, MessageStatus, ModelPricing, NotificationLevel, ProviderConfig, ProviderId,
+    ReplyPricing, RequestLimits, ResponseLatency, ReturnedPromptSource, TokenUsage,
+    clean_imported_messages, estimate_cost_with_images,
 };
 use shale_mcp::{ToolOutputBudget, apply_tool_output_budget};
 use shale_providers::{
@@ -149,8 +149,11 @@ async fn is_local_only_chat(state: &Arc<EngineState>, conversation_id: Conversat
         .await
         .ok()
         .and_then(Result::ok)
-        .and_then(|conversation| conversation.model_params)
-        .is_some_and(|params| params.local_only)
+        .is_some_and(|conversation| match &conversation.model_params {
+            Some(params) => params.local_only,
+            // An imported chat has only this mark until its first turn.
+            None => conversation.preset_id == Some(LOCAL_PRIVATE_PRESET_ID),
+        })
 }
 
 /// Adds what the chat that `session` continues has from its folder to the request of a column.

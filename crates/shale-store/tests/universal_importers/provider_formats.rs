@@ -596,6 +596,39 @@ fn shale_json_keeps_folder_instructions_without_the_folder() {
     assert_eq!(accepted.preset_over_workspace(), folder.default_preset_id);
 }
 
+/// A file may name any preset of the user. Only the mark that keeps a chat local is taken over.
+#[test]
+fn shale_json_import_keeps_only_the_local_private_preset() {
+    let mut folder = Folder::new("Client X", 0);
+    folder.instructions = Some("Be formal.".into());
+    let local = shale_core::LOCAL_PRIVATE_PRESET_ID;
+    let store = mem_store();
+    let other = store
+        .list_presets()
+        .unwrap()
+        .into_iter()
+        .map(|preset| preset.id)
+        .find(|id| *id != local)
+        .unwrap();
+    for folder in [None, Some(&folder)] {
+        for (preset_id, kept) in [(local, Some(local)), (other, None)] {
+            let store = mem_store();
+            let (mut tree, _) = sample_shale_tree_and_json();
+            tree.conversation_mut().join_folder(folder);
+            tree.conversation_mut().preset_id = Some(preset_id);
+            let exported = export_conversation_json(&tree).unwrap();
+            store
+                .import_auto(exported.as_bytes(), ImportOptions::default())
+                .unwrap();
+            let imported = store
+                .get_conversation(tree.conversation().id.to_foreign())
+                .unwrap();
+            assert_eq!(imported.preset_id, kept);
+            assert_eq!(imported.folder_context.is_some(), folder.is_some());
+        }
+    }
+}
+
 /// The name is part of the line by which the user decides, so it must not push the rest of that
 /// line out of view.
 #[test]

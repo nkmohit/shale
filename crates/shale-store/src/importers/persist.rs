@@ -144,8 +144,6 @@ pub(super) fn persist_tree_tx(
         if let Some(text) = &mut context.instructions {
             *text = shale_core::strip_invisible_chars(text).0;
         }
-        // Only "Use them" may give the chat a preset, and it takes the one of the copy.
-        conv.preset_id = None;
         let parts = match (&context.instructions, context.preset_id) {
             (Some(_), Some(_)) => "instructions and a preset",
             (Some(_), None) => "instructions",
@@ -158,6 +156,12 @@ pub(super) fn persist_tree_tx(
             quoted_title(&context.folder_name)
         ));
     }
+
+    // A preset can bring a prompt and a hosted model, so only "Use them" may give the chat one, and
+    // it takes the one of the copy. "Local Private" stays: it keeps the chat on this computer.
+    conv.preset_id = conv
+        .preset_id
+        .filter(|id| *id == shale_core::LOCAL_PRIVATE_PRESET_ID);
 
     let mut messages: Vec<&Message> = tree.all_messages().collect();
     messages.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
