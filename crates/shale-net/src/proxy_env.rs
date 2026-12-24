@@ -4,15 +4,21 @@
 //!
 //! This module reads those environment variables and compares hostnames. It
 //! does not open sockets, resolve DNS, or retain environment proxy URLs (they
-//! can embed credentials). The OS settings come from a reader installed by the
-//! desktop binary ([`install_os_proxy_reader`]), because querying them needs
-//! platform APIs this crate must not depend on. In the environment path, IP and CIDR `NO_PROXY` entries are not interpreted: proxied
-//! preflight only runs for domain hosts, and IP literals are rejected when the
-//! URL is validated. Reqwest still applies its own matcher, including CIDR,
-//! when it dials.
+//! can embed credentials), only their hosts. The OS settings come from a reader
+//! installed by the desktop binary ([`install_os_proxy_reader`]), because
+//! querying them needs platform APIs.
+//!
+//! For an environment proxy, IP and CIDR `NO_PROXY` entries are not
+//! interpreted: proxied preflight only runs for domain hosts, and IP literals
+//! are rejected when the URL is validated. Reqwest still applies its own
+//! matcher, including CIDR, when it dials. For an OS proxy this module makes the
+//! whole decision, so it does interpret them.
 
 use std::net::IpAddr;
 use std::sync::{Arc, OnceLock};
+
+use http::Uri;
+use http::uri::{Authority, Scheme};
 
 /// Reads the current OS proxy settings, or `None` when no static proxy is set.
 pub type OsProxyReader = fn() -> Option<OsProxySettings>;
@@ -157,14 +163,13 @@ impl OsProxyEndpoint {
         if authority.contains(['/', '@', '?', '#']) || authority.contains(char::is_whitespace) {
             return None;
         }
-        let host = authority_host(authority);
-        if host.is_empty() {
-            return None;
-        }
-        Some(Self {
-            url: format!("http://{authority}"),
-            host: host.to_ascii_lowercase(),
-        })
+        let url = format!("http://{authority}");
+        // Reqwest parses the value with both parsers and connects directly when
+        // one of them fails. Such a value must not count as a proxy here, or a
+        // direct connection would get the DNS exemption meant for the proxy.
+        reqwest::Url::parse(&url).ok()?;
+        let host = proxy_host(&url)?.to_ascii_lowercase();
+        Some(Self { url, host })
     }
 }
 
@@ -222,16 +227,55 @@ fn cidr_contains(block: &str, ip: IpAddr) -> bool {
 
 /// Proxy configuration captured when a client is built.
 ///
-/// Bools record whether a usable environment proxy was configured; those URLs
-/// are not stored. OS settings are kept because the client is configured from
-/// this same snapshot, which keeps the dialed proxy and the SSRF preflight
+/// Holds the host of each usable environment proxy, without its scheme, port,
+/// or credentials. OS settings are kept whole because the client is configured
+/// from this same snapshot, which keeps the dialed proxy and the SSRF preflight
 /// decision from ever disagreeing.
 #[derive(Clone, Debug)]
 pub struct SystemProxySnapshot {
-    http: bool,
-    https: bool,
+    http: ProxySetting,
+    https: ProxySetting,
     no_proxy: NoProxy,
     os_proxy: Option<Arc<OsProxySettings>>,
+}
+
+/// What the environment says about the proxy for one target scheme.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ProxySetting {
+    /// No variable is set, or the value is empty.
+    Unset,
+    /// Reqwest uses the proxy on this host.
+    Host(String),
+    /// A value is set, but reqwest cannot use it and connects directly.
+    Rejected,
+}
+
+impl ProxySetting {
+    fn parse(val: &str) -> Self {
+        match proxy_host(val) {
+            Some(host) => Self::Host(host),
+            None if val.is_empty() => Self::Unset,
+            None => Self::Rejected,
+        }
+    }
+
+    /// Falls back to `ALL_PROXY` unless this value is usable, matching
+    /// `parse_env_uri(specific).or(all)`. A rejected value stays visible when
+    /// `ALL_PROXY` does not supply a proxy either.
+    fn or(self, all: &Self) -> Self {
+        match (self, all) {
+            (Self::Host(host), _) => Self::Host(host),
+            (Self::Rejected, Self::Unset) => Self::Rejected,
+            (Self::Unset | Self::Rejected, all) => all.clone(),
+        }
+    }
+
+    fn host(&self) -> Option<&str> {
+        match self {
+            Self::Host(host) => Some(host),
+            Self::Unset | Self::Rejected => None,
+        }
+    }
 }
 
 impl SystemProxySnapshot {
@@ -241,19 +285,33 @@ impl SystemProxySnapshot {
     /// When no proxy variable is set, the OS network settings apply instead,
     /// if [`install_os_proxy_reader`] was called. `NO_PROXY` is honored either
     /// way, so `NO_PROXY=*` forces direct connections.
+    ///
+    /// The OS query can block, so call this from a blocking thread.
     #[must_use]
     pub fn from_env() -> Self {
         let cgi = std::env::var_os("REQUEST_METHOD").is_some();
-        let http = first_set(&["HTTP_PROXY", "http_proxy"]);
-        let https = first_set(&["HTTPS_PROXY", "https_proxy"]);
-        let all = first_set(&["ALL_PROXY", "all_proxy"]);
-        let no_proxy = first_set(&["NO_PROXY", "no_proxy"]);
-        let env_unset = [&http, &https, &all]
-            .iter()
-            .all(|value| value.trim().is_empty());
+        Self::from_vars(|name| std::env::var(name).ok(), cgi, || {
+            OS_PROXY_READER.get().and_then(|read| read())
+        })
+    }
+
+    fn from_vars(
+        var: impl Fn(&str) -> Option<String>,
+        cgi: bool,
+        os_settings: impl FnOnce() -> Option<OsProxySettings>,
+    ) -> Self {
+        // The first variable that is set wins, even when it is empty.
+        let first_set = |names: [&str; 2]| names.into_iter().find_map(&var).unwrap_or_default();
+        let http = first_set(["HTTP_PROXY", "http_proxy"]);
+        let https = first_set(["HTTPS_PROXY", "https_proxy"]);
+        let all = first_set(["ALL_PROXY", "all_proxy"]);
+        let no_proxy = first_set(["NO_PROXY", "no_proxy"]);
+        // A value that reqwest rejects still counts as set. Falling back to the
+        // OS proxy would hide the mistake and send traffic somewhere else.
+        let env_unset = http.is_empty() && https.is_empty() && all.is_empty();
         if env_unset
             && !cgi
-            && let Some(settings) = OS_PROXY_READER.get().and_then(|read| read())
+            && let Some(settings) = os_settings()
         {
             return Self::from_os_settings(settings, &no_proxy);
         }
@@ -265,8 +323,8 @@ impl SystemProxySnapshot {
     #[must_use]
     pub fn from_os_settings(settings: OsProxySettings, no_proxy: &str) -> Self {
         Self {
-            http: false,
-            https: false,
+            http: ProxySetting::Unset,
+            https: ProxySetting::Unset,
             no_proxy: NoProxy::parse(no_proxy),
             os_proxy: Some(Arc::new(settings)),
         }
@@ -283,9 +341,8 @@ impl SystemProxySnapshot {
     #[must_use]
     pub fn os_proxy_url(&self, scheme: &str, host: &str) -> Option<&str> {
         let host = normalize_host(host);
-        let ip = host.parse::<IpAddr>().ok();
         let excluded = self.no_proxy.contains(&host)
-            || ip.is_some_and(|ip| {
+            || host.parse::<IpAddr>().is_ok_and(|ip| {
                 let mut entries = self.no_proxy.domains.iter();
                 entries.any(|entry| cidr_contains(entry, ip))
             });
@@ -296,18 +353,6 @@ impl SystemProxySnapshot {
             .as_ref()?
             .endpoint_for(scheme, &host)
             .map(|endpoint| endpoint.url.as_str())
-    }
-
-    /// Returns `true` when `host` is the OS proxy server itself.
-    #[must_use]
-    pub fn is_os_proxy_host(&self, host: &str) -> bool {
-        let host = normalize_host(host);
-        self.os_proxy.as_ref().is_some_and(|settings| {
-            [&settings.http, &settings.https]
-                .into_iter()
-                .flatten()
-                .any(|endpoint| endpoint.host == host)
-        })
     }
 
     /// Builds a snapshot from already-read values.
@@ -323,17 +368,16 @@ impl SystemProxySnapshot {
     ) -> Self {
         if cgi {
             return Self {
-                http: false,
-                https: false,
+                http: ProxySetting::Unset,
+                https: ProxySetting::Unset,
                 no_proxy: NoProxy::empty(),
                 os_proxy: None,
             };
         }
-        // An unusable scheme-specific value falls through to `ALL_PROXY`,
-        // matching `parse_env_uri(specific).or(all)`.
+        let all = ProxySetting::parse(all_proxy);
         Self {
-            http: proxy_value_usable(http_proxy) || proxy_value_usable(all_proxy),
-            https: proxy_value_usable(https_proxy) || proxy_value_usable(all_proxy),
+            http: ProxySetting::parse(http_proxy).or(&all),
+            https: ProxySetting::parse(https_proxy).or(&all),
             no_proxy: NoProxy::parse(no_proxy),
             os_proxy: None,
         }
@@ -345,14 +389,39 @@ impl SystemProxySnapshot {
         if self.os_proxy.is_some() {
             return self.os_proxy_url(scheme, host).is_some();
         }
+        matches!(self.setting_for(scheme, host), ProxySetting::Host(_))
+    }
+
+    /// Returns `true` when a proxy is set for `scheme://host` but reqwest cannot
+    /// use the value, so it connects directly. Never the case for an OS proxy,
+    /// whose unusable entries are dropped when the settings are read.
+    #[must_use]
+    pub fn rejected_proxy_for(&self, scheme: &str, host: &str) -> bool {
+        matches!(self.setting_for(scheme, host), ProxySetting::Rejected)
+    }
+
+    fn setting_for(&self, scheme: &str, host: &str) -> &ProxySetting {
         if self.no_proxy.contains(host) {
-            return false;
+            return &ProxySetting::Unset;
         }
         match scheme {
-            "http" => self.http,
-            "https" => self.https,
-            _ => false,
+            "http" => &self.http,
+            "https" => &self.https,
+            _ => &ProxySetting::Unset,
         }
+    }
+
+    /// Hosts of the configured proxies. The same host may appear twice.
+    pub fn proxy_hosts(&self) -> impl Iterator<Item = &str> {
+        let os_endpoints = self
+            .os_proxy
+            .iter()
+            .flat_map(|settings| [&settings.http, &settings.https]);
+        self.http
+            .host()
+            .into_iter()
+            .chain(self.https.host())
+            .chain(os_endpoints.flatten().map(|endpoint| endpoint.host.as_str()))
     }
 }
 
@@ -363,59 +432,35 @@ fn normalize_host(host: &str) -> String {
         .to_ascii_lowercase()
 }
 
-fn first_set(names: &[&str]) -> String {
-    for name in names {
-        if let Ok(value) = std::env::var(name) {
-            return value;
+/// Returns the host of a proxy setting (`scheme://user:pass@host:port` or
+/// `host:port`), or `None` when reqwest could not use the value as a proxy.
+/// IPv6 literals are returned without brackets.
+///
+/// Mirrors `parse_env_uri` in hyper-util, which reqwest uses, with the same URI
+/// parser. `http` and `https` match in any case, the SOCKS names only in
+/// lowercase, and a value without a scheme means `http`. The value is not
+/// trimmed, because reqwest does not trim it either.
+#[must_use]
+pub fn proxy_host(val: &str) -> Option<String> {
+    let uri = val.parse::<Uri>().ok()?;
+    if let Some(scheme) = uri.scheme() {
+        let is_http = *scheme == Scheme::HTTP || *scheme == Scheme::HTTPS;
+        let is_socks = matches!(scheme.as_str(), "socks4" | "socks4a" | "socks5" | "socks5h");
+        if !is_http && !is_socks {
+            return None;
         }
     }
-    String::new()
-}
-
-fn proxy_value_usable(val: &str) -> bool {
-    let val = val.trim();
-    if val.is_empty() {
-        return false;
-    }
-    if proxy_url_usable(val) {
-        return true;
-    }
-    // Reqwest accepts schemeless proxy values (`host:port`). Do not prepend a
-    // scheme when one is already present; `ftp://...` is not an HTTP proxy.
-    if val.contains("://") {
-        return false;
-    }
-    proxy_url_usable(&format!("http://{val}"))
-}
-
-fn proxy_url_usable(val: &str) -> bool {
-    let Some((scheme, rest)) = val.split_once("://") else {
-        return false;
+    let authority = uri.authority()?;
+    let host_port = match authority.as_str().split_once('@') {
+        Some((_credentials, host_port)) => host_port.parse::<Authority>().ok()?,
+        None => authority.clone(),
     };
-    if !matches!(
-        scheme,
-        "http" | "https" | "socks4" | "socks4a" | "socks5" | "socks5h"
-    ) {
-        return false;
-    }
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    let hostport = authority
-        .rsplit_once('@')
-        .map(|(_, host)| host)
-        .unwrap_or(authority);
-    !authority_host(hostport).is_empty()
-}
-
-/// Host part of a `host[:port]` authority without IPv6 brackets.
-fn authority_host(hostport: &str) -> &str {
-    if let Some(stripped) = hostport.strip_prefix('[') {
-        stripped.split_once(']').map(|(host, _)| host).unwrap_or("")
-    } else {
-        hostport
-            .split_once(':')
-            .map(|(host, _)| host)
-            .unwrap_or(hostport)
-    }
+    let host = host_port.host();
+    let host = host
+        .strip_prefix('[')
+        .and_then(|host| host.strip_suffix(']'))
+        .unwrap_or(host);
+    Some(host.to_owned())
 }
 
 #[derive(Clone, Debug)]
@@ -539,6 +584,129 @@ mod tests {
     }
 
     #[test]
+    fn proxy_hosts_omit_credentials_and_skip_unused_settings() {
+        for (value, host) in [
+            ("http://localhost:8080", Some("localhost")),
+            ("proxy.internal:3128", Some("proxy.internal")),
+            (
+                "http://user:secret@proxy.internal:3128/",
+                Some("proxy.internal"),
+            ),
+            ("http://[::1]:8080", Some("::1")),
+            ("ftp://proxy.internal", None),
+            ("", None),
+        ] {
+            assert_eq!(proxy_host(value).as_deref(), host, "{value}");
+        }
+
+        let snap = SystemProxySnapshot::from_values(
+            "http://a.internal:1",
+            "http://user:secret@b.internal:2",
+            "http://unused.internal:3",
+            "",
+            false,
+        );
+        assert_eq!(
+            snap.proxy_hosts().collect::<Vec<_>>(),
+            ["a.internal", "b.internal"]
+        );
+        assert!(!format!("{snap:?}").contains("secret"));
+    }
+
+    /// Proxy settings and the host reqwest would connect to, or `None` when it
+    /// ignores the value.
+    const SETTINGS: &[(&str, Option<&str>)] = &[
+        ("http://proxy.internal:3128", Some("proxy.internal")),
+        ("HTTP://proxy.internal:3128", Some("proxy.internal")),
+        ("https://proxy.internal", Some("proxy.internal")),
+        ("hTTpS://proxy.internal", Some("proxy.internal")),
+        ("socks4://proxy.internal:1080", Some("proxy.internal")),
+        ("socks4a://proxy.internal:1080", Some("proxy.internal")),
+        ("socks5://proxy.internal:1080", Some("proxy.internal")),
+        ("socks5h://proxy.internal:1080", Some("proxy.internal")),
+        // No scheme means `http`.
+        ("proxy.internal", Some("proxy.internal")),
+        ("proxy.internal:3128", Some("proxy.internal")),
+        ("user:secret@proxy.internal:3128", Some("proxy.internal")),
+        (
+            "HTTP://us%40er:p%3Aw@proxy.internal/x?y",
+            Some("proxy.internal"),
+        ),
+        ("HTTP://[::1]:3128", Some("::1")),
+        // Reqwest compares the SOCKS names case-sensitively.
+        ("SOCKS5://proxy.internal:1080", None),
+        ("Socks5h://proxy.internal:1080", None),
+        ("ftp://proxy.internal", None),
+        // Not URIs. The parser does not trim, and a path needs a scheme.
+        (" http://proxy.internal:3128", None),
+        ("http://proxy.internal:3128\n", None),
+        ("http://proxy internal:3128", None),
+        ("proxy.internal:3128/", None),
+        ("http://", None),
+        ("http://user@", None),
+        ("://proxy.internal", None),
+        (" ", None),
+    ];
+
+    #[test]
+    fn every_proxy_variable_reads_settings_like_reqwest() {
+        for (variable, schemes) in [
+            ("HTTP_PROXY", &["http"][..]),
+            ("http_proxy", &["http"]),
+            ("HTTPS_PROXY", &["https"]),
+            ("https_proxy", &["https"]),
+            ("ALL_PROXY", &["http", "https"]),
+            ("all_proxy", &["http", "https"]),
+        ] {
+            for &(value, host) in SETTINGS {
+                let snap = SystemProxySnapshot::from_vars(
+                    |name| (name == variable).then(|| value.to_owned()),
+                    false,
+                    // Every one of these values counts as set, also a rejected one.
+                    || panic!("{variable}={value:?} must keep the OS settings out"),
+                );
+                for scheme in ["http", "https"] {
+                    let applies = schemes.contains(&scheme);
+                    let context = format!("{variable}={value:?} for {scheme}");
+                    assert_eq!(
+                        snap.intercepts(scheme, "api.example.com"),
+                        applies && host.is_some(),
+                        "{context}"
+                    );
+                    assert_eq!(
+                        snap.rejected_proxy_for(scheme, "api.example.com"),
+                        applies && host.is_none(),
+                        "{context}"
+                    );
+                }
+                assert!(snap.proxy_hosts().all(|found| Some(found) == host));
+            }
+        }
+    }
+
+    #[test]
+    fn rejected_setting_falls_back_to_all_proxy_and_honors_no_proxy() {
+        for &(value, _) in SETTINGS.iter().filter(|(_, host)| host.is_none()) {
+            let snap =
+                SystemProxySnapshot::from_values("", value, "HTTP://all.internal:3128", "", false);
+            assert!(snap.intercepts("https", "api.example.com"), "{value:?}");
+            assert!(!snap.rejected_proxy_for("https", "api.example.com"));
+            assert_eq!(
+                snap.proxy_hosts().collect::<Vec<_>>(),
+                ["all.internal", "all.internal"]
+            );
+
+            let snap = SystemProxySnapshot::from_values("", value, "", "example.com", false);
+            assert!(!snap.rejected_proxy_for("https", "api.example.com"));
+            assert!(snap.rejected_proxy_for("https", "example.org"));
+        }
+
+        // An empty value is not a proxy setting.
+        let unset = SystemProxySnapshot::from_values("", "", "", "", false);
+        assert!(!unset.rejected_proxy_for("https", "example.org"));
+    }
+
+    #[test]
     fn leading_dot_no_proxy_matches_the_domain_and_its_subdomains() {
         let snap =
             SystemProxySnapshot::from_values("", "http://127.0.0.1:9", "", ".example.com", false);
@@ -570,8 +738,11 @@ mod tests {
         );
         assert!(snap.intercepts("https", "example.com"));
         assert!(!snap.intercepts("ftp", "example.com"));
-        assert!(snap.is_os_proxy_host("secure.corp"));
-        assert!(!snap.is_os_proxy_host("example.com"));
+        assert!(!snap.rejected_proxy_for("https", "example.com"));
+        assert_eq!(
+            snap.proxy_hosts().collect::<Vec<_>>(),
+            ["web.corp", "secure.corp"]
+        );
 
         let https_only = OsProxySettings::new(None, Some("p:1"), [""; 0], false).expect("https");
         let https_only = SystemProxySnapshot::from_os_settings(https_only, "");
@@ -664,5 +835,55 @@ mod tests {
         for unusable in ["", "socks=c:1080", "http=", "user:pass@proxy:80"] {
             assert_eq!(OsProxySettings::from_windows_values(unusable, ""), None);
         }
+    }
+
+    #[test]
+    fn os_settings_apply_only_without_proxy_variables() {
+        let read = |set: &[(&str, &str)], cgi| {
+            SystemProxySnapshot::from_vars(
+                |name| {
+                    let found = set.iter().find(|(key, _)| *key == name);
+                    found.map(|(_, value)| (*value).to_owned())
+                },
+                cgi,
+                || Some(os_settings(&[])),
+            )
+        };
+        assert!(read(&[], false).os_proxy().is_some());
+        // An empty variable is not a proxy setting, and `NO_PROXY` alone only
+        // narrows the OS proxy.
+        let narrowed = read(&[("HTTPS_PROXY", ""), ("NO_PROXY", "example.com")], false);
+        assert!(narrowed.intercepts("https", "example.org"));
+        assert!(!narrowed.intercepts("https", "example.com"));
+
+        assert!(read(&[], true).os_proxy().is_none());
+        let env = read(&[("https_proxy", "http://env.corp:1")], false);
+        assert!(env.os_proxy().is_none());
+        assert_eq!(env.proxy_hosts().collect::<Vec<_>>(), ["env.corp"]);
+    }
+
+    /// An endpoint that reqwest cannot use would become a direct connection, so
+    /// it must not be reported as a proxy either.
+    #[test]
+    fn unusable_os_endpoints_are_dropped() {
+        for unusable in [
+            "",
+            "user:secret@proxy.corp:80",
+            "socks5://proxy.corp:1080",
+            "proxy.corp:99999",
+            "proxy.corp:port",
+            "proxy corp:80",
+            "proxy.corp/path",
+            ":8080",
+        ] {
+            assert_eq!(
+                OsProxySettings::new(None, Some(unusable), [""; 0], false),
+                None,
+                "{unusable}"
+            );
+        }
+        let ipv6 = OsProxySettings::new(None, Some("[::1]:8080"), [""; 0], false);
+        let ipv6 = SystemProxySnapshot::from_os_settings(ipv6.expect("IPv6 endpoint"), "");
+        assert_eq!(ipv6.proxy_hosts().collect::<Vec<_>>(), ["::1"]);
     }
 }

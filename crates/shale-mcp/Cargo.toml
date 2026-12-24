@@ -23,16 +23,14 @@ async-trait.workspace = true
 chrono.workspace = true
 futures.workspace = true
 reqwest.workspace = true
-rustls.workspace = true
-rustls-native-certs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 shale-core.workspace = true
+shale-net.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tracing.workspace = true
 uuid.workspace = true
-webpki-roots.workspace = true
 
 [dev-dependencies]
 axum.workspace = true

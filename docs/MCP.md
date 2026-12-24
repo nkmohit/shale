@@ -63,6 +63,7 @@ Connects to a remote or local MCP server over a single HTTP/HTTPS endpoint.
 | Response handling | Parses both `application/json` bodies and `text/event-stream` SSE streams (including interleaved notifications or `ping` requests); response size capped at `4 MiB` |
 | Sessions | Tracks `Mcp-Session-Id` and `MCP-Protocol-Version` headers after `initialize`; handles `202 Accepted` for notifications; re-initializes once on `404` expired session; sends `DELETE` on disconnect |
 | Transport hygiene | Enforces `http://` or `https://` schemes, disables redirects (`redirect::Policy::none()`), and marks configured headers sensitive |
+| Address policy | Blocks metadata, link-local, CGNAT, reserved, and IPv6 transition addresses in the URL and after DNS resolution. `localhost` and `*.localhost` must resolve to loopback; any other hostname must not. Use `localhost` or a loopback IP for a server on this machine. If `HTTPS_PROXY` or `ALL_PROXY` names a proxy by hostname, only that hostname may also be on loopback; the server's address is still checked before the request is sent to the proxy. Importing a config skips servers whose URL is refused and imports the rest |
 | Proxies & certificates | Same rules as providers: environment or OS proxy settings, and OS-trusted CAs. See [Proxies & Certificate Trust](PROVIDERS.md#proxies--certificate-trust) |
 
 ### Handshake & Tool Discovery
@@ -115,7 +116,7 @@ Desktop AI apps commonly have `OPENAI_API_KEY`, `ANTHROPIC_API_KEY`, `GEMINI_API
 Shale prevents this at process spawn:
 
 1. `shale-mcp` calls **`.env_clear()`** on every `tokio::process::Command`.
-2. It passes **only** a minimal allowlist of safe host variables required for executables to function: `PATH` (augmented for GUI launches), `HOME`, `USER`, `LANG`, `LC_*`, `TERM`, `TMPDIR`, and `XDG_*`.
+2. It passes **only** a minimal allowlist of safe host variables required for executables to function: `PATH` (augmented for GUI launches), `HOME`, `USER`, `LOGNAME`, `SHELL`, `LANG`, `LC_*`, `TERM`, `TMPDIR`, and `XDG_*`. On Windows, variable names are matched case-insensitively (the host variable is usually spelled `Path`) and the list also covers the MCP SDK defaults such as `PATHEXT`, `USERNAME`, `USERPROFILE`, `APPDATA`, `PROGRAMFILES`, `SYSTEMDRIVE`, and `WINDIR`.
 3. It then merges **only** the explicit `env` map configured for that specific MCP server.
 
 ### Secret Storage for MCP Credentials

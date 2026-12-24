@@ -319,6 +319,25 @@ pub(super) async fn handle_import_auto(
     }
 }
 
+/// Most import warnings listed in the notification; the log always has all of them.
+const MAX_LISTED_IMPORT_WARNINGS: usize = 5;
+
+/// Appends `warnings` to the import `summary`, one per line, bounded so that a large
+/// config cannot produce a notification taller than the window.
+fn external_import_message(summary: &str, warnings: &[String]) -> String {
+    let mut message = summary.to_owned();
+    for warning in warnings.iter().take(MAX_LISTED_IMPORT_WARNINGS) {
+        message.push('\n');
+        message.push_str(warning);
+    }
+    match warnings.len().saturating_sub(MAX_LISTED_IMPORT_WARNINGS) {
+        0 => {}
+        1 => message.push_str("\n1 more warning is in the log."),
+        more => message.push_str(&format!("\n{more} more warnings are in the log.")),
+    }
+    message
+}
+
 pub(super) async fn handle_import_external_config(state: &Arc<EngineState>, source_path: String) {
     let store = Arc::clone(&state.store);
     let secrets = Arc::clone(&state.secrets);
@@ -407,12 +426,17 @@ pub(super) async fn handle_import_external_config(state: &Arc<EngineState>, sour
             }
         }
 
-        Ok::<_, shale_store::StoreError>((source_app, rehydrated_servers, providers_imported))
+        Ok::<_, shale_store::StoreError>((
+            source_app,
+            rehydrated_servers,
+            providers_imported,
+            imported.warnings,
+        ))
     })
     .await;
 
     match res {
-        Ok(Ok((source_app, rehydrated_servers, providers_imported))) => {
+        Ok(Ok((source_app, rehydrated_servers, providers_imported, warnings))) => {
             let mcp_servers_imported = rehydrated_servers.len();
             for srv in rehydrated_servers {
                 state.mcp.upsert_server(srv).await;
@@ -429,14 +453,23 @@ pub(super) async fn handle_import_external_config(state: &Arc<EngineState>, sour
                 mcp_servers_imported,
                 providers_imported,
             });
+            // Import warnings name servers and the reason, never the refused URL.
+            for warning in &warnings {
+                tracing::warn!(source_app = %source_app, warning = %warning, "external config import warning");
+            }
+            let summary = format!(
+                "Imported {mcp_servers_imported} MCP server{} and {providers_imported} provider{}.",
+                if mcp_servers_imported == 1 { "" } else { "s" },
+                if providers_imported == 1 { "" } else { "s" },
+            );
             state.notify(
-                NotificationLevel::Success,
+                if warnings.is_empty() {
+                    NotificationLevel::Success
+                } else {
+                    NotificationLevel::Warning
+                },
                 format!("Imported {source_app} Config"),
-                format!(
-                    "Imported {mcp_servers_imported} MCP server{} and {providers_imported} provider{}.",
-                    if mcp_servers_imported == 1 { "" } else { "s" },
-                    if providers_imported == 1 { "" } else { "s" },
-                ),
+                external_import_message(&summary, &warnings),
             );
         }
         Ok(Err(err)) => {

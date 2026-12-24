@@ -1,4 +1,4 @@
-//! TLS trust anchors for every HTTPS client built by this crate.
+//! TLS trust anchors for Shale's HTTPS clients.
 //!
 //! Reqwest's `rustls-tls` feature trusts only the Mozilla roots compiled into
 //! the binary, so internal CAs and TLS-inspecting proxies that the user or an
@@ -7,7 +7,7 @@
 //!
 //! Reqwest can do the same through `rustls-tls-native-roots`, but it rereads
 //! the store for every client, which takes hundreds of milliseconds on macOS.
-//! Here the store is read once per process.
+//! Here the store is read once per process, by the first client that needs it.
 
 use std::sync::{Arc, OnceLock};
 
@@ -15,7 +15,11 @@ use rustls::client::Resumption;
 use rustls::{ClientConfig, RootCertStore};
 
 /// Makes `builder` trust the OS certificate store and the bundled roots.
-pub(crate) fn apply_trust_roots(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
+///
+/// The first call in a process reads the store, which can take hundreds of
+/// milliseconds. Call this from a blocking thread, not from an async worker.
+#[must_use]
+pub fn apply_trust_roots(builder: reqwest::ClientBuilder) -> reqwest::ClientBuilder {
     static SHARED: OnceLock<Option<ClientConfig>> = OnceLock::new();
     let Some(shared) = SHARED.get_or_init(build_config) else {
         // Unreachable with the ring provider. Reqwest's own configuration still

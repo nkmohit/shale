@@ -17,21 +17,21 @@ async-trait.workspace = true
 base64.workspace = true
 bytes.workspace = true
 futures.workspace = true
+minisign-verify.workspace = true
 reqwest.workspace = true
-rustls.workspace = true
-rustls-native-certs.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 shale-core.workspace = true
+shale-net.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
 tokio-util.workspace = true
 tracing.workspace = true
 url.workspace = true
-webpki-roots.workspace = true
 
 [dev-dependencies]
 axum.workspace = true
+minisign.workspace = true
 rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 proptest = "1.12.0"
 tempfile.workspace = true

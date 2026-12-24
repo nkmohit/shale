@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "crates/shale-core",
+    "crates/shale-net",
     "crates/shale-store",
     "crates/shale-providers",
     "crates/shale-mcp",
@@ -30,6 +31,7 @@ redundant_clone = "warn"
 [workspace.dependencies]
 # Internal workspace crates
 shale-core = { path = "crates/shale-core" }
+shale-net = { path = "crates/shale-net" }
 shale-store = { path = "crates/shale-store" }
 shale-providers = { path = "crates/shale-providers" }
 shale-mcp = { path = "crates/shale-mcp" }
@@ -46,6 +48,8 @@ async-trait = "0.1"
 
 # HTTP, SSE streaming & mock server
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "stream", "json", "http2", "charset"] }
+# URI types only. `shale-net` parses proxy settings with the parser reqwest uses.
+http = "1"
 # Trust anchors for reqwest's rustls backend: the OS store plus Mozilla's roots.
 # `rustls` must stay on the version reqwest uses, or it rejects the TLS config.
 rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12"] }
@@ -71,10 +75,14 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 base64 = "0.23"
 flate2 = "1"
+# Verifies the minisign signature on release checksum manifests (no dependencies)
+minisign-verify = "0.3.2"
 
 # Testing & screenshot tooling
 image = { version = "0.25", default-features = false, features = ["png"] }
 tempfile = "3"
+# Signs mock release manifests with throwaway keys in updater tests (dev-dependency only)
+minisign = "0.11"
 
 [profile.dev]
 debug = 0

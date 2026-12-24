@@ -3,14 +3,14 @@
 //! Apps started from Finder, the Dock, or the Start menu do not inherit shell
 //! variables such as `HTTPS_PROXY`, so on those platforms the OS settings are
 //! usually the only place a required proxy is recorded. The rules for applying
-//! them live in [`shale_core::proxy_env`]; this module only does the platform
+//! them live in [`shale_net::proxy_env`]; this module only does the platform
 //! query, and never changes a setting.
 //!
 //! Only static HTTP and HTTPS proxies are supported. SOCKS entries are ignored,
 //! and automatic configuration (PAC) scripts are reported in the log once.
 
 #[cfg(any(target_os = "macos", windows))]
-use shale_core::proxy_env::{OsProxySettings, install_os_proxy_reader};
+use shale_net::proxy_env::{OsProxySettings, install_os_proxy_reader};
 
 /// Makes HTTP clients built from now on honor the OS proxy settings when no
 /// proxy environment variable is set. Does nothing on Linux, where desktop
@@ -137,7 +137,7 @@ mod platform {
 
     #[cfg(test)]
     mod tests {
-        use shale_core::proxy_env::SystemProxySnapshot;
+        use shale_net::proxy_env::SystemProxySnapshot;
 
         use super::*;
 

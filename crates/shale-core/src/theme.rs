@@ -6,6 +6,7 @@ use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::Value;
 
 use crate::error::{CoreError, CoreResult};
+use crate::jsonc::strip_jsonc;
 
 /// Light or dark visual appearance of a theme.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -249,7 +250,7 @@ pub struct ShaleThemeTokens {
 }
 
 impl ShaleThemeTokens {
-    /// Built-in paper-stone light theme with Shale Indigo accent.
+    /// Built-in paper-stone light theme with unified warm-stone ink and Shale Indigo accent.
     #[must_use]
     pub fn shale_light() -> Self {
         Self {
@@ -260,26 +261,26 @@ impl ShaleThemeTokens {
             elevated_surface: RgbaColor::rgb(0xE9, 0xE9, 0xE6),
             border: RgbaColor::rgb(0xE3, 0xE3, 0xDF),
             border_subtle: RgbaColor::rgb(0xED, 0xED, 0xEA),
-            text: RgbaColor::rgb(0x17, 0x18, 0x1C),
-            text_muted: RgbaColor::rgb(0x63, 0x65, 0x6E),
+            text: RgbaColor::rgb(0x1B, 0x1A, 0x17),
+            text_muted: RgbaColor::rgb(0x57, 0x56, 0x51),
             text_accent: RgbaColor::rgb(0x3B, 0x45, 0xC2),
             accent: RgbaColor::rgb(0x4A, 0x55, 0xD6),
             accent_foreground: RgbaColor::rgb(0xFF, 0xFF, 0xFF),
             selection: RgbaColor::rgba(0x4A, 0x55, 0xD6, 0x26),
-            success: RgbaColor::rgb(0x1F, 0x8F, 0x55),
-            warning: RgbaColor::rgb(0xB7, 0x79, 0x1F),
-            error: RgbaColor::rgb(0xD2, 0x3F, 0x3F),
+            success: RgbaColor::rgb(0x1D, 0x86, 0x4E),
+            warning: RgbaColor::rgb(0xA8, 0x6C, 0x18),
+            error: RgbaColor::rgb(0xC9, 0x37, 0x37),
             syntax: SyntaxColors {
-                keyword: RgbaColor::rgb(0x70, 0x46, 0xD6),
-                string: RgbaColor::rgb(0x2E, 0x7D, 0x4F),
-                comment: RgbaColor::rgb(0x9A, 0x9C, 0xA4),
+                keyword: RgbaColor::rgb(0x69, 0x3F, 0xCC),
+                string: RgbaColor::rgb(0x28, 0x73, 0x47),
+                comment: RgbaColor::rgb(0x6D, 0x6C, 0x66),
                 function: RgbaColor::rgb(0x30, 0x46, 0xC9),
-                type_name: RgbaColor::rgb(0x0E, 0x7C, 0x72),
-                number: RgbaColor::rgb(0xB8, 0x5A, 0x1C),
-                operator: RgbaColor::rgb(0x4A, 0x4D, 0x57),
-                constant: RgbaColor::rgb(0xA8, 0x64, 0x12),
-                variable: RgbaColor::rgb(0x1E, 0x20, 0x26),
-                punctuation: RgbaColor::rgb(0x6B, 0x6E, 0x78),
+                type_name: RgbaColor::rgb(0x0E, 0x74, 0x6A),
+                number: RgbaColor::rgb(0xAE, 0x53, 0x17),
+                operator: RgbaColor::rgb(0x4A, 0x49, 0x44),
+                constant: RgbaColor::rgb(0x9E, 0x5B, 0x10),
+                variable: RgbaColor::rgb(0x1B, 0x1A, 0x17),
+                punctuation: RgbaColor::rgb(0x65, 0x64, 0x5E),
             },
             typography: TypographyTokens::default(),
             layout: LayoutTokens::default(),
@@ -298,7 +299,7 @@ impl ShaleThemeTokens {
             border: RgbaColor::rgb(0x25, 0x27, 0x2E),
             border_subtle: RgbaColor::rgb(0x1D, 0x1F, 0x25),
             text: RgbaColor::rgb(0xE8, 0xE9, 0xED),
-            text_muted: RgbaColor::rgb(0x8B, 0x8F, 0x9A),
+            text_muted: RgbaColor::rgb(0x97, 0x9B, 0xA8),
             text_accent: RgbaColor::rgb(0x95, 0xA2, 0xFF),
             accent: RgbaColor::rgb(0x7C, 0x8C, 0xFF),
             accent_foreground: RgbaColor::rgb(0x0F, 0x10, 0x13),
@@ -309,14 +310,14 @@ impl ShaleThemeTokens {
             syntax: SyntaxColors {
                 keyword: RgbaColor::rgb(0xB7, 0x9C, 0xFF),
                 string: RgbaColor::rgb(0x9B, 0xD8, 0xA4),
-                comment: RgbaColor::rgb(0x5D, 0x61, 0x6C),
+                comment: RgbaColor::rgb(0x7B, 0x80, 0x8E),
                 function: RgbaColor::rgb(0x8F, 0xB4, 0xFF),
                 type_name: RgbaColor::rgb(0x6F, 0xD3, 0xC7),
                 number: RgbaColor::rgb(0xF0, 0xA4, 0x6A),
                 operator: RgbaColor::rgb(0xA9, 0xAD, 0xB8),
                 constant: RgbaColor::rgb(0xF2, 0xC2, 0x7B),
                 variable: RgbaColor::rgb(0xDA, 0xDC, 0xE2),
-                punctuation: RgbaColor::rgb(0x7E, 0x83, 0x8F),
+                punctuation: RgbaColor::rgb(0x8A, 0x8F, 0x9C),
             },
             typography: TypographyTokens::default(),
             layout: LayoutTokens::default(),
@@ -566,7 +567,7 @@ pub fn builtin_community_themes() -> Vec<ShaleThemeTokens> {
 /// inherit sensible defaults from [`ShaleThemeTokens::shale_dark`] or
 /// [`ShaleThemeTokens::shale_light`] according to each theme's `appearance`.
 pub fn import_zed_theme_json(json: &str) -> CoreResult<Vec<ShaleThemeTokens>> {
-    let cleaned = strip_jsonc(json)?;
+    let cleaned = strip_jsonc(json).map_err(|err| CoreError::InvalidThemeJson(err.to_string()))?;
     let root: Value = serde_json::from_str(&cleaned)
         .map_err(|e| CoreError::InvalidThemeJson(format!("failed to parse JSON: {e}")))?;
 
@@ -766,136 +767,6 @@ fn composite_over(fg: RgbaColor, bg: RgbaColor) -> RgbaColor {
             .clamp(0.0, 255.0) as u8
     };
     RgbaColor::rgb(blend(fg.r, bg.r), blend(fg.g, bg.g), blend(fg.b, bg.b))
-}
-
-/// Strips JSONC `//` line comments, `/* ... */` block comments, and trailing
-/// commas before `}` or `]` while leaving string literals untouched.
-fn strip_jsonc(input: &str) -> CoreResult<String> {
-    let without_bom = input.strip_prefix('\u{feff}').unwrap_or(input);
-    let without_comments = strip_jsonc_comments(without_bom)?;
-    Ok(strip_trailing_commas(&without_comments))
-}
-
-fn strip_jsonc_comments(input: &str) -> CoreResult<String> {
-    let bytes = input.as_bytes();
-    let len = bytes.len();
-    let mut out = String::with_capacity(len);
-    let mut copy_from = 0usize;
-    let mut i = 0usize;
-    let mut in_string = false;
-
-    while i < len {
-        let b = bytes[i];
-        if in_string {
-            if b == b'\\' {
-                i = (i + 2).min(len);
-                continue;
-            }
-            if b == b'"' {
-                in_string = false;
-            }
-            i += 1;
-            continue;
-        }
-
-        if b == b'"' {
-            in_string = true;
-            i += 1;
-            continue;
-        }
-
-        if b == b'/' && i + 1 < len {
-            let next = bytes[i + 1];
-            if next == b'/' {
-                out.push_str(&input[copy_from..i]);
-                i += 2;
-                while i < len && bytes[i] != b'\n' {
-                    i += 1;
-                }
-                copy_from = i;
-                continue;
-            }
-            if next == b'*' {
-                out.push_str(&input[copy_from..i]);
-                i += 2;
-                let mut closed = false;
-                let mut saw_newline = false;
-                while i + 1 < len {
-                    if bytes[i] == b'*' && bytes[i + 1] == b'/' {
-                        i += 2;
-                        closed = true;
-                        break;
-                    }
-                    if bytes[i] == b'\n' {
-                        out.push('\n');
-                        saw_newline = true;
-                    }
-                    i += 1;
-                }
-                if !closed {
-                    return Err(CoreError::InvalidThemeJson(
-                        "unterminated /* block comment in theme JSON".into(),
-                    ));
-                }
-                if !saw_newline {
-                    out.push(' ');
-                }
-                copy_from = i;
-                continue;
-            }
-        }
-
-        i += 1;
-    }
-
-    out.push_str(&input[copy_from..]);
-    Ok(out)
-}
-
-fn strip_trailing_commas(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let len = bytes.len();
-    let mut out = String::with_capacity(len);
-    let mut copy_from = 0usize;
-    let mut i = 0usize;
-    let mut in_string = false;
-
-    while i < len {
-        let b = bytes[i];
-        if in_string {
-            if b == b'\\' {
-                i = (i + 2).min(len);
-                continue;
-            }
-            if b == b'"' {
-                in_string = false;
-            }
-            i += 1;
-            continue;
-        }
-
-        if b == b'"' {
-            in_string = true;
-            i += 1;
-            continue;
-        }
-
-        if b == b',' {
-            let mut lookahead = i + 1;
-            while lookahead < len && matches!(bytes[lookahead], b' ' | b'\t' | b'\r' | b'\n') {
-                lookahead += 1;
-            }
-            if lookahead < len && matches!(bytes[lookahead], b'}' | b']') {
-                out.push_str(&input[copy_from..i]);
-                copy_from = i + 1;
-            }
-        }
-
-        i += 1;
-    }
-
-    out.push_str(&input[copy_from..]);
-    out
 }
 
 /// Parses a Zed theme color string, recognizing CSS `"transparent"` as `#00000000`.

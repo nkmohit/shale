@@ -25,7 +25,9 @@ const PRIVATE_SCHEDULE_SKIP: &str =
     "${{ github.event_name != 'schedule' || !github.event.repository.private }}";
 /// Same gate as `perf-and-size-gates`: public events, or a manual full matrix.
 const PRIVATE_HEAVY_JOB_IF: &str = "${{ !github.event.repository.private || (github.event_name == 'workflow_dispatch' && inputs.full_matrix) }}";
-const PUBLIC_SCHEDULE_MATRIX: &str = "!github.event.repository.private && (github.event_name == 'push' || github.event_name == 'schedule')";
+/// Pull requests must expand too: platform regressions used to merge green and fail
+/// only on main or in the nightly run (issue #416).
+const PUBLIC_FULL_MATRIX: &str = "!github.event.repository.private && (github.event_name == 'pull_request' || github.event_name == 'push' || github.event_name == 'schedule')";
 
 /// Package test binaries in `cargo test --workspace` name order.
 /// `shale-app` sorts before `shale-bench`, so a `bench_suite` failure hid every
@@ -35,6 +37,7 @@ const WORKSPACE_BINARIES: &[&str] = &[
     "shale-bench",
     "shale-core",
     "shale-mcp",
+    "shale-net",
     "shale-providers",
     "shale-store",
 ];
@@ -42,6 +45,7 @@ const WORKSPACE_BINARIES: &[&str] = &[
 const MASKED_AFTER_BENCH: &[&str] = &[
     "shale-core",
     "shale-mcp",
+    "shale-net",
     "shale-providers",
     "shale-store",
     "shale-ui-lib",
@@ -205,8 +209,8 @@ cargo test -p shale-ui --lib --test ui_interactions --locked
         .find(|line| line.contains("fromJSON("))
         .unwrap_or_else(|| panic!("test job is missing its matrix os expression"));
     assert!(
-        matrix.contains(PUBLIC_SCHEDULE_MATRIX),
-        "nightly 3-OS expansion must require a public repo: {matrix}"
+        matrix.contains(PUBLIC_FULL_MATRIX),
+        "pull requests, pushes and nightly runs must use all 3 OSes on a public repo: {matrix}"
     );
     assert!(
         !matrix.contains("|| github.event_name == 'schedule' ||"),
@@ -248,13 +252,96 @@ fn ci_workflow_enforces_pr_and_headline_budget_gates() {
         "perf-and-size-gates must enforce real-binary --app-gates"
     );
     assert!(
+        perf_job.contains("--app-log-dir \"${RUNNER_TEMP}/bench-report/app-gate-logs\"")
+            && perf_job.contains("path: ${{ runner.temp }}/bench-report")
+            && perf_job.contains("if: ${{ !cancelled() }}"),
+        "perf-and-size-gates must upload the app gate logs even when a gate fails"
+    );
+    assert!(
         perf_job.contains("COMP_HEADROOM_MB") && perf_job.contains("LOW_HEADROOM_BYTES"),
         "perf-and-size-gates must track and warn on binary size headroom"
     );
 }
 
+/// Without `-noreset`, Xvfb can drop an app that is still connecting (issue #419).
+#[test]
+fn ci_and_release_run_the_same_app_gates_on_an_xvfb_that_never_resets() {
+    let release_path =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/release.yml");
+    let release_yaml = fs::read_to_string(&release_path)
+        .unwrap_or_else(|err| panic!("read {}: {err}", release_path.display()))
+        .replace("\r\n", "\n");
+    let ci_command = xvfb_command(job_body(
+        &split_jobs(&read_ci_workflow()),
+        "perf-and-size-gates",
+    ));
+    let release_command = xvfb_command(job_body(&split_jobs(&release_yaml), "perf-gate"));
+
+    assert!(ci_command.contains(" -noreset"), "{ci_command}");
+    assert!(ci_command.contains(" --app-gates "), "{ci_command}");
+    assert!(ci_command.ends_with(" --fail-on-budget"), "{ci_command}");
+    assert_eq!(release_command, ci_command);
+}
+
+/// Returns the only `xvfb-run` command of a job as one line.
+fn xvfb_command(job: &str) -> String {
+    let joined = job.replace("\\\n", " ");
+    let mut commands = joined
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("xvfb-run "));
+    let command = commands.next().expect("job must start Xvfb");
+    assert!(commands.next().is_none(), "expected one xvfb-run command");
+    command.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// `fuzz/` is outside the workspace, so only fuzz.yml notices when a parser crate
+/// breaks it. The cheap replay must run before merge, the long smoke run must not.
+#[test]
+fn fuzz_workflow_replays_corpora_on_parser_pull_requests() {
+    let yaml = read_workflow("fuzz.yml");
+    let header = yaml.split("\njobs:").next().unwrap_or(&yaml);
+    let pull_request = header
+        .split_once("\n  pull_request:\n")
+        .expect("fuzz.yml must run on pull requests")
+        .1
+        .split("\n  schedule:")
+        .next()
+        .unwrap_or_default();
+    for path in [
+        "fuzz/**",
+        "crates/shale-core/**",
+        "crates/shale-store/**",
+        "crates/shale-providers/**",
+        "crates/shale-mcp/**",
+    ] {
+        assert!(
+            pull_request.contains(&format!("      - \"{path}\"")),
+            "fuzz.yml pull_request filter is missing {path}: {pull_request}"
+        );
+    }
+
+    let jobs = split_jobs(&yaml);
+    assert_eq!(
+        job_level_if(job_body(&jobs, "corpus-replay")),
+        Some(PRIVATE_SCHEDULE_SKIP),
+        "corpus-replay must run on pull requests"
+    );
+    assert!(
+        job_level_if(job_body(&jobs, "libfuzzer-smoke"))
+            .is_some_and(|expr| expr.contains("github.event_name != 'pull_request' && (")),
+        "the long libFuzzer smoke run must stay off pull requests"
+    );
+}
+
 fn read_ci_workflow() -> String {
-    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../.github/workflows/ci.yml");
+    read_workflow("ci.yml")
+}
+
+fn read_workflow(name: &str) -> String {
+    let path = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../.github/workflows")
+        .join(name);
     fs::read_to_string(&path)
         .unwrap_or_else(|err| panic!("read {}: {err}", path.display()))
         .replace("\r\n", "\n")
