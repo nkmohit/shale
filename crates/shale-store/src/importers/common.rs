@@ -28,6 +28,7 @@ pub(super) fn trim_leading_ws(bytes: &[u8]) -> &[u8] {
 }
 
 /// Bounds checked on raw JSON before anything is allocated for its content.
+#[derive(Clone, Copy)]
 pub(super) struct JsonLimits {
     pub(super) max_depth: usize,
     /// Upper bound on the number of values, where a list or object counts
@@ -47,6 +48,16 @@ impl JsonLimits {
             max_string_bytes: MAX_SHALE_JSON_STRING_BYTES,
         }
     }
+
+    /// Limits for the exports of other apps, which are parsed as a whole. Their texts can
+    /// hold images, so only the number of values is bounded.
+    pub(super) fn other_apps(max_depth: usize) -> Self {
+        Self {
+            max_depth,
+            max_structure: MAX_SHALE_JSON_STRUCTURE,
+            max_string_bytes: usize::MAX,
+        }
+    }
 }
 
 /// A small list or object takes several hundred bytes in memory, about four times
@@ -60,11 +71,14 @@ pub(super) fn check_json_depth(bytes: &[u8], max_depth: usize) -> StoreResult<()
         max_structure: usize::MAX,
         max_string_bytes: usize::MAX,
     };
-    check_json_limits(bytes, &limits).map_err(StoreError::Import)
+    check_json_limits(bytes, &limits)
+        .map(|_| ())
+        .map_err(StoreError::Import)
 }
 
-/// Scans raw JSON without allocating and returns the reason if it exceeds `limits`.
-pub(super) fn check_json_limits(bytes: &[u8], limits: &JsonLimits) -> Result<(), String> {
+/// Scans raw JSON without allocating. Returns the amount of structure that counts towards
+/// `max_structure`, or the reason if the JSON exceeds `limits`.
+pub(super) fn check_json_limits(bytes: &[u8], limits: &JsonLimits) -> Result<usize, String> {
     let max_depth = limits.max_depth;
     let mut in_string = false;
     let mut escaped = false;
@@ -116,7 +130,7 @@ pub(super) fn check_json_limits(bytes: &[u8], limits: &JsonLimits) -> Result<(),
             );
         }
     }
-    Ok(())
+    Ok(structure)
 }
 
 // ---------------------------------------------------------------------------

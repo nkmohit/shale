@@ -6,6 +6,7 @@ use serde_json::Value;
 use crate::error::{StoreError, StoreResult};
 use crate::export::EXPORT_FORMAT;
 
+use super::chatbox::{SESSION_KEY_PREFIX, SESSION_LIST_KEY, is_v1_export};
 use super::common::{strip_utf8_bom, trim_leading_ws};
 use super::markdown::{parse_markdown_turn_header, update_fence_state};
 use super::types::{FORMAT_SNIFF_PREFIX_BYTES, ImportSourceFormat};
@@ -107,7 +108,7 @@ fn classify_single_object(obj: &serde_json::Map<String, Value>) -> StoreResult<I
         return Ok(ImportSourceFormat::ShaleJson);
     }
 
-    if obj.contains_key("chat-sessions") || obj.contains_key("chatSessions") {
+    if obj.contains_key("chat-sessions") || obj.contains_key("chatSessions") || is_v1_export(obj) {
         return Ok(ImportSourceFormat::Chatbox);
     }
 
@@ -252,7 +253,14 @@ fn classify_top_level_key_hints(keys: &[String], prefix: &str) -> StoreResult<Im
     if has("format") && prefix.contains(EXPORT_FORMAT) {
         return Ok(ImportSourceFormat::ShaleJson);
     }
-    if has("chat-sessions") || has("chatSessions") {
+    // `__exported_items` is part of the Chatbox V1 envelope. It covers exports whose
+    // sessions only start after the inspected prefix.
+    if has("chat-sessions")
+        || has("chatSessions")
+        || has(SESSION_LIST_KEY)
+        || has("__exported_items")
+        || keys.iter().any(|key| key.starts_with(SESSION_KEY_PREFIX))
+    {
         return Ok(ImportSourceFormat::Chatbox);
     }
     if has("indexedDB") || has("indexeddb") {
