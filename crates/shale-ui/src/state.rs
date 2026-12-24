@@ -9022,6 +9022,27 @@ impl ShaleUiState {
         !self.is_free_request(provider_id, self.billed_provider(command), model_id)
     }
 
+    /// The known price of the picture that `command` makes again. Zero for every other request
+    /// and for an unknown price, as in the composer.
+    pub(crate) fn regenerated_picture_usd(&self, command: &AppCommand) -> f64 {
+        match command {
+            AppCommand::Regenerate {
+                provider, model_id, ..
+            } if self.is_image_model(*provider, model_id) => {
+                next_image_price_usd(*provider, model_id).unwrap_or(0.0)
+            }
+            _ => 0.0,
+        }
+    }
+
+    /// Whether `command` has to wait for the over-budget confirmation.
+    pub(crate) fn command_requires_over_budget_confirm(&self, command: &AppCommand) -> bool {
+        self.requires_over_budget_confirm_for(
+            self.may_cost_money(command),
+            self.regenerated_picture_usd(command),
+        )
+    }
+
     /// Holds `command`, just built from the current state, until the user confirms it.
     /// Only one over-budget question is open at a time, so this replaces any other.
     pub fn hold_paid_command(
@@ -9066,7 +9087,7 @@ impl ShaleUiState {
                 && pending.params == self.model_params
                 && pending.use_knowledge == self.uses_knowledge()
                 && pending.billed_model_id.as_deref() == self.billed_model_id(&pending.command)
-                && self.requires_over_budget_confirm(self.may_cost_money(&pending.command))
+                && self.command_requires_over_budget_confirm(&pending.command)
         })
     }
 

@@ -436,6 +436,55 @@ fn a_local_preset_does_not_regenerate_a_hosted_picture(cx: &mut TestAppContext) 
     .unwrap();
 }
 
+/// Regenerate asks at the same point as the composer: when the price of the picture crosses the
+/// budget, not only once it is spent.
+#[gpui_kit::test]
+fn regenerating_a_picture_counts_its_price_for_the_budget(cx: &mut TestAppContext) {
+    let (mut state, mut reply) = image_chat(MessageStatus::Complete);
+    let tree = state.active_tree.as_mut().expect("tree");
+    let slot = tree.get_mut(reply.id).expect("reply");
+    slot.provider_id = Some(ProviderKind::Google);
+    slot.model_id = Some("gemini-3.1-flash-lite-image".into());
+    reply = slot.clone();
+    state.rebuild_active_path_cache();
+    state.active_provider = ProviderKind::Anthropic;
+    state.active_model_id = "claude-opus-5-5".into();
+    state.configured_keys = vec![ProviderKind::Google, ProviderKind::Anthropic];
+    state.monthly_budget_usd = 10.0;
+    state.confirm_over_budget_send = true;
+    state.monthly_cost_summary = CostSummary {
+        total_cost_usd: 9.98,
+        ..CostSummary::default()
+    };
+    let (handle, view, commands) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        commands.lock().unwrap().clear();
+        window.hover(("msg-row", 1usize), cx);
+        window.click(("msg-regen", 1usize), cx);
+        window.render_frame(cx);
+        let is_regenerate = |c: &AppCommand| matches!(c, AppCommand::Regenerate { .. });
+        assert!(
+            !commands.lock().unwrap().iter().any(is_regenerate),
+            "must ask first"
+        );
+        assert_eq!(
+            window.find("composer-over-budget-question").label(),
+            Some(
+                "This image: ~$0.034 per image. With it, monthly spend ($9.98) reaches your \
+                 $10.00 budget. Regenerate anyway?"
+            )
+        );
+        window.click("composer-over-budget-confirm", cx);
+        assert!(commands.lock().unwrap().iter().any(|c| matches!(c,
+            AppCommand::Regenerate { assistant_message_id, provider: ProviderKind::Google, .. }
+                if *assistant_message_id == reply.id
+        )));
+        assert!(view.read(cx).state().pending_paid_command.is_none());
+    })
+    .unwrap();
+}
+
 #[gpui_kit::test]
 fn a_stopped_picture_offers_no_continue(cx: &mut TestAppContext) {
     // `image_reply` is who answered, `image_selected` the model of the next message.

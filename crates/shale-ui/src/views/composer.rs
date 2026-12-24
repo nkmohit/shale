@@ -289,7 +289,12 @@ fn next_cost_label(cost_usd: Option<f64>, makes_image: bool) -> String {
 }
 
 /// The over-budget question for a draft that asks for a picture.
-fn image_over_budget_question(spend: f64, limit: f64, cost_usd: Option<f64>) -> String {
+fn image_over_budget_question(
+    spend: f64,
+    limit: f64,
+    cost_usd: Option<f64>,
+    confirm_label: &str,
+) -> String {
     let (spend_text, limit_text) = (format_usd(spend), format_usd(limit));
     let price = match cost_usd {
         Some(_) => format!("This image: {}.", next_cost_label(cost_usd, true)),
@@ -297,11 +302,11 @@ fn image_over_budget_question(spend: f64, limit: f64, cost_usd: Option<f64>) -> 
     };
     if spend < limit {
         format!(
-            "{price} With it, monthly spend ({spend_text}) reaches your {limit_text} budget. Send anyway?"
+            "{price} With it, monthly spend ({spend_text}) reaches your {limit_text} budget. {confirm_label}?"
         )
     } else {
         format!(
-            "Monthly spend ({spend_text}) reached your {limit_text} budget. {price} Send anyway?"
+            "Monthly spend ({spend_text}) reached your {limit_text} budget. {price} {confirm_label}?"
         )
     }
 }
@@ -1190,11 +1195,20 @@ impl ShaleRootView {
         if self.state.pending_over_budget_confirm || held_command.is_some() {
             let confirm_label =
                 held_command.map_or("Send anyway", |held| held.action.confirm_label());
-            card = if makes_image && held_command.is_none() {
+            let regenerated_usd = held_command
+                .map(|held| self.state.regenerated_picture_usd(&held.command))
+                .filter(|usd| *usd > 0.0);
+            let is_draft_image = makes_image && held_command.is_none();
+            card = if is_draft_image || regenerated_usd.is_some() {
                 let question = image_over_budget_question(
                     self.state.monthly_cost_summary().total_cost_usd,
                     self.state.monthly_budget_usd,
-                    next_turn_cost,
+                    if is_draft_image {
+                        next_turn_cost
+                    } else {
+                        regenerated_usd
+                    },
+                    confirm_label,
                 );
                 card.child(over_budget_banner(
                     "composer",
