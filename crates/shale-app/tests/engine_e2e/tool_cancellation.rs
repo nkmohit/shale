@@ -413,15 +413,31 @@ async fn stop_during_executing_tool_call_records_cancelled_after_start_not_denie
     mock_task.abort();
 }
 
-#[tokio::test]
-async fn stop_during_persist_of_auto_approved_tool_does_not_dispatch() {
-    struct ClearPause(shale_core::ConversationId);
-    impl Drop for ClearPause {
-        fn drop(&mut self) {
-            shale_app::engine::clear_pause_after_tool_persist(self.0);
-        }
-    }
+struct ClearPause(shale_core::ConversationId);
 
+impl Drop for ClearPause {
+    fn drop(&mut self) {
+        shale_app::engine::clear_pause_after_tool_persist(self.0);
+    }
+}
+
+/// An auto-approved call of the slow tool that is written to the database but
+/// not sent yet. The engine is held there for a short time.
+struct UnsentAutoApprovedCall {
+    handle: shale_app::EngineHandle,
+    rx: mpsc::UnboundedReceiver<CoreEvent>,
+    store: Arc<Store>,
+    conv_id: shale_core::ConversationId,
+    msg_id: shale_core::MessageId,
+    tool_call_id: shale_core::ToolCallId,
+    started_flag: std::path::PathBuf,
+    cancel_log: std::path::PathBuf,
+    mock_task: tokio::task::JoinHandle<()>,
+    pause: ClearPause,
+    _tmp: tempfile::TempDir,
+}
+
+async fn unsent_auto_approved_call() -> UnsentAutoApprovedCall {
     let (mock_url, mock_task) = spawn_tool_call_mock_server(1).await;
     let tmp = tempfile::tempdir().unwrap();
     let started_flag = tmp.path().join("tool-started");
@@ -477,7 +493,7 @@ async fn stop_during_persist_of_auto_approved_tool_does_not_dispatch() {
     .await;
 
     let conv_id = shale_core::ConversationId::new();
-    let _pause = ClearPause(conv_id);
+    let pause = ClearPause(conv_id);
     shale_app::engine::pause_after_tool_persist(conv_id);
 
     handle
@@ -512,6 +528,37 @@ async fn stop_during_persist_of_auto_approved_tool_does_not_dispatch() {
     })
     .await
     .expect("auto-approved tool call was not persisted");
+
+    UnsentAutoApprovedCall {
+        handle,
+        rx,
+        store,
+        conv_id,
+        msg_id,
+        tool_call_id,
+        started_flag,
+        cancel_log,
+        mock_task,
+        pause,
+        _tmp: tmp,
+    }
+}
+
+#[tokio::test]
+async fn stop_during_persist_of_auto_approved_tool_does_not_dispatch() {
+    let UnsentAutoApprovedCall {
+        handle,
+        mut rx,
+        store,
+        conv_id,
+        msg_id,
+        tool_call_id,
+        started_flag,
+        cancel_log,
+        mock_task,
+        pause: _pause,
+        _tmp,
+    } = unsent_auto_approved_call().await;
 
     handle
         .send(AppCommand::StopGeneration {
@@ -561,6 +608,70 @@ async fn stop_during_persist_of_auto_approved_tool_does_not_dispatch() {
         !cancel_text.contains("notifications/cancelled"),
         "unstarted stop contacted the server: {cancel_text}"
     );
+
+    handle.shutdown();
+    mock_task.abort();
+}
+
+#[tokio::test]
+async fn withdrawing_always_allow_during_persist_asks_before_dispatch() {
+    let UnsentAutoApprovedCall {
+        handle,
+        mut rx,
+        store,
+        conv_id,
+        msg_id,
+        tool_call_id,
+        started_flag,
+        mock_task,
+        pause,
+        _tmp,
+        ..
+    } = unsent_auto_approved_call().await;
+
+    handle
+        .send(AppCommand::SetToolAlwaysAllow {
+            server_id: "mock-slow".into(),
+            tool_name: "echo_tool".into(),
+            allowed: false,
+        })
+        .unwrap();
+    // The hold on the first write has started. Later writes need none.
+    drop(pause);
+
+    let asked = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
+        CoreEvent::ToolApprovalRequested { tool_call, .. } => Some(tool_call),
+        CoreEvent::StreamFinished { .. } => panic!("the call finished without asking"),
+        CoreEvent::StreamError { error, .. } => panic!("unexpected stream error: {error}"),
+        _ => None,
+    })
+    .await;
+    assert_eq!(asked.id, tool_call_id);
+    assert_eq!(asked.approval, ToolApprovalState::Pending);
+    assert_eq!(
+        store.get_message(msg_id).unwrap().tool_calls[0].approval,
+        ToolApprovalState::Pending
+    );
+    assert!(
+        !started_flag.exists(),
+        "a call whose approval was withdrawn must not be sent"
+    );
+
+    // The user's own approval sends the same call.
+    handle
+        .send(AppCommand::ApproveToolCall {
+            conversation_id: conv_id,
+            message_id: msg_id,
+            tool_call_id,
+        })
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !started_flag.exists() {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the approved call was not sent");
 
     handle.shutdown();
     mock_task.abort();
