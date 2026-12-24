@@ -641,6 +641,7 @@ pub(super) fn dispatch_sync_window_state(state: &Arc<EngineState>) {
             return;
         }
         s.emit_knowledge_folders_updated().await;
+        s.emit_knowledge_indexes_running();
         if s.shutdown.is_cancelled() {
             return;
         }

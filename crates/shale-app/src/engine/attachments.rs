@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use shale_core::{Attachment, CoreEvent, NotificationLevel};
 
-use super::knowledge::handle_add_knowledge_folder;
+use super::knowledge::enqueue_add_knowledge_folder;
 use super::*;
 
 pub(super) async fn handle_attach_files(state: &Arc<EngineState>, paths: Vec<String>) {
@@ -18,7 +18,7 @@ pub(super) async fn handle_attach_files(state: &Arc<EngineState>, paths: Vec<Str
 
         match is_dir {
             Ok(Ok(true)) => {
-                handle_add_knowledge_folder(state, trimmed).await;
+                enqueue_add_knowledge_folder(state, trimmed);
                 continue;
             }
             Ok(Err(err)) => {

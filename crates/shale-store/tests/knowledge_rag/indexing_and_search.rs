@@ -710,6 +710,7 @@ fn cancelled_index_keeps_committed_files_and_prunes_nothing()
                     committed_midway.set(visible);
                 }
             },
+            ..Default::default()
         },
     )?;
     assert!(stats.cancelled);
@@ -729,6 +730,48 @@ fn cancelled_index_keeps_committed_files_and_prunes_nothing()
     assert_eq!(resumed.files_indexed, 100 - stats.files_indexed);
     assert_eq!(resumed.files_removed, 1);
     assert_eq!(store.get_knowledge_folder(&folder.id)?.doc_count, 100);
+    Ok(())
+}
+
+/// A run that stops halfway without reaching its end, as in a crash, must not leave
+/// searchable files in a folder that claims to have none (#461).
+#[test]
+fn folder_counts_match_the_stored_files_after_every_batch() -> Result<(), Box<dyn std::error::Error>>
+{
+    let dir = tempdir()?;
+    let (root, away) = (dir.path().join("docs"), dir.path().join("away"));
+    fs::create_dir_all(&root)?;
+    for i in 0..80 {
+        fs::write(root.join(format!("doc_{i:03}.md")), format!("Part {i}.\n"))?;
+    }
+    let store = mem_store();
+    let folder = store.add_knowledge_folder("Docs", &root)?;
+    let counts = || {
+        let folder = store.get_knowledge_folder(&folder.id).unwrap();
+        (folder.doc_count, folder.chunk_count)
+    };
+
+    let seen = std::cell::RefCell::new(Vec::new());
+    let result = store.index_knowledge_folder_with_control(
+        &folder.id,
+        None,
+        &shale_store::IndexControl {
+            on_commit: &|| {
+                seen.borrow_mut().push(counts());
+                if seen.borrow().len() == 2 {
+                    fs::rename(&root, &away).unwrap();
+                }
+            },
+            ..Default::default()
+        },
+    );
+    assert!(result.is_err(), "the folder disappeared during the run");
+    assert_eq!(*seen.borrow(), [(32, 32), (64, 64)]);
+    assert_eq!(counts(), (64, 64));
+    assert_eq!(store.list_indexed_files("", 200)?.len(), 64);
+    let folder = store.get_knowledge_folder(&folder.id)?;
+    assert_eq!(folder.last_indexed_at, None);
+    assert_eq!(folder.index_report, None);
     Ok(())
 }
 

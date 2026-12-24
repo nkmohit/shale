@@ -353,6 +353,16 @@ impl Store {
             Ok(())
         };
 
+        // The cached counts change together with the rows they count, so they are right
+        // during a run and stay right if it never finishes.
+        let commit_docs_tx =
+            |tx: &rusqlite::Transaction<'_>, docs: &[PendingDoc]| -> StoreResult<usize> {
+                ensure_folder_exists_tx(tx)?;
+                let written = upsert_docs_tx(tx, docs)?;
+                refresh_folder_counts_tx(tx)?;
+                Ok(written)
+            };
+
         // Walk disk, fast-skip unchanged files, hash before parsing, redact, chunk,
         // and embed outside the write lock, which is only taken to commit a batch.
         let walk = walk_indexable_files(&canonical_root, control.is_cancelled)?;
@@ -604,23 +614,19 @@ impl Store {
             });
 
             if pending_writes.len() >= WRITE_BATCH_DOCS || pending_chunks >= WRITE_BATCH_CHUNKS {
-                chunks_written += self.with_tx(|tx| {
-                    ensure_folder_exists_tx(tx)?;
-                    upsert_docs_tx(tx, &pending_writes)
-                })?;
+                chunks_written += self.with_tx(|tx| commit_docs_tx(tx, &pending_writes))?;
                 pending_writes.clear();
                 pending_chunks = 0;
+                (control.on_commit)();
             }
         }
 
         if cancelled {
-            // Keep the work already done and refresh the cached counts to match
-            // the stored rows. `last_indexed_at` still names the last full run.
+            // Keep the work already done. `last_indexed_at` and the stored report
+            // still describe the last full run.
             chunks_written += self.with_tx(|tx| {
-                ensure_folder_exists_tx(tx)?;
-                let written = upsert_docs_tx(tx, &pending_writes)?;
+                let written = commit_docs_tx(tx, &pending_writes)?;
                 refresh_stats_tx(tx, &pending_stat_updates)?;
-                refresh_folder_counts_tx(tx)?;
                 Ok(written)
             })?;
             return Ok(IndexStats {
@@ -796,15 +802,13 @@ impl Store {
             for batch in removed_doc_ids.chunks(DELETE_BATCH_DOCS) {
                 self.with_tx(|tx| {
                     ensure_folder_exists_tx(tx)?;
-                    prune_removed_tx(tx, batch)
+                    prune_removed_tx(tx, batch)?;
+                    refresh_folder_counts_tx(tx)
                 })?;
             }
             // `pending_writes` never exceeds one batch here: the loop above commits
             // it whenever it fills.
-            chunks_written += self.with_tx(|tx| {
-                ensure_folder_exists_tx(tx)?;
-                upsert_docs_tx(tx, &pending_writes)
-            })?;
+            chunks_written += self.with_tx(|tx| commit_docs_tx(tx, &pending_writes))?;
             for batch in pending_stat_updates.chunks(STAT_BATCH_DOCS) {
                 self.with_tx(|tx| {
                     ensure_folder_exists_tx(tx)?;

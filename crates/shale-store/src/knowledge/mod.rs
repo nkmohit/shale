@@ -15,7 +15,7 @@
 
 use std::collections::HashMap;
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use chrono::{DateTime, Utc};
@@ -276,6 +276,9 @@ pub struct IndexControl<'a> {
     /// after each file. May be called thousands of times in a run, so callers
     /// that forward it elsewhere should throttle.
     pub on_progress: &'a dyn Fn(usize, usize),
+    /// Called after each batch committed while the run is going, once its files are
+    /// searchable and counted in [`KnowledgeFolder::doc_count`].
+    pub on_commit: &'a dyn Fn(),
 }
 
 impl Default for IndexControl<'_> {
@@ -284,6 +287,7 @@ impl Default for IndexControl<'_> {
         Self {
             is_cancelled: &|| false,
             on_progress: &|_, _| {},
+            on_commit: &|| {},
         }
     }
 }
@@ -333,6 +337,21 @@ pub struct LineChunk {
 // Store knowledge folder CRUD
 // ---------------------------------------------------------------------------
 
+/// Canonical path of an existing directory that may become a knowledge folder root.
+///
+/// This touches the file system only, never the database. It can block for minutes
+/// if the path is on a drive or network share that does not answer.
+pub fn resolve_knowledge_root(root_path: impl AsRef<Path>) -> StoreResult<PathBuf> {
+    let canonical = fs::canonicalize(root_path.as_ref())?;
+    if !canonical.is_dir() {
+        return Err(StoreError::Io(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "knowledge folder root path is not a directory",
+        )));
+    }
+    Ok(canonical)
+}
+
 impl Store {
     /// Registers a local directory as a knowledge folder.
     ///
@@ -345,13 +364,16 @@ impl Store {
         name: &str,
         root_path: impl AsRef<Path>,
     ) -> StoreResult<KnowledgeFolder> {
-        let canonical = fs::canonicalize(root_path.as_ref())?;
-        if !canonical.is_dir() {
-            return Err(StoreError::Io(std::io::Error::new(
-                std::io::ErrorKind::InvalidInput,
-                "knowledge folder root path is not a directory",
-            )));
-        }
+        self.register_knowledge_root(name, &resolve_knowledge_root(root_path)?)
+    }
+
+    /// The database half of [`Store::add_knowledge_folder`], for a root that
+    /// [`resolve_knowledge_root`] returned. It does not touch the file system.
+    pub fn register_knowledge_root(
+        &self,
+        name: &str,
+        canonical: &Path,
+    ) -> StoreResult<KnowledgeFolder> {
         let root_str = canonical.to_string_lossy().into_owned();
         let trimmed_name = name.trim();
         let final_name = if trimmed_name.is_empty() {

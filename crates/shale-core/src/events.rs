@@ -362,6 +362,15 @@ pub struct KnowledgeFolderSummary {
     pub index_report: Option<KnowledgeIndexReport>,
 }
 
+/// Progress of one queued or running knowledge folder index. `total` is `0` until
+/// the folder has been scanned.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct KnowledgeIndexRun {
+    pub folder_id: String,
+    pub done: usize,
+    pub total: usize,
+}
+
 /// Why an eligible file in a knowledge folder was not indexed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -1063,6 +1072,9 @@ pub enum CoreEvent {
     /// No index is queued or running for this knowledge folder any more, whether
     /// the last one completed, failed, or was cancelled.
     KnowledgeIndexEnded { folder_id: String },
+    /// Every knowledge folder index queued or running right now. Sent when a window
+    /// resyncs, so it replaces whatever progress that window still shows.
+    KnowledgeIndexesRunning { indexes: Vec<KnowledgeIndexRun> },
     /// A knowledge folder finished incremental indexing.
     KnowledgeFolderIndexed {
         folder_id: String,

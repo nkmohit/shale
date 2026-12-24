@@ -3632,6 +3632,18 @@ impl ShaleUiState {
             CoreEvent::KnowledgeIndexEnded { folder_id } => {
                 self.knowledge_index_progress.remove(&folder_id);
             }
+            CoreEvent::KnowledgeIndexesRunning { indexes } => {
+                self.knowledge_index_progress = indexes
+                    .into_iter()
+                    .map(|run| {
+                        let progress = KnowledgeIndexProgress {
+                            done: run.done,
+                            total: run.total,
+                        };
+                        (run.folder_id, progress)
+                    })
+                    .collect();
+            }
             CoreEvent::KnowledgeFolderIndexed {
                 folder_id,
                 files_indexed,
@@ -7355,6 +7367,7 @@ mod tests {
             path: "docs".into(),
             indexed_files: 4,
             chunk_count: 4,
+            semantic_chunk_count: None,
             enabled: true,
             index_report: None,
         }];

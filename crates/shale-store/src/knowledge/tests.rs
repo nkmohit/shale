@@ -594,3 +594,54 @@ fn full_batches_stop_after_one_of_them_timed_out() {
     assert_eq!(embedded(&mut run), 3);
     assert_eq!(*embedder.0.lock().expect("requests"), [3, 1, 1, 1]);
 }
+
+/// A cancelled run must not take its own aborted requests for an endpoint failure, nor
+/// send a probe or a retry afterwards (#461).
+#[test]
+fn cancelling_stops_embedding_requests_without_blaming_the_endpoint() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    /// Fails every request, and is cancelled while serving number `cancel_at`.
+    struct AbortedEmbedder {
+        calls: AtomicUsize,
+        cancel_at: usize,
+    }
+    impl AbortedEmbedder {
+        fn is_cancelled(&self) -> bool {
+            self.calls.load(Ordering::SeqCst) >= self.cancel_at
+        }
+    }
+    impl KnowledgeEmbedder for AbortedEmbedder {
+        fn model_id(&self) -> &str {
+            "test-model"
+        }
+        fn embed_batch(&self, texts: &[&str]) -> Result<Vec<Vec<f32>>, EmbedError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            if !self.is_cancelled() && texts == ["ping"] {
+                return Ok(vec![vec![1.0, 0.0]]);
+            }
+            Err(EmbedError::Unavailable("aborted".into()))
+        }
+    }
+
+    let chunks: Vec<LineChunk> = (1..=8)
+        .map(|line| LineChunk {
+            start_line: line,
+            end_line: line,
+            content: format!("chunk {line}"),
+        })
+        .collect();
+    // 1 is the batch, 2 the probe, 3 and later the chunk by chunk retry.
+    for cancel_at in 1..=4 {
+        let embedder = AbortedEmbedder {
+            calls: AtomicUsize::new(0),
+            cancel_at,
+        };
+        let mut run = EmbedRun::default();
+        compute_semantic_chunk_blobs("a.md", &chunks, Some(&embedder), &mut run, &|| {
+            embedder.is_cancelled()
+        });
+        assert_eq!(embedder.calls.load(Ordering::SeqCst), cancel_at);
+        assert!(!run.endpoint_unavailable(), "cancelled at {cancel_at}");
+    }
+}

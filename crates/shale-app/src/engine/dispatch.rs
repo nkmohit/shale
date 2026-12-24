@@ -21,7 +21,7 @@ use super::import_export::{
     handle_import_chatgpt, handle_import_external_config,
 };
 use super::knowledge::{
-    dispatch_cancel_knowledge_index, enqueue_knowledge_index, handle_add_knowledge_folder,
+    dispatch_cancel_knowledge_index, enqueue_add_knowledge_folder, enqueue_knowledge_index,
     handle_list_indexed_files, handle_remove_knowledge_folder, handle_search_knowledge_preview,
     handle_test_knowledge_embeddings, handle_toggle_knowledge_folder,
 };
@@ -496,10 +496,7 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             });
         }
         AppCommand::AddKnowledgeFolder { path } => {
-            let s = Arc::clone(state);
-            state.enqueue_lane(LaneKey::KnowledgeFolders, async move {
-                handle_add_knowledge_folder(&s, path).await;
-            });
+            enqueue_add_knowledge_folder(state, path);
         }
         AppCommand::RemoveKnowledgeFolder { folder_id } => {
             // Stop indexing a folder that is going away before queueing its removal.

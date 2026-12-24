@@ -966,6 +966,32 @@ fn knowledge_index_progress_offers_cancel_until_the_index_ends(cx: &mut TestAppC
         window.render_frame(cx);
         assert!(window.try_find("settings-knowledge-cancel-0").is_none());
         assert!(window.try_find("settings-knowledge-reindex-0").is_some());
+
+        // A resync shows the runs this window missed and clears those that ended.
+        for (indexes, is_running) in [
+            (
+                vec![shale_core::KnowledgeIndexRun {
+                    folder_id: folder_id.clone(),
+                    done: 3,
+                    total: 9,
+                }],
+                true,
+            ),
+            (Vec::new(), false),
+        ] {
+            view.update(cx, |v, cx| {
+                v.apply_core_event(CoreEvent::KnowledgeIndexesRunning { indexes }, window, cx);
+            });
+            window.render_frame(cx);
+            assert_eq!(
+                window.try_find("settings-knowledge-cancel-0").is_some(),
+                is_running
+            );
+            assert_eq!(
+                window.try_find("settings-knowledge-reindex-0").is_some(),
+                !is_running
+            );
+        }
     })
     .unwrap();
 
