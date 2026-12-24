@@ -622,6 +622,9 @@ fn store_external_config(
     stored
 }
 
+/// Most import warnings listed in the notification.
+const MAX_LISTED_IMPORT_WARNINGS: usize = 8;
+
 pub(super) async fn handle_import_external_config(state: &Arc<EngineState>, source_path: String) {
     let store = Arc::clone(&state.store);
     let secrets = Arc::clone(&state.secrets);
@@ -722,10 +725,15 @@ pub(super) async fn handle_import_external_config(state: &Arc<EngineState>, sour
                     " Existing servers were not replaced; added {renames}. Imported servers do not reuse stored secrets or tool approvals."
                 ));
             }
-            // Listed in full: the log goes to stdout, which most users never see.
-            for warning in &warnings {
+            // Bounded, so that a large config cannot make the notification taller than the
+            // window. The log has all of them.
+            for warning in warnings.iter().take(MAX_LISTED_IMPORT_WARNINGS) {
                 message.push('\n');
                 message.push_str(warning);
+            }
+            let hidden = warnings.len().saturating_sub(MAX_LISTED_IMPORT_WARNINGS);
+            if hidden > 0 {
+                message.push_str(&format!("\nand {hidden} more"));
             }
             let level = if warnings.is_empty() && renamed_servers.is_empty() {
                 NotificationLevel::Success
