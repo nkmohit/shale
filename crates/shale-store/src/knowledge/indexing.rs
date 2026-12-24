@@ -21,14 +21,14 @@ use super::embeddings::{
 };
 use super::ingestion::{
     DirIdentity, ExistingDoc, PendingDoc, PreparedChunk, ancestor_dirs,
-    check_indexable_without_reading, extract_utf8_text, is_missing, may_still_exist,
-    metadata_modified_unix, parent_dir, read_file_safely_within_root, stat_file_safely_within_root,
-    volume_id, walk_indexable_files,
+    check_indexable_without_reading, extract_utf8_text, folder_created, is_missing,
+    may_still_exist, metadata_modified_unix, parent_dir, read_file_safely_within_root,
+    stat_file_safely_within_root, volume_id, walk_indexable_files,
 };
 use super::security::redact_secrets;
 use super::{
-    IndexStats, KnowledgeEmbedder, MAX_INDEXABLE_FILE_BYTES, MAX_INDEXABLE_FILES, elapsed_ms,
-    extract_pdf_text,
+    IndexControl, IndexStats, KnowledgeEmbedder, MAX_INDEXABLE_FILE_BYTES, MAX_INDEXABLE_FILES,
+    elapsed_ms, extract_pdf_text,
 };
 
 impl Store {
@@ -56,7 +56,26 @@ impl Store {
         folder_id: &str,
         embedder: Option<&dyn KnowledgeEmbedder>,
     ) -> StoreResult<IndexStats> {
-        self.index_knowledge_folder_with_max_documents(folder_id, embedder, MAX_INDEXABLE_FILES)
+        self.index_knowledge_folder_with_control(folder_id, embedder, &IndexControl::default())
+    }
+
+    /// Like [`Store::index_knowledge_folder_with_embedder`], for a run that can be stopped
+    /// or that accepts a folder without its earlier files.
+    ///
+    /// A run that is stopped before it writes changes nothing. After that, the batches
+    /// already written stay, and the next run continues from there.
+    pub fn index_knowledge_folder_with_control(
+        &self,
+        folder_id: &str,
+        embedder: Option<&dyn KnowledgeEmbedder>,
+        control: &IndexControl<'_>,
+    ) -> StoreResult<IndexStats> {
+        self.index_knowledge_folder_with_max_documents(
+            folder_id,
+            embedder,
+            control,
+            MAX_INDEXABLE_FILES,
+        )
     }
 
     /// Indexing with an explicit document cap, so tests can reach it cheaply.
@@ -64,6 +83,7 @@ impl Store {
         &self,
         folder_id: &str,
         embedder: Option<&dyn KnowledgeEmbedder>,
+        control: &IndexControl<'_>,
         max_documents: usize,
     ) -> StoreResult<IndexStats> {
         const DELETE_BATCH_DOCS: usize = 64;
@@ -176,19 +196,26 @@ impl Store {
             )));
         }
 
+        // Taken before the check below. If the drive goes away after it, the comparison
+        // at the end of the run fails and nothing is written.
+        let root_identity = DirIdentity::of(&canonical_root)?;
         // A drive or share that was disconnected before this run can leave an empty
         // mount point behind, or another volume can sit at the same path. Volume ids
-        // may change at a restart, so a different one only counts if no indexed file
-        // is left.
+        // may change at a restart, so a different one only counts if the folder was not
+        // created at the same moment as before and no indexed file is left.
         let current_volume = volume_id(&canonical_root);
-        if !existing_docs.is_empty() {
-            let last_volume = self
-                .get_knowledge_folder(folder_id)?
-                .index_report
-                .and_then(|report| report.volume_id);
+        let current_created = folder_created(&canonical_root);
+        let last_report = self
+            .get_knowledge_folder(folder_id)?
+            .index_report
+            .unwrap_or_default();
+        if !existing_docs.is_empty() && !control.accept_missing_files {
             let is_empty = fs::read_dir(&canonical_root)?.next().is_none();
-            let is_other_volume = last_volume.is_some()
-                && last_volume != current_volume
+            let is_same_folder =
+                current_created.is_some() && last_report.folder_created == current_created;
+            let is_other_volume = last_report.volume_id.is_some()
+                && last_report.volume_id != current_volume
+                && !is_same_folder
                 && !existing_docs
                     .keys()
                     .any(|rel_path| may_still_exist(&canonical_root.join(rel_path)));
@@ -197,7 +224,13 @@ impl Store {
             }
         }
 
-        let root_identity = DirIdentity::of(&canonical_root)?;
+        if (control.is_cancelled)() {
+            return Ok(cancelled_run(started));
+        }
+        if last_report.unreachable {
+            // Found again, so another problem in this run must not hide behind the mark.
+            self.update_index_report(folder_id, |_, report| report.unreachable = false)?;
+        }
         // A drive or network share that disconnects makes every file "not found".
         let ensure_same_root = || -> StoreResult<()> {
             if DirIdentity::of(&canonical_root).is_ok_and(|now| now == root_identity) {
@@ -215,7 +248,7 @@ impl Store {
 
         // Walk disk, fast-skip unchanged files, hash before parsing, redact, chunk,
         // and embed outside the write lock.
-        let walk = walk_indexable_files(&canonical_root)?;
+        let walk = walk_indexable_files(&canonical_root, control.is_cancelled)?;
         let mut skipped_files: Vec<KnowledgeSkippedFile> = walk.skipped.clone();
         let evicted_paths: HashSet<&str> = walk
             .skipped
@@ -249,6 +282,9 @@ impl Store {
         let mut embedder_failed = false;
 
         for file in discovered {
+            if (control.is_cancelled)() {
+                return Ok(cancelled_run(started));
+            }
             let rel_path = file.relative_path.clone();
 
             if seen_paths.len() >= max_documents && !existing_docs.contains_key(&rel_path) {
@@ -416,6 +452,11 @@ impl Store {
             });
         }
 
+        // Also covers a walk that was cut short, which must not remove any file.
+        if (control.is_cancelled)() {
+            return Ok(cancelled_run(started));
+        }
+
         // What is left is either excluded, unusable (both removed), or not found. "Not
         // found" removes a file only if its directory can be listed before and after
         // the lookup. Otherwise its drive may be gone, so keep and report the file.
@@ -533,6 +574,8 @@ impl Store {
             storage_bytes: None,
             volume_id: current_volume,
             unreachable: false,
+            folder_created: current_created,
+            resume_tried: false,
         };
 
         let files_indexed = pending_writes.len();
@@ -719,12 +762,18 @@ impl Store {
             // Chunk large indexing jobs into bounded transactions so the writer
             // lock is released periodically for streaming checkpoints and UI writes.
             for batch in removed_doc_ids.chunks(DELETE_BATCH_DOCS) {
+                if (control.is_cancelled)() {
+                    return self.finish_cancelled_writes(folder_id, started);
+                }
                 self.with_tx(|tx| {
                     ensure_folder_exists_tx(tx)?;
                     prune_removed_tx(tx, batch)
                 })?;
             }
             for batch in pending_writes.chunks(WRITE_BATCH_DOCS) {
+                if (control.is_cancelled)() {
+                    return self.finish_cancelled_writes(folder_id, started);
+                }
                 chunks_written += self.with_tx(|tx| {
                     ensure_folder_exists_tx(tx)?;
                     upsert_docs_tx(tx, batch)
@@ -752,10 +801,31 @@ impl Store {
             scan_incomplete,
             files_removed,
             chunks_written,
+            cancelled: false,
             total_documents: u64::try_from(doc_count).unwrap_or(0),
             total_chunks: u64::try_from(chunk_count).unwrap_or(0),
             elapsed_ms: elapsed_ms(started),
         })
+    }
+
+    /// Ends a run that was stopped while it was writing. The batches written so far stay,
+    /// so only the counts have to follow.
+    fn finish_cancelled_writes(
+        &self,
+        folder_id: &str,
+        started: Instant,
+    ) -> StoreResult<IndexStats> {
+        self.with_conn(|conn| {
+            conn.execute(
+                "UPDATE knowledge_folders
+                 SET doc_count = (SELECT COUNT(*) FROM knowledge_documents WHERE folder_id = ?1),
+                     chunk_count = (SELECT COUNT(*) FROM knowledge_chunks WHERE folder_id = ?1)
+                 WHERE id = ?1",
+                params![folder_id],
+            )?;
+            Ok(())
+        })?;
+        Ok(cancelled_run(started))
     }
 
     /// Records that the files of a folder are not at its path, without touching its
@@ -765,19 +835,7 @@ impl Store {
         folder_id: &str,
         root_path: &Path,
     ) -> StoreResult<StoreError> {
-        let earlier = self.get_knowledge_folder(folder_id)?.index_report;
-        let report = KnowledgeIndexReport {
-            unreachable: true,
-            ..earlier.unwrap_or_default()
-        };
-        let report_json = serde_json::to_string(&report)?;
-        self.with_conn(|conn| {
-            conn.execute(
-                "UPDATE knowledge_folders SET index_report_json = ?1 WHERE id = ?2",
-                params![report_json, folder_id],
-            )?;
-            Ok(())
-        })?;
+        self.update_index_report(folder_id, |_, report| report.unreachable = true)?;
         Ok(StoreError::Io(std::io::Error::new(
             std::io::ErrorKind::NotFound,
             format!(
@@ -786,6 +844,14 @@ impl Store {
                 root_path.display()
             ),
         )))
+    }
+}
+
+fn cancelled_run(started: Instant) -> IndexStats {
+    IndexStats {
+        cancelled: true,
+        elapsed_ms: elapsed_ms(started),
+        ..Default::default()
     }
 }
 

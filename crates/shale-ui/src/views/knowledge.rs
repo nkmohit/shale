@@ -23,6 +23,7 @@ impl ShaleRootView {
         idx: usize,
         folder: &KnowledgeFolder,
         p: &ShalePalette,
+        cx: &mut Context<Self>,
     ) -> Option<AnyElement> {
         let badge = folder.index_badge();
         let summary = folder.index_summary();
@@ -32,9 +33,14 @@ impl ShaleRootView {
         }
         let badge_color = match folder.index_state {
             KnowledgeIndexState::Failed(_) => p.danger,
-            KnowledgeIndexState::Never | KnowledgeIndexState::Unreachable => p.warning,
-            KnowledgeIndexState::Indexing | KnowledgeIndexState::Ready => p.primary,
+            KnowledgeIndexState::Never
+            | KnowledgeIndexState::Stopped
+            | KnowledgeIndexState::Unreachable => p.warning,
+            KnowledgeIndexState::Queued
+            | KnowledgeIndexState::Indexing
+            | KnowledgeIndexState::Ready => p.primary,
         };
+        let fid_as_is = folder.id.clone();
         Some(
             v_flex()
                 .w_full()
@@ -60,6 +66,22 @@ impl ShaleRootView {
                 )
                 .when_some(problem, |this, problem| {
                     this.child(div().text_color(p.muted_foreground).child(problem))
+                })
+                .when(folder.can_index_as_is(), |this| {
+                    this.child(
+                        h_flex().child(
+                            Button::new(SharedString::from(format!("{id_prefix}-as-is-{idx}")))
+                                .outline()
+                                .xsmall()
+                                .label("Index as it is now")
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    this.emit_command(AppCommand::IndexKnowledgeFolderAsIs {
+                                        folder_id: fid_as_is.clone(),
+                                    });
+                                    cx.notify();
+                                })),
+                        ),
+                    )
                 })
                 .into_any_element(),
         )

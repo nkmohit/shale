@@ -255,8 +255,31 @@ fn test_engine_state_with_store(
         cost_cache: Mutex::new(None),
         rss_bytes: Arc::new(AtomicU64::new(0)),
         knowledge_index_activity: Mutex::new(HashMap::new()),
+        knowledge_folders_emit_lock: tokio::sync::Mutex::new(()),
     });
     (state, event_rx)
+}
+
+/// A list that was read before a change must not be sent after the one that shows it.
+#[tokio::test]
+async fn knowledge_folder_list_is_read_when_it_is_its_turn_to_be_sent() {
+    let (state, mut event_rx) = test_engine_state();
+    let dir = tempfile::tempdir().expect("temp dir");
+    let turn = state.knowledge_folders_emit_lock.lock().await;
+    let waiting = Arc::clone(&state);
+    let emit = tokio::spawn(async move { waiting.emit_knowledge_folders_updated().await });
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert!(event_rx.try_recv().is_err());
+    state
+        .store
+        .add_knowledge_folder("docs", dir.path())
+        .expect("add folder");
+    drop(turn);
+    emit.await.expect("list is sent");
+    match event_rx.try_recv() {
+        Ok(CoreEvent::KnowledgeFoldersUpdated { folders }) => assert_eq!(folders.len(), 1),
+        other => panic!("expected the folder list, got {other:?}"),
+    }
 }
 
 #[test]

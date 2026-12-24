@@ -416,6 +416,10 @@ pub enum KnowledgeIndexState {
     /// No index run has ever completed, for example because the first was interrupted.
     #[default]
     Never,
+    /// The first index was stopped or cut off, and does not continue by itself.
+    Stopped,
+    /// An index run waits for another one to end.
+    Queued,
     /// An index run is in progress.
     Indexing,
     /// The last index run completed.
@@ -535,6 +539,14 @@ pub struct KnowledgeIndexReport {
     /// other fields then still describe the last completed run.
     #[serde(default)]
     pub unreachable: bool,
+    /// When the folder itself was created, in nanoseconds since 1970. It tells whether
+    /// the same folder is still at the path, where the file system records it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub folder_created: Option<u64>,
+    /// Set before an interrupted first index continues by itself, and when the user
+    /// stops one, so that it does not start by itself again. A completed run resets it.
+    #[serde(default)]
+    pub resume_tried: bool,
 }
 
 impl KnowledgeIndexReport {
@@ -923,6 +935,9 @@ pub enum AppCommand {
     ToggleKnowledgeFolder { folder_id: String, enabled: bool },
     /// Incrementally re-indexes an existing knowledge folder.
     ReindexKnowledgeFolder { folder_id: String },
+    /// Indexes a folder that is marked as not reachable exactly as it is now: files that
+    /// are not there lose their index, even if the folder is empty.
+    IndexKnowledgeFolderAsIs { folder_id: String },
     /// Sends one test request to a semantic embeddings endpoint and reports the
     /// vector dimensions or the error via [`CoreEvent::Notification`].
     TestKnowledgeEmbeddings { config: KnowledgeEmbeddingConfig },

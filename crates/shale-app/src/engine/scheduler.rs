@@ -22,7 +22,10 @@ pub(super) enum LaneKey {
     Secrets,
     Presets,
     Preferences,
+    /// Quick changes to the list of knowledge folders. Never waits for an index run.
     Knowledge,
+    /// Index runs, one at a time.
+    KnowledgeIndex,
     Mcp,
     Themes,
     Arena,

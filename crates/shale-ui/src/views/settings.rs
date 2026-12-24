@@ -16,9 +16,9 @@ use gpui_kit::{
 };
 use shale_core::{
     AppCommand, CostPeriod, DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT, ExportFormat, ExternalAppKind,
-    GlobalHotkeyState, KnowledgeIndexState, McpServerStatus, McpTransport, NotificationLevel,
-    PromptCategory, PromptImportMode, ProviderKind, ReasoningEffort, SecretKey, ShaleThemeTokens,
-    ThemeAppearance, UpdateCheckStatus, builtin_presets, discover_template_variables,
+    GlobalHotkeyState, McpServerStatus, McpTransport, NotificationLevel, PromptCategory,
+    PromptImportMode, ProviderKind, ReasoningEffort, SecretKey, ShaleThemeTokens, ThemeAppearance,
+    UpdateCheckStatus, builtin_presets, discover_template_variables,
 };
 
 use crate::state::{
@@ -5092,6 +5092,7 @@ impl ShaleRootView {
                                     idx,
                                     folder,
                                     &p,
+                                    cx,
                                 )),
                         )
                         .child(
@@ -5106,12 +5107,8 @@ impl ShaleRootView {
                                     .outline()
                                     .xsmall()
                                     .icon(IconName::RefreshCw)
-                                    .label(if folder.index_state == KnowledgeIndexState::Never {
-                                        "Resume indexing"
-                                    } else {
-                                        "Reindex"
-                                    })
-                                    .disabled(folder.index_state == KnowledgeIndexState::Indexing)
+                                    .label(folder.index_action())
+                                    .disabled(folder.is_being_indexed())
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.emit_command(AppCommand::ReindexKnowledgeFolder {
                                             folder_id: fid_reindex.clone(),

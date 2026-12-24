@@ -9,7 +9,9 @@ use shale_core::{
     NotificationLevel, Role,
 };
 use shale_providers::{OpenAiEmbeddingClient, ProviderError, resolve_embeddings_url};
-use shale_store::{IndexStats, KnowledgeEmbedder, format_cited_context, strip_verbatim_prefix};
+use shale_store::{
+    IndexControl, IndexStats, KnowledgeEmbedder, format_cited_context, strip_verbatim_prefix,
+};
 use tokio::runtime::Handle as RuntimeHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -151,6 +153,8 @@ fn cited_passage_to_citation(
 pub(super) struct TokioEmbeddingAdapter {
     client: Arc<OpenAiEmbeddingClient>,
     handle: RuntimeHandle,
+    /// Ends a request in progress when the index run is stopped.
+    cancel: CancellationToken,
 }
 
 impl KnowledgeEmbedder for TokioEmbeddingAdapter {
@@ -163,7 +167,11 @@ impl KnowledgeEmbedder for TokioEmbeddingAdapter {
         let client = Arc::clone(&self.client);
         self.handle.block_on(async move {
             let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
-            client.embed(&refs).await.map_err(|e| e.to_string())
+            tokio::select! {
+                biased;
+                () = self.cancel.cancelled() => Err("indexing was stopped".into()),
+                vectors = client.embed(&refs) => vectors.map_err(|e| e.to_string()),
+            }
         })
     }
 }
@@ -288,11 +296,15 @@ pub(super) async fn resolve_knowledge_embedder(
 /// Resolves the optional embedder for indexing a folder. Unlike a chat turn,
 /// this is an explicit request for vectors, so an invalid configuration is
 /// reported to the user before indexing continues without them.
-async fn resolve_indexing_embedder(state: &Arc<EngineState>) -> Option<TokioEmbeddingAdapter> {
+async fn resolve_indexing_embedder(
+    state: &Arc<EngineState>,
+    cancel: &CancellationToken,
+) -> Option<TokioEmbeddingAdapter> {
     match configured_knowledge_embedder(state).await {
         Ok(client) => client.map(|client| TokioEmbeddingAdapter {
             client,
             handle: RuntimeHandle::current(),
+            cancel: cancel.clone(),
         }),
         Err(err) => {
             state.notify(
@@ -337,33 +349,96 @@ pub(super) async fn handle_test_knowledge_embeddings(
     }
 }
 
+/// What the index of a folder is doing, as far as the database cannot tell.
+pub(super) struct KnowledgeIndexActivity {
+    state: KnowledgeIndexState,
+    /// Stops the run that waits or is in progress. `None` after a failed run.
+    cancel: Option<CancellationToken>,
+}
+
+/// Why a folder is indexed.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum IndexRunKind {
+    /// The user added the folder or asked for a new run.
+    Requested,
+    /// The user confirmed that the folder may be empty or hold other files.
+    AsIs,
+    /// A first index that was cut off continues at launch.
+    Resumed,
+}
+
+/// Queues an index run, unless the folder already has one that waits or is in progress.
+pub(super) fn enqueue_knowledge_index(
+    state: &Arc<EngineState>,
+    folder_id: String,
+    kind: IndexRunKind,
+) {
+    let Some(cancel) = state.register_knowledge_index(&folder_id) else {
+        return;
+    };
+    let run_state = Arc::clone(state);
+    state.enqueue_lane(LaneKey::KnowledgeIndex, async move {
+        index_folder(&run_state, folder_id, kind, cancel).await;
+    });
+    // Shows the folder as waiting. Another folder may be in progress for a long time.
+    let list_state = Arc::clone(state);
+    tokio::spawn(async move { list_state.emit_knowledge_folders_updated().await });
+}
+
 /// Indexes `folder_id`, keeping its state in the folder list current, and reports
-/// the outcome once.
-async fn index_folder(state: &Arc<EngineState>, folder_id: String) {
-    let embedder = resolve_indexing_embedder(state).await;
-    state.set_knowledge_index_activity(&folder_id, Some(KnowledgeIndexState::Indexing));
+/// the outcome once. Says nothing if the run is stopped.
+async fn index_folder(
+    state: &Arc<EngineState>,
+    folder_id: String,
+    kind: IndexRunKind,
+    cancel: CancellationToken,
+) {
+    let indexing = KnowledgeIndexActivity {
+        state: KnowledgeIndexState::Indexing,
+        cancel: Some(cancel.clone()),
+    };
+    if !state.update_knowledge_index(&folder_id, &cancel, Some(indexing)) {
+        return;
+    }
+    // Written before the run, because a run that is cut off cannot write it afterwards.
+    if kind == IndexRunKind::Resumed && !store_resume_tried(state, &folder_id, true).await {
+        // Without the mark, a folder that ends the app would do so at every launch.
+        state.update_knowledge_index(&folder_id, &cancel, None);
+        state.emit_knowledge_folders_updated().await;
+        return;
+    }
     state.emit_knowledge_folders_updated().await;
+    let embedder = resolve_indexing_embedder(state, &cancel).await;
 
     let store = Arc::clone(&state.store);
     let fid = folder_id.clone();
+    let run_cancel = cancel.clone();
     let result = tokio::task::spawn_blocking(move || {
         let embedder_ref: Option<&dyn KnowledgeEmbedder> =
             embedder.as_ref().map(|e| e as &dyn KnowledgeEmbedder);
-        store.index_knowledge_folder_with_embedder(&fid, embedder_ref)
+        let control = IndexControl {
+            is_cancelled: &|| run_cancel.is_cancelled(),
+            accept_missing_files: kind == IndexRunKind::AsIs,
+        };
+        store.index_knowledge_folder_with_control(&fid, embedder_ref, &control)
     })
     .await;
-    let result: Result<IndexStats, String> = match result {
-        Ok(outcome) => outcome.map_err(|err| err.to_string()),
+    let (result, ended_by_itself): (Result<IndexStats, String>, bool) = match result {
+        Ok(outcome) => (outcome.map_err(|err| err.to_string()), true),
         Err(err) => {
             tracing::error!(error = %err, "knowledge folder index task panicked");
-            Err("indexing stopped unexpectedly".into())
+            (Err("indexing stopped unexpectedly".into()), false)
         }
     };
 
-    match result {
-        Ok(stats) => {
-            state.set_knowledge_index_activity(&folder_id, None);
-            state.emit(CoreEvent::KnowledgeFolderIndexed {
+    let failure = result.as_ref().err().map(|message| KnowledgeIndexActivity {
+        state: KnowledgeIndexState::Failed(message.clone()),
+        cancel: None,
+    });
+    // A run that was stopped has no outcome to report, whatever it returned.
+    if state.update_knowledge_index(&folder_id, &cancel, failure) {
+        match result {
+            Ok(stats) => state.emit(CoreEvent::KnowledgeFolderIndexed {
                 folder_id,
                 files_indexed: stats.files_indexed,
                 chunks_indexed: stats.chunks_written,
@@ -372,23 +447,43 @@ async fn index_folder(state: &Arc<EngineState>, folder_id: String) {
                 doc_count: stats.total_documents,
                 chunk_count: stats.total_chunks,
                 elapsed_ms: stats.elapsed_ms,
-            });
-        }
-        Err(message) => {
-            state.set_knowledge_index_activity(
-                &folder_id,
-                Some(KnowledgeIndexState::Failed(message.clone())),
-            );
-            state.notify(NotificationLevel::Error, "Indexing Failed", message);
+            }),
+            Err(message) => {
+                // An ordinary error, such as a missing drive, may be gone at the next
+                // launch. A crash in the middle of a file would only repeat.
+                if kind == IndexRunKind::Resumed && ended_by_itself {
+                    store_resume_tried(state, &folder_id, false).await;
+                }
+                state.notify(NotificationLevel::Error, "Indexing Failed", message);
+            }
         }
     }
     state.emit_knowledge_folders_updated().await;
 }
 
-/// Continues first index runs that never completed, for example because the app was
-/// closed. Runs on the Knowledge lane, so these come before any new folder command.
+/// Records whether the first index of a folder must not start by itself again.
+async fn store_resume_tried(state: &Arc<EngineState>, folder_id: &str, tried: bool) -> bool {
+    let store = Arc::clone(&state.store);
+    let folder_id = folder_id.to_owned();
+    match tokio::task::spawn_blocking(move || store.set_first_index_resume_tried(&folder_id, tried))
+        .await
+    {
+        Ok(Ok(())) => true,
+        Ok(Err(err)) => {
+            tracing::warn!(error = %err, "could not store the state of an interrupted index");
+            false
+        }
+        Err(err) => {
+            tracing::error!(error = %err, "set_first_index_resume_tried panicked");
+            false
+        }
+    }
+}
+
+/// Queues first index runs that never completed, for example because the app was closed.
 ///
-/// A folder that is turned off is not searched, so it waits until the user asks.
+/// Each folder gets one such attempt. If that is cut off too, the files may be what ends
+/// the app, so the folder waits for the user. So does a folder that is turned off.
 pub(super) async fn resume_interrupted_indexing(state: &Arc<EngineState>) {
     let store = Arc::clone(&state.store);
     let folders = match tokio::task::spawn_blocking(move || store.list_knowledge_folders()).await {
@@ -401,11 +496,9 @@ pub(super) async fn resume_interrupted_indexing(state: &Arc<EngineState>) {
         }
     };
     for folder in folders {
-        if state.shutdown.is_cancelled() {
-            return;
-        }
-        if folder.enabled && folder.last_indexed_at.is_none() {
-            index_folder(state, folder.id).await;
+        let resume_tried = folder.index_report.is_some_and(|r| r.resume_tried);
+        if folder.enabled && folder.last_indexed_at.is_none() && !resume_tried {
+            enqueue_knowledge_index(state, folder.id, IndexRunKind::Resumed);
         }
     }
 }
@@ -426,7 +519,7 @@ pub(super) async fn handle_add_knowledge_folder(state: &Arc<EngineState>, path: 
     .await;
 
     match registered {
-        Ok(Ok(folder)) => index_folder(state, folder.id).await,
+        Ok(Ok(folder)) => enqueue_knowledge_index(state, folder.id, IndexRunKind::Requested),
         Ok(Err(err)) => {
             state.notify(
                 NotificationLevel::Error,
@@ -442,10 +535,8 @@ pub(super) async fn handle_remove_knowledge_folder(state: &Arc<EngineState>, fol
     let store = Arc::clone(&state.store);
     let fid = folder_id.clone();
     match tokio::task::spawn_blocking(move || store.remove_knowledge_folder(&fid)).await {
-        Ok(Ok(_)) => {
-            state.set_knowledge_index_activity(&folder_id, None);
-            state.emit_knowledge_folders_updated().await;
-        }
+        // Also stops a run that was requested after the removal was.
+        Ok(Ok(_)) => state.forget_knowledge_index(&folder_id),
         Ok(Err(err)) => {
             state.notify(
                 NotificationLevel::Error,
@@ -455,20 +546,26 @@ pub(super) async fn handle_remove_knowledge_folder(state: &Arc<EngineState>, fol
         }
         Err(err) => tracing::error!(error = %err, "remove_knowledge_folder panicked"),
     }
+    // Also after a failure: the interface has already hidden a folder that still exists.
+    state.emit_knowledge_folders_updated().await;
 }
 
+/// `index_stopped` says that turning the folder off stopped its index run.
 pub(super) async fn handle_toggle_knowledge_folder(
     state: &Arc<EngineState>,
     folder_id: String,
     enabled: bool,
+    index_stopped: bool,
 ) {
+    if index_stopped {
+        // The user stopped it, so it does not start by itself at the next launch.
+        store_resume_tried(state, &folder_id, true).await;
+    }
     let store = Arc::clone(&state.store);
     match tokio::task::spawn_blocking(move || store.toggle_knowledge_folder(&folder_id, enabled))
         .await
     {
-        Ok(Ok(())) => {
-            state.emit_knowledge_folders_updated().await;
-        }
+        Ok(Ok(())) => {}
         Ok(Err(err)) => {
             state.notify(
                 NotificationLevel::Error,
@@ -478,10 +575,7 @@ pub(super) async fn handle_toggle_knowledge_folder(
         }
         Err(err) => tracing::error!(error = %err, "toggle_knowledge_folder panicked"),
     }
-}
-
-pub(super) async fn handle_reindex_knowledge_folder(state: &Arc<EngineState>, folder_id: String) {
-    index_folder(state, folder_id).await;
+    state.emit_knowledge_folders_updated().await;
 }
 
 pub(super) async fn handle_search_knowledge_preview(
@@ -550,18 +644,76 @@ pub(super) async fn handle_list_indexed_files(
 }
 
 impl EngineState {
-    fn set_knowledge_index_activity(&self, folder_id: &str, activity: Option<KnowledgeIndexState>) {
-        let Ok(mut activities) = self.knowledge_index_activity.lock() else {
-            tracing::error!("knowledge index activity mutex poisoned");
-            return;
-        };
+    fn lock_knowledge_index_activity(
+        &self,
+    ) -> std::sync::MutexGuard<'_, HashMap<String, KnowledgeIndexActivity>> {
+        // Each update is a single map operation, so a poisoned map is still valid.
+        self.knowledge_index_activity
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
+    /// Marks the folder as waiting for its index and returns the token that stops the
+    /// run, or `None` if a run already waits or is in progress.
+    fn register_knowledge_index(&self, folder_id: &str) -> Option<CancellationToken> {
+        let mut activities = self.lock_knowledge_index_activity();
+        if activities
+            .get(folder_id)
+            .is_some_and(|activity| activity.cancel.is_some())
+        {
+            return None;
+        }
+        // A child of the shutdown token, so that quitting ends a long run as well.
+        let cancel = self.shutdown.child_token();
+        activities.insert(
+            folder_id.to_owned(),
+            KnowledgeIndexActivity {
+                state: KnowledgeIndexState::Queued,
+                cancel: Some(cancel.clone()),
+            },
+        );
+        Some(cancel)
+    }
+
+    /// Replaces the activity of the run that `cancel` belongs to. Returns `false`, and
+    /// changes nothing, if that run was stopped: a newer one may have taken its place.
+    fn update_knowledge_index(
+        &self,
+        folder_id: &str,
+        cancel: &CancellationToken,
+        activity: Option<KnowledgeIndexActivity>,
+    ) -> bool {
+        let mut activities = self.lock_knowledge_index_activity();
+        if cancel.is_cancelled() {
+            return false;
+        }
         match activity {
             Some(activity) => activities.insert(folder_id.to_owned(), activity),
             None => activities.remove(folder_id),
         };
+        true
+    }
+
+    /// Stops the index run of a folder that waits or is in progress, without waiting for
+    /// it to end. Returns whether there was one.
+    pub(super) fn cancel_knowledge_index(&self, folder_id: &str) -> bool {
+        let mut activities = self.lock_knowledge_index_activity();
+        let Some(cancel) = activities.get(folder_id).and_then(|a| a.cancel.clone()) else {
+            return false;
+        };
+        cancel.cancel();
+        activities.remove(folder_id);
+        true
+    }
+
+    /// Drops everything known about the index of a removed folder.
+    fn forget_knowledge_index(&self, folder_id: &str) {
+        self.cancel_knowledge_index(folder_id);
+        self.lock_knowledge_index_activity().remove(folder_id);
     }
 
     pub(super) async fn emit_knowledge_folders_updated(self: &Arc<Self>) {
+        let _emit_order = self.knowledge_folders_emit_lock.lock().await;
         let store = Arc::clone(&self.store);
         match tokio::task::spawn_blocking(move || {
             let folders = store.list_knowledge_folders()?;
@@ -571,18 +723,16 @@ impl EngineState {
         .await
         {
             Ok(Ok((folders, files))) => {
-                let activities = self
-                    .knowledge_index_activity
-                    .lock()
-                    .map(|activities| activities.clone())
-                    .unwrap_or_default();
-                let summaries = folders
-                    .into_iter()
-                    .map(|folder| {
-                        let activity = activities.get(&folder.id).cloned();
-                        knowledge_folder_to_summary(folder, activity)
-                    })
-                    .collect();
+                let summaries = {
+                    let activities = self.lock_knowledge_index_activity();
+                    folders
+                        .into_iter()
+                        .map(|folder| {
+                            let activity = activities.get(&folder.id).map(|a| a.state.clone());
+                            knowledge_folder_to_summary(folder, activity)
+                        })
+                        .collect()
+                };
                 self.emit(CoreEvent::KnowledgeFoldersUpdated { folders: summaries });
                 self.emit(CoreEvent::IndexedFilesLoaded { files });
             }

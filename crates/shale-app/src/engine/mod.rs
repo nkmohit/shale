@@ -46,9 +46,8 @@ use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use shale_core::{
-    AppCommand, AppPreferences, ArenaSessionId, ConversationId, CoreEvent, CostPeriod,
-    KnowledgeIndexState, ModelInfo, NotificationLevel, ProviderId, ProviderKind, SecretStore,
-    WindowId,
+    AppCommand, AppPreferences, ArenaSessionId, ConversationId, CoreEvent, CostPeriod, ModelInfo,
+    NotificationLevel, ProviderId, ProviderKind, SecretStore, WindowId,
 };
 use shale_mcp::{McpManager, ToolOutputBudget};
 use shale_providers::{DEFAULT_COALESCE_WINDOW, HttpClientPool, LocalRuntimeTarget};
@@ -449,9 +448,12 @@ struct EngineState {
     active_cost_period: Mutex<CostPeriod>,
     cost_cache: Mutex<Option<CostSummaryCache>>,
     rss_bytes: Arc<AtomicU64>,
-    /// Knowledge folders whose index is running (`Indexing`) or failed in this session
-    /// (`Failed`). The database only knows about completed runs.
-    knowledge_index_activity: Mutex<HashMap<String, KnowledgeIndexState>>,
+    /// Knowledge folders whose index waits, runs or failed in this session. The database
+    /// only knows about completed runs.
+    knowledge_index_activity: Mutex<HashMap<String, knowledge::KnowledgeIndexActivity>>,
+    /// Held from reading the folder list until it is sent, so that a list read earlier
+    /// never arrives after a newer one.
+    knowledge_folders_emit_lock: tokio::sync::Mutex<()>,
 }
 
 /// Background application engine wiring `shale-store`, `shale-providers`, and `shale-mcp`.
@@ -540,6 +542,7 @@ impl ShaleEngine {
             cost_cache: Mutex::new(None),
             rss_bytes: Arc::clone(&rss_bytes),
             knowledge_index_activity: Mutex::new(HashMap::new()),
+            knowledge_folders_emit_lock: tokio::sync::Mutex::new(()),
         });
 
         // Background RSS sampler task (runs off UI thread).

@@ -12,7 +12,7 @@ use gpui_kit::{
     Context, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _,
     Window, div, prelude::*, px, relative,
 };
-use shale_core::{AppCommand, KnowledgeIndexState, McpServerStatus, ReasoningEffort, Role};
+use shale_core::{AppCommand, McpServerStatus, ReasoningEffort, Role};
 
 use crate::motion::{INSPECTOR_COLLAPSED_WIDTH, INSPECTOR_EXPANDED_WIDTH, panel_spring};
 use crate::state::{ShaleUiState, format_branch_preview};
@@ -641,9 +641,9 @@ impl ShaleRootView {
                                     .ghost()
                                     .xsmall()
                                     .icon(IconName::RefreshCw)
-                                    .disabled(folder.index_state == KnowledgeIndexState::Indexing)
+                                    .disabled(folder.is_being_indexed())
                                     .accessibility_label(format!("Reindex folder {idx}"))
-                                    .tooltip("Reindex folder")
+                                    .tooltip(folder.index_action())
                                     .on_click(cx.listener(move |this, _, _, cx| {
                                         this.emit_command(AppCommand::ReindexKnowledgeFolder {
                                             folder_id: folder_id_reindex.clone(),
@@ -691,6 +691,7 @@ impl ShaleRootView {
                         idx,
                         folder,
                         &p,
+                        cx,
                     ))
                     .children(self.render_knowledge_remove_confirm(
                         "inspector-knowledge",

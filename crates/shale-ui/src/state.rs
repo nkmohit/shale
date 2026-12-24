@@ -320,6 +320,8 @@ impl KnowledgeFolder {
     pub fn index_badge(&self) -> Option<&'static str> {
         match self.index_state {
             KnowledgeIndexState::Never => Some("Needs indexing"),
+            KnowledgeIndexState::Stopped => Some("Indexing stopped"),
+            KnowledgeIndexState::Queued => Some("Waiting to index…"),
             KnowledgeIndexState::Indexing => Some("Indexing…"),
             KnowledgeIndexState::Unreachable => Some("Not reachable"),
             KnowledgeIndexState::Failed(_) => Some("Indexing failed"),
@@ -340,12 +342,45 @@ impl KnowledgeFolder {
         Some(summary)
     }
 
+    /// Whether an index run of this folder waits or is in progress.
+    #[must_use]
+    pub fn is_being_indexed(&self) -> bool {
+        matches!(
+            self.index_state,
+            KnowledgeIndexState::Queued | KnowledgeIndexState::Indexing
+        )
+    }
+
+    /// Label of the button that starts an index run.
+    #[must_use]
+    pub fn index_action(&self) -> &'static str {
+        match self.index_state {
+            KnowledgeIndexState::Never => "Resume indexing",
+            KnowledgeIndexState::Stopped => "Try again",
+            _ => "Reindex",
+        }
+    }
+
+    /// Whether the user can confirm that the files of an unreachable folder are gone.
+    #[must_use]
+    pub fn can_index_as_is(&self) -> bool {
+        self.index_state == KnowledgeIndexState::Unreachable && self.indexed_files > 0
+    }
+
     /// What went wrong in the last index run, and what the user can do about it.
     #[must_use]
     pub fn index_problem(&self) -> Option<String> {
         match &self.index_state {
+            KnowledgeIndexState::Unreachable if self.can_index_as_is() => Some(
+                "The folder is missing, empty or holds other files, so its earlier index was kept and chats can still quote it. If its drive or share is away, reconnect it and reindex. If you emptied the folder yourself, choose “Index as it is now” or remove it."
+                    .into(),
+            ),
             KnowledgeIndexState::Unreachable => Some(
-                "The folder is missing or empty, so its earlier index was kept. Reconnect its drive or share and reindex, or remove the folder."
+                "The folder is missing. Reconnect its drive or share and reindex, or remove the folder."
+                    .into(),
+            ),
+            KnowledgeIndexState::Stopped => Some(
+                "The first index of this folder was stopped before it was complete, and does not start by itself again. Try again, or remove the folder."
                     .into(),
             ),
             KnowledgeIndexState::Failed(reason) => Some(reason.clone()),

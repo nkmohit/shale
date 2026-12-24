@@ -1623,10 +1623,12 @@ fn data_settings_state() -> shale_ui::ShaleUiState {
 fn knowledge_folder_row_shows_the_state_of_its_index(cx: &mut TestAppContext) {
     use shale_core::KnowledgeIndexState as State;
 
-    let (handle, view, _commands) = mount_window(cx, data_settings_state());
+    let (handle, view, commands) = mount_window(cx, data_settings_state());
     cx.update_window(handle.into(), |_, window, cx| {
         for (index_state, badge) in [
             (State::Never, Some("Needs indexing")),
+            (State::Stopped, Some("Indexing stopped")),
+            (State::Queued, Some("Waiting to index…")),
             (State::Indexing, Some("Indexing…")),
             (State::Unreachable, Some("Not reachable")),
             (State::Failed("disk error".into()), Some("Indexing failed")),
@@ -1648,11 +1650,64 @@ fn knowledge_folder_row_shows_the_state_of_its_index(cx: &mut TestAppContext) {
             );
             let folder = &view.read(cx).state().knowledge_folders[0];
             assert_eq!(folder.index_badge(), badge);
+            let reindexes = || {
+                let sent = commands.lock().unwrap();
+                sent.iter()
+                    .filter(|c| matches!(c, AppCommand::ReindexKnowledgeFolder { .. }))
+                    .count()
+            };
+            let can_start = !matches!(folder.index_state, State::Queued | State::Indexing);
+            let before = reindexes();
+            window.click("settings-knowledge-reindex-0", cx);
+            assert_eq!(reindexes() - before, usize::from(can_start), "{badge:?}");
+            let folder = &view.read(cx).state().knowledge_folders[0];
             assert_eq!(
                 folder.index_summary().as_deref(),
                 Some("Indexed 3h ago · 41.0 MB")
             );
         }
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
+fn unreachable_folder_says_that_it_can_be_quoted_and_offers_to_confirm(cx: &mut TestAppContext) {
+    use shale_core::KnowledgeIndexState as State;
+
+    let (handle, view, commands) = mount_window(cx, data_settings_state());
+    cx.update_window(handle.into(), |_, window, cx| {
+        let button = "settings-knowledge-as-is-0";
+        for (index_state, doc_count, offered) in [
+            (State::Ready, 3_000, false),
+            // Never indexed: there is nothing to lose or to confirm.
+            (State::Unreachable, 0, false),
+            (State::Unreachable, 3_000, true),
+        ] {
+            let mut folder = knowledge_folder_summary(index_state);
+            folder.doc_count = doc_count;
+            view.update(cx, |v, cx| {
+                v.apply_core_event(
+                    CoreEvent::KnowledgeFoldersUpdated {
+                        folders: vec![folder],
+                    },
+                    window,
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+            assert_eq!(window.try_find(button).is_some(), offered);
+        }
+        let problem = view.read(cx).state().knowledge_folders[0]
+            .index_problem()
+            .unwrap();
+        assert!(
+            problem.contains("chats can still quote it")
+                && problem.contains("“Index as it is now” or remove it")
+        );
+        window.click(button, cx);
+        assert!(commands.lock().unwrap().iter().any(
+            |c| matches!(c, AppCommand::IndexKnowledgeFolderAsIs { folder_id } if folder_id == "docs")
+        ));
     })
     .unwrap();
 }

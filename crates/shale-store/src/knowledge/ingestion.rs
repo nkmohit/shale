@@ -180,6 +180,18 @@ pub(super) fn volume_id(path: &Path) -> Option<u64> {
     DirIdentity::of(volume_root).ok().map(|id| id.file)
 }
 
+/// Creation time of a folder in nanoseconds since 1970, or `None` if the file system
+/// does not record it. FAT volumes report a fixed date around 1980 for their root,
+/// which would make all of them look like the same folder.
+pub(super) fn folder_created(path: &Path) -> Option<u64> {
+    const START_OF_1981: std::time::Duration = std::time::Duration::from_secs(347_155_200);
+    let created = fs::symlink_metadata(path).ok()?.created().ok()?;
+    let since_epoch = created.duration_since(std::time::UNIX_EPOCH).ok()?;
+    (since_epoch >= START_OF_1981)
+        .then(|| u64::try_from(since_epoch.as_nanos()).ok())
+        .flatten()
+}
+
 pub(super) struct ExistingDoc {
     pub(super) id: String,
     pub(super) content_hash: String,
@@ -208,14 +220,19 @@ pub(super) struct PreparedChunk {
     pub(super) semantic_model: Option<String>,
 }
 
-pub(super) fn walk_indexable_files(root: &Path) -> StoreResult<FolderWalk> {
-    walk_indexable_files_with_limits(root, MAX_WALK_DEPTH, MAX_WALK_FILES)
+/// Lists the files to index. The result is incomplete if `is_cancelled` returned `true`.
+pub(super) fn walk_indexable_files(
+    root: &Path,
+    is_cancelled: &dyn Fn() -> bool,
+) -> StoreResult<FolderWalk> {
+    walk_indexable_files_with_limits(root, MAX_WALK_DEPTH, MAX_WALK_FILES, is_cancelled)
 }
 
 pub(super) fn walk_indexable_files_with_limits(
     root: &Path,
     max_depth: usize,
     max_files: usize,
+    is_cancelled: &dyn Fn() -> bool,
 ) -> StoreResult<FolderWalk> {
     let mut stack: Vec<(PathBuf, usize, Rc<Vec<IgnoreRule>>)> =
         vec![(root.to_path_buf(), 0, Rc::new(Vec::new()))];
@@ -223,6 +240,9 @@ pub(super) fn walk_indexable_files_with_limits(
     let mut dirs_visited: usize = 0;
 
     while let Some((dir, depth, inherited_rules)) = stack.pop() {
+        if is_cancelled() {
+            break;
+        }
         if walk.files.len() >= max_files || dirs_visited >= MAX_WALK_DIRS {
             walk.truncated = true;
             for (unvisited, _, _) in stack.iter().chain([&(dir, depth, inherited_rules)]) {

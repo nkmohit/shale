@@ -187,15 +187,37 @@ pub struct KnowledgeFolder {
 
 impl KnowledgeFolder {
     /// What the database knows about the index. An interrupted first run counts as
-    /// `Never`, because only a completed run sets `last_indexed_at`.
+    /// `Never` or `Stopped`, because only a completed run sets `last_indexed_at`.
     #[must_use]
     pub fn index_state(&self) -> KnowledgeIndexState {
         if self.index_report.as_ref().is_some_and(|r| r.unreachable) {
             KnowledgeIndexState::Unreachable
         } else if self.last_indexed_at.is_some() {
             KnowledgeIndexState::Ready
+        } else if self.index_report.as_ref().is_some_and(|r| r.resume_tried) {
+            KnowledgeIndexState::Stopped
         } else {
             KnowledgeIndexState::Never
+        }
+    }
+}
+
+/// How one index run behaves. The default is a run that nobody stops.
+#[derive(Clone, Copy)]
+pub struct IndexControl<'a> {
+    /// Checked for each directory, file and write batch. Once it returns `true`, the run
+    /// ends with [`IndexStats::cancelled`] set.
+    pub is_cancelled: &'a dyn Fn() -> bool,
+    /// Accept that the folder is empty or holds other files than before. Without this,
+    /// such a folder counts as not reachable and its index is kept.
+    pub accept_missing_files: bool,
+}
+
+impl Default for IndexControl<'_> {
+    fn default() -> Self {
+        Self {
+            is_cancelled: &|| false,
+            accept_missing_files: false,
         }
     }
 }
@@ -234,6 +256,10 @@ pub struct IndexStats {
     /// Chunks in the index after this run.
     #[serde(default)]
     pub total_chunks: u64,
+    /// Whether the run was stopped before it was complete. The other numbers are then
+    /// not filled in.
+    #[serde(default)]
+    pub cancelled: bool,
     /// Wall-clock duration of the indexing run in milliseconds.
     pub elapsed_ms: u64,
 }
@@ -455,6 +481,50 @@ impl Store {
                 params![folder_id],
             )?;
             Ok(deleted > 0)
+        })
+    }
+
+    /// Records whether the first index of a folder must not start by itself again. Does
+    /// nothing for a folder whose index is complete or that was removed.
+    pub fn set_first_index_resume_tried(&self, folder_id: &str, tried: bool) -> StoreResult<()> {
+        self.update_index_report(folder_id, |last_indexed_at, report| {
+            if last_indexed_at.is_none() {
+                report.resume_tried = tried;
+            }
+        })
+    }
+
+    /// Changes the stored report of a folder in one transaction, so that no change of
+    /// another task is lost. Does nothing if the folder was removed.
+    fn update_index_report(
+        &self,
+        folder_id: &str,
+        update: impl FnOnce(Option<DateTime<Utc>>, &mut KnowledgeIndexReport),
+    ) -> StoreResult<()> {
+        self.with_tx(|tx| {
+            let row = tx
+                .query_row(
+                    "SELECT id, name, root_path, enabled, doc_count, chunk_count, last_indexed_at, index_report_json
+                     FROM knowledge_folders
+                     WHERE id = ?1",
+                    params![folder_id],
+                    read_folder_row,
+                )
+                .optional()?;
+            let Some(row) = row else {
+                return Ok(());
+            };
+            let folder = row.into_folder()?;
+            let earlier = folder.index_report.unwrap_or_default();
+            let mut report = earlier.clone();
+            update(folder.last_indexed_at, &mut report);
+            if report != earlier {
+                tx.execute(
+                    "UPDATE knowledge_folders SET index_report_json = ?1 WHERE id = ?2",
+                    params![serde_json::to_string(&report)?, folder_id],
+                )?;
+            }
+            Ok(())
         })
     }
 
