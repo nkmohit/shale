@@ -1785,9 +1785,7 @@ impl ShaleRootView {
         let Some(message) = self.state.undecided_provider_message(provider_id) else {
             return false;
         };
-        self.state
-            .push_notification(NotificationLevel::Warning, "Choose a Provider", message);
-        cx.notify();
+        self.ask_for_provider(message, cx);
         true
     }
 
@@ -3856,6 +3854,10 @@ impl ShaleRootView {
         &mut self,
         cx: &mut Context<Self>,
     ) -> Result<Option<ProviderId>, ProviderChoiceError> {
+        // First, because this text names the preset that led here.
+        if self.refuse_undecided_provider(cx) {
+            return Err(ProviderChoiceError::NotSetUp(self.state.active_provider));
+        }
         let choice = self.state.active_request_provider_id();
         if let Err(err) = choice {
             let message = format!("{}: {err}", self.state.active_model_id);
@@ -3938,8 +3940,7 @@ impl ShaleRootView {
 
         self.state.quick_ask.model_picker_open = false;
 
-        let provider_id = self.state.quick_ask.provider_id;
-        if let Some(message) = self.state.undecided_provider_message(provider_id) {
+        if let Some(message) = self.state.undecided_quick_ask_message() {
             self.state.quick_ask.prompt = prompt;
             self.state.quick_ask.error = Some(message);
             cx.notify();
@@ -4015,10 +4016,7 @@ impl ShaleRootView {
         // Only promote the in-place answer when it cleanly completed for this exact prompt.
         // Mid-stream, cancelled, errored, or edited prompts stream fresh in the new conversation.
         let can_promote_answer = self.state.quick_ask.has_promotable_answer_for(&prompt);
-        let provider_id = self.state.quick_ask.provider_id;
-        if !can_promote_answer
-            && let Some(message) = self.state.undecided_provider_message(provider_id)
-        {
+        if !can_promote_answer && let Some(message) = self.state.undecided_quick_ask_message() {
             self.state.quick_ask.prompt = prompt;
             self.state.quick_ask.error = Some(message);
             cx.notify();
@@ -5373,9 +5371,9 @@ impl ShaleRootView {
             return;
         }
         // Before anything is cleared, so that the text stays in the composer.
-        if self.refuse_undecided_provider(cx) {
+        let Ok(provider_id) = self.chat_request_provider(cx) else {
             return;
-        }
+        };
         if !bypass_budget_confirm
             && self.state.confirm_over_budget_send
             && !self.state.active_provider.is_local()
@@ -5386,9 +5384,6 @@ impl ShaleRootView {
             return;
         }
         self.state.pending_over_budget_confirm = false;
-        let Ok(provider_id) = self.chat_request_provider(cx) else {
-            return;
-        };
         self.state.submitted_chat_prompt = Some(SubmittedPrompt {
             conversation_id: self.state.active_tree.as_ref().map(|t| t.conversation().id),
             editing_message_id: self.state.editing_message_id,

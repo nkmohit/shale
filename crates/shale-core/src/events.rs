@@ -237,6 +237,10 @@ pub struct AppPreferences {
     /// switch, so an ID from them can point at the wrong OpenAI-compatible endpoint.
     #[serde(default)]
     pub active_provider_id_is_exact: bool,
+    /// Whether the user picked the model by hand. The active preset then no longer decides which
+    /// provider the selection means, even if it names the same model.
+    #[serde(default)]
+    pub active_model_was_picked: bool,
     /// Address of the scanned local server that the model was picked from, if the server had no
     /// provider card. The selection stays undecided until a card with this address exists.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -274,6 +278,7 @@ impl Default for AppPreferences {
             always_allow_tools: Vec::new(),
             active_provider_id: None,
             active_provider_id_is_exact: false,
+            active_model_was_picked: false,
             active_scanned_url: None,
             active_provider: ProviderKind::Anthropic,
             active_model_id: DEFAULT_MODEL_ID.into(),

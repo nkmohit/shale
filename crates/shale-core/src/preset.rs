@@ -64,6 +64,22 @@ pub struct AssistantPreset {
     pub hotkey_slot: Option<u8>,
 }
 
+impl AssistantPreset {
+    /// Returns whether this is a preset that ships with Shale, still naming the same provider
+    /// and model.
+    ///
+    /// Such a preset means the provider in general. A preset that a user saved or edited was
+    /// meant for one certain card, even if it did not record which.
+    #[must_use]
+    pub fn is_unchanged_builtin(&self) -> bool {
+        builtin_presets().iter().any(|builtin| {
+            builtin.id == self.id
+                && builtin.default_provider == self.default_provider
+                && builtin.default_model == self.default_model
+        })
+    }
+}
+
 /// Returns the deterministic built-in assistant presets shipped with Shale.
 #[must_use]
 pub fn builtin_presets() -> Vec<AssistantPreset> {

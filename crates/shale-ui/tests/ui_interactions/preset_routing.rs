@@ -196,3 +196,187 @@ fn doubtful_provider_of_an_earlier_version_is_saved_as_undecided(cx: &mut TestAp
         .collect();
     assert_eq!(saved, [Some(shale_core::ProviderId::UNRESOLVED)]);
 }
+
+/// Every request that a window can start, with a preset from before presets recorded their
+/// provider and two OpenAI cards that it can mean. First nothing may leave the window. After the
+/// user chose a card, everything has to go to that one.
+#[gpui_kit::test]
+fn older_preset_sends_nothing_on_any_path_until_the_user_chooses(cx: &mut TestAppContext) {
+    let gateway = ProviderConfig {
+        base_url: "https://llm.corp.example/v1".into(),
+        ..ProviderConfig::for_kind(ProviderKind::OpenAi)
+    };
+    let mut providers = ProviderConfig::default_configs();
+    providers.push(gateway.clone());
+    let preset = AssistantPreset {
+        id: shale_core::PresetId::new(),
+        default_provider: Some(ProviderKind::OpenAi),
+        default_model: Some("corp-model".into()),
+        ..shale_core::builtin_presets().remove(0)
+    };
+    for user_chose in [false, true] {
+        let mut state = shale_ui::ShaleUiState::default();
+        let _ = state.apply_core_event(CoreEvent::PresetsUpdated {
+            presets: vec![preset.clone()],
+            active_preset_id: None,
+        });
+        let _ = state.apply_core_event(CoreEvent::ProvidersUpdated {
+            configured_keys: vec![ProviderKind::OpenAi],
+            configured_provider_ids: providers.iter().map(|c| c.id).collect(),
+            providers: providers.clone(),
+        });
+        let conversation = Conversation::new("Work");
+        let mut tree = ConversationTree::new(conversation.clone());
+        let question = tree
+            .insert_message(Message::user(conversation.id, None, "hello"))
+            .expect("user message");
+        tree.insert_message(Message::assistant(
+            conversation.id,
+            Some(question),
+            ProviderKind::OpenAi,
+            "corp-model",
+            "partial answer",
+            MessageStatus::Cancelled,
+        ))
+        .expect("assistant message");
+        state.active_tree = Some(tree);
+        state.rebuild_active_path_cache();
+        state.apply_preset(&preset);
+        if user_chose {
+            state.select_model_with_provider(Some(gateway.id), gateway.kind, "corp-model");
+        }
+
+        let (handle, view, commands) = mount_window(cx, state);
+        cx.update_window(handle.into(), |_, window, cx| {
+            window.render_frame(cx);
+            commands.lock().unwrap().clear();
+            window.dispatch_action(Box::new(shale_ui::actions::RegenerateConversationTitle), cx);
+            window.render_frame(cx);
+            window.click("msg-continue-1", cx);
+            window.render_frame(cx);
+            window.hover(("msg-row", 1usize), cx);
+            window.click(("msg-regen", 1usize), cx);
+            window.render_frame(cx);
+            window.dispatch_action(Box::new(shale_ui::actions::CompactActiveBranch), cx);
+            window.render_frame(cx);
+
+            let composer = view.read(cx).composer_input().clone();
+            composer.update(cx, |s, cx| s.set_value("follow-up", window, cx));
+            window.render_frame(cx);
+            window.click("composer-send-btn", cx);
+            window.render_frame(cx);
+
+            window.hover(("msg-row", 0usize), cx);
+            window.click(("msg-edit-branch", 0usize), cx);
+            window.render_frame(cx);
+            composer.update(cx, |s, cx| s.set_value("edited", window, cx));
+            window.render_frame(cx);
+            window.click("composer-send-btn", cx);
+            window.render_frame(cx);
+
+            window.click("titlebar-quick-ask", cx);
+            window.render_frame(cx);
+            let quick_ask = view.read(cx).quick_ask_input().clone();
+            quick_ask.update(cx, |s, cx| {
+                s.set_value("quick question", window, cx);
+                s.focus(window, cx);
+            });
+            window.render_frame(cx);
+            window.press("enter", cx);
+            window.render_frame(cx);
+            window.click("quick-ask-promote", cx);
+            window.render_frame(cx);
+        })
+        .unwrap();
+
+        let mut sent = std::collections::BTreeMap::new();
+        for command in commands.lock().unwrap().iter() {
+            let (path, provider_id) = match command {
+                AppCommand::RegenerateTitle { provider_id, .. } => ("title", *provider_id),
+                AppCommand::Regenerate { provider_id, .. } => ("regenerate", *provider_id),
+                AppCommand::CompactBranch { provider_id, .. } => ("compact", *provider_id),
+                AppCommand::SendMessage {
+                    provider_id,
+                    content,
+                    ..
+                } if content == "Continue" => ("continue", *provider_id),
+                AppCommand::SendMessage { provider_id, .. } => ("send", *provider_id),
+                AppCommand::EditAndBranch { provider_id, .. } => ("edit", *provider_id),
+                AppCommand::RunQuickAsk { provider_id, .. } => ("quick ask", *provider_id),
+                // The first message of the new chat waits here until the engine has created it.
+                AppCommand::CreateConversation { .. } => {
+                    let pending = cx.update(|cx| {
+                        let pending = view.read(cx).state().pending_send.clone();
+                        pending.and_then(|send| send.provider_id)
+                    });
+                    ("promote", pending)
+                }
+                _ => continue,
+            };
+            sent.insert(path, provider_id);
+        }
+        if user_chose {
+            let paths = [
+                "title",
+                "regenerate",
+                "compact",
+                "continue",
+                "send",
+                "edit",
+                "quick ask",
+                "promote",
+            ];
+            let expected = paths.map(|path| (path, Some(gateway.id))).into();
+            assert_eq!(sent, expected);
+        } else {
+            assert!(sent.is_empty(), "{sent:?}");
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn preset_editor_offers_each_provider_when_a_built_in_kind_has_two(cx: &mut TestAppContext) {
+    let gateway = ProviderConfig {
+        base_url: "https://llm.corp.example/v1".into(),
+        ..ProviderConfig::for_kind(ProviderKind::OpenAi)
+    };
+    let mut state = demo_showcase_state();
+    state.providers = ProviderConfig::default_configs();
+    let claude = state
+        .providers
+        .iter()
+        .find(|c| c.kind == ProviderKind::Anthropic)
+        .cloned()
+        .expect("default provider");
+    state.providers.push(gateway.clone());
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Presets;
+    let (handle, view, commands) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        for button in [
+            format!("settings-preset-instance-{}", gateway.id),
+            format!("settings-preset-provider-{}", claude.kind.display_name()),
+        ] {
+            window.render_frame(cx);
+            let name = view.read(cx).new_preset_name_input().clone();
+            name.update(cx, |s, cx| s.set_value("Work", window, cx));
+            window.click(button, cx);
+            window.render_frame(cx);
+            window.click("settings-save-preset-btn", cx);
+            window.render_frame(cx);
+        }
+    })
+    .unwrap();
+    let commands = commands.lock().unwrap();
+    let saved: Vec<_> = commands
+        .iter()
+        .filter_map(|c| match c {
+            AppCommand::SavePreset { preset } => preset.default_instance.clone(),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        saved,
+        [PresetInstance::of(&gateway), PresetInstance::of(&claude)]
+    );
+}

@@ -22,10 +22,10 @@ use shale_core::{
     KnowledgePreviewHit, MAX_ARENA_COLUMNS, McpServerConfig, McpServerStatus, McpToolSpec,
     McpTransport, MentionCategory, MentionTrigger, Message, MessageId, MessageStatus,
     ModelCostBreakdown, ModelInfo, ModelParams, NotificationLevel, PresetId, PromptLibrary,
-    PromptTemplate, ProviderChoiceError, ProviderConfig, ProviderId, ProviderKind, ReasoningEffort,
-    ResponseLatency, ReturnedPromptSource, Role, SearchHit, SearchIndexStatus, ShaleThemeTokens,
-    SpendGuardrail, SpendScope, SpendStatus, TokenEstimator, TokenUsage, ToolCallId,
-    ToolCallRecord, UpdateCheckStatus, WindowId, builtin_model_catalog, builtin_presets,
+    PromptTemplate, ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, ResponseLatency,
+    ReturnedPromptSource, Role, SearchHit, SearchIndexStatus, ShaleThemeTokens, SpendGuardrail,
+    SpendScope, SpendStatus, TokenEstimator, TokenUsage, ToolCallId, ToolCallRecord,
+    UpdateCheckStatus, WindowId, builtin_model_catalog, builtin_presets,
     calculate_context_budget_from_history_tokens, estimate_attachment_tokens,
     estimate_cost_for_model, estimate_message_tokens, estimate_turn_cost_usd,
     extract_tree_artifacts, fold_for_match, normalize_lowercase_char,
@@ -1867,6 +1867,8 @@ pub struct ShaleUiState {
     pub active_provider_id: Option<ProviderId>,
     /// See [`AppPreferences::active_provider_id_is_exact`].
     pub active_provider_id_is_exact: bool,
+    /// See [`AppPreferences::active_model_was_picked`].
+    pub active_model_was_picked: bool,
     /// `true` while `active_provider_id` was filled in by `repair_active_provider_id`
     /// and not by the user, a preset or the stored preferences.
     pub(crate) active_provider_id_was_repaired: bool,
@@ -2053,6 +2055,7 @@ impl Default for ShaleUiState {
             active_tree: None,
             active_provider_id: None,
             active_provider_id_is_exact: false,
+            active_model_was_picked: false,
             active_provider_id_was_repaired: false,
             active_scanned_url: None,
             active_provider: ProviderKind::Anthropic,
@@ -2849,7 +2852,7 @@ impl ShaleUiState {
     ) {
         let model_id: String = model_id.into();
         let id = self.picked_provider_id(provider_id, provider, &model_id);
-        self.set_chosen_provider_id(id);
+        self.set_picked_provider_id(id);
         self.active_scanned_url = self.scanned_url_of_pick(id, provider, &model_id);
         self.active_provider = provider;
         self.active_model_id = model_id;
@@ -3606,6 +3609,7 @@ impl ShaleUiState {
                     .collect();
                 self.active_provider_id = preferences.active_provider_id;
                 self.active_provider_id_is_exact = preferences.active_provider_id_is_exact;
+                self.active_model_was_picked = preferences.active_model_was_picked;
                 self.active_provider_id_was_repaired = false;
                 self.active_scanned_url = preferences.active_scanned_url;
                 self.active_provider = preferences.active_provider;
@@ -4726,6 +4730,7 @@ impl ShaleUiState {
             always_allow_tools: always_allow,
             active_provider_id: self.active_provider_id,
             active_provider_id_is_exact: self.active_provider_id_is_exact,
+            active_model_was_picked: self.active_model_was_picked,
             active_scanned_url: self.active_scanned_url.clone(),
             active_provider: self.active_provider,
             active_model_id: self.active_model_id.clone(),
@@ -4980,18 +4985,12 @@ impl ShaleUiState {
     /// prefers the active model when ready, otherwise the first configured/reachable provider,
     /// and finally falls back to the active model (never hardcoding OpenAI `gpt-4.1-mini`).
     ///
-    /// Another provider stands in only for a hosted one that has no key. A local or custom
-    /// endpoint may have been chosen to keep prompts private, so it is always kept, even
-    /// when it is offline or undecided.
+    /// Another provider stands in only while nobody has chosen one yet, see
+    /// [`Self::must_keep_chat_provider`].
     #[must_use]
     pub fn resolve_quick_ask_default_model(&self) -> (Option<ProviderId>, ProviderKind, String) {
         let active_pid = self.matching_active_provider_id();
-        // Another provider must not take over while the card is undecided or while the "Local
-        // Private" preset is active.
-        if active_pid == Some(ProviderId::UNRESOLVED)
-            || Self::may_be_private(self.active_provider)
-            || self.active_request_provider_id().is_err()
-        {
+        if self.must_keep_chat_provider() {
             return (
                 active_pid,
                 self.active_provider,

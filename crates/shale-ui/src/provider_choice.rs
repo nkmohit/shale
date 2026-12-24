@@ -201,7 +201,8 @@ impl ShaleUiState {
                 && is_same_endpoint(url, c.effective_base_url())
         });
         if let (Some(card), None) = (cards.next(), cards.next()) {
-            self.active_provider_id = Some(card.id);
+            let id = card.id;
+            self.set_picked_provider_id(Some(id));
             self.active_scanned_url = None;
         }
     }
@@ -851,5 +852,56 @@ mod tests {
             state.active_request_provider_id(),
             Err(ProviderChoiceError::Unavailable(COMPATIBLE))
         );
+    }
+
+    /// A preset for a hosted endpoint names the same model as the scanned local server.
+    #[test]
+    fn model_picked_from_a_scanned_server_does_not_follow_the_preset() {
+        let hosted = compatible_card(HOSTED_URL);
+        let preset = shale_core::AssistantPreset {
+            id: shale_core::PresetId::new(),
+            default_provider: Some(COMPATIBLE),
+            default_instance: Some(shale_core::PresetInstance::of(&hosted)),
+            default_model: Some("shared".into()),
+            ..shale_core::builtin_presets().remove(0)
+        };
+        let other_url = "http://127.0.0.1:8080/v1";
+        // With two servers, no address is saved.
+        for urls in [&[LOCAL_URL][..], &[LOCAL_URL, other_url][..]] {
+            let mut state = state_with(&[&hosted]);
+            let presets = CoreEvent::PresetsUpdated {
+                presets: vec![preset.clone()],
+                active_preset_id: Some(preset.id),
+            };
+            let _ = state.apply_core_event(presets.clone());
+            state.apply_preset(&preset);
+            assert_eq!(state.active_request_provider_id(), Ok(Some(hosted.id)));
+
+            let servers = urls.iter().map(|url| scanned(COMPATIBLE, url, "shared"));
+            scan(&mut state, servers.collect());
+            state.select_model_with_provider(None, COMPATIBLE, "shared");
+            assert_eq!(state.active_scanned_url.is_some(), urls.len() == 1);
+
+            let preferences = state.to_preferences();
+            let _ = state.apply_core_event(CoreEvent::PreferencesLoaded { preferences });
+            let mut restarted = restart(&state, vec![hosted.clone()]);
+            let _ = restarted.apply_core_event(presets);
+            for state in [&state, &restarted] {
+                assert_eq!(state.active_provider_id, Some(ProviderId::UNRESOLVED));
+                assert!(state.active_request_provider_id().is_err());
+                assert!(state.quick_ask_request_provider_id().is_err());
+                let message = state.undecided_provider_message(state.active_provider_id);
+                assert!(message.is_some_and(|text| text.contains("Install")));
+            }
+
+            // Once the server has a card, the saved address leads to it.
+            let local = compatible_card(LOCAL_URL);
+            set_providers(&mut restarted, vec![hosted.clone(), local.clone()]);
+            if urls.len() == 1 {
+                assert_eq!(restarted.active_request_provider_id(), Ok(Some(local.id)));
+            } else {
+                assert!(restarted.active_request_provider_id().is_err());
+            }
+        }
     }
 }

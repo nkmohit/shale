@@ -2742,6 +2742,35 @@ impl ShaleRootView {
             .child(table)
     }
 
+    /// The button that makes the edited preset use exactly this provider card.
+    fn preset_instance_pill(
+        &self,
+        config: &ProviderConfig,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement + use<> {
+        let kind = config.kind;
+        let instance = PresetInstance::of(config);
+        let is_selected = self.preset_editor_provider == Some(kind)
+            && self
+                .preset_editor_instance
+                .as_ref()
+                .is_some_and(|chosen| chosen.matches(config));
+        Button::new(SharedString::from(format!(
+            "settings-preset-instance-{}",
+            config.id
+        )))
+        .outline()
+        .xsmall()
+        .selected(is_selected)
+        .label(config.display_name.clone())
+        .tooltip(config.effective_base_url().to_owned())
+        .on_click(cx.listener(move |this, _, _, cx| {
+            this.preset_editor_provider = Some(kind);
+            this.preset_editor_instance = Some(instance.clone());
+            cx.notify();
+        }))
+    }
+
     fn render_settings_presets(
         &self,
         window: &mut Window,
@@ -3040,58 +3069,41 @@ impl ShaleRootView {
                         cx.notify();
                     })),
             );
-        let custom_endpoints: Vec<&ProviderConfig> = self
-            .state
-            .providers
-            .iter()
-            .filter(|c| c.kind == ProviderKind::OpenAiCompatible && !c.base_url.trim().is_empty())
-            .collect();
-        for &prov in ProviderKind::ALL {
-            // Custom endpoints share one kind, so each gets its own pill below.
-            if prov == ProviderKind::OpenAiCompatible && !custom_endpoints.is_empty() {
+        for &kind in ProviderKind::ALL {
+            let cards: Vec<&ProviderConfig> = self
+                .state
+                .providers
+                .iter()
+                .filter(|c| c.kind == kind && c.has_endpoint())
+                .collect();
+            // Custom endpoints share nothing but the protocol, and cards of one kind can reach
+            // different services, so the preset has to say which one it means.
+            if cards.len() > 1 || (kind == ProviderKind::OpenAiCompatible && !cards.is_empty()) {
+                for config in cards {
+                    provider_row = provider_row.child(self.preset_instance_pill(config, cx));
+                }
                 continue;
             }
             // A recorded provider that was removed or moved is not selected, which shows that
             // it has to be chosen again.
-            let is_sel = self.preset_editor_provider == Some(prov)
-                && self.preset_editor_instance.as_ref().is_none_or(|recorded| {
-                    self.state.providers.iter().any(|c| recorded.matches(c))
-                });
+            let is_selected = self.preset_editor_provider == Some(kind)
+                && self
+                    .preset_editor_instance
+                    .as_ref()
+                    .is_none_or(|recorded| cards.iter().any(|c| recorded.matches(c)));
+            let instance = cards.first().map(|c| PresetInstance::of(c));
             provider_row = provider_row.child(
                 Button::new(SharedString::from(format!(
                     "settings-preset-provider-{}",
-                    prov.display_name()
-                )))
-                .outline()
-                .xsmall()
-                .selected(is_sel)
-                .label(prov.display_name())
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    this.preset_editor_provider = Some(prov);
-                    this.preset_editor_instance = None;
-                    cx.notify();
-                })),
-            );
-        }
-        for config in custom_endpoints {
-            let instance = PresetInstance::of(config);
-            let is_selected = self
-                .preset_editor_instance
-                .as_ref()
-                .is_some_and(|chosen| chosen.matches(config));
-            provider_row = provider_row.child(
-                Button::new(SharedString::from(format!(
-                    "settings-preset-instance-{}",
-                    config.id
+                    kind.display_name()
                 )))
                 .outline()
                 .xsmall()
                 .selected(is_selected)
-                .label(config.display_name.clone())
-                .tooltip(config.base_url.clone())
+                .label(kind.display_name())
                 .on_click(cx.listener(move |this, _, _, cx| {
-                    this.preset_editor_provider = Some(ProviderKind::OpenAiCompatible);
-                    this.preset_editor_instance = Some(instance.clone());
+                    this.preset_editor_provider = Some(kind);
+                    this.preset_editor_instance = instance.clone();
                     cx.notify();
                 })),
             );
