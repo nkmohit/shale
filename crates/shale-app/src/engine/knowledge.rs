@@ -534,6 +534,31 @@ pub(super) async fn handle_test_knowledge_embeddings(
     }
 }
 
+/// Lists file names for a notification: the first three, then how many more.
+pub(super) fn summarize_file_names(files: &[String]) -> String {
+    const NAMED_FILES: usize = 3;
+    let mut names = files[..files.len().min(NAMED_FILES)].join(", ");
+    if files.len() > NAMED_FILES {
+        names.push_str(&format!(" and {} more", files.len() - NAMED_FILES));
+    }
+    names
+}
+
+/// Tells the user which newly indexed files may contain wrong characters.
+fn notify_doubtful_files(state: &Arc<EngineState>, files: &[String]) {
+    if files.is_empty() {
+        return;
+    }
+    let names = summarize_file_names(files);
+    state.notify(
+        NotificationLevel::Warning,
+        "Check Indexed Text",
+        format!(
+            "Some characters may be wrong, because the text encoding was guessed or the text is damaged: {names}."
+        ),
+    );
+}
+
 /// What to do with a folder that was dropped or pasted into the chat.
 enum DroppedFolder {
     /// Home folder, drive root or similar: never offered for indexing.
@@ -861,6 +886,10 @@ async fn run_knowledge_index(job: KnowledgeIndexJob, kind: IndexRunKind) {
         }
     };
 
+    // Also after a stop: the next run skips these files as unchanged.
+    if let Ok(stats) = &result {
+        notify_doubtful_files(&state, &stats.doubtful_files);
+    }
     // A run that was stopped has no outcome to report, whatever it returned.
     if job.finish(result.as_ref().err()) {
         match result {

@@ -1,11 +1,11 @@
 use std::sync::Arc;
 
-use shale_core::{Attachment, CoreEvent, WindowId};
+use shale_core::{Attachment, CoreEvent, DecodeDoubt, DecodedText, NotificationLevel, WindowId};
 use tokio_util::sync::CancellationToken;
 
 use super::image_metadata::strip_image_metadata;
 use super::images::fit_image_attachment;
-use super::knowledge::propose_knowledge_folder;
+use super::knowledge::{propose_knowledge_folder, summarize_file_names};
 use super::*;
 
 pub(super) async fn handle_attach_files(
@@ -15,6 +15,7 @@ pub(super) async fn handle_attach_files(
 ) {
     // Counting a large folder can take a while, so files dropped with it go first.
     let mut folders = Vec::new();
+    let mut doubtful_files = Vec::new();
     for raw_path in paths {
         let trimmed = raw_path.trim().to_owned();
         if trimmed.is_empty() {
@@ -52,12 +53,16 @@ pub(super) async fn handle_attach_files(
 
         let ingest_path = trimmed.clone();
         match tokio::task::spawn_blocking(move || ingest_local_file(&ingest_path)).await {
-            Ok(Ok(attachment)) => {
+            Ok(Ok(IngestedFile { attachment, doubt })) => {
+                let name = attachment.name.clone();
                 state.emit(CoreEvent::ContextAttachmentReady {
                     window_id,
                     attachment,
                     source_url: None,
                 });
+                if let Some(doubt) = doubt {
+                    doubtful_files.push((name, doubt));
+                }
             }
             Ok(Err(err)) => {
                 let label = std::path::Path::new(&trimmed)
@@ -75,8 +80,55 @@ pub(super) async fn handle_attach_files(
         }
     }
 
+    notify_doubtful_attachments(state, window_id, doubtful_files);
     for folder in folders {
         propose_knowledge_folder(state, window_id, folder).await;
+    }
+}
+
+/// Tells the user which attached files may contain wrong characters.
+///
+/// The window shows only a few notifications at a time, so all files attached
+/// together share one.
+fn notify_doubtful_attachments(
+    state: &Arc<EngineState>,
+    window_id: WindowId,
+    files: Vec<(String, DecodeDoubt)>,
+) {
+    let message = match files.as_slice() {
+        [] => return,
+        [(name, doubt)] => format!("{name}: {doubt}."),
+        _ => {
+            let count = files.len();
+            let names: Vec<String> = files.into_iter().map(|(name, _)| name).collect();
+            format!(
+                "Some characters may be wrong in {count} files, because the text encoding was guessed or the text is damaged: {}.",
+                summarize_file_names(&names)
+            )
+        }
+    };
+    state.notify_window(
+        window_id,
+        NotificationLevel::Warning,
+        "Check Attached Text",
+        message,
+    );
+}
+
+/// A local file read into an attachment.
+#[derive(Debug)]
+pub(super) struct IngestedFile {
+    pub(super) attachment: Attachment,
+    /// Set when the text may not match the file, which the user has to be told.
+    pub(super) doubt: Option<DecodeDoubt>,
+}
+
+impl From<Attachment> for IngestedFile {
+    fn from(attachment: Attachment) -> Self {
+        Self {
+            attachment,
+            doubt: None,
+        }
     }
 }
 
@@ -85,7 +137,7 @@ pub(super) async fn handle_attach_files(
 /// The attachment keeps only the file's name. Its `path` stays empty because
 /// attachments are saved to SQLite, and the full path would record the OS
 /// username and folder layout there.
-pub(super) fn ingest_local_file(raw_path: &str) -> Result<Attachment, String> {
+pub(super) fn ingest_local_file(raw_path: &str) -> Result<IngestedFile, String> {
     use std::io::Read as _;
 
     let path = std::path::Path::new(raw_path);
@@ -151,7 +203,7 @@ pub(super) fn ingest_local_file(raw_path: &str) -> Result<Attachment, String> {
             &CancellationToken::new(),
         )
         .map_err(|reason| format!("image cannot be sent: {reason}"))?;
-        return Ok(attachment);
+        return Ok(attachment.into());
     }
 
     // 2. PDF documents via shale-store's pure-Rust text extractor
@@ -196,7 +248,8 @@ pub(super) fn ingest_local_file(raw_path: &str) -> Result<Attachment, String> {
             size_bytes,
             path: None,
             data_base64: Some(data_base64),
-        });
+        }
+        .into());
     }
 
     // 3. Text, code, Markdown, JSON, YAML, TOML, SQL, etc. (bounded at 512 KiB)
@@ -214,36 +267,28 @@ pub(super) fn ingest_local_file(raw_path: &str) -> Result<Attachment, String> {
         .read_to_end(&mut bytes)
         .map_err(|err| format!("unable to read file: {err}"))?;
 
-    let truncated = bytes.len() > max_text;
+    let mut truncated = bytes.len() > max_text;
     if truncated {
         bytes.truncate(max_text);
     }
 
-    if bytes.contains(&0) {
-        return Err("unsupported binary file (only text, code, Markdown, PDF, and PNG/JPEG/WebP/GIF images are supported)".into());
+    let DecodedText { mut text, doubt } = shale_core::decode_text_bytes(&bytes, truncated).map_err(|_| {
+        "unsupported binary file (only text, code, Markdown, PDF, and PNG/JPEG/WebP/GIF images are supported)".to_owned()
+    })?;
+
+    // UTF-16 and legacy encodings can grow when converted to UTF-8, so the
+    // provider-facing limit has to be applied to the decoded text as well.
+    if text.len() > max_text {
+        text.truncate(text.floor_char_boundary(max_text));
+        truncated = true;
     }
-
-    let mut text = if truncated {
-        match std::str::from_utf8(&bytes) {
-            Ok(s) => s.to_owned(),
-            Err(err) if err.error_len().is_none() => bytes
-                .get(..err.valid_up_to())
-                .and_then(|valid| std::str::from_utf8(valid).ok())
-                .map(str::to_owned)
-                .ok_or_else(|| "unsupported non-UTF-8 binary file".to_owned())?,
-            Err(_) => return Err("unsupported non-UTF-8 binary file".into()),
-        }
-    } else {
-        String::from_utf8(bytes).map_err(|_| "unsupported non-UTF-8 binary file".to_owned())?
-    };
-
     if truncated {
         text.push_str("\n\n[Truncated at 512 KiB limit]");
     }
 
     let size_bytes = text.len() as u64;
     let data_base64 = shale_core::encode_base64(text.as_bytes());
-    Ok(Attachment {
+    let attachment = Attachment {
         id: shale_core::AttachmentId::new(),
         name,
         mime_type: infer_text_mime_for_extension(&ext).to_owned(),
@@ -251,7 +296,8 @@ pub(super) fn ingest_local_file(raw_path: &str) -> Result<Attachment, String> {
         size_bytes,
         path: None,
         data_base64: Some(data_base64),
-    })
+    };
+    Ok(IngestedFile { attachment, doubt })
 }
 
 fn is_image_extension(ext: &str) -> bool {
@@ -357,7 +403,9 @@ mod tests {
         for (name, bytes) in files {
             let path = dir.path().join(name);
             std::fs::write(&path, bytes).unwrap();
-            let attachment = ingest_local_file(&path.to_string_lossy()).unwrap();
+            let attachment = ingest_local_file(&path.to_string_lossy())
+                .unwrap()
+                .attachment;
             assert_eq!(attachment.name, name);
             assert_eq!(attachment.path, None, "{name}");
         }

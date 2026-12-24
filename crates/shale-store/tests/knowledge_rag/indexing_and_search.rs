@@ -786,7 +786,6 @@ fn files_that_cannot_be_indexed_are_reported_with_reasons() {
     fs::write(root.join("big.md"), &oversized).unwrap();
     fs::write(root.join("blank.md"), " \n").unwrap();
     fs::write(root.join("data.txt"), b"\x00\x01\x02\xff").unwrap();
-    fs::write(root.join("latin1.txt"), b"caf\xe9\n").unwrap();
     fs::write(root.join("scan.pdf"), b"%PDF-1.4\nno text here\n%%EOF\n").unwrap();
     fs::write(root.join("zero.md"), "").unwrap();
 
@@ -805,7 +804,6 @@ fn files_that_cannot_be_indexed_are_reported_with_reasons() {
     let expected: Vec<(String, _)> = [
         ("big.md", KnowledgeSkipReason::TooLarge),
         ("data.txt", KnowledgeSkipReason::Binary),
-        ("latin1.txt", KnowledgeSkipReason::Binary),
         ("scan.pdf", KnowledgeSkipReason::ExtractFailed),
         ("blank.md", KnowledgeSkipReason::Empty),
         ("zero.md", KnowledgeSkipReason::Empty),
@@ -839,8 +837,59 @@ fn files_that_cannot_be_indexed_are_reported_with_reasons() {
         .index_report
         .clone()
         .unwrap();
-    assert_eq!(report.failed_count, 7);
+    assert_eq!(report.failed_count, 6);
     assert_eq!(report.online_only_count, 0);
     assert!(!report.truncated);
     assert_eq!(report.skipped_files, second.skipped_files);
+}
+
+#[test]
+fn utf16_bom_and_legacy_encoded_files_are_indexed_as_clean_text() {
+    let dir = tempdir().unwrap();
+    let root = dir.path();
+    let text = "# Turbine manual\nCalibrate the turbine “quoted” valve.\n";
+    let utf16 = |bom: [u8; 2], to_bytes: fn(u16) -> [u8; 2]| -> Vec<u8> {
+        bom.into_iter()
+            .chain(text.encode_utf16().flat_map(to_bytes))
+            .collect()
+    };
+    let fixtures = [
+        ("utf16le.txt", utf16([0xFF, 0xFE], u16::to_le_bytes)),
+        ("utf16be.txt", utf16([0xFE, 0xFF], u16::to_be_bytes)),
+        ("utf8bom.md", [b"\xEF\xBB\xBF", text.as_bytes()].concat()),
+        (
+            "windows1252.md",
+            b"# Turbine manual\nCalibrate the turbine \x93quoted\x94 valve.\n".to_vec(),
+        ),
+    ];
+    for (name, bytes) in &fixtures {
+        fs::write(root.join(name), bytes).unwrap();
+    }
+    // Neither the NUL pattern nor a leading byte-order mark makes these text.
+    fs::write(root.join("binary.txt"), b"turbine\0\x01\x02\xFFvalve").unwrap();
+    fs::write(root.join("marked_binary.txt"), b"\xFF\xFE\x01\0\0\0\x02\0").unwrap();
+
+    let store = mem_store();
+    let folder = store.add_knowledge_folder("Manuals", root).unwrap();
+    let stats = store.index_knowledge_folder(&folder.id).unwrap();
+    assert_eq!(stats.files_indexed, fixtures.len());
+    assert_eq!(stats.files_skipped, 2);
+    // Only the legacy encoding is a guess; the others are announced by a mark.
+    assert_eq!(stats.doubtful_files, ["windows1252.md"]);
+
+    let hits = store
+        .query_knowledge(None, "calibrate turbine valve", 10)
+        .unwrap();
+    for (name, _) in &fixtures {
+        let passage = hits
+            .passages
+            .iter()
+            .find(|p| p.relative_path == *name)
+            .unwrap_or_else(|| panic!("no passage for {name}: {:?}", hits.passages));
+        assert!(
+            passage.excerpt.starts_with("# Turbine manual") && passage.excerpt.contains("“quoted”"),
+            "{name}: {:?}",
+            passage.excerpt
+        );
+    }
 }

@@ -1602,7 +1602,7 @@ fn ingest_local_file_types_images_by_content_and_shrinks_oversized_ones() {
     let ingest = |name: &str, bytes: &[u8]| {
         let path = dir.path().join(name);
         std::fs::write(&path, bytes).expect("write image");
-        ingest_local_file(&path.to_string_lossy())
+        ingest_local_file(&path.to_string_lossy()).map(|file| file.attachment)
     };
 
     let mut webp = Vec::new();
