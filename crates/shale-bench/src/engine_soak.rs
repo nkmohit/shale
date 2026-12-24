@@ -147,6 +147,7 @@ pub struct EngineRegistryCounts {
     pub provider_resolutions: usize,
     pub http_clients: usize,
     pub active_arenas: usize,
+    pub active_compactions: usize,
     pub background_tasks: usize,
     pub cost_summaries: usize,
     pub alive_tasks: usize,
@@ -166,6 +167,7 @@ impl From<EngineRegistrySnapshot> for EngineRegistryCounts {
             provider_resolutions,
             http_clients,
             active_arenas,
+            active_compactions,
             background_tasks,
             cost_summaries,
             alive_tasks,
@@ -181,6 +183,7 @@ impl From<EngineRegistrySnapshot> for EngineRegistryCounts {
             provider_resolutions,
             http_clients,
             active_arenas,
+            active_compactions,
             background_tasks,
             cost_summaries,
             alive_tasks,
@@ -192,12 +195,13 @@ impl EngineRegistryCounts {
     /// Every counted registry with its ceiling between cycles. `alive_tasks` is gated on
     /// growth instead, because its resting value depends on idle connections.
     #[must_use]
-    pub const fn with_limits(&self) -> [(&'static str, usize, usize); 12] {
+    pub const fn with_limits(&self) -> [(&'static str, usize, usize); 13] {
         [
             ("active streams", self.active_streams, 0),
             ("command lanes", self.command_lanes, 0),
             ("provider resolutions", self.provider_resolutions, 0),
             ("active arenas", self.active_arenas, 0),
+            ("active compactions", self.active_compactions, 0),
             ("background tasks", self.background_tasks, 0),
             (
                 "terminal snapshots",
@@ -919,11 +923,12 @@ mod tests {
         assert_eq!(at_cap.first_violation(), None);
 
         type Leak = fn(&mut EngineRegistryCounts);
-        let leaks: [(&str, Leak); 12] = [
+        let leaks: [(&str, Leak); 13] = [
             ("active streams", |c| c.active_streams += 1),
             ("command lanes", |c| c.command_lanes += 1),
             ("provider resolutions", |c| c.provider_resolutions += 1),
             ("active arenas", |c| c.active_arenas += 1),
+            ("active compactions", |c| c.active_compactions += 1),
             ("background tasks", |c| c.background_tasks += 1),
             ("terminal snapshots", |c| c.terminal_snapshots += 1),
             ("cached trees", |c| c.cached_trees += 1),
