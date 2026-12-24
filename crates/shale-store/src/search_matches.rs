@@ -28,6 +28,9 @@ const PIECE_BYTES: usize = 4 * CONTEXT_BYTES;
 /// Maximum number of pieces of one message to try, first at likely places and then
 /// from the start. This bounds the cost of a result, whatever the message length.
 const MAX_PIECES: usize = 8;
+/// Number of words of a term that are compared to find a likely place. This bounds the
+/// cost for a long phrase in a text that repeats its words.
+const MAX_COMPARED_WORDS: usize = 16;
 /// Upper limit for the overlap of pieces, which otherwise grows with the query.
 const MAX_OVERLAP_BYTES: usize = 16 * 1024;
 
@@ -39,8 +42,8 @@ pub(crate) struct MatchFinder {
     terms: Vec<String>,
     /// Pieces overlap by this much, so a phrase is whole in at least one of them.
     overlap: usize,
-    /// How words that can match begin. Only long messages need it.
-    word_starts: OnceCell<Vec<String>>,
+    /// For each term, how each of its words begins in the text. Only long messages need it.
+    word_starts: OnceCell<Vec<Vec<String>>>,
 }
 
 impl MatchFinder {
@@ -79,7 +82,7 @@ impl MatchFinder {
 
     fn find_in_long(&self, content: &str) -> StoreResult<Vec<Range<usize>>> {
         let word_starts = self.word_starts()?;
-        let likely = |from| find_word_start(content, from, word_starts);
+        let likely = |from| find_likely_match(content, from, word_starts);
         let next = |from| (from < content.len()).then_some(from);
         let mut ranges = self.first_matching_piece(content, likely)?;
         if ranges.is_empty() {
@@ -150,9 +153,10 @@ impl MatchFinder {
             .collect())
     }
 
-    /// Returns, for each term, how its longest word begins in every form that has the
-    /// same stem.
-    fn word_starts(&self) -> StoreResult<&[String]> {
+    /// Returns, for each term, how each of its words begins in every form that has the
+    /// same stem. A character of a script without spaces is a word of its own here, as
+    /// in the index.
+    fn word_starts(&self) -> StoreResult<&[Vec<String>]> {
         if let Some(starts) = self.word_starts.get() {
             return Ok(starts);
         }
@@ -161,33 +165,71 @@ impl MatchFinder {
             let tx = self.index.unchecked_transaction()?;
             tx.prepare_cached("INSERT INTO pieces(content) VALUES (?1)")?
                 .execute(params![term])?;
-            let stem: Option<String> = tx
-                .prepare_cached("SELECT term FROM piece_terms ORDER BY length(term) DESC LIMIT 1")?
-                .query_row([], |row| row.get(0))
-                .optional()?;
-            starts.extend(stem.map(|stem| common_word_start(&stem).to_owned()));
+            let words = tx
+                .prepare_cached("SELECT term FROM piece_terms ORDER BY offset")?
+                .query_map([], |row| {
+                    Ok(common_word_start(row.get_ref(0)?.as_str()?).to_owned())
+                })?
+                .take(MAX_COMPARED_WORDS)
+                .collect::<Result<Vec<_>, _>>()?;
+            if !words.is_empty() {
+                starts.push(words);
+            }
         }
         Ok(self.word_starts.get_or_init(|| starts))
     }
 }
 
-/// Returns the part of a Porter stem that every word with this stem begins with. The
-/// stemmer only shortens words, except that it can end a stem in a letter which the
-/// word does not have: `studies` is `studi`, but so is `study`, and `rating` is `rate`.
+/// Returns the part of a Porter stem that every word with this stem begins with, if
+/// `y` is accepted for `i` (see [`strip_word_start`]). The stemmer only shortens words,
+/// except that it can end a stem in a letter which the word does not have: `rating` is
+/// `rate`, and `sensibility` is `sensibl` like `sensible`.
 fn common_word_start(stem: &str) -> &str {
-    let start = if stem.ends_with("bl") {
-        // `sensibility` and `sensible` are `sensibl`.
-        stem.strip_suffix('l')
-    } else {
-        stem.strip_suffix(['i', 'e'])
-    };
-    start.filter(|start| !start.is_empty()).unwrap_or(stem)
+    if stem.ends_with("bl") {
+        return &stem[..stem.len() - 1];
+    }
+    match stem.strip_suffix('e') {
+        // An `e` is only added after a syllable, so the one of `the` is in the text.
+        Some(start) if start.contains(['a', 'e', 'i', 'o', 'u', 'y']) => start,
+        _ => stem,
+    }
 }
 
-/// Returns the first position at or after `from` where a word begins with one of
-/// `starts`. Outside ASCII a match can also begin inside a run of letters, because the
+/// Returns the first position at or after `from` where the text looks like one of
+/// `terms`, each given as the beginnings of its words.
+fn find_likely_match(content: &str, from: usize, terms: &[Vec<String>]) -> Option<usize> {
+    let mut first: Option<usize> = None;
+    let mut spaced_terms = Vec::new();
+    for words in terms {
+        match words.first().and_then(|word| word.chars().next()) {
+            // These characters have only one form, so the text can be searched for the
+            // first one. That is much faster than looking at every character.
+            Some(c) if is_unspaced_script(c) => {
+                let position = content[from..]
+                    .match_indices(c)
+                    .map(|(offset, _)| from + offset)
+                    .take_while(|position| first.is_none_or(|first| *position < first))
+                    .find(|position| looks_like_term(content, *position, words));
+                first = position.or(first);
+            }
+            _ => spaced_terms.push(words.as_slice()),
+        }
+    }
+    if spaced_terms.is_empty() {
+        return first;
+    }
+    let position = find_word_start(content, from, |position| {
+        spaced_terms
+            .iter()
+            .any(|words| looks_like_term(content, position, words))
+    });
+    first.into_iter().chain(position).min()
+}
+
+/// Returns the first position at or after `from` where a word can begin and which
+/// `is_wanted` accepts. Outside ASCII that is also inside a run of letters, because the
 /// index splits words at vowel signs.
-fn find_word_start(content: &str, from: usize, starts: &[String]) -> Option<usize> {
+fn find_word_start(content: &str, from: usize, is_wanted: impl Fn(usize) -> bool) -> Option<usize> {
     let mut in_ascii_word = content[..from]
         .chars()
         .next_back()
@@ -196,9 +238,7 @@ fn find_word_start(content: &str, from: usize, starts: &[String]) -> Option<usiz
         let is_ascii_word = c.is_ascii_alphanumeric();
         if (is_ascii_word || !c.is_ascii())
             && !(is_ascii_word && in_ascii_word)
-            && starts
-                .iter()
-                .any(|start| begins_with(&content[from + offset..], start))
+            && is_wanted(from + offset)
         {
             return Some(from + offset);
         }
@@ -207,18 +247,82 @@ fn find_word_start(content: &str, from: usize, starts: &[String]) -> Option<usiz
     None
 }
 
-/// Whether `text` begins with `folded`, a lowercase word without accents. Any accented
-/// Latin letter is accepted for a plain one: a wrong guess only costs time.
-fn begins_with(text: &str, folded: &str) -> bool {
-    let mut letters = text.chars().filter(|c| !matches!(c, '\u{300}'..='\u{36f}'));
-    folded.chars().all(|expected| {
-        letters.next().is_some_and(|c| {
-            c == expected
-                || c.to_lowercase().next() == Some(expected)
-                || (expected.is_ascii_alphabetic()
-                    && matches!(c, '\u{c0}'..='\u{24f}' | '\u{1e00}'..='\u{1eff}'))
-        })
-    })
+/// Whether words that begin like `words` follow each other from `position` on. All
+/// words are compared, because one alone can be very common, above all if it is a single
+/// Chinese character. In doubt the answer is yes: a wrong guess only costs time.
+fn looks_like_term(content: &str, position: usize, words: &[String]) -> bool {
+    let mut rest = &content[position..];
+    for (index, word) in words.iter().enumerate() {
+        loop {
+            if let Some(after) = strip_word_start(rest, word) {
+                rest = after;
+                break;
+            }
+            // Only what the index skips may stand between two words.
+            let Some(c) = rest.chars().next() else {
+                return false;
+            };
+            if index == 0 || !can_separate_words(content, content.len() - rest.len(), c) {
+                return false;
+            }
+            rest = &rest[c.len_utf8()..];
+        }
+    }
+    true
+}
+
+/// Returns the text after a word that begins with `start`, a lowercase word beginning
+/// without accents, or `None` if `text` does not begin with such a word. Any accented
+/// Latin letter is accepted for a plain one, and `y` for `i`: `study` is `studi`.
+fn strip_word_start<'a>(text: &'a str, start: &str) -> Option<&'a str> {
+    let mut letters = text
+        .char_indices()
+        .filter(|(_, c)| !is_combining_accent(*c));
+    let mut end = 0;
+    let mut ends_unspaced = false;
+    for expected in start.chars() {
+        let (offset, c) = letters.next()?;
+        let lowercase = match c.to_lowercase().next() {
+            // The index has only one form of the Greek sigma.
+            Some('ς') => 'σ',
+            Some(lowercase) => lowercase,
+            None => c,
+        };
+        let is_same = c == expected
+            || lowercase == expected
+            || (expected == 'i' && lowercase == 'y')
+            || (expected.is_ascii_alphabetic() && is_accented_latin(c));
+        if !is_same {
+            return None;
+        }
+        end = offset + c.len_utf8();
+        ends_unspaced = is_unspaced_script(c);
+    }
+    let rest = &text[end..];
+    if ends_unspaced {
+        return Some(rest);
+    }
+    // The stemmer only removes Latin endings.
+    Some(rest.trim_start_matches(|c: char| {
+        c.is_ascii_alphanumeric() || is_accented_latin(c) || is_combining_accent(c)
+    }))
+}
+
+fn is_accented_latin(c: char) -> bool {
+    matches!(c, '\u{c0}'..='\u{24f}' | '\u{1e00}'..='\u{1eff}')
+}
+
+fn is_combining_accent(c: char) -> bool {
+    matches!(c, '\u{300}'..='\u{36f}')
+}
+
+/// Whether the index can skip `c`, which is at `position`, between two words. Besides
+/// spaces and punctuation these are vowel signs, which Rust counts as alphanumeric.
+/// They continue a grapheme, except for some in Myanmar.
+fn can_separate_words(content: &str, position: usize, c: char) -> bool {
+    !c.is_alphanumeric()
+        || matches!(c, '\u{102b}'..='\u{103e}' | '\u{1056}'..='\u{109d}')
+        || !is_grapheme_boundary(content, position)
 }
 
 /// Whether the index never joins `c` with other characters into a word. Not complete: characters that
@@ -256,23 +360,24 @@ fn cut_after(content: &str, position: usize) -> usize {
     }
 }
 
+fn is_grapheme_boundary(content: &str, position: usize) -> bool {
+    // The whole text is given, so the cursor never asks for more of it.
+    GraphemeCursor::new(position, content.len(), true)
+        .is_boundary(content, 0)
+        .unwrap_or(true)
+}
+
 /// Widens each range to grapheme boundaries. The tokenizer ends a word before a
 /// trailing vowel sign, as in Hindi or Thai, which must not be drawn on its own.
 fn widen_to_graphemes(content: &str, ranges: Vec<Range<usize>>) -> Vec<Range<usize>> {
-    let is_boundary = |position| {
-        // The whole text is given, so the cursor never asks for more of it.
-        GraphemeCursor::new(position, content.len(), true)
-            .is_boundary(content, 0)
-            .unwrap_or(true)
-    };
     let mut widened: Vec<Range<usize>> = Vec::with_capacity(ranges.len());
     for range in ranges {
         let mut start = range.start;
-        while !is_boundary(start) {
+        while !is_grapheme_boundary(content, start) {
             start = content.floor_char_boundary(start - 1);
         }
         let mut end = range.end;
-        while !is_boundary(end) {
+        while !is_grapheme_boundary(content, end) {
             end = content.ceil_char_boundary(end + 1);
         }
         match widened.last_mut() {
@@ -351,6 +456,83 @@ mod tests {
         let finder = MatchFinder::new(&quoted_terms("rate")).unwrap();
         let ranges = finder.first_matching_piece(&content, Some).unwrap();
         assert_eq!(&content[ranges[0].clone()], "rates");
+    }
+
+    /// The filler has every word or character of the query, but never in a row, so a
+    /// guess by a part of the query would use up all pieces before the match.
+    #[test]
+    fn long_text_that_repeats_parts_of_the_query_is_matched_anywhere() {
+        for (filler, word, query) in [
+            ("这是一个不同的例子，导致结果改变。", "一致", "一致"),
+            ("根本没有出版过，本来是旧的。", "版本", "版本"),
+            ("根本没有出版过，本来是旧的。", "版\n本", "版本"),
+            ("この方法を使うと、いい結果になります。", "使い方", "使い方"),
+            (
+                "データをベースにした表です。",
+                "データベース",
+                "データベース",
+            ),
+            ("ประเทศไทยมีภูเขา การศึกษาและทะเลสวยงาม ", "ภาษา", "ภาษา"),
+            ("วันนี้อากาศดี นกน้อยกินน้ำ ", "วันที่", "วันที่"),
+            ("မြန်မာ စပါး နှင့် အပင် စိုက်သည် ", "စာအုပ်", "စာအုပ်"),
+            ("한 사람이 국가에서 말하는 글자입니다. ", "한국말", "한국말"),
+            (
+                "我们用 Rust 写程序，也编辑文章 in English。",
+                "用Rust编程",
+                "用Rust编程",
+            ),
+            (
+                "我们用 Rust 写程序，也编辑文章 in English。",
+                "Rust 编程",
+                "rust编程",
+            ),
+            ("The word 一 is one, and 导致 means cause. ", "一致", "一致"),
+            ("ο λόγου και το λόγο, ", "λόγος", "λόγος"),
+            ("ο λόγου και το λόγο, ", "ΛΌΓΟΣ", "λόγος"),
+            (
+                "in the case that this goes into that, ",
+                "in this",
+                "\"in this\"",
+            ),
+            (
+                "in the case that this goes on at one, ",
+                "on the",
+                "\"on the\"",
+            ),
+        ] {
+            // Much more than the pieces from the start can cover.
+            let filler = filler.repeat(60_000 / filler.len() + 1);
+            assert_eq!(matched(&filler, query), [""; 0], "filler of {query:?}");
+            for (before, after) in [("", &*filler), (&*filler, &*filler), (&*filler, "")] {
+                let content = format!("{before} {word} {after}");
+                let ranges = MatchFinder::new(&quoted_terms(query))
+                    .unwrap()
+                    .find(&content)
+                    .unwrap();
+                let start = before.len() + 1;
+                let expected = start..start + word.len();
+                assert_eq!(
+                    ranges,
+                    std::slice::from_ref(&expected),
+                    "query {query:?} in {} bytes",
+                    content.len()
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn the_likely_place_is_the_first_one_of_any_term() {
+        let content = "一个 rust 版本 导致 一致 Rust";
+        let place = |query: &str| {
+            let finder = MatchFinder::new(&quoted_terms(query)).unwrap();
+            find_likely_match(content, 0, finder.word_starts().unwrap())
+        };
+        assert_eq!(place("一致 版本"), content.find("版本"));
+        assert_eq!(place("版本 一致"), content.find("版本"));
+        assert_eq!(place("一致 rust"), content.find("rust"));
+        assert_eq!(place("missing 一致"), content.find("一致"));
+        assert_eq!(place("个版 missing"), None);
     }
 
     #[test]

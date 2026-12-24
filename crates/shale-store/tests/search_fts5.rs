@@ -309,9 +309,13 @@ fn fts5_search_stays_fast_when_long_messages_match_often() {
     // In unspaced scripts, a query of one character matches all over a text.
     let chinese = "我们的项目的日志里的错误".repeat(1_000);
     messages.extend((0..50).map(|_| Message::user(conv.id, None, chinese.as_str())));
+    // A word at the very end, whose characters are all over the text.
+    let late_word = format!("{}一致", "这是一个不同的例子，导致结果改变。".repeat(600));
+    messages.extend((0..50).map(|_| Message::user(conv.id, None, late_word.as_str())));
     store.insert_messages(&messages).unwrap();
 
     for (query, expected_hits) in [
+        ("一致", 50),
         ("error", 50),
         ("connections", 3),
         ("xylophones", 1),
