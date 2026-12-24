@@ -1097,7 +1097,7 @@ impl ShaleRootView {
                     return;
                 }
             }
-            ApprovalKeyGuard::update(cx, ApprovalKeyGuard::enter_ran_palette_entry);
+            ApprovalKeyGuard::update(cx, ApprovalKeyGuard::ignore_enter_until_release);
             self.run_palette_action(entry.action.clone(), window, cx);
         }
     }
