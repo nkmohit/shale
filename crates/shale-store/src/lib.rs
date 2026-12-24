@@ -20,6 +20,7 @@ pub mod import_chatgpt;
 pub mod importers;
 pub mod integrity;
 pub mod knowledge;
+pub mod maintenance;
 pub mod migrations;
 pub mod pdf;
 mod profile;
@@ -66,6 +67,7 @@ pub use knowledge::{
     format_external_resource, normalize_f32_vector, preview_knowledge_folder, quantize_embedding,
     read_pdf_text, resolve_knowledge_root,
 };
+pub use maintenance::{CompactionOutcome, MaintenanceReport, RemainingData, StorageMaintenance};
 pub use relocate::{
     DefaultDatabase, DefaultDatabaseStatus, PreparedDatabase, is_windows_network_path,
     prepare_default_database, record_former_location_check,

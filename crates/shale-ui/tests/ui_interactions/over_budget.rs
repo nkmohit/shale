@@ -422,7 +422,7 @@ fn quick_ask_holds_ask_and_open_in_chat_until_confirmed(cx: &mut TestAppContext)
         assert!(
             emitted
                 .iter()
-                .any(|c| matches!(c, AppCommand::CreateConversation { .. })),
+                .any(|c| matches!(c, AppCommand::StartConversation { .. })),
             "unexpected commands: {emitted:?}"
         );
         assert!(!view.read(cx).state().pending_sends.is_empty());

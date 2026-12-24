@@ -132,7 +132,9 @@ impl KeyedLaneMap {
                     let Ok(mut queues) = lanes.queues.lock() else {
                         break;
                     };
-                    if shutdown.is_cancelled() {
+                    // Conversation lanes run to their end within the shutdown time
+                    // limit, because a waiting task can hold a message the user sent.
+                    if shutdown.is_cancelled() && !matches!(key, LaneKey::Conversation(_)) {
                         queues.remove(&key);
                         break;
                     }

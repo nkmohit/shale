@@ -840,8 +840,9 @@ mod tests {
     #[test]
     fn every_table_is_copied_or_known_to_be_derived() {
         // Written by SQLite and the migrations, or rebuilt from copied rows.
-        const DERIVED: [&str; 4] = [
+        const DERIVED: [&str; 5] = [
             "sqlite_",
+            "fts_purge_queue",
             "schema_migrations",
             "messages_fts",
             "knowledge_chunks_fts",

@@ -340,28 +340,16 @@ async fn concurrent_create_conversation_correlates_request_ids_across_windows_in
             vec![w1_ev_a.clone(), w1_ev_b.clone()]
         };
 
-        let mut flushes_a = Vec::new();
-        let mut flushes_b = Vec::new();
+        // The engine has both messages already, so the windows only drop their copies.
         for ev in ordered {
-            if let Some(d) = ui_a.apply_core_event(ev.clone()).flush_pending_send {
-                flushes_a.push(d);
-            }
-            if let Some(d) = ui_b.apply_core_event(ev).flush_pending_send {
-                flushes_b.push(d);
-            }
+            ui_a.apply_core_event(ev.clone());
+            ui_b.apply_core_event(ev);
         }
 
-        assert_eq!(flushes_a.len(), 1);
-        assert_eq!(flushes_a[0].conversation_id, conv_a_id);
-        assert_eq!(flushes_a[0].parent_id, None);
-        assert_eq!(flushes_a[0].pending.content, "Prompt A");
-        assert_eq!(flushes_a[0].pending.attachments, vec![att_a.clone()]);
-
-        assert_eq!(flushes_b.len(), 1);
-        assert_eq!(flushes_b[0].conversation_id, conv_b_id);
-        assert_eq!(flushes_b[0].parent_id, None);
-        assert_eq!(flushes_b[0].pending.content, "Prompt B");
-        assert_eq!(flushes_b[0].pending.attachments, vec![att_b.clone()]);
+        assert!(ui_a.pending_sends.is_empty());
+        assert_eq!(ui_a.active_conversation_id(), Some(conv_a_id));
+        assert!(ui_b.pending_sends.is_empty());
+        assert_eq!(ui_b.active_conversation_id(), Some(conv_b_id));
     }
 
     drop(win1_rx);
@@ -442,7 +430,6 @@ async fn failed_create_conversation_emits_correlated_failure_and_unrelated_load_
     .await;
 
     let fail_effect = ui.apply_core_event(failure_event);
-    assert!(fail_effect.flush_pending_send.is_none());
     assert_eq!(fail_effect.restore_failed_send, Some(req_fail));
     assert_eq!(ui.failed_sends.len(), 1);
     assert_eq!(ui.failed_sends[0].content, "Draft surviving failed create");
@@ -465,8 +452,7 @@ async fn failed_create_conversation_emits_correlated_failure_and_unrelated_load_
     .await;
 
     ui.pending_conversation_id = Some(existing_id);
-    let load_effect = ui.apply_core_event(loaded_event);
-    assert!(load_effect.flush_pending_send.is_none());
+    ui.apply_core_event(loaded_event);
     assert_eq!(ui.active_conversation_id(), Some(existing_id));
 
     handle
@@ -485,8 +471,7 @@ async fn failed_create_conversation_emits_correlated_failure_and_unrelated_load_
     })
     .await;
 
-    let other_effect = ui.apply_core_event(other_created);
-    assert!(other_effect.flush_pending_send.is_none());
+    ui.apply_core_event(other_created);
     assert_eq!(ui.active_conversation_id(), Some(existing_id));
     assert!(ui.composer_attachments.is_empty());
     assert_eq!(ui.failed_sends[0].attachments, vec![att]);

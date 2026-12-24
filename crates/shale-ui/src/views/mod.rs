@@ -87,8 +87,8 @@ use crate::bench_probe::{
 use crate::state::{
     AppMode, CommandCallback, FrameTimingTracker, InChatFindField, InChatFindMatch, McpBlankValue,
     McpSecretsForm, MentionEntry, ModelPickerOption, ModelPickerTarget, ModelSelection, PaidAction,
-    PendingSend, PendingSendDispatch, ProviderPreset, QuickAskPaidAction, SendMode, SettingsTab,
-    ShaleUiState, SidebarFocusTarget, SlashMenuItem, join_drafts,
+    PendingSend, ProviderPreset, QuickAskPaidAction, SendMode, SettingsTab, ShaleUiState,
+    SidebarFocusTarget, SlashMenuItem, join_drafts,
 };
 use crate::status::AnnouncedAction;
 use crate::theme::{
@@ -1313,7 +1313,6 @@ impl ShaleRootView {
         if let Some(conversation_id) = effect.reload_conversation {
             self.emit_command(AppCommand::SelectConversation { conversation_id });
         }
-        // Before the queued message below, so its turn uses these folders.
         if let Some((conversation_id, overrides)) = effect.persist_knowledge_overrides {
             for (folder_id, enabled) in overrides {
                 self.emit_command(AppCommand::SetConversationKnowledgeFolder {
@@ -1322,24 +1321,6 @@ impl ShaleRootView {
                     enabled: Some(enabled),
                 });
             }
-        }
-        if let Some(PendingSendDispatch {
-            conversation_id,
-            parent_id,
-            pending,
-        }) = effect.flush_pending_send
-        {
-            self.emit_command(AppCommand::SendMessage {
-                conversation_id,
-                parent_id,
-                content: pending.content,
-                attachments: pending.attachments,
-                provider_id: pending.provider_id,
-                provider: pending.provider,
-                model_id: pending.model_id,
-                params: pending.params,
-                use_knowledge: pending.use_knowledge,
-            });
         }
         if effect.repeat_global_search {
             let cmd = self.state.repeat_global_search(50);
@@ -5197,11 +5178,25 @@ impl ShaleRootView {
         self.state.quick_ask.clear_answer();
 
         if response.trim().is_empty() {
-            // Queue pending send so the engine creates a persisted conversation and immediately streams a reply
+            // The engine creates a persisted conversation and immediately streams a reply.
             let request_id = self.state.begin_create_conversation();
             let title: String = prompt.chars().take(48).collect();
             self.state.pending_sends.push(PendingSend {
                 request_id,
+                content: prompt.clone(),
+                attachments: Vec::new(),
+                provider_id,
+                provider,
+                model_id: model_id.clone(),
+                params: self.state.model_params.clone(),
+                use_knowledge: false,
+                knowledge_overrides: self.state.draft_knowledge_overrides.clone(),
+            });
+            self.emit_command(AppCommand::StartConversation {
+                request_id: Some(request_id),
+                conversation_id: ConversationId::new(),
+                title: Some(title),
+                preset_id: self.state.active_preset_id,
                 content: prompt,
                 attachments: Vec::new(),
                 provider_id,
@@ -5210,12 +5205,6 @@ impl ShaleRootView {
                 params: self.state.model_params.clone(),
                 use_knowledge: false,
                 knowledge_overrides: self.state.draft_knowledge_overrides.clone(),
-            });
-            self.emit_command(AppCommand::CreateConversation {
-                title: Some(title),
-                folder_id: None,
-                preset_id: self.state.active_preset_id,
-                request_id: Some(request_id),
             });
         } else {
             self.emit_promote_to_chat(prompt, response, provider, model_id, usage, latency);
@@ -7117,9 +7106,9 @@ impl ShaleRootView {
             return;
         }
 
-        // #26: Never invent an unpersisted phantom ConversationId when active_tree is None.
-        // Emit CreateConversation with a correlation token first and flush the queued SendMessage
-        // only when the matching ConversationCreated arrives.
+        // #26: Never send to a conversation that was not created when active_tree is None.
+        // StartConversation creates it and sends the message in one step, so the message is not
+        // held here, where quitting would lose it.
         if let Some(tree) = &self.state.active_tree {
             let conv_id = tree.conversation().id;
             self.emit_command(AppCommand::SendMessage {
@@ -7144,6 +7133,20 @@ impl ShaleRootView {
             };
             self.state.pending_sends.push(PendingSend {
                 request_id,
+                content: content.clone(),
+                attachments: attachments.clone(),
+                provider_id: model.provider_id,
+                provider: model.provider,
+                model_id: model.model_id.clone(),
+                params: self.state.model_params.clone(),
+                use_knowledge,
+                knowledge_overrides: self.state.draft_knowledge_overrides.clone(),
+            });
+            self.emit_command(AppCommand::StartConversation {
+                request_id: Some(request_id),
+                conversation_id: ConversationId::new(),
+                title,
+                preset_id: self.state.active_preset_id,
                 content,
                 attachments,
                 provider_id: model.provider_id,
@@ -7152,12 +7155,6 @@ impl ShaleRootView {
                 params: self.state.model_params.clone(),
                 use_knowledge,
                 knowledge_overrides: self.state.draft_knowledge_overrides.clone(),
-            });
-            self.emit_command(AppCommand::CreateConversation {
-                title,
-                folder_id: None,
-                preset_id: self.state.active_preset_id,
-                request_id: Some(request_id),
             });
         }
         cx.notify();
