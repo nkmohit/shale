@@ -454,9 +454,9 @@ impl ShaleRootView {
     ) -> impl IntoElement {
         let p = ShalePalette::from_app(cx);
         let mono = cx.theme().mono_font_family.clone();
-        let text_value = self.composer_input.read(cx).value();
+        let text_value = self.composer_turn.draft.clone();
         let has_text = !text_value.trim().is_empty();
-        let next_turn = self.state.next_turn_estimate(text_value.as_ref());
+        let next_turn = self.composer_turn.estimate.clone();
         let tok_est = next_turn.draft_readout_tokens;
         let next_budget = next_turn.budget;
         let next_turn_cost = self

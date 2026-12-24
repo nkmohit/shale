@@ -931,6 +931,12 @@ impl FrameTimingTracker {
         }
     }
 
+    /// Forgets the previous frame but keeps the samples, so that the time without frames
+    /// that follows is not measured as one slow frame.
+    pub fn pause(&mut self) {
+        self.last_frame_at = None;
+    }
+
     /// Clears all buffered frame samples and resets timing state.
     pub fn reset(&mut self) {
         self.len = 0;
@@ -1695,6 +1701,8 @@ struct MessageTextEntry {
     dirty: bool,
     /// Counts for `content`, computed when first requested and dropped when it changes.
     counts: Option<MessageTextCounts>,
+    /// Artifacts in `content`, extracted when first requested and dropped when it changes.
+    artifacts: Option<Arc<[ArtifactRevision]>>,
 }
 
 /// Word and estimated token counts of one message body, shown in its hover badge.
@@ -1712,6 +1720,7 @@ struct MessageTextCache {
     order: VecDeque<MessageId>,
     allocations: u64,
     count_scans: u64,
+    artifact_scans: u64,
 }
 
 impl MessageTextCache {
@@ -1756,6 +1765,7 @@ impl MessageTextCache {
             entry.content_ptr = ptr;
             entry.dirty = false;
             entry.counts = None;
+            entry.artifacts = None;
             self.allocations = self.allocations.saturating_add(1);
             return Arc::clone(&entry.content);
         }
@@ -1776,6 +1786,7 @@ impl MessageTextCache {
                 content_ptr: ptr,
                 dirty: false,
                 counts: None,
+                artifacts: None,
             },
         );
         self.order.push_back(msg_id);
@@ -1804,6 +1815,29 @@ impl MessageTextCache {
             entry.counts = Some(counts);
         }
         counts
+    }
+
+    fn artifacts(
+        &mut self,
+        conv_id: Option<ConversationId>,
+        message: &Message,
+    ) -> Arc<[ArtifactRevision]> {
+        // Refreshes the entry first, which drops artifacts of outdated text.
+        self.get_or_insert(conv_id, message.id, &message.content);
+        let cached = self
+            .entries
+            .get(&message.id)
+            .and_then(|entry| entry.artifacts.clone());
+        if let Some(artifacts) = cached {
+            return artifacts;
+        }
+        let artifacts: Arc<[ArtifactRevision]> =
+            shale_core::extract_message_artifacts(message).into();
+        self.artifact_scans = self.artifact_scans.saturating_add(1);
+        if let Some(entry) = self.entries.get_mut(&message.id) {
+            entry.artifacts = Some(Arc::clone(&artifacts));
+        }
+        artifacts
     }
 }
 
@@ -2515,6 +2549,8 @@ pub struct ShaleUiState {
     active_path_cache: RefCell<ActivePathCache>,
     arena_text_cache: RefCell<ArenaTextCache>,
     message_text_cache: RefCell<MessageTextCache>,
+    /// Same as `message_text_cache`, for the reasoning text of messages.
+    reasoning_text_cache: RefCell<MessageTextCache>,
     sidebar_cache: RefCell<SidebarCache>,
     branch_map_cache: RefCell<BranchMapCache>,
 }
@@ -2712,6 +2748,7 @@ impl Default for ShaleUiState {
             active_path_cache: RefCell::new(ActivePathCache::default()),
             arena_text_cache: RefCell::new(ArenaTextCache::default()),
             message_text_cache: RefCell::new(MessageTextCache::default()),
+            reasoning_text_cache: RefCell::new(MessageTextCache::default()),
             sidebar_cache: RefCell::new(SidebarCache::default()),
             branch_map_cache: RefCell::new(BranchMapCache::default()),
         };
@@ -2721,9 +2758,10 @@ impl Default for ShaleUiState {
 }
 
 impl ShaleUiState {
-    /// Clears cached `Arc<str>` snapshots for thread message bodies.
+    /// Clears cached `Arc<str>` snapshots for thread message bodies and reasoning.
     pub fn invalidate_message_text_cache(&mut self) {
         self.message_text_cache.get_mut().clear();
+        self.reasoning_text_cache.get_mut().clear();
     }
 
     fn mark_message_text_dirty(&mut self, msg_id: MessageId) {
@@ -2752,6 +2790,45 @@ impl ShaleUiState {
         self.message_text_cache
             .borrow_mut()
             .counts(conv_id, msg_id, content)
+    }
+
+    /// Returns the artifacts in `message` on the active conversation, extracting them only when
+    /// its content changed since the last call.
+    #[must_use]
+    pub(crate) fn message_artifacts_shared(&self, message: &Message) -> Arc<[ArtifactRevision]> {
+        let conv_id = self.active_tree.as_ref().map(|t| t.conversation().id);
+        self.message_text_cache
+            .borrow_mut()
+            .artifacts(conv_id, message)
+    }
+
+    /// Returns a cached `Arc<str>` snapshot of the reasoning text of message `msg_id` on the
+    /// active conversation, like [`Self::message_content_shared`] does for the body.
+    #[must_use]
+    pub(crate) fn message_reasoning_shared(&self, msg_id: MessageId, reasoning: &str) -> Arc<str> {
+        let conv_id = self.active_tree.as_ref().map(|t| t.conversation().id);
+        self.reasoning_text_cache
+            .borrow_mut()
+            .get_or_insert(conv_id, msg_id, reasoning)
+    }
+
+    /// How often visible messages were worked through, for tests of repeated renders:
+    /// `[body copies, count scans, artifact scans, reasoning copies]`.
+    #[cfg(test)]
+    pub(crate) fn message_text_work(&self) -> [u64; 4] {
+        let body = self.message_text_cache.borrow();
+        [
+            body.allocations,
+            body.count_scans,
+            body.artifact_scans,
+            self.reasoning_text_cache.borrow().allocations,
+        ]
+    }
+
+    /// Number of times the token counts of the next request were worked out.
+    #[cfg(test)]
+    pub(crate) fn next_turn_computations(&self) -> u64 {
+        self.context_gauge.computations()
     }
 
     /// Number of times a thread message body `Arc<str>` snapshot was allocated (diagnostic/test metric).
@@ -4365,6 +4442,9 @@ impl ShaleUiState {
                     // stale when the user navigates back.
                     if !text_delta.is_empty() {
                         self.mark_message_text_dirty(message_id);
+                    }
+                    if reasoning_delta.is_some() {
+                        self.reasoning_text_cache.get_mut().mark_dirty(message_id);
                     }
                     let cache = self.active_path_cache.get_mut();
                     if cache.generating_message_id != Some(message_id)
