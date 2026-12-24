@@ -9370,20 +9370,22 @@ mod tests {
 
     #[test]
     fn finished_index_run_shows_totals_and_names_what_changed() {
-        let mut state = ShaleUiState::default();
-        state.knowledge_folders = vec![KnowledgeFolder {
-            id: "docs".into(),
-            name: "docs".into(),
-            path: "docs".into(),
-            indexed_files: 3_000,
-            chunk_count: 9_000,
-            semantic_chunk_count: None,
-            enabled: true,
-            index_report: None,
-            index_state: KnowledgeIndexState::Ready,
-            last_indexed_at: None,
-            storage_bytes: None,
-        }];
+        let mut state = ShaleUiState {
+            knowledge_folders: vec![KnowledgeFolder {
+                id: "docs".into(),
+                name: "docs".into(),
+                path: "docs".into(),
+                indexed_files: 3_000,
+                chunk_count: 9_000,
+                semantic_chunk_count: None,
+                enabled: true,
+                index_report: None,
+                index_state: KnowledgeIndexState::Ready,
+                last_indexed_at: None,
+                storage_bytes: None,
+            }],
+            ..ShaleUiState::default()
+        };
         let mut finish_run = |files_indexed, files_removed, files_skipped| {
             state.apply_core_event(CoreEvent::KnowledgeFolderIndexed {
                 folder_id: "docs".into(),

@@ -1852,7 +1852,8 @@ mod tests {
         };
         let damage = |staged: &Path| std::fs::write(staged, DAMAGED_MAIN).unwrap();
         let delete = |staged: &Path| std::fs::remove_file(staged).unwrap();
-        let cases: [(&dyn Fn(&Path), &str); 3] =
+        type Change<'a> = &'a dyn Fn(&Path);
+        let cases: [(Change<'_>, &str); 3] =
             [(&newer, "newer"), (&damage, "header"), (&delete, "missing")];
         for (change, expected) in cases {
             let dir = tempdir().unwrap();

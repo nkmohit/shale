@@ -43,7 +43,7 @@ fn damaged_database_window_starts_without_history_only_when_asked(cx: &mut TestA
         };
         assert_eq!(message(window), "database is damaged");
         assert_eq!(
-            window.find("damaged-database-start").label().as_deref(),
+            window.find("damaged-database-start").label(),
             Some("Continue with recovered chats")
         );
         assert_eq!(started.load(Ordering::SeqCst), 0);
