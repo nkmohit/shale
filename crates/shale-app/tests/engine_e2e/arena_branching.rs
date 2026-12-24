@@ -785,6 +785,131 @@ async fn retry_respects_a_chat_that_was_marked_local_after_the_run() {
     h.handle.shutdown();
 }
 
+/// A move into a folder leaves the chat with nothing but the preset of that folder. Only what the
+/// preset promises now counts, not whether it is the built-in one.
+#[tokio::test]
+async fn retry_respects_the_preset_that_a_chat_got_from_its_folder() {
+    let server = RecordingServer::spawn().await;
+    let mut h = Harness::new(server.base_url.clone()).await;
+    let card = hosted_card(&server);
+    h.handle
+        .send(AppCommand::SaveProviderConfig {
+            config: card.clone(),
+        })
+        .unwrap();
+    recv_until(&mut h.rx, Duration::from_secs(5), |ev| {
+        matches!(ev, CoreEvent::ProvidersUpdated { providers, .. }
+            if providers.iter().any(|p| p.id == card.id))
+        .then_some(())
+    })
+    .await;
+    let builtin = shale_core::builtin_presets()
+        .into_iter()
+        .find(|p| p.id == shale_core::LOCAL_PRIVATE_PRESET_ID)
+        .unwrap();
+    let copy = shale_core::AssistantPreset {
+        id: shale_core::PresetId::new(),
+        name: "My private chats".into(),
+        default_params: ModelParams {
+            local_only: true,
+            ..builtin.default_params.clone()
+        },
+        ..builtin.clone()
+    };
+    // Edited to a provider that is always hosted, which ends the promise.
+    let edited_builtin = shale_core::AssistantPreset {
+        default_provider: Some(ProviderKind::Anthropic),
+        ..builtin
+    };
+    for preset in [&copy, &edited_builtin] {
+        h.store.upsert_preset(preset).unwrap();
+    }
+    let deleted_id = shale_core::PresetId::new();
+
+    let mut sent = 0;
+    for (preset_id, stays_local) in [
+        (copy.id, true),
+        (edited_builtin.id, false),
+        (deleted_id, false),
+    ] {
+        let mut folder = shale_core::Folder::new("Client", 0);
+        folder.default_preset_id = Some(preset_id);
+        h.store.create_folder(&folder).unwrap();
+        let mut conversation = Conversation::new("Hosted so far");
+        let conversation_id = conversation.id;
+        conversation.model_binding = Some(shale_core::ModelBinding {
+            provider_id: Some(card.id),
+            provider: ProviderKind::OpenAiCompatible,
+            model_id: "model-a".into(),
+            endpoint: Some(shale_core::EndpointClass::Hosted),
+            scanned_url: None,
+            chosen_by_user: true,
+        });
+        conversation.model_params = Some(ModelParams::default());
+        let mut tree = ConversationTree::new(conversation);
+        let leaf_id = tree
+            .insert_message(Message::user(conversation_id, None, "secret"))
+            .unwrap();
+        h.store.save_tree(&tree).unwrap();
+        let hosted_target = ArenaTarget {
+            provider_id: Some(card.id),
+            ..target("model-a")
+        };
+        h.handle
+            .send(AppCommand::RunArenaFromConversation {
+                window_id: WindowId::new(),
+                conversation_id,
+                leaf_id,
+                prompt: "follow-up".into(),
+                targets: vec![hosted_target.clone()],
+                use_knowledge: false,
+                may_leave_device: Vec::new(),
+            })
+            .unwrap();
+        let session_id = h.started().await;
+        h.finished(&[0]).await;
+        sent += 1;
+        assert_eq!(server.requests().len(), sent);
+
+        h.handle
+            .send(AppCommand::MoveConversationToFolder {
+                conversation_id,
+                folder_id: Some(folder.id),
+            })
+            .unwrap();
+        recv_until(&mut h.rx, Duration::from_secs(5), |ev| {
+            matches!(ev, CoreEvent::ConversationUpdated { conversation }
+                if conversation.id == conversation_id
+                    && conversation.preset_id == Some(preset_id)
+                    && conversation.model_params.is_none())
+            .then_some(())
+        })
+        .await;
+        h.handle
+            .send(AppCommand::RetryArenaColumn {
+                window_id: WindowId::new(),
+                session_id,
+                column_index: 0,
+                target: hosted_target,
+                may_leave_device: true,
+            })
+            .unwrap();
+        let was_refused = recv_until(&mut h.rx, Duration::from_secs(5), |ev| match ev {
+            CoreEvent::Notification { title, .. } if title == "Choose a Provider" => Some(true),
+            CoreEvent::ArenaColumnRestarted { .. } => Some(false),
+            _ => None,
+        })
+        .await;
+        assert_eq!(was_refused, stays_local, "{preset_id}");
+        if !stays_local {
+            h.finished(&[0]).await;
+            sent += 1;
+        }
+        assert_eq!(server.requests().len(), sent);
+    }
+    h.handle.shutdown();
+}
+
 /// Every message of the chat goes to every column. A chat that ran locally therefore reaches a
 /// hosted column only after the user agreed to exactly that column.
 #[tokio::test]
