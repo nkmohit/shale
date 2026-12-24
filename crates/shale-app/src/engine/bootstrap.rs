@@ -2,8 +2,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use shale_core::{
-    AppCommand, AppPreferences, CoreEvent, DiscoveredRuntimeSummary, ModelInfo, PresetId,
-    ProviderId, ProviderKind,
+    AppCommand, AppPreferences, CoreEvent, DiscoveredRuntimeSummary, ModelInfo, NotificationLevel,
+    PresetId, ProviderId, ProviderKind, SearchIndexStatus,
 };
 use shale_providers::detect_local_servers;
 use tokio::sync::{mpsc, watch};
@@ -11,6 +11,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::conversations::handle_select_conversation;
 use super::dispatch::dispatch_command;
+use super::mcp::reconcile_saved_always_allow;
 use super::*;
 
 pub(super) async fn run_engine_loop(
@@ -62,9 +63,6 @@ pub(super) async fn shutdown_engine(state: &Arc<EngineState>) {
     }
     state.cancel_and_drain_background_tasks().await;
     state.mcp.cancel_all_pending("application shutting down");
-    if let Ok(mut daemon) = state.hotkey_daemon.lock() {
-        let _ = daemon.shutdown();
-    }
     state.mcp.shutdown().await;
 }
 
@@ -205,10 +203,9 @@ pub(super) fn spawn_bootstrap(
                     let mut prefs = opt_prefs.unwrap_or_default();
                     prefs.sanitize();
                     if let Ok(mut saved) = pref_state.saved_always_allow.lock() {
-                        saved.clone_from(&prefs.always_allow_tools);
+                        *saved = SavedAlwaysAllow::from_preferences(&prefs);
                     }
                     pref_state.set_cached_preferences(&prefs);
-                    pref_state.sync_saved_always_allow_to_mcp();
                     pref_state.emit(CoreEvent::PreferencesLoaded { preferences: prefs });
                 }
                 Ok(Err(err)) => {
@@ -252,6 +249,7 @@ pub(super) fn spawn_bootstrap(
                 return;
             }
             provider_state.emit_providers_updated().await;
+            provider_state.emit_web_search_keys().await;
         });
     }
 
@@ -329,6 +327,9 @@ pub(super) fn spawn_bootstrap(
                                 let _ = mcp_rx.borrow_and_update();
                             }
                         }
+                        if watch_state.has_drifted_saved_always_allow() {
+                            reconcile_saved_always_allow(&watch_state).await;
+                        }
                         watch_state.emit_mcp_snapshot();
                         last_emitted = Some(std::time::Instant::now());
                     }
@@ -344,7 +345,7 @@ pub(super) fn spawn_bootstrap(
     // 5. Emit persisted cost analytics in a tracked background task.
     {
         let cost_state = Arc::clone(state);
-        let mut ready_rx = convs_ready_rx;
+        let mut ready_rx = convs_ready_rx.clone();
         tasks.push(tokio::spawn(async move {
             if !wait_for_bootstrap_signal(&mut ready_rx, &cost_state.shutdown).await {
                 return;
@@ -353,7 +354,19 @@ pub(super) fn spawn_bootstrap(
         }));
     }
 
-    // 6. Detached concurrent local server discovery (Ollama :11434, LM Studio :1234).
+    // 6. Convert search index rows written before schema version 9. Quick Ask windows are
+    // short-lived and leave this to the next regular launch.
+    if !state.config.quick_ask_mode {
+        let reindex_state = Arc::clone(state);
+        let mut ready_rx = convs_ready_rx;
+        tasks.push(tokio::spawn(async move {
+            if wait_for_bootstrap_signal(&mut ready_rx, &reindex_state.shutdown).await {
+                reindex_unspaced_text(&reindex_state).await;
+            }
+        }));
+    }
+
+    // 7. Detached concurrent local server discovery (Ollama :11434, LM Studio :1234).
     // Probes run immediately in parallel, while catalog updates and event emission wait until
     // both `ConversationsLoaded` and built-in `ModelsUpdated` have been emitted so discovery
     // never precedes `ConversationsLoaded` or gets clobbered by the built-in model snapshot.
@@ -454,7 +467,7 @@ fn start_persisted_mcp_servers(state: &Arc<EngineState>, mut ready_rx: watch::Re
                                     "MCP server failed to connect"
                                 );
                             }
-                            connect_state.sync_saved_always_allow_to_mcp();
+                            reconcile_saved_always_allow(&connect_state).await;
                             connect_state.emit_mcp_snapshot();
                         }
                     }
@@ -476,6 +489,74 @@ fn start_persisted_mcp_servers(state: &Arc<EngineState>, mut ready_rx: watch::Re
     });
 }
 
+/// Runs [`shale_store::Store::reindex_unspaced_text_batch`] until nothing is left, and
+/// keeps the search index status that every window's Global Search shows up to date.
+async fn reindex_unspaced_text(state: &Arc<EngineState>) {
+    /// Gap between batches in which other writers can take the write lock.
+    const PAUSE_BETWEEN_BATCHES: Duration = Duration::from_millis(20);
+
+    // Say so before the first batch: it can take a while to reach a message that changes.
+    let store = Arc::clone(&state.store);
+    if let Ok(Ok(Some(percent))) =
+        tokio::task::spawn_blocking(move || store.search_reindex_progress()).await
+    {
+        state.set_search_index_status(SearchIndexStatus::Updating { percent });
+    }
+
+    let mut updated = 0;
+    while !state.shutdown.is_cancelled() {
+        let store = Arc::clone(&state.store);
+        let result = tokio::task::spawn_blocking(move || {
+            let batch = store.reindex_unspaced_text_batch()?;
+            Ok::<_, shale_store::StoreError>((batch, store.search_reindex_progress()?))
+        })
+        .await;
+        let error = match result {
+            Ok(Ok((batch, _))) if batch.finished => {
+                state.set_search_index_status(SearchIndexStatus::Ready);
+                if updated > 0 {
+                    tracing::info!(updated, "search index update finished");
+                    state.notify(
+                        NotificationLevel::Success,
+                        "Search Index Updated",
+                        "Search now covers all your messages again.",
+                    );
+                }
+                return;
+            }
+            Ok(Ok((batch, progress))) => {
+                if let Some(percent) = progress {
+                    state.set_search_index_status(SearchIndexStatus::Updating { percent });
+                }
+                if updated == 0 && batch.updated > 0 {
+                    tracing::info!("updating the search index for unspaced scripts");
+                    state.notify(
+                        NotificationLevel::Info,
+                        "Updating Search Index",
+                        "Until this one-time update finishes, searches for Chinese, \
+                         Japanese, Korean, Thai and similar text may miss older messages.",
+                    );
+                }
+                updated += batch.updated;
+                tokio::time::sleep(PAUSE_BETWEEN_BATCHES).await;
+                continue;
+            }
+            Ok(Err(err)) => err.to_string(),
+            Err(err) => err.to_string(),
+        };
+        // Progress is saved per batch, so the next launch carries on from here.
+        tracing::warn!(error, "search index update stopped");
+        state.set_search_index_status(SearchIndexStatus::Paused);
+        state.notify(
+            NotificationLevel::Warning,
+            "Search Index Update Paused",
+            "Searches for Chinese, Japanese, Korean, Thai and similar text may miss older \
+             messages. Shale will continue the update the next time it starts.",
+        );
+        return;
+    }
+}
+
 pub(super) fn dispatch_sync_window_state(state: &Arc<EngineState>) {
     // An engine started for Quick Ask skipped MCP startup. A workspace window can
     // still join it later, when a plain `shale` launch is forwarded here.
@@ -487,6 +568,7 @@ pub(super) fn dispatch_sync_window_state(state: &Arc<EngineState>) {
         if s.shutdown.is_cancelled() {
             return;
         }
+        s.resend_search_index_status();
         let store = Arc::clone(&s.store);
         let snapshot = tokio::task::spawn_blocking(move || {
             let conversations = store.list_conversations().unwrap_or_default();
@@ -523,6 +605,9 @@ pub(super) fn dispatch_sync_window_state(state: &Arc<EngineState>) {
             if s.shutdown.is_cancelled() {
                 return;
             }
+            // The disk may still list a grant whose removal could not be saved, and
+            // every window would then show that tool as allowed.
+            preferences.always_allow_tools = s.saved_always_allow().into_keys();
             preferences.sanitize();
             s.emit(CoreEvent::ConversationsLoaded {
                 conversations,
@@ -572,6 +657,7 @@ pub(super) fn dispatch_sync_window_state(state: &Arc<EngineState>) {
 
         // Emit providers, knowledge folders, MCP servers, and cost summary.
         s.emit_providers_updated().await;
+        s.emit_web_search_keys().await;
         if s.shutdown.is_cancelled() {
             return;
         }

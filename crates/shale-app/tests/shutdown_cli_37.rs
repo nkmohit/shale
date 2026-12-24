@@ -12,17 +12,21 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+#[cfg(unix)]
+use shale_app::cli::shared_folder_warning;
 use shale_app::cli::{
-    adjust_event_for_secret_status, integrity_check_notification, open_store_with_recovery,
-    validate_db_path_arg,
+    DamagedDatabaseError, adjust_event_for_secret_status, integrity_check_notification,
+    open_store_accepting_history_loss, open_store_with_recovery, validate_db_path_arg,
 };
+#[cfg(target_os = "linux")]
+use shale_app::rss::sample_process_rss_bytes;
 use shale_app::rss::{
     format_rss_mb, parse_proc_statm_rss, parse_proc_status_vm_rss, query_os_page_size,
-    sample_process_rss_bytes,
 };
 use shale_app::{CliAction, CliConfig, EngineConfig, ShaleEngine, default_db_path, parse_args};
 use shale_core::{
     AppCommand, Conversation, CoreEvent, Message, NotificationLevel, SecretKey, SecretStore,
+    late_keychain_note,
 };
 use shale_store::secrets::{
     DEFAULT_INTEGRITY_CHECK_INTERVAL_SECS, DeferredSecretStore, IntegrityCheckOutcome,
@@ -205,35 +209,28 @@ fn deferred_secret_store_reports_keychain_and_volatile_statuses_accurately() {
 }
 
 #[test]
-fn volatile_secret_backend_rewrites_api_key_saved_toast_to_session_only_warning() {
-    let raw_event = CoreEvent::Notification {
-        level: NotificationLevel::Success,
-        title: "API Key Saved".to_owned(),
-        message: "Stored credential for OpenAI in secret store.".to_owned(),
-    };
-
+fn volatile_secret_backend_rewrites_api_key_removed_toast() {
     let volatile_status = SecretBackendStatus::VolatileMemory {
         reason: "headless linux".to_owned(),
     };
-    let adjusted = adjust_event_for_secret_status(raw_event.clone(), Some(&volatile_status));
-    match adjusted {
-        CoreEvent::Notification {
-            level,
-            title,
-            message,
-        } => {
-            assert_eq!(level, NotificationLevel::Warning);
-            assert!(title.contains("Session Only"));
-            assert!(message.contains("volatile memory"));
-            assert!(message.contains("OPENAI_API_KEY"));
+    // Removing a key cannot delete one that is in the unreachable keychain.
+    let removed = CoreEvent::Notification {
+        level: NotificationLevel::Info,
+        title: "API Key Removed".to_owned(),
+        message: "Removed credential for OpenAI from secret store.".to_owned(),
+    };
+    match adjust_event_for_secret_status(removed.clone(), Some(&volatile_status)) {
+        CoreEvent::Notification { message, .. } => {
+            assert!(message.contains("cannot be deleted now"), "{message}");
+            // A late answer of the keychain still deletes it.
+            assert!(message.contains(late_keychain_note!()), "{message}");
         }
         other => panic!("expected Notification, got {other:?}"),
     }
-
-    // Persistent keychain leaves the green confirmation toast unchanged.
-    let persistent =
-        adjust_event_for_secret_status(raw_event.clone(), Some(&SecretBackendStatus::Keychain));
-    assert_eq!(persistent, raw_event);
+    assert_eq!(
+        adjust_event_for_secret_status(removed.clone(), Some(&SecretBackendStatus::Keychain)),
+        removed
+    );
 
     // Unrelated notifications are untouched even in volatile mode.
     let unrelated = CoreEvent::Notification {
@@ -400,7 +397,14 @@ fn corrupt_database_is_quarantined_with_sidecars_and_fresh_db_initialized() {
     fs::write(&shm_path, b"stale shm bytes").expect("write stale shm");
 
     let secrets: Arc<dyn SecretStore> = Arc::new(MemorySecretStore::new());
-    let opened = open_store_with_recovery(&db_path, secrets).expect("recover corrupt db");
+    // Nothing can be salvaged from garbage, so the user has to agree first.
+    let refused = open_store_with_recovery(&db_path, Arc::clone(&secrets))
+        .err()
+        .expect("must not silently start with an empty database");
+    assert!(refused.is::<DamagedDatabaseError>());
+    assert_eq!(fs::read(&db_path).expect("read corrupt db"), garbage);
+
+    let opened = open_store_accepting_history_loss(&db_path, secrets).expect("recover corrupt db");
 
     let notice = opened
         .recovery_notice
@@ -435,6 +439,65 @@ fn corrupt_database_is_quarantined_with_sidecars_and_fresh_db_initialized() {
             .conversation_exists(conv.id)
             .expect("check conversation")
     );
+}
+
+#[cfg(unix)]
+#[test]
+fn quarantined_database_files_are_readable_only_by_the_owner() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempdir().expect("create tempdir");
+    // A folder that others can read, so only the file modes protect the contents.
+    fs::set_permissions(dir.path(), fs::Permissions::from_mode(0o755)).expect("open folder");
+    let db_path = dir.path().join("work.db");
+    for suffix in ["", "-wal", "-shm"] {
+        let file = PathBuf::from(format!("{}{suffix}", db_path.display()));
+        fs::write(&file, b"damaged database contents").expect("write damaged file");
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o644)).expect("widen file");
+    }
+
+    let opened = open_store_accepting_history_loss(&db_path, Arc::new(MemorySecretStore::new()))
+        .expect("recover damaged database");
+    let quarantine_path = opened.recovery_notice.expect("notice").quarantine_path;
+
+    for base in [&db_path, &quarantine_path] {
+        for suffix in ["", "-wal", "-shm"] {
+            let file = PathBuf::from(format!("{}{suffix}", base.display()));
+            let mode = fs::metadata(&file)
+                .expect("database file exists")
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600, "{}", file.display());
+        }
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn shared_folder_warning_only_when_others_can_write() {
+    use std::os::unix::fs::PermissionsExt as _;
+
+    let dir = tempdir().expect("create tempdir");
+    let folder = dir.path().join("team");
+    fs::create_dir(&folder).expect("create folder");
+    let db_path = folder.join("work.db");
+
+    for (mode, expect_warning) in [
+        (0o700, false),
+        (0o755, false),
+        (0o1777, false),
+        (0o777, true),
+    ] {
+        fs::set_permissions(&folder, fs::Permissions::from_mode(mode)).expect("set folder mode");
+        let _opened = open_store_with_recovery(&db_path, Arc::new(MemorySecretStore::new()))
+            .expect("open store");
+        let warning = shared_folder_warning(&db_path);
+        assert_eq!(warning.is_some(), expect_warning, "folder mode {mode:o}");
+        if let Some(message) = warning {
+            assert!(message.contains(&folder.display().to_string()));
+        }
+    }
+    assert_eq!(shared_folder_warning(&PathBuf::from(":memory:")), None);
 }
 
 #[test]

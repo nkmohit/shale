@@ -16,10 +16,10 @@ use super::{
     validate_message_in_conversation, validate_parent_in_conversation,
 };
 
-const CONVERSATION_COLUMNS: &str =
+pub(super) const CONVERSATION_COLUMNS: &str =
     "id, title, folder_id, pinned, preset_id, created_at, updated_at, active_leaf";
 
-struct ConversationRow {
+pub(super) struct ConversationRow {
     id: String,
     title: String,
     folder_id: Option<String>,
@@ -31,7 +31,7 @@ struct ConversationRow {
 }
 
 impl ConversationRow {
-    fn read(r: &Row<'_>) -> rusqlite::Result<Self> {
+    pub(super) fn read(r: &Row<'_>) -> rusqlite::Result<Self> {
         Ok(Self {
             id: r.get(0)?,
             title: r.get(1)?,
@@ -44,7 +44,7 @@ impl ConversationRow {
         })
     }
 
-    fn into_conversation(self) -> StoreResult<Conversation> {
+    pub(super) fn into_conversation(self) -> StoreResult<Conversation> {
         Ok(Conversation {
             id: parse_id("conversation id", &self.id)?,
             title: self.title,
