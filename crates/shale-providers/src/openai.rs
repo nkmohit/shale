@@ -846,6 +846,8 @@ struct OpenAiSseDecoder {
     think: Option<ThinkTagSplitter>,
     /// Whether [`StreamPart::OutputStarted`] was sent for held-back text.
     reported_held_output: bool,
+    /// Refusal text that arrived while `think` held the answer back.
+    held_refusal: String,
     tool_calls: ToolCallAccumulator,
     last_usage: Option<TokenUsage>,
     finish_reason: Option<FinishReason>,
@@ -863,6 +865,7 @@ impl OpenAiSseDecoder {
             secret,
             think,
             reported_held_output: false,
+            held_refusal: String::new(),
             tool_calls: ToolCallAccumulator::default(),
             last_usage: None,
             finish_reason: None,
@@ -887,6 +890,13 @@ impl OpenAiSseDecoder {
             let mut tail = Vec::new();
             think.finish(&mut tail);
             Self::emit_think_segments(tail, out);
+        }
+        self.release_held_refusal(out);
+    }
+
+    fn release_held_refusal(&mut self, out: &mut VecDeque<StreamPart>) {
+        if !self.held_refusal.is_empty() {
+            out.push_back(StreamPart::Refusal(std::mem::take(&mut self.held_refusal)));
         }
     }
 
@@ -1005,11 +1015,15 @@ impl SseDecoder for OpenAiSseDecoder {
                     if let Some(think) = self.think.as_mut() {
                         let mut segs = Vec::new();
                         think.push(&content, &mut segs);
-                        if think.is_holding_back() && !self.reported_held_output {
+                        let holding_back = think.is_holding_back();
+                        if holding_back && !self.reported_held_output {
                             self.reported_held_output = true;
                             out.push_back(StreamPart::OutputStarted);
                         }
                         Self::emit_think_segments(segs, out);
+                        if !holding_back {
+                            self.release_held_refusal(out);
+                        }
                     } else {
                         out.push_back(StreamPart::Text(content));
                     }
@@ -1021,7 +1035,17 @@ impl SseDecoder for OpenAiSseDecoder {
                     // flush inline `<think>` splitting: the block (or a tag split
                     // across chunks) may resume in the next `content` delta, and
                     // flushing here would show that reasoning as the answer.
-                    out.push_back(StreamPart::Refusal(refusal));
+                    if self
+                        .think
+                        .as_ref()
+                        .is_some_and(ThinkTagSplitter::is_holding_back)
+                    {
+                        // The answer so far may be up to 64 KiB of held-back text.
+                        // Wait for it, so the refusal does not appear above it.
+                        self.held_refusal.push_str(&refusal);
+                    } else {
+                        out.push_back(StreamPart::Refusal(refusal));
+                    }
                 }
                 if let Some(calls) = delta.tool_calls {
                     for tc in calls {
@@ -1528,6 +1552,44 @@ mod tests {
             let parts = decode_events(Some(ThinkTagSplitter::new()), &payloads);
             assert_eq!(parts, expected, "refusal {name}");
         }
+    }
+
+    #[test]
+    fn decoder_keeps_a_refusal_below_text_held_back_for_a_missing_open_tag() {
+        let decode = |payloads: &[&str]| {
+            decode_events(Some(ThinkTagSplitter::with_implicit_open()), payloads)
+        };
+        let first = r#"{"choices":[{"index":0,"delta":{"content":"Partial answer."}}]}"#;
+        let refusal = r#"{"choices":[{"index":0,"delta":{"refusal":"I can’t "}}]}"#;
+        let refusal_end =
+            r#"{"choices":[{"index":0,"delta":{"refusal":"continue."},"finish_reason":"stop"}]}"#;
+        let refused = StreamPart::Refusal("I can’t continue.".into());
+        let finished = StreamPart::Finish(FinishReason::Stop);
+
+        // The end of the response shows that the held-back text was the answer.
+        assert_eq!(
+            decode(&[first, refusal, refusal_end, "[DONE]"]),
+            [
+                StreamPart::OutputStarted,
+                StreamPart::Text("Partial answer.".into()),
+                refused.clone(),
+                finished.clone(),
+            ]
+        );
+
+        // A closing tag shows that it was reasoning, which must stay private.
+        let close = r#"{"choices":[{"index":0,"delta":{"content":"</think>\nAnswer"}}]}"#;
+        assert_eq!(
+            decode(&[first, refusal, close, refusal_end, "[DONE]"]),
+            [
+                StreamPart::OutputStarted,
+                StreamPart::Reasoning("Partial answer.".into()),
+                StreamPart::Text("Answer".into()),
+                StreamPart::Refusal("I can’t ".into()),
+                StreamPart::Refusal("continue.".into()),
+                finished,
+            ]
+        );
     }
 
     #[test]

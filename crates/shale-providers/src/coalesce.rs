@@ -117,11 +117,19 @@ pub enum CoalescedEvent {
 pub type CoalescedStream =
     Pin<Box<dyn Stream<Item = Result<CoalescedEvent, ProviderError>> + Send>>;
 
+/// The end of the visible text so far, used to set a refusal apart from the answer.
+#[derive(Clone, Copy)]
+struct VisibleTail {
+    is_refusal: bool,
+    ends_with_newline: bool,
+}
+
 struct CoalesceState {
     inner: PartStream,
     config: CoalesceConfig,
     pending_text: String,
     pending_reasoning: String,
+    visible_tail: Option<VisibleTail>,
     timer: Pin<Box<tokio::time::Sleep>>,
     timer_active: bool,
     ttft_ms: Option<u64>,
@@ -182,6 +190,28 @@ impl CoalesceState {
         }
     }
 
+    /// Adds visible text, with a paragraph break where the stream changes between answer and
+    /// refusal. Providers send the two separately and put no space between them.
+    fn push_visible(&mut self, text: &str, is_refusal: bool) {
+        if text.is_empty() {
+            return;
+        }
+        self.record_first_token();
+        if self
+            .visible_tail
+            .is_some_and(|tail| tail.is_refusal != is_refusal && !tail.ends_with_newline)
+            && !text.starts_with('\n')
+        {
+            self.pending_text.push_str("\n\n");
+        }
+        self.pending_text.push_str(text);
+        self.visible_tail = Some(VisibleTail {
+            is_refusal,
+            ends_with_newline: text.ends_with('\n'),
+        });
+        self.arm_timer_if_needed();
+    }
+
     fn handle_item(&mut self, item: Option<Result<StreamPart, ProviderError>>) {
         match item {
             Some(Ok(StreamPart::OutputStarted)) => {
@@ -189,14 +219,9 @@ impl CoalesceState {
                 self.flush_pending();
                 self.ready.push_back(Ok(CoalescedEvent::OutputStarted));
             }
+            Some(Ok(StreamPart::Text(s))) => self.push_visible(&s, false),
             // A refusal is what the user should read, so it joins the visible text.
-            Some(Ok(StreamPart::Text(s) | StreamPart::Refusal(s))) => {
-                if !s.is_empty() {
-                    self.record_first_token();
-                    self.pending_text.push_str(&s);
-                    self.arm_timer_if_needed();
-                }
-            }
+            Some(Ok(StreamPart::Refusal(s))) => self.push_visible(&s, true),
             Some(Ok(StreamPart::Reasoning(s))) => {
                 if !s.is_empty() {
                     self.record_first_token();
@@ -266,6 +291,7 @@ pub fn coalesce_stream(inner: PartStream, mut config: CoalesceConfig) -> Coalesc
         config,
         pending_text: String::new(),
         pending_reasoning: String::new(),
+        visible_tail: None,
         timer: Box::pin(tokio::time::sleep(Duration::ZERO)),
         timer_active: false,
         ttft_ms: None,
@@ -304,6 +330,48 @@ pub fn coalesce_stream(inner: PartStream, mut config: CoalesceConfig) -> Coalesc
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[tokio::test]
+    async fn refusal_after_answer_text_starts_a_new_paragraph() {
+        let text = |s: &str| StreamPart::Text(s.to_owned());
+        let refusal = |s: &str| StreamPart::Refusal(s.to_owned());
+        let cases = [
+            (vec![refusal("I can't "), refusal("help.")], "I can't help."),
+            (
+                vec![
+                    text("Partial "),
+                    text("answer"),
+                    refusal("I can't "),
+                    refusal("continue."),
+                ],
+                "Partial answer\n\nI can't continue.",
+            ),
+            (
+                vec![text("Partial answer\n"), refusal("No.")],
+                "Partial answer\nNo.",
+            ),
+        ];
+        for (parts, expected) in cases {
+            // With no window every part is flushed at once, so the break must not depend on
+            // the answer text still being pending.
+            for window in [Duration::ZERO, DEFAULT_COALESCE_WINDOW] {
+                let parts = parts.clone().into_iter().map(Ok).collect::<Vec<_>>();
+                let config =
+                    CoalesceConfig::new(ProviderKind::OpenAi, "gpt-4.1").with_window(window);
+                let visible: String =
+                    coalesce_stream(Box::pin(futures::stream::iter(parts)), config)
+                        .filter_map(|event| async move {
+                            match event {
+                                Ok(CoalescedEvent::Delta(delta)) => Some(delta.text),
+                                _ => None,
+                            }
+                        })
+                        .collect()
+                        .await;
+                assert_eq!(visible, expected);
+            }
+        }
+    }
 
     #[tokio::test]
     async fn flushes_immediately_before_tool_call_and_computes_metrics() {
