@@ -340,6 +340,8 @@ pub struct AppPreferences {
     pub auto_title_mode: AutoTitleMode,
     /// How long toast notifications stay visible.
     pub notification_duration: NotificationDuration,
+    /// Whether Shale may post system notifications while it is not in front.
+    pub system_notifications: bool,
     pub knowledge_rag_enabled: bool,
     /// Canonical portable accelerator string for the global Quick Ask shortcut
     /// (e.g. `"CmdOrCtrl+Shift+Space"` or `"Alt+Space"`).
@@ -393,6 +395,7 @@ impl Default for AppPreferences {
             confirm_over_budget_send: false,
             auto_title_mode: AutoTitleMode::ActiveModel,
             notification_duration: NotificationDuration::Standard,
+            system_notifications: false,
             knowledge_rag_enabled: true,
             global_quick_ask_shortcut: DEFAULT_GLOBAL_QUICK_ASK_SHORTCUT.into(),
             keep_in_tray: false,

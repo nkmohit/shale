@@ -59,6 +59,13 @@ pub(crate) const fn settings_tab_icon(tab: SettingsTab) -> IconName {
 /// Import warnings shown at full height. Longer lists scroll inside the import card.
 const MAX_UNSCROLLED_IMPORT_WARNINGS: usize = 5;
 
+/// GPUI cannot tell whether the system blocks notifications, so the setting says where to look.
+const SYSTEM_NOTIFICATIONS_HELP: &str = if cfg!(target_os = "macos") {
+    "macOS asks for permission at the first one. If none appear, allow notifications for Shale in System Settings."
+} else {
+    "If none appear, check that your system settings allow notifications for Shale."
+};
+
 impl ShaleRootView {
     fn select_settings_tab(&mut self, tab: SettingsTab, cx: &mut Context<Self>) {
         if self.state.settings_tab != tab {
@@ -5033,6 +5040,54 @@ impl ShaleRootView {
                                             this.persist_preferences();
                                             cx.notify();
                                         }))
+                                    })),
+                            ),
+                    )
+                    .child(
+                        h_flex()
+                            .p(px(14.))
+                            .border_t_1()
+                            .border_color(p.border_subtle)
+                            .items_center()
+                            .justify_between()
+                            .gap(px(12.))
+                            .child(
+                                v_flex()
+                                    .gap(px(2.))
+                                    .min_w_0()
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(p.foreground)
+                                            .child("System notifications"),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(12.))
+                                            .text_color(p.muted_foreground)
+                                            .child(
+                                                "While another app is in front, tell me when a reply or Arena run ends or a tool needs approval. Never includes message text.",
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .id("system-notifications-help")
+                                            .test_support()
+                                            .aria_label(SYSTEM_NOTIFICATIONS_HELP)
+                                            .text_size(px(12.))
+                                            .text_color(p.muted_foreground)
+                                            .child(SYSTEM_NOTIFICATIONS_HELP),
+                                    ),
+                            )
+                            .child(
+                                Switch::new("general-system-notifications")
+                                    .small()
+                                    .checked(self.state.system_notifications)
+                                    .on_change(cx.listener(|this, checked, _, cx| {
+                                        this.state.system_notifications = *checked;
+                                        this.persist_preferences();
+                                        cx.notify();
                                     })),
                             ),
                     ),

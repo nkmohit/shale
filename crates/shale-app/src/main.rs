@@ -203,6 +203,7 @@ fn init_ui(cx: &mut gpui::App) {
     // GPUI requires the process identity to be set before any window opens.
     cx.set_app_identity(APP_ID, APP_NAME);
     gpui_kit::init(cx);
+    shale_ui::register_system_notification_responses(cx);
     register_keybindings(cx);
     #[cfg(target_os = "macos")]
     shale_ui::set_key_repeat_probe(cx, key_repeat::current_key_press_is_repeat);

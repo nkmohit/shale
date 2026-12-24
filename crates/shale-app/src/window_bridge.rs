@@ -468,6 +468,7 @@ pub(crate) fn spawn_secondary_window_loop(cx: &mut gpui::App, cfg: SecondaryWind
                         let resync_conv = win_handle.update(cx, |_, _, cx| {
                             win_view.update(cx, |v, cx| {
                                 v.forget_after_missed_events(cx);
+                                v.recover_activity(cx);
                                 v.state_mut().begin_lag_resync()
                             })
                         });
