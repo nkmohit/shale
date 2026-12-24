@@ -18,9 +18,9 @@ use crate::repo::{
 
 use super::format::{
     ChatSize, Header, LIBRARY_FORMAT, LIBRARY_VERSION, LibraryProvider, LibraryServer,
-    LibrarySettings, Record, check_line,
+    LibrarySettings, Record, SetupSize, check_line,
 };
-use super::portable::{portable_provider_address, portable_transport};
+use super::portable::{excess_parts, portable_provider_address, portable_transport};
 use super::reason_of;
 use super::rows::{LibraryRows, named};
 
@@ -36,6 +36,7 @@ struct LibraryWriter<'a> {
     line: Vec<u8>,
     bytes: u64,
     contents: LibraryCounts,
+    setup_size: SetupSize,
     cancel: &'a AtomicBool,
 }
 
@@ -52,6 +53,7 @@ impl LibraryWriter<'_> {
         let structure = check_line(&self.line).map_err(StoreError::Import)?;
         record
             .check_size(self.line.len())
+            .and_then(|()| self.setup_size.add(record, self.line.len()))
             .map_err(StoreError::Import)?;
         record.count_into(&mut self.contents)?;
         self.write_line()?;
@@ -92,6 +94,7 @@ pub(super) fn write_library(
         line: Vec::new(),
         bytes: 0,
         contents: LibraryCounts::default(),
+        setup_size: SetupSize::default(),
         cancel,
     };
     serde_json::to_writer(
@@ -178,6 +181,7 @@ fn write_configuration(
             .iter()
             .map(|name| format!("{name}: its data is damaged")),
     );
+    let mut unusable = Vec::new();
     let mut write = |name: &str, record: Record| match writer.write(&record) {
         Err(error) if concerns_one_item(&error) => {
             left_out.push(format!("{}: {}", quoted_title(name), reason_of(&error)));
@@ -188,8 +192,15 @@ fn write_configuration(
     for folder in rows.folders {
         write(&folder.name.clone(), Record::Folder(folder))?;
     }
-    let mut without_address = Vec::new();
+    const NO_ADDRESS: &str = "its address is too long or not a valid http(s) address";
     for server in rows.servers {
+        if let Some(reason) = excess_parts(&server.transport) {
+            unusable.push(format!(
+                "MCP server {}: {reason}",
+                quoted_title(&server.name)
+            ));
+            continue;
+        }
         match portable_transport(&server.transport) {
             Some(transport) => write(
                 &server.name.clone(),
@@ -198,7 +209,10 @@ fn write_configuration(
                     ..server
                 }),
             )?,
-            None => without_address.push(format!("MCP server {}", quoted_title(&server.name))),
+            None => unusable.push(format!(
+                "MCP server {}: {NO_ADDRESS}",
+                quoted_title(&server.name)
+            )),
         }
     }
     for preset in rows.presets {
@@ -217,7 +231,10 @@ fn write_configuration(
                 }),
             )?,
             None => {
-                without_address.push(format!("Provider {}", quoted_title(&provider.display_name)));
+                unusable.push(format!(
+                    "Provider {}: {NO_ADDRESS}",
+                    quoted_title(&provider.display_name)
+                ));
             }
         }
     }
@@ -228,10 +245,6 @@ fn write_configuration(
         let settings = LibrarySettings::from_preferences(&preferences);
         write("Settings", Record::Settings(Box::new(settings)))?;
     }
-    left_out.extend(
-        without_address
-            .into_iter()
-            .map(|item| format!("{item}: its address is not a valid http(s) address")),
-    );
+    left_out.append(&mut unusable);
     Ok(())
 }

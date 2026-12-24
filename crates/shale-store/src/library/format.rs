@@ -28,6 +28,10 @@ pub(super) const MAX_RECORD_BYTES: usize = 256 * 1024 * 1024;
 /// Most bytes on a line that is not a message, a chat or an Arena run (16 MiB).
 const MAX_SMALL_RECORD_BYTES: usize = 16 * 1024 * 1024;
 
+/// Most bytes in front of the first chat (64 MiB). An import reads and saves all of it in one
+/// transaction, during which nobody else can write.
+const MAX_SETUP_BYTES: usize = 64 * 1024 * 1024;
+
 /// Most chats, and most Arena runs. Their ids are kept in memory to find duplicates.
 const MAX_LARGE_ITEMS: u64 = 1_000_000;
 
@@ -167,6 +171,32 @@ pub(super) struct LibrarySettings {
     pub(super) knowledge_enabled: bool,
     pub(super) embeddings_url: String,
     pub(super) embeddings_model: String,
+}
+
+/// Size of everything in front of the first chat so far. The writer uses the same limit as
+/// the reader, so that an export never writes a file that an import refuses.
+#[derive(Default)]
+pub(super) struct SetupSize(usize);
+
+impl SetupSize {
+    /// Adds a line of `bytes` if it fits. Chats and what follows them do not count.
+    pub(super) fn add(&mut self, record: &Record, bytes: usize) -> Result<(), String> {
+        if matches!(
+            record,
+            Record::Chat(_) | Record::Message(_) | Record::ArenaRun(_) | Record::End(_)
+        ) {
+            return Ok(());
+        }
+        let size = self.0.saturating_add(bytes);
+        if size > MAX_SETUP_BYTES {
+            return Err(format!(
+                "everything except chats and Arena runs together is larger than the maximum of {} MiB",
+                MAX_SETUP_BYTES / (1024 * 1024)
+            ));
+        }
+        self.0 = size;
+        Ok(())
+    }
 }
 
 /// Size of a chat so far. A chat is held in memory while it is imported, so the limits of

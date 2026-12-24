@@ -1,5 +1,6 @@
 //! Settings card for export and import of the whole library, and its handlers.
 
+use std::borrow::Cow;
 use std::path::PathBuf;
 
 use gpui_kit::TestSupportExt as _;
@@ -20,6 +21,11 @@ use crate::views::{ShaleRootView, home_dir_from_env};
 /// has to see everything that an import changes or leaves out. A made-up file can have
 /// thousands of lines.
 const MAX_SHOWN_LINES: usize = 200;
+
+/// Most characters of one line, and of one list. The engine shortens each name already, but
+/// all of this is drawn again for every frame, whatever a file holds.
+const MAX_LINE_LENGTH: usize = 2_000;
+const MAX_LIST_LENGTH: usize = 100_000;
 
 /// What the library card shows, and what the user has decided so far.
 #[derive(Default)]
@@ -45,6 +51,8 @@ enum LibraryPhase {
         source: PathBuf,
         file: FileIdentity,
         report: Box<LibraryImportReport>,
+        /// The report as text, made once and not for every frame.
+        lines: Vec<String>,
     },
     Done {
         lines: Vec<String>,
@@ -54,15 +62,32 @@ enum LibraryPhase {
 
 /// The first few entries of a list, and how many more there are.
 fn shown_lines(items: &[String]) -> Vec<String> {
-    let mut lines: Vec<String> = items
-        .iter()
-        .take(MAX_SHOWN_LINES)
-        .map(|item| format!("• {item}"))
-        .collect();
-    if items.len() > MAX_SHOWN_LINES {
-        lines.push(format!("• and {} more", items.len() - MAX_SHOWN_LINES));
+    let mut lines = Vec::new();
+    let mut length = 0;
+    for item in items.iter().take(MAX_SHOWN_LINES) {
+        let line = shortened(item);
+        length += line.chars().count();
+        if length > MAX_LIST_LENGTH {
+            break;
+        }
+        lines.push(format!("• {line}"));
+    }
+    if items.len() > lines.len() {
+        lines.push(format!("• and {} more", items.len() - lines.len()));
     }
     lines
+}
+
+fn shortened(line: &str) -> Cow<'_, str> {
+    match line.char_indices().nth(MAX_LINE_LENGTH) {
+        Some((end, _)) => Cow::Owned(format!("{}…", &line[..end])),
+        None => Cow::Borrowed(line),
+    }
+}
+
+/// Name and location of a knowledge folder in the file.
+fn describe_folder(folder: &LibraryKnowledgeFolder) -> String {
+    format!("{} ({})", shortened(&folder.name), shortened(&folder.path))
 }
 
 /// What the user has to enter by hand, before and after an import.
@@ -96,7 +121,7 @@ fn preview_lines(report: &LibraryImportReport) -> Vec<String> {
         let folders: Vec<String> = report
             .knowledge_folders
             .iter()
-            .map(|folder| format!("{} ({})", folder.name, folder.path))
+            .map(describe_folder)
             .collect();
         lines.extend(shown_lines(&folders));
     }
@@ -151,6 +176,7 @@ impl ShaleRootView {
                 LibraryPhase::Previewed {
                     source,
                     file,
+                    lines: preview_lines(&report),
                     report: Box::new(report),
                 }
             }
@@ -175,6 +201,21 @@ impl ShaleRootView {
                 lines: vec![reason, "Nothing was written or changed.".into()],
                 failed: true,
             },
+            LibraryTransferUpdate::Interrupted { reason } => {
+                // The open chat can be one that gained messages.
+                if let Some(tree) = &self.state.active_tree
+                    && self.state.pending_create_request_id.is_none()
+                    && self.state.pending_conversation_id.is_none()
+                {
+                    self.emit_command(AppCommand::SelectConversation {
+                        conversation_id: tree.conversation().id,
+                    });
+                }
+                LibraryPhase::Done {
+                    lines: vec![reason],
+                    failed: true,
+                }
+            }
         };
         cx.notify();
     }
@@ -458,12 +499,12 @@ impl ShaleRootView {
                         .child(self.library_close_button("Cancel", cx)),
                 )
             }
-            LibraryPhase::Previewed { report, .. } => {
+            LibraryPhase::Previewed { report, lines, .. } => {
                 let choices = self.library_panel.choices;
                 let has_work = report.has_changes(choices) || !report.knowledge_folders.is_empty();
                 card.child(list(
                     "settings-library-preview",
-                    preview_lines(report),
+                    lines.clone(),
                     p.foreground,
                 ))
                 .when(!report.differing.is_empty(), |card| {
@@ -530,7 +571,7 @@ impl ShaleRootView {
                         .gap(px(8.))
                         .items_center()
                         .child(div().flex_1().min_w_0().child(text(
-                            format!("{} ({})", folder.name, folder.path).into(),
+                            describe_folder(folder).into(),
                             p.muted_foreground,
                         )))
                         .child(
@@ -591,5 +632,16 @@ mod tests {
         {
             assert!(lines.contains(&format!("• {item}")), "{item}");
         }
+    }
+
+    #[test]
+    fn lists_stay_small_whatever_a_file_holds() {
+        let shown = |count: usize, length: usize| shown_lines(&vec!["é".repeat(length); count]);
+        let lines = shown(1, 1_000_000);
+        assert_eq!(lines[0].chars().count(), MAX_LINE_LENGTH + 3);
+        let lines = shown(10_000, 2_000);
+        assert_eq!(lines.len(), 51);
+        assert_eq!(lines[50], "• and 9950 more");
+        assert_eq!(shown(10_000, 5)[200], "• and 9800 more");
     }
 }

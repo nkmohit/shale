@@ -115,14 +115,12 @@ impl ChatPosition {
             .optional()?)
     }
 
-    /// The position of a new chat that is not complete. It is older than the real one, so
+    /// The position of a new chat that is not complete. It is older than any real one, so
     /// that importing the file again after a crash completes this as well.
-    pub(super) fn unfinished(created_at: chrono::DateTime<chrono::Utc>) -> Self {
-        Self {
-            active_leaf: None,
-            updated_at: crate::repo::to_micros(created_at.min(chrono::Utc::now())),
-        }
-    }
+    pub(super) const UNFINISHED: Self = Self {
+        active_leaf: None,
+        updated_at: 0,
+    };
 
     /// Moves chat `id` to this position if it is still at `from`. The user can have
     /// continued it since.

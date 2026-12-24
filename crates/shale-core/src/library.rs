@@ -90,6 +90,26 @@ pub struct LibraryKnowledgeFolder {
     pub path: String,
 }
 
+/// Joins `items` with commas, up to about `max_length` characters, and then says how many
+/// more there are. For text whose items can come from a file.
+#[must_use]
+pub fn short_list(items: &[String], max_length: usize) -> String {
+    let mut list = String::new();
+    let mut length = 0;
+    for (index, item) in items.iter().enumerate() {
+        length += item.chars().take(max_length).count() + 2;
+        if index > 0 {
+            if length > max_length {
+                list.push_str(&format!(" and {} more", items.len() - index));
+                break;
+            }
+            list.push_str(", ");
+        }
+        list.extend(item.chars().take(max_length));
+    }
+    list
+}
+
 /// What an import will do, or has done.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct LibraryImportReport {
@@ -193,6 +213,10 @@ pub enum LibraryTransferUpdate {
     Failed {
         reason: String,
     },
+    /// An internal error ended it, so nobody knows how far it came.
+    Interrupted {
+        reason: String,
+    },
 }
 
 /// Returns `true` for characters that change how text reads without being visible:
@@ -258,6 +282,18 @@ mod tests {
         assert_eq!(clean_name("👩\u{200D}💻 Büro", 60), "👩\u{200D}💻 Büro");
         assert_eq!(clean_name("\u{200B}\u{200D} \u{2800}", 60), "");
         assert_eq!(clean_name(&"x".repeat(1_000_000), 5), "xxxx…");
+    }
+
+    #[test]
+    fn long_lists_are_cut_and_say_how_much_is_missing() {
+        let items: Vec<String> = (1..=1_000).map(|n| format!("argument {n}")).collect();
+        assert_eq!(short_list(&items[..2], 100), "argument 1, argument 2");
+        assert_eq!(
+            short_list(&items, 40),
+            "argument 1, argument 2, argument 3 and 997 more"
+        );
+        assert_eq!(short_list(&["x".repeat(1_000)], 40).len(), 40);
+        assert_eq!(short_list(&[], 40), "");
     }
 
     #[test]

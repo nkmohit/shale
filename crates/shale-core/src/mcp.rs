@@ -208,11 +208,24 @@ impl McpTransport {
     /// it are missing. It would otherwise get the marker as if it were the real value.
     #[must_use]
     pub fn missing_parts_reason(&self) -> Option<String> {
+        /// Characters of the list of parts, because a server can have many.
+        const MAX_LIST_LENGTH: usize = 500;
         let parts = self.missing_parts();
+        // The query of an address is kept in the keychain, so it can also be missing because
+        // the keychain is locked or has not answered yet.
+        if let Self::Http { url, .. } = self
+            && parts.len() == 1
+            && strip_redacted_query(url).is_some_and(|base| !base.contains(REDACTED_PLACEHOLDER))
+        {
+            return Some(
+                "The part of the address after the question mark is missing. If you have entered it before, Shale could not read it from the keychain, and it can be enough to unlock the keychain and restart Shale. Otherwise edit the server and enter the complete address."
+                    .to_owned(),
+            );
+        }
         (!parts.is_empty()).then(|| {
             format!(
                 "{REDACTED_PLACEHOLDER} stands for parts that Shale does not have. Edit the server and enter them first: {}",
-                parts.join(", ")
+                crate::library::short_list(&parts, MAX_LIST_LENGTH)
             )
         })
     }
@@ -553,6 +566,18 @@ mod tests {
             http("https://a.example/mcp", "").missing_parts_reason(),
             None
         );
+        // Only the query is missing, which is what a keychain that does not answer looks like.
+        let reason = |url, value| http(url, value).missing_parts_reason().unwrap();
+        let unread = reason("https://a.example/mcp?[REDACTED]", "");
+        assert!(unread.contains("unlock the keychain"), "{unread}");
+        for (url, value) in [
+            ("https://a.example/mcp?[REDACTED]", REDACTED_PLACEHOLDER),
+            ("https://a.example/[REDACTED]?[REDACTED]", ""),
+            ("https://a.example/[REDACTED]/mcp", ""),
+        ] {
+            let reason = reason(url, value);
+            assert!(reason.contains("enter them first: the address"), "{reason}");
+        }
     }
 
     #[test]

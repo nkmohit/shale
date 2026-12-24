@@ -1,6 +1,6 @@
 //! Conversation CRUD, tree persistence, and sidebar summaries.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use shale_core::{
@@ -114,12 +114,17 @@ pub(crate) fn advance_conversation_tx(conn: &Connection, newer: &Conversation) -
     Ok(())
 }
 
-/// Moves the active leaf down if `new_messages`, sorted by time, continue the branch that
-/// ends there. Otherwise they would be stored below the last visible message.
+/// Moves the active leaf down if new messages continue the branch that ends there. Otherwise
+/// they would be stored below the last visible message.
+///
+/// `messages` are all messages of the file, sorted by time, and `stored` the ones that were
+/// here before. Those count as well, because an import that was cut off can have stored the
+/// first messages below the active leaf already.
 pub(crate) fn extend_active_branch_tx(
     conn: &Connection,
     id: ConversationId,
-    new_messages: &[&Message],
+    messages: &[&Message],
+    stored: &HashSet<MessageId>,
 ) -> StoreResult<()> {
     let stored_leaf: Option<String> = conn.query_row(
         "SELECT active_leaf FROM conversations WHERE id = ?1",
@@ -130,7 +135,7 @@ pub(crate) fn extend_active_branch_tx(
         return Ok(());
     };
     // Of several replies to the same message, the newest wins.
-    let next: HashMap<MessageId, MessageId> = new_messages
+    let next: HashMap<MessageId, MessageId> = messages
         .iter()
         .filter_map(|m| Some((m.parent_id?, m.id)))
         .collect();
@@ -138,7 +143,7 @@ pub(crate) fn extend_active_branch_tx(
     while let Some(&child) = next.get(&leaf) {
         leaf = child;
     }
-    if leaf != stored_leaf {
+    if leaf != stored_leaf && !stored.contains(&leaf) {
         conn.execute(
             "UPDATE conversations SET active_leaf = ?2 WHERE id = ?1",
             params![id.to_string(), leaf.to_string()],

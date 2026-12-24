@@ -272,7 +272,9 @@ fn merge_new_messages_tx(
     new_messages.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
     write_messages(tx, &new_messages, notes)?;
     advance_conversation_tx(tx, conv)?;
-    extend_active_branch_tx(tx, conv.id, &new_messages)?;
+    let mut messages: Vec<&Message> = tree.all_messages().collect();
+    messages.sort_by(|a, b| a.created_at.cmp(&b.created_at).then(a.id.cmp(&b.id)));
+    extend_active_branch_tx(tx, conv.id, &messages, &stored)?;
 
     report.messages_merged += new_messages.len() as u64;
     notes.differing += differing;

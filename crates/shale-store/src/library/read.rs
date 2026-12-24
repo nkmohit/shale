@@ -10,7 +10,7 @@ use shale_core::library::clean_name;
 use crate::error::{StoreError, StoreResult};
 
 use super::format::{
-    HeaderProbe, LIBRARY_FORMAT, LIBRARY_VERSION, MAX_RECORD_BYTES, Record, check_line,
+    HeaderProbe, LIBRARY_FORMAT, LIBRARY_VERSION, MAX_RECORD_BYTES, Record, SetupSize, check_line,
 };
 
 /// Most bytes on the first line, which only names the format.
@@ -31,6 +31,7 @@ pub(super) struct LibraryReader<'a> {
     line: Vec<u8>,
     line_number: u64,
     position: u8,
+    setup_size: SetupSize,
     cancel: &'a AtomicBool,
 }
 
@@ -42,6 +43,7 @@ impl<'a> LibraryReader<'a> {
             line: Vec::new(),
             line_number: 0,
             position: 0,
+            setup_size: SetupSize::default(),
             cancel,
         };
         let is_complete = reader.read_line(MAX_HEADER_BYTES)?;
@@ -89,6 +91,7 @@ impl<'a> LibraryReader<'a> {
             serde_json::from_slice(&self.line).map_err(|err| self.damaged(&err.to_string()))?;
         record
             .check_size(bytes)
+            .and_then(|()| self.setup_size.add(&record, bytes))
             .map_err(|reason| self.damaged(&reason))?;
         if record.position() < self.position {
             return Err(self.damaged("its place in the file is wrong"));

@@ -5,11 +5,13 @@
 //! and runs follow in short steps, see [`super::steps`].
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use rusqlite::{Connection, Transaction, TransactionBehavior, params};
 use shale_core::library::{
     LibraryCounts, LibraryImportChoices, LibraryImportReport, LibraryKnowledgeFolder, clean_name,
+    short_list,
 };
 use shale_core::mcp::{MAX_MCP_TOOL_TIMEOUT_SECS, MIN_MCP_TOOL_TIMEOUT_SECS};
 use shale_core::{
@@ -31,7 +33,7 @@ use crate::repo::{
 use super::LibraryImportOutcome;
 use super::format::{ChatSize, LibraryProvider, LibraryServer, LibrarySettings, Record};
 use super::portable::{
-    MAX_NAME_LENGTH, clean_arena_run, clean_params, clean_text, describe_transport,
+    MAX_NAME_LENGTH, clean_arena_run, clean_params, clean_text, describe_transport, excess_parts,
     mark_missing_values, name_or, portable_provider_address, portable_transport,
 };
 use super::read::{LibraryReader, ReadRecord};
@@ -45,8 +47,14 @@ pub(super) const IMPORTED_SERVERS_SETTING_KEY: &str = "library.imported_mcp_serv
 /// Most remarks in a report. Every chat of a hostile file could cause one.
 const MAX_NOTES: usize = 200;
 
-/// Longest id of an MCP server or a prompt in a file.
+/// Longest id of an MCP server or a prompt in a file, and longest command of a prompt.
 const MAX_ID_BYTES: usize = 200;
+
+/// Most MCP servers that a preset turns on.
+const MAX_PRESET_SERVERS: usize = 100;
+
+/// Characters of a list of names within one line of the report.
+const MAX_LIST_LENGTH: usize = 1000;
 
 /// What happens with chats and Arena runs.
 #[derive(Clone, Copy)]
@@ -60,6 +68,8 @@ pub(super) enum Target<'a> {
 struct WrittenChat {
     is_new: bool,
     messages: u64,
+    /// The user deleted it here before it was complete, so nothing of it was added.
+    is_deleted: bool,
 }
 
 /// A chat whose messages are still being read.
@@ -153,6 +163,12 @@ impl<'a> Importer<'a> {
                 Record::Chat(_) | Record::Message(_) | Record::ArenaRun(_) | Record::End(_)
             ) {
                 self.next_record = Some(read);
+                if let Some(tx) = tx
+                    && !self.added_servers.is_empty()
+                {
+                    let ids = serde_json::to_string(&self.imported_servers)?;
+                    set_setting_tx(tx, IMPORTED_SERVERS_SETTING_KEY, &ids)?;
+                }
                 return Ok(());
             }
             self.count(reader, &read.record)?;
@@ -235,10 +251,17 @@ impl<'a> Importer<'a> {
 
     /// Replaces the settings if the user agreed. This is the last step, because Shale then
     /// has to load them again before the user changes one: a change saves all of them.
-    pub(super) fn replace_settings(&mut self, steps: &Steps<'_>) -> StoreResult<()> {
+    pub(super) fn replace_settings(
+        &mut self,
+        steps: &Steps<'_>,
+        cancel: &AtomicBool,
+    ) -> StoreResult<()> {
         let Some(settings) = self.new_settings.take() else {
             return Ok(());
         };
+        if cancel.load(Ordering::Acquire) {
+            return Err(StoreError::Stopped);
+        }
         steps.run(|tx| {
             // The user can have changed others since the import began.
             let mut preferences: AppPreferences = match get_setting_tx(tx, PREFERENCES_SETTING_KEY)?
@@ -266,16 +289,22 @@ impl<'a> Importer<'a> {
         self.report.unfinished = Some(reason);
     }
 
-    /// Returns the outcome, and whether messages were added.
-    pub(super) fn finish(mut self) -> (LibraryImportOutcome, bool) {
+    pub(super) fn has_new_messages(&self) -> bool {
+        self.report.added.messages + self.report.messages_added_to_chats > 0
+    }
+
+    pub(super) fn finish(mut self) -> LibraryImportOutcome {
         let mut notes = Vec::new();
         if !self.replaced.is_empty() {
-            notes.push(format!("Replaced: {}", self.replaced.join(", ")));
+            notes.push(format!(
+                "Replaced: {}",
+                short_list(&self.replaced, MAX_LIST_LENGTH)
+            ));
         }
         if !self.kept.is_empty() {
             notes.push(format!(
                 "Set up differently here and kept: {}",
-                self.kept.join(", ")
+                short_list(&self.kept, MAX_LIST_LENGTH)
             ));
         }
         if self.chats_without_folder > 0 {
@@ -290,15 +319,11 @@ impl<'a> Importer<'a> {
         notes.append(&mut self.chat_report.warnings);
         notes.append(&mut self.report.notes);
         self.report.notes = notes;
-        let has_new_messages = self.report.added.messages + self.report.messages_added_to_chats > 0;
-        (
-            LibraryImportOutcome {
-                report: self.report,
-                extended_chats: self.chat_report.merged_conversations,
-                added_servers: self.added_servers,
-            },
-            has_new_messages,
-        )
+        LibraryImportOutcome {
+            report: self.report,
+            extended_chats: self.chat_report.merged_conversations,
+            added_servers: self.added_servers,
+        }
     }
 
     fn note(&mut self, note: String) {
@@ -344,6 +369,13 @@ impl<'a> Importer<'a> {
         server: LibraryServer,
     ) -> StoreResult<()> {
         let name = name_or(&server.name, "MCP server");
+        if let Some(reason) = excess_parts(&server.transport) {
+            self.note(format!(
+                "Skipped MCP server {}: {reason}",
+                quoted_title(&name)
+            ));
+            return Ok(());
+        }
         let Some(mut transport) =
             portable_transport(&server.transport).filter(|_| server.id.len() <= MAX_ID_BYTES)
         else {
@@ -394,7 +426,7 @@ impl<'a> Importer<'a> {
             self.report.servers_to_complete.push(format!(
                 "{}: {}",
                 quoted_title(&name),
-                missing.join(", ")
+                short_list(&missing, MAX_LIST_LENGTH)
             ));
         }
         let config = McpServerConfig {
@@ -422,15 +454,12 @@ impl<'a> Importer<'a> {
                         .and_then(|secs| i64::try_from(secs).ok()),
                 ],
             )?;
+            // Saved by `run_setup` once for all servers.
             self.imported_servers.insert(server.id.clone(), id.clone());
-            set_setting_tx(
-                tx,
-                IMPORTED_SERVERS_SETTING_KEY,
-                &serde_json::to_string(&self.imported_servers)?,
-            )?;
+            // Not in a preview, which would only hold them in memory.
+            self.added_servers.push(config);
         }
         self.server_ids.insert(server.id, id);
-        self.added_servers.push(config);
         Ok(())
     }
 
@@ -451,11 +480,25 @@ impl<'a> Importer<'a> {
         clean_params(&mut preset.default_params);
         preset.hotkey_slot = preset.hotkey_slot.filter(|slot| (1..=9).contains(slot));
         // Only servers of this file, so that it cannot refer to others that are set up here.
-        preset.enabled_mcp_servers = preset
+        let mut seen = HashSet::new();
+        let servers: Vec<&String> = preset
             .enabled_mcp_servers
             .iter()
-            .filter_map(|id| self.server_ids.get(id).cloned())
+            .filter_map(|id| self.server_ids.get(id))
+            .filter(|id| seen.insert(*id))
             .collect();
+        let has_too_many_servers = servers.len() > MAX_PRESET_SERVERS;
+        preset.enabled_mcp_servers = servers
+            .into_iter()
+            .take(MAX_PRESET_SERVERS)
+            .cloned()
+            .collect();
+        if has_too_many_servers {
+            self.note(format!(
+                "Preset {} turns on only the first {MAX_PRESET_SERVERS} of its MCP servers",
+                quoted_title(&preset.name)
+            ));
+        }
 
         let existing = self.rows.presets.iter().find(|here| here.id == preset.id);
         if let Some(existing) = existing {
@@ -517,7 +560,10 @@ impl<'a> Importer<'a> {
             .map(|tag| clean_name(tag, 100))
             .filter(|tag| !tag.is_empty())
             .collect();
-        if prompt.validate().is_err() || prompt.id.len() > MAX_ID_BYTES {
+        if prompt.validate().is_err()
+            || prompt.id.len() > MAX_ID_BYTES
+            || prompt.command.len() > MAX_ID_BYTES
+        {
             self.note(format!(
                 "Skipped prompt {}: its command, title or text cannot be used",
                 quoted_title(&clean_name(&prompt.command, 60))
@@ -707,12 +753,15 @@ impl<'a> Importer<'a> {
             Target::Import(steps) => self.write_chat(steps, tree, &title)?,
         };
         self.count_chat(&written);
-        self.chats_without_folder += u64::from(written.is_new && lost_folder);
+        self.chats_without_folder +=
+            u64::from(written.is_new && lost_folder && !written.is_deleted);
         Ok(())
     }
 
     fn count_chat(&mut self, written: &WrittenChat) {
-        if written.is_new {
+        if written.is_deleted {
+            // A remark says so.
+        } else if written.is_new {
             self.report.added.chats += 1;
             self.report.added.messages += written.messages;
         } else if written.messages > 0 {
@@ -730,6 +779,7 @@ impl<'a> Importer<'a> {
             return Ok(WrittenChat {
                 is_new: true,
                 messages,
+                is_deleted: false,
             });
         }
         // Runs the real merge without the messages and takes it back, so that the preview
@@ -754,6 +804,7 @@ impl<'a> Importer<'a> {
                 .unwritten
                 .take()
                 .map_or(0, |m| m.len() as u64),
+            is_deleted: false,
         })
     }
 
@@ -766,7 +817,6 @@ impl<'a> Importer<'a> {
         title: &str,
     ) -> StoreResult<WrittenChat> {
         let id = tree.conversation().id;
-        let created_at = tree.conversation().created_at;
         let some_message = tree.all_messages().next().map(|message| message.id);
         self.chat_notes.unwritten = Some(Vec::new());
         let (mut written, mut unwritten, unfinished) = steps.run(|tx| {
@@ -796,6 +846,7 @@ impl<'a> Importer<'a> {
             let mut written = WrittenChat {
                 is_new: before.is_none(),
                 messages: insert_some_messages(tx, started, &mut unwritten)?,
+                is_deleted: false,
             };
             while has_new_ids && !unwritten.as_slice().is_empty() {
                 written.messages += insert_some_messages(tx, started, &mut unwritten)?;
@@ -805,7 +856,7 @@ impl<'a> Importer<'a> {
             if !unwritten.as_slice().is_empty()
                 && let Some(after) = ChatPosition::load(tx, id)?
             {
-                let meanwhile = before.unwrap_or_else(|| ChatPosition::unfinished(created_at));
+                let meanwhile = before.unwrap_or(ChatPosition::UNFINISHED);
                 meanwhile.replace(tx, id, &after)?;
                 unfinished = Some((meanwhile, after));
             }
@@ -830,9 +881,14 @@ impl<'a> Importer<'a> {
                 Ok(Some(inserted)) => written.messages += inserted,
                 Ok(None) => {
                     self.note(format!(
-                        "Chat {title} was deleted here during the import and is not complete"
+                        "Chat {title} was deleted here during the import and was not added again"
                     ));
-                    break;
+                    // No window can load it again.
+                    self.chat_report
+                        .merged_conversations
+                        .retain(|other| *other != id);
+                    written.is_deleted = true;
+                    return Ok(written);
                 }
                 Err(error) => {
                     self.note(format!(

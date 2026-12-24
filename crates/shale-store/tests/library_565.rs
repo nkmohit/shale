@@ -736,13 +736,11 @@ fn others_can_write_while_a_long_chat_is_imported() {
     );
 }
 
-#[test]
-fn a_long_chat_that_was_cut_off_is_completed_by_the_next_import() {
+/// Imports `long` with an error in the middle, and then again.
+fn import_in_two_parts(long: &ConversationTree, target: &Profile) {
     let source = Profile::new();
-    let long = long_chat(3_000);
-    source.store.save_tree(&long).unwrap();
+    source.store.save_tree(long).unwrap();
     let path = source.export();
-    let target = Profile::new();
     let conn = Connection::open(target.dir.path().join("shale.db")).unwrap();
     conn.execute_batch(
         "CREATE TRIGGER fail BEFORE INSERT ON messages
@@ -760,7 +758,8 @@ fn a_long_chat_that_was_cut_off_is_completed_by_the_next_import() {
         "{:?}",
         report.notes
     );
-    assert!((1..2_900).contains(&report.added.messages));
+    let added = report.added.messages + report.messages_added_to_chats;
+    assert!((1..2_900).contains(&added));
     conn.execute_batch("DROP TRIGGER fail").unwrap();
 
     let report = target.import(&path, NO).unwrap().report;
@@ -771,6 +770,268 @@ fn a_long_chat_that_was_cut_off_is_completed_by_the_next_import() {
         stored.conversation().active_leaf,
         long.conversation().active_leaf
     );
+}
+
+#[test]
+fn a_long_chat_that_was_cut_off_is_completed_by_the_next_import() {
+    let mut long = long_chat(3_000);
+    // As in a chat that was never changed after it was created.
+    long.conversation_mut().updated_at = long.conversation().created_at;
+    import_in_two_parts(&long, &Profile::new());
+}
+
+#[test]
+fn a_chat_from_here_that_was_cut_off_ends_at_its_new_last_message() {
+    let long = long_chat(3_000);
+    let target = Profile::new();
+    // Changed here after the file was written, so the file does not decide where it ends.
+    let mut conversation = long.conversation().clone();
+    conversation.updated_at = chrono::Utc::now();
+    let root = long.all_messages().find(|m| m.parent_id.is_none()).unwrap();
+    conversation.active_leaf = Some(root.id);
+    let here = ConversationTree::from_messages(conversation, vec![root.clone()]).unwrap();
+    target.store.save_tree(&here).unwrap();
+    import_in_two_parts(&long, &target);
+}
+
+#[test]
+fn a_chat_that_is_deleted_during_its_import_is_not_counted() {
+    let source = Profile::new();
+    let long = long_chat(3_000);
+    source.store.save_tree(&long).unwrap();
+    let path = source.export();
+    let target = Profile::new();
+    // The first step ends by marking the new chat as unfinished.
+    Connection::open(target.dir.path().join("shale.db"))
+        .unwrap()
+        .execute_batch(
+            "CREATE TRIGGER remove AFTER UPDATE ON conversations WHEN NEW.updated_at = 0
+             BEGIN
+                 DELETE FROM messages WHERE conversation_id = NEW.id;
+                 DELETE FROM conversations WHERE id = NEW.id;
+             END",
+        )
+        .unwrap();
+    let outcome = target.import(&path, NO).unwrap();
+    let report = outcome.report;
+    assert_eq!((report.added.chats, report.added.messages), (0, 0));
+    assert_eq!(report.already_here.chats, 0);
+    assert_eq!(outcome.extended_chats, []);
+    assert!(
+        report
+            .notes
+            .iter()
+            .any(|note| note.contains("\"Long\" was deleted here")),
+        "{:?}",
+        report.notes
+    );
+    assert!(target.store.list_conversations().unwrap().is_empty());
+}
+
+/// The windows load the new settings only after the import, and until then every change of
+/// one setting would save the old values of all others.
+#[test]
+fn settings_are_replaced_after_everything_that_takes_time() {
+    let source = Profile::new();
+    source.store.save_tree(&long_chat(3_000)).unwrap();
+    let preferences = AppPreferences {
+        monthly_budget_usd: 70.0,
+        ..AppPreferences::default()
+    };
+    source
+        .store
+        .set_setting_json(PREFERENCES, &preferences)
+        .unwrap();
+    let path = source.export();
+    let target = Profile::new();
+    let conn = Connection::open(target.dir.path().join("shale.db")).unwrap();
+    let index_size = "SELECT COUNT(*) FROM messages_fts_data";
+    conn.execute_batch(&format!(
+        "CREATE TABLE index_size_then (size INTEGER);
+         CREATE TRIGGER record AFTER INSERT ON app_settings WHEN NEW.key = '{PREFERENCES}'
+         BEGIN INSERT INTO index_size_then {index_size}; END"
+    ))
+    .unwrap();
+    target.import(&path, YES).unwrap();
+    let size = |sql: &str| -> i64 { conn.query_row(sql, [], |row| row.get(0)).unwrap() };
+    // Merging the search index makes it smaller, and nothing is left to merge.
+    assert_eq!(size("SELECT size FROM index_size_then"), size(index_size));
+}
+
+/// Writes `lines` with the right number of items at the end.
+fn write_counted_lines(path: &Path, mut lines: Vec<Value>) {
+    let counted = |kind: &str| lines.iter().filter(|line| line["type"] == kind).count();
+    let (servers, presets, prompts) = (counted("mcp_server"), counted("preset"), counted("prompt"));
+    let end = &mut lines.last_mut().unwrap()["data"];
+    end["mcp_servers"] = json!(servers);
+    end["presets"] = json!(presets);
+    end["prompts"] = json!(prompts);
+    write_lines(path, &lines);
+}
+
+/// A small file must not become a preview or a stored row of many megabytes.
+#[test]
+fn a_prepared_file_cannot_fill_the_preview_or_the_memory() {
+    let (source, _) = filled();
+    let mut lines = lines_of(&source.export());
+    let like = |kind: &str| {
+        let index = lines.iter().position(|line| line["type"] == kind).unwrap();
+        (index, lines[index].clone())
+    };
+    let ((server_at, _), (preset_at, preset), (prompt_at, prompt)) =
+        (like("mcp_server"), like("preset"), like("prompt"));
+    let server = |id: &str, transport: Value| json!({"type": "mcp_server", "data": {"id": id, "name": id, "transport": transport}});
+    let template = |kind: &str| {
+        let config = source
+            .store
+            .list_mcp_servers()
+            .unwrap()
+            .into_iter()
+            .find(|server| server.name == kind)
+            .unwrap();
+        serde_json::to_value(config.transport).unwrap()
+    };
+    let command = |count: usize| {
+        let mut transport = template("Files");
+        transport["args"] = json!(vec![""; count]);
+        transport
+    };
+    let names = |count: usize| -> Value {
+        (0..count)
+            .map(|n| (format!("{}{n}", "NAME_".repeat(15)), json!("")))
+            .collect::<serde_json::Map<_, _>>()
+            .into()
+    };
+    let mut many_variables = command(0);
+    many_variables["env"] = names(5_000);
+    let mut many_headers = template("Remote");
+    many_headers["headers"] = names(5_000);
+    let mut long_address = template("Remote");
+    long_address["url"] = json!(format!("https://a.example{}", "/b".repeat(200_000)));
+    let mut allowed = command(200);
+    allowed["env"] = names(100);
+
+    // From the back, so that the places found above stay right.
+    let mut long_command = prompt;
+    long_command["data"]["id"] = json!("custom:long");
+    long_command["data"]["command"] = json!(format!("/{}", "x".repeat(500_000)));
+    lines.insert(prompt_at, long_command);
+    let mut busy_preset = preset;
+    busy_preset["data"]["id"] = json!(PresetId::new());
+    busy_preset["data"]["name"] = json!("Busy");
+    let mut ids: Vec<String> = (0..150).map(|n| format!("tiny-{n}")).collect();
+    ids.extend(vec!["tiny-0".to_owned(); 200_000]);
+    busy_preset["data"]["enabled_mcp_servers"] = json!(ids);
+    lines.insert(preset_at, busy_preset);
+    for n in 0..150 {
+        lines.insert(server_at, server(&format!("tiny-{n}"), command(0)));
+    }
+    for (id, transport) in [
+        ("many-arguments", command(1_000_000)),
+        ("many-variables", many_variables),
+        ("many-headers", many_headers),
+        ("long-address", long_address),
+        ("allowed", allowed),
+    ] {
+        lines.insert(server_at, server(id, transport));
+    }
+
+    let target = Profile::new();
+    write_counted_lines(&target.file(), lines);
+    let preview = target.preview(&target.file()).unwrap();
+    for reason in [
+        "\"many-arguments\": it has more than 200 arguments",
+        "\"many-variables\": it has more than 100 variables",
+        "\"many-headers\": it has more than 100 headers",
+        "\"long-address\": its address",
+        "Skipped prompt \"/xxx",
+        "Preset \"Busy\" turns on only the first 100",
+    ] {
+        assert!(
+            preview.notes.iter().any(|note| note.contains(reason)),
+            "{reason}: {:?}",
+            preview.notes
+        );
+    }
+    let allowed = preview
+        .servers_to_complete
+        .iter()
+        .find(|line| line.starts_with("\"allowed\""))
+        .unwrap();
+    assert!(allowed.contains("argument 1, argument 2"), "{allowed}");
+    assert!(allowed.ends_with(" more"), "{allowed}");
+    let shown = [
+        &preview.servers_to_complete,
+        &preview.kept_addresses,
+        &preview.differing,
+        &preview.differing_settings,
+        &preview.notes,
+    ];
+    for line in shown.into_iter().flatten() {
+        assert!(line.len() < 2_000, "{} bytes: {line:.200}", line.len());
+    }
+
+    let report = target.import(&target.file(), NO).unwrap().report;
+    assert_eq!(report.added, preview.added);
+    assert_eq!(report.notes, preview.notes);
+    let presets = target.store.list_presets().unwrap();
+    let busy = presets.iter().find(|p| p.name == "Busy").unwrap();
+    assert_eq!(busy.enabled_mcp_servers.len(), 100);
+    let largest: i64 = Connection::open(target.dir.path().join("shale.db"))
+        .unwrap()
+        .query_row(
+            "SELECT MAX(LENGTH(transport_json)) FROM mcp_servers",
+            [],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert!(largest < 20_000, "{largest}");
+}
+
+#[test]
+fn an_export_keeps_to_the_size_that_an_import_accepts() {
+    let source = Profile::new();
+    let text = "word ".repeat(3 * 1024 * 1024);
+    for n in 1..=5 {
+        source
+            .store
+            .upsert_prompt_template(&PromptTemplate::new(
+                format!("/large-{n}"),
+                format!("Large {n}"),
+                &text,
+            ))
+            .unwrap();
+    }
+    let path = source.file();
+    let outcome = source
+        .store
+        .export_library(&path, &SavePermission::CreateOnly, &AtomicBool::new(false))
+        .unwrap();
+    let LibraryExportOutcome::Written(report) = outcome else {
+        panic!("the name was free");
+    };
+    assert_eq!(report.left_out.len(), 1, "{:?}", report.left_out);
+    assert!(
+        report.left_out[0].starts_with("\"Large 5\": ") && report.left_out[0].contains("64 MiB"),
+        "{:?}",
+        report.left_out
+    );
+    let target = Profile::new();
+    let added = target.preview(&path).unwrap().added;
+    assert_eq!(added.prompts, 4);
+
+    let mut lines = lines_of(&path);
+    let last = lines
+        .iter()
+        .rposition(|line| line["type"] == "prompt" && line["data"]["title"] == "Large 4")
+        .unwrap();
+    let mut fifth = lines[last].clone();
+    fifth["data"]["id"] = json!("custom:large-5");
+    fifth["data"]["command"] = json!("/large-5");
+    lines.insert(last + 1, fifth);
+    write_counted_lines(&target.file(), lines);
+    let error = target.preview(&target.file()).unwrap_err().to_string();
+    assert!(error.contains("64 MiB"), "{error}");
 }
 
 #[test]

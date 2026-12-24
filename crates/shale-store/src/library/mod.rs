@@ -117,10 +117,9 @@ impl Store {
         importer.run_setup(&mut reader, None)?;
         importer.run_items(&mut reader, Target::Preview(self))?;
         ensure_unchanged(path, &file)?;
-        let (outcome, _) = importer.finish();
         Ok(LibraryImportPreview {
             file,
-            report: outcome.report,
+            report: importer.finish().report,
         })
     }
 
@@ -133,6 +132,8 @@ impl Store {
     ///
     /// `new_keychain_account` returns a keychain account that has never been used. The file
     /// cannot choose one, because an existing key would then go to an address of its choice.
+    ///
+    /// The settings are replaced at the very end. The caller has to load them right away.
     pub fn import_library(
         &self,
         path: &Path,
@@ -154,8 +155,14 @@ impl Store {
         let steps = Steps::new(self, &check_file);
         let result = importer
             .run_items(&mut reader, Target::Import(&steps))
-            .and_then(|()| importer.replace_settings(&steps));
-        let is_finished = result.is_ok();
+            .and_then(|()| {
+                if importer.has_new_messages() {
+                    merge_search_index(self, cancel);
+                }
+                // Nothing may follow that takes time. The windows still have the old settings,
+                // and changing one of them saves all, until the caller has loaded these.
+                importer.replace_settings(&steps, cancel)
+            });
         if let Err(error) = result {
             if !importer.has_changed_anything() {
                 return Err(error);
@@ -165,11 +172,7 @@ impl Store {
                 error => reason_of(&error),
             });
         }
-        let (outcome, has_new_messages) = importer.finish();
-        if is_finished && has_new_messages {
-            merge_search_index(self, cancel);
-        }
-        Ok(outcome)
+        Ok(importer.finish())
     }
 }
 

@@ -17,6 +17,16 @@ use super::format::LibrarySettings;
 /// Longest name of anything, in visible characters.
 pub(super) const MAX_NAME_LENGTH: usize = 500;
 
+/// Most arguments of an MCP server, far more than a real one has. Each one that is left out is
+/// something that the user has to enter.
+const MAX_ARGUMENTS: usize = 200;
+
+/// Most variables or headers of an MCP server.
+const MAX_NAMES: usize = 100;
+
+/// Most parts between the slashes of an address. Each one can become a `[REDACTED]`.
+const MAX_ADDRESS_SEGMENTS: usize = 100;
+
 /// A program that runs a package named in its arguments. For every other command, also
 /// `node` and `python` with a script, any argument can be a secret.
 struct Launcher {
@@ -257,7 +267,6 @@ fn portable_command(command: &str) -> String {
 
 /// Names of variables or headers with empty values.
 fn portable_names(values: &BTreeMap<String, String>) -> BTreeMap<String, String> {
-    const MAX_NAMES: usize = 100;
     values
         .keys()
         .filter(|name| {
@@ -293,6 +302,9 @@ pub(super) fn portable_address(address: &str) -> Option<String> {
     if !is_host {
         return None;
     }
+    if path.split('/').count() > MAX_ADDRESS_SEGMENTS {
+        return None;
+    }
     let mut portable = format!("{scheme}://{host}");
     if rest.len() > authority.len() {
         portable.push('/');
@@ -320,6 +332,22 @@ pub(super) fn portable_provider_address(address: &str) -> Option<String> {
         Some(String::new())
     } else {
         portable_address(address)
+    }
+}
+
+/// Why a server has too many parts for a library file. Without this, a small file could fill
+/// the memory and the preview.
+pub(super) fn excess_parts(transport: &McpTransport) -> Option<String> {
+    let (args, names, kind) = match transport {
+        McpTransport::Stdio { args, env, .. } => (args.len(), env.len(), "variables"),
+        McpTransport::Http { headers, .. } => (0, headers.len(), "headers"),
+    };
+    if args > MAX_ARGUMENTS {
+        Some(format!("it has more than {MAX_ARGUMENTS} arguments"))
+    } else if names > MAX_NAMES {
+        Some(format!("it has more than {MAX_NAMES} {kind}"))
+    } else {
+        None
     }
 }
 
@@ -677,6 +705,7 @@ mod tests {
         assert_eq!(address("file:///etc/passwd"), None);
         assert_eq!(address("https://ho st/"), None);
         assert_eq!(address("https://"), None);
+        assert_eq!(address(&format!("https://a{}", "/b".repeat(101))), None);
     }
 
     #[test]

@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use shale_core::library::{LibraryImportChoices, LibraryTransferUpdate};
 use shale_core::{
-    AppPreferences, CoreEvent, FileIdentity, ImportSummary, NotificationLevel, ProviderId,
-    SavePermission, WindowId,
+    AppPreferences, CoreEvent, FileIdentity, ImportSummary, McpServerConfig, NotificationLevel,
+    ProviderId, SavePermission, WindowId,
 };
 use shale_providers::own_endpoint_keychain_account;
 use shale_store::{LibraryExportOutcome, LibraryImportOutcome, StoreError};
@@ -67,6 +67,7 @@ async fn run_library_transfer(
     cancel: BackgroundTaskCancel,
 ) {
     let store = Arc::clone(&state.store);
+    let is_import = matches!(transfer, LibraryTransfer::Import { .. });
     let cancel_flag = cancel.flag();
     // Sets the flag when the app shuts down.
     let bridge_cancel = cancel.clone();
@@ -119,8 +120,12 @@ async fn run_library_transfer(
         },
         Err(error) => {
             tracing::error!(error = %error, "library transfer panicked");
-            LibraryTransferUpdate::Failed {
-                reason: "An internal error interrupted it.".to_owned(),
+            if is_import {
+                state.show_interrupted_import().await
+            } else {
+                LibraryTransferUpdate::Interrupted {
+                    reason: "An internal error interrupted it.".to_owned(),
+                }
             }
         }
     };
@@ -147,6 +152,11 @@ async fn run_library_transfer(
             "Library Transfer Failed",
             format!("{reason}\nNothing was written or changed."),
         ),
+        LibraryTransferUpdate::Interrupted { reason } => state.notify(
+            NotificationLevel::Error,
+            "Library Transfer Interrupted",
+            reason.clone(),
+        ),
         LibraryTransferUpdate::NeedsReplaceConfirmation { .. }
         | LibraryTransferUpdate::Previewed { .. }
         | LibraryTransferUpdate::Stopped => {}
@@ -162,16 +172,13 @@ impl EngineState {
         });
     }
 
-    /// Brings every cache and window up to date after an import.
-    async fn show_imported_library(
-        self: &Arc<Self>,
-        outcome: LibraryImportOutcome,
-    ) -> LibraryTransferUpdate {
+    /// Brings every cache and list up to date with what an import has saved.
+    async fn refresh_after_import(self: &Arc<Self>, added_servers: Vec<McpServerConfig>) {
         // First, because a setting that the user changes now is saved with all others.
         self.reload_preferences_after_import();
         self.clear_tree_cache();
         self.clear_deletion_marks_of_stored_conversations().await;
-        for server in outcome.added_servers {
+        for server in added_servers {
             self.mcp.upsert_server(server).await;
         }
         self.emit_mcp_snapshot();
@@ -181,6 +188,36 @@ impl EngineState {
         self.emit_presets_updated().await;
         self.emit_prompt_templates_updated().await;
         self.emit_cost_summary().await;
+    }
+
+    /// Shows what is stored after an import that panicked. Each of its steps is saved or
+    /// not, but nobody knows which ones were.
+    pub(super) async fn show_interrupted_import(self: &Arc<Self>) -> LibraryTransferUpdate {
+        let store = Arc::clone(&self.store);
+        let servers = match tokio::task::spawn_blocking(move || store.list_mcp_servers()).await {
+            Ok(Ok(servers)) => servers,
+            Ok(Err(error)) => {
+                tracing::warn!(error = %error, "could not load MCP servers after an import");
+                Vec::new()
+            }
+            Err(error) => {
+                tracing::error!(error = %error, "load MCP servers panicked");
+                Vec::new()
+            }
+        };
+        let is_new = |server: &McpServerConfig| self.mcp.status(&server.id).is_none();
+        self.refresh_after_import(servers.into_iter().filter(is_new).collect())
+            .await;
+        LibraryTransferUpdate::Interrupted {
+            reason: "An internal error interrupted the import. Parts of the library may have been added. You can import the same file again: what is here already is skipped.".to_owned(),
+        }
+    }
+
+    async fn show_imported_library(
+        self: &Arc<Self>,
+        outcome: LibraryImportOutcome,
+    ) -> LibraryTransferUpdate {
+        self.refresh_after_import(outcome.added_servers).await;
         let report = outcome.report;
         // Windows that show a chat that gained messages load it again.
         self.emit(CoreEvent::ImportCompleted {
@@ -222,5 +259,53 @@ impl EngineState {
                 Err(error) => tracing::error!(error = %error, "load preferences panicked"),
             }
         });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use shale_core::Conversation;
+
+    use super::*;
+
+    /// After a panic, nobody knows which steps of an import were saved.
+    #[tokio::test]
+    async fn interrupted_library_import_shows_what_is_stored_and_claims_nothing_565() {
+        let (state, mut event_rx) = super::super::tests::test_engine_state();
+        let conversation = Conversation::new("Imported");
+        state.store.create_conversation(&conversation).unwrap();
+        state
+            .store
+            .upsert_mcp_server(&McpServerConfig {
+                id: "imported".into(),
+                name: "Imported".into(),
+                transport: shale_core::McpTransport::Http {
+                    url: "https://a.example/mcp".into(),
+                    headers: Default::default(),
+                },
+                enabled: false,
+                tool_timeout_secs: None,
+            })
+            .unwrap();
+
+        let update = state.show_interrupted_import().await;
+        let LibraryTransferUpdate::Interrupted { reason } = update else {
+            panic!("{update:?}");
+        };
+        assert!(reason.contains("may have been added"), "{reason}");
+        assert!(!reason.contains("Nothing was"), "{reason}");
+        let (mut shows_chat, mut shows_server) = (false, false);
+        while let Ok(event) = event_rx.try_recv() {
+            match event {
+                CoreEvent::ConversationsLoaded { conversations, .. } => {
+                    shows_chat = conversations.iter().any(|c| c.id == conversation.id);
+                }
+                CoreEvent::McpServersUpdated { servers, .. } => {
+                    shows_server = servers.iter().any(|(server, _)| server.id == "imported");
+                }
+                _ => {}
+            }
+        }
+        assert!(shows_chat && shows_server);
     }
 }
