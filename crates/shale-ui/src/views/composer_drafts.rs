@@ -89,14 +89,19 @@ struct OpenRootViews(Vec<WeakEntity<ShaleRootView>>);
 
 impl Global for OpenRootViews {}
 
-/// Reports the drafts of all windows to the engine. Call this before the engine shuts down.
+/// Reports the drafts and unsaved chat settings of all windows to the engine. Call this before the
+/// engine shuts down.
 pub fn flush_composer_drafts(cx: &mut App) {
     let views = cx
         .try_global::<OpenRootViews>()
         .map(|open| open.0.clone())
         .unwrap_or_default();
     for view in views {
-        let _ = view.update(cx, |view, cx| view.save_composer_draft(true, cx));
+        let _ = view.update(cx, |view, cx| {
+            view.save_composer_draft(true, cx);
+            // An edited system prompt of a chat is otherwise saved after a pause.
+            view.bind_edited_conversation();
+        });
     }
 }
 
