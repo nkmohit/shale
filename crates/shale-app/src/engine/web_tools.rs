@@ -442,9 +442,10 @@ pub(super) async fn handle_set_web_search_key(
         Some(key) => {
             secrets.set(account, &key)?;
             // Decided once, here: the backend can change before a window shows the notice.
-            Ok(secrets
-                .is_session_only(account)
-                .then(|| SessionOnly::cause(secrets.as_ref()).notice()))
+            Ok(
+                SessionOnly::check(secrets.as_ref(), || secrets.is_session_only(account))
+                    .map(SessionOnly::notice),
+            )
         }
         None => secrets.delete(account).map(|_| None),
     })

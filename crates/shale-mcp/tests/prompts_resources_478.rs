@@ -513,3 +513,27 @@ async fn lists_that_always_end_the_session_are_not_repeated_without_end() {
     tokio::time::sleep(Duration::from_millis(600)).await;
     assert_eq!(lists(), settled);
 }
+
+/// Prompts that the old session listed are out of date if the session is replaced while
+/// the resources are being listed.
+#[tokio::test]
+async fn list_from_a_session_replaced_meanwhile_is_fetched_again() {
+    let redeployed = AtomicBool::new(false);
+    let (client, _transport, _events) = connect(
+        "2025-06-18",
+        json!({"prompts": {}, "resources": {}}),
+        move |method, _| match method {
+            "prompts/list" if redeployed.load(Ordering::SeqCst) => {
+                Ok(json!({"prompts": [{"name": "new"}]}))
+            }
+            "prompts/list" => Ok(json!({"prompts": [{"name": "old"}]})),
+            "resources/list" if !redeployed.swap(true, Ordering::SeqCst) => {
+                Err(McpError::SessionExpired)
+            }
+            "resources/list" => Ok(json!({"resources": []})),
+            _ => Err(method_not_found()),
+        },
+    )
+    .await;
+    wait_for(&client, |c| c.prompts.iter().any(|p| p.name == "new")).await;
+}

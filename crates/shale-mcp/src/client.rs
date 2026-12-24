@@ -910,12 +910,14 @@ impl McpClient {
     }
 
     /// Fetches every page of a list, applying the same page, cursor, entry, and
-    /// byte caps as `tools/list`.
+    /// byte caps as `tools/list`. `oldest_generation` is lowered to the oldest
+    /// session that any page came from.
     async fn list_all<T>(
         &self,
         method: &'static str,
         field: &'static str,
         parse: fn(&str, &Value) -> Option<CatalogEntry<T>>,
+        oldest_generation: &AtomicU64,
     ) -> McpResult<Vec<T>> {
         let mut items = Vec::new();
         let mut seen_keys: HashSet<String> = HashSet::new();
@@ -923,9 +925,10 @@ impl McpClient {
         let mut total_bytes = 0usize;
         let mut params = json!({});
         for _ in 0..MAX_LIST_PAGES {
-            let result = self
-                .request(method, Some(params), self.options.list_timeout, false)
+            let (result, generation) = self
+                .request_with_generation(method, Some(params), self.options.list_timeout, false)
                 .await?;
+            oldest_generation.fetch_min(generation, Ordering::AcqRel);
             let page = result
                 .get(field)
                 .and_then(Value::as_array)
@@ -969,18 +972,34 @@ impl McpClient {
 
     /// Lists every prompt and replaces the cached list.
     pub async fn refresh_prompts(&self) -> McpResult<()> {
-        let prompts = self.list_all("prompts/list", "prompts", parse_prompt).await;
+        self.refresh_prompts_from(&AtomicU64::new(u64::MAX)).await
+    }
+
+    async fn refresh_prompts_from(&self, oldest_generation: &AtomicU64) -> McpResult<()> {
+        let prompts = self
+            .list_all("prompts/list", "prompts", parse_prompt, oldest_generation)
+            .await;
         self.store_list("prompts", |state| &mut state.prompts, prompts)
     }
 
     /// Lists every resource and resource template and replaces both cached lists.
     pub async fn refresh_resources(&self) -> McpResult<()> {
+        self.refresh_resources_from(&AtomicU64::new(u64::MAX)).await
+    }
+
+    async fn refresh_resources_from(&self, oldest_generation: &AtomicU64) -> McpResult<()> {
         let (resources, templates) = tokio::join!(
-            self.list_all("resources/list", "resources", parse_resource),
+            self.list_all(
+                "resources/list",
+                "resources",
+                parse_resource,
+                oldest_generation
+            ),
             self.list_all(
                 "resources/templates/list",
                 "resourceTemplates",
-                parse_resource_template
+                parse_resource_template,
+                oldest_generation,
             ),
         );
         // Either list is useful alone, so keep whichever one succeeded.
@@ -1332,6 +1351,7 @@ async fn catalog_loop(
 ) {
     let mut handled = CatalogRequests::default();
     let mut first = true;
+    let mut repeats_replaced = false;
     while requests.changed().await.is_ok() {
         if !std::mem::take(&mut first) {
             tokio::time::sleep(debounce).await;
@@ -1346,30 +1366,36 @@ async fn catalog_loop(
         client
             .catalog_generation
             .store(CATALOG_BUSY, Ordering::Release);
+        let oldest_generation = AtomicU64::new(u64::MAX);
         let prompts = async {
             if requested.prompts != handled.prompts {
-                client.refresh_prompts().await
+                client.refresh_prompts_from(&oldest_generation).await
             } else {
                 Ok(())
             }
         };
         let resources = async {
             if requested.resources != handled.resources {
-                client.refresh_resources().await
+                client.refresh_resources_from(&oldest_generation).await
             } else {
                 Ok(())
             }
         };
         let (prompts, resources) = tokio::join!(prompts, resources);
+        let all_listed = prompts.is_ok() && resources.is_ok();
         for (list, result) in [("prompts", prompts), ("resources", resources)] {
             if let Err(err) = result {
                 tracing::warn!(server = %client.server_id, list, error = %err, "mcp list refresh failed");
             }
         }
-        client.catalog_generation.store(
-            client.session_generation.load(Ordering::Acquire),
-            Ordering::Release,
-        );
+        // A list from a session that was replaced meanwhile is fetched again, but only once
+        // in a row: the server may end the session on every one of these requests.
+        let current = client.session_generation.load(Ordering::Acquire);
+        let listed = oldest_generation.into_inner().min(current);
+        repeats_replaced = all_listed && listed != current && !repeats_replaced;
+        let listed = if repeats_replaced { listed } else { current };
+        client.catalog_generation.store(listed, Ordering::Release);
+        client.refresh_replaced_catalog();
         handled = requested;
     }
 }

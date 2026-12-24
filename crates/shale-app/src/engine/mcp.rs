@@ -892,9 +892,10 @@ pub(super) async fn handle_save_mcp_server(state: &Arc<EngineState>, config: Mcp
     let result = tokio::task::spawn_blocking(move || {
         store.upsert_mcp_server(&cfg_for_store)?;
         // Read after the write, so that a switch to the keychain meanwhile counts.
-        let session_only = store
-            .mcp_server_has_session_only_secret(&cfg_for_store)
-            .then(|| SessionOnly::cause(store.secrets().as_ref()).notice());
+        let session_only = SessionOnly::check(store.secrets().as_ref(), || {
+            store.mcp_server_has_session_only_secret(&cfg_for_store)
+        })
+        .map(SessionOnly::notice);
         Ok::<_, shale_store::StoreError>((store.get_mcp_server(&cfg_for_store.id), session_only))
     })
     .await;
