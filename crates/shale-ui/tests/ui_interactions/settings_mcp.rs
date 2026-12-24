@@ -1,5 +1,6 @@
 use super::helpers::*;
 use super::*;
+use shale_core::ExternalAppKind;
 
 #[gpui_kit::test]
 fn settings_mcp_and_presets_crud_emits_typed_commands(cx: &mut TestAppContext) {
@@ -372,33 +373,27 @@ fn settings_mcp_empty_state_add_edit_secrets_delete_and_import_flow(cx: &mut Tes
         AppCommand::DeleteMcpServer { server_id } if server_id == "filesystem"
     )));
 
-    // Verify Direct External Config Import commands
-    let import_paths: Vec<&str> = cmds
+    // Direct import buttons name the app; the engine resolves its platform-specific path.
+    let imported_apps: Vec<ExternalAppKind> = cmds
         .iter()
         .filter_map(|c| match c {
-            AppCommand::ImportExternalConfig { source_path } => Some(source_path.as_str()),
+            AppCommand::ImportDefaultExternalConfig { app } => Some(*app),
             _ => None,
         })
         .collect();
-    assert!(
-        import_paths
-            .iter()
-            .any(|p| p.ends_with("claude_desktop_config.json")),
-        "missing Claude Desktop import path: {import_paths:?}"
+    assert_eq!(
+        imported_apps,
+        [
+            ExternalAppKind::ClaudeDesktop,
+            ExternalAppKind::Cursor,
+            ExternalAppKind::VsCode,
+            ExternalAppKind::Zed,
+        ]
     );
-    assert!(
-        import_paths.iter().any(|p| p.contains(".cursor")),
-        "missing Cursor import path: {import_paths:?}"
-    );
-    assert!(
-        import_paths.iter().any(|p| p.contains("Code")),
-        "missing VS Code import path: {import_paths:?}"
-    );
-    assert!(
-        import_paths.iter().any(|p| p.ends_with("settings.json")),
-        "missing Zed import path: {import_paths:?}"
-    );
-    assert!(import_paths.contains(&"/tmp/custom-mcp.json"));
+    assert!(cmds.iter().any(|c| matches!(
+        c,
+        AppCommand::ImportExternalConfig { source_path } if source_path == "/tmp/custom-mcp.json"
+    )));
 }
 
 #[gpui_kit::test]
@@ -974,4 +969,505 @@ fn long_mcp_error_wraps_below_the_row_and_keeps_its_controls_in_bounds(cx: &mut 
         command,
         AppCommand::SetMcpServerEnabled { enabled, .. } if *enabled != was_enabled
     )));
+}
+
+#[gpui_kit::test]
+fn web_search_toggle_backend_key_and_citation_flow(cx: &mut TestAppContext) {
+    let mut state = demo_showcase_state();
+    state.mode = AppMode::Chat;
+    assert!(
+        !state.web_search.enabled,
+        "web search must be off by default"
+    );
+    let conversation_id = state.active_tree.as_ref().unwrap().conversation().id;
+    let message_id = state
+        .active_messages()
+        .iter()
+        .find(|m| m.role == shale_core::Role::Assistant)
+        .map(|m| m.id)
+        .unwrap();
+    let (handle, view, commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("composer-web-toggle", cx);
+        assert!(view.read(cx).state().web_search.enabled);
+        assert!(
+            !view.read(cx).state().web_search.prefer_native,
+            "the toggle must not opt into billed provider searches"
+        );
+
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::KnowledgeCitationsLoaded {
+                    conversation_id,
+                    message_id,
+                    citations: vec![shale_core::KnowledgeCitation {
+                        citation_index: 1,
+                        folder_id: shale_core::BUILTIN_WEB_SERVER_ID.into(),
+                        folder_name: "Web".into(),
+                        relative_path: "Example page".into(),
+                        start_line: 1,
+                        end_line: 1,
+                        excerpt: "Snippet".into(),
+                        score: 0.0,
+                        url: Some("https://example.com/a".into()),
+                    }],
+                },
+                window,
+                cx,
+            );
+            assert_eq!(
+                v.state().message_citations[&message_id][0].location(),
+                "Example page"
+            );
+            v.state_mut().mode = AppMode::Settings;
+            v.state_mut().settings_tab = SettingsTab::Mcp;
+            v.state_mut()
+                .always_allow_tools
+                .insert("shale_web::web_fetch".into());
+            cx.notify();
+        });
+        window.render_frame(cx);
+
+        window.click(("settings-web-search-revoke", 1usize), cx);
+        assert!(view.read(cx).state().always_allow_tools.is_empty());
+
+        let brave = shale_core::WebSearchBackend::Brave;
+        window.click(("settings-web-search-backend", brave as usize), cx);
+        window.render_frame(cx);
+        let storage_hint = |window: &mut gpui_kit::Window| {
+            let hint = window.find("settings-web-search-key-storage");
+            hint.label().unwrap_or_default().to_string()
+        };
+        assert!(storage_hint(window).contains("stored in the OS keychain"));
+        view.update(cx, |v, cx| {
+            v.state_mut().secret_store_volatile = true;
+            v.state_mut().web_search_keys = vec![brave];
+            cx.notify();
+        });
+        window.render_frame(cx);
+        assert!(storage_hint(window).contains("this session only"));
+        let key_input = view.read(cx).web_search_key_input().clone();
+        key_input.update(cx, |s, cx| s.set_value("brave-test-key", window, cx));
+        window.render_frame(cx);
+        window.click("settings-web-search-save-btn", cx);
+        assert_eq!(key_input.read(cx).value().as_ref(), "");
+    })
+    .unwrap();
+
+    let commands = commands.lock().unwrap();
+    assert!(commands.iter().any(
+        |c| matches!(c, AppCommand::SavePreferences { preferences } if preferences.web_search.enabled)
+    ));
+    assert!(commands.iter().any(|c| matches!(
+        c,
+        AppCommand::SaveWebSearchKey { backend: shale_core::WebSearchBackend::Brave, api_key }
+            if api_key.expose() == "brave-test-key"
+    )));
+    assert!(!format!("{commands:?}").contains("brave-test-key"));
+    assert!(commands.iter().any(|c| matches!(
+        c,
+        AppCommand::SetToolAlwaysAllow { server_id, tool_name, allowed: false }
+            if server_id == "shale_web" && tool_name == "web_fetch"
+    )));
+}
+
+#[gpui_kit::test]
+fn settings_mcp_hints_and_placeholders_reflect_secret_store_backend(cx: &mut TestAppContext) {
+    let mut state = shale_ui::ShaleUiState::default();
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Mcp;
+    let (handle, view, _commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+
+        // 1. OS-keychain-active copy in Add mode.
+        assert_eq!(
+            window.find("settings-mcp-secrets-help").label(),
+            Some("Values are masked and stored in the OS keychain; never written to SQLite.")
+        );
+        assert_eq!(
+            window.find("settings-mcp-import-desc").label(),
+            Some(
+                "Import existing MCP server definitions in one click. Extracted API keys and env secrets are isolated in the OS keychain."
+            )
+        );
+        assert_eq!(
+            window.find("settings-mcp-secret-val-0").placeholder(),
+            Some("Secret value (masked)")
+        );
+
+        // 2. Switching to volatile session-only fallback updates Add help, import description,
+        //    existing row placeholder, and newly added row placeholders immediately.
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::SecretStoreStatusChanged {
+                    volatile: true,
+                    reason: Some("no secret service daemon".into()),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+
+        let volatile_add_help = window
+            .find("settings-mcp-secrets-help")
+            .label()
+            .unwrap()
+            .to_owned();
+        assert!(volatile_add_help.contains("this session only"));
+        assert!(volatile_add_help.contains("cleared on restart"));
+
+        let volatile_import_desc = window
+            .find("settings-mcp-import-desc")
+            .label()
+            .unwrap()
+            .to_owned();
+        assert!(volatile_import_desc.contains("this session only"));
+        assert!(volatile_import_desc.contains("cleared on restart"));
+
+        assert_eq!(
+            window.find("settings-mcp-secret-val-0").placeholder(),
+            Some("Secret value (masked, session only)")
+        );
+
+        // Appending a second secret row while volatile also uses the session-only placeholder.
+        window.click("settings-mcp-secret-add-btn", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("settings-mcp-secret-val-1").placeholder(),
+            Some("Secret value (masked, session only)")
+        );
+
+        // 3. Saving claims nothing about the secret here: only the engine knows whether and
+        //    where it was stored. The form resets with a session-only placeholder.
+        let name_in = view.read(cx).new_mcp_name_input().clone();
+        let cmd_in = view.read(cx).new_mcp_cmd_input().clone();
+        name_in.update(cx, |s, cx| s.set_value("SynthMCP", window, cx));
+        cmd_in.update(cx, |s, cx| s.set_value("npx -y synth-mcp", window, cx));
+        let k0 = view.read(cx).mcp_secret_key_input(0).unwrap().clone();
+        let v0 = view.read(cx).mcp_secret_value_input(0).unwrap().clone();
+        k0.update(cx, |s, cx| s.set_value("SYNTH_TOKEN", window, cx));
+        v0.update(cx, |s, cx| s.set_value("synth_value_123", window, cx));
+        window.render_frame(cx);
+        window.click("settings-add-mcp-btn", cx);
+        window.render_frame(cx);
+
+        assert!(view.read(cx).state().notifications.is_empty());
+        assert_eq!(
+            window.find("settings-mcp-secret-val-0").placeholder(),
+            Some("Secret value (masked, session only)")
+        );
+
+        // 4. Editing the saved server while volatile shows session-only Edit help & placeholder.
+        window.click("settings-mcp-edit-0", cx);
+        window.render_frame(cx);
+        let volatile_edit_help = window
+            .find("settings-mcp-secrets-help")
+            .label()
+            .unwrap()
+            .to_owned();
+        assert!(volatile_edit_help.contains("this session only"));
+        assert!(
+            volatile_edit_help
+                .contains("including one in the OS keychain that Shale cannot read right now")
+        );
+        assert_eq!(
+            window.find("settings-mcp-secret-val-0").placeholder(),
+            Some("Leave blank to keep saved secret")
+        );
+
+        // 5. An edit that leaves the target alone and the existing secret blank says nothing.
+        let name_in = view.read(cx).new_mcp_name_input().clone();
+        name_in.update(cx, |s, cx| s.set_value("SynthMCP renamed", window, cx));
+        window.render_frame(cx);
+        window.click("settings-add-mcp-btn", cx);
+        window.render_frame(cx);
+        assert!(view.read(cx).state().notifications.is_empty());
+
+        // 6. Changing the target warns that saved secrets follow, also ones that cannot be read now.
+        window.click("settings-mcp-edit-0", cx);
+        window.render_frame(cx);
+        let cmd_in = view.read(cx).new_mcp_cmd_input().clone();
+        cmd_in.update(cx, |s, cx| s.set_value("uvx synth-mcp", window, cx));
+        window.render_frame(cx);
+        window.click("settings-add-mcp-btn", cx);
+        window.render_frame(cx);
+        let target_toast = view
+            .read(cx)
+            .state()
+            .notifications
+            .last()
+            .expect("MCP target change toast");
+        assert_eq!(target_toast.title, "MCP server target changed");
+        assert!(target_toast.message.contains("are kept for the new target"));
+
+        window.click("settings-mcp-edit-0", cx);
+        window.render_frame(cx);
+
+        // 7. Restoring OS keychain while still editing updates Edit help, import desc, and
+        //    existing-secret placeholder back to OS keychain wording.
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::SecretStoreStatusChanged {
+                    volatile: false,
+                    reason: None,
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("settings-mcp-secrets-help").label(),
+            Some(
+                "Values are masked and stored in the OS keychain; never written to SQLite. A blank value keeps any secret already saved for that key; remove a row to delete it."
+            )
+        );
+        assert_eq!(
+            window.find("settings-mcp-import-desc").label(),
+            Some(
+                "Import existing MCP server definitions in one click. Extracted API keys and env secrets are isolated in the OS keychain."
+            )
+        );
+        assert_eq!(
+            window.find("settings-mcp-secret-val-0").placeholder(),
+            Some("Leave blank to keep existing secret")
+        );
+    })
+    .unwrap();
+}
+
+/// Switching between Stdio and HTTP keeps no saved secret, so neither the form nor
+/// the toast may say so. A saved query in the URL does follow to a new host.
+#[gpui_kit::test]
+fn settings_mcp_form_tells_which_saved_secrets_are_kept(cx: &mut TestAppContext) {
+    let mut state = shale_ui::ShaleUiState::default();
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Mcp;
+    state.mcp_servers = vec![(
+        shale_core::McpServerConfig {
+            id: "synth".into(),
+            name: "Synth".into(),
+            transport: shale_core::McpTransport::Stdio {
+                command: "npx".into(),
+                args: vec![],
+                env: std::collections::BTreeMap::from([("SYNTH_TOKEN".into(), String::new())]),
+            },
+            enabled: true,
+            tool_timeout_secs: None,
+        },
+        shale_core::McpServerStatus::Disconnected,
+    )];
+    let (handle, view, _commands) = mount_window(cx, state);
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        for volatile in [false, true] {
+            view.update(cx, |v, cx| {
+                v.apply_core_event(
+                    CoreEvent::SecretStoreStatusChanged {
+                        volatile,
+                        reason: None,
+                    },
+                    window,
+                    cx,
+                );
+            });
+            window.render_frame(cx);
+            window.click("settings-mcp-edit-0", cx);
+            window.render_frame(cx);
+            window.click("settings-mcp-transport-http", cx);
+            window.render_frame(cx);
+            assert_eq!(
+                window.find("settings-mcp-secret-val-0").placeholder(),
+                Some("Enter this value again")
+            );
+            let help = window
+                .find("settings-mcp-secrets-help")
+                .label()
+                .unwrap()
+                .to_owned();
+            assert!(help.contains("are not carried over"), "{help}");
+            assert!(!help.contains("blank value keeps"), "{help}");
+
+            // Switching back keeps the saved secret again.
+            window.click("settings-mcp-transport-stdio", cx);
+            window.render_frame(cx);
+            let kept = window
+                .find("settings-mcp-secret-val-0")
+                .placeholder()
+                .unwrap()
+                .to_owned();
+            assert!(kept.starts_with("Leave blank to keep"), "{kept}");
+            let help = window
+                .find("settings-mcp-secrets-help")
+                .label()
+                .unwrap()
+                .to_owned();
+            assert!(help.contains("blank value keeps"), "{help}");
+        }
+
+        // Save as HTTP with the value left blank.
+        window.click("settings-mcp-transport-http", cx);
+        let target = view.read(cx).new_mcp_cmd_input().clone();
+        target.update(cx, |s, cx| {
+            s.set_value("https://one.example/mcp?key=synthetic", window, cx);
+        });
+        window.render_frame(cx);
+        window.click("settings-add-mcp-btn", cx);
+        window.render_frame(cx);
+        let toast = view.read(cx).state().notifications.last().unwrap().clone();
+        assert_eq!(toast.title, "MCP server transport changed");
+        assert!(toast.message.contains("SYNTH_TOKEN"), "{}", toast.message);
+        assert!(!toast.message.contains("synthetic"), "{}", toast.message);
+
+        // Remove the header, so that the redacted query is the only secret, and move host.
+        window.click("settings-mcp-edit-0", cx);
+        window.render_frame(cx);
+        window.click("settings-mcp-secret-remove-0", cx);
+        target.update(cx, |s, cx| {
+            s.set_value("https://two.example/mcp?[REDACTED]", window, cx);
+        });
+        window.render_frame(cx);
+        window.click("settings-add-mcp-btn", cx);
+        window.render_frame(cx);
+        let toast = view.read(cx).state().notifications.last().unwrap().clone();
+        assert_eq!(toast.title, "MCP server target changed");
+
+        // A server that a rejected save removed again has nothing to keep.
+        window.click("settings-mcp-edit-0", cx);
+        view.update(cx, |v, cx| {
+            v.apply_core_event(
+                CoreEvent::McpServersUpdated {
+                    servers: Vec::new(),
+                    tools: Vec::new(),
+                },
+                window,
+                cx,
+            );
+        });
+        window.render_frame(cx);
+        let help = window
+            .find("settings-mcp-secrets-help")
+            .label()
+            .unwrap()
+            .to_owned();
+        assert!(!help.contains("keeps"), "{help}");
+    })
+    .unwrap();
+}
+
+/// The store keeps a secret by its name, so a rename with a blank value would
+/// delete it. The form must ask for the value before it sends anything.
+#[gpui_kit::test]
+fn settings_mcp_rename_without_a_value_never_deletes_the_saved_secret(cx: &mut TestAppContext) {
+    let mut state = shale_ui::ShaleUiState::default();
+    state.mode = AppMode::Settings;
+    state.settings_tab = SettingsTab::Mcp;
+    state.mcp_servers = vec![(
+        shale_core::McpServerConfig {
+            id: "synth".into(),
+            name: "Synth".into(),
+            transport: shale_core::McpTransport::Http {
+                url: "https://one.example/mcp".into(),
+                headers: std::collections::BTreeMap::from([(
+                    "authorization".into(),
+                    String::new(),
+                )]),
+            },
+            enabled: true,
+            tool_timeout_secs: None,
+        },
+        shale_core::McpServerStatus::Disconnected,
+    )];
+    let (handle, view, commands) = mount_window(cx, state);
+    let saved_headers = || {
+        commands
+            .lock()
+            .unwrap()
+            .iter()
+            .filter_map(|command| match command {
+                AppCommand::SaveMcpServer { config } => Some(config.transport.clone()),
+                _ => None,
+            })
+            .map(|transport| match transport {
+                shale_core::McpTransport::Http { headers, .. } => headers,
+                other => panic!("expected an HTTP server, got {other:?}"),
+            })
+            .collect::<Vec<_>>()
+    };
+
+    // Typing in the name field updates what the value field promises.
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.click("settings-mcp-edit-0", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("settings-mcp-secret-val-0").placeholder(),
+            Some("Leave blank to keep existing secret")
+        );
+        window.click("settings-mcp-secret-key-0", cx);
+        window.input("X", cx);
+    })
+    .unwrap();
+    cx.run_until_parked();
+
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        assert_eq!(
+            window.find("settings-mcp-secret-val-0").placeholder(),
+            Some("Enter this value again")
+        );
+
+        // A changed or cleared name with a blank value is refused, and the form stays.
+        let key = view.read(cx).mcp_secret_key_input(0).unwrap().clone();
+        for name in ["Authorization", ""] {
+            key.update(cx, |s, cx| s.set_value(name, window, cx));
+            window.render_frame(cx);
+            window.click("settings-add-mcp-btn", cx);
+            window.render_frame(cx);
+            assert!(saved_headers().is_empty(), "{name:?} must not be saved");
+            let toast = view.read(cx).state().notifications.last().unwrap().clone();
+            assert_eq!(toast.title, "Enter the renamed secret again");
+            assert!(toast.message.contains("authorization"), "{}", toast.message);
+            assert_eq!(key.read(cx).value().to_string(), name);
+        }
+
+        // With the value typed again, the rename is saved.
+        key.update(cx, |s, cx| s.set_value("Authorization", window, cx));
+        let value = view.read(cx).mcp_secret_value_input(0).unwrap().clone();
+        value.update(cx, |s, cx| s.set_value("synthetic", window, cx));
+        window.render_frame(cx);
+        window.click("settings-add-mcp-btn", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            saved_headers(),
+            [std::collections::BTreeMap::from([(
+                "Authorization".to_owned(),
+                "synthetic".to_owned()
+            )])]
+        );
+
+        // Restoring the old name keeps the secret, so a blank value is fine.
+        window.click("settings-mcp-edit-0", cx);
+        window.render_frame(cx);
+        let key = view.read(cx).mcp_secret_key_input(0).unwrap().clone();
+        key.update(cx, |s, cx| s.set_value("other", window, cx));
+        key.update(cx, |s, cx| s.set_value("Authorization", window, cx));
+        window.render_frame(cx);
+        window.click("settings-add-mcp-btn", cx);
+        window.render_frame(cx);
+        assert_eq!(
+            saved_headers().last(),
+            Some(&std::collections::BTreeMap::from([(
+                "Authorization".to_owned(),
+                String::new()
+            )]))
+        );
+    })
+    .unwrap();
 }
