@@ -7,7 +7,7 @@ use super::helpers::*;
 use super::*;
 
 const REFUSAL: &str = "I can't assist with that request.";
-const PROMPT: &str = "How should the parser handle nested quotes in shell input";
+const PROMPT: &str = "How should the parser handle nested quotes";
 
 /// The text of a reply that a safety filter stops before it is finished.
 const FRAGMENT: &str = "Here is the start of";
