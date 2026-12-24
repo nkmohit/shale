@@ -446,7 +446,10 @@ fn assert_focus_rings_keep_controls_readable(
         cx.update_window(handle, |_, window, cx| {
             // Pressing the mouse focuses the control. Releasing it elsewhere avoids a click, and
             // an unbound key then switches the window to keyboard input so the ring shows.
-            window.drag(bounds.center(), empty_titlebar_spot, cx);
+            // Press near the left edge: the middle of a folder row is one of its own buttons,
+            // which would then get the focus.
+            let press_spot = gpui_kit::point(bounds.left() + px(8.), bounds.center().y);
+            window.drag(press_spot, empty_titlebar_spot, cx);
             window.press("f13", cx);
             window.render_frame(cx);
             assert_eq!(
