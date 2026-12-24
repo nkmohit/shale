@@ -34,6 +34,15 @@ macro_rules! define_id {
                 self.0
             }
 
+            /// Whether Shale did not create this identifier itself.
+            ///
+            /// Shale creates version 7 UUIDs. Chat imports keep the identifiers
+            /// of the other app or derive version 8 UUIDs from its data.
+            #[must_use]
+            pub fn is_foreign(&self) -> bool {
+                self.0.get_version_num() != 7
+            }
+
             /// Parses an identifier from a standard UUID string representation.
             pub fn parse_str(input: &str) -> Result<Self, uuid::Error> {
                 Uuid::parse_str(input).map(Self)

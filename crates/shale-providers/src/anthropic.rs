@@ -307,7 +307,9 @@ impl AnthropicProvider {
         let caching = opts.allow_prompt_caching && req.prompt_reuse != PromptReuse::OneOff;
         if let Some(sys) = system_text(&req.params, &req.messages) {
             let system = if caching {
-                Value::Array(system_blocks(&sys, req.prompt_reuse))
+                let mut block = json!({ "type": "text", "text": sys });
+                mark_cache_breakpoint(&mut block);
+                Value::Array(vec![block])
             } else {
                 Value::String(sys)
             };
@@ -317,7 +319,7 @@ impl AnthropicProvider {
         let mut serialized = serialize_messages(req, opts)?;
         let cache_messages = match req.prompt_reuse {
             PromptReuse::Conversation => true,
-            PromptReuse::Turn { cache_messages, .. } => cache_messages,
+            PromptReuse::Turn { cache_messages } => cache_messages,
             PromptReuse::OneOff => false,
         };
         if caching
@@ -402,32 +404,6 @@ fn mark_cache_breakpoint(block: &mut Value) {
     if let Some(fields) = block.as_object_mut() {
         fields.insert("cache_control".into(), json!({ "type": "ephemeral" }));
     }
-}
-
-/// Splits the system prompt `text` into blocks and marks the part that later turns
-/// repeat. Text chosen for this turn only goes into a second, unmarked block, so it
-/// does not invalidate the user's own system prompt.
-fn system_blocks(text: &str, reuse: PromptReuse) -> Vec<Value> {
-    let stable_bytes = match reuse {
-        PromptReuse::Conversation => text.len(),
-        PromptReuse::Turn {
-            stable_system_bytes,
-            ..
-        } => stable_system_bytes,
-        PromptReuse::OneOff => 0,
-    };
-    // An index that does not fit `text` marks nothing instead of panicking.
-    let (stable, turn_only) = text.split_at_checked(stable_bytes).unwrap_or(("", text));
-    let mut blocks = Vec::with_capacity(2);
-    if !stable.trim().is_empty() {
-        let mut block = json!({ "type": "text", "text": stable });
-        mark_cache_breakpoint(&mut block);
-        blocks.push(block);
-    }
-    if !turn_only.trim().is_empty() {
-        blocks.push(json!({ "type": "text", "text": turn_only }));
-    }
-    blocks
 }
 
 /// Last content block of the newest user message. User messages hold only text,

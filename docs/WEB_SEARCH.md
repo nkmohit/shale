@@ -11,7 +11,7 @@ Shale can offer web tools to any model that supports tool calls, without an MCP 
 
 Both tools go through the same [approval gate](MCP.md#explicit-approve--deny-gate) as MCP tools: every call waits for your approval unless you grant `Always allow` for that tool. To withdraw that grant, use **Ask every time** in the Web Search settings card. Outputs count against the same model-facing tool-output budget. Pages the model read or found appear as `[1]` citation pills and in the `Sources` drawer. Numbers continue after the web sources of earlier messages in the chat.
 
-> **Warning:** Think twice before you grant `Always allow` to `web_fetch`. Text on a hostile page can lead the model to request an address that contains parts of your chat. Without the approval step, that request is sent and you see it only afterwards.
+> **Warning:** Think twice before you grant `Always allow` to `web_fetch`. Text on a hostile page can lead the model to request an address that contains parts of your chat. Without the approval step, that request is sent and you see it only afterwards. Shale therefore asks again once the chat holds text from the web or another outside source, even with that grant (see [MCP.md](MCP.md#gate-guarantees)).
 
 The server id `shale_web` is reserved for these tools. An MCP server configured with that id cannot connect.
 

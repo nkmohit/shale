@@ -13,6 +13,7 @@ use reqwest::dns::Resolve;
 use reqwest::header::{ACCEPT, CONTENT_TYPE, HeaderMap, HeaderName, HeaderValue};
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
+use shale_core::outside_text::clean_outside_text;
 use shale_core::provider::{
     ModelInfo, ProviderConfig, ProviderKind, ReasoningEffort, SecretKey, TokenUsage,
     default_model_pricing,
@@ -26,7 +27,8 @@ use crate::catalog::{
 use crate::convert::{
     MAX_TOOL_CALL_ARG_BYTES, MAX_TOOL_CALLS_PER_TURN, SYNTHETIC_CALL_PREFIX, args_object,
     assistant_has_payload, assistant_replay_rounds, attachment_text, bare_model, call_id,
-    inline_image, next_synthetic_call_id, system_text, tool_replay_state, tool_result,
+    frame_tool_text, inline_image, next_synthetic_call_id, plain_tool_result, system_text,
+    tool_replay_state, tool_result,
 };
 use crate::error::{ProviderError, redact};
 use crate::http::{
@@ -368,15 +370,16 @@ fn serialize_contents(req: &ChatRequest) -> Result<Vec<Value>, ProviderError> {
                         }
                         let mut block = String::from(FALLBACK_TOOL_RESULT_PREAMBLE);
                         for tc in round.tool_calls {
-                            let (res, is_error) = tool_result(tc);
+                            let (res, is_error) = plain_tool_result(tc);
                             let cid = call_id(tc);
-                            block.push('\n');
-                            block.push_str(&format_fallback_tool_result(
+                            let result = format_fallback_tool_result(
                                 &tc.tool_name,
                                 &cid,
-                                &res,
+                                &clean_outside_text(&res),
                                 is_error,
-                            ));
+                            );
+                            block.push('\n');
+                            block.push_str(&frame_tool_text(tc, &result));
                         }
                         push_turn(&mut turns, "user", vec![json!({ "text": block })]);
                         continue;

@@ -40,8 +40,8 @@ use shale_core::{
     ConversationId, CoreEvent, DEFAULT_MCP_TOOL_TIMEOUT_SECS, ExternalAppKind, Folder, FolderId,
     MAX_ARENA_COLUMNS, MAX_MCP_TOOL_TIMEOUT_SECS, MIN_MCP_TOOL_TIMEOUT_SECS, McpServerConfig,
     McpTransport, MentionCategory, Message, MessageId, ModelParams, NotificationLevel, PresetId,
-    PromptBuiltinContext, PromptCategory, PromptImportMode, PromptTemplate, PromptVariable,
-    ProviderConfig, ProviderId, ProviderKind, ReasoningEffort, ShaleThemeTokens, ThemeAppearance,
+    PromptBuiltinContext, PromptCategory, PromptImportMode, PromptTemplate, ProviderConfig,
+    ProviderId, ProviderKind, ReasoningEffort, ShaleThemeTokens, ThemeAppearance,
     ToolApprovalState, ToolCallId, builtin_presets, decode_base64_utf8, encode_base64,
     parse_mention_trigger, strip_mention_trigger,
 };

@@ -507,7 +507,12 @@ async fn fallback_catalogs_for_missing_keys_and_gemini_signature_replay() {
     assert_eq!(sent["contents"][2]["role"], "user");
     assert_eq!(
         sent["contents"][2]["parts"][0]["functionResponse"]["response"]["output"],
-        "22C sunny"
+        shale_core::OutsideText {
+            origin: shale_core::TextOrigin::ToolResult,
+            name: "get_weather",
+            text: "22C sunny",
+        }
+        .framed()
     );
 }
 
@@ -1002,21 +1007,20 @@ async fn anthropic_marks_only_prefixes_that_a_later_request_can_read() {
     .expect("build anthropic");
 
     let own_prompt = "Be concise.";
-    let turn = |stable_system_bytes, cache_messages| PromptReuse::Turn {
-        stable_system_bytes,
-        cache_messages,
-    };
     for reuse in [
-        turn(own_prompt.len(), false),
-        turn(own_prompt.len(), true),
-        turn(0, false),
+        PromptReuse::Turn {
+            cache_messages: false,
+        },
+        PromptReuse::Turn {
+            cache_messages: true,
+        },
         PromptReuse::OneOff,
     ] {
         let req = ChatRequest::new(
             "claude-opus-5-6",
             vec![sample_user_msg("hello")],
             ModelParams {
-                system_prompt: Some(format!("{own_prompt}\n\nretrieved passages")),
+                system_prompt: Some(own_prompt.into()),
                 ..ModelParams::default()
             },
         )
@@ -1028,13 +1032,12 @@ async fn anthropic_marks_only_prefixes_that_a_later_request_can_read() {
     let bodies = bodies.lock().await;
     assert_eq!(cache_breakpoints(&bodies[0]), ["/system/0", "/tools/1"]);
     assert_eq!(bodies[0]["system"][0]["text"], own_prompt);
-    assert_eq!(bodies[0]["system"][1]["text"], "\n\nretrieved passages");
+    assert_eq!(bodies[0]["system"].as_array().unwrap().len(), 1);
     assert_eq!(
         cache_breakpoints(&bodies[1]),
         ["/messages/0/content/0", "/system/0", "/tools/1"]
     );
-    assert_eq!(cache_breakpoints(&bodies[2]), ["/tools/1"]);
-    assert!(cache_breakpoints(&bodies[3]).is_empty());
+    assert!(cache_breakpoints(&bodies[2]).is_empty());
 }
 
 #[tokio::test]

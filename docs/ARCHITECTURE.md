@@ -192,7 +192,7 @@ Credentials never touch SQLite, FTS5, JSON exports, config files, or log output:
 
 ### Deny-by-Default MCP Safety Boundary
 
-- Every model-requested tool call enters `ToolApprovalState::Pending` and is blocked until the user explicitly approves it (`AppCommand::ApproveToolCall`). Server-supplied annotations (such as `readOnlyHint`) are treated as untrusted and never bypass approval.
+- Every model-requested tool call enters `ToolApprovalState::Pending` and is blocked until the user explicitly approves it (`AppCommand::ApproveToolCall`). Server-supplied annotations (such as `readOnlyHint`) are treated as untrusted and never bypass approval. Text from outside (`shale_core::outside_text`) is framed for the model and suspends `Always allow` for tools that do more than read.
 - Stdio MCP servers are spawned directly via `tokio::process::Command::new(cmd).args(args)` with **no shell interpolation**, `.kill_on_drop(true)`, and `.env_clear()` followed by only minimal safe host variables plus the server's configured `env` map—preventing Shale's LLM API keys from leaking into third-party MCP subprocesses. See [MCP Guide](MCP.md) for full details.
 
 ### Opt-In Release Update Checker

@@ -4,8 +4,8 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use shale_core::{
-    Attachment, AttachmentId, AttachmentKind, CoreEvent, McpCompletionRef, McpRequestId,
-    decode_base64, strip_invisible_chars,
+    Attachment, AttachmentId, AttachmentKind, CoreEvent, MCP_ATTACHMENT_PATH, McpCompletionRef,
+    McpRequestId, decode_base64, strip_invisible_chars,
 };
 use shale_mcp::{
     McpParts, McpPromptContent, McpPromptMessage, McpPromptRole, McpResourceBody,
@@ -116,7 +116,7 @@ impl<'a> AttachmentBuilder<'a> {
             mime_type: mime_type.to_owned(),
             kind: AttachmentKind::Image,
             size_bytes: bytes.len() as u64,
-            path: None,
+            path: Some(MCP_ATTACHMENT_PATH.to_owned()),
             data_base64: Some(shale_core::encode_base64(bytes)),
         });
     }
@@ -147,7 +147,7 @@ impl<'a> AttachmentBuilder<'a> {
             mime_type: "text/plain".into(),
             kind: AttachmentKind::TextSnippet,
             size_bytes: framed.len() as u64,
-            path: None,
+            path: Some(MCP_ATTACHMENT_PATH.to_owned()),
             data_base64: Some(shale_core::encode_base64(framed.as_bytes())),
         });
     }

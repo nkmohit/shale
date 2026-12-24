@@ -2,8 +2,9 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use shale_core::{
-    ConversationId, CoreEvent, Message, MessageId, ModelParams, NotificationLevel, ProviderId,
-    ProviderKind, Role, build_compaction_prompt, estimate_context_usage,
+    ConversationId, CoreEvent, Message, MessageId, ModelParams, NotificationLevel,
+    OUTSIDE_TEXT_SUMMARY_NOTE, ProviderId, ProviderKind, Role, build_compaction_prompt,
+    estimate_context_usage, origins_that_suspend_grants,
 };
 
 use super::titles::collect_provider_completion;
@@ -177,6 +178,11 @@ pub(super) async fn handle_compact_branch(
     .map(|s| s.trim().to_owned())
     .filter(|s| !s.is_empty())
     .unwrap_or_else(|| build_offline_compaction_summary(&snapshot));
+    let summary_text = if origins_that_suspend_grants(&snapshot).is_empty() {
+        summary_text
+    } else {
+        format!("{summary_text}\n\n{OUTSIDE_TEXT_SUMMARY_NOTE}")
+    };
 
     // Guard against conversation deletion or app shutdown while the provider summary was in flight.
     if state.shutdown.is_cancelled() || state.is_conversation_deleted(conversation_id) {

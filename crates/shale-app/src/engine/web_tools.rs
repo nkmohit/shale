@@ -12,7 +12,7 @@ use serde_json::{Value, json};
 use shale_core::{
     BUILTIN_WEB_SERVER_ID, ConversationId, CoreEvent, KnowledgeCitation, McpToolSpec, Message,
     MessageId, NotificationLevel, SecretKey, ToolCallOutput, ToolCallRecord, WEB_FETCH_TOOL,
-    WEB_SEARCH_TOOL, WebSearchBackend, WebSearchResult, late_keychain_note,
+    WEB_SEARCH_TOOL, WebSearchBackend, WebSearchResult, clean_outside_text, late_keychain_note,
 };
 use shale_providers::{
     DEFAULT_WEB_SEARCH_RESULTS, FetchedUrlContext, LlmProvider, MAX_WEB_SEARCH_RESULTS,
@@ -219,11 +219,11 @@ impl WebTurn {
             relative_path: if page.title.trim().is_empty() {
                 page.url.clone()
             } else {
-                page.title.clone()
+                clean_outside_text(&page.title)
             },
             start_line: 1,
             end_line: 1,
-            excerpt: page.snippet.clone(),
+            excerpt: clean_outside_text(&page.snippet),
             score: 0.0,
             url: Some(page.url.clone()),
         });

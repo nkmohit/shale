@@ -5,7 +5,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use shale_core::{
     AppPreferences, ConversationId, CoreEvent, KnowledgeCitation, KnowledgeEmbeddingConfig,
-    KnowledgeFolderSummary, Message, MessageId, ModelParams, NotificationLevel, Role,
+    KnowledgeFolderSummary, Message, MessageId, NotificationLevel, OutsideText, Role, TextOrigin,
+    clean_outside_text,
 };
 use shale_providers::{OpenAiEmbeddingClient, ProviderError, resolve_embeddings_url};
 use shale_store::{KnowledgeEmbedder, format_cited_context};
@@ -129,7 +130,7 @@ fn cited_passage_to_citation(
         relative_path: p.relative_path,
         start_line: p.start_line,
         end_line: p.end_line,
-        excerpt: p.excerpt,
+        excerpt: clean_outside_text(&p.excerpt),
         score: p.score,
         url: None,
     }
@@ -545,31 +546,54 @@ impl EngineState {
     }
 }
 
+/// Passages retrieved for one turn.
+#[derive(Debug, Default)]
+pub(super) struct KnowledgeContext {
+    pub(super) citations: Vec<KnowledgeCitation>,
+    /// The passages as framed `<retrieved_document>` blocks, or `None` without any.
+    framed: Option<String>,
+}
+
+impl KnowledgeContext {
+    pub(super) fn has_passages(&self) -> bool {
+        self.framed.is_some()
+    }
+
+    /// Puts the passages in front of the user's newest message in `request`.
+    ///
+    /// They never go into the system prompt, which the model trusts most. Only the
+    /// request gets them, so the saved chat holds just what the user wrote.
+    pub(super) fn add_to_request(&self, request: &mut [Message]) {
+        if let Some(framed) = &self.framed
+            && let Some(message) = request.iter_mut().rfind(|m| m.role == Role::User)
+        {
+            message.content = format!("{framed}\n\n{}", message.content);
+        }
+    }
+}
+
 /// Performs optional Local Knowledge RAG retrieval for a streaming turn.
 ///
-/// Injects prompt-injection-hardened `<retrieved_document>` citations into
-/// `params.system_prompt`, emits `KnowledgeCitationsLoaded`, and returns those
-/// citations. Returns `None` if `cancel` fired while waiting for semantic query
-/// embeddings.
-pub(super) async fn inject_knowledge_context(
+/// Emits `KnowledgeCitationsLoaded` and returns the passages for this turn. Returns
+/// `None` if `cancel` fired while waiting for semantic query embeddings.
+pub(super) async fn retrieve_knowledge_context(
     state: &Arc<EngineState>,
     conversation_id: ConversationId,
     message_id: MessageId,
     history: &[Message],
-    params: &mut ModelParams,
     cancel: &CancellationToken,
     suppress_events: &AtomicBool,
-) -> Option<Vec<KnowledgeCitation>> {
+) -> Option<KnowledgeContext> {
     let Some(query_text) = history
         .iter()
         .rev()
         .find(|m| m.role == Role::User)
         .map(|m| m.content.clone())
     else {
-        return Some(Vec::new());
+        return Some(KnowledgeContext::default());
     };
     if query_text.trim().is_empty() {
-        return Some(Vec::new());
+        return Some(KnowledgeContext::default());
     }
 
     let store_check = Arc::clone(&state.store);
@@ -581,7 +605,7 @@ pub(super) async fn inject_knowledge_context(
             .unwrap_or(false);
 
     if !has_enabled_chunks {
-        return Some(Vec::new());
+        return Some(KnowledgeContext::default());
     }
 
     let semantic_query: Option<(String, Vec<f32>)> = if let Some(client) =
@@ -663,15 +687,12 @@ pub(super) async fn inject_knowledge_context(
     .await
     {
         Ok(Ok((cited, folder_names))) if !cited.passages.is_empty() => {
-            match &mut params.system_prompt {
-                Some(existing) if !existing.trim().is_empty() => {
-                    existing.push_str("\n\n");
-                    existing.push_str(&cited.text);
-                }
-                _ => {
-                    params.system_prompt = Some(cited.text);
-                }
+            let framed = OutsideText {
+                origin: TextOrigin::Knowledge,
+                name: "",
+                text: &cited.text,
             }
+            .framed();
             // Only passages that made it into the prompt are sources of the answer.
             let citations: Vec<KnowledgeCitation> = cited
                 .passages
@@ -687,7 +708,10 @@ pub(super) async fn inject_knowledge_context(
                     citations: citations.clone(),
                 });
             }
-            return Some(citations);
+            return Some(KnowledgeContext {
+                citations,
+                framed: Some(framed),
+            });
         }
         Ok(Ok(_)) => {}
         Ok(Err(err)) => {
@@ -698,7 +722,7 @@ pub(super) async fn inject_knowledge_context(
         }
     }
 
-    Some(Vec::new())
+    Some(KnowledgeContext::default())
 }
 
 #[cfg(test)]

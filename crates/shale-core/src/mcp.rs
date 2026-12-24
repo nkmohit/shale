@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::ids::ToolCallId;
+use crate::outside_text::TextOrigin;
 
 /// Placeholder substituted for redacted credential values in logs and URLs.
 pub const REDACTED_PLACEHOLDER: &str = "[REDACTED]";
@@ -358,6 +359,10 @@ pub struct ToolCallRecord {
     /// setting can change while the call waits for approval.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub destination: Option<String>,
+    /// Origins of the outside text that made Shale ask about this call although
+    /// the tool is always allowed. Empty when that is not why it asked.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub grant_suspended_by: Vec<TextOrigin>,
 }
 
 impl ToolCallRecord {
@@ -383,6 +388,7 @@ impl ToolCallRecord {
             round_content_start: None,
             round_content_end: None,
             destination: None,
+            grant_suspended_by: Vec::new(),
         }
     }
 

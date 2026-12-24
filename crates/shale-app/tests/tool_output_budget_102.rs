@@ -19,6 +19,16 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, mpsc};
 
+/// The budgeted output in a tool message, without the frame that marks it as outside
+/// text. The frame does not count toward the budget.
+fn unframed(tool_message: &Value) -> &str {
+    let content = tool_message["content"].as_str().expect("tool content");
+    let (frame, body) = content.split_once("\n\n").expect("frame");
+    assert!(frame.starts_with("<untrusted_text source=\"tool_result\""));
+    body.strip_suffix("\n</untrusted_text>")
+        .expect("frame is closed")
+}
+
 async fn recv_until<F, T>(
     rx: &mut mpsc::UnboundedReceiver<CoreEvent>,
     timeout: Duration,
@@ -343,7 +353,7 @@ async fn parallel_tool_calls_enforce_model_budget_while_preserving_full_stored_o
     let tool_msgs: Vec<&str> = messages
         .iter()
         .filter(|m| m["role"] == "tool")
-        .map(|m| m["content"].as_str().expect("tool content string"))
+        .map(|m| unframed(m))
         .collect();
     assert_eq!(tool_msgs.len(), 4, "expected 4 tool results sent to model");
 
@@ -616,7 +626,7 @@ async fn multi_round_and_multi_turn_preserve_newest_tool_outputs_over_older_turn
         .expect("req 2 messages")
         .iter()
         .filter(|m| m["role"] == "tool")
-        .map(|m| m["content"].as_str().expect("tool content"))
+        .map(|m| unframed(m))
         .collect();
     assert_eq!(r2_tools.len(), 4);
     assert!(r2_tools[0].starts_with(TOOL_OUTPUT_OMITTED_PREFIX));
@@ -633,7 +643,7 @@ async fn multi_round_and_multi_turn_preserve_newest_tool_outputs_over_older_turn
         .expect("req 4 messages")
         .iter()
         .filter(|m| m["role"] == "tool")
-        .map(|m| m["content"].as_str().expect("tool content"))
+        .map(|m| unframed(m))
         .collect();
     assert_eq!(r4_tools.len(), 5);
     let newest_t2_tool = r4_tools[4];

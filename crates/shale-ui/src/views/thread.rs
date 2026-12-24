@@ -1844,6 +1844,14 @@ fn render_tool_call_card(
                         .child(text),
                 );
             }
+            if let Some(reason) = suspended_grant_note(tc).filter(|_| is_pending) {
+                block = block.child(approval_note(
+                    ("mcp-grant-suspended", row_ix * 16 + tc_idx),
+                    reason,
+                    p,
+                    cx.theme().font_family.clone(),
+                ));
+            }
             if let Some(note) = hidden_label.clone() {
                 block = block.child(approval_note(hidden_id, note, p, mono.clone()));
             }
@@ -2063,6 +2071,8 @@ fn render_tool_call_card(
                     )
                     .when_some(expanded_preview, |el, preview| {
                         let truncation_note = preview.truncation_label();
+                        let revealed_note = preview.revealed_label();
+                        let differs_from_output = preview.differs_from_output;
                         let preview_text = preview.text;
                         let out_box = div()
                             .id(("mcp-out-scroll", row_ix * 16 + tc_idx))
@@ -2084,7 +2094,16 @@ fn render_tool_call_card(
                             .font_family(mono.clone())
                             .text_color(if is_err { p.danger } else { p.muted_foreground })
                             .child(preview_text);
-                        el.child(out_box).when_some(truncation_note, |el, note| {
+                        el.when_some(revealed_note, |el, note| {
+                            el.child(approval_note(
+                                ("mcp-out-hidden-revealed", row_ix * 16 + tc_idx),
+                                note,
+                                p,
+                                mono.clone(),
+                            ))
+                        })
+                        .child(out_box)
+                        .when(differs_from_output, |el| {
                             el.child(
                                 h_flex()
                                     .w_full()
@@ -2093,12 +2112,14 @@ fn render_tool_call_card(
                                     .items_center()
                                     .justify_between()
                                     .gap(px(6.))
-                                    .child(approval_note(
-                                        ("mcp-out-truncated", row_ix * 16 + tc_idx),
-                                        note,
-                                        p,
-                                        mono.clone(),
-                                    ))
+                                    .children(truncation_note.map(|note| {
+                                        approval_note(
+                                            ("mcp-out-truncated", row_ix * 16 + tc_idx),
+                                            note,
+                                            p,
+                                            mono.clone(),
+                                        )
+                                    }))
                                     .child(
                                         Button::new(("mcp-out-copy", row_ix * 16 + tc_idx))
                                             .ghost()
@@ -2321,9 +2342,11 @@ fn approval_note(
     p: ShalePalette,
     mono: SharedString,
 ) -> impl IntoElement {
+    let text = text.into();
     div()
         .id(id)
         .test_support()
+        .aria_label(text.clone())
         .w_full()
         .min_w_0()
         .px(px(8.))
@@ -2336,7 +2359,24 @@ fn approval_note(
         .font_family(mono)
         .text_color(p.warning_on_tint)
         .whitespace_normal()
-        .child(text.into())
+        .child(text)
+}
+
+/// Says why Shale asks about a call to a tool that is always allowed.
+fn suspended_grant_note(tc: &ToolCallRecord) -> Option<String> {
+    let (last, others) = tc.grant_suspended_by.split_last()?;
+    let mut sources = others
+        .iter()
+        .map(|origin| origin.label())
+        .collect::<Vec<_>>()
+        .join(", ");
+    if !sources.is_empty() {
+        sources.push_str(" and ");
+    }
+    sources.push_str(last.label());
+    Some(format!(
+        "You always allow this tool, but this chat holds text from {sources}. That text may have caused this call, so check it first."
+    ))
 }
 
 /// Copies the original tool arguments, the payload the gate will run.

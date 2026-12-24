@@ -17,7 +17,7 @@ use shale_core::mcp::{
 };
 use shale_core::{
     ConversationId, McpCatalog, McpCompletionRef, McpServerConfig, McpServerStatus, McpToolSpec,
-    McpTransport, ToolCallId, ToolCallOutput, ToolCallRecord,
+    McpTransport, TextOrigin, ToolCallId, ToolCallOutput, ToolCallRecord,
 };
 use tokio::sync::watch;
 
@@ -1041,7 +1041,7 @@ impl McpManager {
         let outcome = self
             .inner
             .gate
-            .register_with_policy(None, record, Some(&schema))?;
+            .register_with_policy(None, record, Some(&schema), &[])?;
         if outcome.revoked_stale_allow {
             self.inner.bump();
         }
@@ -1057,11 +1057,35 @@ impl McpManager {
         conversation_id: ConversationId,
         record: ToolCallRecord,
     ) -> Result<ToolCallId, ApprovalError> {
+        self.request_approval_beside_outside_text(conversation_id, record, &[])
+    }
+
+    /// Like [`Self::request_approval_for_conversation`], for a request to the model
+    /// that held text of `outside_origins`.
+    ///
+    /// Such text may have caused the call. If there is any, an `Always allow` grant
+    /// does not approve the call unless the tool only reads. The grant itself stays,
+    /// and [`ToolCallRecord::grant_suspended_by`] of the pending call says why the
+    /// user is asked.
+    pub fn request_approval_beside_outside_text(
+        &self,
+        conversation_id: ConversationId,
+        record: ToolCallRecord,
+        outside_origins: &[TextOrigin],
+    ) -> Result<ToolCallId, ApprovalError> {
         let schema = self.live_tool_schema(&record.server_id, &record.tool_name)?;
-        let outcome =
-            self.inner
-                .gate
-                .register_with_policy(Some(conversation_id), record, Some(&schema))?;
+        // The built-in web tools have no client here. They send a query or an
+        // address out, so they are not tools that only read.
+        let only_reads = self
+            .callable_tool_with_timeout(&record.server_id, &record.tool_name)
+            .is_ok_and(|(client, ..)| client.tool_only_reads(&record.tool_name));
+        let suspended_by: &[TextOrigin] = if only_reads { &[] } else { outside_origins };
+        let outcome = self.inner.gate.register_with_policy(
+            Some(conversation_id),
+            record,
+            Some(&schema),
+            suspended_by,
+        )?;
         if outcome.revoked_stale_allow {
             self.inner.bump();
         }

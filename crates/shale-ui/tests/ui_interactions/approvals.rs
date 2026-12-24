@@ -231,6 +231,37 @@ fn approval_card_review_regressions(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+fn approval_card_says_why_an_always_allowed_tool_asks(cx: &mut TestAppContext) {
+    let mut state = pending_approval_state(json!({"cmd": "ls"}));
+    let mut tree = state.active_tree.take().unwrap();
+    let id = tree.conversation().active_leaf.unwrap();
+    let mut message = tree.get(id).unwrap().clone();
+    message.tool_calls[0].grant_suspended_by = vec![
+        shale_core::TextOrigin::WebPage,
+        shale_core::TextOrigin::ToolResult,
+    ];
+    tree = ConversationTree::new(tree.conversation().clone());
+    tree.insert_message(message).unwrap();
+    state.active_tree = Some(tree);
+    let (handle, view, _) = mount_window(cx, state);
+    cx.update_window(handle.into(), |_, window, cx| {
+        let scroller = view.read(cx).scroller().clone();
+        scroller.update(cx, |s, cx| s.scroll_to_end(cx));
+        window.render_frame(cx);
+        let note = window
+            .find(("mcp-grant-suspended", 0usize))
+            .label()
+            .expect("the reason is exposed to the accessibility tree")
+            .to_string();
+        assert!(
+            note.contains("text from the web and a tool result"),
+            "{note}"
+        );
+    })
+    .unwrap();
+}
+
+#[gpui_kit::test]
 fn composer_mcp_toggle_and_window_never_approves_a_requested_call(cx: &mut TestAppContext) {
     let (handle, view, commands) = mount_window(cx, demo_showcase_state());
 

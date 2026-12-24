@@ -6,8 +6,9 @@ use std::time::Instant;
 use futures::StreamExt as _;
 use serde_json::Value;
 use shale_core::{
-    ConversationId, CoreEvent, Message, MessageStatus, ModelParams, NotificationLevel, ProviderId,
-    ProviderKind, ResponseLatency, Role, TokenUsage,
+    ConversationId, CoreEvent, McpToolSpec, Message, MessageStatus, ModelParams, NotificationLevel,
+    ProviderId, ProviderKind, ResponseLatency, Role, TextOrigin, TokenUsage, clean_outside_text,
+    origins_that_suspend_grants,
 };
 use shale_mcp::{ToolOutputBudget, apply_tool_output_budget};
 use shale_providers::{
@@ -17,7 +18,7 @@ use shale_providers::{
 use tokio::sync::{Mutex as AsyncMutex, watch};
 
 use super::image_metadata::clean_history_images;
-use super::knowledge::inject_knowledge_context;
+use super::knowledge::{KnowledgeContext, retrieve_knowledge_context};
 use super::mcp::{
     PendingWireToolCall, RefusedToolCallParams, ToolRoundContext, execute_round_tool_calls,
     record_refused_tool_call,
@@ -37,6 +38,47 @@ pub(super) struct AssistantStreamParams {
     pub(super) model_id: String,
     pub(super) params: ModelParams,
     pub(super) use_knowledge: bool,
+}
+
+/// Removes hidden characters from imported messages of a request. The saved messages
+/// stay as they were imported.
+fn clean_imported_messages(request: &mut [Message]) {
+    for message in request.iter_mut().filter(|m| m.id.is_foreign()) {
+        // Tool calls point into the text by byte offset.
+        if message.tool_calls.is_empty() {
+            message.content = clean_outside_text(&message.content);
+        }
+    }
+}
+
+/// Says in the description of an MCP tool who wrote it, and removes hidden characters
+/// from it and from the descriptions of its parameters.
+fn mark_tool_description(tool: &mut McpToolSpec, server: &str) {
+    if !tool.description.trim().is_empty() {
+        tool.description = clean_outside_text(&format!(
+            "Description by the MCP server \"{server}\", not by the user: {}",
+            tool.description
+        ));
+    }
+    let mut pending = vec![&mut tool.input_schema];
+    while let Some(node) = pending.pop() {
+        match node {
+            Value::Object(fields) => {
+                for (key, value) in fields {
+                    match value {
+                        Value::String(text) if key == "description" || key == "title" => {
+                            *text = clean_outside_text(text);
+                        }
+                        // Values that the server compares must stay as they are.
+                        _ if matches!(key.as_str(), "const" | "enum" | "default" | "examples") => {}
+                        _ => pending.push(value),
+                    }
+                }
+            }
+            Value::Array(items) => pending.extend(items),
+            _ => {}
+        }
+    }
 }
 
 async fn checkpoint_stream_progress(
@@ -128,7 +170,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
         provider_id,
         provider_kind,
         model_id,
-        mut params,
+        params,
         use_knowledge,
     } = req;
     let message_id = assistant_msg.id;
@@ -207,22 +249,20 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             }
         };
 
-        let own_system_prompt = params.system_prompt.clone();
-        let knowledge_citations = if use_knowledge {
-            inject_knowledge_context(
+        let knowledge = if use_knowledge {
+            retrieve_knowledge_context(
                 &state,
                 conversation_id,
                 message_id,
                 &history,
-                &mut params,
                 &cancel,
                 &suppress_events,
             )
             .await
         } else {
-            Some(Vec::new())
+            Some(KnowledgeContext::default())
         };
-        let Some(knowledge_citations) = knowledge_citations else {
+        let Some(mut knowledge) = knowledge else {
             finalize_cancelled(
                 &state,
                 &mut assistant_msg,
@@ -268,12 +308,6 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             }
         }
 
-        // Retrieved passages are appended to the system prompt for this turn only.
-        let has_turn_only_context = params.system_prompt != own_system_prompt;
-        let stable_system_bytes = own_system_prompt
-            .filter(|prompt| !prompt.trim().is_empty())
-            .map_or(0, |prompt| prompt.len());
-
         let effective_provider_id = Some(resolved_cfg.id);
         let web = WebTurn::prepare(
             &state,
@@ -282,9 +316,11 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             state.cached_supports_tools(effective_provider_id, provider_kind, &model_id),
             &assistant_msg,
             &history,
-            knowledge_citations,
+            std::mem::take(&mut knowledge.citations),
         )
         .await;
+        // Set once the provider's own search has put web text in front of the model.
+        let mut provider_searched = false;
 
         let mut replay_state: HashMap<String, Value> = HashMap::new();
         let mut last_persist = Instant::now();
@@ -314,6 +350,12 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
 
             let mut req_history = history.clone();
             let budget_report = apply_tool_output_budget(&mut req_history, tool_output_budget);
+            clean_imported_messages(&mut req_history);
+            let mut outside_origins = origins_that_suspend_grants(&req_history);
+            if knowledge.has_passages() {
+                outside_origins.push(TextOrigin::Knowledge);
+            }
+            knowledge.add_to_request(&mut req_history);
             if budget_report.outputs_truncated > 0 || budget_report.outputs_omitted > 0 {
                 tracing::debug!(
                     round,
@@ -329,12 +371,15 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
             }
 
             let mut tools = state.mcp.tools();
+            for tool in &mut tools {
+                mark_tool_description(tool, &state.mcp.server_label(&tool.server_id));
+            }
             if let Some(web) = &web {
                 tools.extend(web.tool_specs());
             }
-            let prompt_reuse = if has_turn_only_context {
+            let prompt_reuse = if knowledge.has_passages() {
+                // The passages are in the newest message for this turn only.
                 PromptReuse::Turn {
-                    stable_system_bytes,
                     // Most turns make no tool call, so wait for the first one before
                     // paying for a cache write. The last round has no successor.
                     cache_messages: round > 0 && round + 1 < max_rounds,
@@ -500,6 +545,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                         });
                     }
                     Ok(CoalescedEvent::WebCitation(page)) => {
+                        provider_searched = true;
                         if let Some(web) = &web {
                             web.add_native_citation(&state, &page, &suppress_events);
                         }
@@ -510,6 +556,7 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                     }) => {
                         // In memory only: search results are large, and later
                         // messages do not send them back.
+                        provider_searched = true;
                         replay_state.insert(provider_call_id, state);
                     }
                     Ok(CoalescedEvent::Usage(u)) => {
@@ -795,11 +842,15 @@ pub(super) fn spawn_assistant_stream(state: Arc<EngineState>, req: AssistantStre
                 return;
             }
 
+            if provider_searched && !outside_origins.contains(&TextOrigin::WebPage) {
+                outside_origins.push(TextOrigin::WebPage);
+            }
             let tool_ctx = ToolRoundContext {
                 conversation_id,
                 message_id,
                 round_span,
                 chat_req: &chat_req,
+                outside_origins: &outside_origins,
                 web: web.as_ref(),
                 cancel: &cancel,
                 suppress_events: &suppress_events,

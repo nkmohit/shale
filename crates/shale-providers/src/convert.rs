@@ -8,6 +8,7 @@ use base64::Engine as _;
 use serde_json::{Map, Value, json};
 use shale_core::ids::ToolCallId;
 use shale_core::mcp::{CANCELLED_AFTER_START_MESSAGE, ToolApprovalState, ToolCallRecord};
+use shale_core::outside_text::{OutsideText, TextOrigin, clean_outside_text};
 use shale_core::provider::{ModelParams, ProviderKind};
 use shale_core::tree::{Attachment, AttachmentKind, Message, Role};
 
@@ -72,8 +73,28 @@ pub(crate) fn call_id(record: &ToolCallRecord) -> String {
         .unwrap_or_else(|| format!("{SYNTHETIC_CALL_PREFIX}{}", record.id))
 }
 
-/// Returns `(text, is_error)` for a tool call result to send back to the model.
+/// Returns `(text, is_error)` for a tool call result to send back to the model, with
+/// the output of the tool framed as outside text.
 pub(crate) fn tool_result(record: &ToolCallRecord) -> (String, bool) {
+    let (text, is_error) = plain_tool_result(record);
+    (frame_tool_text(record, &text), is_error)
+}
+
+/// Frames `text`, which holds the output of `record`, unless Shale wrote that output.
+pub(crate) fn frame_tool_text(record: &ToolCallRecord, text: &str) -> String {
+    match record.output_origin() {
+        Some(origin) => OutsideText {
+            origin,
+            name: &record.tool_name,
+            text,
+        }
+        .framed(),
+        None => text.to_owned(),
+    }
+}
+
+/// Like [`tool_result`], but without the frame.
+pub(crate) fn plain_tool_result(record: &ToolCallRecord) -> (String, bool) {
     if let Some(out) = &record.output {
         return (out.content.clone(), out.is_error);
     }
@@ -275,14 +296,23 @@ fn safe_fence(content: &str) -> String {
     "`".repeat(max_run.max(2) + 1)
 }
 
-/// Returns a structured fenced context block for file / snippet attachments
-/// carrying UTF-8 base64 data.
+/// Returns a fenced context block for file / snippet attachments carrying UTF-8
+/// base64 data, framed as outside text. For a picture from an MCP server it returns
+/// a framed note, because text in a picture can hold instructions too.
 ///
 /// Decodes at most [`MAX_INLINE_TEXT_BYTES`] bytes so huge files cannot exhaust
 /// memory; oversized text attachments are truncated cleanly on a UTF-8 boundary.
 pub(crate) fn attachment_text(att: &Attachment) -> Option<String> {
+    let origin = att.origin();
     if att.kind == AttachmentKind::Image {
-        return None;
+        return (origin != TextOrigin::File).then(|| {
+            OutsideText {
+                origin,
+                name: &att.name,
+                text: "The attached picture of this name, including any text in it, comes from this source.",
+            }
+            .framed()
+        });
     }
     let data = att.data_base64.as_deref()?.trim();
     if data.is_empty() || !data.is_ascii() {
@@ -328,6 +358,8 @@ pub(crate) fn attachment_text(att: &Attachment) -> Option<String> {
         String::from_utf8(bytes).ok()?
     };
 
+    // Before the fence is chosen: removing a character can join two runs of backticks.
+    let text = clean_outside_text(&text);
     let name = sanitize_label(&att.name);
     let lang = code_fence_lang(&name);
     let fence = safe_fence(&text);
@@ -339,9 +371,14 @@ pub(crate) fn attachment_text(att: &Attachment) -> Option<String> {
     } else {
         text
     };
-    Some(format!(
-        "[Attachment: {name}]\n{fence}{lang}\n{body}\n{fence}"
-    ))
+    Some(
+        OutsideText {
+            origin,
+            name: &name,
+            text: &format!("[Attachment: {name}]\n{fence}{lang}\n{body}\n{fence}"),
+        }
+        .framed(),
+    )
 }
 
 /// Combined system prompt: `params.system_prompt` followed by any system-role messages.

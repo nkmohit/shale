@@ -19,6 +19,7 @@ pub mod mcp;
 pub mod mcp_context;
 pub mod mention;
 pub mod mermaid;
+pub mod outside_text;
 pub mod preset;
 pub mod prompts;
 pub mod provider;
@@ -65,7 +66,10 @@ pub use events::{
     UpdateCheckStatus,
 };
 pub use filename::{ascii_fallback_file_name, export_filename_stem, portable_file_name};
-pub use hidden_text::{is_invisible_char, strip_invisible_chars};
+pub use hidden_text::{
+    hidden_char_chip, is_invisible_char, reveal_hidden_chars, strip_invisible_chars,
+    strip_terminal_codes,
+};
 pub use ids::{
     ArenaSessionId, AttachmentId, ConversationId, FolderId, McpRequestId, MessageId, PresetId,
     ProviderId, ToolCallId, WindowId,
@@ -99,6 +103,10 @@ pub use mermaid::{
     LayoutPoint, MAX_MERMAID_EDGES, MAX_MERMAID_INPUT_BYTES, MAX_MERMAID_LABEL_CHARS,
     MAX_MERMAID_NESTING, MAX_MERMAID_NODES, MermaidError, NodeShape, parse_and_layout_mermaid,
 };
+pub use outside_text::{
+    EXTERNAL_PROMPT_LABEL, OUTSIDE_TEXT_SUMMARY_NOTE, OutsideText, TextOrigin, clean_outside_text,
+    origins_in_messages, origins_that_suspend_grants,
+};
 pub use preset::{AssistantPreset, builtin_presets};
 pub use prompts::{
     BUILTIN_PROMPT_VARIABLES, PROMPT_LIBRARY_SCHEMA_VERSION, PromptBuiltinContext, PromptCategory,
@@ -125,8 +133,8 @@ pub use tokens::{
     estimate_message_tokens, estimate_next_turn_budget, estimate_tokens, estimate_turn_cost_usd,
 };
 pub use tree::{
-    Attachment, AttachmentKind, Conversation, ConversationTree, Folder, InChatMatch, Message,
-    MessageStatus, Role, SubtreeNode,
+    Attachment, AttachmentKind, Conversation, ConversationTree, Folder, InChatMatch,
+    MCP_ATTACHMENT_PATH, Message, MessageStatus, Role, SubtreeNode,
 };
 pub use web_search::{
     BUILTIN_WEB_SERVER_ID, WEB_FETCH_TOOL, WEB_SEARCH_TOOL, WebSearchBackend, WebSearchConfig,

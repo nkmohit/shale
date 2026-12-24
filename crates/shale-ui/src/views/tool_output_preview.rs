@@ -5,6 +5,10 @@
 //! neither clone the full payload on every frame nor push hundreds of kilobytes
 //! into GPUI's text layout engine.
 //!
+//! The text comes from a server that may want to mislead the reader, so hidden and
+//! direction-changing characters are shown as chips. Codes for terminal colors are
+//! left out. The card's copy action still gives the stored text.
+//!
 //! This module caches UTF-8-safe capped [`SharedString`] (`Arc<str>`-backed)
 //! previews keyed by `(ToolCallId, O(1) content fingerprint)` so repeated
 //! frames perform only an atomic refcount bump.
@@ -14,15 +18,23 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
 use gpui_kit::SharedString;
-use shale_core::ToolCallId;
+use shale_core::{ToolCallId, reveal_hidden_chars, strip_terminal_codes};
 
+use super::approval_args::revealed_chars_label;
 use crate::theme::format_bytes;
 
-/// Hard cap on UTF-8 bytes rendered inside an expanded tool-output box.
+/// Hard cap on UTF-8 bytes of the output rendered inside an expanded tool-output box.
 ///
-/// Larger outputs remain intact in memory/storage and can be copied in full via
+/// Half of it comes from the start and half from the end, where commands print their
+/// errors and exit status. Larger outputs remain intact in memory/storage and can be copied in full via
 /// the card's copy action.
 pub const MAX_EXPANDED_OUTPUT_PREVIEW_BYTES: usize = 16 * 1024;
+
+/// Room kept inside the cap for the line that says how much was left out.
+const OMISSION_MARKER_BYTES: usize = 64;
+
+/// How far a cut may move to fall on a line break.
+const MAX_CUT_SHIFT_BYTES: usize = 256;
 
 /// Bytes sampled from the start and end of `content` for the O(1) fingerprint.
 const FINGERPRINT_EDGE_BYTES: usize = 128;
@@ -30,13 +42,19 @@ const FINGERPRINT_EDGE_BYTES: usize = 128;
 /// Cached display preview of one tool call's output.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct ToolOutputPreview {
-    /// Capped UTF-8 preview text backed by `SharedString` (`Arc<str>`).
+    /// Capped preview text, safe to show, backed by `SharedString` (`Arc<str>`).
     pub text: SharedString,
     /// Full byte length of the underlying tool output.
     pub total_bytes: usize,
-    /// Number of bytes from the underlying output included in `text`.
-    pub shown_bytes: usize,
-    /// `true` when `total_bytes > shown_bytes`.
+    /// Number of bytes at the start of the underlying output that `text` covers.
+    pub head_bytes: usize,
+    /// Number of bytes at its end that `text` covers. Zero when nothing was left out.
+    pub tail_bytes: usize,
+    /// Hidden characters that `text` shows as chips.
+    pub revealed_chars: usize,
+    /// `true` when `text` is not exactly the stored output.
+    pub differs_from_output: bool,
+    /// `true` when the middle of the output was left out.
     pub truncated: bool,
 }
 
@@ -47,13 +65,20 @@ impl ToolOutputPreview {
         if !self.truncated {
             return None;
         }
-        let hidden = self.total_bytes.saturating_sub(self.shown_bytes);
+        let hidden = self.total_bytes - self.head_bytes - self.tail_bytes;
         Some(format!(
-            "Showing first {} of {} ({} hidden)",
-            format_bytes(self.shown_bytes as u64),
+            "Showing first {} and last {} of {} ({} hidden)",
+            format_bytes(self.head_bytes as u64),
+            format_bytes(self.tail_bytes as u64),
             format_bytes(self.total_bytes as u64),
             format_bytes(hidden as u64),
         ))
+    }
+
+    /// Returns a note when hidden characters are shown as chips.
+    #[must_use]
+    pub(crate) fn revealed_label(&self) -> Option<String> {
+        revealed_chars_label(self.revealed_chars)
     }
 }
 
@@ -133,29 +158,60 @@ impl ToolOutputPreviewCache {
     }
 }
 
-/// Builds a UTF-8-safe capped preview for `content`.
+/// Builds a capped preview of `content` in which nothing is hidden or reordered.
 #[must_use]
 pub(crate) fn build_preview(content: &str) -> ToolOutputPreview {
     let total_bytes = content.len();
-    if total_bytes <= MAX_EXPANDED_OUTPUT_PREVIEW_BYTES {
-        return ToolOutputPreview {
-            text: SharedString::from(content.to_owned()),
-            total_bytes,
-            shown_bytes: total_bytes,
-            truncated: false,
-        };
-    }
+    let truncated = total_bytes > MAX_EXPANDED_OUTPUT_PREVIEW_BYTES;
+    let (head, tail) = if truncated {
+        head_and_tail(
+            content,
+            (MAX_EXPANDED_OUTPUT_PREVIEW_BYTES - OMISSION_MARKER_BYTES) / 2,
+        )
+    } else {
+        (content, "")
+    };
 
-    let mut cut = MAX_EXPANDED_OUTPUT_PREVIEW_BYTES.min(total_bytes);
-    while cut > 0 && !content.is_char_boundary(cut) {
-        cut -= 1;
+    let (mut text, mut revealed_chars) = readable(head);
+    if truncated {
+        let omitted = total_bytes - head.len() - tail.len();
+        let (tail_text, revealed_in_tail) = readable(tail);
+        revealed_chars += revealed_in_tail;
+        text.push_str(&format!("\n… {omitted} bytes omitted …\n{tail_text}"));
     }
     ToolOutputPreview {
-        text: SharedString::from(content[..cut].to_owned()),
+        differs_from_output: text != content,
+        text: SharedString::from(text),
         total_bytes,
-        shown_bytes: cut,
-        truncated: true,
+        head_bytes: head.len(),
+        tail_bytes: tail.len(),
+        revealed_chars,
+        truncated,
     }
+}
+
+/// Returns the text to show for a part of the output, and how many hidden
+/// characters it shows as chips.
+fn readable(part: &str) -> (String, usize) {
+    reveal_hidden_chars(&strip_terminal_codes(part))
+}
+
+/// Splits off the first and the last `max_bytes` of `content`, which is longer than
+/// both together. Either part is a little shorter when that ends it at a line break,
+/// so that no terminal code or joined character is cut in two.
+fn head_and_tail(content: &str, max_bytes: usize) -> (&str, &str) {
+    let head = &content[..content.floor_char_boundary(max_bytes)];
+    let head = match head.rfind('\n') {
+        Some(at) if head.len() - at <= MAX_CUT_SHIFT_BYTES => &head[..at],
+        _ => head,
+    };
+    let tail = &content[content.ceil_char_boundary(content.len() - max_bytes)..];
+    let tail = match tail.find('\n') {
+        // A break at the very end would leave nothing to show.
+        Some(at) if at < MAX_CUT_SHIFT_BYTES && at + 1 < tail.len() => &tail[at + 1..],
+        _ => tail,
+    };
+    (head, tail)
 }
 
 /// Returns a cached [`ToolOutputPreview`], computing and inserting it on a miss.
@@ -194,7 +250,7 @@ mod tests {
         let second = cached_preview(&cache, id, &payload);
 
         assert!(first.truncated);
-        assert!(first.shown_bytes <= MAX_EXPANDED_OUTPUT_PREVIEW_BYTES);
+        assert!(first.head_bytes + first.tail_bytes <= MAX_EXPANDED_OUTPUT_PREVIEW_BYTES);
         assert_eq!(first.total_bytes, payload.len());
         assert!(first.truncation_label().is_some());
         // SharedString wraps Arc<str>: identical pointer proves zero copy on cache hit.
@@ -208,9 +264,47 @@ mod tests {
         assert!(payload.len() > MAX_EXPANDED_OUTPUT_PREVIEW_BYTES);
         let preview = build_preview(&payload);
         assert!(preview.truncated);
-        assert!(preview.text.len() <= MAX_EXPANDED_OUTPUT_PREVIEW_BYTES);
-        assert_eq!(preview.shown_bytes, preview.text.len());
-        assert!(payload.starts_with(preview.text.as_ref()));
+        assert!(preview.head_bytes + preview.tail_bytes <= MAX_EXPANDED_OUTPUT_PREVIEW_BYTES);
+        let (head, rest) = preview.text.split_once("\n… ").unwrap();
+        let (_, tail) = rest.split_once(" bytes omitted …\n").unwrap();
+        assert_eq!(
+            (head.len(), tail.len()),
+            (preview.head_bytes, preview.tail_bytes)
+        );
+        assert!(payload.starts_with(head) && payload.ends_with(tail));
+    }
+
+    #[test]
+    fn hidden_characters_are_shown_and_color_codes_are_not() {
+        let preview = build_preview("done\u{202E}txt.exe\n\u{1B}[31mERROR\u{1B}[0m\u{200B}");
+        assert_eq!(preview.text.as_ref(), "done⟨U+202E⟩txt.exe\nERROR⟨U+200B⟩");
+        assert_eq!(preview.revealed_chars, 2);
+        assert!(preview.differs_from_output);
+        assert!(preview.revealed_label().unwrap().starts_with("2 hidden"));
+
+        let ordinary = "می\u{200C}خواهم 👩\u{200D}💻 שלום\n\tok";
+        let preview = build_preview(ordinary);
+        assert_eq!(preview.text.as_ref(), ordinary);
+        assert!(preview.revealed_label().is_none());
+    }
+
+    #[test]
+    fn long_output_keeps_its_end() {
+        let payload = format!(
+            "start\n{}\u{1B}[31mfailed\u{1B}[0m\u{202E}\nexit 1",
+            "filler line\n".repeat(2_000)
+        );
+        let preview = build_preview(&payload);
+        assert!(preview.text.starts_with("start\nfiller line\n"));
+        assert!(preview.text.ends_with("\nfailed⟨U+202E⟩\nexit 1"));
+        let hidden = payload.len() - preview.head_bytes - preview.tail_bytes;
+        assert!(
+            preview
+                .text
+                .contains(&format!("\n… {hidden} bytes omitted …\nfiller line\n"))
+        );
+        let label = preview.truncation_label().unwrap();
+        assert!(label.contains("and last"), "{label}");
     }
 
     #[test]
@@ -218,7 +312,8 @@ mod tests {
         let preview = build_preview("ok\n");
         assert!(!preview.truncated);
         assert_eq!(preview.text.as_ref(), "ok\n");
-        assert_eq!(preview.shown_bytes, 3);
+        assert_eq!((preview.head_bytes, preview.tail_bytes), (3, 0));
+        assert!(!preview.differs_from_output);
         assert_eq!(preview.total_bytes, 3);
         assert!(preview.truncation_label().is_none());
     }

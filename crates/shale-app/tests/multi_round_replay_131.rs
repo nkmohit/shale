@@ -399,13 +399,29 @@ async fn e2e_openai_multi_round_tool_turn_replays_chronologically_on_next_user_t
     assert_eq!(turn2_msgs[1]["tool_calls"][0]["id"], "call_r0");
     assert_eq!(turn2_msgs[2]["role"], "tool");
     assert_eq!(turn2_msgs[2]["tool_call_id"], "call_r0");
-    assert_eq!(turn2_msgs[2]["content"], "name = \"shale\"");
+    assert_eq!(
+        turn2_msgs[2]["content"],
+        shale_core::OutsideText {
+            origin: shale_core::TextOrigin::ToolResult,
+            name: "read_file",
+            text: "name = \"shale\"",
+        }
+        .framed()
+    );
     assert_eq!(turn2_msgs[3]["role"], "assistant");
     assert_eq!(turn2_msgs[3]["content"], "Now grepping.");
     assert_eq!(turn2_msgs[3]["tool_calls"][0]["id"], "call_r1");
     assert_eq!(turn2_msgs[4]["role"], "tool");
     assert_eq!(turn2_msgs[4]["tool_call_id"], "call_r1");
-    assert_eq!(turn2_msgs[4]["content"], "src/main.rs:1: shale");
+    assert_eq!(
+        turn2_msgs[4]["content"],
+        shale_core::OutsideText {
+            origin: shale_core::TextOrigin::ToolResult,
+            name: "grep",
+            text: "src/main.rs:1: shale",
+        }
+        .framed()
+    );
     assert_eq!(turn2_msgs[5]["role"], "assistant");
     assert_eq!(
         turn2_msgs[5]["content"],

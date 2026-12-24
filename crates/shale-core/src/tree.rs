@@ -17,6 +17,7 @@ use serde::{Deserialize, Serialize};
 use crate::error::{CoreError, CoreResult};
 use crate::ids::{AttachmentId, ConversationId, FolderId, MessageId, PresetId};
 use crate::mcp::ToolCallRecord;
+use crate::outside_text::TextOrigin;
 use crate::provider::{ProviderKind, ResponseLatency, TokenUsage};
 
 /// Non-cryptographic per-map randomly-seeded hasher for 16-byte UUID keys (`MessageId`).
@@ -146,6 +147,10 @@ pub enum AttachmentKind {
     TextSnippet,
 }
 
+/// [`Attachment::path`] of content that an MCP server supplied. The server's name is
+/// in the attachment's name.
+pub const MCP_ATTACHMENT_PATH: &str = "mcp:";
+
 /// File, image, or text snippet attached to a message.
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Attachment {
@@ -154,8 +159,8 @@ pub struct Attachment {
     pub mime_type: String,
     pub kind: AttachmentKind,
     pub size_bytes: u64,
-    /// Where the content came from: the scheme and host of a web page, or a path
-    /// relative to a knowledge folder. Conversations saved by older versions can
+    /// Where the content came from: the scheme and host of a web page,
+    /// [`MCP_ATTACHMENT_PATH`], or a path relative to a knowledge folder. Conversations saved by older versions can
     /// still contain an absolute local path or a full URL, so use
     /// [`Attachment::redacted_path`] for anything that leaves the database.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -174,7 +179,21 @@ impl Attachment {
     /// `file://...`).
     #[must_use]
     pub fn redacted_path(&self) -> Option<String> {
-        web_origin(self.path.as_deref()?)
+        let path = self.path.as_deref()?;
+        if path == MCP_ATTACHMENT_PATH {
+            return Some(path.to_owned());
+        }
+        web_origin(path)
+    }
+
+    /// Where the content came from. A file that the user attached is the default.
+    #[must_use]
+    pub fn origin(&self) -> TextOrigin {
+        match self.path.as_deref() {
+            Some(MCP_ATTACHMENT_PATH) => TextOrigin::McpResource,
+            Some(path) if web_origin(path).is_some() => TextOrigin::WebPage,
+            _ => TextOrigin::File,
+        }
     }
 
     /// Returns `name` without the URL path that the name of a web page contains.
@@ -183,7 +202,7 @@ impl Attachment {
     #[must_use]
     pub fn redacted_name(&self) -> Cow<'_, str> {
         match self.name.split_once('/') {
-            Some((host, _)) if self.redacted_path().is_some() => {
+            Some((host, _)) if self.origin() == TextOrigin::WebPage => {
                 Cow::Owned(format!("{host}/\u{2026}"))
             }
             _ => Cow::Borrowed(&self.name),

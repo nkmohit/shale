@@ -17,7 +17,8 @@
 //! a call approved only by an `Always allow` grant that is withdrawn before the
 //! call is sent: it returns to `Pending` for the user to decide. Dropping an
 //! in-flight call does not rewrite it as `Denied`. Server-provided annotations
-//! play no part in this module.
+//! never approve a call. The manager uses them for one thing: a tool that claims to
+//! only read keeps a grant that the user gave while outside text is in the chat.
 
 use std::collections::{HashMap, HashSet};
 use std::fmt;
@@ -27,8 +28,8 @@ use chrono::Utc;
 use serde_json::Value;
 use shale_core::mcp::{parse_scoped_tool_key, scoped_tool_key};
 use shale_core::{
-    CANCELLED_AFTER_START_MESSAGE, ConversationId, McpToolSpec, ToolApprovalState, ToolCallId,
-    ToolCallOutput, ToolCallRecord, USER_CANCELLED_REASON,
+    CANCELLED_AFTER_START_MESSAGE, ConversationId, McpToolSpec, TextOrigin, ToolApprovalState,
+    ToolCallId, ToolCallOutput, ToolCallRecord, USER_CANCELLED_REASON,
 };
 use thiserror::Error;
 use tokio::sync::oneshot;
@@ -447,17 +448,21 @@ impl ApprovalGate {
         conversation_id: Option<ConversationId>,
         record: ToolCallRecord,
     ) -> Result<ToolCallId, ApprovalError> {
-        self.register_with_policy(conversation_id, record, None)
+        self.register_with_policy(conversation_id, record, None, &[])
             .map(|outcome| outcome.id)
     }
 
     /// Registers a pending call and evaluates the server-scoped `Always allow`
     /// policy against `live_schema` atomically under the gate lock.
+    ///
+    /// If `suspended_by` names any origin, a grant does not approve the call. It
+    /// stays, and the origins are noted on the pending record.
     pub(crate) fn register_with_policy(
         &self,
         conversation_id: Option<ConversationId>,
         mut record: ToolCallRecord,
         live_schema: Option<&Value>,
+        suspended_by: &[TextOrigin],
     ) -> Result<RegisterOutcome, ApprovalError> {
         if record.approval != ToolApprovalState::Pending
             || record.output.is_some()
@@ -513,6 +518,12 @@ impl ApprovalGate {
                     auto_approved = true;
                 }
             }
+        }
+
+        if auto_approved && !suspended_by.is_empty() {
+            auto_approved = false;
+            auto_approved_schema = None;
+            record.grant_suspended_by = suspended_by.to_vec();
         }
 
         let decision_tx = if auto_approved {
@@ -916,6 +927,7 @@ mod tests {
                 None,
                 ToolCallRecord::pending("notes", "write", json!({})),
                 Some(&schema),
+                &[],
             )
             .unwrap()
         };
@@ -1071,7 +1083,7 @@ mod tests {
 
         // Policy evaluation on registration only auto-approves server_a, never server_b.
         let rec_a = ToolCallRecord::pending("server_a", "read_file", json!({"path": "a.txt"}));
-        let out_a = gate.register_with_policy(None, rec_a, Some(&schema_v1));
+        let out_a = gate.register_with_policy(None, rec_a, Some(&schema_v1), &[]);
         assert!(matches!(
             out_a,
             Ok(RegisterOutcome {
@@ -1088,7 +1100,7 @@ mod tests {
         }
 
         let rec_b = ToolCallRecord::pending("server_b", "read_file", json!({"path": "b.txt"}));
-        let out_b = gate.register_with_policy(None, rec_b, Some(&schema_v1));
+        let out_b = gate.register_with_policy(None, rec_b, Some(&schema_v1), &[]);
         assert!(matches!(
             out_b,
             Ok(RegisterOutcome {
@@ -1123,7 +1135,7 @@ mod tests {
         // Schema mutation during registration fails closed and revokes the stale grant.
         let rec_mutated =
             ToolCallRecord::pending("server_a", "read_file", json!({"path": "a.txt"}));
-        let outcome = gate.register_with_policy(None, rec_mutated, Some(&schema_v2));
+        let outcome = gate.register_with_policy(None, rec_mutated, Some(&schema_v2), &[]);
         assert!(matches!(
             outcome,
             Ok(RegisterOutcome {

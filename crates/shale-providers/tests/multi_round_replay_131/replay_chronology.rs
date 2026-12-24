@@ -72,7 +72,15 @@ async fn openai_replays_multi_round_tool_turn_in_chronological_order() {
 
     assert_eq!(msgs[2]["role"], "tool");
     assert_eq!(msgs[2]["tool_call_id"], "call_r0");
-    assert_eq!(msgs[2]["content"], "name = \"shale\"");
+    assert_eq!(
+        msgs[2]["content"],
+        shale_core::OutsideText {
+            origin: shale_core::TextOrigin::ToolResult,
+            name: "read_file",
+            text: "name = \"shale\"",
+        }
+        .framed()
+    );
 
     assert_eq!(msgs[3]["role"], "assistant");
     assert_eq!(msgs[3]["content"], "Now let me grep.");
@@ -81,7 +89,15 @@ async fn openai_replays_multi_round_tool_turn_in_chronological_order() {
 
     assert_eq!(msgs[4]["role"], "tool");
     assert_eq!(msgs[4]["tool_call_id"], "call_r1");
-    assert_eq!(msgs[4]["content"], "src/main.rs:1: shale");
+    assert_eq!(
+        msgs[4]["content"],
+        shale_core::OutsideText {
+            origin: shale_core::TextOrigin::ToolResult,
+            name: "grep",
+            text: "src/main.rs:1: shale",
+        }
+        .framed()
+    );
 
     assert_eq!(msgs[5]["role"], "assistant");
     assert_eq!(msgs[5]["content"], "The answer is 42.");

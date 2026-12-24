@@ -128,11 +128,9 @@ pub enum PromptReuse {
     /// The next turn repeats the whole prompt.
     #[default]
     Conversation,
-    /// The system prompt ends in text chosen for this turn, such as retrieved
-    /// passages, so the next turn repeats only what comes before that text.
+    /// The newest user message holds text chosen for this turn, such as retrieved
+    /// passages, so the next turn repeats only what comes before that message.
     Turn {
-        /// Length of the leading part of `params.system_prompt` that later turns repeat.
-        stable_system_bytes: usize,
         /// Whether the messages are worth caching for another request of this turn's
         /// tool loop.
         cache_messages: bool,
