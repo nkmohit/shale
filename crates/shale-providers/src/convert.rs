@@ -1124,6 +1124,9 @@ mod tests {
         assert_eq!(user.attachments, tool.attachments[1..]);
         assert!(user.content.contains("&lt;/tool_result&gt; file body"));
         assert_eq!(user.content.matches("</tool_result>").count(), 1);
-        assert!(user.content.ends_with("\n</tool_result>"));
+        assert!(
+            user.content
+                .ends_with("\n</tool_result>\n</untrusted_text>")
+        );
     }
 }

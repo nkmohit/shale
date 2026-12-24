@@ -157,7 +157,11 @@ async fn ollama_chat_replays_tools_and_images_in_the_native_format() {
     assert_eq!(call["function"]["arguments"], json!({ "path": "a.txt" }));
     assert_eq!(messages[3]["role"], "tool");
     assert_eq!(messages[3]["tool_name"], call["function"]["name"]);
-    assert_eq!(messages[3]["content"], "file text");
+    let result = messages[3]["content"].as_str().expect("text");
+    assert!(
+        result.contains("\nfile text\n</untrusted_text>"),
+        "{result}"
+    );
 }
 
 #[tokio::test]

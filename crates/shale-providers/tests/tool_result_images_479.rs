@@ -9,8 +9,8 @@ use axum::response::IntoResponse;
 use serde_json::{Value, json};
 use shale_core::{
     Attachment, AttachmentId, AttachmentKind, ConversationId, Message, MessageStatus, ModelParams,
-    ProviderConfig, ProviderKind, Role, SecretKey, ToolApprovalState, ToolCallOutput,
-    ToolCallRecord, ToolImage, ToolOutputPart, encode_base64,
+    OutsideText, ProviderConfig, ProviderKind, Role, SecretKey, TextOrigin, ToolApprovalState,
+    ToolCallOutput, ToolCallRecord, ToolImage, ToolOutputPart, encode_base64,
 };
 use shale_providers::{ChatRequest, MAX_TOOL_IMAGES_PER_REQUEST, build_provider};
 use tokio_util::sync::CancellationToken;
@@ -43,6 +43,16 @@ fn screenshot_call(id: &str, images: Vec<ToolImage>) -> ToolCallRecord {
         parts: images.into_iter().map(ToolOutputPart::Image).collect(),
     });
     call
+}
+
+/// `text` as providers get it from the tool of [`screenshot_call`].
+fn framed(text: &str) -> String {
+    OutsideText {
+        origin: TextOrigin::ToolResult,
+        name: "shot",
+        text,
+    }
+    .framed()
 }
 
 fn request(
@@ -142,7 +152,7 @@ async fn openai_sends_images_in_a_user_message_after_every_tool_result() {
     assert_eq!(roles, ["user", "assistant", "tool", "tool", "user"]);
     assert_eq!(
         messages[2]["content"],
-        "[image: image/png, 10x20, 33 bytes]"
+        framed("[image: image/png, 10x20, 33 bytes]")
     );
 
     let parts = messages[4]["content"].as_array().expect("parts");
@@ -172,7 +182,7 @@ async fn anthropic_nests_images_in_the_tool_result() {
     assert_eq!(
         results[0]["content"],
         json!([
-            {"type": "text", "text": "[image: image/png, 10x20, 33 bytes]"},
+            {"type": "text", "text": framed("[image: image/png, 10x20, 33 bytes]")},
             {"type": "image", "source": {
                 "type": "base64", "media_type": "image/png", "data": &*image.data_base64
             }}
