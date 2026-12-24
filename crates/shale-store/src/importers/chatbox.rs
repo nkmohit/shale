@@ -31,6 +31,7 @@ use super::common::{
     parse_timestamp,
 };
 use super::persist::shortened;
+use super::raw_json::{RawFields, list_items, object_fields, parse_part, parse_root};
 use super::reasoning::separate_inline_reasoning;
 use super::types::ImportReport;
 
@@ -43,39 +44,38 @@ pub(super) fn parse_chatbox(
     text: &str,
     report: &mut ImportReport,
 ) -> StoreResult<Vec<ParsedConversation>> {
-    let root: Value = serde_json::from_str(text)
-        .map_err(|e| StoreError::Import(format!("invalid Chatbox export JSON: {e}")))?;
+    let format = report.format;
+    let root = parse_root(text, format)?;
 
     // Note: Intentionally ignore any `settings` section so API keys are never touched.
-    let legacy_sessions: &[Value] = match &root {
-        Value::Object(obj) => {
-            if is_v1_export(obj) {
-                return Ok(parse_v1_sessions(obj, report));
-            }
-            obj.get("chat-sessions")
-                .or_else(|| obj.get("chatSessions"))
-                .and_then(Value::as_array)
-                .map(Vec::as_slice)
-                .ok_or_else(|| {
-                    StoreError::Import(
-                        "Chatbox export has no `chat-sessions-list`, `session:<id>`, or \
-                         `chat-sessions` data"
-                            .to_owned(),
-                    )
-                })?
+    let legacy_sessions = if let Some(fields) = object_fields(root, format)? {
+        if is_v1_export(fields.keys()) {
+            return parse_v1_sessions(&fields, report);
         }
-        Value::Array(arr) => arr.as_slice(),
-        _ => {
-            return Err(StoreError::Import(
-                "Chatbox export must be a JSON object or array".to_owned(),
-            ));
-        }
+        let sessions = match fields
+            .get("chat-sessions")
+            .or_else(|| fields.get("chatSessions"))
+        {
+            Some(sessions) => list_items(sessions, format)?,
+            None => None,
+        };
+        sessions.ok_or_else(|| {
+            StoreError::Import(
+                "Chatbox export has no `chat-sessions-list`, `session:<id>`, or \
+                 `chat-sessions` data"
+                    .to_owned(),
+            )
+        })?
+    } else {
+        list_items(root, format)?.ok_or_else(|| {
+            StoreError::Import("Chatbox export must be a JSON object or array".to_owned())
+        })?
     };
 
     let mut out = Vec::with_capacity(legacy_sessions.len());
     for session in legacy_sessions {
         out.extend(parse_session_value(
-            session,
+            &parse_part(session, format)?,
             None,
             None,
             SessionNotes::default(),
@@ -85,25 +85,26 @@ pub(super) fn parse_chatbox(
     Ok(out)
 }
 
-/// Whether a top-level object uses the V1 layout with one `session:<id>` key per session.
-pub(super) fn is_v1_export(obj: &Map<String, Value>) -> bool {
-    obj.contains_key(SESSION_LIST_KEY) || obj.keys().any(|key| key.starts_with(SESSION_KEY_PREFIX))
+/// Whether an object with these keys uses the V1 layout with one `session:<id>` key per
+/// session.
+pub(super) fn is_v1_export<'k>(mut keys: impl Iterator<Item = &'k str>) -> bool {
+    keys.any(|key| key == SESSION_LIST_KEY || key.starts_with(SESSION_KEY_PREFIX))
 }
 
 fn parse_v1_sessions(
-    root: &Map<String, Value>,
+    root: &RawFields<'_>,
     report: &mut ImportReport,
-) -> Vec<ParsedConversation> {
+) -> StoreResult<Vec<ParsedConversation>> {
+    let format = report.format;
     let mut out = Vec::new();
     let mut handled: HashSet<&str> = HashSet::new();
 
     // The list gives the sidebar order and names; messages live in `session:<id>`.
-    let listed = root
-        .get(SESSION_LIST_KEY)
-        .and_then(Value::as_array)
-        .map(Vec::as_slice)
-        .unwrap_or_default();
-    for entry in listed {
+    let list = match root.get(SESSION_LIST_KEY) {
+        Some(list) => parse_part(list, format)?,
+        None => Value::Null,
+    };
+    for entry in list.as_array().map(Vec::as_slice).unwrap_or_default() {
         let Some(id) = entry.get("id").and_then(Value::as_str) else {
             report.skipped += 1;
             report.push_warning("skipped Chatbox session list entry without an id");
@@ -125,7 +126,7 @@ fn parse_v1_sessions(
             title: entry.get("name").and_then(Value::as_str),
         };
         out.extend(parse_session_value(
-            session,
+            &parse_part(session, format)?,
             Some(defaults),
             None,
             SessionNotes::default(),
@@ -133,13 +134,13 @@ fn parse_v1_sessions(
         ));
     }
 
-    for (key, session) in root {
+    for (key, session) in root.iter() {
         if let Some(id) = key.strip_prefix(SESSION_KEY_PREFIX)
             && !handled.contains(id)
         {
             let defaults = SessionDefaults { id, title: None };
             out.extend(parse_session_value(
-                session,
+                &parse_part(session, format)?,
                 Some(defaults),
                 None,
                 SessionNotes::default(),
@@ -147,7 +148,7 @@ fn parse_v1_sessions(
             ));
         }
     }
-    out
+    Ok(out)
 }
 
 /// How one file of a backup stores its session.

@@ -1,6 +1,7 @@
 //! Parser for Shale native JSON exports (`export_conversation_json` round-trip).
 
 use serde_json::Value;
+use serde_json::value::RawValue;
 
 use crate::error::{StoreError, StoreResult};
 use crate::export::parse_conversation_json;
@@ -15,10 +16,18 @@ pub(super) fn parse_shale_json(
 ) -> StoreResult<Vec<ParsedConversation>> {
     let trimmed = text.trim_start();
     if trimmed.starts_with('[') {
-        let arr: Vec<Value> = serde_json::from_str(trimmed)
-            .map_err(|e| StoreError::Import(format!("invalid Shale JSON array: {e}")))?;
+        let invalid = |e| StoreError::Import(format!("invalid Shale JSON array: {e}"));
+        let arr: Vec<&RawValue> = serde_json::from_str(trimmed).map_err(invalid)?;
         let mut out = Vec::with_capacity(arr.len());
         for (index, item) in arr.into_iter().enumerate() {
+            // Only one entry is held as a `Value` at a time. It settles repeated keys,
+            // which would otherwise make the entry unreadable.
+            let item: Value = serde_json::from_str(item.get()).map_err(|e| {
+                StoreError::Import(format!(
+                    "invalid Shale JSON array, counted from the start of entry {}: {e}",
+                    index + 1
+                ))
+            })?;
             let item_str = serde_json::to_string(&item)?;
             match parse_conversation_json(&item_str) {
                 Ok(tree) => out.push(ParsedConversation {

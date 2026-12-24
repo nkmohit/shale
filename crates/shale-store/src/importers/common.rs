@@ -49,7 +49,7 @@ impl JsonLimits {
         }
     }
 
-    /// Limits for the exports of other apps, which are parsed as a whole. Their texts can
+    /// Limits for the exports of other apps, which are read as a whole. Their texts can
     /// hold images, so only the number of values is bounded.
     pub(super) fn other_apps(max_depth: usize) -> Self {
         Self {

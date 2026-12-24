@@ -108,7 +108,10 @@ fn classify_single_object(obj: &serde_json::Map<String, Value>) -> StoreResult<I
         return Ok(ImportSourceFormat::ShaleJson);
     }
 
-    if obj.contains_key("chat-sessions") || obj.contains_key("chatSessions") || is_v1_export(obj) {
+    if obj.contains_key("chat-sessions")
+        || obj.contains_key("chatSessions")
+        || is_v1_export(obj.keys().map(String::as_str))
+    {
         return Ok(ImportSourceFormat::Chatbox);
     }
 

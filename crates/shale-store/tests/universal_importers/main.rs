@@ -23,6 +23,7 @@ use tempfile::tempdir;
 
 mod chatbox_and_inline_markup;
 mod embedded_documents;
+mod entry_by_entry;
 mod markdown_and_jsonl;
 mod provider_formats;
 mod shale_json_round_trip;
