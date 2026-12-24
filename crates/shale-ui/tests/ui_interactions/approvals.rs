@@ -642,7 +642,7 @@ fn approval_shortcut_hints_show_only_while_the_keys_answer_the_call(cx: &mut Tes
     assert!(!hints_visible(cx), "sidebar filter");
 
     cx.update_window(handle.into(), |_, window, cx| {
-        window.press(&mod_shortcut("f"), cx);
+        view.update(cx, |view, cx| view.open_in_chat_find(window, cx));
         window.render_frame(cx);
         let find_input = view.read(cx).in_chat_find_input().clone();
         find_input.update(cx, |input, cx| input.focus(window, cx));

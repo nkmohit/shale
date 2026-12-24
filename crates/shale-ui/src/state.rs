@@ -8714,15 +8714,25 @@ impl ShaleUiState {
     ///
     /// The picker also matches titles, tags and descriptions, so a message such as `/api` can
     /// keep it open without naming a command. Enter runs an entry only when `draft` starts a
-    /// command name or the user moved the highlight; otherwise nothing is highlighted.
+    /// command name or the user moved the highlight; otherwise nothing is highlighted. The name
+    /// of a server prompt may be typed without its server, if nothing else comes first.
     #[must_use]
     pub fn slash_menu_enter_applies(&self, draft: &str) -> bool {
         let typed = draft.trim_start().to_ascii_lowercase();
+        let items = self.filtered_slash_menu_items(draft);
+        let starts_prompt_name = |item: &SlashMenuItem| {
+            let SlashMenuItem::McpPrompt(prompt) = item else {
+                return false;
+            };
+            let name = prompt.command.split_once(':').map_or("", |(_, name)| name);
+            let typed = typed.trim_start_matches('/');
+            !typed.is_empty() && name.to_ascii_lowercase().starts_with(typed)
+        };
         self.slash_menu_navigated
-            || self
-                .filtered_slash_menu_items(draft)
+            || items
                 .iter()
-                .any(|item| item.name().starts_with(&typed))
+                .any(|item| item.name().to_ascii_lowercase().starts_with(&typed))
+            || items.first().is_some_and(starts_prompt_name)
     }
 
     /// Lists everything the Composer `/` menu offers for `draft`.
