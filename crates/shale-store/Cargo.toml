@@ -20,15 +20,17 @@ system-keyring = ["dep:keyring", "dep:oo7", "dep:futures"]
 chrono.workspace = true
 dirs.workspace = true
 flate2.workspace = true
-fs4.workspace = true
+markdown.workspace = true
 rusqlite.workspace = true
 serde.workspace = true
-serde_json = { workspace = true, features = ["raw_value"] }
+serde_json.workspace = true
+sha2.workspace = true
 shale-core.workspace = true
+syntect.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
-unicode-segmentation.workspace = true
+two-face.workspace = true
 uuid.workspace = true
 
 [target.'cfg(any(target_os = "linux", target_os = "freebsd"))'.dependencies]

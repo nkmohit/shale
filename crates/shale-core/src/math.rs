@@ -1728,7 +1728,8 @@ fn scan_closing_inline_dollar(text: &str, start: usize) -> InlineScanOutcome {
 ///
 /// At most as many markers are removed per line as precede the opening delimiter on its own
 /// line, so a relation such as `> > b` inside a single-level quote keeps its second `>`.
-fn math_source_without_quote_markers(text: &str, span: &MathSpan) -> String {
+#[must_use]
+pub fn math_source_without_quote_markers(text: &str, span: &MathSpan) -> String {
     let content = span.content(text);
     // Checked first so that many single-line spans on one long line stay `O(N)` overall.
     let Some((first_line, continuation)) = content.split_once('\n') else {

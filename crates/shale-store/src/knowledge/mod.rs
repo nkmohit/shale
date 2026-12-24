@@ -103,6 +103,13 @@ const REDACTED_TOKEN_PLACEHOLDER: &str = "[REDACTED_TOKEN]";
 /// Replacement token for redacted PEM private key blocks.
 const REDACTED_PRIVATE_KEY_PLACEHOLDER: &str = "[REDACTED_PRIVATE_KEY]";
 
+/// Every replacement that [`redact_secrets`] can insert.
+pub(crate) const REDACTED_PLACEHOLDERS: [&str; 3] = [
+    REDACTED_SECRET_PLACEHOLDER,
+    REDACTED_TOKEN_PLACEHOLDER,
+    REDACTED_PRIVATE_KEY_PLACEHOLDER,
+];
+
 /// Minimum preferred line count per chunk before searching for a split boundary.
 const MIN_CHUNK_LINES: usize = 35;
 /// Target line count per chunk.

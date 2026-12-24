@@ -15,6 +15,7 @@ pub mod error;
 pub mod events;
 pub mod filename;
 pub mod hidden_text;
+pub mod html_export;
 pub mod ids;
 pub mod image;
 pub mod image_tokens;
@@ -100,6 +101,9 @@ pub use events::{
 };
 pub use filename::{ascii_fallback_file_name, export_filename_stem, portable_file_name};
 pub use hidden_text::{is_invisible_char, strip_invisible_chars};
+pub use html_export::{
+    HtmlExportOptions, HtmlExportReport, REDACTION_FINDS, REDACTION_MISSES, RedactionCounts,
+};
 pub use ids::{
     ArenaSessionId, AttachmentId, ConversationId, ElicitationId, FolderId, McpRequestId, MessageId,
     PresetId, ProviderId, ToolCallId, VoiceSessionId, WindowId,

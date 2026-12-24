@@ -15,6 +15,7 @@ use tempfile::TempDir;
 
 use crate::budgets::{CiBudgets, DesktopBudgets, GateMeasurement, GateStatus};
 use crate::hardware::{HardwareInfo, read_self_pss_kb, read_self_rss_kb};
+use crate::html_export::bench_html_export;
 use crate::knowledge::{
     DEFAULT_KNOWLEDGE_DOC_COUNT, DEFAULT_KNOWLEDGE_TOP_K, KnowledgeBenchConfig,
     KnowledgeBenchDetail, run_knowledge_gate,
@@ -63,6 +64,9 @@ pub struct CiRunConfig {
     pub knowledge_docs: usize,
     /// Number of top passages requested per Gate 7 hybrid query. Default: `8`.
     pub knowledge_top_k: usize,
+    /// Message count for Gate 10 (`Shareable HTML Export`). Default: `1,000`.
+    #[serde(default = "default_html_export_messages")]
+    pub html_export_messages: usize,
     /// Scroll step samples for Gate 8a (`10k Scroll Frame Pacing`). Default: `30`.
     #[serde(default = "default_ui_samples")]
     pub ui_scroll_steps: usize,
@@ -95,6 +99,10 @@ pub struct CiRunConfig {
     pub app_log_dir: Option<PathBuf>,
     pub budgets: CiBudgets,
     pub desktop_budgets: DesktopBudgets,
+}
+
+const fn default_html_export_messages() -> usize {
+    1_000
 }
 
 const fn default_ui_samples() -> usize {
@@ -135,6 +143,7 @@ impl Default for CiRunConfig {
             require_binary: false,
             knowledge_docs: DEFAULT_KNOWLEDGE_DOC_COUNT,
             knowledge_top_k: DEFAULT_KNOWLEDGE_TOP_K,
+            html_export_messages: default_html_export_messages(),
             ui_scroll_steps: default_ui_samples(),
             ui_token_samples: default_ui_samples(),
             ui_keystroke_samples: default_ui_samples(),
@@ -165,6 +174,7 @@ impl CiRunConfig {
             self.working_set_chats = scaled_chats;
             self.working_set_messages_per_chat = (clamped / scaled_chats).max(20);
             self.knowledge_docs = (clamped / 5).clamp(50, DEFAULT_KNOWLEDGE_DOC_COUNT);
+            self.html_export_messages = (clamped / 10).max(40);
             self.ui_scroll_steps = 15;
             self.ui_token_samples = 15;
             self.ui_keystroke_samples = 15;
@@ -225,7 +235,7 @@ async fn ensure_task_panics_are_recoverable() -> Result<()> {
 pub async fn run_ci_suite(config: &CiRunConfig) -> Result<CiSuiteReport> {
     ensure_task_panics_are_recoverable().await?;
     let hardware = HardwareInfo::detect();
-    let mut gates = Vec::with_capacity(13);
+    let mut gates = Vec::with_capacity(14);
 
     // Gate 1a & 1b: ConversationTree 10k reconstruction & depth-1000 sibling branch switch.
     let (gate_load, gate_switch) = bench_conversation_tree(config)?;
@@ -265,6 +275,9 @@ pub async fn run_ci_suite(config: &CiRunConfig) -> Result<CiSuiteReport> {
     // Gates 9a, 9b, 9c: Real-binary cold start, idle RSS, and background idle CPU (when enabled).
     let app_gates = bench_app_runtime_gates(config, &hardware)?;
     gates.extend(app_gates);
+
+    // Gate 10: Shareable HTML export of 1,000 messages, and how its time grows with the length.
+    gates.push(bench_html_export(config));
 
     Ok(CiSuiteReport {
         hardware,
@@ -1435,7 +1448,7 @@ pub fn format_ci_markdown(report: &CiSuiteReport) -> String {
         "- **4-Way Arena Flush CPU, Tokens Dropped (Headless)**: Measures only headless 8 ms coalescer flush CPU (string append + incremental Markdown block splitting) and verifies dropped *tokens* against a local mock SSE server. It does **not** measure end-to-end token-to-pixel latency or UI dropped frames; both are **not yet measured**.\n",
     );
     md.push_str(
-        "- **Core & Storage Microbenchmarks**: `ConversationTree` load/switch, SQLite FTS5 search, and Local Knowledge Base hybrid search time headless `shale-core` and `shale-store` crate paths directly without GUI rendering.\n",
+        "- **Core & Storage Microbenchmarks**: `ConversationTree` load/switch, SQLite FTS5 search, Local Knowledge Base hybrid search, and the shareable HTML export time headless `shale-core` and `shale-store` crate paths directly without GUI rendering.\n",
     );
     md.push_str(
         "- **Headless GPUI Proxies (`gate8a`–`gate8c`)**: Measure CPU-side GPUI layout and paint commits in a headless `TestAppContext` without GPU presentation or display scanout; hardware GPU scroll pacing, end-to-end token-to-pixel latency, and hardware keystroke-to-glyph latency remain **not yet measured**.\n",
@@ -1610,7 +1623,7 @@ pub fn format_ci_markdown(report: &CiSuiteReport) -> String {
 
     md.push_str("### Reproducing Benchmarks Locally\n\n");
     md.push_str("```bash\n");
-    md.push_str("# 1. Run all 13 CI performance gates (gates 9a-9c launch the release app and need a display)\n");
+    md.push_str("# 1. Run all 14 CI performance gates (gates 9a-9c launch the release app and need a display)\n");
     md.push_str("cargo build --release -p shale-app\n");
     md.push_str("cargo run --release -p shale-bench -- ci --app-gates --out-md BENCHMARKS.md --out-csv bench_results.csv --fail-on-budget\n\n");
     md.push_str("# 2. Generate identical 1k / 10k / 100k SQLite, JSON, and ChatGPT archives\n");

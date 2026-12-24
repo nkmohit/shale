@@ -17,6 +17,7 @@ pub mod damaged_database;
 mod delete_confirm;
 mod elicitation;
 mod empty_state;
+mod html_export;
 mod inspector;
 mod knowledge;
 mod lazy_inputs;
