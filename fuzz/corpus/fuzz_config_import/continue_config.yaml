@@ -1,0 +1,16 @@
+name: Fuzz Seed
+version: 1.0.0
+schema: v1
+defaults: &defaults
+  provider: anthropic
+models:
+  - <<: *defaults
+    name: Claude
+    model: claude-sonnet-4-5
+    apiKey: ${{ secrets.ANTHROPIC_API_KEY }}
+mcpServers:
+  - name: filesystem
+    command: npx
+    args: ["-y", "@modelcontextprotocol/server-filesystem", "."]
+    env:
+      LOG_LEVEL: debug

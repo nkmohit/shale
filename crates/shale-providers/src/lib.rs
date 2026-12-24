@@ -27,6 +27,7 @@ pub mod traits;
 pub mod updater;
 pub mod url_context;
 pub mod web_search;
+mod yaml_config;
 
 use std::sync::Arc;
 
@@ -43,7 +44,7 @@ pub use config_import::{
     ImportedMcpTransport, ImportedProviderModel, MAX_CONFIG_IMPORT_BYTES, TargetPlatform,
     ZedSettingsImport, current_target_platform, default_external_config_paths,
     detect_and_import_external_config, external_config_path_from_env,
-    external_config_paths_for_platform, import_claude_desktop_mcp_json,
+    external_config_paths_for_platform, import_claude_desktop_mcp_json, import_continue_config,
     import_continue_config_json, import_cursor_mcp_json, import_vscode_mcp_json,
     import_zed_settings_json, is_endpoint_keychain_account, is_same_endpoint, is_secret_env_key,
     is_secret_header_name, looks_like_secret_value, own_endpoint_keychain_account,
