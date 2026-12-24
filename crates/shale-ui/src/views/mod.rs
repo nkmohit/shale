@@ -1904,50 +1904,14 @@ impl ShaleRootView {
         }));
     }
 
-    /// Redraws the sidebar for the current local day and waits for the next one.
-    ///
-    /// The redraw also renews the age labels, and regroups the list only if the day or the time
-    /// zone changed.
-    fn refresh_sidebar_day(&mut self, cx: &mut Context<Self>) {
-        self.schedule_sidebar_day_refresh(cx);
-        cx.notify();
-    }
-
-    /// Starts the single timer that fires when the next local day begins, replacing any earlier
-    /// one. Nothing wakes the app in between.
-    fn schedule_sidebar_day_refresh(&mut self, cx: &mut Context<Self>) {
-        // Aim just past midnight, so that a timer that runs slightly fast does not fire on the
-        // old day.
-        const PAST_MIDNIGHT: Duration = Duration::from_secs(1);
-        let now = chrono::Utc::now();
-        let delay = (self.state.next_sidebar_day_start(now) - now)
-            .to_std()
-            .unwrap_or_default()
-            + PAST_MIDNIGHT;
-        self.sidebar_day_timer = Some(cx.spawn(async move |this, cx| {
-            cx.background_executor().timer(delay).await;
-            let _ = this.update(cx, |view, cx| view.refresh_sidebar_day(cx));
-        }));
-    }
-
-    /// Saves the current sanitized workspace preferences, or only the change when this window
-    /// does not know the stored ones yet.
-    pub(crate) fn persist_preferences(&mut self) {
-        let command = self.state.save_preferences_command();
-        self.emit_command(command);
-    }
-
-    /// Saves the monthly budget settings after the user changed one of them.
-    pub(crate) fn persist_budget(&mut self) {
-        if self.state.awaits_stored_preferences() {
-            // The budget command would send defaults for the settings that did not change.
-            self.persist_preferences();
+    /// Emits [`AppCommand::SavePreferences`] with the current sanitized workspace preferences.
+    pub(crate) fn persist_preferences(&self) {
+        // Before that, the state holds defaults and would replace the stored selection.
+        if !self.state.preferences_hydrated {
             return;
         }
-        self.emit_command(AppCommand::UpdateMonthlyBudget {
-            monthly_budget_usd: self.state.monthly_budget_usd,
-            warning_pct: Some(self.state.budget_warning_pct),
-            confirm_over_budget: Some(self.state.confirm_over_budget_send),
+        self.emit_command(AppCommand::SavePreferences {
+            preferences: self.state.to_preferences(),
         });
     }
 

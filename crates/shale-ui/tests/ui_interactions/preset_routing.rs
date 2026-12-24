@@ -785,3 +785,49 @@ fn failed_save_of_a_preset_returns_the_text_to_the_editor(cx: &mut TestAppContex
     })
     .unwrap();
 }
+
+/// A window starts with defaults. Saving them for a setting that is changed before the stored
+/// preferences arrive would move a chat on a local model to a hosted one.
+#[gpui_kit::test]
+fn setting_changed_while_loading_does_not_replace_the_stored_local_model(cx: &mut TestAppContext) {
+    let local = ProviderConfig {
+        base_url: "http://127.0.0.1:8000/v1".into(),
+        ..ProviderConfig::for_kind(ProviderKind::OpenAiCompatible)
+    };
+    let (handle, view, commands) = mount_loading_window(cx);
+    cx.update_window(handle.into(), |_, window, cx| {
+        window.render_frame(cx);
+        window.press(&mod_shortcut("b"), cx);
+        window.render_frame(cx);
+        assert!(
+            view.read(cx).state().sidebar_collapsed,
+            "the setting changed"
+        );
+        let saves = || {
+            let commands = commands.lock().unwrap();
+            let is_save = |c: &&AppCommand| matches!(c, AppCommand::SavePreferences { .. });
+            commands.iter().filter(is_save).count()
+        };
+        assert_eq!(saves(), 0);
+
+        let providers = stored_providers(&[&local]);
+        for event in stored_chat_on(&local).into_iter().chain([providers]) {
+            view.update(cx, |v, cx| v.apply_core_event(event, window, cx));
+        }
+        window.render_frame(cx);
+        assert_eq!(
+            view.read(cx).state().active_request_provider_id(),
+            Ok(Some(local.id))
+        );
+        // The same key saves again now, with the stored model.
+        window.press(&mod_shortcut("b"), cx);
+        assert_eq!(saves(), 1);
+        let commands = commands.lock().unwrap();
+        assert!(commands.iter().any(|c| matches!(
+            c,
+            AppCommand::SavePreferences { preferences }
+                if preferences.active_provider_id == Some(local.id)
+        )));
+    })
+    .unwrap();
+}
