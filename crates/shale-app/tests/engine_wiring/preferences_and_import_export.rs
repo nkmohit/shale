@@ -537,7 +537,10 @@ async fn external_config_import_skips_a_refused_url_and_names_the_server() {
     );
     // A long list is cut, so that the notification fits the window.
     assert!(message.contains("`z7`"), "{message}");
-    assert!(message.ends_with("\nand 2 more"), "{message}");
+    assert!(
+        message.ends_with("\nand 2 more, listed in the log"),
+        "{message}"
+    );
     let servers = store.list_mcp_servers().unwrap();
     assert_eq!(servers.len(), 1);
     assert_eq!(servers[0].name, "local");
@@ -1402,8 +1405,8 @@ async fn hostile_import_cannot_flood_the_notification_456() {
     let config = serde_json::json!({ "mcpServers": servers }).to_string();
     let path = dir.path().join("config.yaml");
     let (_, message) = import_external_config(&handle, &mut rx, &path, &config).await;
-    assert!(message.contains("and 301 more"), "{message}");
-    assert_eq!(message.lines().count(), 102);
+    assert!(message.contains("and 393 more"), "{message}");
+    assert_eq!(message.lines().count(), 10);
     assert!(message.len() < 20_000, "{}", message.len());
     handle.shutdown();
 }
