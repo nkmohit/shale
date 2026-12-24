@@ -15,5 +15,9 @@ workspace = true
 [dependencies]
 http.workspace = true
 reqwest.workspace = true
+rustls.workspace = true
+rustls-native-certs.workspace = true
 thiserror.workspace = true
 tokio.workspace = true
+tracing.workspace = true
+webpki-roots.workspace = true

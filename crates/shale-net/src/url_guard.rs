@@ -4,7 +4,7 @@ use std::net::IpAddr;
 
 use reqwest::Url;
 
-use crate::ip::{is_blocked_ip, is_loopback_ip};
+use crate::ip::{is_blocked_ip, is_loopback_ip, is_private_ip};
 
 /// Returns `true` if `s` contains an ASCII control character (including `DEL`).
 #[must_use]
@@ -90,6 +90,25 @@ pub fn is_loopback_host(url: &Url) -> bool {
     is_loopback_host_name(host)
 }
 
+/// Returns `true` if `url`'s host is on the user's own network: a private IP
+/// literal, a `.local` or `.lan` name, or a name without a dot. Loopback hosts
+/// are not included, see [`is_loopback_host`].
+///
+/// Requests to such hosts never go through a proxy. Other names are public
+/// here, even if they resolve to a private address.
+#[must_use]
+pub fn is_private_network_host(url: &Url) -> bool {
+    let Some(host) = url.host_str() else {
+        return false;
+    };
+    if let Ok(ip) = strip_ipv6_brackets(host).parse::<IpAddr>() {
+        return is_private_ip(ip);
+    }
+    let host = normalize_host_name(host);
+    !is_loopback_host_name(&host)
+        && (host.ends_with(".local") || host.ends_with(".lan") || !host.contains('.'))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -162,6 +181,31 @@ mod tests {
         }
         for raw in ["http://notlocalhost/", "http://localhost.example.com/"] {
             assert!(!is_loopback_host(&parse(raw)), "{raw} is not loopback");
+        }
+    }
+
+    #[test]
+    fn private_network_hosts_are_literals_and_local_names() {
+        let parse = |raw: &str| Url::parse(raw).expect("valid URL");
+        for raw in [
+            "https://192.168.1.20/mcp",
+            "https://10.0.0.5/",
+            "https://[fd12::1]/",
+            "https://nas/",
+            "https://NAS.local./",
+            "https://box.lan/",
+        ] {
+            assert!(is_private_network_host(&parse(raw)), "{raw}");
+        }
+        for raw in [
+            "https://example.com/",
+            "https://93.184.216.34/",
+            "https://local.example.com/",
+            "https://127.0.0.1/",
+            "https://localhost/",
+            "https://169.254.169.254/",
+        ] {
+            assert!(!is_private_network_host(&parse(raw)), "{raw}");
         }
     }
 }

@@ -62,7 +62,10 @@ pub use gemini::{
     GeminiProvider, MAX_SCHEMA_DEPTH, format_fallback_tool_result, sanitize_openapi_schema,
 };
 pub use html_text::strip_html_to_text;
-pub use http::{HttpClientPool, is_local_network_url, is_loopback_base_url};
+pub use http::{
+    HttpClientPool, ProxySettings, honors_proxy_settings, is_local_network_url,
+    is_loopback_base_url,
+};
 pub use local_detect::{
     LM_STUDIO_PROBE_BASE, LOCAL_PROBE_TIMEOUT, LocalDetectionReport, LocalServerProbe,
     OLLAMA_PROBE_BASE, detect_local_servers, detect_local_servers_at,
@@ -121,7 +124,7 @@ pub fn build_provider(
 }
 
 /// Builds a concrete [`LlmProvider`] for any [`ProviderKind`], reusing hardened
-/// HTTP clients from `pool` keyed by `(bypass_proxy, DnsPolicy, proxy_env_fingerprint)`.
+/// HTTP clients from `pool` keyed by `(bypass_proxy, DnsPolicy, proxy fingerprint)`.
 ///
 /// # Errors
 /// Returns [`ProviderError::InvalidConfig`] if the configured `base_url` is

@@ -20,7 +20,8 @@ use shale_core::mcp::{redact_url, strip_redacted_query};
 use shale_core::mcp_credentials::url_path_credentials;
 use shale_net::{
     DnsProxyGuard, PreflightError, ProxyCheck, SystemDnsResolver, SystemProxySnapshot,
-    authority_has_at, has_control_chars, is_blocked_host, is_loopback_host, proxy_host,
+    apply_os_proxy, apply_trust_roots, authority_has_at, has_control_chars, is_blocked_host,
+    is_loopback_host, is_private_network_host, proxy_host,
 };
 use tokio::sync::{oneshot, watch};
 
@@ -305,6 +306,9 @@ impl fmt::Debug for HttpTransport {
 
 impl HttpTransport {
     /// Validates the endpoint and headers and builds the HTTP client.
+    ///
+    /// This reads the OS proxy settings and, the first time, the OS certificate
+    /// store. Both can block, so call it from a blocking thread.
     pub fn new(
         raw_url: &str,
         headers: &std::collections::BTreeMap<String, String>,
@@ -446,6 +450,10 @@ impl HttpTransport {
             .redirect(redirect::Policy::none())
             .connect_timeout(CONNECT_TIMEOUT)
             .user_agent(concat!("shale-mcp/", env!("CARGO_PKG_VERSION")));
+        // Plain `http://` never does a TLS handshake: redirects are off.
+        if url.scheme() == "https" {
+            builder = apply_trust_roots(builder);
+        }
         let check = if let Some(raw_proxy) = explicit_proxy {
             let proxy = reqwest::Proxy::all(raw_proxy)
                 .map_err(|_| McpError::InvalidConfig("proxy URL is not valid".to_owned()))?;
@@ -453,11 +461,15 @@ impl HttpTransport {
             ProxyCheck::Always {
                 proxy_host: proxy_host(raw_proxy),
             }
-        } else if is_loopback || hermetic_direct {
+        } else if is_loopback || is_private_network_host(&url) || hermetic_direct {
+            // As for providers, servers on the user's own network are dialed
+            // directly. A proxy usually cannot reach them.
             builder = builder.no_proxy();
             ProxyCheck::Never
         } else {
-            ProxyCheck::System(SystemProxySnapshot::from_env())
+            let snapshot = SystemProxySnapshot::from_env();
+            builder = apply_os_proxy(builder, &snapshot);
+            ProxyCheck::System(snapshot)
         };
         // The policy above is for the server. When a proxy is used, only its own
         // hostname may also resolve to an address the policy refuses.
@@ -1101,5 +1113,29 @@ mod tests {
         let ok = BTreeMap::from([("Authorization".to_owned(), "Bearer t".to_owned())]);
         let transport = HttpTransport::new("https://example.com/mcp", &ok, tx).unwrap();
         assert!(transport.base_headers["authorization"].is_sensitive());
+    }
+
+    #[test]
+    fn servers_on_the_users_own_network_are_dialed_without_a_proxy() {
+        // Stands in for the OS settings. If a proxy variable is set where this
+        // runs, it applies instead, and the same rule holds.
+        shale_net::install_os_proxy_reader(|| {
+            shale_net::OsProxySettings::new(None, Some("127.0.0.1:9"), [""; 0], false)
+        });
+        let none = std::collections::BTreeMap::new();
+        for (url, proxied) in [
+            ("https://192.168.1.20/mcp", false),
+            ("https://[fd12::1]/mcp", false),
+            ("https://nas.local/mcp", false),
+            ("https://box.lan/mcp", false),
+            ("https://intranet/mcp", false),
+            ("https://localhost/mcp", false),
+            ("http://127.0.0.1:3000/mcp", false),
+            ("https://mcp.example.com/mcp", true),
+        ] {
+            let (events, _events_rx) = crate::transport::transport_event_channel(1);
+            let transport = HttpTransport::new(url, &none, events).expect(url);
+            assert_eq!(transport.guard.is_proxied(&transport.url), proxied, "{url}");
+        }
     }
 }

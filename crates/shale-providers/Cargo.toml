@@ -35,4 +35,7 @@ url.workspace = true
 [dev-dependencies]
 axum.workspace = true
 minisign.workspace = true
+rcgen = { version = "0.14", default-features = false, features = ["crypto", "pem", "ring"] }
 proptest = "1.12.0"
+tempfile.workspace = true
+tokio-rustls = { version = "0.26", default-features = false, features = ["ring", "tls12"] }
