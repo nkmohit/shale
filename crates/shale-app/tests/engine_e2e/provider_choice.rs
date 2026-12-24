@@ -8,8 +8,8 @@ const KIND: ProviderKind = ProviderKind::OpenAiCompatible;
 /// What the user sees when a request is held back.
 #[derive(Debug, PartialEq)]
 enum HeldBack {
-    /// The message goes back to its composer and a notification asks for a provider.
-    MessageReturned,
+    /// The message goes back to the draft of its chat and a notification asks for a provider.
+    MessageReturned(&'static str),
     /// The edit goes back to its composer and a notification asks for a provider.
     EditReturned(String),
     /// The Arena prompt goes back to its composer and a notification asks for a provider.
@@ -55,11 +55,15 @@ fn all_requests(
         use_knowledge: false,
     };
     vec![
-        ("send", send("secret", None), HeldBack::MessageReturned),
+        (
+            "send",
+            send("secret", None),
+            HeldBack::MessageReturned("secret"),
+        ),
         (
             "continue",
             send("Continue", Some(assistant_id)),
-            HeldBack::MessageReturned,
+            HeldBack::MessageReturned("Continue"),
         ),
         (
             "edit",
@@ -210,7 +214,12 @@ async fn unclear_card_holds_back_every_kind_of_request() {
                 let mut returned = None;
                 let outcome = recv_until(&mut rx, Duration::from_secs(5), |ev| match ev {
                     CoreEvent::SendRejected { .. } => {
-                        returned = Some(HeldBack::MessageReturned);
+                        let draft = store.composer_draft(Some(conversation_id)).unwrap();
+                        // The draft can also hold messages that came back before.
+                        let text = ["secret", "Continue"]
+                            .into_iter()
+                            .find(|text| draft.text.ends_with(text));
+                        returned = text.map(HeldBack::MessageReturned);
                         None
                     }
                     CoreEvent::EditRejected { content, .. } => {
