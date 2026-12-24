@@ -332,6 +332,21 @@ impl Store {
         })
     }
 
+    /// Counts the branches of a conversation, i.e. its messages without a reply, matching
+    /// [`ConversationTree::branch_count`]. Returns `0` if the conversation does not exist.
+    pub fn count_conversation_branches(&self, id: ConversationId) -> StoreResult<usize> {
+        self.with_read_conn(|conn| {
+            let count: i64 = conn
+                .prepare_cached(
+                    "SELECT COUNT(*) FROM messages m
+                     WHERE m.conversation_id = ?1
+                       AND NOT EXISTS (SELECT 1 FROM messages child WHERE child.parent_id = m.id)",
+                )?
+                .query_row(params![id.to_string()], |r| r.get(0))?;
+            Ok(usize::try_from(count).unwrap_or(0))
+        })
+    }
+
     /// Deletes a conversation; messages and their FTS rows cascade away.
     /// Returns `false` if it did not exist.
     pub fn delete_conversation(&self, id: ConversationId) -> StoreResult<bool> {

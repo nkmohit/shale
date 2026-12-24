@@ -477,6 +477,7 @@ fn multi_instance_provider_presets_local_discovery_and_provider_crud(cx: &mut Te
             gpui_kit::SharedString::from(format!("provider-delete-key-Groq-{groq_idx}")),
             cx,
         );
+        window.click("delete-confirm-accept", cx);
         // Delete DeepSeek provider config -> emits DeleteProviderConfig
         let ds_idx = view
             .read(cx)
@@ -489,6 +490,7 @@ fn multi_instance_provider_presets_local_discovery_and_provider_crud(cx: &mut Te
             gpui_kit::SharedString::from(format!("provider-delete-config-DeepSeek-{ds_idx}")),
             cx,
         );
+        window.click("delete-confirm-accept", cx);
 
         // Trigger Local Runtime Auto-Discovery and receive discovered runtimes
         window.click("discover-local-runtimes-btn", cx);
@@ -575,6 +577,7 @@ fn knowledge_rag_universal_import_external_config_and_sanitized_export(cx: &mut 
         window.click("settings-knowledge-add-btn", cx);
         window.click("settings-knowledge-reindex-0", cx);
         window.click("settings-knowledge-remove-0", cx);
+        window.click("delete-confirm-accept", cx);
 
         // 2. Universal Auto-Import (8 formats)
         let import_input = view.read(cx).import_path_input().clone();

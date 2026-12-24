@@ -10,10 +10,11 @@ use super::attachments::{handle_attach_files, handle_fetch_url_context};
 use super::bootstrap::dispatch_sync_window_state;
 use super::compaction::handle_compact_branch;
 use super::conversations::{
-    handle_create_conversation, handle_create_folder, handle_delete_conversation,
-    handle_delete_folder, handle_fork_conversation, handle_move_conversation_to_folder,
-    handle_pin_conversation, handle_rename_conversation, handle_rename_folder,
-    handle_select_branch_node, handle_select_conversation, handle_switch_branch,
+    handle_count_conversation_branches, handle_create_conversation, handle_create_folder,
+    handle_delete_conversation, handle_delete_folder, handle_fork_conversation,
+    handle_move_conversation_to_folder, handle_pin_conversation, handle_rename_conversation,
+    handle_rename_folder, handle_select_branch_node, handle_select_conversation,
+    handle_switch_branch,
 };
 use super::costs::handle_update_monthly_budget;
 use super::import_export::{
@@ -270,6 +271,12 @@ pub(super) fn dispatch_command(state: &Arc<EngineState>, cmd: AppCommand) {
             let s = Arc::clone(state);
             state.enqueue_conversation_task(conversation_id, async move {
                 handle_delete_conversation(&s, conversation_id).await;
+            });
+        }
+        AppCommand::CountConversationBranches { conversation_id } => {
+            let s = Arc::clone(state);
+            tokio::spawn(async move {
+                handle_count_conversation_branches(&s, conversation_id).await;
             });
         }
         AppCommand::PinConversation {

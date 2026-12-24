@@ -987,6 +987,7 @@ fn deleting_the_edited_chat_from_the_sidebar_restores_the_draft(cx: &mut TestApp
         window.click("sidebar-thread-menu-0", cx);
         window.render_frame(cx);
         window.click("thread-action-delete", cx);
+        window.click("delete-confirm-accept", cx);
         window.render_frame(cx);
 
         assert!(view.read(cx).state().active_tree.is_none());
