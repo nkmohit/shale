@@ -89,7 +89,8 @@ pub(crate) const ROW_CHECKS: &[RowCheck] = &[
     RowCheck {
         table: "usage_ledger",
         columns: "id, source, provider_id, model_id, occurred_at, input_tokens, output_tokens, \
-                  reasoning_tokens, cached_tokens, cache_creation_tokens, request_count, cost_usd",
+                  reasoning_tokens, cached_tokens, cache_creation_tokens, request_count, \
+                  generated_images, cost_usd, pricing_json",
         decode: |r| {
             // A new id could not be assigned behind a damaged one near the limit.
             const HIGHEST_PLAUSIBLE_ID: i64 = 1 << 48;
@@ -101,10 +102,11 @@ pub(crate) const ROW_CHECKS: &[RowCheck] = &[
             enum_from_string::<UsageSource>("ledger source", &r.get::<_, String>(1)?)?;
             enum_from_string::<ProviderKind>("ledger provider", &r.get::<_, String>(2)?)?;
             r.get::<_, String>(3)?;
-            for integer_column in 4..11 {
+            for integer_column in 4..12 {
                 r.get::<_, i64>(integer_column)?;
             }
-            r.get::<_, Option<f64>>(11)?;
+            r.get::<_, Option<f64>>(12)?;
+            r.get::<_, Option<String>>(13)?;
             Ok(())
         },
     },

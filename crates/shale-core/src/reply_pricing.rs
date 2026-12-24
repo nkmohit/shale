@@ -11,7 +11,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::ids::ProviderId;
 use crate::provider::{
-    ModelPricing, ProviderConfig, ProviderKind, TokenUsage, estimate_cost_for_model_at,
+    ModelPricing, ProviderConfig, ProviderKind, TokenUsage, pricing_for_model_at,
 };
 use crate::provider_choice::EndpointClass;
 
@@ -49,14 +49,14 @@ pub enum ReplyPricing {
 }
 
 impl ReplyPricing {
-    /// Returns the cost of `usage` in USD, or `None` if it is unknown.
+    /// Returns the cost in USD of `usage`, the sum of `request_count` requests, or `None` if it
+    /// is unknown.
     #[must_use]
-    pub fn cost_usd(&self, usage: &TokenUsage) -> Option<f64> {
+    pub fn cost_usd(&self, usage: &TokenUsage, request_count: u64) -> Option<f64> {
         match self {
             Self::Unknown => None,
-            Self::Rates(rates) => {
-                Some(rates.estimate_cost_usd(usage)).filter(|usd| usd.is_finite() && *usd >= 0.0)
-            }
+            Self::Rates(rates) => Some(rates.estimate_turn_cost_usd(usage, request_count))
+                .filter(|usd| usd.is_finite() && *usd >= 0.0),
         }
     }
 
@@ -74,11 +74,13 @@ pub fn reply_cost_usd(
     provider: ProviderKind,
     model_id: &str,
     usage: &TokenUsage,
+    request_count: u64,
     created_at: DateTime<Utc>,
 ) -> Option<f64> {
     match pricing {
-        Some(pricing) => pricing.cost_usd(usage),
-        None => estimate_cost_for_model_at(provider, model_id, usage, created_at),
+        Some(pricing) => pricing.cost_usd(usage, request_count),
+        None => pricing_for_model_at(provider, model_id, created_at)
+            .map(|rates| rates.estimate_turn_cost_usd(usage, request_count)),
     }
 }
 
@@ -227,6 +229,29 @@ mod tests {
             keychain_account: account.to_owned(),
             ..ProviderConfig::for_kind(kind)
         }
+    }
+
+    #[test]
+    fn long_prompt_rates_follow_the_average_prompt_of_a_turn() {
+        let mut rates = ModelPricing::new(1.0, 0.0);
+        rates.long_context = Some(crate::provider::LongContextPricing {
+            above_prompt_tokens: 200_000,
+            input_per_million_usd: 2.0,
+            output_per_million_usd: 0.0,
+            cached_input_per_million_usd: None,
+            cache_write_input_per_million_usd: None,
+        });
+        let usage = TokenUsage {
+            input_tokens: 300_000,
+            ..TokenUsage::default()
+        };
+        let cost = |requests| {
+            ReplyPricing::Rates(rates)
+                .cost_usd(&usage, requests)
+                .unwrap()
+        };
+        assert!((cost(2) - 0.3).abs() < 1e-9);
+        assert!((cost(1) - 0.6).abs() < 1e-9);
     }
 
     #[test]
@@ -400,7 +425,7 @@ mod tests {
             output_tokens: 1_000_000,
             ..TokenUsage::default()
         };
-        let cost = |pricing| reply_cost_usd(pricing, COMPATIBLE, MODEL, &usage, Utc::now());
+        let cost = |pricing| reply_cost_usd(pricing, COMPATIBLE, MODEL, &usage, 1, Utc::now());
         assert_eq!(cost(FREE), Some(0.0));
         assert_eq!(cost(UNKNOWN), None);
         assert_eq!(

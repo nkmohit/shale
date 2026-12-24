@@ -427,19 +427,52 @@ impl EngineState {
         }
     }
 
-    /// Price of a reply of `model_id` on the card `config`, if the server and not the model
-    /// decides it. Stored with the reply, see [`shale_core::Message::pricing`].
+    /// Price of a reply of `model_id` on the card `config`, if the server or OpenRouter's live
+    /// listing decides it. Stored with the reply, see [`shale_core::Message::pricing`].
     pub(super) fn reply_pricing(
         &self,
         config: &ProviderConfig,
         model_id: &str,
     ) -> Option<ReplyPricing> {
-        let prices = self.preferences.lock().ok();
-        config.reply_pricing(
-            model_id,
-            prices
-                .as_ref()
-                .map_or(&[], |p| p.provider_prices.as_slice()),
+        let by_server = {
+            let prices = self.preferences.lock().ok();
+            config.reply_pricing(
+                model_id,
+                prices
+                    .as_ref()
+                    .map_or(&[], |p| p.provider_prices.as_slice()),
+            )
+        };
+        by_server.or_else(|| self.live_openrouter_pricing(config, model_id))
+    }
+
+    /// Price that OpenRouter lists for `model_id`, which can differ from the built-in table.
+    ///
+    /// Returns `None` if the listing of this card has not been loaded since the app started, so
+    /// that the table applies. The built-in catalog is no substitute: its rates come from that
+    /// table. Once the listing is loaded, a model without a price in it has an unknown cost.
+    fn live_openrouter_pricing(
+        &self,
+        config: &ProviderConfig,
+        model_id: &str,
+    ) -> Option<ReplyPricing> {
+        if config.kind != ProviderKind::OpenRouter {
+            return None;
+        }
+        if model_id.trim().to_ascii_lowercase().ends_with(":free") {
+            return Some(ReplyPricing::Rates(ModelPricing::free()));
+        }
+        let listings = self.model_catalog_by_provider.lock().ok()?;
+        let listing = listings.get(&config.id).filter(|list| !list.is_empty())?;
+        let listed = listing.iter().find(|model| model.id == model_id);
+        // Pictures have a price of their own, see `estimate_cost_with_images_at`.
+        if listed.is_some_and(|model| model.supports_image_output) {
+            return None;
+        }
+        Some(
+            listed
+                .and_then(|model| model.pricing)
+                .map_or(ReplyPricing::Unknown, ReplyPricing::Rates),
         )
     }
 
