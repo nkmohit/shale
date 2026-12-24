@@ -695,7 +695,7 @@ fn render_sidebar_row(
                 keyed_focus_handle(sidebar_focus_id("folder-rename", folder_id), window, cx);
             let delete_focus =
                 keyed_focus_handle(sidebar_focus_id("folder-delete", folder_id), window, cx);
-            let folder_row_buttons = render_folder_row_buttons(
+            let (folder_row_buttons, has_focused_button) = render_folder_row_buttons(
                 view,
                 f_idx,
                 (folder_id, folder_name.as_str()),
@@ -703,11 +703,15 @@ fn render_sidebar_row(
                 window,
                 cx,
             );
+            let has_focused_button = window.last_input_was_keyboard()
+                && (has_focused_button
+                    || rename_focus.is_focused(window)
+                    || delete_focus.is_focused(window));
             let view_toggle = view.clone();
             let view_rename = view.clone();
             let view_delete = view.clone();
 
-            div()
+            let row = div()
                 .id(SharedString::from(format!("sidebar-folder-{f_idx}")))
                 .group(folder_group.clone())
                 .test_support()
@@ -764,6 +768,8 @@ fn render_sidebar_row(
                         )
                         .child(
                             div()
+                                .id(("sidebar-folder-name", f_idx))
+                                .test_support()
                                 .text_size(px(12.5))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(p.foreground)
@@ -773,86 +779,112 @@ fn render_sidebar_row(
                 )
                 .child(
                     h_flex()
+                        .relative()
+                        .h_full()
                         .gap(px(4.))
                         .items_center()
                         .flex_shrink_0()
-                        .children(folder_row_buttons)
                         .child(
-                            div()
-                                .id(SharedString::from(format!("sidebar-folder-rename-{f_idx}")))
-                                .test_support()
-                                .aria_label(format!("Rename folder {f_idx}"))
-                                .track_focus(&rename_focus)
-                                .tab_index(0)
-                                .tab_stop(true)
-                                .cursor_pointer()
-                                .w(MIN_POINTER_TARGET)
-                                .h(MIN_POINTER_TARGET)
-                                .rounded(px(4.))
-                                .flex()
+                            // Lies over the end of the name, which has the whole row while the
+                            // buttons are invisible.
+                            h_flex()
+                                .absolute()
+                                .top_0()
+                                .bottom_0()
+                                .right_full()
+                                .gap(px(4.))
+                                .px(px(4.))
                                 .items_center()
-                                .justify_center()
-                                .opacity(0.0)
-                                .group_hover(folder_group.clone(), |s| s.opacity(1.0))
-                                .hover(|s| s.bg(p.elevated))
-                                .focus_visible(|s| {
-                                    s.opacity(1.0).border_1().border_color(p.primary)
-                                })
-                                .on_click(move |_, window, cx| {
-                                    cx.stop_propagation();
-                                    view_rename.update(cx, |this, cx| {
-                                        this.begin_sidebar_rename(
-                                            SidebarFocusTarget::Folder(folder_id),
-                                            window,
-                                            cx,
-                                        );
-                                    });
-                                })
+                                .when(has_focused_button, |this| this.bg(p.sidebar_hover))
+                                .group_hover(folder_group.clone(), |s| s.bg(p.sidebar_hover))
+                                .children(folder_row_buttons)
                                 .child(
-                                    Icon::new(IconName::Ellipsis)
-                                        .xsmall()
-                                        .text_color(p.muted_foreground),
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "sidebar-folder-rename-{f_idx}"
+                                        )))
+                                        .test_support()
+                                        .aria_label(format!("Rename folder {f_idx}"))
+                                        .track_focus(&rename_focus)
+                                        .tab_index(0)
+                                        .tab_stop(true)
+                                        .cursor_pointer()
+                                        .w(MIN_POINTER_TARGET)
+                                        .h(MIN_POINTER_TARGET)
+                                        .rounded(px(4.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .opacity(0.0)
+                                        .group_hover(folder_group.clone(), |s| s.opacity(1.0))
+                                        .hover(|s| s.bg(p.elevated))
+                                        .focus_visible(|s| {
+                                            s.opacity(1.0).border_1().border_color(p.primary)
+                                        })
+                                        .on_click(move |_, window, cx| {
+                                            cx.stop_propagation();
+                                            view_rename.update(cx, |this, cx| {
+                                                this.begin_sidebar_rename(
+                                                    SidebarFocusTarget::Folder(folder_id),
+                                                    window,
+                                                    cx,
+                                                );
+                                            });
+                                        })
+                                        .child(
+                                            Icon::new(IconName::Ellipsis)
+                                                .xsmall()
+                                                .text_color(p.muted_foreground),
+                                        ),
+                                )
+                                .child(
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "sidebar-folder-delete-{f_idx}"
+                                        )))
+                                        .test_support()
+                                        .aria_label(format!("Delete folder {f_idx}"))
+                                        .track_focus(&delete_focus)
+                                        .tab_index(0)
+                                        .tab_stop(true)
+                                        .cursor_pointer()
+                                        .w(MIN_POINTER_TARGET)
+                                        .h(MIN_POINTER_TARGET)
+                                        .rounded(px(4.))
+                                        .flex()
+                                        .items_center()
+                                        .justify_center()
+                                        .opacity(0.0)
+                                        .group_hover(folder_group, |s| s.opacity(1.0))
+                                        .hover(|s| s.bg(p.danger.opacity(0.16)))
+                                        .focus_visible(|s| {
+                                            s.opacity(1.0).border_1().border_color(p.primary)
+                                        })
+                                        .on_click(move |_, window, cx| {
+                                            cx.stop_propagation();
+                                            view_delete.update(cx, |this, cx| {
+                                                // The focused icon goes away with its folder, and keys
+                                                // would then reach nothing until the next click.
+                                                this.sidebar_list_focus.focus(window, cx);
+                                                this.state.folders.retain(|f| f.id != folder_id);
+                                                for c in &mut this.state.conversations {
+                                                    if c.folder_id == Some(folder_id) {
+                                                        c.folder_id = None;
+                                                    }
+                                                }
+                                                this.state.bump_sidebar_generation();
+                                                this.emit_command(AppCommand::DeleteFolder {
+                                                    folder_id,
+                                                });
+                                                cx.notify();
+                                            });
+                                        })
+                                        .child(
+                                            Icon::new(IconName::Delete)
+                                                .xsmall()
+                                                .text_color(p.danger),
+                                        ),
                                 ),
-                        )
-                        .child(
-                            div()
-                                .id(SharedString::from(format!("sidebar-folder-delete-{f_idx}")))
-                                .test_support()
-                                .aria_label(format!("Delete folder {f_idx}"))
-                                .track_focus(&delete_focus)
-                                .tab_index(0)
-                                .tab_stop(true)
-                                .cursor_pointer()
-                                .w(MIN_POINTER_TARGET)
-                                .h(MIN_POINTER_TARGET)
-                                .rounded(px(4.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .opacity(0.0)
-                                .group_hover(folder_group, |s| s.opacity(1.0))
-                                .hover(|s| s.bg(p.danger.opacity(0.16)))
-                                .focus_visible(|s| {
-                                    s.opacity(1.0).border_1().border_color(p.primary)
-                                })
-                                .on_click(move |_, window, cx| {
-                                    cx.stop_propagation();
-                                    view_delete.update(cx, |this, cx| {
-                                        // The focused icon goes away with its folder, and keys
-                                        // would then reach nothing until the next click.
-                                        this.sidebar_list_focus.focus(window, cx);
-                                        this.state.folders.retain(|f| f.id != folder_id);
-                                        for c in &mut this.state.conversations {
-                                            if c.folder_id == Some(folder_id) {
-                                                c.folder_id = None;
-                                            }
-                                        }
-                                        this.state.bump_sidebar_generation();
-                                        this.emit_command(AppCommand::DeleteFolder { folder_id });
-                                        cx.notify();
-                                    });
-                                })
-                                .child(Icon::new(IconName::Delete).xsmall().text_color(p.danger)),
                         )
                         .children(mark.map(|mark| {
                             mark.render(("sidebar-folder-activity", f_idx), mark.label(), p)
@@ -868,8 +900,9 @@ fn render_sidebar_row(
                                 .flex_shrink_0()
                                 .child(format!("{count}")),
                         ),
-                )
-                .into_any_element()
+                );
+            // A list item is only as wide as its content.
+            v_flex().w_full().child(row).into_any_element()
         }
         SidebarDisplayRow::Conversation {
             conversation_index,
