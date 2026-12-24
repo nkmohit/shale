@@ -1512,7 +1512,7 @@ fn revoking_a_grant_in_settings_makes_the_next_call_pending(cx: &mut TestAppCont
         window.render_frame(cx);
 
         // Sorted by name: list_directory, read_file, write_file.
-        window.click("settings-mcp-tool-ask-0-1", cx);
+        window.click("settings-mcp-tool-ask-filesystem::read_file", cx);
         assert!(matches!(
             commands.lock().unwrap().last(),
             Some(AppCommand::SetToolAlwaysAllow { server_id, tool_name, allowed: false, .. })
@@ -1594,30 +1594,49 @@ fn settings_grant_names_the_definition_the_row_was_drawn_with(cx: &mut TestAppCo
     cx.update_window(handle.into(), |_, window, cx| {
         window.render_frame(cx);
         assert_eq!(
-            window.find("settings-mcp-tool-hints-0-0").label(),
+            window
+                .find("settings-mcp-tool-hints-filesystem::list_directory")
+                .label(),
             Some("List a folder. Destructive. Reported by the server, not verified")
         );
         // `read_file` reports nothing.
-        assert!(window.try_find("settings-mcp-tool-hints-0-1").is_none());
         assert!(
             window
-                .try_find("settings-mcp-tool-definition-0-0")
+                .try_find("settings-mcp-tool-hints-filesystem::read_file")
                 .is_none()
         );
-        window.click("settings-mcp-tool-details-0-0", cx);
+        assert!(
+            window
+                .try_find("settings-mcp-tool-definition-filesystem::list_directory")
+                .is_none()
+        );
+        window.click("settings-mcp-tool-details-filesystem::list_directory", cx);
         window.render_frame(cx);
         let definition = window
-            .find("settings-mcp-tool-definition-0-0")
+            .find("settings-mcp-tool-definition-filesystem::list_directory")
             .label()
             .expect("definition is exposed")
             .to_string();
         assert!(definition.contains("destructive_hint"), "{definition}");
         assert!(definition.contains("input_schema"), "{definition}");
+        window.click(
+            "settings-mcp-tool-copy-definition-filesystem::list_directory",
+            cx,
+        );
+        let copied = cx.read_from_clipboard().and_then(|item| item.text());
+        assert_eq!(
+            serde_json::from_str::<serde_json::Value>(&copied.expect("definition is copied"))
+                .unwrap(),
+            shown
+        );
 
         // The tool changes during the click, before the window draws the new row.
         // `window.click` would draw it first, so the events are sent by hand.
-        window.hover("settings-mcp-tool-allow-0-0", cx);
-        let position = window.find("settings-mcp-tool-allow-0-0").bounds().center();
+        window.hover("settings-mcp-tool-allow-filesystem::list_directory", cx);
+        let position = window
+            .find("settings-mcp-tool-allow-filesystem::list_directory")
+            .bounds()
+            .center();
         window.dispatch_event(
             gpui_kit::MouseDownEvent {
                 button: gpui_kit::MouseButton::Left,
@@ -1668,7 +1687,7 @@ fn settings_grant_names_the_definition_the_row_was_drawn_with(cx: &mut TestAppCo
 fn settings_show_the_grants_in_force_and_revocations_that_are_not_saved(cx: &mut TestAppContext) {
     let (handle, view, commands) = mount_window(cx, mcp_permissions_state());
     let read_file = "filesystem::read_file";
-    let status = "settings-mcp-tool-status-0-1";
+    let status = "settings-mcp-tool-status-filesystem::read_file";
 
     cx.update_window(handle.into(), |_, window, cx| {
         let apply = |event, window: &mut gpui_kit::Window, cx: &mut gpui_kit::App| {
@@ -1692,7 +1711,7 @@ fn settings_show_the_grants_in_force_and_revocations_that_are_not_saved(cx: &mut
         );
 
         // "Ask" is already selected and tries to save it again.
-        window.click("settings-mcp-tool-ask-0-1", cx);
+        window.click("settings-mcp-tool-ask-filesystem::read_file", cx);
         assert!(matches!(
             commands.lock().unwrap().last(),
             Some(AppCommand::SetToolAlwaysAllow { tool_name, allowed: false, .. })
@@ -1708,7 +1727,7 @@ fn settings_show_the_grants_in_force_and_revocations_that_are_not_saved(cx: &mut
         assert!(window.try_find(status).is_none());
         // Nothing to revoke or to save, so "Ask" does nothing.
         let sent = commands.lock().unwrap().len();
-        window.click("settings-mcp-tool-ask-0-1", cx);
+        window.click("settings-mcp-tool-ask-filesystem::read_file", cx);
         assert_eq!(commands.lock().unwrap().len(), sent);
     })
     .unwrap();

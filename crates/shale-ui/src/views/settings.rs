@@ -11,7 +11,7 @@ use gpui_kit::component::{
     v_flex,
 };
 use gpui_kit::{
-    ClickEvent, Context, FontWeight, Hsla, InteractiveElement as _, IntoElement,
+    ClickEvent, ClipboardItem, Context, FontWeight, Hsla, InteractiveElement as _, IntoElement,
     ParentElement as _, Pixels, SharedString, Styled as _, Window, div, prelude::*, px, relative,
 };
 use shale_core::mcp::scoped_tool_key;
@@ -845,6 +845,7 @@ impl ShaleRootView {
         &self,
         server_ix: usize,
         server_id: &str,
+        server_name: &str,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let p = ShalePalette::from_app(cx);
@@ -868,13 +869,8 @@ impl ShaleRootView {
                     .child("No tools to show. Tools appear here while the server is connected."),
             );
         }
-        for (tool_ix, tool) in tools.into_iter().enumerate() {
-            rows = rows.child(self.render_mcp_tool_permission(
-                &format!("{server_ix}-{tool_ix}"),
-                server_id,
-                tool,
-                cx,
-            ));
+        for tool in tools {
+            rows = rows.child(self.render_mcp_tool_permission(server_id, tool, cx));
         }
 
         v_flex()
@@ -908,6 +904,7 @@ impl ShaleRootView {
                         .danger()
                         .xsmall()
                         .label("Revoke all grants")
+                        .accessibility_label(format!("Revoke all grants of {server_name}"))
                         .disabled(!has_grants)
                         .on_click(cx.listener(move |this, _, _, cx| {
                             this.revoke_server_always_allow(&revoke_all_id, cx);
@@ -925,16 +922,17 @@ impl ShaleRootView {
     /// refuses the grant if the tool has changed since.
     fn render_mcp_tool_permission(
         &self,
-        row_key: &str,
         server_id: &str,
         tool: McpToolPermission,
         cx: &mut Context<Self>,
     ) -> impl IntoElement + use<> {
         let p = ShalePalette::from_app(cx);
         let mono = cx.theme().mono_font_family.clone();
-        let id = |part: &str| SharedString::from(format!("settings-mcp-tool-{part}-{row_key}"));
         let label = approval_args::visible_label(&tool.name);
         let scoped_key = scoped_tool_key(server_id, &tool.name);
+        // GPUI keeps the focus and a pressed mouse button by id. An id made from the position
+        // would hand them to another tool when the server changes its list.
+        let id = |part: &str| SharedString::from(format!("settings-mcp-tool-{part}-{scoped_key}"));
         let definition_open =
             self.state.expanded_mcp_definition.as_deref() == Some(scoped_key.as_str());
         let McpToolPermission {
@@ -971,6 +969,24 @@ impl ShaleRootView {
                 )
             });
 
+        // The box shortens a very long definition, so the whole text can be copied.
+        let copy_definition = definition
+            .as_ref()
+            .filter(|value| definition_open && !approval_args::arguments_too_deep(value))
+            .and_then(|value| serde_json::to_string_pretty(value).ok())
+            .map(|text| {
+                Button::new(id("copy-definition"))
+                    .ghost()
+                    .xsmall()
+                    .icon(IconName::Copy)
+                    .label("Copy")
+                    .accessibility_label(format!("Copy the definition of {label}"))
+                    .on_click(move |_, _, cx| {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text.clone()));
+                    })
+            });
+
+        let toggled_key = scoped_key.clone();
         let (ask_server, ask_tool) = (server_id.to_owned(), name.clone());
         let ask = Button::new(id("ask"))
             .xsmall()
@@ -1036,6 +1052,7 @@ impl ShaleRootView {
                         h_flex()
                             .gap(px(4.))
                             .flex_shrink_0()
+                            .children(copy_definition)
                             .when(has_definition, |row| {
                                 row.child(
                                     Button::new(id("details"))
@@ -1046,7 +1063,7 @@ impl ShaleRootView {
                                         .aria_expanded(definition_open)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             this.state.expanded_mcp_definition =
-                                                (!definition_open).then(|| scoped_key.clone());
+                                                (!definition_open).then(|| toggled_key.clone());
                                             cx.notify();
                                         })),
                                 )
@@ -1388,7 +1405,8 @@ impl ShaleRootView {
                     );
                 }
                 if permissions_open {
-                    list = list.child(self.render_mcp_tool_permissions(idx, &cfg.id, cx));
+                    list =
+                        list.child(self.render_mcp_tool_permissions(idx, &cfg.id, &cfg.name, cx));
                 }
             }
 
