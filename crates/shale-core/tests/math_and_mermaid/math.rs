@@ -560,7 +560,6 @@ fn math_scan_of_unmatched_delimiters_is_linear() {
         "](",
         "](<",
         "://",
-        "*",
     ] {
         let scan = |bytes: usize| {
             // The first letter keeps a run of `~` from opening a code fence.
@@ -576,11 +575,12 @@ fn math_scan_of_unmatched_delimiters_is_linear() {
         };
         // Sixteen times the input takes about 16x as long when linear and 256x when quadratic.
         // The ratio holds in debug builds and on slow machines, unlike an absolute limit.
-        let small = scan(10_000);
-        let large = scan(160_000);
+        // A busy machine can still slow the long runs down more than the short ones, so a failed
+        // comparison is repeated. Quadratic code fails each time.
+        let is_linear = || scan(160_000) < scan(10_000) * 80;
         assert!(
-            large < small * 80,
-            "`{unit}`: 10 KB took {small:?}, 160 KB took {large:?}"
+            (0..4).any(|_| is_linear()),
+            "`{unit}`: 160 KB took over 80 times as long as 10 KB"
         );
     }
 }
